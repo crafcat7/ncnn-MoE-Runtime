@@ -206,14 +206,14 @@ static NCNN_MOE_FORCE_INLINE __m512bh decode_float8_e4m3_bfloat16(__m256i packed
     const __m512i normal = _mm512_or_si512(sign,
                                            _mm512_or_si512(_mm512_slli_epi16(_mm512_add_epi16(exponent, _mm512_set1_epi16(120)), 7),
                                                            _mm512_slli_epi16(mantissa, 4)));
-    const __m512i subnormal_table = _mm512_setr_epi16(0x0000, 0x3b00, 0x3b80, 0x3bc0,
-                                                      0x3c00, 0x3c20, 0x3c40, 0x3c60,
-                                                      0x0000, 0x3b00, 0x3b80, 0x3bc0,
-                                                      0x3c00, 0x3c20, 0x3c40, 0x3c60,
-                                                      0x0000, 0x3b00, 0x3b80, 0x3bc0,
-                                                      0x3c00, 0x3c20, 0x3c40, 0x3c60,
-                                                      0x0000, 0x3b00, 0x3b80, 0x3bc0,
-                                                      0x3c00, 0x3c20, 0x3c40, 0x3c60);
+    const __m512i subnormal_table = _mm512_set_epi16(0x3c60, 0x3c40, 0x3c20, 0x3c00,
+                                                     0x3bc0, 0x3b80, 0x3b00, 0x0000,
+                                                     0x3c60, 0x3c40, 0x3c20, 0x3c00,
+                                                     0x3bc0, 0x3b80, 0x3b00, 0x0000,
+                                                     0x3c60, 0x3c40, 0x3c20, 0x3c00,
+                                                     0x3bc0, 0x3b80, 0x3b00, 0x0000,
+                                                     0x3c60, 0x3c40, 0x3c20, 0x3c00,
+                                                     0x3bc0, 0x3b80, 0x3b00, 0x0000);
     const __m512i subnormal = _mm512_or_si512(sign, _mm512_permutexvar_epi16(mantissa, subnormal_table));
     const __mmask32 exponent_zero = _mm512_cmpeq_epi16_mask(exponent, _mm512_setzero_si512());
     __m512i decoded = _mm512_mask_blend_epi16(exponent_zero, normal, subnormal);
