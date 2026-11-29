@@ -978,16 +978,16 @@ void test_ncnn_vulkan_float8_operator()
     ActivationBuffer routed_shared_before_release;
     ExpertWorkspace shared_workspace;
     ExpertWorkspace routed_shared_workspace;
-    forward_shared_expert(shared_model,
-                          shared_moe,
-                          input,
-                          shared_before_release,
-                          shared_workspace);
-    forward_shared_expert(shared_model,
-                          routed_shared_moe,
-                          input,
-                          routed_shared_before_release,
-                          routed_shared_workspace);
+    check(static_cast<bool>(forward_shared_expert(shared_model,
+                                                  shared_moe,
+                                                  input,
+                                                  shared_before_release,
+                                                  shared_workspace)));
+    check(static_cast<bool>(forward_shared_expert(shared_model,
+                                                  routed_shared_moe,
+                                                  input,
+                                                  routed_shared_before_release,
+                                                  routed_shared_workspace)));
     const auto check_finite_nonzero = [](const ActivationBuffer& output) {
         return std::all_of(output.values().begin(),
                            output.values().end(),
@@ -1009,16 +1009,16 @@ void test_ncnn_vulkan_float8_operator()
 
     ActivationBuffer shared_after_release;
     ActivationBuffer routed_shared_after_release;
-    forward_shared_expert(shared_model,
-                          shared_moe,
-                          input,
-                          shared_after_release,
-                          shared_workspace);
-    forward_shared_expert(shared_model,
-                          routed_shared_moe,
-                          input,
-                          routed_shared_after_release,
-                          routed_shared_workspace);
+    check(static_cast<bool>(forward_shared_expert(shared_model,
+                                                  shared_moe,
+                                                  input,
+                                                  shared_after_release,
+                                                  shared_workspace)));
+    check(static_cast<bool>(forward_shared_expert(shared_model,
+                                                  routed_shared_moe,
+                                                  input,
+                                                  routed_shared_after_release,
+                                                  routed_shared_workspace)));
     check(check_finite_nonzero(shared_after_release));
     check(check_finite_nonzero(routed_shared_after_release));
     check(shared_after_release.rows() == shared_before_release.rows());

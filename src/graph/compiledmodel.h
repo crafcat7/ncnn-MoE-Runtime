@@ -10,7 +10,7 @@
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/types.h"
 #include "backends/ncnn/vulkan.h"
-#include "backends/ncnn/expertbankplan_vulkan.h"
+#include "backends/ncnn/expert/plan.h"
 #include "storage/weightstore.h"
 
 #include <cstdint>
@@ -92,9 +92,16 @@ struct SpeculativeModelPlan
     }
 };
 
+// Prompt rows reserved by load-time GPU planning (device arenas, resident
+// command chains, Expert banks, per-session KV) before a Session exists. The
+// public SessionOptions default is zero, which resolves to this value (or 128
+// for CPU Gated DeltaNet prefill) inside Session.
+inline constexpr uint32_t default_prefill_rows = 512;
 struct CompiledModel
 {
     MoeModelDescriptor descriptor;
+    // Maximum attention window across layers.
+    uint32_t max_context = 0;
     Net net;
     ModelMemoryPlan memory_plan;
     std::shared_ptr<GraphResources> graph_resources;

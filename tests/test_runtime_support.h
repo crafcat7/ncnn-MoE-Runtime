@@ -32,11 +32,11 @@
 #include "modeladapter_fixture.h"
 #include "storage/mappedfile.h"
 #include "graph/memoryplan.h"
-#include "backends/ncnn/linear.h"
-#include "backends/ncnn/mxfp4_weightpacking.h"
-#include "backends/ncnn/modelpipeline.h"
-#include "backends/ncnn/expertbackend_vulkan.h"
-#include "backends/ncnn/vulkancontext.h"
+#include "backends/ncnn/linear/linear.h"
+#include "backends/ncnn/linear/mxfp4.h"
+#include "backends/ncnn/net/model.h"
+#include "backends/ncnn/expert/backend.h"
+#include "backends/ncnn/core/context.h"
 #include "graph/router.h"
 #include "models/modeladapter_gptoss.h"
 #include "models/modeladapter.h"
@@ -53,7 +53,7 @@
 #endif
 
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
-#include "kernels/vector_x86.h"
+#include "kernels/cpu/x86/vector_x86_internal.h"
 #endif
 
 #if defined(__APPLE__)

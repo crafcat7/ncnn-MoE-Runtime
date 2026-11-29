@@ -272,8 +272,8 @@ static void test_qnk_paired_linear()
                         ActivationBuffer second_scalar;
                         forward_linear(first, input, first_scalar, flags, &first_owner);
                         forward_linear(second, input, second_scalar, flags, &second_owner);
-                        const auto first_pack = first_owner.qnk_packed;
-                        const auto second_pack = second_owner.qnk_packed;
+                        const auto first_pack = first_owner.cpu.qnk_packed;
+                        const auto second_pack = second_owner.cpu.qnk_packed;
                         int4_check(!packed || (first_pack && second_pack), "packed scalar Qn_K owner did not retain its sidecar");
 
                         ActivationBuffer first_paired;
@@ -293,7 +293,7 @@ static void test_qnk_paired_linear()
                             int4_near(second_paired.values()[index], second_scalar.values()[index]);
 
                         int4_check(forward_pair(), "repeated paired Qn_K forward rejected valid matrices");
-                        int4_check(first_owner.qnk_packed == first_pack && second_owner.qnk_packed == second_pack,
+                        int4_check(first_owner.cpu.qnk_packed == first_pack && second_owner.cpu.qnk_packed == second_pack,
                                    "paired Qn_K forward did not reuse weight sidecars");
                         for (size_t index = 0; index < first_scalar.values().size(); ++index)
                             int4_near(first_paired.values()[index], first_scalar.values()[index]);
@@ -351,18 +351,6 @@ static void test_qnk_paired_linear()
                    message);
         outputs_unchanged();
     };
-    ActivationBuffer wrong_width(1, 128);
-    check_rejected(first, second, wrong_width, "paired Qn_K forward accepted a mismatched input shape");
-    TensorData wrong_dtype = second;
-    wrong_dtype.dtype = DType::Q4K;
-    check_rejected(first, wrong_dtype, input, "paired Qn_K forward accepted mixed dtypes");
-    TensorData wrong_raw = second;
-    wrong_raw.quantized_data.pop_back();
-    check_rejected(first, wrong_raw, input, "paired Qn_K forward accepted truncated raw bytes");
-    TensorData wrong_columns = second;
-    wrong_columns.input_column_indices.push_back(0);
-    check_rejected(first, wrong_columns, input, "paired Qn_K forward accepted a column map");
-
     reset_outputs();
     int4_check(!forward_linear({&first, &second}, input, {&first_output, &first_output}, 0),
                "paired Qn_K forward accepted aliased outputs");

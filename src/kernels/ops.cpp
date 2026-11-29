@@ -8,7 +8,7 @@
 #include "mxfp4.h"
 #include "qnk.h"
 #include "vector.h"
-#include "backends/ncnn/linear.h"
+#include "backends/dispatch.h"
 #include "engine/cpu.h"
 #include "graph/compiledoperator.h"
 #include "ncnn/moe/option.h"
@@ -29,6 +29,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <sys/sysctl.h>
 #if defined(__has_include)
 #if __has_include(<vecLib/cblas_new.h>) && !defined(ACCELERATE_NEW_LAPACK)
 #define ACCELERATE_NEW_LAPACK
@@ -127,12 +128,29 @@ static bool allow_openmp_parallel_region() noexcept
 #endif
 }
 
+static uint32_t performance_core_count() noexcept
+{
+#if defined(__APPLE__)
+    uint32_t count = 0;
+    size_t size = sizeof(count);
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &count, &size, nullptr, 0) == 0)
+        return count;
+#endif
+    return 0;
+}
+
 uint32_t cpu_linear_num_threads() noexcept
 {
 #if defined(_OPENMP)
     const uint32_t maximum_threads = cpu_openmp_thread_limit();
     static const uint32_t core_count = get_physical_cpu_count();
-    return core_count == 0 ? maximum_threads : std::min(maximum_threads, core_count);
+    static const uint32_t performance_cores = performance_core_count();
+    // Apple Silicon performance cores are the fast path; spilling onto the
+    // efficiency cluster costs far more than the extra workers gain.
+    const uint32_t usable_cores = performance_cores == 0
+                                      ? core_count
+                                      : std::min(core_count, performance_cores);
+    return usable_cores == 0 ? maximum_threads : std::min(maximum_threads, usable_cores);
 #else
     return 1;
 #endif
@@ -350,15 +368,44 @@ void forward_embedding_row(const TensorData& embedding, uint32_t row_index, floa
     }
 }
 
-void forward_embedding(const TensorData& embedding, std::span<const int32_t> input_ids, ActivationBuffer& output)
+void forward_embedding(const TensorData& embedding, std::span<const int32_t> input_ids, ActivationBuffer& output, float scale)
 {
     assert(embedding.shape.size() == 2);
     output.reset(input_ids.size(), embedding.shape[1], false);
-    for (size_t token_index = 0; token_index < input_ids.size(); ++token_index)
+    const size_t rows = input_ids.size();
+    const uint64_t row_count = embedding.shape[0];
+    if (rows == 0)
+        return;
+    for (size_t token_index = 0; token_index < rows; ++token_index)
     {
-        if (input_ids[token_index] < 0)
+        const int32_t token = input_ids[token_index];
+        if (token < 0 || static_cast<uint64_t>(token) >= row_count)
             throw std::runtime_error("embedding token ID is out of range");
-        forward_embedding_row(embedding, static_cast<uint32_t>(input_ids[token_index]), output.row(token_index));
+    }
+    // Resolve the storage layout and dtype once outside the parallel region:
+    // a malformed table must fail cleanly instead of terminating inside OpenMP.
+    forward_embedding_row(embedding, static_cast<uint32_t>(input_ids[0]), output.row(0));
+    if (scale != 1.0f)
+        for (uint32_t column = 0; column < embedding.shape[1]; ++column)
+            output.row(0)[column] *= scale;
+    const uint32_t columns = embedding.shape[1];
+    // Only the plain float/bf16 tables are guaranteed not to raise from a row
+    // decode; quantized tables keep the serial loop so a corrupt row reports a
+    // normal error instead of terminating inside the parallel region.
+    const bool parallel_safe = embedding.dtype == DType::Float32 || embedding.dtype == DType::BFloat16;
+    const int threads = (parallel_safe && rows > 1)
+                            ? static_cast<int>(std::min<size_t>(rows, static_cast<size_t>(cpu_linear_num_threads())))
+                            : 1;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+#endif
+    for (int64_t token_index = 1; token_index < static_cast<int64_t>(rows); ++token_index)
+    {
+        float* row = output.row(static_cast<size_t>(token_index));
+        forward_embedding_row(embedding, static_cast<uint32_t>(input_ids[static_cast<size_t>(token_index)]), row);
+        if (scale != 1.0f)
+            for (uint32_t column = 0; column < columns; ++column)
+                row[column] *= scale;
     }
 }
 
@@ -754,7 +801,8 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
                     std::initializer_list<ActivationBuffer*> outputs,
                     uint64_t optimization_flags,
                     std::initializer_list<const CompiledOperator*> ops,
-                    ActivationBuffer* quantized_input_scratch)
+                    ActivationBuffer* quantized_input_scratch,
+                    QnkQ8Input* q8_input)
 {
     const size_t matrix_count = matrices.size();
     if ((matrix_count != 2 && matrix_count != 4)
@@ -791,7 +839,6 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
     }
     if (quantized_input_scratch == &input)
         return false;
-
     const DType dtype = weights[0]->dtype;
     if (is_qnk_dtype(dtype) && (qnk_block_size(dtype) == 32 || dtype == DType::IQ4XS || dtype == DType::NvFp4)
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -804,22 +851,31 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
         for (size_t i = 0; i < matrix_count; ++i)
         {
             const CompiledOperator* op = owners ? owners[i] : nullptr;
-            if (op && (op->linear || op->bfloat16 || op->float8 || op->qnk))
+            if (has_vulkan_linear_operator(op))
                 return false;
         }
         std::array<std::shared_ptr<const QnKPack>*, 2> sidecars{};
+        bool allow_pack = true;
         if (owners)
         {
             for (size_t i = 0; i < matrix_count; ++i)
-                sidecars[i] = owners[i] ? &owners[i]->qnk_packed : nullptr;
+            {
+                const bool owner_allows = !owners[i] || owners[i]->cpu.allows_cpu_pack();
+                allow_pack = allow_pack && owner_allows;
+                sidecars[i] = owners[i] && owner_allows ? &owners[i]->cpu.qnk_packed : nullptr;
+            }
         }
         const auto sidecar_span = std::span<std::shared_ptr<const QnKPack>* const>(sidecars.data(), matrix_count);
+        std::array<DType, 2> activation_dtypes{};
+        for (size_t index = 0; index < matrix_count; ++index)
+            activation_dtypes[index] = weights[index]->dtype;
         return forward_linear_qnk(matrices,
                                   input,
                                   outputs,
-                                  has_flag(optimization_flags, OptimizationCpuPackedWeights),
+                                  allow_pack && has_flag(optimization_flags, OptimizationCpuPackedWeights),
                                   sidecar_span,
-                                  has_flag(optimization_flags, OptimizationCpuQnkQ8));
+                                  qnk_q8_act(activation_dtypes.data(), matrix_count),
+                                  q8_input);
     }
     if (is_qnk_dtype(dtype))
         return false;
@@ -842,7 +898,7 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
         if (matrix.dtype != dtype
             || matrix.shape.size() != 2
             || matrix.shape[1] != input_columns
-            || (op && (op->linear || op->bfloat16 || op->float8 || op->qnk))
+            || has_vulkan_linear_operator(op)
             || !dense_host_storage_available(matrix))
         {
             return false;
@@ -1020,7 +1076,7 @@ bool forward_linear_rms_norm_float8(const TensorData& matrix,
     if (!cpu_float8_fused_projections_enabled(optimization_flags)
         || matrix.dtype != DType::Float8E4M3 || matrix.shape.size() != 2
         || matrix.shape[1] != input.columns()
-        || (op && (op->float8 || op->linear))
+        || has_vulkan_float8_or_linear_operator(op)
         || (norm_weight.dtype != DType::Float32
             && norm_weight.dtype != DType::BFloat16)
         || norm_weight.element_count() != input.columns()
@@ -1070,17 +1126,20 @@ get_mxfp4_q8_packed_weights(const TensorData& matrix,
                             uint32_t block_count,
                             size_t row_count)
 {
+    // Published packs are immutable, so the steady-state read is lock-free.
+    if (sidecar != nullptr)
+    {
+        const std::shared_ptr<const Mxfp4Q8PackedMatrix> fast = std::atomic_load_explicit(sidecar, std::memory_order_acquire);
+        if (fast && fast->valid() && fast->rows == row_count && fast->block_count == block_count)
+            return fast;
+    }
     // Protect the first immutable sidecar build.
     static std::mutex build_locks[64];
     const uintptr_t storage_key = reinterpret_cast<uintptr_t>(matrix.mxfp4_blocks.data());
     std::lock_guard<std::mutex> build_lock(build_locks[(storage_key >> 6) & 63u]);
-    std::shared_ptr<const Mxfp4Q8PackedMatrix> cached = sidecar ? *sidecar : nullptr;
-    if (cached && cached->valid()
-        && cached->rows == row_count
-        && cached->block_count == block_count)
-    {
+    std::shared_ptr<const Mxfp4Q8PackedMatrix> cached = sidecar ? std::atomic_load_explicit(sidecar, std::memory_order_acquire) : nullptr;
+    if (cached && cached->valid() && cached->rows == row_count && cached->block_count == block_count)
         return cached;
-    }
 
     auto packed = std::make_shared<Mxfp4Q8PackedMatrix>();
     if (!mxfp4_q8_pack_weights(matrix.mxfp4_blocks.data(),
@@ -1092,37 +1151,11 @@ get_mxfp4_q8_packed_weights(const TensorData& matrix,
         return {};
     }
     if (sidecar)
-        *sidecar = packed;
+        std::atomic_store_explicit(sidecar, std::shared_ptr<const Mxfp4Q8PackedMatrix>(packed), std::memory_order_release);
     return packed;
 }
 
-static bool forward_linear_vulkan(const CompiledOperator* op,
-                                  const ActivationBuffer& input,
-                                  ActivationBuffer& output,
-                                  ExecutionBackend backend)
-{
-    if (backend != ExecutionBackend::Vulkan)
-        return false;
-    if (!op)
-        throw std::runtime_error("Vulkan linear was selected without a compiled operator");
-    bool executed = false;
-    if (op->bfloat16)
-        executed = op->bfloat16->forward(input, output);
-    else if (op->float8)
-        executed = op->float8->forward(input, output);
-    else if (op->qnk)
-        executed = op->qnk->forward(input, output);
-    else if (op->linear)
-        executed = op->linear->forward(input, output);
-    else
-        throw std::runtime_error("Vulkan linear was selected without a device operator");
-
-    if (!executed)
-        throw std::runtime_error("Vulkan linear execution failed");
-    return true;
-}
-
-void forward_linear(const TensorData& matrix, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op, ExecutionBackend backend, ActivationBuffer* quantized_input_scratch)
+void forward_linear(const TensorData& matrix, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op, ExecutionBackend backend, ActivationBuffer* quantized_input_scratch, QnkQ8Input* q8_input)
 {
     assert(!quantized_input_scratch
            || (quantized_input_scratch != &input
@@ -1142,7 +1175,7 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
 
     // Vulkan QnKLinear applies input_column_indices in its shader, so pass it
     // the original activation buffer. CPU kernels gather below when needed.
-    if (forward_linear_vulkan(op, input, output, backend))
+    if (dispatch_vulkan_linear(op, input, output, backend))
         return;
 
     const ActivationBuffer* linear_input = &input;
@@ -1176,14 +1209,16 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
     if (is_qnk_dtype(matrix.dtype))
     {
         require_dense_host_storage(matrix, "linear weight");
-        std::array<std::shared_ptr<const QnKPack>*, 1> sidecars = {op ? &op->qnk_packed : nullptr};
+        const bool allow_pack = !op || op->cpu.allows_cpu_pack();
+        std::array<std::shared_ptr<const QnKPack>*, 1> sidecars = {op && allow_pack ? &op->cpu.qnk_packed : nullptr};
         const auto sidecar_span = std::span<std::shared_ptr<const QnKPack>* const>(sidecars.data(), sidecars.size());
         if (forward_linear_qnk({&matrix},
                                *linear_input,
                                {&output},
-                               has_flag(optimization_flags, OptimizationCpuPackedWeights),
+                               allow_pack && has_flag(optimization_flags, OptimizationCpuPackedWeights),
                                sidecar_span,
-                               has_flag(optimization_flags, OptimizationCpuQnkQ8)))
+                               qnk_q8_act(&matrix.dtype, 1),
+                               q8_input))
             return;
         throw std::runtime_error("invalid native GGML linear weight or activation shape");
     }
@@ -1194,9 +1229,6 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
     const int64_t parallel_output_columns = static_cast<int64_t>(output_columns);
     const uint64_t operation_count = static_cast<uint64_t>(output_columns) * input_columns * input.rows();
     const int linear_team_size = cpu_linear_team_size(operation_count, matrix.dtype);
-#if defined(NCNN_MOE_MSVC_X86_SIMD)                \
-    || ((defined(__x86_64__) || defined(__i386__)) \
-        && (defined(__GNUC__) || defined(__clang__)))
     if (matrix.dtype == DType::BFloat16
         && forward_linear_bf16(matrix.bfloat16_values().data(),
                                input.row(0),
@@ -1211,7 +1243,6 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
     {
         return;
     }
-#endif
     if (matrix.dtype == DType::Float32
         && float32_linear_gemm_tile_into(matrix, input, output, linear_team_size))
     {
@@ -1313,12 +1344,13 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
                                     input_columns,
                                     q8_input);
             if (has_flag(optimization_flags, OptimizationCpuPackedWeights)
+                && (!op || op->cpu.allows_cpu_pack())
                 && output_columns >= 4
                 && mxfp4_q8_ready())
             {
                 const std::shared_ptr<const Mxfp4Q8PackedMatrix>
                     packed_weights = get_mxfp4_q8_packed_weights(matrix,
-                                                                 op ? &op->mxfp4_q8_packed : nullptr,
+                                                                 op ? &op->cpu.mxfp4_q8_packed : nullptr,
                                                                  blocks_per_row,
                                                                  output_columns);
                 if (packed_weights)
@@ -1937,11 +1969,12 @@ static bool forward_mxfp4_decode(std::span<const Mxfp4Task> tasks,
         {
             q8_down_enabled[task_index] = 1;
             if (has_flag(optimization_flags, OptimizationCpuPackedWeights)
+                && (!task.down_operator || task.down_operator->cpu.allows_cpu_pack())
                 && task.down->shape[0] >= 4
                 && mxfp4_q8_ready())
             {
                 q8_down_packed[task_index] = get_mxfp4_q8_packed_weights(*task.down,
-                                                                         task.down_operator ? &task.down_operator->mxfp4_q8_packed : nullptr,
+                                                                         task.down_operator ? &task.down_operator->cpu.mxfp4_q8_packed : nullptr,
                                                                          intermediate_size / 32,
                                                                          task.down->shape[0]);
             }
@@ -1962,6 +1995,7 @@ static bool forward_mxfp4_decode(std::span<const Mxfp4Task> tasks,
                                         q8_inputs[input_owner]);
             }
             if (has_flag(optimization_flags, OptimizationCpuPackedWeights)
+                && (!task.gate_up_operator || task.gate_up_operator->cpu.allows_cpu_pack())
                 && task.gate_up->shape[0] >= 4
                 && mxfp4_q8_ready())
             {
@@ -2021,7 +2055,7 @@ static bool forward_mxfp4_decode(std::span<const Mxfp4Task> tasks,
             const size_t input_owner = q8_input_owner[static_cast<size_t>(task_index)];
             const std::shared_ptr<const Mxfp4Q8PackedMatrix>
                 packed_weights = get_mxfp4_q8_packed_weights(*task.gate_up,
-                                                             task.gate_up_operator ? &task.gate_up_operator->mxfp4_q8_packed : nullptr,
+                                                             task.gate_up_operator ? &task.gate_up_operator->cpu.mxfp4_q8_packed : nullptr,
                                                              task.input->columns() / 32,
                                                              task.gate_up->shape[0]);
             if (!packed_weights)
@@ -2750,7 +2784,7 @@ bool forward_experts_mxfp4(std::span<const Mxfp4Task> tasks, Mxfp4Scratch* scrat
     return true;
 }
 
-void forward_linear(const TensorData& matrix, const TensorData& bias, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op, ExecutionBackend backend, ActivationBuffer* quantized_input_scratch)
+void forward_linear(const TensorData& matrix, const TensorData& bias, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op, ExecutionBackend backend, ActivationBuffer* quantized_input_scratch, QnkQ8Input* q8_input)
 {
     assert(matrix.shape.size() == 2);
     const uint32_t output_columns = matrix.shape[0];
@@ -2761,7 +2795,7 @@ void forward_linear(const TensorData& matrix, const TensorData& bias, const Acti
         output.reset(0, output_columns, false);
         return;
     }
-    if (forward_linear_vulkan(op, input, output, backend))
+    if (dispatch_vulkan_linear(op, input, output, backend))
         return;
     forward_linear(matrix, input, output, optimization_flags, op, ExecutionBackend::Cpu, quantized_input_scratch);
     require_dense_host_storage(bias, "linear bias");

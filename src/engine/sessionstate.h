@@ -1,10 +1,11 @@
 #ifndef NCNN_MOE_SESSIONSTATE_H
 #define NCNN_MOE_SESSIONSTATE_H
 
-#include "backends/ncnn/latentlayer_vulkan.h"
-#include "backends/ncnn/moecombine_vulkan.h"
-#include "backends/ncnn/gatedresiduallayer_vulkan.h"
-#include "backends/ncnn/gpusegment_vulkan.h"
+#include "backends/ncnn/layer/gateddeltanet_vulkan.h"
+#include "backends/ncnn/net/latent_layer.h"
+#include "backends/ncnn/layer/moecombine_vulkan.h"
+#include "backends/ncnn/net/residual_layer.h"
+#include "backends/ncnn/net/segment.h"
 #include "kernels/attention.h"
 #include "kernels/gateddeltanet.h"
 #include "kernels/hyperconnection.h"
@@ -27,6 +28,8 @@
 
 namespace ncnn {
 namespace moe {
+
+class WeightStore;
 
 struct SessionStatistics;
 
@@ -218,6 +221,7 @@ public:
     std::vector<int32_t> speculative_direct_alignment_ids;
     uint64_t speculative_main_hidden_position = 0;
     uint64_t mtp_pending_target_position = 0;
+    uint64_t planned_context = 0;
     bool use_speculative_context = true;
     // Conservative marker armed before execution and cleared after commit/reset.
     bool execution_failed = false;

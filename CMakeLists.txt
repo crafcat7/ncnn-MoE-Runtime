@@ -120,38 +120,10 @@ endif()
 # ==============================================================================
 # Runtime library
 # ==============================================================================
-# Backend files also provide CPU-only stubs.
+# Runtime sources (Vulkan backend or stub.cpp is attached after NCNN_MOE_WITH_VULKAN resolves).
 set(NCNN_MOE_SOURCES
-    # ncnn backends
-    src/backends/ncnn/attention_vulkan.cpp
-    src/backends/ncnn/attentiondecode_vulkan.cpp
-    src/backends/ncnn/expertbackend_vulkan.cpp
-    src/backends/ncnn/experttransfer_vulkan.cpp
-    src/backends/ncnn/graphallocator_vulkan.cpp
-    src/backends/ncnn/gateddeltanet_vulkan.cpp
-    src/backends/ncnn/gatedresidual_vulkan.cpp
-    src/backends/ncnn/gatedresiduallayer_vulkan.cpp
-    src/backends/ncnn/gpusegment_vulkan.cpp
-    src/backends/ncnn/expertbank_vulkan.cpp
-    src/backends/ncnn/sharedffn_vulkan.cpp
-    src/backends/ncnn/qsaattention_vulkan.cpp
-    src/backends/ncnn/hyperconnection_vulkan.cpp
-    src/backends/ncnn/rmsnorm_vulkan.cpp
-    src/backends/ncnn/layernorm_vulkan.cpp
-    src/backends/ncnn/router_vulkan.cpp
-    src/backends/ncnn/layerhead_vulkan.cpp
-    src/backends/ncnn/latentlayer_vulkan.cpp
-    src/backends/ncnn/moecombine_vulkan.cpp
-    src/backends/ncnn/residentffn_vulkan.cpp
-    src/backends/ncnn/latentattention_vulkan.cpp
-    src/backends/ncnn/linear.cpp
-    src/backends/ncnn/linear_bf16.cpp
-    src/backends/ncnn/linear_expert.cpp
-    src/backends/ncnn/linear_float8.cpp
-    src/backends/ncnn/linear_mxfp4.cpp
-    src/backends/ncnn/linear_qnk.cpp
-    src/backends/ncnn/modelpipeline.cpp
-    src/backends/ncnn/vulkancontext.cpp
+    src/backends/capabilities.cpp
+    src/backends/dispatch.cpp
     # Execution
     src/engine/cpu.cpp
     src/engine/executor.cpp
@@ -172,6 +144,7 @@ set(NCNN_MOE_SOURCES
     src/graph/router.cpp
     # Kernels
     src/kernels/attention.cpp
+    src/kernels/attention_sdpa.cpp
     src/kernels/bfloat16.cpp
     src/kernels/float8.cpp
     src/kernels/gateddeltanet.cpp
@@ -182,9 +155,19 @@ set(NCNN_MOE_SOURCES
     src/kernels/ops.cpp
     src/kernels/ple.cpp
     src/kernels/qnk.cpp
+    src/kernels/qnk_format.cpp
     src/kernels/int4.cpp
     src/kernels/statecache.cpp
     src/kernels/vector.cpp
+    src/kernels/cpu/cpu_dispatch.cpp
+    src/kernels/cpu/ncnn/register_ncnn_cpu.cpp
+    src/kernels/cpu/scalar/vector_scalar.cpp
+    src/kernels/cpu/scalar/bfloat16_scalar.cpp
+    src/kernels/cpu/scalar/float8_scalar.cpp
+    src/kernels/cpu/scalar/mxfp4_scalar.cpp
+    src/kernels/cpu/scalar/qnk_scalar.cpp
+    src/kernels/cpu/x86/register_x86.cpp
+    src/kernels/cpu/arm/register_arm.cpp
     # Models and package I/O
     src/models/modeladapter.cpp
     src/models/modeladapter_gptoss.cpp
@@ -209,6 +192,7 @@ set(NCNN_MOE_SOURCES
     src/storage/mappedfile.cpp
     src/storage/weightstore.cpp
 )
+
 add_library(ncnn_moe STATIC ${NCNN_MOE_SOURCES})
 ncnn_moe_optimize_target(ncnn_moe)
 
@@ -267,34 +251,137 @@ endif()
 # Architecture-specific compilation
 # ==============================================================================
 # Keep ISA flags local so baseline code remains portable.
+function(ncnn_moe_add_cpu_isa_sources)
+    cmake_parse_arguments(ARG "" "TARGET;ISA" "SOURCES" ${ARGN})
+    if(NOT ARG_TARGET OR NOT ARG_ISA OR NOT ARG_SOURCES)
+        message(FATAL_ERROR "ncnn_moe_add_cpu_isa_sources requires TARGET, ISA, and SOURCES")
+    endif()
+
+    set(_has_x86 OFF)
+    set(_has_arm64 OFF)
+    set(_is_apple_universal OFF)
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        list(LENGTH CMAKE_OSX_ARCHITECTURES _osx_arch_count)
+        if(_osx_arch_count GREATER 1)
+            set(_is_apple_universal ON)
+        endif()
+        foreach(_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+            if(_arch MATCHES "^(x86_64|AMD64|amd64|X86|x86|x64|i[3-6]86)$")
+                set(_has_x86 ON)
+            elseif(_arch MATCHES "^(aarch64|arm64|ARM64)$")
+                set(_has_arm64 ON)
+            endif()
+        endforeach()
+    else()
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|X86|x86|x64|i[3-6]86)$"
+           OR CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(x86_64|AMD64|amd64|X86|x86|x64|i[3-6]86)$")
+            set(_has_x86 ON)
+        endif()
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"
+           OR CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(aarch64|arm64|ARM64)$")
+            set(_has_arm64 ON)
+        endif()
+    endif()
+
+    if(ARG_ISA STREQUAL "AVX2" OR ARG_ISA STREQUAL "AVX512")
+        if(NOT NCNN_MOE_ENABLE_X86_SIMD OR NOT _has_x86)
+            return()
+        endif()
+        target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
+        source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
+        if(MSVC)
+            if(ARG_ISA STREQUAL "AVX2")
+                set_source_files_properties(${ARG_SOURCES} PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+            else()
+                set_source_files_properties(${ARG_SOURCES} PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+            endif()
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT _is_apple_universal)
+            if(ARG_ISA STREQUAL "AVX2")
+                set_source_files_properties(${ARG_SOURCES} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+            else()
+                set_source_files_properties(${ARG_SOURCES} PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl")
+            endif()
+        endif()
+    elseif(ARG_ISA STREQUAL "ARM_NEON")
+        if(NOT _has_arm64)
+            return()
+        endif()
+        target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
+        source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
+    elseif(ARG_ISA STREQUAL "ARM_I8MM")
+        if(NOT _has_arm64)
+            return()
+        endif()
+        target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
+        source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
+        if(NOT MSVC AND NOT _is_apple_universal)
+            include(CheckCXXCompilerFlag)
+            check_cxx_compiler_flag("-march=armv8.6-a+dotprod+i8mm" NCNN_MOE_COMPILER_SUPPORTS_I8MM)
+            if(NCNN_MOE_COMPILER_SUPPORTS_I8MM)
+                set_source_files_properties(${ARG_SOURCES} PROPERTIES
+                    COMPILE_OPTIONS "-march=armv8.6-a+dotprod+i8mm;-fno-lto")
+            endif()
+        endif()
+    elseif(ARG_ISA STREQUAL "ARM_SVE2")
+        if(NOT NCNN_MOE_ENABLE_ARM_SVE2 OR NOT _has_arm64 OR MSVC
+           OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            return()
+        endif()
+        include(CheckCXXCompilerFlag)
+        check_cxx_compiler_flag("-march=armv8.2-a+sve2" NCNN_MOE_COMPILER_SUPPORTS_SVE2)
+        if(NCNN_MOE_COMPILER_SUPPORTS_SVE2)
+            target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
+            source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
+            set_source_files_properties(${ARG_SOURCES} PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+sve2")
+            target_compile_definitions(${ARG_TARGET} PRIVATE NCNN_MOE_ARM_SVE2_KERNEL=1)
+        endif()
+    else()
+        message(FATAL_ERROR "Unsupported ISA '${ARG_ISA}' in ncnn_moe_add_cpu_isa_sources")
+    endif()
+endfunction()
+
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA AVX2
+    SOURCES
+        src/kernels/cpu/x86/vector_avx2.cpp
+        src/kernels/cpu/x86/bfloat16_avx2.cpp
+        src/kernels/cpu/x86/float8_avx2.cpp
+        src/kernels/cpu/x86/mxfp4_avx2.cpp
+        src/kernels/cpu/x86/qnk_avx2.cpp
+)
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA AVX512
+    SOURCES
+        src/kernels/cpu/x86/vector_avx512.cpp
+        src/kernels/cpu/x86/bfloat16_avx512.cpp
+        src/kernels/cpu/x86/float8_avx512.cpp
+        src/kernels/cpu/x86/mxfp4_avx512.cpp
+        src/kernels/cpu/x86/qnk_avx512.cpp
+)
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA ARM_NEON
+    SOURCES
+        src/kernels/cpu/arm/vector_neon.cpp
+        src/kernels/cpu/arm/bfloat16_neon.cpp
+        src/kernels/cpu/arm/mxfp4_neon.cpp
+        src/kernels/cpu/arm/qnk_neon.cpp
+)
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA ARM_I8MM
+    SOURCES src/kernels/cpu/arm/qnk_neon_i8mm.cpp
+)
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA ARM_SVE2
+    SOURCES src/kernels/cpu/arm/mxfp4_sve2.cpp
+)
+
 if(NCNN_MOE_ENABLE_X86_SIMD AND MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
-    set(NCNN_MOE_MSVC_SIMD_SOURCES
-        src/kernels/float8_msvc_avx2.cpp
-        src/kernels/float8_msvc_avx512.cpp
-        src/kernels/mxfp4_msvc_avx2.cpp
-        src/kernels/mxfp4_msvc_avx512.cpp
-        src/kernels/qnk_msvc_avx2.cpp
-        src/kernels/qnk_msvc_avx512.cpp
-        src/kernels/vector_x86_avx2.cpp
-        src/kernels/vector_x86_avx512.cpp
-    )
-    target_sources(ncnn_moe PRIVATE ${NCNN_MOE_MSVC_SIMD_SOURCES})
-    source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${NCNN_MOE_MSVC_SIMD_SOURCES})
-    set_source_files_properties(
-        src/kernels/float8_msvc_avx2.cpp
-        src/kernels/mxfp4_msvc_avx2.cpp
-        src/kernels/qnk_msvc_avx2.cpp
-        src/kernels/vector_x86_avx2.cpp
-        PROPERTIES COMPILE_OPTIONS "/arch:AVX2"
-    )
-    set_source_files_properties(
-        src/kernels/float8_msvc_avx512.cpp
-        src/kernels/mxfp4_msvc_avx512.cpp
-        src/kernels/qnk_msvc_avx512.cpp
-        src/kernels/vector_x86_avx512.cpp
-        PROPERTIES COMPILE_OPTIONS "/arch:AVX512"
-    )
-    target_compile_definitions(ncnn_moe PRIVATE NCNN_MOE_MSVC_X86_SIMD=1 NCNN_MOE_X86_SIMD=1)
+    target_compile_definitions(ncnn_moe PRIVATE NCNN_MOE_X86_SIMD=1)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set(NCNN_MOE_TARGET_HAS_X86 OFF)
     if(APPLE AND CMAKE_OSX_ARCHITECTURES)
@@ -312,39 +399,7 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 
     if(NCNN_MOE_TARGET_HAS_X86 AND NCNN_MOE_ENABLE_X86_SIMD)
-        set(NCNN_MOE_X86_SIMD_SOURCES
-            src/kernels/vector_x86_avx2.cpp
-            src/kernels/vector_x86_avx512.cpp
-        )
-        target_sources(ncnn_moe PRIVATE ${NCNN_MOE_X86_SIMD_SOURCES})
-        source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${NCNN_MOE_X86_SIMD_SOURCES})
         target_compile_definitions(ncnn_moe PRIVATE NCNN_MOE_X86_SIMD=1)
-    endif()
-endif()
-# Compiler support does not imply runtime CPU support.
-if(
-    NCNN_MOE_ENABLE_ARM_SVE2
-    AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"
-    AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"
-)
-    include(CheckCXXCompilerFlag)
-    check_cxx_compiler_flag(
-        "-march=armv8.2-a+sve2"
-        NCNN_MOE_COMPILER_SUPPORTS_SVE2
-    )
-    if(NCNN_MOE_COMPILER_SUPPORTS_SVE2)
-        target_sources(
-            ncnn_moe
-            PRIVATE src/kernels/mxfp4_sve2.cpp
-        )
-        set_source_files_properties(
-            src/kernels/mxfp4_sve2.cpp
-            PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+sve2"
-        )
-        target_compile_definitions(
-            ncnn_moe
-            PRIVATE NCNN_MOE_ARM_SVE2_KERNEL=1
-        )
     endif()
 endif()
 
@@ -452,15 +507,24 @@ if(NCNN_MOE_USE_NCNN)
     set(NCNN_BF16 ON CACHE BOOL "Build ncnn with bfloat16 support")
     # Quantized runtime kernels do not use ncnn's INT8 operators.
     set(NCNN_INT8 OFF CACHE BOOL "Build ncnn with int8 inference" FORCE)
+    # The runtime never loads or draws images; drop ncnn's pixel pipeline.
+    set(NCNN_PIXEL OFF CACHE BOOL "Build ncnn with image pixel conversion" FORCE)
+    set(NCNN_PIXEL_ROTATE OFF CACHE BOOL "Build ncnn with image pixel rotate" FORCE)
+    set(NCNN_PIXEL_AFFINE OFF CACHE BOOL "Build ncnn with image pixel affine" FORCE)
+    set(NCNN_PIXEL_DRAWING OFF CACHE BOOL "Build ncnn with image pixel drawing" FORCE)
     # Runtime layers use numeric IDs and ParamDict entries, not text graphs.
     set(NCNN_STRING OFF CACHE BOOL "Build ncnn with string support" FORCE)
 
-    # Disable unneeded upstream layers to keep the dependency small.
+    # Disable unneeded upstream layers to keep the dependency small. Packing,
+    # Flatten and Softmax are instantiated by ncnn's Vulkan helpers; the other
+    # entries are created directly by the Vulkan operators. Cast is required by
+    # VkTransfer::record_upload, which converts FP32 host weights to FP16/BF16
+    # when the Vulkan option enables those storage formats.
     set(NCNN_MOE_REQUIRED_LAYERS
-        binaryop cast flatten gemm innerproduct packing permute rmsnorm
-        reshape rotaryembed sdpa slice softmax)
+        binaryop cast flatten gemm innerproduct packing permute reshape rotaryembed
+        sdpa slice softmax)
     if(NCNN_MOE_USE_VULKAN)
-        # RMSNorm reuses the LayerNorm Vulkan shaders.
+        # The RMSNorm path reuses the LayerNorm Vulkan shaders.
         list(APPEND NCNN_MOE_REQUIRED_LAYERS layernorm)
     endif()
     file(STRINGS "${NCNN_MOE_NCNN_SOURCE_DIR}/src/CMakeLists.txt"
@@ -498,6 +562,41 @@ if(NCNN_MOE_USE_NCNN)
             target_include_directories(ncnn_moe PRIVATE
                 ${NCNN_MOE_NCNN_SOURCE_DIR}/src/layer)
             set(NCNN_MOE_WITH_VULKAN ON)
+            set(NCNN_MOE_VULKAN_BACKEND_SOURCES
+                src/backends/ncnn/core/context.cpp
+                src/backends/ncnn/core/memory.cpp
+                src/backends/ncnn/core/tensor.cpp
+                src/backends/ncnn/core/transfer.cpp
+                src/backends/ncnn/linear/linear.cpp
+                src/backends/ncnn/linear/bf16.cpp
+                src/backends/ncnn/linear/float8.cpp
+                src/backends/ncnn/linear/mxfp4.cpp
+                src/backends/ncnn/linear/qnk.cpp
+                src/backends/ncnn/layer/attention_vulkan.cpp
+                src/backends/ncnn/layer/attentiondecode_vulkan.cpp
+                src/backends/ncnn/layer/latentattention_vulkan.cpp
+                src/backends/ncnn/layer/gateddeltanet_vulkan.cpp
+                src/backends/ncnn/layer/qsaattention_vulkan.cpp
+                src/backends/ncnn/layer/gatedresidual_vulkan.cpp
+                src/backends/ncnn/layer/hyperconnection_vulkan.cpp
+                src/backends/ncnn/layer/moecombine_vulkan.cpp
+                src/backends/ncnn/layer/router_vulkan.cpp
+                src/backends/ncnn/layer/rmsnorm_vulkan.cpp
+                src/backends/ncnn/layer/layernorm_vulkan.cpp
+                src/backends/ncnn/expert/backend.cpp
+                src/backends/ncnn/expert/bank.cpp
+                src/backends/ncnn/expert/dispatch.cpp
+                src/backends/ncnn/expert/ffn_region.cpp
+                src/backends/ncnn/expert/shared_ffn.cpp
+                src/backends/ncnn/net/layer_head.cpp
+                src/backends/ncnn/net/latent_layer.cpp
+                src/backends/ncnn/net/memory.cpp
+                src/backends/ncnn/net/model.cpp
+                src/backends/ncnn/net/residual_layer.cpp
+                src/backends/ncnn/net/segment.cpp
+            )
+            target_sources(ncnn_moe PRIVATE ${NCNN_MOE_VULKAN_BACKEND_SOURCES})
+            source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${NCNN_MOE_VULKAN_BACKEND_SOURCES})
             if(APPLE)
                 target_compile_definitions(ncnn_moe PRIVATE
                     NCNN_MOE_MOLTENVK_LIBRARY_PATH="${NCNN_MOE_MOLTENVK_LIBRARY}"
@@ -506,6 +605,10 @@ if(NCNN_MOE_USE_NCNN)
         endif()
     endif()
 endif()
+if(NOT NCNN_MOE_WITH_VULKAN)
+    target_sources(ncnn_moe PRIVATE src/backends/ncnn/stub.cpp)
+    source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES src/backends/ncnn/stub.cpp)
+endif()
 
 # ==============================================================================
 # Runtime Vulkan shaders
@@ -513,23 +616,32 @@ endif()
 # Embed GLSL for runtime compilation.
 if(NCNN_MOE_WITH_VULKAN)
     set(NCNN_MOE_VULKAN_SHADER_SOURCES
-        src/kernels/vulkan/attention_decode_merge.comp
+        src/kernels/vulkan/attn_decode_merge.comp
         src/kernels/vulkan/attention_decode_sdpa.comp
-        src/kernels/vulkan/attention_decode_split.comp
+        src/kernels/vulkan/attn_decode_split.comp
+        src/kernels/vulkan/attn_decode_gqa.comp
+        src/kernels/vulkan/attn_decode_gqa_vec.comp
+        src/kernels/vulkan/attn_decode_gqa_share.comp
+        src/kernels/vulkan/attn_prefill.comp
+        src/kernels/vulkan/attn_prefill_cm2.comp
+        src/kernels/vulkan/attn_prefill_cm2_merge.comp
         src/kernels/vulkan/attention_gqa_matrix.comp
         src/kernels/vulkan/attention_gqa_reduce.comp
+        src/kernels/vulkan/attention_gqa_subgroup.comp
         src/kernels/vulkan/attention_output_gate.comp
         src/kernels/vulkan/attention_qkv_norm_rope.comp
         src/kernels/vulkan/attention_qkv_rope.comp
         src/kernels/vulkan/attention_ring_append.comp
         src/kernels/vulkan/attention_ring_zero.comp
         src/kernels/vulkan/bfloat16_cooperative_projection.comp
+        src/kernels/vulkan/bfloat16_gemm_cm2.comp
         src/kernels/vulkan/bfloat16_projection.comp
         src/kernels/vulkan/bfloat16_rms_norm_projection.comp
         src/kernels/vulkan/bfloat16_row_rms.comp
         src/kernels/vulkan/bfloat16_swiglu_down.comp
         src/kernels/vulkan/bfloat16_tile_64x64.comp
         src/kernels/vulkan/bfloat16_tile_32x64.comp
+        src/kernels/vulkan/fp32_to_bf16.comp
         src/kernels/vulkan/float8_projection.comp
         src/kernels/vulkan/float8_quantize.comp
         src/kernels/vulkan/float8_rms_norm_quantize.comp
@@ -539,6 +651,7 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/gated_delta_conv_history.comp
         src/kernels/vulkan/gated_delta_conv_parallel.comp
         src/kernels/vulkan/gated_delta_rule.comp
+        src/kernels/vulkan/gated_delta_rule_fast.comp
         src/kernels/vulkan/gated_delta_rule_reg.comp
         src/kernels/vulkan/gated_delta_qk.comp
         src/kernels/vulkan/gated_delta_norm.comp
@@ -580,25 +693,33 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/mxfp4_projection.comp
         src/kernels/vulkan/mxfp4_route_aggregation.comp
         src/kernels/vulkan/qnk_projection.comp
+        src/kernels/vulkan/qnk_decode_q8.comp
+        src/kernels/vulkan/qnk_decode_bf16.comp
         src/kernels/vulkan/qnk_swiglu.comp
     )
+
     set(NCNN_MOE_VULKAN_SHADER_HEADERS)
     foreach(NCNN_MOE_SHADER_SOURCE IN LISTS NCNN_MOE_VULKAN_SHADER_SOURCES)
         get_filename_component(
             NCNN_MOE_SHADER_NAME
             "${NCNN_MOE_SHADER_SOURCE}"
             NAME_WE)
+        if(IS_ABSOLUTE "${NCNN_MOE_SHADER_SOURCE}")
+            set(NCNN_MOE_SHADER_PATH "${NCNN_MOE_SHADER_SOURCE}")
+        else()
+            set(NCNN_MOE_SHADER_PATH "${CMAKE_CURRENT_SOURCE_DIR}/${NCNN_MOE_SHADER_SOURCE}")
+        endif()
         set(NCNN_MOE_SHADER_HEADER
             "${CMAKE_CURRENT_BINARY_DIR}/kernels/vulkan/${NCNN_MOE_SHADER_NAME}.comp.hex.h")
         add_custom_command(
             OUTPUT "${NCNN_MOE_SHADER_HEADER}"
             COMMAND ${CMAKE_COMMAND}
-                -DSHADER_SRC=${CMAKE_CURRENT_SOURCE_DIR}/${NCNN_MOE_SHADER_SOURCE}
+                -DSHADER_SRC=${NCNN_MOE_SHADER_PATH}
                 -DSHADER_COMP_HEADER=${NCNN_MOE_SHADER_HEADER}
                 -DSHADER_VARIABLE=${NCNN_MOE_SHADER_NAME}_shader
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ncnn_moe_generate_shader_comp_header.cmake"
             DEPENDS
-                "${CMAKE_CURRENT_SOURCE_DIR}/${NCNN_MOE_SHADER_SOURCE}"
+                "${NCNN_MOE_SHADER_PATH}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ncnn_moe_generate_shader_comp_header.cmake"
             COMMENT "Preprocessing MoE Vulkan shader ${NCNN_MOE_SHADER_NAME}.comp"
             VERBATIM
@@ -620,15 +741,6 @@ if(NCNN_MOE_WITH_VULKAN)
         ncnn-moe-generate-vulkan-shaders
         DEPENDS ${NCNN_MOE_VULKAN_SHADER_HEADERS})
     add_dependencies(ncnn_moe ncnn-moe-generate-vulkan-shaders)
-    source_group(
-        TREE "${CMAKE_CURRENT_SOURCE_DIR}/src"
-        FILES ${NCNN_MOE_VULKAN_SHADER_SOURCES})
-endif()
-
-if(MSVC)
-    target_compile_options(ncnn_moe PRIVATE /W4 /permissive-)
-else()
-    target_compile_options(ncnn_moe PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 # ==============================================================================
