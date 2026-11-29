@@ -23,7 +23,6 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -899,20 +898,45 @@ private:
         try
         {
             std::mutex metrics_mutex;
-            std::condition_variable_any metrics_condition;
+            std::condition_variable metrics_condition;
+            bool metrics_stop = false;
             std::exception_ptr metrics_error;
-            // Declared last so unwinding joins before destroying captured state.
-            std::jthread metrics_thread;
+            // Stops and joins the metrics thread, also while unwinding, before the
+            // captured state is destroyed. Declared last for the same reason.
+            struct MetricsThread
+            {
+                std::mutex& mutex;
+                std::condition_variable& condition;
+                bool& stop;
+                std::thread thread;
+
+                void finish()
+                {
+                    if (!thread.joinable())
+                        return;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        stop = true;
+                    }
+                    condition.notify_all();
+                    thread.join();
+                }
+
+                ~MetricsThread()
+                {
+                    finish();
+                }
+            } metrics_thread{metrics_mutex, metrics_condition, metrics_stop, {}};
             if (request.metrics_interval_ms != 0)
             {
-                metrics_thread = std::jthread([&](std::stop_token stop) {
+                metrics_thread.thread = std::thread([&] {
                     try
                     {
                         std::unique_lock<std::mutex> lock(metrics_mutex);
-                        while (!stop.stop_requested())
+                        while (!metrics_stop)
                         {
-                            metrics_condition.wait_for(lock, stop, std::chrono::milliseconds(request.metrics_interval_ms), [] { return false; });
-                            if (stop.stop_requested())
+                            metrics_condition.wait_for(lock, std::chrono::milliseconds(request.metrics_interval_ms), [&] { return metrics_stop; });
+                            if (metrics_stop)
                                 break;
                             lock.unlock();
                             emit_runtime_metrics(request, session, started);
@@ -954,11 +978,7 @@ private:
 
                                                    return !cancel_requested.load();
                                                });
-            if (metrics_thread.joinable())
-            {
-                metrics_thread.request_stop();
-                metrics_thread.join();
-            }
+            metrics_thread.finish();
             if (metrics_error)
                 std::rethrow_exception(metrics_error);
             if (!generated)
