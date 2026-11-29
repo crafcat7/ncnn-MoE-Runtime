@@ -263,6 +263,7 @@ static uint64_t detect_cpu_isa_flags() noexcept
             const bool avx512_state = (xstate & avx512_state_mask) == avx512_state_mask;
             const bool avx512 = avx512_state
                                 && (ebx & (UINT32_C(1) << NCNN_MOE_CPUID_7_EBX_AVX512F_BIT)) != 0
+                                && (ebx & (UINT32_C(1) << NCNN_MOE_CPUID_7_EBX_AVX512DQ_BIT)) != 0
                                 && (ebx & (UINT32_C(1) << NCNN_MOE_CPUID_7_EBX_AVX512BW_BIT)) != 0
                                 && (ebx & (UINT32_C(1) << NCNN_MOE_CPUID_7_EBX_AVX512VL_BIT)) != 0;
             if (avx512)
