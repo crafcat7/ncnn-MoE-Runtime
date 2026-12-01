@@ -531,7 +531,7 @@ static void test_qnk_rows8_equivalence()
 {
     // Compare the 8-row kernel against the 4-row kernel with the same q8
     // activations; this isolates row-tiling from quantization noise.
-    const CpuKernelOps& ops = cpu_ops();
+    const CpuMicroOps& ops = cpu_micro_ops();
     if (!cpu_backend_caps().qnk_q8_supported
         || ops.qnk_prefill_q8 == nullptr
         || ops.qnk_prefill_q8_rows8 == nullptr)

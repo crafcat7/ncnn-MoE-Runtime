@@ -1,6 +1,6 @@
 #include "models/modeladapter_qwen3.h"
-#include "backends/ncnn/net/segment.h"
-#include "backends/ncnn/vulkan.h"
+#include "backends/vulkan/net/segment.h"
+#include "backends/vulkan/vulkan.h"
 #include "graph/compiler.h"
 #include "engine/executor.h"
 #include "engine/sessionstate.h"
@@ -460,6 +460,43 @@ static void test_gpu_fixture(const std::filesystem::path& root, uint32_t device_
     check(!compiled.expert_backend, "resident dense model allocated a routed Expert cache");
     for (const auto& layer : compiled.net.layer_plans)
         check(!layer.dense_ffn.use_gpu_cache, "dense FFN remained in the evictable Expert cache");
+
+    auto check_gpu_mode = [&](HybridMode requested, bool check_decode, const char* label) {
+        Option mode_opt = opt;
+        mode_opt.hybrid_mode = requested;
+        auto loaded = runtime.load_model(root, mode_opt);
+        check(static_cast<bool>(loaded), loaded ? "" : loaded.error().message);
+        check(loaded.value()->hybrid_mode() == HybridMode::GpuOnly,
+              std::string(label) + " load did not converge to HybridMode::GpuOnly");
+        for (const auto& node : model_compiled(*loaded.value()).net.layers)
+        {
+            if (node.kind == LayerKind::Attention || node.kind == LayerKind::DenseFfn
+                || node.kind == LayerKind::ExpertGroup || node.kind == LayerKind::SharedExpertGroup
+                || node.kind == LayerKind::LmHead)
+            {
+                check(node.backend == ExecutionBackend::Vulkan
+                          && node.backend_mask == ExecutionBackendVulkan,
+                      std::string(label) + " node was not locked to Vulkan");
+            }
+        }
+        auto session = runtime.create_session(loaded.value());
+        check(static_cast<bool>(session), session ? "" : session.error().message);
+        std::vector<int32_t> prompt = {1, 2, 4, 3, 5};
+        auto prefill = session.value()->prefill(prompt);
+        check(static_cast<bool>(prefill), prefill ? "" : prefill.error().message);
+        check_logits(prefill.value().logits, reference_logits(tensors, prompt, true).back(),
+                     std::string(label) + " prefill");
+        if (check_decode)
+        {
+            auto decoded = session.value()->decode(6);
+            check(static_cast<bool>(decoded), decoded ? "" : decoded.error().message);
+            prompt.push_back(6);
+            check_logits(decoded.value().logits, reference_logits(tensors, prompt, true).back(),
+                         std::string(label) + " decode");
+        }
+    };
+    check_gpu_mode(HybridMode::GpuOnly, true, "GPU-only Qwen3");
+    check_gpu_mode(HybridMode::Auto, false, "Auto Qwen3");
     const auto before = get_vulkan_statistics(compiled.vulkan_runtime);
     check_execution(compiled, tensors, true);
     const auto after = get_vulkan_statistics(compiled.vulkan_runtime);

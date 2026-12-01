@@ -5,6 +5,7 @@
 #include "graph/compiledoperator.h"
 #include "ops.h"
 #include "statecache.h"
+#include "vector.h"
 #include "ncnn/moe/modeldescriptor.h"
 #include "ncnn/moe/option.h"
 #include "storage/weightstore.h"
@@ -39,15 +40,7 @@ static void forward_grouped_rms_norm(const ActivationBuffer& input, const Tensor
         for (uint32_t group = 0; group < group_count; ++group)
         {
             const size_t offset = static_cast<size_t>(group) * group_size;
-            float mean_square = 0.0f;
-            for (uint32_t column = 0; column < group_size; ++column)
-                mean_square += source[offset + column] * source[offset + column];
-            const float scale = 1.0f / std::sqrt(mean_square / static_cast<float>(group_size) + epsilon);
-            for (uint32_t column = 0; column < group_size; ++column)
-            {
-                destination[offset + column] = source[offset + column] * scale
-                                               * (bfloat16_to_float(norm[offset + column]) + weight_offset);
-            }
+            bfloat16_rms_norm(destination + offset, source + offset, norm.data() + offset, epsilon, weight_offset, group_size);
         }
     }
 }

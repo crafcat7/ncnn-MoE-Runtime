@@ -2,6 +2,7 @@
 #define NCNN_MOE_GRAPH_H
 
 #include "ncnn/moe/result.h"
+#include "executionbackend.h"
 #include "layerplan.h"
 #include "ncnn/moe/types.h"
 
@@ -21,12 +22,6 @@ using BlobId = uint32_t;
 inline constexpr LayerId invalid_layer_id = std::numeric_limits<LayerId>::max();
 inline constexpr BlobId invalid_blob_id = std::numeric_limits<BlobId>::max();
 inline constexpr uint32_t invalid_plan_index = std::numeric_limits<uint32_t>::max();
-
-enum class ExecutionBackend
-{
-    Cpu,
-    Vulkan
-};
 
 enum class LayerKind
 {

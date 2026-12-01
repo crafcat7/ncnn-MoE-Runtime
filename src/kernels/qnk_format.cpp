@@ -656,7 +656,7 @@ void qnk_dequantize_block(DType dtype, const uint8_t* block, float* output) noex
     if (qnk_block_size(dtype) == 32
         && (cpu_backend_caps().active_isa_flags & (CpuIsaX86Avx2Fma | CpuIsaX86Avx512)) != 0)
     {
-        cpu_ops().qnk_dequantize_block_32(dtype, block, output);
+        cpu_micro_ops().qnk_dequantize_block_32(dtype, block, output);
         return;
     }
     if (dtype == DType::Q6K)
@@ -681,7 +681,7 @@ float qnk_dot_block(DType dtype, const uint8_t* block, const float* input) noexc
         return float_dot(decoded.data(), input, static_cast<uint32_t>(decoded.size()));
     }
     const CpuBackendCaps& caps = cpu_backend_caps();
-    const CpuKernelOps& ops = cpu_ops();
+    const CpuMicroOps& ops = cpu_micro_ops();
     const bool has_x86_simd = (caps.active_isa_flags & (CpuIsaX86Avx2Fma | CpuIsaX86Avx512)) != 0;
     const bool has_arm_neon = (caps.active_isa_flags & CpuIsaArmNeon) != 0;
     if (qnk_block_size(dtype) == 32)
@@ -709,7 +709,7 @@ void qnk_q8k_quantize(const float* source, uint8_t* output, uint32_t columns) no
 {
     if (!source || !output || columns == 0 || columns % qnk_block_elements != 0)
         return;
-    cpu_ops().qnk_q8k_quantize(source, output, columns);
+    cpu_micro_ops().qnk_q8k_quantize(source, output, columns);
 }
 
 } // namespace moe

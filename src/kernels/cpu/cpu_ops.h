@@ -1,19 +1,18 @@
 #ifndef NCNN_MOE_KERNELS_CPU_OPS_H
 #define NCNN_MOE_KERNELS_CPU_OPS_H
 
+// Macro operators live in cpu_macro_ops.h and cpu/ncnn/ncnn_macro.h.
+#include "kernels/cpu/cpu_macro_ops.h"
 #include "kernels/cpu/cpu_caps.h"
 #include "ncnn/moe/types.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 namespace ncnn {
 namespace moe {
 
-struct QnKPack;
-
-struct CpuKernelOps
+struct CpuMicroOps
 {
     float (*float_dot)(const float* left, const float* right, uint32_t count) noexcept = nullptr;
     size_t (*float_argmax)(const float* values, size_t count) noexcept = nullptr;
@@ -87,6 +86,18 @@ struct CpuKernelOps
                            float epsilon,
                            float weight_offset,
                            uint32_t count) noexcept = nullptr;
+    void (*float_layer_norm)(float* output,
+                             const float* input,
+                             const float* weight,
+                             const float* bias,
+                             float epsilon,
+                             uint32_t count) noexcept = nullptr;
+    void (*bfloat16_layer_norm)(float* output,
+                                const float* input,
+                                const uint16_t* weight,
+                                const uint16_t* bias,
+                                float epsilon,
+                                uint32_t count) noexcept = nullptr;
     void (*bfloat16_rms_norm)(float* output,
                               const float* input,
                               const uint16_t* weight,
@@ -198,22 +209,6 @@ struct CpuKernelOps
                     const float* weights1,
                     uint32_t count1,
                     uint32_t columns) noexcept = nullptr;
-    void (*bfloat16_single_token_linear)(const uint16_t* weights,
-                                         const float* input,
-                                         uint32_t output_columns,
-                                         uint32_t input_columns,
-                                         float* output,
-                                         int thread_count) noexcept = nullptr;
-    void (*bfloat16_batched_linear)(const uint16_t* weights,
-                                    const float* input,
-                                    size_t input_stride,
-                                    size_t token_count,
-                                    uint32_t output_columns,
-                                    uint32_t input_columns,
-                                    float* output,
-                                    size_t output_stride,
-                                    int thread_count,
-                                    std::vector<uint16_t>& packed_input) = nullptr;
 
     // Float8 kernels
     float (*float8_e4m3_block_dot)(const uint8_t* weights,
@@ -242,17 +237,6 @@ struct CpuKernelOps
                                                 uint32_t block_size,
                                                 uint32_t row_count,
                                                 float* output) noexcept = nullptr;
-    void (*bfloat16_float8_e4m3_block_dot_rows_batch)(const uint8_t* weights,
-                                                      uint32_t weight_row_stride,
-                                                      const float* scales,
-                                                      const float* input,
-                                                      size_t input_stride,
-                                                      uint32_t count,
-                                                      uint32_t block_size,
-                                                      uint32_t row_count,
-                                                      size_t output_stride,
-                                                      size_t token_count,
-                                                      float* output) noexcept = nullptr;
     void (*quantize_float8_e4m3)(const float* source,
                                  float* values,
                                  uint32_t count,
@@ -271,39 +255,6 @@ struct CpuKernelOps
                        const uint8_t* scales,
                        uint32_t block_count,
                        const float* input) noexcept = nullptr;
-    void (*mxfp4_gemm_row)(const uint8_t* packed,
-                           const uint8_t* scales,
-                           uint32_t block_count,
-                           const float* input,
-                           size_t input_stride,
-                           size_t token_count,
-                           float* output,
-                           size_t output_stride) noexcept = nullptr;
-    void (*mxfp4_matmul_rows2)(const uint8_t* first_packed,
-                               const uint8_t* first_scales,
-                               const uint8_t* second_packed,
-                               const uint8_t* second_scales,
-                               uint32_t block_count,
-                               const float* input,
-                               size_t input_stride,
-                               size_t token_count,
-                               float* first_output,
-                               size_t first_output_stride,
-                               float* second_output,
-                               size_t second_output_stride) noexcept = nullptr;
-    void (*mxfp4_matmul_row_pairs)(const uint8_t* packed,
-                                   const uint8_t* scales,
-                                   uint32_t block_count,
-                                   uint32_t row_pair_count,
-                                   const float* input,
-                                   size_t input_stride,
-                                   size_t token_count,
-                                   float* first_output,
-                                   size_t first_pair_stride,
-                                   size_t first_token_stride,
-                                   float* second_output,
-                                   size_t second_pair_stride,
-                                   size_t second_token_stride) noexcept = nullptr;
     float (*mxfp4_q8_dot)(const uint8_t* packed,
                           const uint8_t* scales,
                           uint32_t block_count,
@@ -313,56 +264,6 @@ struct CpuKernelOps
                               int8_t* values,
                               float* scales,
                               uint32_t columns) noexcept = nullptr;
-    void (*mxfp4_q8_gemm_row)(const uint8_t* packed,
-                              const uint8_t* scales,
-                              uint32_t block_count,
-                              const int8_t* input,
-                              size_t input_stride,
-                              const float* input_scales,
-                              size_t scale_stride,
-                              size_t token_count,
-                              float* output,
-                              size_t output_stride) noexcept = nullptr;
-    void (*mxfp4_q8_matmul_rows2)(const uint8_t* first_packed,
-                                  const uint8_t* first_scales,
-                                  const uint8_t* second_packed,
-                                  const uint8_t* second_scales,
-                                  uint32_t block_count,
-                                  const int8_t* input,
-                                  size_t input_stride,
-                                  const float* input_scales,
-                                  size_t scale_stride,
-                                  size_t token_count,
-                                  float* first_output,
-                                  size_t first_output_stride,
-                                  float* second_output,
-                                  size_t second_output_stride) noexcept = nullptr;
-    void (*mxfp4_q8_matmul_row_pairs)(const uint8_t* packed,
-                                      const uint8_t* scales,
-                                      uint32_t block_count,
-                                      uint32_t row_pair_count,
-                                      const int8_t* input,
-                                      size_t input_stride,
-                                      const float* input_scales,
-                                      size_t scale_stride,
-                                      size_t token_count,
-                                      float* first_output,
-                                      size_t first_pair_stride,
-                                      size_t first_token_stride,
-                                      float* second_output,
-                                      size_t second_pair_stride,
-                                      size_t second_token_stride) noexcept = nullptr;
-    void (*mxfp4_q8_packed_gemm)(const uint8_t* packed,
-                                 uint32_t row_count,
-                                 uint32_t block_count,
-                                 uint32_t tile_rows,
-                                 const int8_t* input,
-                                 size_t input_stride,
-                                 const float* input_scales,
-                                 size_t scale_stride,
-                                 size_t token_count,
-                                 float* output,
-                                 size_t output_stride) noexcept = nullptr;
 
     // QnK kernels
     void (*qnk_dequantize_block_32)(DType dtype, const uint8_t* block, float* output) noexcept = nullptr;
@@ -372,12 +273,6 @@ struct CpuKernelOps
                          size_t block_stride,
                          uint32_t block_count,
                          const float* input) noexcept = nullptr;
-    void (*qnk_gemm)(const QnKPack& weights,
-                     const float* input,
-                     size_t input_stride,
-                     size_t token_count,
-                     float* output,
-                     size_t output_stride) noexcept = nullptr;
     void (*qnk_q8k_quantize)(const float* source, uint8_t* output, uint32_t columns) noexcept = nullptr;
     void (*qnk_q8_quant)(const float* source,
                          int8_t* values,
@@ -396,74 +291,13 @@ struct CpuKernelOps
                                uint32_t columns,
                                int8_t* pack,
                                float* scales) noexcept = nullptr;
-    void (*qnk_prefill_q8_0)(const uint8_t* weights,
-                             size_t rows,
-                             uint32_t columns,
-                             const int8_t* codes,
-                             const float* scales,
-                             size_t token_count,
-                             float* output,
-                             size_t output_stride) noexcept = nullptr;
-    void (*qnk_prefill_q8_0_rows8)(const uint8_t* weights,
-                                   size_t rows,
-                                   uint32_t columns,
-                                   const int8_t* codes,
-                                   const float* scales,
-                                   size_t token_count,
-                                   float* output,
-                                   size_t output_stride) noexcept = nullptr;
-    void (*qnk_prefill_q8)(DType dtype,
-                           const uint8_t* weights,
-                           size_t rows,
-                           uint32_t columns,
-                           const int8_t* codes,
-                           const float* scales,
-                           const int32_t* sums,
-                           size_t token_count,
-                           float* output,
-                           size_t output_stride) noexcept = nullptr;
-    void (*qnk_prefill_q8_rows8)(DType dtype,
-                                 const uint8_t* weights,
-                                 size_t rows,
-                                 uint32_t columns,
-                                 const int8_t* codes,
-                                 const float* scales,
-                                 const int32_t* sums,
-                                 size_t token_count,
-                                 float* output,
-                                 size_t output_stride) noexcept = nullptr;
-    void (*qnk_prefill_q8_0_gemm4)(const uint8_t* weight_pack,
-                                   size_t rows,
-                                   uint32_t columns,
-                                   const uint8_t* activation_pack,
-                                   const float* activation_scales,
-                                   size_t token_count,
-                                   float* output,
-                                   size_t output_stride) noexcept = nullptr;
-    void (*qnk_prefill_q8_0_gemm8)(const uint8_t* weight_pack,
-                                   size_t rows,
-                                   uint32_t columns,
-                                   const uint8_t* activation_pack,
-                                   const float* activation_scales,
-                                   size_t token_count,
-                                   float* output,
-                                   size_t output_stride) noexcept = nullptr;
-    void (*qnk_prefill_q8_0_gemm16)(const uint8_t* weight_pack,
-                                    size_t rows,
-                                    uint32_t columns,
-                                    const uint8_t* activation_pack,
-                                    const float* activation_scales,
-                                    size_t token_count,
-                                    float* output,
-                                    size_t output_stride) noexcept = nullptr;
 };
 
-[[nodiscard]] const CpuKernelOps& cpu_ops() noexcept;
+[[nodiscard]] const CpuMicroOps& cpu_micro_ops() noexcept;
 
-void register_scalar_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept;
-void register_x86_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enabled_isa) noexcept;
-void register_arm_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enabled_isa) noexcept;
-void register_ncnn_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enabled_isa) noexcept;
+void register_scalar_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept;
+void register_x86_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t enabled_isa) noexcept;
+void register_arm_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t enabled_isa) noexcept;
 
 } // namespace moe
 } // namespace ncnn

@@ -57,6 +57,10 @@ foreach(SOURCE_FILE IN LISTS NCNN_MOE_STYLE_FILES)
                AND INCLUDE_DIRECTIVE MATCHES "[<\"]((\\.\\./)*(src/)?(backends|models|graph)/[^>\"]+)[>\"]")
             string(APPEND NCNN_MOE_STYLE_ERRORS
                 "${RELATIVE_FILE}: CPU kernel implementations must not include backend, model, or graph internals\n")
+        elseif(RELATIVE_FILE MATCHES "^src/(engine|graph)/"
+               AND INCLUDE_DIRECTIVE MATCHES "<(allocator|cpu|layer|layer_type|mat|net|option|platform)\\.h>")
+            string(APPEND NCNN_MOE_STYLE_ERRORS
+                "${RELATIVE_FILE}: engine and graph files must not include ncnn headers directly\n")
         endif()
     endforeach()
 

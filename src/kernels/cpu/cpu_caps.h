@@ -20,6 +20,9 @@ struct CpuBackendCaps
     uint64_t detected_isa_flags = 0;
     uint64_t active_isa_flags = 0;
     const char* arch_name = "scalar";
+    const char* ncnn_arch = "unknown";
+    const char* ncnn_version = "";
+    bool ncnn_macro_active = false;
     bool has_simd_exp = false;
     bool has_f16_vector = false;
     bool bf16_fast_dp = false;

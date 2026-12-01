@@ -247,7 +247,7 @@ static void scalar_mxfp4_q8_gemm_row(const uint8_t* packed,
                                      float* output,
                                      size_t output_stride) noexcept
 {
-    const auto dot_fn = cpu_ops().mxfp4_q8_dot;
+    const auto dot_fn = cpu_micro_ops().mxfp4_q8_dot;
     for (size_t token = 0; token < token_count; ++token)
         output[token * output_stride] = dot_fn(packed, scales, block_count, input + token * input_stride, input_scales + token * scale_stride);
 }
@@ -267,7 +267,7 @@ static void scalar_mxfp4_q8_matmul_rows2(const uint8_t* first_packed,
                                          float* second_output,
                                          size_t second_output_stride) noexcept
 {
-    const auto dot_fn = cpu_ops().mxfp4_q8_dot;
+    const auto dot_fn = cpu_micro_ops().mxfp4_q8_dot;
     for (size_t token = 0; token < token_count; ++token)
     {
         const int8_t* input_row = input + token * input_stride;
@@ -294,7 +294,7 @@ static void scalar_mxfp4_q8_matmul_row_pairs(const uint8_t* packed,
                                              size_t second_token_stride) noexcept
 {
     const size_t packed_row_bytes = static_cast<size_t>(block_count) * 16;
-    const auto rows2_fn = cpu_ops().mxfp4_q8_matmul_rows2;
+    const auto rows2_fn = scalar_mxfp4_q8_matmul_rows2;
     for (uint32_t pair = 0; pair < row_pair_count; ++pair)
     {
         const size_t first_row = static_cast<size_t>(pair) * 2;
@@ -422,23 +422,27 @@ void scalar_mxfp4_q8_packed_gemm(const uint8_t* packed,
 
 NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(scalar_matmul_row_pairs, scalar_matmul_rows2)
 
-void register_scalar_mxfp4_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept
+void register_scalar_mxfp4_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept
 {
     ops.unpack_gguf_mxfp4_rows = unpack_gguf_mxfp4_rows_baseline;
     ops.mxfp4_dot = scalar_dot;
-    ops.mxfp4_gemm_row = scalar_gemm_row;
-    ops.mxfp4_matmul_rows2 = scalar_matmul_rows2;
-    ops.mxfp4_matmul_row_pairs = scalar_matmul_row_pairs;
     ops.mxfp4_q8_dot = scalar_mxfp4_q8_dot;
     ops.mxfp4_q8_quantize = scalar_mxfp4_q8_quantize;
-    ops.mxfp4_q8_gemm_row = scalar_mxfp4_q8_gemm_row;
-    ops.mxfp4_q8_matmul_rows2 = scalar_mxfp4_q8_matmul_rows2;
-    ops.mxfp4_q8_matmul_row_pairs = scalar_mxfp4_q8_matmul_row_pairs;
-    ops.mxfp4_q8_packed_gemm = scalar_mxfp4_q8_packed_gemm;
     caps.mxfp4_kind = MxFp4KernelKind::Scalar;
     caps.mxfp4_name = "scalar";
     caps.mxfp4_decode_pair_group = 1;
     caps.mxfp4_q8_ready = false;
+}
+
+void register_scalar_mxfp4_macro_ops(CpuMacroOps& macro_ops) noexcept
+{
+    macro_ops.mxfp4_gemm_row = scalar_gemm_row;
+    macro_ops.mxfp4_matmul_rows2 = scalar_matmul_rows2;
+    macro_ops.mxfp4_matmul_row_pairs = scalar_matmul_row_pairs;
+    macro_ops.mxfp4_q8_gemm_row = scalar_mxfp4_q8_gemm_row;
+    macro_ops.mxfp4_q8_matmul_rows2 = scalar_mxfp4_q8_matmul_rows2;
+    macro_ops.mxfp4_q8_matmul_row_pairs = scalar_mxfp4_q8_matmul_row_pairs;
+    macro_ops.mxfp4_q8_packed_gemm = scalar_mxfp4_q8_packed_gemm;
 }
 
 } // namespace moe

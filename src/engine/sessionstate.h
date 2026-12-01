@@ -1,11 +1,11 @@
 #ifndef NCNN_MOE_SESSIONSTATE_H
 #define NCNN_MOE_SESSIONSTATE_H
 
-#include "backends/ncnn/layer/gateddeltanet_vulkan.h"
-#include "backends/ncnn/net/latent_layer.h"
-#include "backends/ncnn/layer/moecombine_vulkan.h"
-#include "backends/ncnn/net/residual_layer.h"
-#include "backends/ncnn/net/segment.h"
+#include "backends/vulkan/layer/gateddeltanet_vulkan.h"
+#include "backends/vulkan/net/latent_layer.h"
+#include "backends/vulkan/layer/moecombine_vulkan.h"
+#include "backends/vulkan/net/residual_layer.h"
+#include "backends/vulkan/net/segment.h"
 #include "kernels/attention.h"
 #include "kernels/gateddeltanet.h"
 #include "kernels/hyperconnection.h"

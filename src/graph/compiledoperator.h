@@ -2,6 +2,7 @@
 #define NCNN_MOE_COMPILEDOPERATOR_H
 
 #include "layerplan.h"
+#include "kernels/cpu/cpu_macro_ops.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -24,35 +25,6 @@ class LayerHead_vulkan;
 class GatedDeltaNet_vulkan;
 class QsaAttention_vulkan;
 class GatedResidualLayer_vulkan;
-struct Mxfp4Q8PackedMatrix;
-struct QnKPack;
-
-// Execution products are owned by the resident model or an Expert-cache
-// Entry; TensorData contains only weight storage.
-enum class WeightResidencyPolicy : uint8_t
-{
-    HostOnly,
-    DeviceOnly,
-    HybridDual
-};
-
-struct CpuOperatorArtifacts
-{
-    mutable std::shared_ptr<const Mxfp4Q8PackedMatrix> mxfp4_q8_packed;
-    mutable std::shared_ptr<const QnKPack> qnk_packed;
-    WeightResidencyPolicy residency = WeightResidencyPolicy::HostOnly;
-
-    [[nodiscard]] bool allows_cpu_pack() const noexcept
-    {
-        return residency != WeightResidencyPolicy::DeviceOnly;
-    }
-
-    void release_host_packs() const noexcept
-    {
-        mxfp4_q8_packed.reset();
-        qnk_packed.reset();
-    }
-};
 
 struct CompiledOperator
 {
@@ -95,6 +67,17 @@ public:
     [[nodiscard]] size_t size() const noexcept
     {
         return entries.size();
+    }
+
+    [[nodiscard]] uint64_t cpu_packed_bytes() const noexcept
+    {
+        uint64_t total = 0;
+        for (const CompiledOperator& entry : entries)
+        {
+            if (entry.cpu.packed)
+                total += entry.cpu.packed->bytes();
+        }
+        return total;
     }
 
     [[nodiscard]] const CompiledOperator& at(CompiledOperatorHandle handle) const noexcept

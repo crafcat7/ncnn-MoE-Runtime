@@ -82,7 +82,8 @@ static void qnk_gemm(const uint8_t* raw,
                      const uint8_t* raw2_override = nullptr) noexcept
 {
     assert(!q8 || token_count == 1);
-    const CpuKernelOps& ops = cpu_ops();
+    const CpuMicroOps& micro_ops = cpu_micro_ops();
+    const CpuMacroOps& ops = cpu_macro_ops();
     const CpuBackendCaps& caps = cpu_backend_caps();
     const uint32_t block_size = qnk_block_size(dtype);
     const uint32_t block_count = columns / block_size;
@@ -125,11 +126,11 @@ static void qnk_gemm(const uint8_t* raw,
             const uint8_t* first = qnk_row0(data, pack, row, block_count, block_bytes, encoded_stride);
             for (size_t token = 0; token < token_count; ++token)
             {
-                result[token * stride + row] = ops.qnk_dot_row(dtype,
-                                                               first,
-                                                               encoded_stride,
-                                                               block_count,
-                                                               input + token * input_stride);
+                result[token * stride + row] = micro_ops.qnk_dot_row(dtype,
+                                                                     first,
+                                                                     encoded_stride,
+                                                                     block_count,
+                                                                     input + token * input_stride);
             }
             return;
         }
@@ -152,8 +153,8 @@ static void qnk_gemm(const uint8_t* raw,
     const auto row_q8 = [&](const uint8_t* data, const QnKPack* pack, float* result, size_t row) {
         size_t encoded_stride = 0;
         const uint8_t* first = qnk_row0(data, pack, row, block_count, block_bytes, encoded_stride);
-        result[row] = ops.qnk_q8_row(dtype, first, encoded_stride, block_count,
-                                     q8->codes, q8->scales, q8->sums);
+        result[row] = micro_ops.qnk_q8_row(dtype, first, encoded_stride, block_count,
+                                           q8->codes, q8->scales, q8->sums);
     };
 
     if (token_count == 1)
@@ -593,7 +594,8 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
     };
 
     const CpuBackendCaps& caps = cpu_backend_caps();
-    const CpuKernelOps& ops = cpu_ops();
+    const CpuMicroOps& micro_ops = cpu_micro_ops();
+    const CpuMacroOps& ops = cpu_macro_ops();
 
     if (matrix_count == 1)
     {
@@ -638,7 +640,7 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
         {
             if (matrix.dtype == DType::Q8_0 && rows % 4 == 0 && input.rows() % 4 == 0
                 && caps.qnk_i8mm_supported
-                && ops.qnk_q8_quant_pack4 != nullptr
+                && micro_ops.qnk_q8_quant_pack4 != nullptr
                 && ops.qnk_prefill_q8_0_gemm8 != nullptr
                 && ops.qnk_prefill_q8_0_gemm4 != nullptr)
             {
@@ -648,8 +650,8 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
                     Q8PackScratch& scratch = q8_pack_scratch;
                     scratch.pack.resize(input.rows() * static_cast<std::size_t>(columns));
                     scratch.scales.resize(input.rows() * static_cast<std::size_t>(columns / 32));
-                    ops.qnk_q8_quant_pack4(input.row(0), input.rows(), columns,
-                                           scratch.pack.data(), scratch.scales.data());
+                    micro_ops.qnk_q8_quant_pack4(input.row(0), input.rows(), columns,
+                                                 scratch.pack.data(), scratch.scales.data());
                     const std::vector<int8_t>& activation_pack = scratch.pack;
                     const std::vector<float>& activation_scales = scratch.scales;
                     if (input.rows() % 8 == 0)
@@ -811,7 +813,7 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
     {
         if (matrix0.dtype == DType::Q8_0 && rows0 % 4 == 0 && rows1 % 4 == 0
             && input.rows() % 4 == 0 && caps.qnk_i8mm_supported
-            && ops.qnk_q8_quant_pack4 != nullptr
+            && micro_ops.qnk_q8_quant_pack4 != nullptr
             && ops.qnk_prefill_q8_0_gemm16 != nullptr
             && ops.qnk_prefill_q8_0_gemm8 != nullptr
             && ops.qnk_prefill_q8_0_gemm4 != nullptr)
@@ -823,8 +825,8 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
                 Q8PackScratch& scratch = q8_pack_scratch;
                 scratch.pack.resize(input.rows() * static_cast<std::size_t>(columns));
                 scratch.scales.resize(input.rows() * static_cast<std::size_t>(columns / 32));
-                ops.qnk_q8_quant_pack4(input.row(0), input.rows(), columns,
-                                       scratch.pack.data(), scratch.scales.data());
+                micro_ops.qnk_q8_quant_pack4(input.row(0), input.rows(), columns,
+                                             scratch.pack.data(), scratch.scales.data());
                 const std::vector<int8_t>& activation_pack = scratch.pack;
                 const std::vector<float>& activation_scales = scratch.scales;
                 if (input.rows() % 16 == 0)
@@ -970,7 +972,7 @@ void qnk_quantize_input(const ActivationBuffer& input, QnkQ8Input& quantized) no
         int8_t* codes = quantized.codes.data();
         float* scales = quantized.scales.data();
         int32_t* sums = quantized.sums.data();
-        const CpuKernelOps& ops = cpu_ops();
+        const CpuMicroOps& micro_ops = cpu_micro_ops();
 #if defined(_OPENMP)
         const int team_size = omp_in_parallel() != 0
                                   ? 1
@@ -985,7 +987,7 @@ void qnk_quantize_input(const ActivationBuffer& input, QnkQ8Input& quantized) no
             int8_t* token_codes = codes + token * static_cast<std::size_t>(input.columns());
             float* token_scales = scales + token * static_cast<std::size_t>(block_count);
             int32_t* token_sums = sums + token * static_cast<std::size_t>(block_count);
-            ops.qnk_q8_quant(input.row(token), token_codes, token_scales, token_sums, input.columns());
+            micro_ops.qnk_q8_quant(input.row(token), token_codes, token_scales, token_sums, input.columns());
         }
         quantized.source = input.row(0);
         quantized.rows = input.rows();

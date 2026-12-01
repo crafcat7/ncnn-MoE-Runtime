@@ -58,8 +58,7 @@ python tools/ncnn_moe.py chat --model PATH/TO/MODEL
 Common options:
 
 ```text
---cpu / --hybrid
---backend auto|cpu|hybrid
+--backend auto|cpu|hybrid|gpu
 --host-memory-mb N
 --expert-memory auto|eager|on-demand
 --expert-cache-mb N
@@ -70,7 +69,7 @@ Common options:
 ### Worker JSONL
 
 ```bash
-build-ncnn/Release/ncnn_moe_worker.exe PATH/TO/MODEL --hybrid
+build-ncnn/Release/ncnn_moe_worker.exe PATH/TO/MODEL
 ```
 
 Then send one JSON object per line:
@@ -140,7 +139,6 @@ Useful options:
 | Option | Meaning |
 | --- | --- |
 | `NCNN_MOE_USE_VULKAN` | Enable Vulkan |
-| `NCNN_MOE_USE_NCNN` | Use ncnn CPU operators |
 | `NCNN_MOE_ENABLE_OPENMP` | Enable OpenMP |
 | `NCNN_MOE_ENABLE_X86_SIMD` | Build AVX2/AVX512 kernels |
 | `NCNN_MOE_ENABLE_ARM_SVE2` | Build ARM SVE2 MXFP4 kernels |
@@ -155,6 +153,12 @@ Tests:
 cmake -S . -B build-test -DNCNN_MOE_BUILD_TESTS=ON
 cmake --build build-test --config Release --parallel
 ctest --test-dir build-test -C Release --output-on-failure
+
+# Run a single suite or case (ncnn-style granular testing):
+ctest --test-dir build-test -C Release -R ncnn_moe_cpu_kernels --output-on-failure
+build-test/Release/ncnn_moe_tests.exe --list
+build-test/Release/ncnn_moe_tests.exe --suite cpu_kernels
+build-test/Release/ncnn_moe_tests.exe --case norm_kernels
 ```
 
 Python CLI tests:

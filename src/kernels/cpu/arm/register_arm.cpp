@@ -7,7 +7,7 @@
 namespace ncnn {
 namespace moe {
 
-void register_arm_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enabled_isa) noexcept
+void register_arm_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t enabled_isa) noexcept
 {
 #if defined(__aarch64__) || defined(_M_ARM64)
     if ((enabled_isa & CpuIsaArmNeon) != 0)
@@ -31,9 +31,6 @@ void register_arm_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enab
         ops.bfloat16_scaled_add = neon_bfloat16_scaled_add;
 
         ops.mxfp4_dot = neon_mxfp4_dot;
-        ops.mxfp4_gemm_row = neon_mxfp4_gemm_row;
-        ops.mxfp4_matmul_rows2 = neon_mxfp4_matmul_rows2;
-        ops.mxfp4_matmul_row_pairs = neon_mxfp4_matmul_row_pairs;
 
         ops.qnk_q8k_quantize = neon_qnk_q8k_quantize;
 
@@ -61,18 +58,11 @@ void register_arm_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enab
             ops.qnk_q8_quant = neon_qnk_q8_quant;
             ops.qnk_q8_row = neon_qnk_q8_row;
             ops.qnk_q8_quant_pack4 = neon_qnk_q8_quant_pack4;
-            ops.qnk_prefill_q8_0 = neon_qnk_prefill_q8_0;
-            ops.qnk_prefill_q8_0_rows8 = neon_qnk_prefill_q8_0_rows8;
-            ops.qnk_prefill_q8 = neon_qnk_prefill_q8;
-            ops.qnk_prefill_q8_rows8 = neon_qnk_prefill_q8_rows8;
             caps.qnk_q8_supported = true;
             caps.active_isa_flags |= CpuIsaArmDotProd;
 
             if ((enabled_isa & CpuIsaArmI8mm) != 0 && neon_qnk_i8mm_supported())
             {
-                ops.qnk_prefill_q8_0_gemm4 = neon_qnk_prefill_q8_0_gemm4;
-                ops.qnk_prefill_q8_0_gemm8 = neon_qnk_prefill_q8_0_gemm8;
-                ops.qnk_prefill_q8_0_gemm16 = neon_qnk_prefill_q8_0_gemm16;
                 caps.qnk_i8mm_supported = true;
                 caps.active_isa_flags |= CpuIsaArmI8mm;
             }
@@ -82,8 +72,8 @@ void register_arm_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enab
         if ((enabled_isa & CpuIsaArmSve2) != 0)
         {
             ops.mxfp4_dot = sve2_mxfp4_dot;
-            ops.mxfp4_matmul_rows2 = sve2_mxfp4_matmul_rows2;
-            ops.mxfp4_matmul_row_pairs = sve2_mxfp4_matmul_row_pairs;
+            // SVE2 row-pair kernels register in the macro table.
+
             caps.mxfp4_kind = MxFp4KernelKind::ArmSve2;
             caps.mxfp4_name = "arm-sve2";
             caps.active_isa_flags |= CpuIsaArmSve2;
@@ -93,6 +83,42 @@ void register_arm_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enab
 #else
     (void)ops;
     (void)caps;
+    (void)enabled_isa;
+#endif
+}
+
+void register_arm_macro_ops(CpuMacroOps& ops, uint64_t enabled_isa) noexcept
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if ((enabled_isa & CpuIsaArmNeon) != 0)
+    {
+        ops.rms_norm = native_rms_norm;
+        ops.mxfp4_gemm_row = neon_mxfp4_gemm_row;
+        ops.mxfp4_matmul_rows2 = neon_mxfp4_matmul_rows2;
+        ops.mxfp4_matmul_row_pairs = neon_mxfp4_matmul_row_pairs;
+    }
+    if ((enabled_isa & CpuIsaArmDotProd) != 0 && neon_qnk_q8_supported())
+    {
+        ops.qnk_prefill_q8_0 = neon_qnk_prefill_q8_0;
+        ops.qnk_prefill_q8_0_rows8 = neon_qnk_prefill_q8_0_rows8;
+        ops.qnk_prefill_q8 = neon_qnk_prefill_q8;
+        ops.qnk_prefill_q8_rows8 = neon_qnk_prefill_q8_rows8;
+        if ((enabled_isa & CpuIsaArmI8mm) != 0 && neon_qnk_i8mm_supported())
+        {
+            ops.qnk_prefill_q8_0_gemm4 = neon_qnk_prefill_q8_0_gemm4;
+            ops.qnk_prefill_q8_0_gemm8 = neon_qnk_prefill_q8_0_gemm8;
+            ops.qnk_prefill_q8_0_gemm16 = neon_qnk_prefill_q8_0_gemm16;
+        }
+    }
+#if defined(NCNN_MOE_ARM_SVE2_KERNEL)
+    if ((enabled_isa & CpuIsaArmSve2) != 0)
+    {
+        ops.mxfp4_matmul_rows2 = sve2_mxfp4_matmul_rows2;
+        ops.mxfp4_matmul_row_pairs = sve2_mxfp4_matmul_row_pairs;
+    }
+#endif
+#else
+    (void)ops;
     (void)enabled_isa;
 #endif
 }

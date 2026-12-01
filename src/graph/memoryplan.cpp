@@ -2,6 +2,7 @@
 
 #include "ncnn/moe/runtime.h"
 
+#include "kernels/cpu/cpu_macro_ops.h"
 #include "kernels/mxfp4.h"
 #include "kernels/qnk.h"
 #include "kernels/int4.h"
@@ -878,6 +879,15 @@ static Result<uint64_t> packed_matrix_storage_size(uint64_t rows,
             return Error{ErrorCode::InvalidModel, std::string(name) + " has invalid Qn_K dimensions"};
         return size;
     }
+    if (dtype == DType::Float32)
+    {
+        if (cpu_macro_ops().f32_linear == nullptr || columns < 64 || rows == 0)
+            return uint64_t{0};
+        auto elements = checked_multiply(rows, columns, name);
+        if (!elements)
+            return elements.error();
+        return checked_multiply(elements.value(), sizeof(float), name);
+    }
     return uint64_t{0};
 }
 
@@ -940,7 +950,7 @@ static Result<uint64_t> gr_release_size(const MoeModelDescriptor& descriptor,
 {
     const uint64_t required_flags = OptimizationVulkanAttention | OptimizationVulkanQnK
                                     | OptimizationVulkanExpertGpuPriority | OptimizationVulkanCommandGraph;
-    if (opt.hybrid_mode != HybridMode::HybridExperts
+    if (!uses_vulkan(opt.hybrid_mode)
         || descriptor.hyper_connection_kind != HyperConnectionKind::GatedResidual
         || descriptor.layers.empty()
         || has_flag(opt.flags, OptionDisableGpuExpertExecution)
@@ -1424,7 +1434,7 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
 
     // Reserve host budget for the idle staging pool, not peak upload memory.
     uint64_t staging_reserve = 0;
-    if (opt.hybrid_mode == HybridMode::HybridExperts
+    if (uses_vulkan(opt.hybrid_mode)
         && !has_flag(opt.flags, OptionDisableGpuExpertExecution))
     {
         const uint64_t device_count = opt.vulkan_device_indices.empty()
@@ -1541,7 +1551,7 @@ Result<void> finalize_model_memory_plan(ModelMemoryPlan& plan, const Option& opt
                                         ? 0
                                         : std::max(2 * gibibyte, plan.physical_memory_size == 0 ? 2 * gibibyte : plan.physical_memory_size / 8);
     uint64_t staging_reserve = 0;
-    if (opt.hybrid_mode == HybridMode::HybridExperts
+    if (uses_vulkan(opt.hybrid_mode)
         && !has_flag(opt.flags, OptionDisableGpuExpertExecution))
     {
         const uint64_t device_count = opt.vulkan_device_indices.empty()

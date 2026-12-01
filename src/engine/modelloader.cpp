@@ -19,9 +19,9 @@
 #include "storage/expertcache_victim.h"
 #include "storage/mappedfile.h"
 #include "graph/memoryplan.h"
-#include "backends/ncnn/vulkan.h"
-#include "backends/ncnn/net/model.h"
-#include "backends/ncnn/expert/backend.h"
+#include "backends/vulkan/vulkan.h"
+#include "backends/vulkan/net/model.h"
+#include "backends/vulkan/expert/backend.h"
 
 #include <algorithm>
 #include <fstream>
@@ -177,8 +177,14 @@ Result<void> ModelLoader::validate_option()
 {
     if (opt.hybrid_mode != HybridMode::CpuOnly
         && opt.hybrid_mode != HybridMode::HybridExperts
+        && opt.hybrid_mode != HybridMode::GpuOnly
         && opt.hybrid_mode != HybridMode::Auto)
         return Error{ErrorCode::InvalidArgument, "invalid HybridMode"};
+    if (opt.hybrid_mode == HybridMode::GpuOnly
+        && has_flag(opt.flags, OptionDisableGpuExpertExecution))
+    {
+        return Error{ErrorCode::InvalidArgument, "GPU-only mode cannot disable Vulkan expert execution"};
+    }
     if (opt.cpu_packed_weight_mode != CpuPackedWeightMode::Disabled
         && opt.cpu_packed_weight_mode != CpuPackedWeightMode::Enabled)
         return Error{ErrorCode::InvalidArgument, "invalid CpuPackedWeightMode"};
@@ -216,8 +222,8 @@ Result<void> ModelLoader::validate_option()
 Result<void> ModelLoader::resolve_gpu_devices()
 {
     const bool support_vulkan = has_flag(info.flags, RuntimeVulkanCpu);
-    if (opt.hybrid_mode == HybridMode::HybridExperts && !support_vulkan)
-        return Error{ErrorCode::UnsupportedModel, "Hybrid Vulkan modes require a Vulkan device and Vulkan-enabled ncnn"};
+    if (uses_vulkan(opt.hybrid_mode) && !support_vulkan)
+        return Error{ErrorCode::UnsupportedModel, "Vulkan modes require a Vulkan device and Vulkan-enabled ncnn"};
 
     if (!opt.vulkan_device_indices.empty())
     {
@@ -245,7 +251,8 @@ Result<void> ModelLoader::resolve_gpu_devices()
     if (!opt.vulkan_device_indices.empty())
         opt.vulkan_device_index = opt.vulkan_device_indices.front();
 
-    if (opt.hybrid_mode == HybridMode::Auto)
+    auto_hybrid_mode = (opt.hybrid_mode == HybridMode::Auto);
+    if (auto_hybrid_mode)
     {
         const bool use_vulkan = support_vulkan && opt.vulkan_device_index != automatic_vulkan_device_index && info.gpu_infos[opt.vulkan_device_index].type != VulkanDeviceType::Cpu;
         opt.hybrid_mode = use_vulkan ? HybridMode::HybridExperts : HybridMode::CpuOnly;
@@ -253,6 +260,8 @@ Result<void> ModelLoader::resolve_gpu_devices()
 
     if (opt.hybrid_mode != HybridMode::CpuOnly)
     {
+        if (opt.hybrid_mode == HybridMode::GpuOnly && opt.vulkan_device_indices.empty())
+            return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires at least one usable Vulkan GPU"};
         for (uint32_t device_index : opt.vulkan_device_indices)
         {
             if (info.gpu_infos[device_index].type == VulkanDeviceType::Cpu)
@@ -395,7 +404,7 @@ Result<void> ModelLoader::plan_memory()
     // The token embedding stays block-quantized: its lookup runs on the host and
     // would only pay twice the bytes. A tied lm_head shares that mapping and is
     // converted through its own entry, so it still reaches the BF16 GEMM.
-    if (opt.hybrid_mode == HybridMode::HybridExperts && has_flag(info.flags, RuntimeVulkan))
+    if (uses_vulkan(opt.hybrid_mode) && has_flag(info.flags, RuntimeVulkan))
     {
         for (auto& item : *native_weights)
         {
@@ -452,7 +461,7 @@ Result<void> ModelLoader::plan_memory()
         return item.first.find(".experts.") != std::string::npos
                && (item.second.dtype == DType::Int4 || is_qnk_dtype(item.second.dtype));
     });
-    const bool use_vulkan_compute = opt.hybrid_mode == HybridMode::HybridExperts;
+    const bool use_vulkan_compute = uses_vulkan(opt.hybrid_mode);
     const bool use_vulkan_dense_host_release = use_vulkan_compute && has_flag(info.flags, RuntimeVulkan);
 
     const uint64_t available_size = available_memory_size();
@@ -593,7 +602,7 @@ Result<void> ModelLoader::compile_model()
     // any host/device Expert cache is constructed.
     model.opt.flags = opt.flags;
     model.opt.expert_io_mode = opt.expert_io_mode;
-    const bool use_vulkan_compute = opt.hybrid_mode == HybridMode::HybridExperts;
+    const bool use_vulkan_compute = uses_vulkan(opt.hybrid_mode);
     auto weights = native_weights ? Result<WeightMapping>(std::move(*native_weights)) : adapter->map_weights(package, descriptor);
     native_weights.reset();
     if (!weights)
@@ -702,7 +711,7 @@ Result<void> ModelLoader::resolve_gpu_cache_sizes(std::vector<uint64_t>& gpu_cac
     std::vector<GpuInfo> live_gpu_infos;
 
 #if defined(NCNN_MOE_WITH_VULKAN) && NCNN_MOE_WITH_VULKAN
-    if (model.opt.hybrid_mode == HybridMode::HybridExperts)
+    if (uses_vulkan(model.opt.hybrid_mode))
     {
         // Dense weights have already been allocated, so use the live budget.
         live_gpu_infos = get_gpu_infos();
@@ -935,7 +944,7 @@ Result<void> ModelLoader::configure_expert_cache()
 
 Result<void> ModelLoader::configure_resident()
 {
-    if (opt.hybrid_mode != HybridMode::HybridExperts
+    if (!uses_vulkan(opt.hybrid_mode)
         || has_flag(opt.flags, OptionDisableGpuExpertExecution)
         || model.expert_backend)
     {
@@ -1186,14 +1195,81 @@ Result<void> ModelLoader::load(const std::filesystem::path& model_path)
                return node.kind == LayerKind::ExpertGroup && node.backend == ExecutionBackend::Vulkan;
            }))
         return Error{ErrorCode::UnsupportedModel, "GPU Expert placement requires an executable device cache; CPU retry is disabled"};
+    if (model.opt.hybrid_mode == HybridMode::GpuOnly && !model.expert_backend && (model.gpu_expert_banks.empty() || partial_banks))
+    {
+        const bool needs_expert_backend = model.descriptor.expert_count != 0
+                                          || std::any_of(model.net.layer_plans.begin(), model.net.layer_plans.end(),
+                                                         [](const CompiledLayerPlan& lp) { return lp.dense_ffn.use_gpu_cache; });
+        if (needs_expert_backend)
+            return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires a Vulkan expert backend"};
+    }
     if (model.gated_residual_chain && !model.expert_backend && model.gpu_expert_banks.empty())
         return Error{ErrorCode::UnsupportedModel, "continuous gated residual Vulkan execution requires an executable GPU Expert cache within the remaining memory budget"};
+
+    finalize_auto_hybrid_mode(partial_banks);
 
     auto tokenizer = std::make_shared<Tokenizer>();
     if (tokenizer->load((package.weights_path.empty() ? package.root : package.weights_path).string(), model.descriptor.vocabulary_size))
         model.tokenizer = std::move(tokenizer);
 
     return {};
+}
+
+static bool is_gpu_compute_node(LayerKind kind) noexcept
+{
+    return kind == LayerKind::Attention || kind == LayerKind::DenseFfn || kind == LayerKind::ExpertGroup || kind == LayerKind::SharedExpertGroup || kind == LayerKind::LmHead;
+}
+
+void ModelLoader::finalize_auto_hybrid_mode(bool partial_banks) noexcept
+{
+    if (!auto_hybrid_mode)
+        return;
+
+    bool has_vulkan = false;
+    bool all_compute_vulkan = true;
+    const Net* graphs[2] = {&model.net, &model.speculative.net};
+    for (const Net* graph : graphs)
+    {
+        for (const Layer& node : graph->layers)
+        {
+            if (node.backend == ExecutionBackend::Vulkan)
+                has_vulkan = true;
+            if (is_gpu_compute_node(node.kind) && node.backend != ExecutionBackend::Vulkan)
+                all_compute_vulkan = false;
+        }
+    }
+
+    if (!has_vulkan)
+    {
+        model.opt.hybrid_mode = HybridMode::CpuOnly;
+        model.opt.vulkan_device_indices.clear();
+        model.opt.vulkan_device_index = automatic_vulkan_device_index;
+        return;
+    }
+
+    const bool needs_expert_backend = model.descriptor.expert_count != 0
+                                      || std::any_of(model.net.layer_plans.begin(), model.net.layer_plans.end(),
+                                                     [](const CompiledLayerPlan& lp) { return lp.dense_ffn.use_gpu_cache; });
+    const bool gpu_experts_ready = !needs_expert_backend || model.expert_backend != nullptr || (!model.gpu_expert_banks.empty() && !partial_banks);
+    const bool gpu_experts_allowed = (model.opt.flags & OptionDisableGpuExpertExecution) == 0;
+    if (all_compute_vulkan && gpu_experts_allowed && gpu_experts_ready)
+    {
+        model.opt.hybrid_mode = HybridMode::GpuOnly;
+        Net* mutable_graphs[2] = {&model.net, &model.speculative.net};
+        for (Net* graph : mutable_graphs)
+        {
+            for (Layer& node : graph->layers)
+            {
+                if (is_gpu_compute_node(node.kind))
+                    node.backend_mask = ExecutionBackendVulkan;
+                if (node.kind == LayerKind::ExpertGroup)
+                    node.flags &= ~LayerCpuPrefetch;
+            }
+        }
+        return;
+    }
+
+    model.opt.hybrid_mode = HybridMode::HybridExperts;
 }
 
 } // namespace moe

@@ -1,7 +1,7 @@
 #include "test_runtime_decls.h"
 #include "test_runtime_support.h"
 
-#include "backends/ncnn/layer/attention_vulkan.h"
+#include "backends/vulkan/layer/attention_vulkan.h"
 
 namespace ncnn {
 namespace moe {
@@ -2086,6 +2086,11 @@ void test_backend_capabilities_and_hybrid_execution()
         check(static_cast<bool>(duplicate_device_model.error().code == ErrorCode::InvalidArgument));
     }
 
+    check(static_cast<int>(HybridMode::CpuOnly) == 0);
+    check(static_cast<int>(HybridMode::HybridExperts) == 1);
+    check(static_cast<int>(HybridMode::Auto) == 2);
+    check(static_cast<int>(HybridMode::GpuOnly) == 3);
+
     Option automatic_options;
     automatic_options.hybrid_mode = HybridMode::Auto;
     const uint32_t automatic_device_index = runtime.info().default_gpu_index;
@@ -2093,11 +2098,11 @@ void test_backend_capabilities_and_hybrid_execution()
     auto automatic_model = runtime.load_model(package.path(), automatic_options);
     check(static_cast<bool>(automatic_model));
     check(static_cast<bool>(runtime.synchronize_model_caches(automatic_model.value())));
-    check(static_cast<bool>(automatic_model.value()->hybrid_mode() == (automatic_uses_vulkan ? HybridMode::HybridExperts : HybridMode::CpuOnly)));
+    check(automatic_model.value()->hybrid_mode() == (automatic_uses_vulkan ? HybridMode::HybridExperts : HybridMode::CpuOnly));
     check(static_cast<bool>(automatic_model.value()->vulkan_device_index() == (automatic_uses_vulkan ? automatic_device_index : automatic_vulkan_device_index)));
     const CompiledModel& automatic_compiled = model_compiled(*automatic_model.value());
     const EffectiveOption& automatic_effective = automatic_compiled.opt;
-    check(static_cast<bool>(automatic_effective.hybrid_mode == automatic_model.value()->hybrid_mode()));
+    check(automatic_effective.hybrid_mode == automatic_model.value()->hybrid_mode());
     check(static_cast<bool>(automatic_compiled.memory_plan.requested_mode == automatic_options.expert_memory_mode));
     check(static_cast<bool>(automatic_compiled.memory_plan.selected_mode != ExpertMemoryMode::Auto));
     check(static_cast<bool>(automatic_compiled.memory_plan.host_memory_budget != 0));
@@ -2177,10 +2182,24 @@ void test_backend_capabilities_and_hybrid_execution()
     Option hybrid_options;
     hybrid_options.hybrid_mode = HybridMode::HybridExperts;
     auto hybrid_model = runtime.load_model(package.path(), hybrid_options);
+
+    Option gpu_only_invalid = hybrid_options;
+    gpu_only_invalid.hybrid_mode = HybridMode::GpuOnly;
+    gpu_only_invalid.flags |= OptionDisableGpuExpertExecution;
+    auto gpu_only_invalid_result = runtime.load_model(package.path(), gpu_only_invalid);
+    check(!gpu_only_invalid_result);
+    check(gpu_only_invalid_result.error().code == ErrorCode::InvalidArgument);
+
+    Option gpu_only_options;
+    gpu_only_options.hybrid_mode = HybridMode::GpuOnly;
+    auto gpu_only_model = runtime.load_model(package.path(), gpu_only_options);
+    // TemporaryModelPackage uses relu/up_down Float32 experts without Vulkan support.
+    check(!gpu_only_model);
+    check(gpu_only_model.error().code == ErrorCode::UnsupportedModel);
     if (has_usable_vulkan_device(runtime.info(), RuntimeVulkanCpu))
     {
         check(static_cast<bool>(hybrid_model));
-        check(static_cast<bool>(hybrid_model.value()->hybrid_mode() == HybridMode::HybridExperts));
+        check(hybrid_model.value()->hybrid_mode() == HybridMode::HybridExperts);
 
         AttentionPackage attention_package;
         Option attention_options = hybrid_options;

@@ -18,10 +18,12 @@ void scalar_mxfp4_q8_packed_gemm(const uint8_t* packed,
                                  float* output,
                                  size_t output_stride) noexcept;
 
-void register_scalar_bfloat16_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept;
-void register_scalar_float8_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept;
-void register_scalar_mxfp4_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept;
-void register_scalar_qnk_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept;
+void register_scalar_bfloat16_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept;
+void register_scalar_float8_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept;
+void register_scalar_mxfp4_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept;
+void register_scalar_mxfp4_macro_ops(CpuMacroOps& ops) noexcept;
+void register_scalar_qnk_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept;
+void register_scalar_qnk_macro_ops(CpuMacroOps& ops) noexcept;
 
 } // namespace moe
 } // namespace ncnn

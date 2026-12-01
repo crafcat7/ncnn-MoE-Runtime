@@ -1,5 +1,6 @@
 #include "cpu.h"
 
+#include "kernels/cpu/ncnn/ncnn_macro.h"
 #include "ncnn/moe/runtime.h"
 
 #include <algorithm>
@@ -50,10 +51,6 @@
 
 #if defined(_OPENMP)
 #include <omp.h>
-#endif
-
-#if defined(_OPENMP) && defined(NCNN_MOE_USE_NCNN) && NCNN_MOE_USE_NCNN
-#include <cpu.h>
 #endif
 
 namespace ncnn {
@@ -467,15 +464,14 @@ CpuOpenMpThreadLimitScope::CpuOpenMpThreadLimitScope() noexcept
     : previous(cpu_openmp_thread_limit_override)
 #endif
 {
-#if defined(_OPENMP) && defined(NCNN_MOE_USE_NCNN) && NCNN_MOE_USE_NCNN \
-    && (defined(__clang__) || defined(_OPENMP_LLVM_RUNTIME))
+#if defined(_OPENMP) && (defined(__clang__) || defined(_OPENMP_LLVM_RUNTIME))
     if (cpu_openmp_thread_limit() <= 1)
         return;
 
-    previous_blocktime = ncnn::get_kmp_blocktime();
+    previous_blocktime = ncnn_kmp_blocktime();
     if (previous_blocktime != 1)
     {
-        ncnn::set_kmp_blocktime(1);
+        ncnn_set_kmp_blocktime(1);
         restore_blocktime = true;
     }
 #endif
@@ -483,10 +479,9 @@ CpuOpenMpThreadLimitScope::CpuOpenMpThreadLimitScope() noexcept
 
 CpuOpenMpThreadLimitScope::~CpuOpenMpThreadLimitScope() noexcept
 {
-#if defined(_OPENMP) && defined(NCNN_MOE_USE_NCNN) && NCNN_MOE_USE_NCNN \
-    && (defined(__clang__) || defined(_OPENMP_LLVM_RUNTIME))
+#if defined(_OPENMP) && (defined(__clang__) || defined(_OPENMP_LLVM_RUNTIME))
     if (restore_blocktime)
-        ncnn::set_kmp_blocktime(previous_blocktime);
+        ncnn_set_kmp_blocktime(previous_blocktime);
 #endif
 #if defined(_OPENMP)
     cpu_openmp_thread_limit_override = previous;

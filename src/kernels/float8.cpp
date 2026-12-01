@@ -73,7 +73,7 @@ float float8_e4m3_block_dot(const uint8_t* weights,
                             uint32_t count,
                             uint32_t block_size) noexcept
 {
-    return cpu_ops().float8_e4m3_block_dot(weights, scales, input, count, block_size);
+    return cpu_micro_ops().float8_e4m3_block_dot(weights, scales, input, count, block_size);
 }
 
 void float8_e4m3_block_dot_rows4(const uint8_t* weights,
@@ -85,14 +85,14 @@ void float8_e4m3_block_dot_rows4(const uint8_t* weights,
                                  uint32_t row_count,
                                  float* output) noexcept
 {
-    cpu_ops().float8_e4m3_block_dot_rows4(weights, weight_row_stride, scales, input, count, block_size, row_count, output);
+    cpu_micro_ops().float8_e4m3_block_dot_rows4(weights, weight_row_stride, scales, input, count, block_size, row_count, output);
 }
 
 static bool use_bfloat16_float8_linear_dot(uint64_t optimization_flags) noexcept
 {
     const CpuBackendCaps& caps = cpu_backend_caps();
     return caps.bf16_fast_dp
-           && cpu_ops().bfloat16_float8_e4m3_block_dot != nullptr
+           && cpu_micro_ops().bfloat16_float8_e4m3_block_dot != nullptr
            && has_flag(optimization_flags, OptimizationCpuFloat8Bf16Dot);
 }
 
@@ -109,7 +109,7 @@ float float8_e4m3_quantized_input_dot(const uint8_t* weights,
                                       uint64_t optimization_flags) noexcept
 {
     if (use_bfloat16_float8_linear_dot(optimization_flags))
-        return cpu_ops().bfloat16_float8_e4m3_block_dot(weights, scales, input, count, block_size);
+        return cpu_micro_ops().bfloat16_float8_e4m3_block_dot(weights, scales, input, count, block_size);
     return float8_e4m3_block_dot(weights, scales, input, count, block_size);
 }
 
@@ -125,7 +125,7 @@ void float8_e4m3_quantized_input_dot_rows(const uint8_t* weights,
 {
     if (use_bfloat16_float8_linear_dot(optimization_flags))
     {
-        const CpuKernelOps& ops = cpu_ops();
+        const CpuMicroOps& ops = cpu_micro_ops();
         for (uint32_t first_row = 0; first_row < row_count; first_row += 8)
         {
             ops.bfloat16_float8_e4m3_block_dot_rows(weights + static_cast<size_t>(first_row) * weight_row_stride,
@@ -246,9 +246,9 @@ void float8_e4m3_quantized_input_dot_rows_batch(const uint8_t* weights,
         return;
     }
 
-    const CpuKernelOps& ops = cpu_ops();
+    const CpuMacroOps& macro_ops = cpu_macro_ops();
     const bool use_bf16_batch = use_bfloat16_float8_linear_dot(optimization_flags)
-                                && ops.bfloat16_float8_e4m3_block_dot_rows_batch != nullptr;
+                                && macro_ops.bfloat16_float8_e4m3_block_dot_rows_batch != nullptr;
     for (uint32_t first_row = 0; first_row < row_count; first_row += 4)
     {
         const uint32_t rows = std::min<uint32_t>(4, row_count - first_row);
@@ -257,11 +257,11 @@ void float8_e4m3_quantized_input_dot_rows_batch(const uint8_t* weights,
             for (size_t first_token = 0; first_token < token_count; first_token += 4)
             {
                 const size_t tokens = std::min<size_t>(4, token_count - first_token);
-                ops.bfloat16_float8_e4m3_block_dot_rows_batch(weights + static_cast<size_t>(first_row) * weight_row_stride,
-                                                              weight_row_stride, scales,
-                                                              input + first_token * input_stride, input_stride, count,
-                                                              block_size, rows, output_stride, tokens,
-                                                              output + first_token * output_stride + first_row);
+                macro_ops.bfloat16_float8_e4m3_block_dot_rows_batch(weights + static_cast<size_t>(first_row) * weight_row_stride,
+                                                                    weight_row_stride, scales,
+                                                                    input + first_token * input_stride, input_stride, count,
+                                                                    block_size, rows, output_stride, tokens,
+                                                                    output + first_token * output_stride + first_row);
             }
             continue;
         }
@@ -301,7 +301,7 @@ void quantize_float8_e4m3(const float* source,
 {
     if (has_flag(optimization_flags, OptimizationCpuFloat8SimdQuantize))
     {
-        cpu_ops().quantize_float8_e4m3(source, values, count, block_size, power_of_two_scale);
+        cpu_micro_ops().quantize_float8_e4m3(source, values, count, block_size, power_of_two_scale);
         return;
     }
     for (uint32_t block_begin = 0; block_begin < count; block_begin += block_size)

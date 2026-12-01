@@ -1,6 +1,6 @@
 #include "backends/capabilities.h"
 
-#include "backends/ncnn/vulkan.h"
+#include "backends/vulkan/vulkan.h"
 
 #include <vector>
 
@@ -53,7 +53,7 @@ BackendCapabilities query_backend_capabilities(uint32_t vulkan_device_index) noe
 
 size_t resolve_vulkan_expert_min_rows(const BackendCapabilities& caps, HybridMode hybrid_mode) noexcept
 {
-    if (hybrid_mode == HybridMode::HybridExperts)
+    if (uses_vulkan(hybrid_mode))
         return 1;
     if (caps.vulkan.available && caps.vulkan.unified_queue)
     {

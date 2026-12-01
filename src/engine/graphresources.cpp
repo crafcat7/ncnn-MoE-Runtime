@@ -1,10 +1,10 @@
 #include "graphresources.h"
 
-#include "backends/ncnn/net/model.h"
-#include "backends/ncnn/net/segment.h"
-#include "backends/ncnn/expert/bank.h"
-#include "backends/ncnn/vulkan.h"
-#include "backends/ncnn/core/context.h"
+#include "backends/vulkan/net/model.h"
+#include "backends/vulkan/net/segment.h"
+#include "backends/vulkan/expert/bank.h"
+#include "backends/vulkan/vulkan.h"
+#include "backends/vulkan/core/context.h"
 #include "graph/compiledmodel.h"
 #include "storage/expertcache.h"
 
@@ -113,7 +113,7 @@ Result<void> prepare_graph(CompiledModel& model, uint32_t prefill_rows)
 static bool bank_chain_supported(const CompiledModel& model)
 {
     const size_t layers = model.net.layer_plans.size();
-    if (model.opt.hybrid_mode != HybridMode::HybridExperts || !model.gpu_head || layers == 0
+    if (!uses_vulkan(model.opt.hybrid_mode) || !model.gpu_head || layers == 0
         || model.gpu_segments.size() != layers || model.speculative.enabled()
         || !model.speculative.net.layers.empty() || has_flag(model.opt.flags, OptionRouterPrediction)
         || has_flag(model.opt.flags, OptionDisableGpuExpertExecution)) return false;

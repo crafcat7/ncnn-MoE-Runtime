@@ -1,6 +1,6 @@
 #include "backends/dispatch.h"
 
-#include "backends/ncnn/linear/linear.h"
+#include "backends/vulkan/linear/linear.h"
 #include "graph/compiledoperator.h"
 #include "graph/graph.h"
 #include "kernels/activationbuffer.h"

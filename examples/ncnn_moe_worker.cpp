@@ -76,6 +76,7 @@ static const char* hybrid_mode_name(HybridMode mode) noexcept
     {
     case HybridMode::CpuOnly: return "cpu";
     case HybridMode::HybridExperts: return "hybrid";
+    case HybridMode::GpuOnly: return "gpu";
     case HybridMode::Auto: return "auto";
     }
     return "unknown";
@@ -542,6 +543,7 @@ static HybridMode parse_hybrid_mode(std::string_view value)
     if (value == "auto") return HybridMode::Auto;
     if (value == "cpu") return HybridMode::CpuOnly;
     if (value == "hybrid") return HybridMode::HybridExperts;
+    if (value == "gpu") return HybridMode::GpuOnly;
     throw std::invalid_argument("unknown backend: " + std::string(value));
 }
 
@@ -572,6 +574,8 @@ static Option parse_options(int argc, char** argv, int first_argument)
             result.hybrid_mode = HybridMode::CpuOnly;
         else if (argument == "--hybrid")
             result.hybrid_mode = HybridMode::HybridExperts;
+        else if (argument == "--gpu")
+            result.hybrid_mode = HybridMode::GpuOnly;
         else if (argument == "--host-memory-mb")
             result.host_memory_budget = require_mebibytes(require_value(argc, argv, index, "--host-memory-mb"), "--host-memory-mb");
         else if (argument == "--expert-cache-mb")
@@ -1580,7 +1584,7 @@ public:
 static void print_usage(const char* executable)
 {
     std::cerr << "usage: " << executable << " <model-directory> [runtime options]\n"
-              << "  runtime: --backend auto|cpu|hybrid,\n"
+              << "  runtime: --backend auto|cpu|hybrid|gpu,\n"
               << "           --host-memory-mb N,\n"
               << "           --expert-cache-mb N, --expert-gpu-cache-mb N, --expert-io-workers N,\n"
               << "           --expert-memory auto|eager|on-demand, --cpu-packed-weights on|off,\n"

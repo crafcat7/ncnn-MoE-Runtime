@@ -60,8 +60,8 @@ bool unpack_gguf_mxfp4_rows(std::span<const uint8_t> source,
         }
         return true;
     }
-    cpu_ops().unpack_gguf_mxfp4_rows(source.data(), blocks.data(), scales.data(), rows,
-                                     blocks_per_row, block_row_stride, scale_row_stride);
+    cpu_micro_ops().unpack_gguf_mxfp4_rows(source.data(), blocks.data(), scales.data(), rows,
+                                           blocks_per_row, block_row_stride, scale_row_stride);
     return true;
 }
 
@@ -131,7 +131,7 @@ void Mxfp4Q8Batch::reset(size_t row_count, uint32_t column_count)
 
 void mxfp4_q8_quantize(const float* source, int8_t* values, float* scales, uint32_t columns) noexcept
 {
-    cpu_ops().mxfp4_q8_quantize(source, values, scales, columns);
+    cpu_micro_ops().mxfp4_q8_quantize(source, values, scales, columns);
 }
 
 void mxfp4_q8_quantize_batch(const float* source, size_t input_stride, size_t rows, uint32_t columns, Mxfp4Q8Batch& output) noexcept
@@ -153,7 +153,7 @@ float mxfp4_q8_dot(const uint8_t* packed,
                    const int8_t* input,
                    const float* input_scales) noexcept
 {
-    return cpu_ops().mxfp4_q8_dot(packed, scales, block_count, input, input_scales);
+    return cpu_micro_ops().mxfp4_q8_dot(packed, scales, block_count, input, input_scales);
 }
 
 void mxfp4_q8_gemm_row(const uint8_t* packed,
@@ -167,7 +167,7 @@ void mxfp4_q8_gemm_row(const uint8_t* packed,
                        float* output,
                        size_t output_stride) noexcept
 {
-    cpu_ops().mxfp4_q8_gemm_row(packed, scales, block_count, input, input_stride, input_scales, scale_stride, token_count, output, output_stride);
+    cpu_macro_ops().mxfp4_q8_gemm_row(packed, scales, block_count, input, input_stride, input_scales, scale_stride, token_count, output, output_stride);
 }
 
 void mxfp4_q8_matmul_rows2(const uint8_t* first_packed,
@@ -185,9 +185,9 @@ void mxfp4_q8_matmul_rows2(const uint8_t* first_packed,
                            float* second_output,
                            size_t second_output_stride) noexcept
 {
-    cpu_ops().mxfp4_q8_matmul_rows2(first_packed, first_scales, second_packed, second_scales, block_count,
-                                    input, input_stride, input_scales, scale_stride, token_count,
-                                    first_output, first_output_stride, second_output, second_output_stride);
+    cpu_macro_ops().mxfp4_q8_matmul_rows2(first_packed, first_scales, second_packed, second_scales, block_count,
+                                          input, input_stride, input_scales, scale_stride, token_count,
+                                          first_output, first_output_stride, second_output, second_output_stride);
 }
 
 void mxfp4_q8_matmul_row_pairs(const uint8_t* packed,
@@ -206,10 +206,10 @@ void mxfp4_q8_matmul_row_pairs(const uint8_t* packed,
                                size_t second_pair_stride,
                                size_t second_token_stride) noexcept
 {
-    cpu_ops().mxfp4_q8_matmul_row_pairs(packed, scales, block_count, row_pair_count,
-                                        input, input_stride, input_scales, scale_stride, token_count,
-                                        first_output, first_pair_stride, first_token_stride,
-                                        second_output, second_pair_stride, second_token_stride);
+    cpu_macro_ops().mxfp4_q8_matmul_row_pairs(packed, scales, block_count, row_pair_count,
+                                              input, input_stride, input_scales, scale_stride, token_count,
+                                              first_output, first_pair_stride, first_token_stride,
+                                              second_output, second_pair_stride, second_token_stride);
 }
 
 static uint32_t mxfp4_q8_packed_tile_rows(size_t row_count) noexcept
@@ -331,17 +331,17 @@ void mxfp4_q8_packed_gemv(const Mxfp4Q8PackedMatrix& weights,
 {
     if (!input || !input_scales || !output || !weights.valid())
         return;
-    cpu_ops().mxfp4_q8_packed_gemm(weights.storage.data(),
-                                   static_cast<uint32_t>(weights.rows),
-                                   weights.block_count,
-                                   weights.tile_rows,
-                                   input,
-                                   0,
-                                   input_scales,
-                                   0,
-                                   1,
-                                   output,
-                                   weights.rows);
+    cpu_macro_ops().mxfp4_q8_packed_gemm(weights.storage.data(),
+                                         static_cast<uint32_t>(weights.rows),
+                                         weights.block_count,
+                                         weights.tile_rows,
+                                         input,
+                                         0,
+                                         input_scales,
+                                         0,
+                                         1,
+                                         output,
+                                         weights.rows);
 }
 
 void mxfp4_q8_packed_gemm(const Mxfp4Q8PackedMatrix& weights,
@@ -360,17 +360,17 @@ void mxfp4_q8_packed_gemm(const Mxfp4Q8PackedMatrix& weights,
         mxfp4_q8_packed_gemv(weights, input, input_scales, output);
         return;
     }
-    cpu_ops().mxfp4_q8_packed_gemm(weights.storage.data(),
-                                   static_cast<uint32_t>(weights.rows),
-                                   weights.block_count,
-                                   weights.tile_rows,
-                                   input,
-                                   input_stride,
-                                   input_scales,
-                                   scale_stride,
-                                   token_count,
-                                   output,
-                                   output_stride);
+    cpu_macro_ops().mxfp4_q8_packed_gemm(weights.storage.data(),
+                                         static_cast<uint32_t>(weights.rows),
+                                         weights.block_count,
+                                         weights.tile_rows,
+                                         input,
+                                         input_stride,
+                                         input_scales,
+                                         scale_stride,
+                                         token_count,
+                                         output,
+                                         output_stride);
 }
 
 MxFp4KernelKind mxfp4_kernel_kind() noexcept
@@ -390,7 +390,7 @@ uint32_t mxfp4_decode_row_pair_group_size() noexcept
 
 float mxfp4_dot(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input) noexcept
 {
-    return cpu_ops().mxfp4_dot(packed, scales, block_count, input);
+    return cpu_micro_ops().mxfp4_dot(packed, scales, block_count, input);
 }
 
 void mxfp4_gemm_row(const uint8_t* packed,
@@ -402,7 +402,7 @@ void mxfp4_gemm_row(const uint8_t* packed,
                     float* output,
                     size_t output_stride) noexcept
 {
-    cpu_ops().mxfp4_gemm_row(packed, scales, block_count, input, input_stride, token_count, output, output_stride);
+    cpu_macro_ops().mxfp4_gemm_row(packed, scales, block_count, input, input_stride, token_count, output, output_stride);
 }
 
 void mxfp4_matmul_rows2(const uint8_t* first_packed,
@@ -418,9 +418,9 @@ void mxfp4_matmul_rows2(const uint8_t* first_packed,
                         float* second_output,
                         size_t second_output_stride) noexcept
 {
-    cpu_ops().mxfp4_matmul_rows2(first_packed, first_scales, second_packed, second_scales, block_count,
-                                 input, input_stride, token_count, first_output, first_output_stride,
-                                 second_output, second_output_stride);
+    cpu_macro_ops().mxfp4_matmul_rows2(first_packed, first_scales, second_packed, second_scales, block_count,
+                                       input, input_stride, token_count, first_output, first_output_stride,
+                                       second_output, second_output_stride);
 }
 
 void mxfp4_matmul_row_pairs(const uint8_t* packed,
@@ -437,9 +437,9 @@ void mxfp4_matmul_row_pairs(const uint8_t* packed,
                             size_t second_pair_stride,
                             size_t second_token_stride) noexcept
 {
-    cpu_ops().mxfp4_matmul_row_pairs(packed, scales, block_count, row_pair_count, input, input_stride,
-                                     token_count, first_output, first_pair_stride, first_token_stride,
-                                     second_output, second_pair_stride, second_token_stride);
+    cpu_macro_ops().mxfp4_matmul_row_pairs(packed, scales, block_count, row_pair_count, input, input_stride,
+                                           token_count, first_output, first_pair_stride, first_token_stride,
+                                           second_output, second_pair_stride, second_token_stride);
 }
 
 } // namespace moe

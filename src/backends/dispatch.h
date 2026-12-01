@@ -8,6 +8,10 @@ class ActivationBuffer;
 enum class ExecutionBackend;
 struct CompiledOperator;
 
+// Vulkan macro-operator dispatch boundary, symmetric to CpuMacroOps on CPU:
+// - Base: ncnn CPU/Vulkan layers (InnerProduct, LayerNorm, Gemm, Softmax, SDPA).
+// - Micro-kernels: CPU ISA primitives (CpuMicroOps) / Vulkan shaders (.comp).
+// - Macro-operators: CPU whole-ops (CpuMacroOps) / Vulkan operators dispatched here.
 [[nodiscard]] bool has_vulkan_linear_operator(const CompiledOperator* op) noexcept;
 [[nodiscard]] bool has_vulkan_float8_or_linear_operator(const CompiledOperator* op) noexcept;
 

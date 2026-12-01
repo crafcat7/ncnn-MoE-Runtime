@@ -6,6 +6,7 @@
 #include "ncnn/moe/modeldescriptor.h"
 #include "ops.h"
 #include "storage/weightstore.h"
+#include "vector.h"
 
 #include <algorithm>
 #include <cmath>
@@ -101,15 +102,8 @@ static Result<void> forward_gated_residual(const ActivationBuffer& input,
         for (uint32_t copy = 0; copy < multiplier; ++copy)
         {
             const size_t offset = static_cast<size_t>(copy) * hidden_size;
-            float mean_square = 0.0f;
-            for (uint32_t column = 0; column < hidden_size; ++column)
-                mean_square += source[offset + column] * source[offset + column];
-            const float scale = 1.0f / std::sqrt(mean_square / static_cast<float>(hidden_size) + norm_epsilon);
-            for (uint32_t column = 0; column < hidden_size; ++column)
-            {
-                destination[offset + column] = source[offset + column] * scale
-                                               * (bfloat16_to_float(norm[offset + column]) + norm_weight_offset);
-            }
+            bfloat16_rms_norm(destination + offset, source + offset, norm.data() + offset,
+                              norm_epsilon, norm_weight_offset, hidden_size);
         }
     }
 
@@ -122,14 +116,12 @@ static Result<void> forward_gated_residual(const ActivationBuffer& input,
                    ExecutionBackend::Cpu,
                    &scratch.auxiliary);
     const float inverse_multiplier = 1.0f / static_cast<float>(multiplier);
+    const uint32_t projection_columns = scratch.projection.columns();
     for (size_t row_index = 0; row_index < scratch.projection.rows(); ++row_index)
     {
         float* row = scratch.projection.row(row_index);
-        for (uint32_t column = 0; column < scratch.projection.columns(); ++column)
-        {
-            row[column] *= inverse_multiplier;
-            row[column] = row[column] * gated_sigmoid(row[column]);
-        }
+        float_scale_inplace(row, inverse_multiplier, projection_columns);
+        float_silu_inplace(row, projection_columns);
     }
     // reduced_output is not read until the final reduction, so it can stage
     // FP8/quantized input for mix-up while the projection stays in auxiliary.
@@ -165,17 +157,13 @@ static Result<void> forward_gated_residual(const ActivationBuffer& input,
     for (size_t row_index = 0; row_index < input.rows(); ++row_index)
     {
         const float* normalized_row = normalized.row(row_index);
-        const float* mix_row = scratch.auxiliary.row(row_index);
+        float* mix_row = scratch.auxiliary.row(row_index);
         float* reduced = reduced_output.row(row_index);
         for (uint32_t copy = 0; copy < multiplier; ++copy)
         {
             const size_t offset = static_cast<size_t>(copy) * hidden_size;
-            for (uint32_t column = 0; column < hidden_size; ++column)
-            {
-                reduced[column] += normalized_row[offset + column]
-                                   * gated_sigmoid(mix_row[offset + column])
-                                   * inverse_multiplier;
-            }
+            float_sigmoid_mul(mix_row + offset, mix_row + offset, normalized_row + offset, hidden_size);
+            float_scaled_add(reduced, mix_row + offset, inverse_multiplier, hidden_size);
         }
     }
     return {};

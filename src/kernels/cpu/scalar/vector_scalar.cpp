@@ -1,6 +1,7 @@
 #include "kernels/cpu/cpu_ops.h"
 
 #include "kernels/cpu/gemm_tile.h"
+#include "kernels/bfloat16.h"
 #include "kernels/cpu/scalar/scalar_internal.h"
 #include "kernels/fastmath.h"
 #include "kernels/vector.h"
@@ -615,6 +616,59 @@ static void scalar_float_rms_norm(float* output,
         output[index] = input[index] * inverse_rms * (weight[index] + weight_offset);
 }
 
+static void scalar_float_layer_norm(float* output,
+                                    const float* input,
+                                    const float* weight,
+                                    const float* bias,
+                                    float epsilon,
+                                    uint32_t count) noexcept
+{
+    if (count == 0)
+        return;
+    float sum = 0.0f;
+    float square_sum = 0.0f;
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        const float value = input[index];
+        sum += value;
+        square_sum += value * value;
+    }
+    const float mean = sum / static_cast<float>(count);
+    const float variance = square_sum / static_cast<float>(count) - mean * mean;
+    const float inverse_std = 1.0f / std::sqrt(variance + epsilon);
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        output[index] = (input[index] - mean) * inverse_std * weight[index] + bias[index];
+    }
+}
+
+static void scalar_bfloat16_layer_norm(float* output,
+                                       const float* input,
+                                       const uint16_t* weight,
+                                       const uint16_t* bias,
+                                       float epsilon,
+                                       uint32_t count) noexcept
+{
+    if (count == 0)
+        return;
+    float sum = 0.0f;
+    float square_sum = 0.0f;
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        const float value = input[index];
+        sum += value;
+        square_sum += value * value;
+    }
+    const float mean = sum / static_cast<float>(count);
+    const float variance = square_sum / static_cast<float>(count) - mean * mean;
+    const float inverse_std = 1.0f / std::sqrt(variance + epsilon);
+    for (uint32_t index = 0; index < count; ++index)
+    {
+        output[index] = (input[index] - mean) * inverse_std * bfloat16_to_float(weight[index])
+                        + bfloat16_to_float(bias[index]);
+    }
+}
+
 static void scalar_bfloat16_rms_norm(float* output,
                                      const float* input,
                                      const uint16_t* weight,
@@ -721,7 +775,7 @@ static void scalar_float_silu_inplace(float* values, uint32_t count) noexcept
     }
 }
 
-void register_scalar_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept
+void register_scalar_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept
 {
     ops.float_dot = scalar_float_dot;
     ops.float_argmax = scalar_float_argmax;
@@ -741,6 +795,8 @@ void register_scalar_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept
     ops.float_l2_scale_inplace = scalar_float_l2_scale_inplace;
     ops.float_rms_scale_inplace = scalar_float_rms_scale_inplace;
     ops.float_rms_norm = scalar_float_rms_norm;
+    ops.float_layer_norm = scalar_float_layer_norm;
+    ops.bfloat16_layer_norm = scalar_bfloat16_layer_norm;
     ops.bfloat16_rms_norm = scalar_bfloat16_rms_norm;
     ops.float_rope_inplace = scalar_float_rope_inplace;
     ops.float_scale_inplace = scalar_float_scale_inplace;
@@ -767,6 +823,15 @@ void register_scalar_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept
     register_scalar_float8_ops(ops, caps);
     register_scalar_mxfp4_ops(ops, caps);
     register_scalar_qnk_ops(ops, caps);
+}
+
+void register_scalar_macro_ops(CpuMacroOps& ops) noexcept
+{
+    ops.rms_norm = native_rms_norm;
+    ops.layer_norm = native_layer_norm;
+    ops.softmax = native_softmax;
+    register_scalar_mxfp4_macro_ops(ops);
+    register_scalar_qnk_macro_ops(ops);
 }
 
 } // namespace moe

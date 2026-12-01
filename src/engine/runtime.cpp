@@ -18,7 +18,7 @@
 #include "kernels/ops.h"
 #include "storage/expertcache.h"
 #include "backends/capabilities.h"
-#include "backends/ncnn/vulkan.h"
+#include "backends/vulkan/vulkan.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -132,9 +132,6 @@ Runtime::Runtime()
 #if defined(_OPENMP)
     runtime_info.flags |= RuntimeOpenmp;
     runtime_info.num_threads = static_cast<uint32_t>(std::max(1, omp_get_max_threads()));
-#endif
-#if defined(NCNN_MOE_USE_NCNN) && NCNN_MOE_USE_NCNN
-    runtime_info.flags |= RuntimeNcnnLinear;
 #endif
 #if defined(NCNN_MOE_WITH_VULKAN) && NCNN_MOE_WITH_VULKAN
     runtime_info.gpu_infos = get_gpu_infos();
