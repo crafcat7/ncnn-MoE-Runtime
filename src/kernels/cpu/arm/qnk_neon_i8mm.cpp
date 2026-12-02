@@ -4,6 +4,8 @@
 #include "kernels/qnk.h"
 #include "kernels/vector.h"
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+
 #include <arm_neon.h>
 
 #include <algorithm>
@@ -242,3 +244,5 @@ void neon_qnk_prefill_q8_0_gemm4(const uint8_t* weight_pack,
 
 } // namespace moe
 } // namespace ncnn
+
+#endif

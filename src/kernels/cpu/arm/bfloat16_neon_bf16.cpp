@@ -1,5 +1,7 @@
 #include "kernels/cpu/arm/arm_internal.h"
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+
 #include <arm_neon.h>
 
 #include <cstring>
@@ -35,3 +37,5 @@ void neon_bf16_f32_to_bf16(uint16_t* dst, const float* src, uint32_t n) noexcept
 
 } // namespace moe
 } // namespace ncnn
+
+#endif

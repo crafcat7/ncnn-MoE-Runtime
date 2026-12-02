@@ -2,6 +2,8 @@
 
 #include "kernels/vector.h"
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+
 #include <algorithm>
 #include <arm_neon.h>
 #include <bit>
@@ -288,3 +290,5 @@ void neon_f16_pv4(float* output,
 
 } // namespace moe
 } // namespace ncnn
+
+#endif

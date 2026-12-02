@@ -205,6 +205,21 @@ void test_norm_kernels()
     for (uint32_t i = 0; i < count; ++i)
         check_near(l2_vals[i], l2_in[i] * l2_inv, 2e-5f);
     float_l2_scale_inplace(l2_vals.data(), 1e-6f, 0);
+
+    // Mutate norm weights in-place at the same address to verify no stale pointer caching.
+    TensorData aba_w = make_weight(DType::Float32, std::vector<float>(count, 1.0f));
+    TensorData aba_b = make_weight(DType::Float32, std::vector<float>(count, 0.0f));
+    const ActivationBuffer rms_first = forward_rms_norm(batch, aba_w, epsilon, 0.0f);
+    const ActivationBuffer ln_first = forward_layer_norm(batch, aba_w, aba_b, epsilon);
+    std::fill(aba_w.float32_data.begin(), aba_w.float32_data.end(), 2.0f);
+    std::fill(aba_b.float32_data.begin(), aba_b.float32_data.end(), 0.5f);
+    const ActivationBuffer rms_second = forward_rms_norm(batch, aba_w, epsilon, 0.0f);
+    const ActivationBuffer ln_second = forward_layer_norm(batch, aba_w, aba_b, epsilon);
+    for (uint32_t col = 0; col < count; ++col)
+    {
+        check_near(rms_second.row(0)[col], rms_first.row(0)[col] * 2.0f, 1e-5f);
+        check_near(ln_second.row(0)[col], ln_first.row(0)[col] * 2.0f + 0.5f, 1e-5f);
+    }
 }
 
 void test_softmax_kernels()
@@ -343,6 +358,36 @@ void test_f32_linear_ncnn_pack()
     forward_linear(odd_w, odd_in, odd_packed, OptimizationCpuPackedWeights, &odd_owner, ExecutionBackend::Cpu);
     forward_linear(odd_w, odd_in, odd_ref, 0, nullptr, ExecutionBackend::Cpu);
     check_out(odd_packed, odd_ref);
+
+    // Ensure an OpenMP parallel region never poisons a cached >512K linear pack.
+    TensorData big_w;
+    big_w.dtype = DType::Float32;
+    big_w.shape = {512, 1024};
+    big_w.float32_data.resize(512u * 1024u);
+    for (uint32_t i = 0; i < big_w.float32_data.size(); ++i)
+        big_w.float32_data[i] = static_cast<float>(static_cast<int>(i % 17) - 8) * 0.03125f;
+    ActivationBuffer big_in(8, 1024);
+    for (uint32_t r = 0; r < 8; ++r)
+        for (uint32_t c = 0; c < 1024; ++c)
+            big_in.row(r)[c] = static_cast<float>(static_cast<int>((r * 7 + c) % 11) - 5) * 0.0625f;
+    CompiledOperatorTable omp_table;
+    CompiledOperator& omp_owner = omp_table.at_mutable(omp_table.allocate());
+    ActivationBuffer omp_cold, omp_warm, big_serial, big_ref;
+#pragma omp parallel num_threads(2)
+    {
+#pragma omp single
+        forward_linear(big_w, big_in, omp_cold, OptimizationCpuPackedWeights, &omp_owner, ExecutionBackend::Cpu);
+    }
+    forward_linear(big_w, big_in, big_serial, OptimizationCpuPackedWeights, &omp_owner, ExecutionBackend::Cpu);
+#pragma omp parallel num_threads(2)
+    {
+#pragma omp single
+        forward_linear(big_w, big_in, omp_warm, OptimizationCpuPackedWeights, &omp_owner, ExecutionBackend::Cpu);
+    }
+    forward_linear(big_w, big_in, big_ref, 0, nullptr, ExecutionBackend::Cpu);
+    check_out(omp_cold, big_ref);
+    check_out(big_serial, big_ref);
+    check_out(omp_warm, big_ref);
 }
 
 void test_vector_scale_add()
@@ -1127,7 +1172,7 @@ static void test_silu_case(uint32_t n, float alpha, float off, int alias_mode)
         dst.assign(up.begin(), up.begin() + n);
         float_silu_mul(dst.data(), gate.data(), dst.data(), alpha, off, n);
     }
-    else
+    else if (alias_mode == 3)
     {
         // Partial overlap (output precedes up) exercises the overlaps_up fallback.
         std::vector<float> buf = up;
@@ -1135,6 +1180,19 @@ static void test_silu_case(uint32_t n, float alpha, float off, int alias_mode)
         for (uint32_t i = 0; i < n; ++i)
         {
             const float expected = gate[i] / (1.0f + std::exp(-alpha * gate[i])) * (up[16 + i] + off);
+            check_near(buf[i], expected, 5e-4f);
+        }
+        return;
+    }
+    else
+    {
+        // Partial overlap (output precedes gate) exercises the partial gate-overlap fallback.
+        std::vector<float> buf(n + 16);
+        std::copy_n(gate.data(), n, buf.data() + 16);
+        float_silu_mul(buf.data(), buf.data() + 16, up.data(), alpha, off, n);
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const float expected = gate[i] / (1.0f + std::exp(-alpha * gate[i])) * (up[i] + off);
             check_near(buf[i], expected, 5e-4f);
         }
         return;
@@ -1286,7 +1344,7 @@ void test_float_silu_mul()
     // Dispatch boundaries: 64 (scalar), 256 (NEON inplace), 512 (NEON mul), plus tail/alias/alpha.
     for (uint32_t n : {63u, 64u, 255u, 256u, 511u, 512u, 519u})
         test_silu_case(n, 1.0f, 0.0f, 0);
-    for (int alias_mode : {1, 2, 3})
+    for (int alias_mode : {1, 2, 3, 4})
         test_silu_case(519u, 1.0f, 0.0f, alias_mode);
     test_silu_case(519u, 1.702f, 1.0f, 0);
 }

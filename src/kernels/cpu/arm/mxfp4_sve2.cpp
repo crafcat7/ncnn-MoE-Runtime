@@ -1,5 +1,7 @@
 #include "kernels/cpu/arm/arm_internal.h"
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+
 #include <arm_sve.h>
 
 #include <bit>
@@ -95,3 +97,5 @@ void sve2_mxfp4_matmul_row_pairs(const uint8_t* packed, const uint8_t* scales, u
 
 } // namespace moe
 } // namespace ncnn
+
+#endif
