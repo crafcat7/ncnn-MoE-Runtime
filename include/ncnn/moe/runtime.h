@@ -49,6 +49,8 @@ class ModelAdapter;
 #define NCNN_MOE_ISA_X86_AMX_BF16_BIT    10
 #define NCNN_MOE_ISA_ARM_DOTPROD_BIT     11
 #define NCNN_MOE_ISA_ARM_I8MM_BIT        12
+#define NCNN_MOE_ISA_ARM_FP16_BIT        13
+#define NCNN_MOE_ISA_ARM_BF16_BIT        14
 
 // Runtime capability flags.
 enum RuntimeFlag : uint32_t
@@ -86,7 +88,9 @@ enum CpuIsaFlag : uint64_t
     CpuIsaX86AmxInt8 = UINT64_C(1) << NCNN_MOE_ISA_X86_AMX_INT8_BIT,
     CpuIsaX86AmxBf16 = UINT64_C(1) << NCNN_MOE_ISA_X86_AMX_BF16_BIT,
     CpuIsaArmDotProd = UINT64_C(1) << NCNN_MOE_ISA_ARM_DOTPROD_BIT,
-    CpuIsaArmI8mm = UINT64_C(1) << NCNN_MOE_ISA_ARM_I8MM_BIT
+    CpuIsaArmI8mm = UINT64_C(1) << NCNN_MOE_ISA_ARM_I8MM_BIT,
+    CpuIsaArmFp16 = UINT64_C(1) << NCNN_MOE_ISA_ARM_FP16_BIT,
+    CpuIsaArmBf16 = UINT64_C(1) << NCNN_MOE_ISA_ARM_BF16_BIT
 };
 
 struct RuntimeInfo

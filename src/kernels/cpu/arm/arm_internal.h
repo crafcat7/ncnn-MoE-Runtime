@@ -12,6 +12,9 @@ namespace moe {
 void neon_float_to_bfloat16_array(uint16_t* output, const float* input, uint32_t count) noexcept;
 float neon_bfloat16_dot(const uint16_t* weights, const float* input, uint32_t count) noexcept;
 void neon_bfloat16_scaled_add(float* output, const uint16_t* input, float scale, uint32_t count) noexcept;
+#if defined(NCNN_MOE_ARM_BF16_KERNEL)
+void neon_bf16_f32_to_bf16(uint16_t* dst, const float* src, uint32_t n) noexcept;
+#endif
 
 // MXFP4
 float neon_mxfp4_dot(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input) noexcept;
@@ -81,9 +84,6 @@ void sve2_mxfp4_matmul_row_pairs(const uint8_t* packed,
 // QnK
 void neon_qnk_q8k_quantize(const float* source, uint8_t* output, uint32_t columns) noexcept;
 
-[[nodiscard]] bool neon_qnk_q8_supported() noexcept;
-[[nodiscard]] bool neon_qnk_i8mm_supported() noexcept;
-
 void neon_qnk_q8_quant_pack4(const float* source,
                              size_t tokens,
                              uint32_t columns,
@@ -94,6 +94,7 @@ void neon_qnk_q8_quant(const float* source,
                        float* scales,
                        int32_t* sums,
                        uint32_t columns) noexcept;
+#if defined(NCNN_MOE_ARM_DOTPROD_KERNEL)
 float neon_qnk_q8_row(DType dtype,
                       const uint8_t* weights,
                       size_t block_stride,
@@ -137,7 +138,9 @@ void neon_qnk_prefill_q8_rows8(DType dtype,
                                size_t token_count,
                                float* output,
                                size_t output_stride) noexcept;
+#endif
 
+#if defined(NCNN_MOE_ARM_I8MM_KERNEL)
 void neon_qnk_prefill_q8_0_gemm4(const uint8_t* weight_pack,
                                  size_t rows,
                                  uint32_t columns,
@@ -162,6 +165,7 @@ void neon_qnk_prefill_q8_0_gemm16(const uint8_t* weight_pack,
                                   size_t token_count,
                                   float* output,
                                   size_t output_stride) noexcept;
+#endif
 
 #endif
 

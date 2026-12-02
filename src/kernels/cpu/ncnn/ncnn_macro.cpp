@@ -2,11 +2,16 @@
 
 #include "engine/cpu.h"
 #include "kernels/cpu/cpu_ops.h"
+#include "ncnn/moe/runtime.h"
 
 #include <allocator.h>
 #include <cpu.h>
 #include <layer.h>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <layer/gemm.h>
+#else
 #include <layer/innerproduct.h>
+#endif
 #include <layer/layernorm.h>
 #include <layer/rmsnorm.h>
 #include <layer_type.h>
@@ -37,7 +42,9 @@ static int ncnn_threads() noexcept
     if (omp_in_parallel() != 0)
         return 1;
 #endif
-    return static_cast<int>(cpu_openmp_thread_limit());
+    const int limit = static_cast<int>(cpu_openmp_thread_limit());
+    const int big = ncnn::get_physical_big_cpu_count();
+    return big > 0 ? std::min(limit, big) : limit;
 }
 
 static ncnn::PoolAllocator* ncnn_linear_pool() noexcept
@@ -51,6 +58,11 @@ static ncnn::Option make_opt(int threads, bool pack = true, bool use_pool = fals
     ncnn::Option opt;
     opt.num_threads = std::max(1, threads);
     opt.use_packing_layout = pack;
+    opt.use_fp16_packed = false;
+    opt.use_fp16_storage = false;
+    opt.use_fp16_arithmetic = false;
+    opt.use_bf16_packed = false;
+    opt.use_bf16_storage = false;
     opt.lightmode = true;
     // Only bind workspace_allocator so external top_blob views (allocator == nullptr)
     // keep matching Mat::create's allocator check and write in-place to `out`.
@@ -79,21 +91,21 @@ static ncnn::Mat mat_view_1d(const float* data, size_t count) noexcept
     return mat_view_1d(const_cast<float*>(data), count);
 }
 
-// --- InnerProduct (FP32 linear) ----------------------------------------------
-
-class NcnnLinearPack final : public CpuPack
+// Dense FP32 linear operator using ARM64 Gemm (constantB=1) or InnerProduct.
+class LinearPack final : public CpuPack
 {
 public:
-    ncnn::InnerProduct* layer = nullptr;
+    ncnn::Layer* layer = nullptr;
     uint32_t out_cols = 0;
     uint32_t in_cols = 0;
+    int nt = 1;
     uint64_t pack_bytes = 0;
 
-    ~NcnnLinearPack() override
+    ~LinearPack() override
     {
         if (layer != nullptr)
         {
-            ncnn::Option opt;
+            ncnn::Option opt = make_opt(nt);
             layer->destroy_pipeline(opt);
             delete layer;
         }
@@ -105,19 +117,20 @@ public:
     }
 };
 
-static std::shared_ptr<const NcnnLinearPack> get_f32_pack(const float* w,
-                                                          uint32_t out_cols,
-                                                          uint32_t in_cols,
-                                                          std::shared_ptr<const CpuPack>* slot)
+static std::shared_ptr<const LinearPack> get_linear_pack(const float* w,
+                                                         uint32_t out_cols,
+                                                         uint32_t in_cols,
+                                                         int threads,
+                                                         std::shared_ptr<const CpuPack>* slot)
 {
     if (slot != nullptr)
     {
         const std::shared_ptr<const CpuPack> fast = std::atomic_load_explicit(slot, std::memory_order_acquire);
         if (fast)
         {
-            const auto* pack = static_cast<const NcnnLinearPack*>(fast.get());
+            const auto* pack = static_cast<const LinearPack*>(fast.get());
             if (pack->out_cols == out_cols && pack->in_cols == in_cols && pack->layer != nullptr)
-                return std::static_pointer_cast<const NcnnLinearPack>(fast);
+                return std::static_pointer_cast<const LinearPack>(fast);
         }
     }
 
@@ -130,33 +143,59 @@ static std::shared_ptr<const NcnnLinearPack> get_f32_pack(const float* w,
         const std::shared_ptr<const CpuPack> cached = std::atomic_load_explicit(slot, std::memory_order_acquire);
         if (cached)
         {
-            const auto* pack = static_cast<const NcnnLinearPack*>(cached.get());
+            const auto* pack = static_cast<const LinearPack*>(cached.get());
             if (pack->out_cols == out_cols && pack->in_cols == in_cols && pack->layer != nullptr)
-                return std::static_pointer_cast<const NcnnLinearPack>(cached);
+                return std::static_pointer_cast<const LinearPack>(cached);
         }
     }
 
+    const int nt = (static_cast<uint64_t>(out_cols) * in_cols >= 512ull * 1024)
+                       ? std::max(1, threads)
+                       : 1;
+    auto built = std::make_shared<LinearPack>();
+    built->out_cols = out_cols;
+    built->in_cols = in_cols;
+    built->nt = nt;
+
+    ncnn::ParamDict pd;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    auto* raw = static_cast<ncnn::Gemm*>(ncnn::create_layer_cpu(ncnn::LayerType::Gemm));
+    if (raw == nullptr)
+        return {};
+    built->layer = raw;
+    pd.set(0, 1.0f);
+    pd.set(1, 1.0f);
+    pd.set(2, 0);
+    pd.set(3, 1);
+    pd.set(4, 0);
+    pd.set(5, 1);
+    pd.set(6, 1);
+    pd.set(7, 0);
+    pd.set(8, static_cast<int>(out_cols));
+    pd.set(9, static_cast<int>(in_cols));
+    pd.set(10, -1);
+    pd.set(12, 1);
+    pd.set(13, 1);
+    if (raw->load_param(pd) != 0)
+        return {};
+    // Weight storage is immutable for the model lifetime; wrap without copy.
+    raw->B_data = mat_view(w, out_cols, in_cols);
+#else
     auto* raw = static_cast<ncnn::InnerProduct*>(ncnn::create_layer_cpu(ncnn::LayerType::InnerProduct));
     if (raw == nullptr)
         return {};
-
-    auto built = std::make_shared<NcnnLinearPack>();
     built->layer = raw;
-    built->out_cols = out_cols;
-    built->in_cols = in_cols;
-
     const int weight_size = static_cast<int>(static_cast<uint64_t>(out_cols) * in_cols);
-    ncnn::ParamDict pd;
     pd.set(0, static_cast<int>(out_cols));
     pd.set(1, 0);
     pd.set(2, weight_size);
     if (raw->load_param(pd) != 0)
         return {};
-
-    // Weight storage is immutable for the model's lifetime; wrap without copy.
+    // Weight storage is immutable for the model lifetime; wrap without copy.
     raw->weight_data = mat_view_1d(w, static_cast<size_t>(weight_size));
+#endif
 
-    const ncnn::Option opt = make_opt(ncnn_threads());
+    const ncnn::Option opt = make_opt(nt);
     if (raw->create_pipeline(opt) != 0)
         return {};
 
@@ -166,55 +205,79 @@ static std::shared_ptr<const NcnnLinearPack> get_f32_pack(const float* w,
     return built;
 }
 
-static bool ncnn_f32_linear(const float* w,
-                            uint32_t out_cols,
-                            uint32_t in_cols,
-                            const float* in,
-                            size_t in_stride,
-                            size_t rows,
-                            float* out,
-                            size_t out_stride,
-                            int threads,
-                            std::shared_ptr<const CpuPack>* pack,
-                            bool allow_pack)
+static bool f32_linear(const float* w,
+                       uint32_t out_cols,
+                       uint32_t in_cols,
+                       const float* in,
+                       size_t in_stride,
+                       size_t rows,
+                       float* out,
+                       size_t out_stride,
+                       int threads,
+                       std::shared_ptr<const CpuPack>* pack,
+                       bool allow_pack)
 {
     if (!allow_pack || pack == nullptr || w == nullptr || in == nullptr || out == nullptr)
         return false;
     if (rows == 0 || in_cols < 64 || out_cols == 0 || in_stride != in_cols || out_stride != out_cols)
         return false;
-    // Benchmarks show ncnn wins on prefill (M >= 32) and small-N decode; large
-    // decode GEMV stays faster on the native path without packing overhead.
+    const uint64_t elems = static_cast<uint64_t>(out_cols) * in_cols;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // Gemm beats native NEON on M >= 8 and small decode (<= 2M weights).
+    if (rows < 8 && !(rows == 1 && elems <= 2ull * 1024 * 1024))
+        return false;
+#if defined(_OPENMP)
+    if (omp_in_parallel() != 0 && elems >= 512ull * 1024)
+        return false;
+#else
+    (void)threads;
+#endif
+#else
+    // InnerProduct wins on prefill (M >= 32) and small-N decode.
     if (rows < 32 && !(rows == 1 && out_cols <= 512))
         return false;
-    const uint64_t weight_elems = static_cast<uint64_t>(out_cols) * in_cols;
+#endif
     const uint64_t int_max = static_cast<uint64_t>(std::numeric_limits<int>::max());
-    if (weight_elems > int_max || rows > int_max)
+    if (elems > int_max || rows > int_max)
         return false;
 
-    const std::shared_ptr<const NcnnLinearPack> cached = get_f32_pack(w, out_cols, in_cols, pack);
+    const int nt = std::min(std::max(1, threads), ncnn_threads());
+    const std::shared_ptr<const LinearPack> cached = get_linear_pack(w, out_cols, in_cols, nt, pack);
     if (!cached)
         return false;
-
-    const ncnn::Option opt = make_opt(std::min(threads, ncnn_threads()), true, true);
-    const ncnn::Mat in_mat = mat_view(in, rows, in_cols);
-    ncnn::Mat out_mat = mat_view(out, rows, out_cols);
-    if (cached->layer->forward(in_mat, out_mat, opt) != 0)
+#if defined(_OPENMP)
+    if (omp_in_parallel() != 0 && cached->nt > 1)
         return false;
-    if (out_mat.data != out)
+#endif
+
+    const ncnn::Option opt = make_opt(cached->nt, true, true);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const std::vector<ncnn::Mat> bottom = {mat_view(in, rows, in_cols)};
+    std::vector<ncnn::Mat> top = {mat_view(out, rows, out_cols)};
+    if (cached->layer->forward(bottom, top, opt) != 0)
+        return false;
+    const ncnn::Mat& res = top[0];
+#else
+    const ncnn::Mat in_mat = mat_view(in, rows, in_cols);
+    ncnn::Mat res = mat_view(out, rows, out_cols);
+    if (cached->layer->forward(in_mat, res, opt) != 0)
+        return false;
+#endif
+    if (res.data != out)
     {
-        if (out_mat.dims != 2
-            || out_mat.w != static_cast<int>(out_cols)
-            || out_mat.h != static_cast<int>(rows)
-            || out_mat.elemsize != sizeof(float))
+        if (res.dims != 2
+            || res.w != static_cast<int>(out_cols)
+            || res.h != static_cast<int>(rows)
+            || res.elemsize != sizeof(float))
         {
             return false;
         }
-        std::memcpy(out, out_mat.data, rows * static_cast<size_t>(out_cols) * sizeof(float));
+        std::memcpy(out, res.data, rows * static_cast<size_t>(out_cols) * sizeof(float));
     }
     return true;
 }
 
-// --- RMSNorm / LayerNorm -----------------------------------------------------
+// Cached RMSNorm and LayerNorm parameter blobs.
 
 struct NormKey
 {
@@ -458,7 +521,7 @@ static bool ncnn_layer_norm(const float* in,
     return run_norm_layer(cached->layer, in, rows, cols, out);
 }
 
-// --- Stateless ncnn layers (Softmax, Swish) ----------------------------------
+// Stateless ncnn Softmax and Swish layers.
 
 struct StaticLayer
 {
@@ -497,7 +560,13 @@ static ncnn::ParamDict softmax_params()
     return pd;
 }
 
-static void ncnn_softmax(float* v, uint32_t rows, uint32_t cols) noexcept
+static ncnn::Layer* swish_layer() noexcept
+{
+    static const StaticLayer shared(ncnn::LayerType::Swish, ncnn::ParamDict{});
+    return shared.layer;
+}
+
+static void softmax(float* v, uint32_t rows, uint32_t cols) noexcept
 {
     if (v == nullptr || rows == 0 || cols == 0)
         return;
@@ -507,8 +576,7 @@ static void ncnn_softmax(float* v, uint32_t rows, uint32_t cols) noexcept
         native_softmax(v, rows, cols);
         return;
     }
-    // ncnn::Softmax is stateless across row widths, so one static instance
-    // serves every shape without locks or per-width caches.
+    // ncnn::Softmax is stateless across widths; share one static instance.
     static const StaticLayer shared(ncnn::LayerType::Softmax, softmax_params());
     if (shared.layer == nullptr)
     {
@@ -522,56 +590,97 @@ static void ncnn_softmax(float* v, uint32_t rows, uint32_t cols) noexcept
         native_softmax(v, rows, cols);
 }
 
-static decltype(CpuMicroOps{}.float_silu_mul) g_scalar_silu_mul = nullptr;
+static decltype(CpuMicroOps{}.float_silu_inplace) g_silu_fb = nullptr;
+static decltype(CpuMicroOps{}.float_silu_mul) g_silu_mul_fb = nullptr;
+static uint32_t g_silu_min = 64;
+static uint32_t g_silu_mul_min = 64;
 
-static void ncnn_silu_mul(float* output,
-                          const float* gate,
-                          const float* up,
-                          float sigmoid_scale,
-                          float up_offset,
-                          uint32_t count) noexcept
+static void silu_inplace(float* v, uint32_t n) noexcept
 {
-    if (count == 0 || output == nullptr || gate == nullptr || up == nullptr)
+    if (n == 0 || v == nullptr)
         return;
-    // Small vectors, parameterized SwiGLU variants, or aliased `output == up` fall back to scalar.
-    if (count < 64 || sigmoid_scale != 1.0f || up_offset != 0.0f || output == up)
+    ncnn::Layer* layer = n >= g_silu_min ? swish_layer() : nullptr;
+    if (layer == nullptr)
     {
-        g_scalar_silu_mul(output, gate, up, sigmoid_scale, up_offset, count);
+        g_silu_fb(v, n);
         return;
     }
-    static const StaticLayer shared(ncnn::LayerType::Swish, ncnn::ParamDict{});
-    if (shared.layer == nullptr)
-    {
-        g_scalar_silu_mul(output, gate, up, sigmoid_scale, up_offset, count);
-        return;
-    }
-
-    if (output != gate)
-        std::memcpy(output, gate, static_cast<size_t>(count) * sizeof(float));
 
     const ncnn::Option opt = make_opt(1, false);
-    ncnn::Mat mat = mat_view_1d(output, count);
-    if (shared.layer->forward_inplace(mat, opt) != 0)
+    ncnn::Mat mat = mat_view_1d(v, n);
+    if (layer->forward_inplace(mat, opt) != 0)
+        g_silu_fb(v, n);
+}
+
+static void silu_mul(float* dst,
+                     const float* gate,
+                     const float* up,
+                     float alpha,
+                     float off,
+                     uint32_t n) noexcept
+{
+    if (n == 0 || dst == nullptr || gate == nullptr || up == nullptr)
+        return;
+    if (n < g_silu_mul_min || alpha != 1.0f || off != 0.0f)
     {
-        g_scalar_silu_mul(output, gate, up, sigmoid_scale, up_offset, count);
+        g_silu_mul_fb(dst, gate, up, alpha, off, n);
         return;
     }
-    for (uint32_t i = 0; i < count; ++i)
-        output[i] *= up[i];
+    const uintptr_t dst_begin = reinterpret_cast<uintptr_t>(dst);
+    const uintptr_t dst_end = dst_begin + static_cast<size_t>(n) * sizeof(float);
+    const uintptr_t up_begin = reinterpret_cast<uintptr_t>(up);
+    const uintptr_t up_end = up_begin + static_cast<size_t>(n) * sizeof(float);
+    ncnn::Layer* layer = (dst_begin < up_end && up_begin < dst_end) ? nullptr : swish_layer();
+    if (layer == nullptr)
+    {
+        g_silu_mul_fb(dst, gate, up, alpha, off, n);
+        return;
+    }
+
+    if (dst != gate)
+        std::memmove(dst, gate, static_cast<size_t>(n) * sizeof(float));
+
+    const ncnn::Option opt = make_opt(1, false);
+    ncnn::Mat mat = mat_view_1d(dst, n);
+    if (layer->forward_inplace(mat, opt) != 0)
+    {
+        g_silu_mul_fb(dst, gate, up, alpha, off, n);
+        return;
+    }
+    float* __restrict d = dst;
+    const float* __restrict u = up;
+    for (uint32_t i = 0; i < n; ++i)
+        d[i] *= u[i];
 }
 
 void register_ncnn_macro_ops(CpuMacroOps& ops) noexcept
 {
-    ops.f32_linear = ncnn_f32_linear;
+    ops.f32_linear = f32_linear;
     ops.rms_norm = ncnn_rms_norm;
     ops.layer_norm = ncnn_layer_norm;
-    ops.softmax = ncnn_softmax;
+    ops.softmax = softmax;
 }
 
-void register_ncnn_scalar_micro_ops(CpuMicroOps& ops) noexcept
+void register_ncnn_micro_ops(CpuMicroOps& ops, uint64_t enabled_isa) noexcept
 {
-    g_scalar_silu_mul = ops.float_silu_mul;
-    ops.float_silu_mul = ncnn_silu_mul;
+    if (enabled_isa == 0)
+    {
+        g_silu_min = 64;
+        g_silu_mul_min = 64;
+    }
+    else if ((enabled_isa & CpuIsaArmNeon) != 0)
+    {
+        g_silu_min = 256;
+        g_silu_mul_min = 512;
+    }
+    else
+    {
+        return;
+    }
+    g_silu_fb = ops.float_silu_inplace;
+    g_silu_mul_fb = ops.float_silu_mul;
+    ops.float_silu_inplace = silu_inplace;
+    ops.float_silu_mul = silu_mul;
 }
 
 const char* ncnn_cpu_arch_name() noexcept

@@ -12,10 +12,10 @@ struct CpuMicroOps;
 // override individual slots afterwards with faster native SIMD paths.
 void register_ncnn_macro_ops(CpuMacroOps& ops) noexcept;
 
-// Overrides scalar-only SwiGLU with ncnn::Swish when no native SIMD ISA is
-// enabled in nmr. Per-head RoPE stays native because per-call ncnn::Mat setup
-// outweighs SIMD gains on head_dim=128.
-void register_ncnn_scalar_micro_ops(CpuMicroOps& ops) noexcept;
+// Overrides scalar or ARM64 NEON SiLU/SwiGLU micro-ops with ncnn::Swish
+// above benchmarked size thresholds while preserving exact native fallbacks
+// for small vectors, parameterized variants, and aliased outputs.
+void register_ncnn_micro_ops(CpuMicroOps& ops, uint64_t enabled_isa) noexcept;
 
 // Queries ncnn base CPU capability, version, and KMP blocktime state without
 // exposing `<cpu.h>` or `<platform.h>` outside `src/kernels/cpu/ncnn/`.

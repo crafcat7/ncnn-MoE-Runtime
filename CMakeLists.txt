@@ -319,32 +319,33 @@ function(ncnn_moe_add_cpu_isa_sources)
         endif()
         target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
         source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
-    elseif(ARG_ISA STREQUAL "ARM_I8MM")
-        if(NOT _has_arm64)
-            return()
-        endif()
-        target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
-        source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
-        if(NOT MSVC AND NOT _is_apple_universal)
-            include(CheckCXXCompilerFlag)
-            check_cxx_compiler_flag("-march=armv8.6-a+dotprod+i8mm" NCNN_MOE_COMPILER_SUPPORTS_I8MM)
-            if(NCNN_MOE_COMPILER_SUPPORTS_I8MM)
-                set_source_files_properties(${ARG_SOURCES} PROPERTIES
-                    COMPILE_OPTIONS "-march=armv8.6-a+dotprod+i8mm;-fno-lto")
-            endif()
-        endif()
-    elseif(ARG_ISA STREQUAL "ARM_SVE2")
-        if(NOT NCNN_MOE_ENABLE_ARM_SVE2 OR NOT _has_arm64 OR MSVC
+    elseif(ARG_ISA MATCHES "^ARM_(FP16|DOTPROD|BF16|I8MM|SVE2)$")
+        if(NOT _has_arm64 OR MSVC OR _is_apple_universal
            OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             return()
         endif()
+        if(ARG_ISA STREQUAL "ARM_SVE2" AND NOT NCNN_MOE_ENABLE_ARM_SVE2)
+            return()
+        endif()
+        if(ARG_ISA STREQUAL "ARM_FP16")
+            set(_arm_flag "-march=armv8.2-a+fp16")
+        elseif(ARG_ISA STREQUAL "ARM_DOTPROD")
+            set(_arm_flag "-march=armv8.2-a+dotprod")
+        elseif(ARG_ISA STREQUAL "ARM_BF16")
+            set(_arm_flag "-march=armv8.6-a+bf16")
+        elseif(ARG_ISA STREQUAL "ARM_I8MM")
+            set(_arm_flag "-march=armv8.6-a+dotprod+i8mm")
+        else()
+            set(_arm_flag "-march=armv8.2-a+sve2")
+        endif()
         include(CheckCXXCompilerFlag)
-        check_cxx_compiler_flag("-march=armv8.2-a+sve2" NCNN_MOE_COMPILER_SUPPORTS_SVE2)
-        if(NCNN_MOE_COMPILER_SUPPORTS_SVE2)
+        check_cxx_compiler_flag("${_arm_flag}" NCNN_MOE_HAS_${ARG_ISA})
+        if(NCNN_MOE_HAS_${ARG_ISA})
             target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
             source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
-            set_source_files_properties(${ARG_SOURCES} PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+sve2")
-            target_compile_definitions(${ARG_TARGET} PRIVATE NCNN_MOE_ARM_SVE2_KERNEL=1)
+            set_source_files_properties(${ARG_SOURCES} PROPERTIES
+                COMPILE_OPTIONS "${_arm_flag};-fno-lto")
+            target_compile_definitions(${ARG_TARGET} PRIVATE NCNN_MOE_${ARG_ISA}_KERNEL=1)
         endif()
     else()
         message(FATAL_ERROR "Unsupported ISA '${ARG_ISA}' in ncnn_moe_add_cpu_isa_sources")
@@ -379,6 +380,21 @@ ncnn_moe_add_cpu_isa_sources(
         src/kernels/cpu/arm/bfloat16_neon.cpp
         src/kernels/cpu/arm/mxfp4_neon.cpp
         src/kernels/cpu/arm/qnk_neon.cpp
+)
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA ARM_FP16
+    SOURCES src/kernels/cpu/arm/vector_neon_fp16.cpp
+)
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA ARM_DOTPROD
+    SOURCES src/kernels/cpu/arm/qnk_neon_dotprod.cpp
+)
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA ARM_BF16
+    SOURCES src/kernels/cpu/arm/bfloat16_neon_bf16.cpp
 )
 ncnn_moe_add_cpu_isa_sources(
     TARGET ncnn_moe

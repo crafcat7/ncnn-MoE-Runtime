@@ -49,11 +49,24 @@ static uint64_t resolve_enabled_isa(uint64_t detected, const std::string& mode) 
     if (mode == "avx2")
         return detected & CpuIsaX86Avx2Fma;
     if (mode == "avx512")
-    {
         return detected & (CpuIsaX86Avx2Fma | CpuIsaX86Avx512 | CpuIsaX86Avx512Vnni | CpuIsaX86Avx512Bf16);
-    }
+    constexpr uint64_t kArmFp16 = CpuIsaArmNeon | CpuIsaArmFp16;
+    constexpr uint64_t kArmDot = kArmFp16 | CpuIsaArmDotProd;
+    constexpr uint64_t kArmBf16 = kArmDot | CpuIsaArmBf16;
+    constexpr uint64_t kArmI8mm = kArmBf16 | CpuIsaArmI8mm;
+    constexpr uint64_t kArmSve2 = kArmI8mm | CpuIsaArmSve | CpuIsaArmSve2;
     if (mode == "neon")
-        return detected & (CpuIsaArmNeon | CpuIsaArmDotProd | CpuIsaArmI8mm | CpuIsaArmSve2);
+        return detected & CpuIsaArmNeon;
+    if (mode == "neon-fp16" || mode == "fp16")
+        return detected & kArmFp16;
+    if (mode == "dotprod" || mode == "neon-dotprod")
+        return detected & kArmDot;
+    if (mode == "bf16" || mode == "neon-bf16")
+        return detected & kArmBf16;
+    if (mode == "i8mm" || mode == "neon-i8mm")
+        return detected & kArmI8mm;
+    if (mode == "sve2" || mode == "arm-sve2")
+        return detected & kArmSve2;
     return detected;
 }
 
@@ -193,10 +206,10 @@ static const CpuDispatchState& cpu_dispatch_state() noexcept
         init.caps.ncnn_macro_active = macro_enabled;
 
         register_scalar_micro_ops(init.ops, init.caps);
-        if (enabled_isa == 0 && macro_enabled)
-            register_ncnn_scalar_micro_ops(init.ops);
         register_x86_micro_ops(init.ops, init.caps, enabled_isa);
         register_arm_micro_ops(init.ops, init.caps, enabled_isa);
+        if (macro_enabled)
+            register_ncnn_micro_ops(init.ops, enabled_isa);
 
         // Register scalar baselines, layer ncnn base ops, then override with
         // faster native SIMD whole-op paths where benchmarks favor native.

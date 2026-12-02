@@ -21,7 +21,7 @@ namespace moe {
 
 static bool q8_activation_kernels()
 {
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__clang__)
+#if defined(__aarch64__) || defined(_M_ARM64)
     return cpu_backend_caps().qnk_q8_supported;
 #else
     // Other platforms fall back to the float path, so the int8 oracles below do
@@ -463,7 +463,8 @@ static void test_concurrent_sidecar()
     for (std::thread& worker : workers)
         worker.join();
     q8_check(!failed.load(std::memory_order_relaxed), "concurrent sidecar output mismatch");
-    q8_check(sidecar != nullptr && !sidecar->q8_pack.empty(), "concurrent sidecar was not published");
+    if (cpu_backend_caps().qnk_i8mm_supported)
+        q8_check(sidecar != nullptr && !sidecar->q8_pack.empty(), "concurrent sidecar was not published");
 }
 
 static void test_shared_q8_activation()
@@ -526,15 +527,16 @@ static void test_shared_q8_activation()
     q8_check(!qnk_q8_input_matches(shared, narrow), "mismatched shared Q8 accepted");
 }
 
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__clang__)
+#if defined(__aarch64__) || defined(_M_ARM64)
 static void test_qnk_rows8_equivalence()
 {
     // Compare the 8-row kernel against the 4-row kernel with the same q8
     // activations; this isolates row-tiling from quantization noise.
     const CpuMicroOps& ops = cpu_micro_ops();
+    const CpuMacroOps& macro = cpu_macro_ops();
     if (!cpu_backend_caps().qnk_q8_supported
-        || ops.qnk_prefill_q8 == nullptr
-        || ops.qnk_prefill_q8_rows8 == nullptr)
+        || macro.qnk_prefill_q8 == nullptr
+        || macro.qnk_prefill_q8_rows8 == nullptr)
     {
         std::cout << "SKIP QnK rows8 equivalence: no ARM dot-product support\n";
         return;
@@ -556,12 +558,12 @@ static void test_qnk_rows8_equivalence()
                              scales.data() + token * blocks, sums.data() + token * blocks, 64);
         ActivationBuffer rows4(4, 8);
         ActivationBuffer rows8(4, 8);
-        ops.qnk_prefill_q8(dtype, matrix.quantized_data.data(), 8, 64,
-                           codes.data(), scales.data(), sums.data(), 4,
-                           rows4.row(0), rows4.columns());
-        ops.qnk_prefill_q8_rows8(dtype, matrix.quantized_data.data(), 8, 64,
-                                 codes.data(), scales.data(), sums.data(), 4,
-                                 rows8.row(0), rows8.columns());
+        macro.qnk_prefill_q8(dtype, matrix.quantized_data.data(), 8, 64,
+                             codes.data(), scales.data(), sums.data(), 4,
+                             rows4.row(0), rows4.columns());
+        macro.qnk_prefill_q8_rows8(dtype, matrix.quantized_data.data(), 8, 64,
+                                   codes.data(), scales.data(), sums.data(), 4,
+                                   rows8.row(0), rows8.columns());
         for (size_t token = 0; token < 4; ++token)
             for (uint32_t row = 0; row < 8; ++row)
             {
@@ -715,7 +717,7 @@ int main()
         ncnn::moe::test_paired_and_rejections();
         std::cout << "[test_q8_activation_path]" << std::endl;
         ncnn::moe::test_q8_activation_path();
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__clang__)
+#if defined(__aarch64__) || defined(_M_ARM64)
         std::cout << "[test_qnk_rows8_equivalence]" << std::endl;
         ncnn::moe::test_qnk_rows8_equivalence();
 #endif

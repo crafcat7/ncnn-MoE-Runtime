@@ -287,7 +287,7 @@ void test_f32_linear_ncnn_pack()
     const uint64_t expected_pack_bytes = expect_pack ? static_cast<uint64_t>(out_cols) * in_cols * sizeof(float) : 0;
     CompiledOperatorTable table;
     CompiledOperator& owner = table.at_mutable(table.allocate());
-    for (uint32_t rows : {32u, 1u})
+    for (uint32_t rows : {32u, 8u, 7u, 1u})
     {
         const ActivationBuffer input = make_input(rows);
         ActivationBuffer packed_out, ref_out;
@@ -323,6 +323,26 @@ void test_f32_linear_ncnn_pack()
     check(hybrid_art.allows_cpu_pack(1024ull * 1024, false));
     check(!hybrid_art.allows_cpu_pack(32ull * 1024 * 1024, false));
     check(hybrid_art.allows_cpu_pack(32ull * 1024 * 1024, true));
+
+    // Exercise unaligned prefill dimensions across ncnn::Gemm / InnerProduct packing.
+    TensorData odd_w;
+    odd_w.dtype = DType::Float32;
+    odd_w.shape = {67, 65};
+    odd_w.float32_data.resize(67u * 65u);
+    for (uint32_t i = 0; i < odd_w.float32_data.size(); ++i)
+        odd_w.float32_data[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 0.0625f;
+    ActivationBuffer odd_in(10, 65);
+    for (uint32_t r = 0; r < 10; ++r)
+    {
+        for (uint32_t c = 0; c < 65; ++c)
+            odd_in.row(r)[c] = static_cast<float>(static_cast<int>((r * 11 + c * 3) % 13) - 6) * 0.125f;
+    }
+    CompiledOperatorTable odd_table;
+    CompiledOperator& odd_owner = odd_table.at_mutable(odd_table.allocate());
+    ActivationBuffer odd_packed, odd_ref;
+    forward_linear(odd_w, odd_in, odd_packed, OptimizationCpuPackedWeights, &odd_owner, ExecutionBackend::Cpu);
+    forward_linear(odd_w, odd_in, odd_ref, 0, nullptr, ExecutionBackend::Cpu);
+    check_out(odd_packed, odd_ref);
 }
 
 void test_vector_scale_add()
@@ -1075,6 +1095,58 @@ void test_float_rope_kernel()
         check_near(values[index], expected[index], 2e-5f);
 }
 
+static void test_silu_case(uint32_t n, float alpha, float off, int alias_mode)
+{
+    std::vector<float> gate(n);
+    std::vector<float> up(n + 16);
+    std::vector<float> dst(n);
+    for (uint32_t i = 0; i < n + 16; ++i)
+    {
+        if (i < n)
+            gate[i] = -3.0f + static_cast<float>(i % 25) * 0.25f;
+        up[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125f;
+    }
+
+    if (alpha == 1.0f && off == 0.0f && alias_mode == 0)
+    {
+        std::vector<float> inplace = gate;
+        float_silu_inplace(inplace.data(), n);
+        for (uint32_t i = 0; i < n; ++i)
+            check_near(inplace[i], gate[i] / (1.0f + std::exp(-gate[i])), 5e-4f);
+    }
+
+    if (alias_mode == 0)
+        float_silu_mul(dst.data(), gate.data(), up.data(), alpha, off, n);
+    else if (alias_mode == 1)
+    {
+        dst = gate;
+        float_silu_mul(dst.data(), dst.data(), up.data(), alpha, off, n);
+    }
+    else if (alias_mode == 2)
+    {
+        dst.assign(up.begin(), up.begin() + n);
+        float_silu_mul(dst.data(), gate.data(), dst.data(), alpha, off, n);
+    }
+    else
+    {
+        // Partial overlap (output precedes up) exercises the overlaps_up fallback.
+        std::vector<float> buf = up;
+        float_silu_mul(buf.data(), gate.data(), buf.data() + 16, alpha, off, n);
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const float expected = gate[i] / (1.0f + std::exp(-alpha * gate[i])) * (up[16 + i] + off);
+            check_near(buf[i], expected, 5e-4f);
+        }
+        return;
+    }
+
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        const float expected = gate[i] / (1.0f + std::exp(-alpha * gate[i])) * (up[i] + off);
+        check_near(dst[i], expected, 5e-4f);
+    }
+}
+
 void test_float_silu_mul()
 {
     std::array<float, 97> gate = {};
@@ -1211,29 +1283,12 @@ void test_float_silu_mul()
     for (size_t index = 0; index < compact_expected.size(); ++index)
         check_near(packed_gate_up[index], compact_expected[index], 5e-4f);
 
-    // Exercise wide (>= 64) SwiGLU dispatch including ncnn::Swish scalar fallback
-    // and the `output == up` aliasing guard.
-    constexpr uint32_t wide_count = 128;
-    std::array<float, wide_count> wide_gate = {};
-    std::array<float, wide_count> wide_up = {};
-    std::array<float, wide_count> wide_out = {};
-    for (uint32_t i = 0; i < wide_count; ++i)
-    {
-        wide_gate[i] = -3.0f + static_cast<float>(i % 25) * 0.25f;
-        wide_up[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125f;
-    }
-    std::array<float, wide_count> wide_alias_gate = wide_gate;
-    std::array<float, wide_count> wide_alias_up = wide_up;
-    float_silu_mul(wide_out.data(), wide_gate.data(), wide_up.data(), 1.0f, 0.0f, wide_count);
-    float_silu_mul(wide_alias_gate.data(), wide_alias_gate.data(), wide_up.data(), 1.0f, 0.0f, wide_count);
-    float_silu_mul(wide_alias_up.data(), wide_gate.data(), wide_alias_up.data(), 1.0f, 0.0f, wide_count);
-    for (uint32_t i = 0; i < wide_count; ++i)
-    {
-        const float expected = wide_gate[i] / (1.0f + std::exp(-wide_gate[i])) * wide_up[i];
-        check_near(wide_out[i], expected, 5e-4f);
-        check_near(wide_alias_gate[i], expected, 5e-4f);
-        check_near(wide_alias_up[i], expected, 5e-4f);
-    }
+    // Dispatch boundaries: 64 (scalar), 256 (NEON inplace), 512 (NEON mul), plus tail/alias/alpha.
+    for (uint32_t n : {63u, 64u, 255u, 256u, 511u, 512u, 519u})
+        test_silu_case(n, 1.0f, 0.0f, 0);
+    for (int alias_mode : {1, 2, 3})
+        test_silu_case(519u, 1.0f, 0.0f, alias_mode);
+    test_silu_case(519u, 1.702f, 1.0f, 0);
 }
 
 void test_float_sigmoid_mul()
@@ -1546,6 +1601,41 @@ void test_dense_expert_thread_budget()
     }
 }
 
+static float f32_from_bits(uint32_t bits) noexcept
+{
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void test_f32_to_bf16(uint32_t n)
+{
+    static const uint32_t k_edge_bits[] = {
+        0x3f333333u, // 0.7f
+        0xbf333333u, // -0.7f
+        0x3f808000u, // even-tie
+        0x3f818000u, // odd-tie
+        0xbf808000u, // -even-tie
+        0xbf818000u, // -odd-tie
+        0x00000000u, // +0
+        0x80000000u, // -0
+        0x7f800000u, // +inf
+        0xff800000u, // -inf
+        0x7fc00000u, // qNaN
+    };
+    std::vector<float> src(n);
+    std::vector<uint16_t> dst(n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        src[i] = i < std::size(k_edge_bits)
+                     ? f32_from_bits(k_edge_bits[i])
+                     : (static_cast<float>(static_cast<int>(i % 17) - 8) * 0.03125f + static_cast<float>(i) * 1e-5f);
+    }
+    float_to_bfloat16_array(dst.data(), src.data(), n);
+    for (uint32_t i = 0; i < n; ++i)
+        check(dst[i] == float_to_bfloat16(src[i]));
+}
+
 void test_bfloat16_vector_kernels()
 {
     std::array<uint16_t, 129> weights = {};
@@ -1641,13 +1731,8 @@ void test_bfloat16_vector_kernels()
         check(error <= tolerance);
     }
 
-    std::array<float, 37> bf16_in = {};
-    std::array<uint16_t, 37> bf16_out = {};
-    for (size_t index = 0; index < bf16_in.size(); ++index)
-        bf16_in[index] = static_cast<float>(static_cast<int>(index % 17) - 8) * 0.03125f + static_cast<float>(index) * 1e-5f;
-    float_to_bfloat16_array(bf16_out.data(), bf16_in.data(), static_cast<uint32_t>(bf16_in.size()));
-    for (size_t index = 0; index < bf16_in.size(); ++index)
-        check(static_cast<bool>(bf16_out[index] == float_to_bfloat16(bf16_in[index])));
+    for (uint32_t n : {0u, 3u, 4u, 15u, 16u, 19u, 67u})
+        test_f32_to_bf16(n);
 }
 
 void test_activation_buffer_reset()
