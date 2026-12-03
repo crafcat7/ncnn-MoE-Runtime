@@ -54,7 +54,7 @@ static void scalar_quantize_float8_e4m3(const float* source,
     }
 }
 
-void register_scalar_float8_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept
+void register_scalar_float8_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept
 {
     ops.float8_e4m3_block_dot = scalar_float8_e4m3_block_dot;
     ops.float8_e4m3_block_dot_rows4 = scalar_float8_e4m3_block_dot_rows4;

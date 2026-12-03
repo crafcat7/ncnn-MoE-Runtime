@@ -7,7 +7,7 @@
 namespace ncnn {
 namespace moe {
 
-void register_x86_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enabled_isa) noexcept
+void register_x86_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t enabled_isa) noexcept
 {
 #if defined(NCNN_MOE_X86_SIMD) \
     && (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
@@ -19,11 +19,15 @@ void register_x86_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enab
         ops.float_gemm_4x8 = avx2_float_gemm_4x8;
         ops.bfloat16_gemm_4x8 = avx2_bfloat16_gemm_4x8;
         ops.float_exp_inplace = avx2_float_exp_inplace;
+        ops.f32_scale_max = avx2_f32_scale_max;
+        ops.f32_softmax = avx2_f32_softmax;
         ops.float_silu_inplace = avx2_float_silu_inplace;
         ops.int8_float_dot = avx2_int8_float_dot;
         ops.float_l2_scale_inplace = avx2_float_l2_scale_inplace;
         ops.float_rms_scale_inplace = avx2_float_rms_scale_inplace;
         ops.float_rms_norm = avx2_float_rms_norm;
+        ops.float_layer_norm = avx2_float_layer_norm;
+        ops.bfloat16_layer_norm = avx2_bfloat16_layer_norm;
         ops.bfloat16_rms_norm = avx2_bfloat16_rms_norm;
         ops.float_rope_inplace = avx2_float_rope_inplace;
         ops.float_scale_inplace = avx2_float_scale_inplace;
@@ -47,20 +51,12 @@ void register_x86_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enab
 
         ops.unpack_gguf_mxfp4_rows = avx2_unpack_gguf_mxfp4_rows;
         ops.mxfp4_dot = avx2_mxfp4_dot;
-        ops.mxfp4_gemm_row = avx2_mxfp4_gemm_row;
-        ops.mxfp4_matmul_rows2 = avx2_mxfp4_matmul_rows2;
-        ops.mxfp4_matmul_row_pairs = avx2_mxfp4_matmul_row_pairs;
         ops.mxfp4_q8_dot = avx2_mxfp4_q8_dot;
         ops.mxfp4_q8_quantize = avx2_mxfp4_q8_quantize;
-        ops.mxfp4_q8_gemm_row = avx2_mxfp4_q8_gemm_row;
-        ops.mxfp4_q8_matmul_rows2 = avx2_mxfp4_q8_matmul_rows2;
-        ops.mxfp4_q8_matmul_row_pairs = avx2_mxfp4_q8_matmul_row_pairs;
-        ops.mxfp4_q8_packed_gemm = avx2_mxfp4_q8_packed_gemm;
 
         ops.qnk_dequantize_block_32 = avx2_qnk_deq32;
         ops.qnk_dot_block = avx2_qnk_dot_block;
         ops.qnk_dot_row = avx2_qnk_dot_row;
-        ops.qnk_gemm = avx2_qnk_gemm;
         ops.qnk_q8k_quantize = avx2_qnk_q8k_quantize;
         ops.qnk_q8_quant = avx2_qnk_q8_quant;
         ops.qnk_q8_row = avx2_qnk_q8_row;
@@ -86,11 +82,15 @@ void register_x86_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enab
         ops.float_gemm_4x8 = avx512_float_gemm_4x8;
         ops.bfloat16_gemm_4x8 = avx512_bfloat16_gemm_4x8;
         ops.float_exp_inplace = avx512_float_exp_inplace;
+        ops.f32_scale_max = avx512_f32_scale_max;
+        ops.f32_softmax = avx512_f32_softmax;
         ops.float_silu_inplace = avx512_float_silu_inplace;
         ops.int8_float_dot = avx512_int8_float_dot;
         ops.float_l2_scale_inplace = avx512_float_l2_scale_inplace;
         ops.float_rms_scale_inplace = avx512_float_rms_scale_inplace;
         ops.float_rms_norm = avx512_float_rms_norm;
+        ops.float_layer_norm = avx512_float_layer_norm;
+        ops.bfloat16_layer_norm = avx512_bfloat16_layer_norm;
         ops.bfloat16_rms_norm = avx512_bfloat16_rms_norm;
         ops.float_rope_inplace = avx512_float_rope_inplace;
         ops.float_scale_inplace = avx512_float_scale_inplace;
@@ -117,14 +117,9 @@ void register_x86_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enab
         ops.quantize_float8_e4m3 = avx512_quantize_float8_e4m3;
 
         ops.mxfp4_dot = avx512_mxfp4_dot;
-        ops.mxfp4_gemm_row = avx512_mxfp4_gemm_row;
-        ops.mxfp4_matmul_rows2 = avx512_mxfp4_matmul_rows2;
-        ops.mxfp4_matmul_row_pairs = avx512_mxfp4_matmul_row_pairs;
         ops.mxfp4_q8_quantize = avx512_mxfp4_q8_quantize;
-        ops.mxfp4_q8_packed_gemm = avx512_mxfp4_q8_packed_gemm;
 
         ops.qnk_dot_block = avx512_qnk_dot_block;
-        ops.qnk_gemm = avx512_qnk_gemm;
         ops.qnk_q8k_quantize = avx512_qnk_q8k_quantize;
 
         caps.active_isa_flags |= CpuIsaX86Avx512;
@@ -143,17 +138,60 @@ void register_x86_cpu_ops(CpuKernelOps& ops, CpuBackendCaps& caps, uint64_t enab
     {
         ops.float_to_bfloat16_array = avx512_float_to_bfloat16_array;
         ops.bfloat16_pair_dot = avx512_bfloat16_pair_dot;
-        ops.bfloat16_single_token_linear = avx512_bfloat16_single_token_linear;
-        ops.bfloat16_batched_linear = avx512_bfloat16_batched_linear;
         ops.bfloat16_float8_e4m3_block_dot = avx512_bfloat16_float8_e4m3_block_dot;
         ops.bfloat16_float8_e4m3_block_dot_rows = avx512_bfloat16_float8_e4m3_block_dot_rows;
-        ops.bfloat16_float8_e4m3_block_dot_rows_batch = avx512_bfloat16_float8_e4m3_block_dot_rows_batch;
         caps.bf16_fast_dp = true;
         caps.active_isa_flags |= CpuIsaX86Avx512Bf16;
     }
 #else
     (void)ops;
     (void)caps;
+    (void)enabled_isa;
+#endif
+}
+
+void register_x86_macro_ops(CpuMacroOps& ops, uint64_t enabled_isa) noexcept
+{
+#if defined(NCNN_MOE_X86_SIMD) \
+    && (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
+    if ((enabled_isa & (CpuIsaX86Avx2Fma | CpuIsaX86Avx512)) != 0)
+    {
+        // AVX2/AVX-512 native SIMD RMSNorm and LayerNorm beat ncnn without
+        // tensor packing or copy overhead; Softmax stays on ncnn_softmax.
+        ops.rms_norm = native_rms_norm;
+        ops.layer_norm = native_layer_norm;
+    }
+    if ((enabled_isa & CpuIsaX86Avx2Fma) != 0)
+    {
+        ops.mxfp4_gemm_row = avx2_mxfp4_gemm_row;
+        ops.mxfp4_matmul_rows2 = avx2_mxfp4_matmul_rows2;
+        ops.mxfp4_matmul_row_pairs = avx2_mxfp4_matmul_row_pairs;
+        ops.mxfp4_q8_gemm_row = avx2_mxfp4_q8_gemm_row;
+        ops.mxfp4_q8_matmul_rows2 = avx2_mxfp4_q8_matmul_rows2;
+        ops.mxfp4_q8_matmul_row_pairs = avx2_mxfp4_q8_matmul_row_pairs;
+        ops.mxfp4_q8_packed_gemm = avx2_mxfp4_q8_packed_gemm;
+        ops.qnk_gemm = avx2_qnk_gemm;
+    }
+    if ((enabled_isa & CpuIsaX86Avx512) != 0)
+    {
+        // Zero-spill AVX-512 4x4 FP32 GEMM beats ncnn::InnerProduct across
+        // prefill and 1x4096x4096 decode with zero weight-packing overhead.
+        ops.f32_linear = nullptr;
+        ops.mxfp4_gemm_row = avx512_mxfp4_gemm_row;
+        ops.mxfp4_matmul_rows2 = avx512_mxfp4_matmul_rows2;
+        ops.mxfp4_matmul_row_pairs = avx512_mxfp4_matmul_row_pairs;
+        ops.mxfp4_q8_packed_gemm = avx512_mxfp4_q8_packed_gemm;
+        ops.qnk_gemm = avx512_qnk_gemm;
+    }
+    if ((enabled_isa & CpuIsaX86Avx512) != 0
+        && (enabled_isa & CpuIsaX86Avx512Bf16) != 0)
+    {
+        ops.bfloat16_single_token_linear = avx512_bfloat16_single_token_linear;
+        ops.bfloat16_batched_linear = avx512_bfloat16_batched_linear;
+        ops.bfloat16_float8_e4m3_block_dot_rows_batch = avx512_bfloat16_float8_e4m3_block_dot_rows_batch;
+    }
+#else
+    (void)ops;
     (void)enabled_isa;
 #endif
 }

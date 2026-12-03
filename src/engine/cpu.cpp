@@ -1,5 +1,6 @@
 #include "cpu.h"
 
+#include "kernels/cpu/ncnn/ncnn_macro.h"
 #include "ncnn/moe/runtime.h"
 
 #include <algorithm>
@@ -42,18 +43,22 @@
 #define NCNN_MOE_HWCAP_ASIMDDP_BIT 20
 #define HWCAP_ASIMDDP              (1UL << NCNN_MOE_HWCAP_ASIMDDP_BIT)
 #endif
+#ifndef HWCAP_ASIMDHP
+#define NCNN_MOE_HWCAP_ASIMDHP_BIT 10
+#define HWCAP_ASIMDHP              (1UL << NCNN_MOE_HWCAP_ASIMDHP_BIT)
+#endif
 #ifndef HWCAP2_I8MM
 #define NCNN_MOE_HWCAP2_I8MM_BIT 13
 #define HWCAP2_I8MM              (1UL << NCNN_MOE_HWCAP2_I8MM_BIT)
+#endif
+#ifndef HWCAP2_BF16
+#define NCNN_MOE_HWCAP2_BF16_BIT 14
+#define HWCAP2_BF16              (1UL << NCNN_MOE_HWCAP2_BF16_BIT)
 #endif
 #endif
 
 #if defined(_OPENMP)
 #include <omp.h>
-#endif
-
-#if defined(_OPENMP) && defined(NCNN_MOE_USE_NCNN) && NCNN_MOE_USE_NCNN
-#include <cpu.h>
 #endif
 
 namespace ncnn {
@@ -216,23 +221,48 @@ static uint64_t detect_cpu_isa_flags() noexcept
     flags |= CpuIsaArmSve2;
 #endif
 #if defined(__linux__) && defined(__aarch64__)
-    if ((getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0)
+    const unsigned long hwcap = getauxval(AT_HWCAP);
+    const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+    if ((hwcap & HWCAP_ASIMDHP) != 0)
+        flags |= CpuIsaArmFp16;
+    if ((hwcap & HWCAP_ASIMDDP) != 0)
         flags |= CpuIsaArmDotProd;
-    if ((getauxval(AT_HWCAP2) & HWCAP2_I8MM) != 0)
+    if ((hwcap2 & HWCAP2_BF16) != 0)
+        flags |= CpuIsaArmBf16;
+    if ((hwcap2 & HWCAP2_I8MM) != 0)
         flags |= CpuIsaArmI8mm;
 #elif defined(__APPLE__)
+    if (apple_arm_feature("hw.optional.arm.FEAT_FP16"))
+        flags |= CpuIsaArmFp16;
     if (apple_arm_feature("hw.optional.arm.FEAT_DotProd"))
         flags |= CpuIsaArmDotProd;
+    if (apple_arm_feature("hw.optional.arm.FEAT_BF16"))
+        flags |= CpuIsaArmBf16;
     if (apple_arm_feature("hw.optional.arm.FEAT_I8MM"))
         flags |= CpuIsaArmI8mm;
 #elif defined(_WIN32)
+#ifdef PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE
+    if (IsProcessorFeaturePresent(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE))
+        flags |= CpuIsaArmFp16;
+#endif
 #ifdef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
     if (IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE))
         flags |= CpuIsaArmDotProd;
 #endif
+#ifdef PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE
+    if (IsProcessorFeaturePresent(PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE))
+        flags |= CpuIsaArmBf16;
+#endif
 #ifdef PF_ARM_V86_I8MM_INSTRUCTIONS_AVAILABLE
     if (IsProcessorFeaturePresent(PF_ARM_V86_I8MM_INSTRUCTIONS_AVAILABLE))
         flags |= CpuIsaArmI8mm;
+#endif
+#else
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    flags |= CpuIsaArmFp16;
+#endif
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    flags |= CpuIsaArmBf16;
 #endif
 #endif
 #elif defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
@@ -381,14 +411,18 @@ std::string cpu_isa_names(uint64_t flags)
     std::string names;
     if (has_flag(flags, CpuIsaArmNeon))
         append_name(names, "neon");
+    if (has_flag(flags, CpuIsaArmFp16))
+        append_name(names, "fp16");
+    if (has_flag(flags, CpuIsaArmDotProd))
+        append_name(names, "dotprod");
+    if (has_flag(flags, CpuIsaArmBf16))
+        append_name(names, "bf16");
+    if (has_flag(flags, CpuIsaArmI8mm))
+        append_name(names, "i8mm");
     if (has_flag(flags, CpuIsaArmSve))
         append_name(names, "sve");
     if (has_flag(flags, CpuIsaArmSve2))
         append_name(names, "sve2");
-    if (has_flag(flags, CpuIsaArmDotProd))
-        append_name(names, "dotprod");
-    if (has_flag(flags, CpuIsaArmI8mm))
-        append_name(names, "i8mm");
     if (has_flag(flags, CpuIsaX86Avx2Fma))
         append_name(names, "avx2-fma");
     if (has_flag(flags, CpuIsaX86Avx512))
@@ -467,15 +501,14 @@ CpuOpenMpThreadLimitScope::CpuOpenMpThreadLimitScope() noexcept
     : previous(cpu_openmp_thread_limit_override)
 #endif
 {
-#if defined(_OPENMP) && defined(NCNN_MOE_USE_NCNN) && NCNN_MOE_USE_NCNN \
-    && (defined(__clang__) || defined(_OPENMP_LLVM_RUNTIME))
+#if defined(_OPENMP) && (defined(__clang__) || defined(_OPENMP_LLVM_RUNTIME))
     if (cpu_openmp_thread_limit() <= 1)
         return;
 
-    previous_blocktime = ncnn::get_kmp_blocktime();
+    previous_blocktime = ncnn_kmp_blocktime();
     if (previous_blocktime != 1)
     {
-        ncnn::set_kmp_blocktime(1);
+        ncnn_set_kmp_blocktime(1);
         restore_blocktime = true;
     }
 #endif
@@ -483,10 +516,9 @@ CpuOpenMpThreadLimitScope::CpuOpenMpThreadLimitScope() noexcept
 
 CpuOpenMpThreadLimitScope::~CpuOpenMpThreadLimitScope() noexcept
 {
-#if defined(_OPENMP) && defined(NCNN_MOE_USE_NCNN) && NCNN_MOE_USE_NCNN \
-    && (defined(__clang__) || defined(_OPENMP_LLVM_RUNTIME))
+#if defined(_OPENMP) && (defined(__clang__) || defined(_OPENMP_LLVM_RUNTIME))
     if (restore_blocktime)
-        ncnn::set_kmp_blocktime(previous_blocktime);
+        ncnn_set_kmp_blocktime(previous_blocktime);
 #endif
 #if defined(_OPENMP)
     cpu_openmp_thread_limit_override = previous;

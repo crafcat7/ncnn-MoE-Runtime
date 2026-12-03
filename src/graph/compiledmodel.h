@@ -9,8 +9,8 @@
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/types.h"
-#include "backends/ncnn/vulkan.h"
-#include "backends/ncnn/expert/plan.h"
+#include "backends/vulkan/vulkan.h"
+#include "backends/vulkan/expert/plan.h"
 #include "storage/weightstore.h"
 
 #include <cstdint>

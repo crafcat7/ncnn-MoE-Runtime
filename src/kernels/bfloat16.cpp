@@ -16,26 +16,26 @@ const char* bfloat16_dot_kernel_name() noexcept
 
 float bfloat16_dot(const uint16_t* weights, const float* input, uint32_t count) noexcept
 {
-    return cpu_ops().bfloat16_dot(weights, input, count);
+    return cpu_micro_ops().bfloat16_dot(weights, input, count);
 }
 
 void float_to_bfloat16_array(uint16_t* output,
                              const float* input,
                              uint32_t count) noexcept
 {
-    cpu_ops().float_to_bfloat16_array(output, input, count);
+    cpu_micro_ops().float_to_bfloat16_array(output, input, count);
 }
 
 float bfloat16_pair_dot(const uint16_t* left,
                         const uint16_t* right,
                         uint32_t count) noexcept
 {
-    return cpu_ops().bfloat16_pair_dot(left, right, count);
+    return cpu_micro_ops().bfloat16_pair_dot(left, right, count);
 }
 
 void bfloat16_scaled_add(float* output, const uint16_t* input, float scale, uint32_t count) noexcept
 {
-    cpu_ops().bfloat16_scaled_add(output, input, scale, count);
+    cpu_micro_ops().bfloat16_scaled_add(output, input, scale, count);
 }
 
 void pv_bf16(float* output,
@@ -48,7 +48,7 @@ void pv_bf16(float* output,
              uint32_t count1,
              uint32_t columns) noexcept
 {
-    cpu_ops().pv_bf16(output, values0, value_stride, weights0, count0, values1, weights1, count1, columns);
+    cpu_micro_ops().pv_bf16(output, values0, value_stride, weights0, count0, values1, weights1, count1, columns);
 }
 
 const char* bfloat16_batched_linear_kernel_name(uint64_t optimization_flags) noexcept
@@ -96,18 +96,18 @@ bool forward_linear_bf16(const uint16_t* weights,
     if (output_columns < 128 || operation_count < 1024 * 1024)
         return false;
 
-    const CpuKernelOps& ops = cpu_ops();
+    const CpuMacroOps& macro_ops = cpu_macro_ops();
     const int team_size = thread_count > 1 ? thread_count : 1;
-    if (token_count == 1 && ops.bfloat16_single_token_linear != nullptr)
+    if (token_count == 1 && macro_ops.bfloat16_single_token_linear != nullptr)
     {
-        ops.bfloat16_single_token_linear(weights, input, output_columns, input_columns, output, team_size);
+        macro_ops.bfloat16_single_token_linear(weights, input, output_columns, input_columns, output, team_size);
         return true;
     }
-    if (ops.bfloat16_batched_linear != nullptr)
+    if (macro_ops.bfloat16_batched_linear != nullptr)
     {
         static thread_local std::vector<uint16_t> packed_input;
-        ops.bfloat16_batched_linear(weights, input, input_stride, token_count, output_columns,
-                                    input_columns, output, output_stride, team_size, packed_input);
+        macro_ops.bfloat16_batched_linear(weights, input, input_stride, token_count, output_columns,
+                                          input_columns, output, output_stride, team_size, packed_input);
         return true;
     }
     return false;

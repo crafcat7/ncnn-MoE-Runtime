@@ -73,6 +73,8 @@ float f32_scale_max(float* values, float scale, uint32_t count) noexcept;
 void float_exp_inplace(float* values, uint32_t count) noexcept;
 // Exp((scores - maximum)) in one pass and return the sum.
 float f32_softmax(float* values, uint32_t count, float maximum) noexcept;
+// Row-wise softmax over [rows, cols] row-major FP32 data, in place.
+void softmax_inplace(float* v, uint32_t rows, uint32_t cols) noexcept;
 [[nodiscard]] bool float_exp_simd_available() noexcept;
 void float_silu_inplace(float* values, uint32_t count) noexcept;
 float int8_float_dot(const int8_t* left, const float* right, uint32_t count) noexcept;
@@ -80,6 +82,10 @@ void float_l2_scale_inplace(float* values, float epsilon, uint32_t count) noexce
 void float_rms_scale_inplace(float* values, float epsilon, uint32_t count) noexcept;
 void float_rms_norm(float* output, const float* input, const float* weight,
                     float epsilon, float weight_offset, uint32_t count) noexcept;
+void float_layer_norm(float* output, const float* input, const float* weight,
+                      const float* bias, float epsilon, uint32_t count) noexcept;
+void bfloat16_layer_norm(float* output, const float* input, const uint16_t* weight,
+                         const uint16_t* bias, float epsilon, uint32_t count) noexcept;
 void bfloat16_rms_norm(float* output, const float* input, const uint16_t* weight,
                        float epsilon, float weight_offset, uint32_t count) noexcept;
 void float_rope_inplace(float* values, const float* cosine, const float* sine,

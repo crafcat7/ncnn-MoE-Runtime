@@ -1,10 +1,8 @@
 #include "kernels/cpu/arm/arm_internal.h"
 
-#include "engine/cpu.h"
 #include "kernels/ops.h"
 #include "kernels/qnk.h"
 #include "kernels/vector.h"
-#include "ncnn/moe/runtime.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 
@@ -13,7 +11,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -21,6 +18,7 @@
 
 namespace ncnn {
 namespace moe {
+
 static inline float load_f16(const uint8_t* data) noexcept
 {
     uint16_t bits = 0;
@@ -28,18 +26,6 @@ static inline float load_f16(const uint8_t* data) noexcept
     return f16_to_f32(bits);
 }
 
-bool neon_qnk_i8mm_supported() noexcept
-{
-#if !defined(__ARM_FEATURE_MATMUL_INT8)
-    // Without the compile-time feature the kernels below are empty stubs;
-    // claiming support would leave the projection output unwritten.
-    return false;
-#else
-    return (cpu_isa_flags() & CpuIsaArmI8mm) != 0;
-#endif
-}
-
-#if defined(__ARM_FEATURE_MATMUL_INT8)
 void neon_qnk_prefill_q8_0_gemm8(const uint8_t* weight_pack,
                                  std::size_t rows,
                                  uint32_t columns,
@@ -255,83 +241,8 @@ void neon_qnk_prefill_q8_0_gemm4(const uint8_t* weight_pack,
             vst1q_f32(output + (first_token + row) * output_stride + first_row, acc_f32[row]);
     }
 }
-#else
-void neon_qnk_prefill_q8_0_gemm4(const uint8_t*,
-                                 std::size_t,
-                                 uint32_t,
-                                 const uint8_t*,
-                                 const float*,
-                                 std::size_t,
-                                 float*,
-                                 std::size_t) noexcept
-{
-}
-
-void neon_qnk_prefill_q8_0_gemm8(const uint8_t*,
-                                 std::size_t,
-                                 uint32_t,
-                                 const uint8_t*,
-                                 const float*,
-                                 std::size_t,
-                                 float*,
-                                 std::size_t) noexcept
-{
-}
-
-void neon_qnk_prefill_q8_0_gemm16(const uint8_t*,
-                                  std::size_t,
-                                  uint32_t,
-                                  const uint8_t*,
-                                  const float*,
-                                  std::size_t,
-                                  float*,
-                                  std::size_t) noexcept
-{
-}
-
-#endif
 
 } // namespace moe
 } // namespace ncnn
 
-#else
-namespace ncnn {
-namespace moe {
-bool neon_qnk_i8mm_supported() noexcept
-{ return false; }
-void neon_qnk_prefill_q8_0_gemm4(const uint8_t*,
-                                 std::size_t,
-                                 uint32_t,
-                                 const uint8_t*,
-                                 const float*,
-                                 std::size_t,
-                                 float*,
-                                 std::size_t) noexcept
-{
-}
-
-void neon_qnk_prefill_q8_0_gemm8(const uint8_t*,
-                                 std::size_t,
-                                 uint32_t,
-                                 const uint8_t*,
-                                 const float*,
-                                 std::size_t,
-                                 float*,
-                                 std::size_t) noexcept
-{
-}
-
-void neon_qnk_prefill_q8_0_gemm16(const uint8_t*,
-                                  std::size_t,
-                                  uint32_t,
-                                  const uint8_t*,
-                                  const float*,
-                                  std::size_t,
-                                  float*,
-                                  std::size_t) noexcept
-{
-}
-
-} // namespace moe
-} // namespace ncnn
 #endif

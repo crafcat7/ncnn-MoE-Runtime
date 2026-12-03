@@ -1,6 +1,7 @@
 #include "router.h"
 
 #include "kernels/fastmath.h"
+#include "kernels/vector.h"
 
 #include <algorithm>
 #include <array>
@@ -65,15 +66,8 @@ static void router_scores(const float* logits, uint32_t size, RouterScoreFunctio
     scores.resize(size);
     if (score_function == RouterScoreFunction::Softmax)
     {
-        const float maximum = *std::max_element(logits, logits + size);
-        float sum = 0.0f;
-        for (uint32_t index = 0; index < size; ++index)
-        {
-            scores[index] = float_approximate_exp(logits[index] - maximum);
-            sum += scores[index];
-        }
-        for (float& score : scores)
-            score /= sum;
+        std::copy(logits, logits + size, scores.begin());
+        softmax_inplace(scores.data(), 1, size);
         return;
     }
 

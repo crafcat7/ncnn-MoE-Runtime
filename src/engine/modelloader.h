@@ -37,6 +37,7 @@ private:
     [[nodiscard]] Result<void> create_expert_backend(const std::vector<uint64_t>& gpu_cache_sizes,
                                                      const std::vector<std::shared_ptr<ExpertVictimCache>>& victim_caches);
     [[nodiscard]] Result<void> configure_resident();
+    void finalize_auto_hybrid_mode(bool partial_banks) noexcept;
 
     [[nodiscard]] uint32_t resolve_expert_io_threads() const;
 
@@ -52,6 +53,7 @@ private:
 
     uint64_t requested_gpu_cache_size = 0;
     bool use_auto_gpu_cache = false;
+    bool auto_hybrid_mode = false;
     bool native_quantized_experts = false;
 };
 

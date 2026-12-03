@@ -1,8 +1,8 @@
 #include "statecache.h"
 
-#include "backends/ncnn/layer/gateddeltanet_vulkan.h"
-#include "backends/ncnn/layer/qsaattention_vulkan.h"
-#include "backends/ncnn/net/residual_layer.h"
+#include "backends/vulkan/layer/gateddeltanet_vulkan.h"
+#include "backends/vulkan/layer/qsaattention_vulkan.h"
+#include "backends/vulkan/net/residual_layer.h"
 
 namespace ncnn {
 namespace moe {

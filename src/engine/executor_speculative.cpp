@@ -10,7 +10,7 @@
 #include "kernels/latentattention.h"
 #include "kernels/ops.h"
 #include "storage/expertcache.h"
-#include "backends/ncnn/vulkan.h"
+#include "backends/vulkan/vulkan.h"
 #include "ncnn/moe/session.h"
 
 #include <algorithm>
@@ -184,7 +184,7 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
         if (execution.shared_expert_group >= graph.layers.size())
             return Error{ErrorCode::InternalError, "speculative execution graph has no shared Expert binding"};
         const bool require_gpu = graph.layers[execution.shared_expert_group].backend == ExecutionBackend::Vulkan
-                                 && model.opt.hybrid_mode == HybridMode::HybridExperts;
+                                 && uses_vulkan(model.opt.hybrid_mode);
         return forward_shared_expert(model, moe, layer_state.normalized, layer_state.shared_expert_output,
                                      layer_state.shared_expert_workspace, {}, nullptr, false, require_gpu);
     };

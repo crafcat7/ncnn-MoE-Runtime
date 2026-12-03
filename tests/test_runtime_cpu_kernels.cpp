@@ -1,31 +1,411 @@
 #include "test_runtime_decls.h"
 #include "test_runtime_support.h"
 
+#include "graph/compiledoperator.h"
+#include "kernels/cpu/cpu_macro_ops.h"
+
 namespace ncnn {
 namespace moe {
 
-void test_float_scaled_add()
+void test_norm_kernels()
 {
-    std::array<float, 17> output = {};
-    std::array<float, 17> input = {};
-    std::array<float, 17> expected = {};
-    constexpr float scale = -0.375f;
-    for (size_t index = 0; index < output.size(); ++index)
+    const auto make_weight = [](DType dtype, const std::vector<float>& vals) {
+        TensorData w;
+        w.dtype = dtype;
+        w.shape = {static_cast<uint32_t>(vals.size())};
+        if (dtype == DType::Float32)
+        {
+            w.float32_data = vals;
+        }
+        else
+        {
+            w.bfloat16_data.resize(vals.size());
+            for (size_t i = 0; i < vals.size(); ++i)
+                w.bfloat16_data[i] = float_to_bfloat16(vals[i]);
+        }
+        return w;
+    };
+
+    const auto verify_norm = [&](uint32_t rows, uint32_t cols, float eps, bool multi_path) {
+        ActivationBuffer input(rows, cols);
+        std::vector<float> g_vals(cols);
+        std::vector<float> b_vals(cols);
+        for (uint32_t col = 0; col < cols; ++col)
+        {
+            g_vals[col] = 0.5f + static_cast<float>(col % 7) * 0.125f;
+            b_vals[col] = -0.25f + static_cast<float>(col % 5) * 0.125f;
+        }
+        for (uint32_t r = 0; r < rows; ++r)
+        {
+            for (uint32_t c = 0; c < cols; ++c)
+                input.row(r)[c] = static_cast<float>(static_cast<int>((r * 13 + c * 3) % 15) - 7) * 0.25f;
+        }
+
+        const TensorData gamma_f32 = make_weight(DType::Float32, g_vals);
+        const TensorData beta_f32 = make_weight(DType::Float32, b_vals);
+        const TensorData gamma_bf16 = make_weight(DType::BFloat16, g_vals);
+        const TensorData beta_bf16 = make_weight(DType::BFloat16, b_vals);
+        const float rms_offset = multi_path ? 0.0f : 0.25f;
+
+        ActivationBuffer ln_f32, ln_bf16, rms_f32, rms_bf16;
+        forward_layer_norm(input, gamma_f32, beta_f32, eps, ln_f32);
+        forward_layer_norm(input, gamma_bf16, beta_bf16, eps, ln_bf16);
+        forward_rms_norm(input, gamma_f32, eps, rms_f32, 0.0f);
+        forward_rms_norm(input, gamma_bf16, eps, rms_bf16, rms_offset);
+
+        ActivationBuffer ln_inplace = input;
+        ActivationBuffer rms_inplace = input;
+        if (multi_path)
+        {
+            forward_layer_norm(ln_inplace, gamma_f32, beta_f32, eps, ln_inplace);
+            forward_rms_norm(rms_inplace, gamma_f32, eps, rms_inplace, 0.0f);
+        }
+
+        std::vector<float> micro_f32(cols);
+        std::vector<float> micro_bf16(cols);
+        float_layer_norm(micro_f32.data(), input.row(0), gamma_f32.float32_data.data(), beta_f32.float32_data.data(), eps, cols);
+        bfloat16_layer_norm(micro_bf16.data(), input.row(0), gamma_bf16.bfloat16_data.data(), beta_bf16.bfloat16_data.data(), eps, cols);
+
+        for (uint32_t r = 0; r < rows; ++r)
+        {
+            float mean = 0.0f;
+            float sq = 0.0f;
+            for (uint32_t c = 0; c < cols; ++c)
+            {
+                const float v = input.row(r)[c];
+                mean += v;
+                sq += v * v;
+            }
+            mean /= static_cast<float>(cols);
+            const float ln_inv = 1.0f / std::sqrt(sq / static_cast<float>(cols) - mean * mean + eps);
+            const float rms_inv = 1.0f / std::sqrt(sq / static_cast<float>(cols) + eps);
+            for (uint32_t c = 0; c < cols; ++c)
+            {
+                const float v = input.row(r)[c];
+                const float exp_ln_f32 = (v - mean) * ln_inv * gamma_f32.float32_data[c] + beta_f32.float32_data[c];
+                const float exp_ln_bf16 = (v - mean) * ln_inv * bfloat16_to_float(gamma_bf16.bfloat16_data[c]) + bfloat16_to_float(beta_bf16.bfloat16_data[c]);
+                const float exp_rms_f32 = v * rms_inv * gamma_f32.float32_data[c];
+                const float exp_rms_bf16 = v * rms_inv * (bfloat16_to_float(gamma_bf16.bfloat16_data[c]) + rms_offset);
+                check_near(ln_f32.row(r)[c], exp_ln_f32, 1e-4f);
+                check_near(ln_bf16.row(r)[c], exp_ln_bf16, 2e-3f);
+                check_near(rms_f32.row(r)[c], exp_rms_f32, 1e-4f);
+                check_near(rms_bf16.row(r)[c], exp_rms_bf16, 2e-3f);
+                if (multi_path)
+                {
+                    check_near(ln_inplace.row(r)[c], exp_ln_f32, 1e-4f);
+                    check_near(rms_inplace.row(r)[c], exp_rms_f32, 1e-4f);
+                }
+                else if (r == 0)
+                {
+                    check_near(micro_f32[c], exp_ln_f32, 1e-5f);
+                    check_near(micro_bf16[c], exp_ln_bf16, 2e-3f);
+                }
+            }
+        }
+    };
+
+    verify_norm(3, 23, 1e-5f, false);
+    verify_norm(16, 64, 1e-5f, true);
+
+    constexpr uint32_t count = 137;
+    constexpr float epsilon = 1e-5f;
+    constexpr float weight_offset = 0.125f;
+    std::array<float, count> rms_in = {};
+    std::array<float, count> float_w = {};
+    std::array<uint16_t, count> bf16_w = {};
+    std::array<float, count> float_out = {};
+    std::array<float, count> bf16_out = {};
+    for (uint32_t i = 0; i < count; ++i)
     {
-        output[index] = static_cast<float>(index) * 0.125f - 0.75f;
-        input[index] = static_cast<float>(static_cast<int>(index % 7) - 3) * 0.25f;
-        expected[index] = output[index] + scale * input[index];
+        rms_in[i] = static_cast<float>(static_cast<int>(i % 23) - 11) * 0.0625f;
+        float_w[i] = static_cast<float>(static_cast<int>(i % 17) - 8) * 0.03125f;
+        bf16_w[i] = float_to_bfloat16(float_w[i]);
     }
-    float_scaled_add(output.data(),
-                     input.data(),
-                     scale,
-                     static_cast<uint32_t>(output.size()));
-    for (size_t index = 0; index < output.size(); ++index)
-        check_near(output[index], expected[index], 1e-6f);
+    float square_sum = 0.0f;
+    for (float value : rms_in)
+        square_sum += value * value;
+    const float inv_rms = 1.0f / std::sqrt(square_sum / static_cast<float>(count) + epsilon);
+    float_rms_norm(float_out.data(), rms_in.data(), float_w.data(), epsilon, weight_offset, count);
+    bfloat16_rms_norm(bf16_out.data(), rms_in.data(), bf16_w.data(), epsilon, weight_offset, count);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        check_near(float_out[i], rms_in[i] * inv_rms * (float_w[i] + weight_offset), 2e-4f);
+        check_near(bf16_out[i], rms_in[i] * inv_rms * (bfloat16_to_float(bf16_w[i]) + weight_offset), 2e-4f);
+    }
+
+    for (uint32_t long_count : {2049u, 4097u})
+    {
+        std::vector<float> long_in(long_count, 1e-4f);
+        long_in.front() = 1.0f;
+        long_in.back() = 0.5f;
+        std::vector<float> long_fw(long_count);
+        std::vector<uint16_t> long_bw(long_count);
+        for (uint32_t i = 0; i < long_count; ++i)
+        {
+            long_fw[i] = 0.5f + static_cast<float>(i % 7) * 0.0625f;
+            long_bw[i] = float_to_bfloat16(long_fw[i]);
+        }
+        double long_sq = 0.0;
+        for (float value : long_in)
+            long_sq += static_cast<double>(value) * value;
+        const double long_inv = 1.0 / std::sqrt(long_sq / static_cast<double>(long_count) + static_cast<double>(epsilon));
+        std::vector<float> long_fout(long_count), long_bout(long_count);
+        float_rms_norm(long_fout.data(), long_in.data(), long_fw.data(), epsilon, weight_offset, long_count);
+        bfloat16_rms_norm(long_bout.data(), long_in.data(), long_bw.data(), epsilon, weight_offset, long_count);
+        std::vector<float> long_falias = long_in, long_balias = long_in;
+        float_rms_norm(long_falias.data(), long_falias.data(), long_fw.data(), epsilon, weight_offset, long_count);
+        bfloat16_rms_norm(long_balias.data(), long_balias.data(), long_bw.data(), epsilon, weight_offset, long_count);
+        for (uint32_t i = 0; i < long_count; ++i)
+        {
+            const double fexp = static_cast<double>(long_in[i]) * long_inv * (static_cast<double>(long_fw[i]) + weight_offset);
+            const double bexp = static_cast<double>(long_in[i]) * long_inv * (static_cast<double>(bfloat16_to_float(long_bw[i])) + weight_offset);
+            check(std::abs(static_cast<double>(long_fout[i]) - fexp) <= 3e-5 * std::abs(fexp));
+            check(std::abs(static_cast<double>(long_bout[i]) - bexp) <= 3e-5 * std::abs(bexp));
+            check(long_falias[i] == long_fout[i]);
+            check(long_balias[i] == long_bout[i]);
+        }
+    }
+
+    std::array<float, count> normalized = rms_in;
+    float_rms_scale_inplace(normalized.data(), epsilon, count);
+    for (uint32_t i = 0; i < count; ++i)
+        check_near(normalized[i], rms_in[i] * inv_rms, 2e-4f);
+    float_rms_scale_inplace(normalized.data(), epsilon, 0);
+
+    ActivationBuffer batch(3, count);
+    for (size_t row = 0; row < batch.rows(); ++row)
+    {
+        for (uint32_t col = 0; col < count; ++col)
+            batch.row(row)[col] = rms_in[col] * static_cast<float>(row + 1);
+    }
+    for (DType dtype : {DType::Float32, DType::BFloat16})
+    {
+        const TensorData w = make_weight(dtype, std::vector<float>(float_w.begin(), float_w.end()));
+        const ActivationBuffer expected = forward_rms_norm(batch, w, epsilon, weight_offset);
+        ActivationBuffer inplace = batch;
+        const std::byte* storage = inplace.bytes().data();
+        forward_rms_norm(inplace, w, epsilon, inplace, weight_offset);
+        check(inplace.bytes().data() == storage && inplace.rows() == batch.rows() && inplace.columns() == batch.columns());
+        for (size_t row = 0; row < batch.rows(); ++row)
+        {
+            for (uint32_t col = 0; col < count; ++col)
+                check_near(inplace.row(row)[col], expected.row(row)[col], 0.0f);
+        }
+    }
+
+    std::array<float, count> l2_vals = {};
+    for (uint32_t i = 0; i < count; ++i)
+        l2_vals[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 0.125f;
+    float l2_sq = 0.0f;
+    for (float value : l2_vals)
+        l2_sq += value * value;
+    const float l2_inv = 1.0f / std::sqrt(l2_sq + 1e-6f);
+    const std::array<float, count> l2_in = l2_vals;
+    float_l2_scale_inplace(l2_vals.data(), 1e-6f, count);
+    for (uint32_t i = 0; i < count; ++i)
+        check_near(l2_vals[i], l2_in[i] * l2_inv, 2e-5f);
+    float_l2_scale_inplace(l2_vals.data(), 1e-6f, 0);
+
+    // Mutate norm weights in-place at the same address to verify no stale pointer caching.
+    TensorData aba_w = make_weight(DType::Float32, std::vector<float>(count, 1.0f));
+    TensorData aba_b = make_weight(DType::Float32, std::vector<float>(count, 0.0f));
+    const ActivationBuffer rms_first = forward_rms_norm(batch, aba_w, epsilon, 0.0f);
+    const ActivationBuffer ln_first = forward_layer_norm(batch, aba_w, aba_b, epsilon);
+    std::fill(aba_w.float32_data.begin(), aba_w.float32_data.end(), 2.0f);
+    std::fill(aba_b.float32_data.begin(), aba_b.float32_data.end(), 0.5f);
+    const ActivationBuffer rms_second = forward_rms_norm(batch, aba_w, epsilon, 0.0f);
+    const ActivationBuffer ln_second = forward_layer_norm(batch, aba_w, aba_b, epsilon);
+    for (uint32_t col = 0; col < count; ++col)
+    {
+        check_near(rms_second.row(0)[col], rms_first.row(0)[col] * 2.0f, 1e-5f);
+        check_near(ln_second.row(0)[col], ln_first.row(0)[col] * 2.0f + 0.5f, 1e-5f);
+    }
 }
 
-void test_float_scale_inplace_and_scaled_add()
+void test_softmax_kernels()
 {
+    const auto verify_softmax = [](uint32_t sm_rows, uint32_t sm_cols) {
+        std::vector<float> vals(static_cast<size_t>(sm_rows) * sm_cols);
+        std::vector<float> ref(static_cast<size_t>(sm_rows) * sm_cols);
+        for (uint32_t row = 0; row < sm_rows; ++row)
+        {
+            float row_max = -std::numeric_limits<float>::infinity();
+            for (uint32_t col = 0; col < sm_cols; ++col)
+            {
+                const float v = static_cast<float>(static_cast<int>((row * 7 + col) % 11) - 5) * 0.25f;
+                vals[static_cast<size_t>(row) * sm_cols + col] = v;
+                row_max = std::max(row_max, v);
+            }
+            float row_sum = 0.0f;
+            for (uint32_t col = 0; col < sm_cols; ++col)
+            {
+                const float e = std::exp(vals[static_cast<size_t>(row) * sm_cols + col] - row_max);
+                ref[static_cast<size_t>(row) * sm_cols + col] = e;
+                row_sum += e;
+            }
+            for (uint32_t col = 0; col < sm_cols; ++col)
+                ref[static_cast<size_t>(row) * sm_cols + col] /= row_sum;
+        }
+        softmax_inplace(vals.data(), sm_rows, sm_cols);
+        for (size_t i = 0; i < vals.size(); ++i)
+            check_near(vals[i], ref[i], 1e-5f);
+    };
+    verify_softmax(2, 23);
+    verify_softmax(4, 128);
+
+    constexpr uint32_t micro_cols = 23;
+    std::array<float, micro_cols> micro_sm = {};
+    for (uint32_t col = 0; col < micro_cols; ++col)
+        micro_sm[col] = static_cast<float>(static_cast<int>(col % 9) - 4) * 0.375f;
+    constexpr float scale = 0.625f;
+    const float max_val = f32_scale_max(micro_sm.data(), scale, micro_cols);
+    const float sum_val = f32_softmax(micro_sm.data(), micro_cols, max_val);
+    float expected_sum = 0.0f;
+    for (uint32_t col = 0; col < micro_cols; ++col)
+        expected_sum += std::exp(static_cast<float>(static_cast<int>(col % 9) - 4) * 0.375f * scale - max_val);
+    check_near(sum_val, expected_sum, 1e-5f);
+}
+
+void test_f32_linear_ncnn_pack()
+{
+    constexpr uint32_t in_cols = 64;
+    constexpr uint32_t out_cols = 64;
+    TensorData weight;
+    weight.dtype = DType::Float32;
+    weight.shape = {out_cols, in_cols};
+    weight.float32_data.resize(static_cast<size_t>(out_cols) * in_cols);
+    for (uint32_t r = 0; r < out_cols; ++r)
+    {
+        for (uint32_t c = 0; c < in_cols; ++c)
+            weight.float32_data[static_cast<size_t>(r) * in_cols + c] = static_cast<float>(static_cast<int>((r * 5 + c * 3) % 13) - 6) * 0.0625f;
+    }
+
+    const auto make_input = [&](uint32_t rows) {
+        ActivationBuffer input(rows, in_cols);
+        for (uint32_t r = 0; r < rows; ++r)
+        {
+            for (uint32_t c = 0; c < in_cols; ++c)
+                input.row(r)[c] = static_cast<float>(static_cast<int>((r * 7 + c) % 9) - 4) * 0.125f;
+        }
+        return input;
+    };
+    const auto check_out = [&](const ActivationBuffer& actual, const ActivationBuffer& ref) {
+        check(actual.rows() == ref.rows() && actual.columns() == ref.columns());
+        for (uint32_t r = 0; r < actual.rows(); ++r)
+        {
+            for (uint32_t c = 0; c < actual.columns(); ++c)
+                check_near(actual.row(r)[c], ref.row(r)[c], 1e-4f);
+        }
+    };
+
+    const bool expect_pack = cpu_macro_ops().f32_linear != nullptr;
+    const uint64_t expected_pack_bytes = expect_pack ? static_cast<uint64_t>(out_cols) * in_cols * sizeof(float) : 0;
+    CompiledOperatorTable table;
+    CompiledOperator& owner = table.at_mutable(table.allocate());
+    for (uint32_t rows : {32u, 8u, 7u, 1u})
+    {
+        const ActivationBuffer input = make_input(rows);
+        ActivationBuffer packed_out, ref_out;
+        forward_linear(weight, input, packed_out, OptimizationCpuPackedWeights, &owner, ExecutionBackend::Cpu);
+        forward_linear(weight, input, ref_out, 0, nullptr, ExecutionBackend::Cpu);
+        check((owner.cpu.packed != nullptr) == expect_pack);
+        check(table.cpu_packed_bytes() == expected_pack_bytes);
+        if (expect_pack)
+            check(owner.cpu.packed->bytes() == expected_pack_bytes);
+        check_out(packed_out, ref_out);
+
+        const auto cached_pack = owner.cpu.packed;
+        forward_linear(weight, input, packed_out, OptimizationCpuPackedWeights, &owner, ExecutionBackend::Cpu);
+        if (expect_pack)
+            check(owner.cpu.packed.get() == cached_pack.get());
+        check_out(packed_out, ref_out);
+    }
+
+    owner.cpu.release_host_packs();
+    check(table.cpu_packed_bytes() == 0);
+
+    const ActivationBuffer input32 = make_input(32);
+    ActivationBuffer device_out, ref_out;
+    CompiledOperator device_only;
+    device_only.cpu.residency = WeightResidencyPolicy::DeviceOnly;
+    forward_linear(weight, input32, device_out, OptimizationCpuPackedWeights, &device_only, ExecutionBackend::Cpu);
+    forward_linear(weight, input32, ref_out, 0, nullptr, ExecutionBackend::Cpu);
+    check(device_only.cpu.packed == nullptr);
+    check_out(device_out, ref_out);
+
+    CpuOperatorArtifacts hybrid_art;
+    hybrid_art.residency = WeightResidencyPolicy::HybridDual;
+    check(hybrid_art.allows_cpu_pack(1024ull * 1024, false));
+    check(!hybrid_art.allows_cpu_pack(32ull * 1024 * 1024, false));
+    check(hybrid_art.allows_cpu_pack(32ull * 1024 * 1024, true));
+
+    // Exercise unaligned prefill dimensions across ncnn::Gemm / InnerProduct packing.
+    TensorData odd_w;
+    odd_w.dtype = DType::Float32;
+    odd_w.shape = {67, 65};
+    odd_w.float32_data.resize(67u * 65u);
+    for (uint32_t i = 0; i < odd_w.float32_data.size(); ++i)
+        odd_w.float32_data[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 0.0625f;
+    ActivationBuffer odd_in(10, 65);
+    for (uint32_t r = 0; r < 10; ++r)
+    {
+        for (uint32_t c = 0; c < 65; ++c)
+            odd_in.row(r)[c] = static_cast<float>(static_cast<int>((r * 11 + c * 3) % 13) - 6) * 0.125f;
+    }
+    CompiledOperatorTable odd_table;
+    CompiledOperator& odd_owner = odd_table.at_mutable(odd_table.allocate());
+    ActivationBuffer odd_packed, odd_ref;
+    forward_linear(odd_w, odd_in, odd_packed, OptimizationCpuPackedWeights, &odd_owner, ExecutionBackend::Cpu);
+    forward_linear(odd_w, odd_in, odd_ref, 0, nullptr, ExecutionBackend::Cpu);
+    check_out(odd_packed, odd_ref);
+
+    // Ensure an OpenMP parallel region never poisons a cached >512K linear pack.
+    TensorData big_w;
+    big_w.dtype = DType::Float32;
+    big_w.shape = {512, 1024};
+    big_w.float32_data.resize(512u * 1024u);
+    for (uint32_t i = 0; i < big_w.float32_data.size(); ++i)
+        big_w.float32_data[i] = static_cast<float>(static_cast<int>(i % 17) - 8) * 0.03125f;
+    ActivationBuffer big_in(8, 1024);
+    for (uint32_t r = 0; r < 8; ++r)
+        for (uint32_t c = 0; c < 1024; ++c)
+            big_in.row(r)[c] = static_cast<float>(static_cast<int>((r * 7 + c) % 11) - 5) * 0.0625f;
+    CompiledOperatorTable omp_table;
+    CompiledOperator& omp_owner = omp_table.at_mutable(omp_table.allocate());
+    ActivationBuffer omp_cold, omp_warm, big_serial, big_ref;
+#pragma omp parallel num_threads(2)
+    {
+#pragma omp single
+        forward_linear(big_w, big_in, omp_cold, OptimizationCpuPackedWeights, &omp_owner, ExecutionBackend::Cpu);
+    }
+    forward_linear(big_w, big_in, big_serial, OptimizationCpuPackedWeights, &omp_owner, ExecutionBackend::Cpu);
+#pragma omp parallel num_threads(2)
+    {
+#pragma omp single
+        forward_linear(big_w, big_in, omp_warm, OptimizationCpuPackedWeights, &omp_owner, ExecutionBackend::Cpu);
+    }
+    forward_linear(big_w, big_in, big_ref, 0, nullptr, ExecutionBackend::Cpu);
+    check_out(omp_cold, big_ref);
+    check_out(big_serial, big_ref);
+    check_out(omp_warm, big_ref);
+}
+
+void test_vector_scale_add()
+{
+    std::array<float, 17> sa_out = {};
+    std::array<float, 17> sa_in = {};
+    std::array<float, 17> sa_exp = {};
+    constexpr float sa_scale = -0.375f;
+    for (size_t i = 0; i < sa_out.size(); ++i)
+    {
+        sa_out[i] = static_cast<float>(i) * 0.125f - 0.75f;
+        sa_in[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.25f;
+        sa_exp[i] = sa_out[i] + sa_scale * sa_in[i];
+    }
+    float_scaled_add(sa_out.data(), sa_in.data(), sa_scale, static_cast<uint32_t>(sa_out.size()));
+    for (size_t i = 0; i < sa_out.size(); ++i)
+        check_near(sa_out[i], sa_exp[i], 1e-6f);
+
     std::array<float, 19> values = {};
     std::array<float, 19> output = {};
     std::array<float, 19> expected_values = {};
@@ -141,29 +521,46 @@ void test_float_scale_inplace_and_scaled_add()
     check(special_output[5] == 0.0f
           || special_output[5] == std::numeric_limits<float>::denorm_min());
     check(special_output[6] == 0.25f);
-}
 
-void test_float_scale_add()
-{
-    std::array<float, 23> output = {};
-    std::array<float, 23> input = {};
-    constexpr float output_scale = -0.375f;
-    constexpr float input_scale = 0.625f;
-    for (size_t index = 0; index < output.size(); ++index)
+    std::array<float, 23> fsa_out = {};
+    std::array<float, 23> fsa_in = {};
+    constexpr float fsa_out_scale = -0.375f;
+    constexpr float fsa_in_scale = 0.625f;
+    for (size_t index = 0; index < fsa_out.size(); ++index)
     {
-        output[index] = static_cast<float>(static_cast<int>(index % 13) - 6) * 0.125f;
-        input[index] = static_cast<float>(static_cast<int>(index % 17) - 8) * 0.0625f;
+        fsa_out[index] = static_cast<float>(static_cast<int>(index % 13) - 6) * 0.125f;
+        fsa_in[index] = static_cast<float>(static_cast<int>(index % 17) - 8) * 0.0625f;
     }
-    std::array<float, 23> expected = output;
-    for (size_t index = 0; index < expected.size(); ++index)
-        expected[index] = expected[index] * output_scale + input[index] * input_scale;
-    float_scale_add(output.data(),
-                    output_scale,
-                    input.data(),
-                    input_scale,
-                    static_cast<uint32_t>(output.size()));
-    for (size_t index = 0; index < output.size(); ++index)
-        check_near(output[index], expected[index], 1e-6f);
+    std::array<float, 23> fsa_exp = fsa_out;
+    for (size_t index = 0; index < fsa_exp.size(); ++index)
+        fsa_exp[index] = fsa_exp[index] * fsa_out_scale + fsa_in[index] * fsa_in_scale;
+    float_scale_add(fsa_out.data(), fsa_out_scale, fsa_in.data(), fsa_in_scale, static_cast<uint32_t>(fsa_out.size()));
+    for (size_t index = 0; index < fsa_out.size(); ++index)
+        check_near(fsa_out[index], fsa_exp[index], 1e-6f);
+
+    std::array<float, 35> ws_in = {};
+    std::array<float, 35> ws_f32_w = {};
+    std::array<uint16_t, 35> ws_bf16_w = {};
+    std::array<float, 35> ws_f32_out = {};
+    std::array<float, 35> ws_bf16_out = {};
+    constexpr float ws_scale = 0.3125f;
+    constexpr float ws_offset = 0.125f;
+    for (size_t index = 0; index < ws_in.size(); ++index)
+    {
+        ws_in[index] = static_cast<float>(static_cast<int>(index % 9) - 4) * 0.1875f;
+        ws_f32_w[index] = static_cast<float>(static_cast<int>(index % 7) - 3) * 0.25f;
+        ws_bf16_w[index] = float_to_bfloat16(ws_f32_w[index]);
+    }
+    float_weighted_scale(ws_f32_out.data(), ws_in.data(), ws_f32_w.data(), ws_scale, ws_offset, static_cast<uint32_t>(ws_in.size()));
+    bfloat16_weighted_scale(ws_bf16_out.data(), ws_in.data(), ws_bf16_w.data(), ws_scale, ws_offset, static_cast<uint32_t>(ws_in.size()));
+    for (size_t index = 0; index < ws_in.size(); ++index)
+    {
+        check_near(ws_f32_out[index], ws_in[index] * ws_scale * (ws_f32_w[index] + ws_offset), 1e-6f);
+        check_near(ws_bf16_out[index], ws_in[index] * ws_scale * (bfloat16_to_float(ws_bf16_w[index]) + ws_offset), 1e-6f);
+    }
+    float_weighted_scale(ws_in.data(), ws_in.data(), ws_f32_w.data(), ws_scale, ws_offset, static_cast<uint32_t>(ws_in.size()));
+    for (size_t index = 0; index < ws_in.size(); ++index)
+        check_near(ws_in[index], ws_f32_out[index], 1e-6f);
 }
 
 void test_float_dot()
@@ -514,8 +911,18 @@ void test_dense_gemm_tails()
     }
 }
 
-void test_float_exp_inplace()
+void test_float_exp()
 {
+    for (int step = -80; step <= 80; ++step)
+    {
+        const float value = static_cast<float>(step) * 0.25f;
+        const float expected = std::exp(value);
+        const float tolerance = std::max(1e-6f, std::abs(expected) * 5e-4f);
+        check_near(float_approximate_exp(value), expected, tolerance);
+    }
+    check(std::isinf(float_approximate_exp(104.0f)));
+    check(float_approximate_exp(-104.0f) == 0.0f);
+    check(std::isnan(float_approximate_exp(std::numeric_limits<float>::quiet_NaN())));
     std::array<float, 37> values = {};
     std::array<float, 37> expected = {};
     for (size_t index = 0; index < values.size(); ++index)
@@ -587,20 +994,6 @@ void test_float_exp_inplace()
     float_exp_inplace(edge_actual.data(), static_cast<uint32_t>(edge_actual.size()));
     for (size_t index = 0; index < edge_actual.size(); ++index)
         check_exp(edge_actual[index], float_approximate_exp(edge_values[index]));
-}
-
-void test_float_approximate_exp()
-{
-    for (int step = -80; step <= 80; ++step)
-    {
-        const float value = static_cast<float>(step) * 0.25f;
-        const float expected = std::exp(value);
-        const float tolerance = std::max(1e-6f, std::abs(expected) * 5e-4f);
-        check_near(float_approximate_exp(value), expected, tolerance);
-    }
-    check(std::isinf(float_approximate_exp(104.0f)));
-    check(float_approximate_exp(-104.0f) == 0.0f);
-    check(std::isnan(float_approximate_exp(std::numeric_limits<float>::quiet_NaN())));
 }
 
 void test_int8_float_dot()
@@ -675,179 +1068,6 @@ void test_int8_float_dot()
 #endif
 }
 
-void test_weighted_scale()
-{
-    std::array<float, 35> input = {};
-    std::array<float, 35> float_weight = {};
-    std::array<uint16_t, 35> bfloat16_weight = {};
-    std::array<float, 35> float_output = {};
-    std::array<float, 35> bfloat16_output = {};
-    constexpr float scale = 0.3125f;
-    constexpr float offset = 0.125f;
-    for (size_t index = 0; index < input.size(); ++index)
-    {
-        input[index] = static_cast<float>(static_cast<int>(index % 9) - 4)
-                       * 0.1875f;
-        float_weight[index] = static_cast<float>(static_cast<int>(index % 7) - 3)
-                              * 0.25f;
-        bfloat16_weight[index] = float_to_bfloat16(float_weight[index]);
-    }
-    float_weighted_scale(float_output.data(), input.data(), float_weight.data(), scale, offset,
-                         static_cast<uint32_t>(input.size()));
-    bfloat16_weighted_scale(bfloat16_output.data(), input.data(), bfloat16_weight.data(), scale,
-                            offset, static_cast<uint32_t>(input.size()));
-    for (size_t index = 0; index < input.size(); ++index)
-    {
-        check_near(float_output[index],
-                   input[index] * scale * (float_weight[index] + offset),
-                   1e-6f);
-        check_near(bfloat16_output[index],
-                   input[index] * scale
-                       * (bfloat16_to_float(bfloat16_weight[index]) + offset),
-                   1e-6f);
-    }
-
-    float_weighted_scale(input.data(), input.data(), float_weight.data(), scale, offset,
-                         static_cast<uint32_t>(input.size()));
-    for (size_t index = 0; index < input.size(); ++index)
-        check_near(input[index], float_output[index], 1e-6f);
-}
-
-void test_rms_vector_kernels()
-{
-    constexpr uint32_t count = 137;
-    constexpr float epsilon = 1e-5f;
-    constexpr float weight_offset = 0.125f;
-    std::array<float, count> input = {};
-    std::array<float, count> float_weight = {};
-    std::array<uint16_t, count> bfloat16_weight = {};
-    std::array<float, count> float_output = {};
-    std::array<float, count> bfloat16_output = {};
-    for (uint32_t index = 0; index < count; ++index)
-    {
-        input[index] = static_cast<float>(static_cast<int>(index % 23) - 11) * 0.0625f;
-        float_weight[index] = static_cast<float>(static_cast<int>(index % 17) - 8) * 0.03125f;
-        bfloat16_weight[index] = float_to_bfloat16(float_weight[index]);
-    }
-    float square_sum = 0.0f;
-    for (float value : input)
-        square_sum += value * value;
-    const float inverse_rms = 1.0f / std::sqrt(square_sum / static_cast<float>(count) + epsilon);
-    float_rms_norm(float_output.data(), input.data(), float_weight.data(), epsilon,
-                   weight_offset, count);
-    bfloat16_rms_norm(bfloat16_output.data(), input.data(), bfloat16_weight.data(), epsilon,
-                      weight_offset, count);
-    for (uint32_t index = 0; index < count; ++index)
-    {
-        check_near(float_output[index],
-                   input[index] * inverse_rms * (float_weight[index] + weight_offset),
-                   2e-4f);
-        check_near(bfloat16_output[index],
-                   input[index] * inverse_rms
-                       * (bfloat16_to_float(bfloat16_weight[index]) + weight_offset),
-                   2e-4f);
-    }
-
-    for (uint32_t long_count : {2049u, 4097u})
-    {
-        std::vector<float> long_input(long_count, 1e-4f);
-        long_input.front() = 1.0f;
-        long_input.back() = 0.5f;
-        std::vector<float> long_float_weight(long_count);
-        std::vector<uint16_t> long_bfloat16_weight(long_count);
-        for (uint32_t index = 0; index < long_count; ++index)
-        {
-            long_float_weight[index] = 0.5f + static_cast<float>(index % 7) * 0.0625f;
-            long_bfloat16_weight[index] = float_to_bfloat16(long_float_weight[index]);
-        }
-
-        double long_square_sum = 0.0;
-        for (float value : long_input)
-            long_square_sum += static_cast<double>(value) * value;
-        const double long_inverse_rms = 1.0 / std::sqrt(long_square_sum / static_cast<double>(long_count) + static_cast<double>(epsilon));
-        std::vector<float> long_float_output(long_count);
-        std::vector<float> long_bfloat16_output(long_count);
-        float_rms_norm(long_float_output.data(), long_input.data(), long_float_weight.data(),
-                       epsilon, weight_offset, long_count);
-        bfloat16_rms_norm(long_bfloat16_output.data(), long_input.data(),
-                          long_bfloat16_weight.data(), epsilon, weight_offset, long_count);
-
-        std::vector<float> long_float_alias = long_input;
-        std::vector<float> long_bfloat16_alias = long_input;
-        float_rms_norm(long_float_alias.data(), long_float_alias.data(), long_float_weight.data(),
-                       epsilon, weight_offset, long_count);
-        bfloat16_rms_norm(long_bfloat16_alias.data(), long_bfloat16_alias.data(),
-                          long_bfloat16_weight.data(), epsilon, weight_offset, long_count);
-
-        for (uint32_t index = 0; index < long_count; ++index)
-        {
-            const double float_expected = static_cast<double>(long_input[index]) * long_inverse_rms
-                                          * (static_cast<double>(long_float_weight[index])
-                                             + static_cast<double>(weight_offset));
-            const double bfloat16_weight_value = static_cast<double>(bfloat16_to_float(long_bfloat16_weight[index]));
-            const double bfloat16_expected = static_cast<double>(long_input[index]) * long_inverse_rms
-                                             * (bfloat16_weight_value
-                                                + static_cast<double>(weight_offset));
-            check(std::abs(static_cast<double>(long_float_output[index]) - float_expected)
-                  <= 3e-5 * std::abs(float_expected));
-            check(std::abs(static_cast<double>(long_bfloat16_output[index]) - bfloat16_expected)
-                  <= 3e-5 * std::abs(bfloat16_expected));
-            check(long_float_alias[index] == long_float_output[index]);
-            check(long_bfloat16_alias[index] == long_bfloat16_output[index]);
-        }
-    }
-
-    std::array<float, count> normalized = input;
-    float_rms_scale_inplace(normalized.data(), epsilon, count);
-    for (uint32_t index = 0; index < count; ++index)
-        check_near(normalized[index], input[index] * inverse_rms, 2e-4f);
-    float_rms_scale_inplace(normalized.data(), epsilon, 0);
-
-    // Batch normalization can reuse its input, including SIMD tail elements.
-    ActivationBuffer batch(3, count);
-    for (size_t row = 0; row < batch.rows(); ++row)
-        for (uint32_t column = 0; column < count; ++column)
-            batch.row(row)[column] = input[column] * static_cast<float>(row + 1);
-    for (DType dtype : {DType::Float32, DType::BFloat16})
-    {
-        TensorData weight;
-        weight.dtype = dtype;
-        weight.shape = {count};
-        if (dtype == DType::Float32)
-            weight.float32_data.assign(float_weight.begin(), float_weight.end());
-        else
-            weight.bfloat16_data.assign(bfloat16_weight.begin(), bfloat16_weight.end());
-        const ActivationBuffer expected = forward_rms_norm(batch, weight, epsilon, weight_offset);
-        ActivationBuffer inplace = batch;
-        const std::byte* storage = inplace.bytes().data();
-        forward_rms_norm(inplace, weight, epsilon, inplace, weight_offset);
-        check(inplace.bytes().data() == storage);
-        check(inplace.rows() == batch.rows());
-        check(inplace.columns() == batch.columns());
-        for (size_t row = 0; row < batch.rows(); ++row)
-            for (uint32_t column = 0; column < count; ++column)
-                check_near(inplace.row(row)[column], expected.row(row)[column], 0.0f);
-    }
-}
-
-void test_l2_vector_kernel()
-{
-    constexpr uint32_t count = 137;
-    constexpr float epsilon = 1e-6f;
-    std::array<float, count> values = {};
-    for (uint32_t index = 0; index < count; ++index)
-        values[index] = static_cast<float>(static_cast<int>(index % 19) - 9) * 0.125f;
-    float square_sum = 0.0f;
-    for (float value : values)
-        square_sum += value * value;
-    const float inverse_norm = 1.0f / std::sqrt(square_sum + epsilon);
-    const std::array<float, count> input = values;
-    float_l2_scale_inplace(values.data(), epsilon, count);
-    for (uint32_t index = 0; index < count; ++index)
-        check_near(values[index], input[index] * inverse_norm, 2e-5f);
-    float_l2_scale_inplace(values.data(), epsilon, 0);
-}
-
 void test_hyper_connection_vector_kernels()
 {
     constexpr uint32_t hidden_size = 19;
@@ -918,6 +1138,71 @@ void test_float_rope_kernel()
     float_rope_inplace(values.data(), cosine.data(), sine.data(), dimension);
     for (uint32_t index = 0; index < dimension; ++index)
         check_near(values[index], expected[index], 2e-5f);
+}
+
+static void test_silu_case(uint32_t n, float alpha, float off, int alias_mode)
+{
+    std::vector<float> gate(n);
+    std::vector<float> up(n + 16);
+    std::vector<float> dst(n);
+    for (uint32_t i = 0; i < n + 16; ++i)
+    {
+        if (i < n)
+            gate[i] = -3.0f + static_cast<float>(i % 25) * 0.25f;
+        up[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125f;
+    }
+
+    if (alpha == 1.0f && off == 0.0f && alias_mode == 0)
+    {
+        std::vector<float> inplace = gate;
+        float_silu_inplace(inplace.data(), n);
+        for (uint32_t i = 0; i < n; ++i)
+            check_near(inplace[i], gate[i] / (1.0f + std::exp(-gate[i])), 5e-4f);
+    }
+
+    if (alias_mode == 0)
+        float_silu_mul(dst.data(), gate.data(), up.data(), alpha, off, n);
+    else if (alias_mode == 1)
+    {
+        dst = gate;
+        float_silu_mul(dst.data(), dst.data(), up.data(), alpha, off, n);
+    }
+    else if (alias_mode == 2)
+    {
+        dst.assign(up.begin(), up.begin() + n);
+        float_silu_mul(dst.data(), gate.data(), dst.data(), alpha, off, n);
+    }
+    else if (alias_mode == 3)
+    {
+        // Partial overlap (output precedes up) exercises the overlaps_up fallback.
+        std::vector<float> buf = up;
+        float_silu_mul(buf.data(), gate.data(), buf.data() + 16, alpha, off, n);
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const float expected = gate[i] / (1.0f + std::exp(-alpha * gate[i])) * (up[16 + i] + off);
+            check_near(buf[i], expected, 5e-4f);
+        }
+        return;
+    }
+    else
+    {
+        // Partial overlap (output precedes gate) exercises the partial gate-overlap fallback.
+        std::vector<float> buf(n + 16);
+        std::copy_n(gate.data(), n, buf.data() + 16);
+        float_silu_mul(buf.data(), buf.data() + 16, up.data(), alpha, off, n);
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const float expected = gate[i] / (1.0f + std::exp(-alpha * gate[i])) * (up[i] + off);
+            check_near(buf[i], expected, 5e-4f);
+        }
+        return;
+    }
+
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        const float expected = gate[i] / (1.0f + std::exp(-alpha * gate[i])) * (up[i] + off);
+        check_near(dst[i], expected, 5e-4f);
+    }
 }
 
 void test_float_silu_mul()
@@ -1055,6 +1340,13 @@ void test_float_silu_mul()
     }
     for (size_t index = 0; index < compact_expected.size(); ++index)
         check_near(packed_gate_up[index], compact_expected[index], 5e-4f);
+
+    // Dispatch boundaries: 64 (scalar), 256 (NEON inplace), 512 (NEON mul), plus tail/alias/alpha.
+    for (uint32_t n : {63u, 64u, 255u, 256u, 511u, 512u, 519u})
+        test_silu_case(n, 1.0f, 0.0f, 0);
+    for (int alias_mode : {1, 2, 3, 4})
+        test_silu_case(519u, 1.0f, 0.0f, alias_mode);
+    test_silu_case(519u, 1.702f, 1.0f, 0);
 }
 
 void test_float_sigmoid_mul()
@@ -1367,6 +1659,41 @@ void test_dense_expert_thread_budget()
     }
 }
 
+static float f32_from_bits(uint32_t bits) noexcept
+{
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void test_f32_to_bf16(uint32_t n)
+{
+    static const uint32_t k_edge_bits[] = {
+        0x3f333333u, // 0.7f
+        0xbf333333u, // -0.7f
+        0x3f808000u, // even-tie
+        0x3f818000u, // odd-tie
+        0xbf808000u, // -even-tie
+        0xbf818000u, // -odd-tie
+        0x00000000u, // +0
+        0x80000000u, // -0
+        0x7f800000u, // +inf
+        0xff800000u, // -inf
+        0x7fc00000u, // qNaN
+    };
+    std::vector<float> src(n);
+    std::vector<uint16_t> dst(n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        src[i] = i < std::size(k_edge_bits)
+                     ? f32_from_bits(k_edge_bits[i])
+                     : (static_cast<float>(static_cast<int>(i % 17) - 8) * 0.03125f + static_cast<float>(i) * 1e-5f);
+    }
+    float_to_bfloat16_array(dst.data(), src.data(), n);
+    for (uint32_t i = 0; i < n; ++i)
+        check(dst[i] == float_to_bfloat16(src[i]));
+}
+
 void test_bfloat16_vector_kernels()
 {
     std::array<uint16_t, 129> weights = {};
@@ -1411,10 +1738,7 @@ void test_bfloat16_vector_kernels()
         for (uint32_t index = 0; index < count; ++index)
             check_near(output[index], expected_output[index], 1e-5f);
     }
-}
 
-void test_bfloat16_dot_reduction()
-{
     const auto next_u32 = [](uint32_t& state) noexcept {
         state ^= state << 13;
         state ^= state >> 17;
@@ -1464,23 +1788,9 @@ void test_bfloat16_dot_reduction()
         check(std::isfinite(actual));
         check(error <= tolerance);
     }
-}
 
-void test_float_to_bfloat16_array()
-{
-    std::array<float, 37> input = {};
-    std::array<uint16_t, 37> output = {};
-    for (size_t index = 0; index < input.size(); ++index)
-    {
-        input[index] = static_cast<float>(static_cast<int>(index % 17) - 8)
-                           * 0.03125f
-                       + static_cast<float>(index) * 1e-5f;
-    }
-    float_to_bfloat16_array(output.data(),
-                            input.data(),
-                            static_cast<uint32_t>(input.size()));
-    for (size_t index = 0; index < input.size(); ++index)
-        check(static_cast<bool>(output[index] == float_to_bfloat16(input[index])));
+    for (uint32_t n : {0u, 3u, 4u, 15u, 16u, 19u, 67u})
+        test_f32_to_bf16(n);
 }
 
 void test_activation_buffer_reset()
@@ -1699,501 +2009,6 @@ void test_bfloat16_batched_linear_kernel()
     {
         check(std::string(bfloat16_batched_linear_kernel_name(enabled_flags)) == "unavailable");
     }
-}
-
-void benchmark_bfloat16_attention_kernels()
-{
-    constexpr uint32_t head_dimension = 128;
-    constexpr uint32_t token_count = 4096;
-    constexpr uint32_t iterations = 16;
-    constexpr float probability = 0.03125f;
-    std::vector<uint16_t> keys(static_cast<size_t>(token_count) * head_dimension);
-    std::vector<uint16_t> values(static_cast<size_t>(token_count) * head_dimension);
-    std::vector<float> key_float(keys.size());
-    std::vector<float> value_float(values.size());
-    std::array<float, head_dimension> query = {};
-    std::array<float, head_dimension> output = {};
-    for (uint32_t column = 0; column < head_dimension; ++column)
-        query[column] = static_cast<float>(static_cast<int>(column % 17) - 8) * 0.03125f;
-    for (size_t index = 0; index < keys.size(); ++index)
-    {
-        const float key = static_cast<float>(static_cast<int>(index % 31) - 15) * 0.015625f;
-        const float value = static_cast<float>(static_cast<int>(index % 23) - 11) * 0.0234375f;
-        keys[index] = float_to_bfloat16(key);
-        values[index] = float_to_bfloat16(value);
-    }
-
-    float baseline_checksum = 0.0f;
-    float direct_checksum = 0.0f;
-    const auto baseline_start = std::chrono::steady_clock::now();
-    for (uint32_t iteration = 0; iteration < iterations; ++iteration)
-    {
-        for (size_t index = 0; index < keys.size(); ++index)
-        {
-            key_float[index] = bfloat16_to_float(keys[index]);
-            value_float[index] = bfloat16_to_float(values[index]);
-        }
-        output.fill(0.0f);
-        for (uint32_t token = 0; token < token_count; ++token)
-        {
-            const size_t offset = static_cast<size_t>(token) * head_dimension;
-            baseline_checksum += float_dot(query.data(), key_float.data() + offset, head_dimension);
-            float_scaled_add(output.data(), value_float.data() + offset, probability, head_dimension);
-        }
-    }
-    const auto baseline_end = std::chrono::steady_clock::now();
-
-    const auto direct_start = std::chrono::steady_clock::now();
-    for (uint32_t iteration = 0; iteration < iterations; ++iteration)
-    {
-        output.fill(0.0f);
-        for (uint32_t token = 0; token < token_count; ++token)
-        {
-            const size_t offset = static_cast<size_t>(token) * head_dimension;
-            direct_checksum += bfloat16_dot(keys.data() + offset, query.data(), head_dimension);
-            bfloat16_scaled_add(output.data(), values.data() + offset, probability, head_dimension);
-        }
-    }
-    const auto direct_end = std::chrono::steady_clock::now();
-
-    const double baseline_ms = std::chrono::duration<double, std::milli>(baseline_end - baseline_start).count();
-    const double direct_ms = std::chrono::duration<double, std::milli>(direct_end - direct_start).count();
-    std::cout << std::fixed << std::setprecision(3)
-              << "bfloat16_attention_ab baseline_ms=" << baseline_ms
-              << " direct_ms=" << direct_ms
-              << " speedup=" << (baseline_ms / direct_ms)
-              << " checksum_delta=" << std::abs(baseline_checksum - direct_checksum) << '\n';
-}
-
-void benchmark_qnk_gemm()
-{
-    constexpr uint32_t columns = 4096;
-    constexpr size_t rows = 32;
-    constexpr size_t token_count = 8;
-    constexpr uint32_t iterations = 24;
-    const std::array<DType, 6> dtypes = {
-        DType::Q2K,
-        DType::Q3K,
-        DType::Q4K,
-        DType::Q5K,
-        DType::Q6K,
-        DType::Q8K,
-    };
-
-    ActivationBuffer input(token_count, columns);
-    for (size_t token = 0; token < token_count; ++token)
-    {
-        for (uint32_t column = 0; column < columns; ++column)
-        {
-            input.row(token)[column] = static_cast<float>(static_cast<int>((column + token * 3) % 31) - 15)
-                                       * 0.03125f;
-        }
-    }
-
-    std::cout << std::fixed << std::setprecision(3);
-    std::cout << "qnk_gemm_kernel=" << mxfp4_kernel_name() << '\n';
-    for (const DType dtype : dtypes)
-    {
-        const size_t raw_bytes = static_cast<size_t>(qnk_storage_bytes(dtype, rows, columns));
-        std::vector<uint8_t> raw(raw_bytes, 0);
-        const size_t row_bytes = raw_bytes / rows;
-        const size_t block_bytes = qnk_block_bytes(dtype);
-        const uint32_t block_count = columns / qnk_block_elements;
-        for (size_t row = 0; row < rows; ++row)
-        {
-            for (uint32_t block = 0; block < block_count; ++block)
-            {
-                uint8_t* encoded = raw.data() + row * row_bytes + static_cast<size_t>(block) * block_bytes;
-                if (dtype == DType::Q2K)
-                {
-                    std::fill_n(encoded, 16, uint8_t{1});
-                    encoded[80] = 0x00;
-                    encoded[81] = 0x3c;
-                    encoded[82] = 0;
-                    encoded[83] = 0;
-                    for (uint32_t index = 0; index < 64; ++index)
-                        encoded[16 + index] = static_cast<uint8_t>(index * 7u + row + block);
-                }
-                else if (dtype == DType::Q3K)
-                {
-                    std::fill_n(encoded + 96, 12, uint8_t{0});
-                    encoded[108] = 0x00;
-                    encoded[109] = 0x3c;
-                    for (uint32_t index = 0; index < 32; ++index)
-                        encoded[index] = static_cast<uint8_t>(index * 5u + row);
-                    for (uint32_t index = 0; index < 64; ++index)
-                        encoded[32 + index] = static_cast<uint8_t>(index * 11u + row + block);
-                }
-                else if (dtype == DType::Q4K || dtype == DType::Q5K)
-                {
-                    encoded[0] = 0x00;
-                    encoded[1] = 0x3c;
-                    encoded[2] = 0;
-                    encoded[3] = 0;
-                    std::fill_n(encoded + 4, 8, uint8_t{1});
-                    for (uint32_t index = 0; index < 128; ++index)
-                        encoded[(dtype == DType::Q4K ? 16u : 48u) + index] = static_cast<uint8_t>(index * 13u + row + block);
-                }
-                else if (dtype == DType::Q6K)
-                {
-                    std::fill_n(encoded + 192, 16, uint8_t{1});
-                    encoded[208] = 0x00;
-                    encoded[209] = 0x3c;
-                    for (uint32_t index = 0; index < 128; ++index)
-                        encoded[index] = static_cast<uint8_t>(index * 7u + row + block);
-                    for (uint32_t index = 0; index < 64; ++index)
-                        encoded[128 + index] = static_cast<uint8_t>(index * 5u + row);
-                }
-                else
-                {
-                    const float scale = 1.0f;
-                    std::memcpy(encoded, &scale, sizeof(scale));
-                    for (uint32_t index = 0; index < qnk_block_elements; ++index)
-                        encoded[4 + index] = static_cast<uint8_t>(index * 9u + row + block);
-                }
-            }
-        }
-
-        TensorData matrix;
-        matrix.dtype = dtype;
-        matrix.shape = {static_cast<uint32_t>(rows), columns};
-        matrix.quantized_data = std::move(raw);
-        ActivationBuffer direct_output;
-        forward_linear(matrix, input, direct_output, 0);
-        for (uint32_t iteration = 0; iteration < 2; ++iteration)
-            forward_linear(matrix, input, direct_output, 0);
-
-        const std::span<const uint8_t> raw_view = matrix.qnk_values();
-        float reference_checksum = 0.0f;
-        std::vector<float> reference_output(token_count * rows, 0.0f);
-        alignas(64) float decoded[qnk_block_elements];
-        const auto baseline_start = std::chrono::steady_clock::now();
-        for (uint32_t iteration = 0; iteration < iterations; ++iteration)
-        {
-            for (size_t row = 0; row < rows; ++row)
-            {
-                for (size_t token = 0; token < token_count; ++token)
-                {
-                    float sum = 0.0f;
-                    for (uint32_t block = 0; block < block_count; ++block)
-                    {
-                        const uint8_t* encoded = raw_view.data()
-                                                 + (row * static_cast<size_t>(block_count) + block) * block_bytes;
-                        qnk_dequantize_block(dtype, encoded, decoded);
-                        sum += float_dot(decoded,
-                                         input.row(token) + static_cast<size_t>(block) * qnk_block_elements,
-                                         qnk_block_elements);
-                    }
-                    reference_output[token * rows + row] = sum;
-                }
-            }
-            reference_checksum += reference_output[(iteration % token_count) * rows + iteration % rows];
-        }
-        const auto baseline_end = std::chrono::steady_clock::now();
-
-        float direct_checksum = 0.0f;
-        const auto direct_start = std::chrono::steady_clock::now();
-        for (uint32_t iteration = 0; iteration < iterations; ++iteration)
-        {
-            forward_linear(matrix, input, direct_output, 0);
-            direct_checksum += direct_output.row(iteration % token_count)[iteration % rows];
-        }
-        const auto direct_end = std::chrono::steady_clock::now();
-        const double baseline_ms = std::chrono::duration<double, std::milli>(baseline_end - baseline_start).count();
-        const double direct_ms = std::chrono::duration<double, std::milli>(direct_end - direct_start).count();
-        std::cout << "qnk_gemm dtype=" << static_cast<int>(dtype)
-                  << " rows=" << rows
-                  << " columns=" << columns
-                  << " tokens=" << token_count
-                  << " iterations=" << iterations
-                  << " baseline_ms=" << baseline_ms
-                  << " direct_ms=" << direct_ms
-                  << " ms=" << direct_ms
-                  << " per_iter_ms=" << (direct_ms / iterations)
-                  << " speedup=" << (baseline_ms / direct_ms)
-                  << " checksum_delta=" << std::abs(reference_checksum - direct_checksum)
-                  << " checksum=" << direct_checksum << '\n';
-    }
-}
-
-void benchmark_vulkan_qnk()
-{
-    constexpr uint32_t columns = 4096;
-    constexpr size_t rows = 256;
-    constexpr size_t token_count = 64;
-    constexpr uint32_t iterations = 8;
-    const std::array<DType, 6> dtypes = {
-        DType::Q2K,
-        DType::Q3K,
-        DType::Q4K,
-        DType::Q5K,
-        DType::Q6K,
-        DType::Q8K,
-    };
-    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
-    if (get_gpu_count() == 0)
-    {
-        std::cout << "vulkan_qnk unavailable\n";
-        return;
-    }
-
-    ActivationBuffer input(token_count, columns);
-    for (size_t token = 0; token < input.rows(); ++token)
-    {
-        for (uint32_t column = 0; column < input.columns(); ++column)
-            input.row(token)[column] = static_cast<float>(static_cast<int>((column * 7 + token * 13) % 29) - 14) * 0.03125f;
-    }
-
-    std::cout << std::fixed << std::setprecision(3);
-    for (const DType dtype : dtypes)
-    {
-        const size_t raw_bytes = static_cast<size_t>(qnk_storage_bytes(dtype, rows, columns));
-        const size_t row_bytes = raw_bytes / rows;
-        const size_t block_bytes = qnk_block_bytes(dtype);
-        const uint32_t block_count = columns / qnk_block_elements;
-        std::vector<uint8_t> raw(raw_bytes);
-        for (size_t index = 0; index < raw.size(); ++index)
-            raw[index] = static_cast<uint8_t>((index * 37u + static_cast<uint32_t>(dtype) * 11u + 5u) & 0xffu);
-        for (size_t row = 0; row < rows; ++row)
-        {
-            for (uint32_t block = 0; block < block_count; ++block)
-            {
-                uint8_t* encoded = raw.data() + row * row_bytes + static_cast<size_t>(block) * block_bytes;
-                if (dtype == DType::Q2K)
-                {
-                    std::fill_n(encoded, 16, uint8_t{1});
-                    encoded[80] = 0x00;
-                    encoded[81] = 0x3c;
-                    encoded[82] = 0;
-                    encoded[83] = 0;
-                }
-                else if (dtype == DType::Q3K)
-                {
-                    std::fill_n(encoded + 96, 12, uint8_t{0});
-                    encoded[108] = 0x00;
-                    encoded[109] = 0x3c;
-                }
-                else if (dtype == DType::Q4K || dtype == DType::Q5K)
-                {
-                    encoded[0] = 0x00;
-                    encoded[1] = 0x3c;
-                    encoded[2] = 0;
-                    encoded[3] = 0;
-                    std::fill_n(encoded + 4, 8, uint8_t{1});
-                }
-                else if (dtype == DType::Q6K)
-                {
-                    std::fill_n(encoded + 192, 16, uint8_t{1});
-                    encoded[208] = 0x00;
-                    encoded[209] = 0x3c;
-                }
-                else
-                {
-                    const float scale = 1.0f;
-                    std::memcpy(encoded, &scale, sizeof(scale));
-                }
-            }
-        }
-
-        TensorData matrix;
-        matrix.dtype = dtype;
-        matrix.shape = {static_cast<uint32_t>(rows), columns};
-        matrix.quantized_data = std::move(raw);
-        ActivationBuffer cpu_output;
-        forward_linear(matrix, input, cpu_output, 0);
-        auto vulkan = QnkLinear_vulkan::create(matrix,
-                                               nullptr,
-                                               automatic_vulkan_device_index,
-                                               vulkan_runtime,
-                                               g_test_optimization_flags | OptimizationVulkanQnK);
-        if (!vulkan)
-        {
-            std::cout << "vulkan_qnk dtype=" << static_cast<int>(dtype) << " create=failed\n";
-            continue;
-        }
-        ActivationBuffer gpu_output;
-        for (uint32_t iteration = 0; iteration < 2; ++iteration)
-        {
-            forward_linear(matrix, input, cpu_output, 0);
-            if (!vulkan->forward(input, gpu_output))
-            {
-                std::cout << "vulkan_qnk dtype=" << static_cast<int>(dtype) << " forward=failed\n";
-                gpu_output.clear();
-                break;
-            }
-        }
-        if (gpu_output.rows() == 0)
-            continue;
-
-        const auto cpu_start = std::chrono::steady_clock::now();
-        float cpu_checksum = 0.0f;
-        for (uint32_t iteration = 0; iteration < iterations; ++iteration)
-        {
-            forward_linear(matrix, input, cpu_output, 0);
-            cpu_checksum += cpu_output.row(iteration % token_count)[iteration % rows];
-        }
-        const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_start).count();
-
-        const auto gpu_start = std::chrono::steady_clock::now();
-        float gpu_checksum = 0.0f;
-        for (uint32_t iteration = 0; iteration < iterations; ++iteration)
-        {
-            if (!vulkan->forward(input, gpu_output))
-            {
-                gpu_output.clear();
-                break;
-            }
-            gpu_checksum += gpu_output.row(iteration % token_count)[iteration % rows];
-        }
-        const double gpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gpu_start).count();
-        if (gpu_output.rows() == 0)
-        {
-            std::cout << "vulkan_qnk dtype=" << static_cast<int>(dtype) << " forward=failed\n";
-            continue;
-        }
-        float max_error = 0.0f;
-        for (size_t token = 0; token < token_count; ++token)
-        {
-            for (size_t row = 0; row < rows; ++row)
-                max_error = std::max(max_error, std::fabs(gpu_output.row(token)[row] - cpu_output.row(token)[row]));
-        }
-        std::cout << "vulkan_qnk dtype=" << static_cast<int>(dtype)
-                  << " rows=" << rows
-                  << " columns=" << columns
-                  << " tokens=" << token_count
-                  << " iterations=" << iterations
-                  << " cpu_ms=" << cpu_ms
-                  << " gpu_ms=" << gpu_ms
-                  << " speedup=" << (cpu_ms / gpu_ms)
-                  << " max_error=" << max_error
-                  << " checksum_delta=" << std::fabs(cpu_checksum - gpu_checksum)
-                  << '\n';
-    }
-}
-
-void benchmark_vulkan_qnk_expert()
-{
-    constexpr uint32_t hidden_columns = 512;
-    constexpr uint32_t intermediate_columns = 256;
-    constexpr size_t token_count = 64;
-    constexpr uint32_t iterations = 8;
-    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
-    if (get_gpu_count() == 0)
-    {
-        std::cout << "vulkan_qnk_expert unavailable\n";
-        return;
-    }
-
-    const auto make_q4k = [](size_t rows, uint32_t columns, uint32_t seed) {
-        std::vector<uint8_t> raw(static_cast<size_t>(qnk_storage_bytes(DType::Q4K, rows, columns)));
-        const size_t block_bytes = qnk_block_bytes(DType::Q4K);
-        const uint32_t block_count = columns / qnk_block_elements;
-        for (size_t row = 0; row < rows; ++row)
-        {
-            for (uint32_t block = 0; block < block_count; ++block)
-            {
-                uint8_t* encoded = raw.data() + (row * block_count + block) * block_bytes;
-                encoded[0] = 0x00;
-                encoded[1] = 0x3c;
-                encoded[2] = 0x00;
-                encoded[3] = 0x3c;
-                std::fill_n(encoded + 4, 8, uint8_t{1});
-                for (uint32_t index = 0; index < 64; ++index)
-                    encoded[16 + index] = static_cast<uint8_t>(0x11u + ((seed + row + block + index) & 0x0fu));
-            }
-        }
-        return raw;
-    };
-
-    TensorData gate_up;
-    gate_up.dtype = DType::Q4K;
-    gate_up.shape = {intermediate_columns * 2, hidden_columns};
-    gate_up.quantized_data = make_q4k(gate_up.shape[0], hidden_columns, 7);
-    TensorData down;
-    down.dtype = DType::Q4K;
-    down.shape = {hidden_columns, intermediate_columns};
-    down.quantized_data = make_q4k(down.shape[0], intermediate_columns, 19);
-
-    ActivationBuffer input(token_count, hidden_columns);
-    for (size_t row = 0; row < input.rows(); ++row)
-    {
-        for (uint32_t column = 0; column < input.columns(); ++column)
-            input.row(row)[column] = static_cast<float>(static_cast<int>((row * 17 + column * 5) % 31) - 15) * 0.015625f;
-    }
-
-    auto vulkan = QnkExpert_vulkan::create(gate_up,
-                                           nullptr,
-                                           down,
-                                           nullptr,
-                                           0.0f,
-                                           automatic_vulkan_device_index,
-                                           ExpertActivation::GptOssSwiGlu,
-                                           vulkan_runtime,
-                                           g_test_optimization_flags | OptimizationVulkanQnK);
-    if (!vulkan)
-    {
-        std::cout << "vulkan_qnk_expert create=failed\n";
-        return;
-    }
-
-    const auto cpu_forward = [&]() {
-        const ActivationBuffer gate_up_output = forward_linear(gate_up, input, 0);
-        ActivationBuffer activated(token_count, intermediate_columns);
-        for (size_t row = 0; row < token_count; ++row)
-        {
-            for (uint32_t column = 0; column < intermediate_columns; ++column)
-            {
-                const float gate = gate_up_output.row(row)[column * 2];
-                const float up = gate_up_output.row(row)[column * 2 + 1];
-                const float silu = gate / (1.0f + std::exp(-1.702f * gate));
-                activated.row(row)[column] = silu * (up + 1.0f);
-            }
-        }
-        return forward_linear(down, activated, 0);
-    };
-
-    ActivationBuffer cpu_output = cpu_forward();
-    ActivationBuffer gpu_output;
-    for (uint32_t iteration = 0; iteration < 2; ++iteration)
-    {
-        cpu_output = cpu_forward();
-        check(static_cast<bool>(vulkan->forward(input, gpu_output)));
-    }
-
-    const auto cpu_start = std::chrono::steady_clock::now();
-    float cpu_checksum = 0.0f;
-    for (uint32_t iteration = 0; iteration < iterations; ++iteration)
-    {
-        cpu_output = cpu_forward();
-        cpu_checksum += cpu_output.row(iteration % token_count)[iteration % hidden_columns];
-    }
-    const double cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_start).count();
-
-    const auto gpu_start = std::chrono::steady_clock::now();
-    float gpu_checksum = 0.0f;
-    for (uint32_t iteration = 0; iteration < iterations; ++iteration)
-    {
-        check(static_cast<bool>(vulkan->forward(input, gpu_output)));
-        gpu_checksum += gpu_output.row(iteration % token_count)[iteration % hidden_columns];
-    }
-    const double gpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gpu_start).count();
-    float max_error = 0.0f;
-    for (size_t row = 0; row < token_count; ++row)
-    {
-        for (uint32_t column = 0; column < hidden_columns; ++column)
-            max_error = std::max(max_error, std::fabs(gpu_output.row(row)[column] - cpu_output.row(row)[column]));
-    }
-    std::cout << std::fixed << std::setprecision(3)
-              << "vulkan_qnk_expert rows=" << hidden_columns
-              << " intermediate=" << intermediate_columns
-              << " tokens=" << token_count
-              << " iterations=" << iterations
-              << " cpu_ms=" << cpu_ms
-              << " gpu_ms=" << gpu_ms
-              << " speedup=" << (cpu_ms / gpu_ms)
-              << " max_error=" << max_error
-              << " checksum_delta=" << std::fabs(cpu_checksum - gpu_checksum)
-              << '\n';
 }
 
 void test_cpu_resource_coordination()

@@ -230,17 +230,21 @@ static float scalar_qnk_q8_row(DType, const uint8_t*, size_t, uint32_t, const in
     return 0.0f;
 }
 
-void register_scalar_qnk_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept
+void register_scalar_qnk_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept
 {
     ops.qnk_dequantize_block_32 = scalar_qnk_dequantize_block_32;
     ops.qnk_dot_block = scalar_qnk_dot_block;
     ops.qnk_dot_row = scalar_qnk_dot_row;
-    ops.qnk_gemm = scalar_qnk_gemm;
     ops.qnk_q8k_quantize = scalar_qnk_q8k_quantize;
     ops.qnk_q8_quant = scalar_qnk_q8_quant;
     ops.qnk_q8_row = scalar_qnk_q8_row;
     caps.qnk_q8_supported = false;
     caps.qnk_i8mm_supported = false;
+}
+
+void register_scalar_qnk_macro_ops(CpuMacroOps& ops) noexcept
+{
+    ops.qnk_gemm = scalar_qnk_gemm;
 }
 
 } // namespace moe

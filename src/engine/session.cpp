@@ -1330,7 +1330,7 @@ SessionMetrics Session::metrics() const
     result.cumulative = metric_counters(current, nullptr);
     const RuntimeMetricCounters& baseline = metrics_valid ? metrics_base : result.cumulative;
     result.generation = metric_counters(current, &baseline);
-    result.gpu_available = model->hybrid_mode() != HybridMode::CpuOnly;
+    result.gpu_available = uses_vulkan(model->hybrid_mode());
     result.timing.active = generation_active;
     result.timing.input_tokens = generation_input_tokens;
     result.timing.output_tokens = generation_output_tokens;

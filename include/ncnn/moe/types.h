@@ -273,8 +273,15 @@ enum class HybridMode
 {
     CpuOnly,
     HybridExperts,
-    Auto
+    Auto,
+    GpuOnly
 };
+
+// Returns true when Vulkan execution is enabled (Hybrid or GPU-only).
+[[nodiscard]] inline constexpr bool uses_vulkan(HybridMode mode) noexcept
+{
+    return mode == HybridMode::HybridExperts || mode == HybridMode::GpuOnly;
+}
 
 enum class VulkanDeviceType
 {

@@ -3,7 +3,9 @@
 #include "kernels/cpu/x86/vector_x86_internal.h"
 
 #include "kernels/cpu/gemm_tile.h"
+#include "kernels/bfloat16.h"
 #include "kernels/fastmath.h"
+#include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -75,25 +77,39 @@ void avx512_float_silu_mul(float* output, const float* gate, const float* up,
                            float sigmoid_scale, float up_offset, uint32_t count) noexcept
 {
     const __m512 scale = _mm512_set1_ps(sigmoid_scale);
-    const __m512 offset = _mm512_set1_ps(up_offset);
     const __m512 one = _mm512_set1_ps(1.0f);
     const __m512 zero = _mm512_setzero_ps();
     uint32_t index = 0;
+    if (up_offset == 0.0f)
+    {
+        for (; index + 16 <= count; index += 16)
+        {
+            const __m512 gate_values = _mm512_loadu_ps(gate + index);
+            const __m512 silu = _mm512_div_ps(gate_values,
+                                              _mm512_add_ps(one, avx512_expf(_mm512_sub_ps(zero, _mm512_mul_ps(scale, gate_values)))));
+            _mm512_storeu_ps(output + index, _mm512_mul_ps(silu, _mm512_loadu_ps(up + index)));
+        }
+        for (; index < count; ++index)
+        {
+            const float gate_value = gate[index];
+            output[index] = gate_value / (1.0f + float_approximate_exp(-sigmoid_scale * gate_value)) * up[index];
+        }
+        return;
+    }
+    const __m512 offset = _mm512_set1_ps(up_offset);
     for (; index + 16 <= count; index += 16)
     {
         const __m512 gate_values = _mm512_loadu_ps(gate + index);
         const __m512 silu = _mm512_div_ps(gate_values,
                                           _mm512_add_ps(one, avx512_expf(_mm512_sub_ps(zero, _mm512_mul_ps(scale, gate_values)))));
-        const __m512 up_values = _mm512_loadu_ps(up + index);
-        const __m512 biased_up = up_offset == 0.0f ? up_values : _mm512_add_ps(up_values, offset);
+        const __m512 biased_up = _mm512_add_ps(_mm512_loadu_ps(up + index), offset);
         _mm512_storeu_ps(output + index, _mm512_mul_ps(silu, biased_up));
     }
     for (; index < count; ++index)
     {
         const float gate_value = gate[index];
-        const float biased_up = up_offset == 0.0f ? up[index] : up[index] + up_offset;
         output[index] = gate_value / (1.0f + float_approximate_exp(-sigmoid_scale * gate_value))
-                        * biased_up;
+                        * (up[index] + up_offset);
     }
 }
 
@@ -187,6 +203,97 @@ void avx512_float_rms_norm(float* output,
     }
     for (; index < count; ++index)
         output[index] = input[index] * inverse_rms * (weight[index] + weight_offset);
+}
+
+void avx512_float_layer_norm(float* output,
+                             const float* input,
+                             const float* weight,
+                             const float* bias,
+                             float epsilon,
+                             uint32_t count) noexcept
+{
+    if (count == 0)
+        return;
+    __m512 sum_values = _mm512_setzero_ps();
+    __m512 square_sum_values = _mm512_setzero_ps();
+    uint32_t index = 0;
+    for (; index + 16 <= count; index += 16)
+    {
+        const __m512 values = _mm512_loadu_ps(input + index);
+        sum_values = _mm512_add_ps(sum_values, values);
+        square_sum_values = _mm512_fmadd_ps(values, values, square_sum_values);
+    }
+    float sum = _mm512_reduce_add_ps(sum_values);
+    float square_sum = _mm512_reduce_add_ps(square_sum_values);
+    for (; index < count; ++index)
+    {
+        const float value = input[index];
+        sum += value;
+        square_sum += value * value;
+    }
+    const float mean = sum / static_cast<float>(count);
+    const float variance = square_sum / static_cast<float>(count) - mean * mean;
+    const float inverse_std = 1.0f / std::sqrt(variance + epsilon);
+    const __m512 mean_values = _mm512_set1_ps(mean);
+    const __m512 inverse_std_values = _mm512_set1_ps(inverse_std);
+    index = 0;
+    for (; index + 16 <= count; index += 16)
+    {
+        const __m512 normalized = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(input + index), mean_values),
+                                                inverse_std_values);
+        const __m512 weighted = _mm512_mul_ps(normalized, _mm512_loadu_ps(weight + index));
+        _mm512_storeu_ps(output + index, _mm512_add_ps(weighted, _mm512_loadu_ps(bias + index)));
+    }
+    for (; index < count; ++index)
+        output[index] = (input[index] - mean) * inverse_std * weight[index] + bias[index];
+}
+
+void avx512_bfloat16_layer_norm(float* output,
+                                const float* input,
+                                const uint16_t* weight,
+                                const uint16_t* bias,
+                                float epsilon,
+                                uint32_t count) noexcept
+{
+    if (count == 0)
+        return;
+    __m512 sum_values = _mm512_setzero_ps();
+    __m512 square_sum_values = _mm512_setzero_ps();
+    uint32_t index = 0;
+    for (; index + 16 <= count; index += 16)
+    {
+        const __m512 values = _mm512_loadu_ps(input + index);
+        sum_values = _mm512_add_ps(sum_values, values);
+        square_sum_values = _mm512_fmadd_ps(values, values, square_sum_values);
+    }
+    float sum = _mm512_reduce_add_ps(sum_values);
+    float square_sum = _mm512_reduce_add_ps(square_sum_values);
+    for (; index < count; ++index)
+    {
+        const float value = input[index];
+        sum += value;
+        square_sum += value * value;
+    }
+    const float mean = sum / static_cast<float>(count);
+    const float variance = square_sum / static_cast<float>(count) - mean * mean;
+    const float inverse_std = 1.0f / std::sqrt(variance + epsilon);
+    const __m512 mean_values = _mm512_set1_ps(mean);
+    const __m512 inverse_std_values = _mm512_set1_ps(inverse_std);
+    index = 0;
+    for (; index + 16 <= count; index += 16)
+    {
+        const __m512 normalized = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(input + index), mean_values),
+                                                inverse_std_values);
+        const __m512i weight_bits = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(weight + index)));
+        const __m512i bias_bits = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bias + index)));
+        const __m512 weight_values = _mm512_castsi512_ps(_mm512_slli_epi32(weight_bits, 16));
+        const __m512 bias_values = _mm512_castsi512_ps(_mm512_slli_epi32(bias_bits, 16));
+        _mm512_storeu_ps(output + index,
+                         _mm512_fmadd_ps(normalized, weight_values, bias_values));
+    }
+    for (; index < count; ++index)
+        output[index] = (input[index] - mean) * inverse_std * bfloat16_to_float(weight[index])
+                        + bfloat16_to_float(bias[index]);
 }
 
 void avx512_bfloat16_rms_norm(float* output,
@@ -329,6 +436,207 @@ void avx512_float_hc_post_4(float* output,
     }
 }
 
+static void avx512_gemm_4x4_exact(const float* weights,
+                                  size_t weight_stride,
+                                  const float* input,
+                                  size_t input_stride,
+                                  uint32_t input_columns,
+                                  float* output,
+                                  size_t output_stride) noexcept
+{
+    const float* w0 = weights;
+    const float* w1 = weights + weight_stride;
+    const float* w2 = weights + 2 * weight_stride;
+    const float* w3 = weights + 3 * weight_stride;
+    const float* in0 = input;
+    const float* in1 = input + input_stride;
+    const float* in2 = input + 2 * input_stride;
+    const float* in3 = input + 3 * input_stride;
+
+    // 16 ZMM accumulators + 4 inputs + 4 weights = 24 ZMMs, avoiding stack spills.
+    __m512 a00 = _mm512_setzero_ps();
+    __m512 a01 = _mm512_setzero_ps();
+    __m512 a02 = _mm512_setzero_ps();
+    __m512 a03 = _mm512_setzero_ps();
+    __m512 a10 = _mm512_setzero_ps();
+    __m512 a11 = _mm512_setzero_ps();
+    __m512 a12 = _mm512_setzero_ps();
+    __m512 a13 = _mm512_setzero_ps();
+    __m512 a20 = _mm512_setzero_ps();
+    __m512 a21 = _mm512_setzero_ps();
+    __m512 a22 = _mm512_setzero_ps();
+    __m512 a23 = _mm512_setzero_ps();
+    __m512 a30 = _mm512_setzero_ps();
+    __m512 a31 = _mm512_setzero_ps();
+    __m512 a32 = _mm512_setzero_ps();
+    __m512 a33 = _mm512_setzero_ps();
+
+    uint32_t column = 0;
+    for (; column + 16 <= input_columns; column += 16)
+    {
+        const __m512 x0 = _mm512_loadu_ps(in0 + column);
+        const __m512 x1 = _mm512_loadu_ps(in1 + column);
+        const __m512 x2 = _mm512_loadu_ps(in2 + column);
+        const __m512 x3 = _mm512_loadu_ps(in3 + column);
+        const __m512 v0 = _mm512_loadu_ps(w0 + column);
+        const __m512 v1 = _mm512_loadu_ps(w1 + column);
+        const __m512 v2 = _mm512_loadu_ps(w2 + column);
+        const __m512 v3 = _mm512_loadu_ps(w3 + column);
+        a00 = _mm512_fmadd_ps(x0, v0, a00);
+        a01 = _mm512_fmadd_ps(x0, v1, a01);
+        a02 = _mm512_fmadd_ps(x0, v2, a02);
+        a03 = _mm512_fmadd_ps(x0, v3, a03);
+        a10 = _mm512_fmadd_ps(x1, v0, a10);
+        a11 = _mm512_fmadd_ps(x1, v1, a11);
+        a12 = _mm512_fmadd_ps(x1, v2, a12);
+        a13 = _mm512_fmadd_ps(x1, v3, a13);
+        a20 = _mm512_fmadd_ps(x2, v0, a20);
+        a21 = _mm512_fmadd_ps(x2, v1, a21);
+        a22 = _mm512_fmadd_ps(x2, v2, a22);
+        a23 = _mm512_fmadd_ps(x2, v3, a23);
+        a30 = _mm512_fmadd_ps(x3, v0, a30);
+        a31 = _mm512_fmadd_ps(x3, v1, a31);
+        a32 = _mm512_fmadd_ps(x3, v2, a32);
+        a33 = _mm512_fmadd_ps(x3, v3, a33);
+    }
+
+    float r00 = _mm512_reduce_add_ps(a00);
+    float r01 = _mm512_reduce_add_ps(a01);
+    float r02 = _mm512_reduce_add_ps(a02);
+    float r03 = _mm512_reduce_add_ps(a03);
+    float r10 = _mm512_reduce_add_ps(a10);
+    float r11 = _mm512_reduce_add_ps(a11);
+    float r12 = _mm512_reduce_add_ps(a12);
+    float r13 = _mm512_reduce_add_ps(a13);
+    float r20 = _mm512_reduce_add_ps(a20);
+    float r21 = _mm512_reduce_add_ps(a21);
+    float r22 = _mm512_reduce_add_ps(a22);
+    float r23 = _mm512_reduce_add_ps(a23);
+    float r30 = _mm512_reduce_add_ps(a30);
+    float r31 = _mm512_reduce_add_ps(a31);
+    float r32 = _mm512_reduce_add_ps(a32);
+    float r33 = _mm512_reduce_add_ps(a33);
+
+    for (; column < input_columns; ++column)
+    {
+        const float x0 = in0[column];
+        const float x1 = in1[column];
+        const float x2 = in2[column];
+        const float x3 = in3[column];
+        const float v0 = w0[column];
+        const float v1 = w1[column];
+        const float v2 = w2[column];
+        const float v3 = w3[column];
+        r00 += x0 * v0;
+        r01 += x0 * v1;
+        r02 += x0 * v2;
+        r03 += x0 * v3;
+        r10 += x1 * v0;
+        r11 += x1 * v1;
+        r12 += x1 * v2;
+        r13 += x1 * v3;
+        r20 += x2 * v0;
+        r21 += x2 * v1;
+        r22 += x2 * v2;
+        r23 += x2 * v3;
+        r30 += x3 * v0;
+        r31 += x3 * v1;
+        r32 += x3 * v2;
+        r33 += x3 * v3;
+    }
+
+    float* out0 = output;
+    float* out1 = output + output_stride;
+    float* out2 = output + 2 * output_stride;
+    float* out3 = output + 3 * output_stride;
+    out0[0] = r00;
+    out0[1] = r01;
+    out0[2] = r02;
+    out0[3] = r03;
+    out1[0] = r10;
+    out1[1] = r11;
+    out1[2] = r12;
+    out1[3] = r13;
+    out2[0] = r20;
+    out2[1] = r21;
+    out2[2] = r22;
+    out2[3] = r23;
+    out3[0] = r30;
+    out3[1] = r31;
+    out3[2] = r32;
+    out3[3] = r33;
+}
+
+static void avx512_gemv_1x8_exact(const float* weights,
+                                  size_t weight_stride,
+                                  const float* input,
+                                  uint32_t input_columns,
+                                  float* output) noexcept
+{
+    const float* w0 = weights;
+    const float* w1 = weights + weight_stride;
+    const float* w2 = weights + 2 * weight_stride;
+    const float* w3 = weights + 3 * weight_stride;
+    const float* w4 = weights + 4 * weight_stride;
+    const float* w5 = weights + 5 * weight_stride;
+    const float* w6 = weights + 6 * weight_stride;
+    const float* w7 = weights + 7 * weight_stride;
+
+    __m512 a0 = _mm512_setzero_ps();
+    __m512 a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps();
+    __m512 a3 = _mm512_setzero_ps();
+    __m512 a4 = _mm512_setzero_ps();
+    __m512 a5 = _mm512_setzero_ps();
+    __m512 a6 = _mm512_setzero_ps();
+    __m512 a7 = _mm512_setzero_ps();
+
+    uint32_t column = 0;
+    for (; column + 16 <= input_columns; column += 16)
+    {
+        const __m512 x = _mm512_loadu_ps(input + column);
+        a0 = _mm512_fmadd_ps(x, _mm512_loadu_ps(w0 + column), a0);
+        a1 = _mm512_fmadd_ps(x, _mm512_loadu_ps(w1 + column), a1);
+        a2 = _mm512_fmadd_ps(x, _mm512_loadu_ps(w2 + column), a2);
+        a3 = _mm512_fmadd_ps(x, _mm512_loadu_ps(w3 + column), a3);
+        a4 = _mm512_fmadd_ps(x, _mm512_loadu_ps(w4 + column), a4);
+        a5 = _mm512_fmadd_ps(x, _mm512_loadu_ps(w5 + column), a5);
+        a6 = _mm512_fmadd_ps(x, _mm512_loadu_ps(w6 + column), a6);
+        a7 = _mm512_fmadd_ps(x, _mm512_loadu_ps(w7 + column), a7);
+    }
+
+    float r0 = _mm512_reduce_add_ps(a0);
+    float r1 = _mm512_reduce_add_ps(a1);
+    float r2 = _mm512_reduce_add_ps(a2);
+    float r3 = _mm512_reduce_add_ps(a3);
+    float r4 = _mm512_reduce_add_ps(a4);
+    float r5 = _mm512_reduce_add_ps(a5);
+    float r6 = _mm512_reduce_add_ps(a6);
+    float r7 = _mm512_reduce_add_ps(a7);
+
+    for (; column < input_columns; ++column)
+    {
+        const float x = input[column];
+        r0 += x * w0[column];
+        r1 += x * w1[column];
+        r2 += x * w2[column];
+        r3 += x * w3[column];
+        r4 += x * w4[column];
+        r5 += x * w5[column];
+        r6 += x * w6[column];
+        r7 += x * w7[column];
+    }
+
+    output[0] = r0;
+    output[1] = r1;
+    output[2] = r2;
+    output[3] = r3;
+    output[4] = r4;
+    output[5] = r5;
+    output[6] = r6;
+    output[7] = r7;
+}
+
 static void avx512_float_gemm_tile_4x4(const float* weights,
                                        size_t weight_stride,
                                        const float* input,
@@ -344,6 +652,12 @@ static void avx512_float_gemm_tile_4x4(const float* weights,
     assert(token_count <= 4 && output_count <= 4);
     if (token_count > 4 || output_count > 4)
         std::abort();
+    if (token_count == 4 && output_count == 4)
+    {
+        avx512_gemm_4x4_exact(weights, weight_stride, input, input_stride,
+                              input_columns, output, output_stride);
+        return;
+    }
     __m512 accumulators[4][4] = {};
     uint32_t column = 0;
     for (; column + 16 <= input_columns; column += 16)
@@ -402,6 +716,19 @@ static void avx512_float_gemm_tile_4x8(const float* weights,
     assert(token_count <= 4 && output_count <= 8);
     if (token_count > 4 || output_count > 8)
         std::abort();
+    if (token_count == 4 && output_count == 8)
+    {
+        avx512_gemm_4x4_exact(weights, weight_stride, input, input_stride,
+                              input_columns, output, output_stride);
+        avx512_gemm_4x4_exact(weights + 4 * weight_stride, weight_stride, input, input_stride,
+                              input_columns, output + 4, output_stride);
+        return;
+    }
+    if (token_count == 1 && output_count == 8)
+    {
+        avx512_gemv_1x8_exact(weights, weight_stride, input, input_columns, output);
+        return;
+    }
     __m512 accumulators[4][8] = {};
     uint32_t column = 0;
     for (; column + 16 <= input_columns; column += 16)
@@ -543,6 +870,48 @@ void avx512_float_exp_inplace(float* values, uint32_t count) noexcept
         _mm512_storeu_ps(values + index, avx512_expf(_mm512_loadu_ps(values + index)));
     for (; index < count; ++index)
         values[index] = float_approximate_exp(values[index]);
+}
+
+float avx512_f32_scale_max(float* values, float scale, uint32_t count) noexcept
+{
+    const __m512 scale_values = _mm512_set1_ps(scale);
+    __m512 maximum = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
+    uint32_t index = 0;
+    for (; index + 16 <= count; index += 16)
+    {
+        const __m512 scaled = _mm512_mul_ps(_mm512_loadu_ps(values + index), scale_values);
+        _mm512_storeu_ps(values + index, scaled);
+        maximum = _mm512_max_ps(maximum, scaled);
+    }
+    float result = _mm512_reduce_max_ps(maximum);
+    for (; index < count; ++index)
+    {
+        const float scaled = values[index] * scale;
+        values[index] = scaled;
+        result = std::max(result, scaled);
+    }
+    return result;
+}
+
+float avx512_f32_softmax(float* values, uint32_t count, float maximum) noexcept
+{
+    const __m512 maximum_values = _mm512_set1_ps(maximum);
+    __m512 sum_values = _mm512_setzero_ps();
+    uint32_t index = 0;
+    for (; index + 16 <= count; index += 16)
+    {
+        const __m512 exponential = avx512_expf(_mm512_sub_ps(_mm512_loadu_ps(values + index), maximum_values));
+        _mm512_storeu_ps(values + index, exponential);
+        sum_values = _mm512_add_ps(sum_values, exponential);
+    }
+    float sum = _mm512_reduce_add_ps(sum_values);
+    for (; index < count; ++index)
+    {
+        const float exponential = float_approximate_exp(values[index] - maximum);
+        values[index] = exponential;
+        sum += exponential;
+    }
+    return sum;
 }
 
 float avx512_int8_float_dot(const int8_t* left,

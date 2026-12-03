@@ -13,9 +13,9 @@
 #include "storage/expertcache.h"
 #include "storage/weightstore.h"
 #include "backends/capabilities.h"
-#include "backends/ncnn/linear/linear.h"
-#include "backends/ncnn/net/model.h"
-#include "backends/ncnn/expert/ffn_region.h"
+#include "backends/vulkan/linear/linear.h"
+#include "backends/vulkan/net/model.h"
+#include "backends/vulkan/expert/ffn_region.h"
 #include "ncnn/moe/session.h"
 
 #include <algorithm>
@@ -454,7 +454,7 @@ static bool forward_cached_dense_ffn(const CompiledModel& model,
                                      ActivationBuffer& output)
 {
     if (!model.expert_backend || ffn.cache_key.empty()
-        || model.opt.hybrid_mode != HybridMode::HybridExperts
+        || !uses_vulkan(model.opt.hybrid_mode)
         || has_flag(model.opt.flags, OptionDisableGpuExpertExecution))
         return false;
 
@@ -514,7 +514,7 @@ static bool forward_cached_dense_ffn(const CompiledModel& model,
         demand.up = borrow_resident_tensor(model.weights.at(ffn.up_weight));
         demand.up_bias = ffn.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(ffn.up_bias);
     }
-    if (model.opt.hybrid_mode != HybridMode::HybridExperts
+    if (!uses_vulkan(model.opt.hybrid_mode)
         && !has_flag(model.opt.optimization_flags, OptimizationVulkanExpertGpuPriority))
     {
         if (input.rows() < vulkan_expert_gpu_admission_min_rows)
@@ -547,7 +547,7 @@ Result<void> forward_dense_ffn(const CompiledModel& model,
     try
     {
         const bool require_gpu_execution = backend == ExecutionBackend::Vulkan
-                                           && model.opt.hybrid_mode == HybridMode::HybridExperts;
+                                           && uses_vulkan(model.opt.hybrid_mode);
         if (ffn.use_gpu_cache)
         {
             if (backend == ExecutionBackend::Vulkan
@@ -1267,7 +1267,7 @@ static void admit_vulkan_expert(const CompiledModel& model,
     }
     const bool bfloat16_expert = lease.gate_up->dtype == DType::BFloat16
                                  && lease.down->dtype == DType::BFloat16;
-    if (model.opt.hybrid_mode != HybridMode::HybridExperts
+    if (!uses_vulkan(model.opt.hybrid_mode)
         && token_count < (bfloat16_expert
                               ? vulkan_expert_gpu_admission_min_rows
                               : vulkan_expert_gpu_victim_min_rows))
@@ -1290,7 +1290,7 @@ ExpertVictimExecutionMetadata victim_metadata(const CompiledModel& model,
 {
     ExpertVictimExecutionMetadata metadata;
     if (token_count < vulkan_expert_gpu_victim_min_rows
-        && model.opt.hybrid_mode != HybridMode::HybridExperts)
+        && !uses_vulkan(model.opt.hybrid_mode))
         return metadata;
     if (expert.gate_up_weight == invalid_tensor_handle
         || expert.down_weight == invalid_tensor_handle
@@ -1354,7 +1354,7 @@ Result<void> request_experts(const CompiledModel& model,
     // GPU residency is resolved by the first Expert submission. Starting host
     // reads here would fault/copy every routed pair even on a GPU cache hit.
     // forward_moe stages only the missing pairs after that resident probe.
-    if (model.opt.hybrid_mode == HybridMode::HybridExperts && model.expert_backend
+    if (uses_vulkan(model.opt.hybrid_mode) && model.expert_backend
         && !has_flag(model.opt.flags, OptionDisableGpuExpertExecution))
         return {};
     std::vector<ExpertCachePairRequest>& requests = scratch.cache_requests;
@@ -1419,13 +1419,14 @@ try
         overlap_started = true;
         overlap.run(overlap.context);
     };
-    const bool require_gpu_execution = backend == ExecutionBackend::Vulkan
-                                       && model.opt.hybrid_mode == HybridMode::HybridExperts;
+    const bool require_gpu_execution = model.opt.hybrid_mode == HybridMode::GpuOnly
+                                       || (backend == ExecutionBackend::Vulkan
+                                           && uses_vulkan(model.opt.hybrid_mode));
     const auto gpu_error = [&](const char* reason) {
         return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", reason)};
     };
     const bool gpu_priority = backend == ExecutionBackend::Vulkan
-                              && model.opt.hybrid_mode == HybridMode::HybridExperts
+                              && uses_vulkan(model.opt.hybrid_mode)
                               && !has_flag(model.opt.flags, OptionDisableGpuExpertExecution);
     const size_t active_expert_count = layer_state.active_experts().size();
     const bool direct_input = active_expert_count != 0
@@ -1443,7 +1444,7 @@ try
                                                                             model.opt.hybrid_mode)
                                            : vulkan_expert_gpu_min_rows;
     const bool gpu_expert_batch_eligible = layer_state.normalized.rows() >= expert_gpu_min_rows
-                                           || model.opt.hybrid_mode == HybridMode::HybridExperts;
+                                           || uses_vulkan(model.opt.hybrid_mode);
     const bool use_backend_batch = backend == ExecutionBackend::Vulkan
                                    && model.expert_backend
                                    && gpu_expert_batch_eligible
@@ -2438,7 +2439,7 @@ try
 }
 catch (const std::exception& error)
 {
-    if (backend == ExecutionBackend::Vulkan && model.opt.hybrid_mode == HybridMode::HybridExperts)
+    if (backend == ExecutionBackend::Vulkan && uses_vulkan(model.opt.hybrid_mode))
         return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", error.what())};
     return Error{ErrorCode::InternalError, error.what()};
 }

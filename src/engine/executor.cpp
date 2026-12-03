@@ -14,14 +14,14 @@
 #include "expert.h"
 #include "graphresources.h"
 #include "storage/expertcache.h"
-#include "backends/ncnn/net/model.h"
-#include "backends/ncnn/linear/linear.h"
-#include "backends/ncnn/net/latent_layer.h"
-#include "backends/ncnn/layer/moecombine_vulkan.h"
-#include "backends/ncnn/expert/ffn_region.h"
-#include "backends/ncnn/net/layer_head.h"
-#include "backends/ncnn/net/residual_layer.h"
-#include "backends/ncnn/net/segment.h"
+#include "backends/vulkan/net/model.h"
+#include "backends/vulkan/linear/linear.h"
+#include "backends/vulkan/net/latent_layer.h"
+#include "backends/vulkan/layer/moecombine_vulkan.h"
+#include "backends/vulkan/expert/ffn_region.h"
+#include "backends/vulkan/net/layer_head.h"
+#include "backends/vulkan/net/residual_layer.h"
+#include "backends/vulkan/net/segment.h"
 
 #include "graph/router.h"
 #include "graph/compiledmodel.h"
@@ -85,7 +85,7 @@ struct ScopedResidentContinuation
 static Result<void> open_region(const CompiledModel& model, LayerState& state,
                                 ExecutionBackend backend)
 {
-    if (backend != ExecutionBackend::Vulkan || model.opt.hybrid_mode != HybridMode::HybridExperts
+    if (backend != ExecutionBackend::Vulkan || !uses_vulkan(model.opt.hybrid_mode)
         || (state.normalized_device && !state.gpu_segment) || state.region
         || !model.expert_backend || !model.expert_backend->supports_resident_region()
         || state.active_experts().empty())
@@ -245,7 +245,7 @@ static Result<void> fwd_shared(const CompiledModel& model,
                                  state.shared_expert_workspace, state.normalized_device,
                                  retain_device_output ? &state.shared_expert_device_output : nullptr,
                                  state.require_device_execution,
-                                 backend == ExecutionBackend::Vulkan && model.opt.hybrid_mode == HybridMode::HybridExperts);
+                                 backend == ExecutionBackend::Vulkan && uses_vulkan(model.opt.hybrid_mode));
 }
 
 [[nodiscard]] static Result<void> fwd_shared_group(const CompiledModel& model,
@@ -2439,7 +2439,7 @@ Result<void> forward_decode_batch(const CompiledModel& model,
             const bool published = index < batch_scratch.backend_status.size()
                                    && batch_scratch.backend_status[index] == ExpertStatus::Executed;
             if (!published && node->backend == ExecutionBackend::Vulkan
-                && model.opt.hybrid_mode == HybridMode::HybridExperts)
+                && uses_vulkan(model.opt.hybrid_mode))
             {
                 return Error{ErrorCode::InternalError, "Vulkan Expert route was not published (layer "
                                                            + std::to_string(layer.layer_id) + ", op ExpertGroup, Vulkan device "
@@ -3085,7 +3085,7 @@ static void admit_predict(const CompiledModel& model,
             continue;
 
         if (token_count >= vulkan_expert_gpu_admission_min_rows
-            || model.opt.hybrid_mode == HybridMode::HybridExperts)
+            || uses_vulkan(model.opt.hybrid_mode))
         {
             ExpertDemandRequest demand;
             demand.key = expert.cache_key;

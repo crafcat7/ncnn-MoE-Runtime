@@ -96,7 +96,7 @@ static void scalar_pv_bf16(float* output,
     }
 }
 
-void register_scalar_bfloat16_ops(CpuKernelOps& ops, CpuBackendCaps& caps) noexcept
+void register_scalar_bfloat16_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept
 {
     ops.bfloat16_dot = scalar_bfloat16_dot;
     ops.float_to_bfloat16_array = scalar_float_to_bfloat16_array;

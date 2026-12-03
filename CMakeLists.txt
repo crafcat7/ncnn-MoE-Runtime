@@ -18,8 +18,6 @@ set(NCNN_MOE_OPT_LEVEL "O3" CACHE STRING "Release optimization level: O0, O1, O2
 option(NCNN_MOE_ENABLE_X86_SIMD "Build optional AVX2/AVX512 x86 kernels" ON)
 option(NCNN_MOE_ENABLE_ARM_SVE2 "Build optional ARM SVE2 MXFP4 kernels" ON)
 option(NCNN_MOE_ENABLE_OPENMP "Enable OpenMP CPU parallelism when the toolchain provides it" ON)
-set(NCNN_MOE_USE_NCNN_DEFAULT ON)
-option(NCNN_MOE_USE_NCNN "Use ncnn optimized CPU operators when available" ${NCNN_MOE_USE_NCNN_DEFAULT})
 set(NCNN_MOE_USE_VULKAN_DEFAULT ON)
 option(NCNN_MOE_USE_VULKAN "Build ncnn with Vulkan support" ${NCNN_MOE_USE_VULKAN_DEFAULT})
 
@@ -136,6 +134,9 @@ set(NCNN_MOE_SOURCES
     src/engine/session.cpp
     # Graph
     src/graph/compiler.cpp
+    src/graph/compiler_attention.cpp
+    src/graph/compiler_ffn.cpp
+    src/graph/compiler_speculative.cpp
     src/graph/graph.cpp
     src/graph/graphmemory.cpp
     src/graph/memoryplan.cpp
@@ -153,6 +154,13 @@ set(NCNN_MOE_SOURCES
     src/kernels/latentattention.cpp
     src/kernels/mxfp4.cpp
     src/kernels/ops.cpp
+    src/kernels/activation.cpp
+    src/kernels/norm.cpp
+    src/kernels/embedding.cpp
+    src/kernels/linear.cpp
+    src/kernels/float8_ops.cpp
+    src/kernels/fused.cpp
+    src/kernels/mxfp4_experts.cpp
     src/kernels/ple.cpp
     src/kernels/qnk.cpp
     src/kernels/qnk_format.cpp
@@ -160,7 +168,7 @@ set(NCNN_MOE_SOURCES
     src/kernels/statecache.cpp
     src/kernels/vector.cpp
     src/kernels/cpu/cpu_dispatch.cpp
-    src/kernels/cpu/ncnn/register_ncnn_cpu.cpp
+    src/kernels/cpu/ncnn/ncnn_macro.cpp
     src/kernels/cpu/scalar/vector_scalar.cpp
     src/kernels/cpu/scalar/bfloat16_scalar.cpp
     src/kernels/cpu/scalar/float8_scalar.cpp
@@ -203,6 +211,9 @@ if(NCNN_MOE_SIZE_OPTIMIZE_COLD_PATHS AND NOT NCNN_MOE_OPT_LEVEL STREQUAL "O0")
         src/engine/modelloader.cpp
         src/engine/runtime.cpp
         src/graph/compiler.cpp
+        src/graph/compiler_attention.cpp
+        src/graph/compiler_ffn.cpp
+        src/graph/compiler_speculative.cpp
         src/graph/graphmemory.cpp
         src/graph/memoryplan.cpp
         src/graph/resourceplan.cpp
@@ -308,32 +319,44 @@ function(ncnn_moe_add_cpu_isa_sources)
         endif()
         target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
         source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
-    elseif(ARG_ISA STREQUAL "ARM_I8MM")
-        if(NOT _has_arm64)
-            return()
-        endif()
-        target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
-        source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
-        if(NOT MSVC AND NOT _is_apple_universal)
-            include(CheckCXXCompilerFlag)
-            check_cxx_compiler_flag("-march=armv8.6-a+dotprod+i8mm" NCNN_MOE_COMPILER_SUPPORTS_I8MM)
-            if(NCNN_MOE_COMPILER_SUPPORTS_I8MM)
-                set_source_files_properties(${ARG_SOURCES} PROPERTIES
-                    COMPILE_OPTIONS "-march=armv8.6-a+dotprod+i8mm;-fno-lto")
-            endif()
-        endif()
-    elseif(ARG_ISA STREQUAL "ARM_SVE2")
-        if(NOT NCNN_MOE_ENABLE_ARM_SVE2 OR NOT _has_arm64 OR MSVC
+    elseif(ARG_ISA MATCHES "^ARM_(FP16|DOTPROD|BF16|I8MM|SVE2)$")
+        if(NOT _has_arm64 OR MSVC
            OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             return()
         endif()
+        if(ARG_ISA STREQUAL "ARM_SVE2" AND NOT NCNN_MOE_ENABLE_ARM_SVE2)
+            return()
+        endif()
+        if(ARG_ISA STREQUAL "ARM_FP16")
+            set(_arm_flag "-march=armv8.2-a+fp16")
+        elseif(ARG_ISA STREQUAL "ARM_DOTPROD")
+            set(_arm_flag "-march=armv8.2-a+dotprod")
+        elseif(ARG_ISA STREQUAL "ARM_BF16")
+            set(_arm_flag "-march=armv8.6-a+bf16")
+        elseif(ARG_ISA STREQUAL "ARM_I8MM")
+            set(_arm_flag "-march=armv8.6-a+dotprod+i8mm")
+        else()
+            set(_arm_flag "-march=armv8.2-a+sve2")
+        endif()
         include(CheckCXXCompilerFlag)
-        check_cxx_compiler_flag("-march=armv8.2-a+sve2" NCNN_MOE_COMPILER_SUPPORTS_SVE2)
-        if(NCNN_MOE_COMPILER_SUPPORTS_SVE2)
-            target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
-            source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
-            set_source_files_properties(${ARG_SOURCES} PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+sve2")
-            target_compile_definitions(${ARG_TARGET} PRIVATE NCNN_MOE_ARM_SVE2_KERNEL=1)
+        if(_is_apple_universal)
+            check_cxx_compiler_flag("-Xarch_arm64 ${_arm_flag}" NCNN_MOE_HAS_${ARG_ISA}_UNI)
+            if(NCNN_MOE_HAS_${ARG_ISA}_UNI)
+                target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
+                source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
+                set_source_files_properties(${ARG_SOURCES} PROPERTIES
+                    COMPILE_OPTIONS "SHELL:-Xarch_arm64 ${_arm_flag};SHELL:-Xarch_arm64 -fno-lto")
+                target_compile_definitions(${ARG_TARGET} PRIVATE NCNN_MOE_${ARG_ISA}_KERNEL=1)
+            endif()
+        else()
+            check_cxx_compiler_flag("${_arm_flag}" NCNN_MOE_HAS_${ARG_ISA})
+            if(NCNN_MOE_HAS_${ARG_ISA})
+                target_sources(${ARG_TARGET} PRIVATE ${ARG_SOURCES})
+                source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${ARG_SOURCES})
+                set_source_files_properties(${ARG_SOURCES} PROPERTIES
+                    COMPILE_OPTIONS "${_arm_flag};-fno-lto")
+                target_compile_definitions(${ARG_TARGET} PRIVATE NCNN_MOE_${ARG_ISA}_KERNEL=1)
+            endif()
         endif()
     else()
         message(FATAL_ERROR "Unsupported ISA '${ARG_ISA}' in ncnn_moe_add_cpu_isa_sources")
@@ -368,6 +391,21 @@ ncnn_moe_add_cpu_isa_sources(
         src/kernels/cpu/arm/bfloat16_neon.cpp
         src/kernels/cpu/arm/mxfp4_neon.cpp
         src/kernels/cpu/arm/qnk_neon.cpp
+)
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA ARM_FP16
+    SOURCES src/kernels/cpu/arm/vector_neon_fp16.cpp
+)
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA ARM_DOTPROD
+    SOURCES src/kernels/cpu/arm/qnk_neon_dotprod.cpp
+)
+ncnn_moe_add_cpu_isa_sources(
+    TARGET ncnn_moe
+    ISA ARM_BF16
+    SOURCES src/kernels/cpu/arm/bfloat16_neon_bf16.cpp
 )
 ncnn_moe_add_cpu_isa_sources(
     TARGET ncnn_moe
@@ -439,175 +477,167 @@ endif()
 # Bundled ncnn and Vulkan configuration
 # ==============================================================================
 
-set(NCNN_MOE_WITH_NCNN OFF)
+set(NCNN_MOE_WITH_NCNN ON)
 set(NCNN_MOE_WITH_VULKAN OFF)
 if(APPLE)
     set(NCNN_MOE_MOLTENVK_LIBRARY "" CACHE FILEPATH
         "Path to libMoltenVK.dylib used by ncnn_moe on macOS")
 endif()
-if(NCNN_MOE_USE_NCNN)
-    if(APPLE AND NCNN_MOE_USE_VULKAN)
-        message(STATUS
-            "macOS Vulkan support uses MoltenVK. Build the bundled ncnn submodule "
-            "with a local MoltenVK installation.")
-        if(NOT NCNN_MOE_MOLTENVK_LIBRARY)
-            set(_ncnn_moe_moltenvk_prefixes)
-            if(DEFINED ENV{HOMEBREW_PREFIX})
-                list(APPEND _ncnn_moe_moltenvk_prefixes "$ENV{HOMEBREW_PREFIX}/opt/molten-vk")
-            endif()
-            list(APPEND _ncnn_moe_moltenvk_prefixes
-                "/opt/homebrew/opt/molten-vk"
-                "/usr/local/opt/molten-vk"
-            )
-            find_library(_ncnn_moe_moltenvk_library
-                NAMES MoltenVK
-                HINTS ${_ncnn_moe_moltenvk_prefixes}
-                PATH_SUFFIXES lib
-                NO_DEFAULT_PATH
-            )
-            if(_ncnn_moe_moltenvk_library)
-                set(NCNN_MOE_MOLTENVK_LIBRARY
-                    "${_ncnn_moe_moltenvk_library}"
-                    CACHE FILEPATH
-                    "Path to libMoltenVK.dylib used by ncnn_moe on macOS"
-                    FORCE
-                )
-            endif()
+if(APPLE AND NCNN_MOE_USE_VULKAN)
+    message(STATUS
+        "macOS Vulkan support uses MoltenVK. Build the bundled ncnn submodule "
+        "with a local MoltenVK installation.")
+    if(NOT NCNN_MOE_MOLTENVK_LIBRARY)
+        set(_ncnn_moe_moltenvk_prefixes)
+        if(DEFINED ENV{HOMEBREW_PREFIX})
+            list(APPEND _ncnn_moe_moltenvk_prefixes "$ENV{HOMEBREW_PREFIX}/opt/molten-vk")
         endif()
-        if(NOT NCNN_MOE_MOLTENVK_LIBRARY)
-            message(FATAL_ERROR
-                "macOS Vulkan requires libMoltenVK.dylib. Install MoltenVK or set "
-                "-DNCNN_MOE_MOLTENVK_LIBRARY=/absolute/path/to/libMoltenVK.dylib.")
+        list(APPEND _ncnn_moe_moltenvk_prefixes
+            "/opt/homebrew/opt/molten-vk"
+            "/usr/local/opt/molten-vk"
+        )
+        find_library(_ncnn_moe_moltenvk_library
+            NAMES MoltenVK
+            HINTS ${_ncnn_moe_moltenvk_prefixes}
+            PATH_SUFFIXES lib
+            NO_DEFAULT_PATH
+        )
+        if(_ncnn_moe_moltenvk_library)
+            set(NCNN_MOE_MOLTENVK_LIBRARY
+                "${_ncnn_moe_moltenvk_library}"
+                CACHE FILEPATH
+                "Path to libMoltenVK.dylib used by ncnn_moe on macOS"
+                FORCE
+            )
         endif()
-
-        # ncnn simplevk uses this path for its Apple loader fallback.
-        set(Vulkan_LIBRARY "${NCNN_MOE_MOLTENVK_LIBRARY}" CACHE FILEPATH
-            "Vulkan loader library used by bundled ncnn" FORCE)
     endif()
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ncnn/CMakeLists.txt")
+    if(NOT NCNN_MOE_MOLTENVK_LIBRARY)
         message(FATAL_ERROR
-            "Bundled ncnn is unavailable. Initialize the submodule with "
-            "'git submodule update --init --recursive'.")
+            "macOS Vulkan requires libMoltenVK.dylib. Install MoltenVK or set "
+            "-DNCNN_MOE_MOLTENVK_LIBRARY=/absolute/path/to/libMoltenVK.dylib.")
     endif()
 
-    include(cmake/ncnn_moe_prepare_ncnn.cmake)
-    ncnn_moe_prepare_ncnn("${CMAKE_CURRENT_SOURCE_DIR}/third_party/ncnn"
-        "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/ncnn"
-        NCNN_MOE_NCNN_SOURCE_DIR)
+    # ncnn simplevk uses this path for its Apple loader fallback.
+    set(Vulkan_LIBRARY "${NCNN_MOE_MOLTENVK_LIBRARY}" CACHE FILEPATH
+        "Vulkan loader library used by bundled ncnn" FORCE)
+endif()
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ncnn/CMakeLists.txt")
+    message(FATAL_ERROR
+        "Bundled ncnn is unavailable. Initialize the submodule with "
+        "'git submodule update --init --recursive'.")
+endif()
 
-    # Force runtime-owned options when reconfiguring an existing cache.
-    set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "Build ncnn benchmark")
-    # Runtime never uses ncnn's layer timing; keep the timestamp API and the
-    # string support it requires out of the build.
-    set(NCNN_BENCHMARK OFF CACHE BOOL "Build ncnn with benchmark timestamp support" FORCE)
-    set(NCNN_BUILD_TESTS OFF CACHE BOOL "Build ncnn tests")
-    set(NCNN_BUILD_EXAMPLES OFF CACHE BOOL "Build ncnn examples")
-    set(NCNN_BUILD_TOOLS OFF CACHE BOOL "Build ncnn tools")
-    set(NCNN_VULKAN ${NCNN_MOE_USE_VULKAN} CACHE BOOL "Build ncnn with Vulkan support" FORCE)
-    set(NCNN_BF16 ON CACHE BOOL "Build ncnn with bfloat16 support")
-    # Quantized runtime kernels do not use ncnn's INT8 operators.
-    set(NCNN_INT8 OFF CACHE BOOL "Build ncnn with int8 inference" FORCE)
-    # The runtime never loads or draws images; drop ncnn's pixel pipeline.
-    set(NCNN_PIXEL OFF CACHE BOOL "Build ncnn with image pixel conversion" FORCE)
-    set(NCNN_PIXEL_ROTATE OFF CACHE BOOL "Build ncnn with image pixel rotate" FORCE)
-    set(NCNN_PIXEL_AFFINE OFF CACHE BOOL "Build ncnn with image pixel affine" FORCE)
-    set(NCNN_PIXEL_DRAWING OFF CACHE BOOL "Build ncnn with image pixel drawing" FORCE)
-    # Runtime layers use numeric IDs and ParamDict entries, not text graphs.
-    set(NCNN_STRING OFF CACHE BOOL "Build ncnn with string support" FORCE)
+include(cmake/ncnn_moe_prepare_ncnn.cmake)
+ncnn_moe_prepare_ncnn("${CMAKE_CURRENT_SOURCE_DIR}/third_party/ncnn"
+    "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/ncnn"
+    NCNN_MOE_NCNN_SOURCE_DIR)
 
-    # Disable unneeded upstream layers to keep the dependency small. Packing,
-    # Flatten and Softmax are instantiated by ncnn's Vulkan helpers; the other
-    # entries are created directly by the Vulkan operators. Cast is required by
-    # VkTransfer::record_upload, which converts FP32 host weights to FP16/BF16
-    # when the Vulkan option enables those storage formats.
-    set(NCNN_MOE_REQUIRED_LAYERS
-        binaryop cast flatten gemm innerproduct packing permute reshape rotaryembed
-        sdpa slice softmax)
-    if(NCNN_MOE_USE_VULKAN)
-        # The RMSNorm path reuses the LayerNorm Vulkan shaders.
-        list(APPEND NCNN_MOE_REQUIRED_LAYERS layernorm)
+# Force runtime-owned options when reconfiguring an existing cache.
+set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "Build ncnn benchmark")
+# Runtime never uses ncnn's layer timing; keep the timestamp API and the
+# string support it requires out of the build.
+set(NCNN_BENCHMARK OFF CACHE BOOL "Build ncnn with benchmark timestamp support" FORCE)
+set(NCNN_BUILD_TESTS OFF CACHE BOOL "Build ncnn tests")
+set(NCNN_BUILD_EXAMPLES OFF CACHE BOOL "Build ncnn examples")
+set(NCNN_BUILD_TOOLS OFF CACHE BOOL "Build ncnn tools")
+set(NCNN_VULKAN ${NCNN_MOE_USE_VULKAN} CACHE BOOL "Build ncnn with Vulkan support" FORCE)
+set(NCNN_BF16 ON CACHE BOOL "Build ncnn with bfloat16 support")
+# Quantized runtime kernels do not use ncnn's INT8 operators.
+set(NCNN_INT8 OFF CACHE BOOL "Build ncnn with int8 inference" FORCE)
+# The runtime never loads or draws images; drop ncnn's pixel pipeline.
+set(NCNN_PIXEL OFF CACHE BOOL "Build ncnn with image pixel conversion" FORCE)
+set(NCNN_PIXEL_ROTATE OFF CACHE BOOL "Build ncnn with image pixel rotate" FORCE)
+set(NCNN_PIXEL_AFFINE OFF CACHE BOOL "Build ncnn with image pixel affine" FORCE)
+set(NCNN_PIXEL_DRAWING OFF CACHE BOOL "Build ncnn with image pixel drawing" FORCE)
+# Runtime layers use numeric IDs and ParamDict entries, not text graphs.
+set(NCNN_STRING OFF CACHE BOOL "Build ncnn with string support" FORCE)
+
+# Disable unneeded upstream layers to keep the dependency small. Packing,
+# Flatten and Softmax are instantiated by ncnn's Vulkan helpers; the other
+# entries are created directly by the Vulkan operators. Cast is required by
+# VkTransfer::record_upload, which converts FP32 host weights to FP16/BF16
+# when the Vulkan option enables those storage formats.
+set(NCNN_MOE_REQUIRED_LAYERS
+    binaryop cast flatten gemm innerproduct layernorm packing permute reshape rmsnorm
+    rotaryembed sdpa slice softmax swish)
+file(STRINGS "${NCNN_MOE_NCNN_SOURCE_DIR}/src/CMakeLists.txt"
+    NCNN_MOE_LAYER_DECLARATIONS REGEX [=[^ncnn_add_layer\(]=])
+foreach(NCNN_MOE_LAYER_DECLARATION IN LISTS NCNN_MOE_LAYER_DECLARATIONS)
+    string(REGEX MATCH [=[^ncnn_add_layer\(([A-Za-z0-9_]+)]=]
+        NCNN_MOE_LAYER_MATCH "${NCNN_MOE_LAYER_DECLARATION}")
+    string(TOLOWER "${CMAKE_MATCH_1}" NCNN_MOE_LAYER_NAME)
+    if(NCNN_MOE_LAYER_NAME IN_LIST NCNN_MOE_REQUIRED_LAYERS)
+        set(WITH_LAYER_${NCNN_MOE_LAYER_NAME} ON CACHE BOOL
+            "build with layer ${NCNN_MOE_LAYER_NAME}" FORCE)
+    else()
+        set(WITH_LAYER_${NCNN_MOE_LAYER_NAME} OFF CACHE BOOL
+            "build with layer ${NCNN_MOE_LAYER_NAME}" FORCE)
     endif()
-    file(STRINGS "${NCNN_MOE_NCNN_SOURCE_DIR}/src/CMakeLists.txt"
-        NCNN_MOE_LAYER_DECLARATIONS REGEX [=[^ncnn_add_layer\(]=])
-    foreach(NCNN_MOE_LAYER_DECLARATION IN LISTS NCNN_MOE_LAYER_DECLARATIONS)
-        string(REGEX MATCH [=[^ncnn_add_layer\(([A-Za-z0-9_]+)]=]
-            NCNN_MOE_LAYER_MATCH "${NCNN_MOE_LAYER_DECLARATION}")
-        string(TOLOWER "${CMAKE_MATCH_1}" NCNN_MOE_LAYER_NAME)
-        if(NCNN_MOE_LAYER_NAME IN_LIST NCNN_MOE_REQUIRED_LAYERS)
-            set(WITH_LAYER_${NCNN_MOE_LAYER_NAME} ON CACHE BOOL
-                "build with layer ${NCNN_MOE_LAYER_NAME}" FORCE)
-        else()
-            set(WITH_LAYER_${NCNN_MOE_LAYER_NAME} OFF CACHE BOOL
-                "build with layer ${NCNN_MOE_LAYER_NAME}" FORCE)
-        endif()
-    endforeach()
-    add_subdirectory("${NCNN_MOE_NCNN_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/third_party/ncnn")
-    if(TARGET ncnn)
-        if(NCNN_OPENMP AND NOT NCNN_SIMPLEOMP AND TARGET OpenMP::OpenMP_CXX
-            AND NOT OpenMP_CXX_FOUND AND NOT OPENMP_FOUND)
-            # Apple fallback targets may exist even when FindOpenMP reports failure.
-            target_link_libraries(ncnn PUBLIC OpenMP::OpenMP_CXX)
-        endif()
-        target_link_libraries(ncnn_moe PUBLIC ncnn)
-        target_compile_definitions(ncnn_moe PRIVATE NCNN_MOE_USE_NCNN=1)
-        set(NCNN_MOE_WITH_NCNN ON)
-        if(NCNN_MOE_USE_VULKAN AND NOT NCNN_VULKAN)
-            message(FATAL_ERROR
-                "NCNN_MOE_USE_VULKAN is ON, but bundled ncnn was configured with "
-                "NCNN_VULKAN=OFF. Reconfigure with -DNCNN_MOE_USE_VULKAN=ON."
+endforeach()
+add_subdirectory("${NCNN_MOE_NCNN_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/third_party/ncnn")
+if(TARGET ncnn)
+    if(NCNN_OPENMP AND NOT NCNN_SIMPLEOMP AND TARGET OpenMP::OpenMP_CXX
+        AND NOT OpenMP_CXX_FOUND AND NOT OPENMP_FOUND)
+        # Apple fallback targets may exist even when FindOpenMP reports failure.
+        target_link_libraries(ncnn PUBLIC OpenMP::OpenMP_CXX)
+    endif()
+    target_link_libraries(ncnn_moe PUBLIC ncnn)
+    if(NCNN_MOE_USE_VULKAN AND NOT NCNN_VULKAN)
+        message(FATAL_ERROR
+            "NCNN_MOE_USE_VULKAN is ON, but bundled ncnn was configured with "
+            "NCNN_VULKAN=OFF. Reconfigure with -DNCNN_MOE_USE_VULKAN=ON."
+        )
+    endif()
+    if(NCNN_MOE_USE_VULKAN AND NCNN_VULKAN)
+        target_compile_definitions(ncnn_moe PRIVATE NCNN_MOE_WITH_VULKAN=1)
+        target_include_directories(ncnn_moe PRIVATE
+            ${NCNN_MOE_NCNN_SOURCE_DIR}/src/layer)
+        set(NCNN_MOE_WITH_VULKAN ON)
+        set(NCNN_MOE_VULKAN_BACKEND_SOURCES
+            src/backends/vulkan/core/context.cpp
+            src/backends/vulkan/core/memory.cpp
+            src/backends/vulkan/core/tensor.cpp
+            src/backends/vulkan/core/transfer.cpp
+            src/backends/vulkan/linear/linear.cpp
+            src/backends/vulkan/linear/bf16.cpp
+            src/backends/vulkan/linear/float8.cpp
+            src/backends/vulkan/linear/mxfp4.cpp
+            src/backends/vulkan/linear/qnk.cpp
+            src/backends/vulkan/layer/attention_vulkan.cpp
+            src/backends/vulkan/layer/attentiondecode_vulkan.cpp
+            src/backends/vulkan/layer/latentattention_vulkan.cpp
+            src/backends/vulkan/layer/gateddeltanet_vulkan.cpp
+            src/backends/vulkan/layer/qsaattention_vulkan.cpp
+            src/backends/vulkan/layer/gatedresidual_vulkan.cpp
+            src/backends/vulkan/layer/hyperconnection_vulkan.cpp
+            src/backends/vulkan/layer/moecombine_vulkan.cpp
+            src/backends/vulkan/layer/router_vulkan.cpp
+            src/backends/vulkan/layer/rmsnorm_vulkan.cpp
+            src/backends/vulkan/layer/layernorm_vulkan.cpp
+            src/backends/vulkan/expert/backend.cpp
+            src/backends/vulkan/expert/bank.cpp
+            src/backends/vulkan/expert/dispatch.cpp
+            src/backends/vulkan/expert/ffn_region.cpp
+            src/backends/vulkan/expert/shared_ffn.cpp
+            src/backends/vulkan/net/layer_head.cpp
+            src/backends/vulkan/net/latent_layer.cpp
+            src/backends/vulkan/net/memory.cpp
+            src/backends/vulkan/net/model.cpp
+            src/backends/vulkan/net/residual_layer.cpp
+            src/backends/vulkan/net/segment.cpp
+        )
+        target_sources(ncnn_moe PRIVATE ${NCNN_MOE_VULKAN_BACKEND_SOURCES})
+        source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${NCNN_MOE_VULKAN_BACKEND_SOURCES})
+        if(APPLE)
+            target_compile_definitions(ncnn_moe PRIVATE
+                NCNN_MOE_MOLTENVK_LIBRARY_PATH="${NCNN_MOE_MOLTENVK_LIBRARY}"
             )
-        endif()
-        if(NCNN_MOE_USE_VULKAN AND NCNN_VULKAN)
-            target_compile_definitions(ncnn_moe PRIVATE NCNN_MOE_WITH_VULKAN=1)
-            target_include_directories(ncnn_moe PRIVATE
-                ${NCNN_MOE_NCNN_SOURCE_DIR}/src/layer)
-            set(NCNN_MOE_WITH_VULKAN ON)
-            set(NCNN_MOE_VULKAN_BACKEND_SOURCES
-                src/backends/ncnn/core/context.cpp
-                src/backends/ncnn/core/memory.cpp
-                src/backends/ncnn/core/tensor.cpp
-                src/backends/ncnn/core/transfer.cpp
-                src/backends/ncnn/linear/linear.cpp
-                src/backends/ncnn/linear/bf16.cpp
-                src/backends/ncnn/linear/float8.cpp
-                src/backends/ncnn/linear/mxfp4.cpp
-                src/backends/ncnn/linear/qnk.cpp
-                src/backends/ncnn/layer/attention_vulkan.cpp
-                src/backends/ncnn/layer/attentiondecode_vulkan.cpp
-                src/backends/ncnn/layer/latentattention_vulkan.cpp
-                src/backends/ncnn/layer/gateddeltanet_vulkan.cpp
-                src/backends/ncnn/layer/qsaattention_vulkan.cpp
-                src/backends/ncnn/layer/gatedresidual_vulkan.cpp
-                src/backends/ncnn/layer/hyperconnection_vulkan.cpp
-                src/backends/ncnn/layer/moecombine_vulkan.cpp
-                src/backends/ncnn/layer/router_vulkan.cpp
-                src/backends/ncnn/layer/rmsnorm_vulkan.cpp
-                src/backends/ncnn/layer/layernorm_vulkan.cpp
-                src/backends/ncnn/expert/backend.cpp
-                src/backends/ncnn/expert/bank.cpp
-                src/backends/ncnn/expert/dispatch.cpp
-                src/backends/ncnn/expert/ffn_region.cpp
-                src/backends/ncnn/expert/shared_ffn.cpp
-                src/backends/ncnn/net/layer_head.cpp
-                src/backends/ncnn/net/latent_layer.cpp
-                src/backends/ncnn/net/memory.cpp
-                src/backends/ncnn/net/model.cpp
-                src/backends/ncnn/net/residual_layer.cpp
-                src/backends/ncnn/net/segment.cpp
-            )
-            target_sources(ncnn_moe PRIVATE ${NCNN_MOE_VULKAN_BACKEND_SOURCES})
-            source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${NCNN_MOE_VULKAN_BACKEND_SOURCES})
-            if(APPLE)
-                target_compile_definitions(ncnn_moe PRIVATE
-                    NCNN_MOE_MOLTENVK_LIBRARY_PATH="${NCNN_MOE_MOLTENVK_LIBRARY}"
-                )
-            endif()
         endif()
     endif()
 endif()
 if(NOT NCNN_MOE_WITH_VULKAN)
-    target_sources(ncnn_moe PRIVATE src/backends/ncnn/stub.cpp)
-    source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES src/backends/ncnn/stub.cpp)
+    target_sources(ncnn_moe PRIVATE src/backends/vulkan/stub.cpp)
+    source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES src/backends/vulkan/stub.cpp)
 endif()
 
 # ==============================================================================
@@ -777,7 +807,15 @@ if(NCNN_MOE_BUILD_TESTS)
         NCNN_MOE_WITH_NCNN=$<BOOL:${NCNN_MOE_WITH_NCNN}>
         NCNN_MOE_WITH_VULKAN=$<BOOL:${NCNN_MOE_WITH_VULKAN}>
     )
-    add_test(NAME ncnn_moe_tests COMMAND ncnn_moe_tests)
+    macro(ncnn_moe_add_suite_test suite)
+        add_test(NAME ncnn_moe_${suite} COMMAND ncnn_moe_tests --suite ${suite})
+    endmacro()
+    foreach(NCNN_MOE_SUITE IN ITEMS
+            cpu_kernels quant_cpu linear_vulkan storage_cache
+            graph_adapter prefill_session continuation generation
+            deepseek qwen operators)
+        ncnn_moe_add_suite_test(${NCNN_MOE_SUITE})
+    endforeach()
     if(UNIX)
         # Isolate the low-FD regression in its own process.
         add_test(NAME ncnn_moe_mapped_file_low_fd COMMAND ncnn_moe_tests --mapped-file)

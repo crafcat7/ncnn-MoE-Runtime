@@ -58,8 +58,7 @@ void neon_float_silu_mul(float* output,
                          float up_offset,
                          uint32_t count) noexcept;
 void neon_float_silu_inplace(float* values, uint32_t count) noexcept;
-
-#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#if defined(NCNN_MOE_ARM_FP16_KERNEL)
 void neon_f32_to_f16(uint16_t* output, const float* input, size_t count) noexcept;
 void neon_bf16_to_f16(uint16_t* output, const uint16_t* input, size_t count) noexcept;
 void neon_f16_gemm_4x8(const uint16_t* weights,
@@ -86,7 +85,7 @@ void neon_f16_pv4(float* output,
                   const float* weights3,
                   uint32_t count,
                   uint32_t columns) noexcept;
-#endif // __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+#endif
 
 #endif // ARM64
 

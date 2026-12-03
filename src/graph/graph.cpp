@@ -1,6 +1,6 @@
 #include "graph.h"
 
-#include "backends/ncnn/net/model.h"
+#include "backends/vulkan/net/model.h"
 #include "compiledmodel.h"
 #include "ncnn/moe/option.h"
 
@@ -350,15 +350,16 @@ static bool use_vulkan_attention(const CompiledModel& compiled,
     return compiled.gated_residual_chain || support_vulkan_attention(compiled.operators, attention);
 }
 
-static LayerId add_moe_nodes(Net& graph,
-                             const CompiledModel& compiled,
-                             size_t plan_index,
-                             const std::string& prefix,
-                             BlobId& hidden,
-                             bool use_vulkan_experts,
-                             BlobId dense_output = invalid_blob_id)
+static Result<LayerId> add_moe_nodes(Net& graph,
+                                     const CompiledModel& compiled,
+                                     size_t plan_index,
+                                     const std::string& prefix,
+                                     BlobId& hidden,
+                                     bool use_vulkan_experts,
+                                     BlobId dense_output = invalid_blob_id)
 {
     const CompiledLayerPlan& layer = graph.layer_plans[plan_index];
+    const bool gpu_only = compiled.opt.hybrid_mode == HybridMode::GpuOnly;
     const bool resident = &graph == &compiled.net && plan_index < compiled.gpu_segments.size()
                           && compiled.gpu_segments[plan_index];
     const BlobId router_scores = add_blob(graph,
@@ -387,12 +388,16 @@ static LayerId add_moe_nodes(Net& graph,
                                       static_cast<uint32_t>(plan_index),
                                       0);
 
-    const bool can_use_vulkan_experts = compiled.opt.hybrid_mode != HybridMode::CpuOnly
+    const bool can_use_vulkan_experts = uses_vulkan(compiled.opt.hybrid_mode)
                                         && use_vulkan_experts
                                         && support_vulkan_experts(compiled.weights, layer.moe,
                                                                   compiled.opt.optimization_flags);
+    if (gpu_only && !can_use_vulkan_experts)
+        return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for ExpertGroup"};
     const ExecutionBackend expert_backend = can_use_vulkan_experts ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;
-    const uint32_t expert_backend_mask = can_use_vulkan_experts ? ExecutionBackendCpu | ExecutionBackendVulkan : ExecutionBackendCpu;
+    const uint32_t expert_backend_mask = gpu_only
+                                             ? ExecutionBackendVulkan
+                                             : (can_use_vulkan_experts ? ExecutionBackendCpu | ExecutionBackendVulkan : ExecutionBackendCpu);
     const uint32_t expert_flags = compiled.opt.hybrid_mode == HybridMode::HybridExperts
                                       ? LayerCpuPrefetch
                                       : 0u;
@@ -419,10 +424,14 @@ static LayerId add_moe_nodes(Net& graph,
     if (layer.moe.has_shared_expert)
     {
         const bool shared_before_routed = compiled.opt.hybrid_mode == HybridMode::CpuOnly;
-        const bool shared_vulkan = compiled.opt.hybrid_mode != HybridMode::CpuOnly
+        const bool shared_vulkan = uses_vulkan(compiled.opt.hybrid_mode)
                                    && support_vulkan_shared_experts(compiled.operators, layer.moe);
+        if (gpu_only && !shared_vulkan)
+            return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for SharedExpertGroup"};
         const ExecutionBackend shared_backend = shared_vulkan ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;
-        const uint32_t shared_backend_mask = shared_vulkan ? ExecutionBackendCpu | ExecutionBackendVulkan : ExecutionBackendCpu;
+        const uint32_t shared_backend_mask = gpu_only
+                                                 ? ExecutionBackendVulkan
+                                                 : (shared_vulkan ? ExecutionBackendCpu | ExecutionBackendVulkan : ExecutionBackendCpu);
         const BlobId shared_output = add_blob(graph,
                                               prefix + "shared_experts.output",
                                               compiled.descriptor.activation_dtype,
@@ -489,8 +498,12 @@ static Result<void> build_speculative_graph(CompiledModel& compiled,
         if (layer.attention.kind != AttentionKind::None)
         {
             const bool supports_vulkan_attention = use_vulkan_attention(compiled, layer.attention);
+            if (compiled.opt.hybrid_mode == HybridMode::GpuOnly && !supports_vulkan_attention)
+                return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for Attention"};
             const ExecutionBackend backend = supports_vulkan_attention ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;
-            const uint32_t backend_mask = supports_vulkan_attention ? ExecutionBackendCpu | ExecutionBackendVulkan : ExecutionBackendCpu;
+            const uint32_t backend_mask = compiled.opt.hybrid_mode == HybridMode::GpuOnly
+                                              ? ExecutionBackendVulkan
+                                              : (supports_vulkan_attention ? ExecutionBackendCpu | ExecutionBackendVulkan : ExecutionBackendCpu);
             std::vector<uint32_t> cache_shape{
                 0,
                 layer.attention.kv_head_count,
@@ -525,11 +538,13 @@ static Result<void> build_speculative_graph(CompiledModel& compiled,
             hidden = attention_output;
         }
 
-        add_moe_nodes(graph, compiled, plan_index, prefix, hidden, use_vulkan_experts);
+        auto moe_ret = add_moe_nodes(graph, compiled, plan_index, prefix, hidden, use_vulkan_experts);
+        if (!moe_ret)
+            return moe_ret.error();
     }
 
     uint32_t available_backends = ExecutionBackendCpu;
-    if (compiled.opt.hybrid_mode != HybridMode::CpuOnly)
+    if (uses_vulkan(compiled.opt.hybrid_mode))
         available_backends |= ExecutionBackendVulkan;
     auto schedule_status = schedule_graph(graph, available_backends);
     if (!schedule_status)
@@ -622,6 +637,7 @@ Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts)
                                              0);
     graph.layers[token_embedding].weights = {compiled.token_embedding};
 
+    const bool gpu_only = compiled.opt.hybrid_mode == HybridMode::GpuOnly;
     for (size_t plan_index = 0; plan_index < graph.layer_plans.size(); ++plan_index)
     {
         const CompiledLayerPlan& layer = graph.layer_plans[plan_index];
@@ -631,6 +647,8 @@ Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts)
             const bool gated_delta_attention = layer.attention.kind == AttentionKind::GatedDeltaNet;
             const bool supports_vulkan_attention = layer.layer_id < compiled.descriptor.layers.size()
                                                    && use_vulkan_attention(compiled, layer.attention);
+            if (gpu_only && !supports_vulkan_attention)
+                return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for Attention"};
             const ExecutionBackend backend = supports_vulkan_attention ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;
             std::vector<uint32_t> cache_shape{
                 0,
@@ -665,33 +683,41 @@ Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts)
 
         if (layer.moe.parallel_ffn && layer.dense_ffn.down_weight != invalid_tensor_handle)
         {
-            const bool vulkan = compiled.opt.hybrid_mode != HybridMode::CpuOnly
+            const bool vulkan = uses_vulkan(compiled.opt.hybrid_mode)
                                 && ((use_vulkan_experts && layer.dense_ffn.use_gpu_cache)
                                     || support_vulkan_ffn(compiled.operators, layer.dense_ffn));
+            if (gpu_only && !vulkan)
+                return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for DenseFfn"};
             const BlobId dense_output = add_blob(graph, prefix + "dense_ffn.hidden",
                                                  compiled.descriptor.activation_dtype,
                                                  {0, compiled.descriptor.hidden_size});
             add_node(graph,
                      LayerKind::DenseFfn,
                      vulkan ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu,
-                     vulkan ? ExecutionBackendCpu | ExecutionBackendVulkan : ExecutionBackendCpu,
+                     gpu_only ? ExecutionBackendVulkan
+                              : (vulkan ? ExecutionBackendCpu | ExecutionBackendVulkan : ExecutionBackendCpu),
                      {hidden},
                      {dense_output},
                      static_cast<uint32_t>(plan_index),
                      0);
-            add_moe_nodes(graph, compiled, plan_index, prefix, hidden, use_vulkan_experts, dense_output);
+            auto moe_ret = add_moe_nodes(graph, compiled, plan_index, prefix, hidden, use_vulkan_experts, dense_output);
+            if (!moe_ret)
+                return moe_ret.error();
         }
         else if (layer.dense_ffn.down_weight != invalid_tensor_handle)
         {
-            const bool vulkan = compiled.opt.hybrid_mode != HybridMode::CpuOnly
+            const bool vulkan = uses_vulkan(compiled.opt.hybrid_mode)
                                 && ((use_vulkan_experts && layer.dense_ffn.use_gpu_cache)
                                     || support_vulkan_ffn(compiled.operators, layer.dense_ffn));
+            if (gpu_only && !vulkan)
+                return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for DenseFfn"};
             const BlobId output = add_blob(graph, prefix + "ffn.hidden", compiled.descriptor.activation_dtype,
                                            {0, compiled.descriptor.hidden_size});
             add_node(graph,
                      LayerKind::DenseFfn,
                      vulkan ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu,
-                     vulkan ? ExecutionBackendCpu | ExecutionBackendVulkan : ExecutionBackendCpu,
+                     gpu_only ? ExecutionBackendVulkan
+                              : (vulkan ? ExecutionBackendCpu | ExecutionBackendVulkan : ExecutionBackendCpu),
                      {hidden},
                      {output},
                      static_cast<uint32_t>(plan_index),
@@ -700,7 +726,9 @@ Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts)
         }
         else
         {
-            add_moe_nodes(graph, compiled, plan_index, prefix, hidden, use_vulkan_experts);
+            auto moe_ret = add_moe_nodes(graph, compiled, plan_index, prefix, hidden, use_vulkan_experts);
+            if (!moe_ret)
+                return moe_ret.error();
         }
     }
 
@@ -719,9 +747,11 @@ Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts)
                                                                        compiled.lm_head_weight};
 
     const CompiledOperator& lm_head_operator = compiled.operators.at_weight(compiled.lm_head_weight);
-    const bool vulkan_lm_head = compiled.opt.hybrid_mode != HybridMode::CpuOnly
+    const bool vulkan_lm_head = uses_vulkan(compiled.opt.hybrid_mode)
                                 && (lm_head_operator.linear || lm_head_operator.bfloat16
                                     || lm_head_operator.float8 || lm_head_operator.qnk);
+    if (gpu_only && !vulkan_lm_head)
+        return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for LmHead"};
     const ExecutionBackend lm_head_backend = vulkan_lm_head ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;
     const BlobId logits = add_blob(graph, "logits", DType::Float32, {0, compiled.descriptor.vocabulary_size});
     const LayerId lm_head_node = add_node(graph,
@@ -738,13 +768,18 @@ Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts)
                                                                          compiled.final_norm_weight};
 
     uint32_t available_backends = ExecutionBackendCpu;
-    if (compiled.opt.hybrid_mode != HybridMode::CpuOnly)
+    if (uses_vulkan(compiled.opt.hybrid_mode))
         available_backends |= ExecutionBackendVulkan;
     auto schedule_status = schedule_graph(graph, available_backends);
     if (!schedule_status)
         return schedule_status.error();
 
     return build_speculative_graph(compiled, use_vulkan_experts);
+}
+
+const CpuOperatorArtifacts* cpu_artifacts(const CompiledOperator* op) noexcept
+{
+    return op != nullptr ? &op->cpu : nullptr;
 }
 
 } // namespace moe

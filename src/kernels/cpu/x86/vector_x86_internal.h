@@ -71,6 +71,10 @@ void avx512_bfloat16_gemm_4x8(const uint16_t* weights,
 
 void avx2_float_exp_inplace(float* values, uint32_t count) noexcept;
 void avx512_float_exp_inplace(float* values, uint32_t count) noexcept;
+float avx2_f32_scale_max(float* values, float scale, uint32_t count) noexcept;
+float avx512_f32_scale_max(float* values, float scale, uint32_t count) noexcept;
+float avx2_f32_softmax(float* values, uint32_t count, float maximum) noexcept;
+float avx512_f32_softmax(float* values, uint32_t count, float maximum) noexcept;
 void avx2_float_silu_inplace(float* values, uint32_t count) noexcept;
 void avx512_float_silu_inplace(float* values, uint32_t count) noexcept;
 void avx2_float_l2_scale_inplace(float* values, float epsilon, uint32_t count) noexcept;
@@ -81,6 +85,14 @@ void avx2_float_rms_norm(float* output, const float* input, const float* weight,
                          float epsilon, float weight_offset, uint32_t count) noexcept;
 void avx512_float_rms_norm(float* output, const float* input, const float* weight,
                            float epsilon, float weight_offset, uint32_t count) noexcept;
+void avx2_float_layer_norm(float* output, const float* input, const float* weight,
+                           const float* bias, float epsilon, uint32_t count) noexcept;
+void avx512_float_layer_norm(float* output, const float* input, const float* weight,
+                             const float* bias, float epsilon, uint32_t count) noexcept;
+void avx2_bfloat16_layer_norm(float* output, const float* input, const uint16_t* weight,
+                              const uint16_t* bias, float epsilon, uint32_t count) noexcept;
+void avx512_bfloat16_layer_norm(float* output, const float* input, const uint16_t* weight,
+                                const uint16_t* bias, float epsilon, uint32_t count) noexcept;
 void avx2_bfloat16_rms_norm(float* output, const float* input, const uint16_t* weight,
                             float epsilon, float weight_offset, uint32_t count) noexcept;
 void avx512_bfloat16_rms_norm(float* output, const float* input, const uint16_t* weight,

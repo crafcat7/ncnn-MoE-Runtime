@@ -3,10 +3,10 @@
 
 #include "activationbuffer.h"
 #include "bfloat16.h"
+#include "graph/executionbackend.h"
 #include "mxfp4.h"
 
 #include "ncnn/moe/types.h"
-#include "graph/graph.h"
 
 #include <cstdint>
 #include <initializer_list>
