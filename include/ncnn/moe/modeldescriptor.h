@@ -84,8 +84,10 @@ struct AttentionDescriptor
     float rope_ntk_alpha = 1.0f;
     float rope_ntk_beta = 32.0f;
     float delta_lower_bound = 0.0f;
-    float time_step_min = 0.0f;
-    float time_step_max = std::numeric_limits<float>::infinity();
+    // Bounds of the Mamba2 selective-scan timestep, exposed by configs as
+    // time_step_limit.
+    float dt_min = 0.0f;
+    float dt_max = std::numeric_limits<float>::infinity();
     // Zero keeps the conventional 1/sqrt(head_dimension) attention scale.
     float attn_scale = 0.0f;
     DType projection_weight_dtype = DType::Float32;

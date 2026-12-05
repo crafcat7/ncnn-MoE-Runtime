@@ -42,8 +42,8 @@ struct NemotronHConfig
     uint32_t n_groups = 1;
     uint32_t ssm_state_size = 0;
     uint32_t conv_kernel = 4;
-    float time_step_min = 0.0f;
-    float time_step_max = std::numeric_limits<float>::infinity();
+    float dt_min = 0.0f;
+    float dt_max = std::numeric_limits<float>::infinity();
 
     // MoE ('E') parameters.
     uint32_t n_routed_experts = 0;
@@ -61,94 +61,7 @@ struct NemotronHConfig
     uint32_t intermediate_size = 0;
 };
 
-static Result<ExpertActivation> parse_nemotron_activation(const std::string& json)
-{
-    auto act = read_manifest_string(json, "mlp_hidden_act", "nemotron_h: ");
-    if (!act)
-        return ExpertActivation::Relu2;
-    const std::string& value = act.value();
-    if (value == "relu2")
-        return ExpertActivation::Relu2;
-    if (value == "silu")
-        return ExpertActivation::Silu;
-    if (value == "relu")
-        return ExpertActivation::Relu;
-    if (value == "gelu")
-        return ExpertActivation::Gelu;
-    if (value == "gelu_tanh" || value == "gelu_pytorch_tanh")
-        return ExpertActivation::GeluTanh;
-    return Error{ErrorCode::UnsupportedModel, "unsupported nemotron_h activation: " + value};
-}
-
-static Result<DType> parse_nemotron_dtype(const std::string& json)
-{
-    auto dtype = read_manifest_string(json, "dtype", "nemotron_h: ");
-    if (!dtype)
-        dtype = read_manifest_string(json, "torch_dtype", "nemotron_h: ");
-    if (!dtype || dtype.value() == "bfloat16")
-        return DType::BFloat16;
-    if (dtype.value() == "float32")
-        return DType::Float32;
-    return Error{ErrorCode::UnsupportedModel, "nemotron_h supports float32 and bfloat16 activation dtypes"};
-}
-
-static bool parse_time_step_value(std::string_view raw, float& out) noexcept
-{
-    raw = raw.substr(skip_space(raw, 0));
-    while (!raw.empty() && is_space(raw.back()))
-        raw.remove_suffix(1);
-    if (raw.empty())
-        return false;
-    if (raw == "null" || raw == "Infinity" || raw == "+Infinity" || raw == "\"Infinity\"" || raw == "\"inf\"")
-    {
-        out = std::numeric_limits<float>::infinity();
-        return true;
-    }
-    if (raw.front() == '{')
-    {
-        const std::optional<std::string_view> wrapped = find_manifest_member(raw, "__float__");
-        return wrapped && parse_time_step_value(*wrapped, out);
-    }
-    std::string copy(raw);
-    char* end = nullptr;
-    const float val = std::strtof(copy.c_str(), &end);
-    if (end != copy.c_str() + copy.size())
-        return false;
-    out = val;
-    return true;
-}
-
-// Reads the two-element time_step_limit array used by HF Mamba2 configs.
-static void parse_time_step_limit(std::string_view json, float& min_out, float& max_out) noexcept
-{
-    const std::optional<std::string_view> limit = find_manifest_member(json, "time_step_limit");
-    if (!limit)
-        return;
-    size_t position = skip_space(*limit, 0);
-    if (position >= limit->size() || (*limit)[position] != '[')
-        return;
-    ++position;
-    std::string_view items[2];
-    for (std::string_view& item : items)
-    {
-        position = skip_space(*limit, position);
-        const size_t begin = position;
-        if (position >= limit->size() || !parse_json_value(*limit, position))
-            return;
-        item = limit->substr(begin, position - begin);
-        position = skip_space(*limit, position);
-        if (position < limit->size() && (*limit)[position] == ',')
-            ++position;
-    }
-    float min_value = min_out;
-    float max_value = max_out;
-    if (!parse_time_step_value(items[0], min_value) || !parse_time_step_value(items[1], max_value))
-        return;
-    min_out = min_value;
-    max_out = max_value;
-}
-
-static Result<NemotronHConfig> parse_nemotronh_config(const std::string& json)
+static Result<NemotronHConfig> parse_config(const std::string& json)
 {
     NemotronHConfig cfg;
     auto vocab = read_manifest_uint32(json, "vocab_size", "nemotron_h: ");
@@ -180,10 +93,15 @@ static Result<NemotronHConfig> parse_nemotronh_config(const std::string& json)
     if (auto tie = read_manifest_bool(json, "tie_word_embeddings", "nemotron_h: "))
         cfg.tie_word_embeddings = tie.value();
 
-    auto act_dtype = parse_nemotron_dtype(json);
+    auto act_dtype = read_manifest_string(json, "dtype", "nemotron_h: ");
     if (!act_dtype)
-        return act_dtype.error();
-    cfg.activation_dtype = act_dtype.value();
+        act_dtype = read_manifest_string(json, "torch_dtype", "nemotron_h: ");
+    if (!act_dtype || act_dtype.value() == "bfloat16")
+        cfg.activation_dtype = DType::BFloat16;
+    else if (act_dtype.value() == "float32")
+        cfg.activation_dtype = DType::Float32;
+    else
+        return Error{ErrorCode::UnsupportedModel, "nemotron_h supports float32 and bfloat16 activation dtypes"};
 
     const bool has_attention = cfg.pattern.find('*') != std::string::npos;
     const bool has_mamba = cfg.pattern.find('M') != std::string::npos;
@@ -233,15 +151,73 @@ static Result<NemotronHConfig> parse_nemotronh_config(const std::string& json)
         if (!conv)
             return conv.error();
         cfg.conv_kernel = conv.value();
-        parse_time_step_limit(json, cfg.time_step_min, cfg.time_step_max);
+        // Reads the two-element time_step_limit pair used by HF Mamba2 configs;
+        // config writers spell Infinity as a bare token, a quoted string, or a
+        // wrapper object.
+        {
+            const std::optional<std::string_view> limit = find_manifest_member(json, "time_step_limit");
+            if (limit && !limit->empty() && limit->front() == '[')
+            {
+                const std::string_view text = *limit;
+                float values[2] = {cfg.dt_min, cfg.dt_max};
+                size_t position = 1;
+                bool parsed = true;
+                for (float& value : values)
+                {
+                    position = skip_space(text, position);
+                    const size_t begin = position;
+                    if (position >= text.size() || !parse_json_value(text, position))
+                    {
+                        parsed = false;
+                        break;
+                    }
+                    std::string_view item = text.substr(begin, position - begin);
+                    if (const std::optional<std::string_view> wrapped = find_manifest_member(item, "__float__"))
+                        item = *wrapped;
+                    if (item.size() >= 2 && item.front() == '"' && item.back() == '"')
+                        item = item.substr(1, item.size() - 2);
+                    const std::string token(item);
+                    char* end = nullptr;
+                    const float parsed_value = std::strtof(token.c_str(), &end);
+                    if (end != token.c_str() + token.size())
+                    {
+                        parsed = false;
+                        break;
+                    }
+                    value = parsed_value;
+                    position = skip_space(text, position);
+                    if (position < text.size() && text[position] == ',')
+                        ++position;
+                }
+                if (parsed)
+                {
+                    cfg.dt_min = values[0];
+                    cfg.dt_max = values[1];
+                }
+            }
+        }
     }
 
     if (has_moe || has_dense)
     {
-        auto act = parse_nemotron_activation(json);
-        if (!act)
-            return act.error();
-        cfg.activation = act.value();
+        auto act = read_manifest_string(json, "mlp_hidden_act", "nemotron_h: ");
+        cfg.activation = ExpertActivation::Relu2;
+        if (act)
+        {
+            const std::string& value = act.value();
+            if (value == "relu2")
+                cfg.activation = ExpertActivation::Relu2;
+            else if (value == "silu")
+                cfg.activation = ExpertActivation::Silu;
+            else if (value == "relu")
+                cfg.activation = ExpertActivation::Relu;
+            else if (value == "gelu")
+                cfg.activation = ExpertActivation::Gelu;
+            else if (value == "gelu_tanh" || value == "gelu_pytorch_tanh")
+                cfg.activation = ExpertActivation::GeluTanh;
+            else
+                return Error{ErrorCode::UnsupportedModel, "unsupported nemotron_h activation: " + value};
+        }
     }
 
     if (has_moe)
@@ -282,27 +258,20 @@ static Result<NemotronHConfig> parse_nemotronh_config(const std::string& json)
     return cfg;
 }
 
-static Result<SafetensorsArchive> open_package_archive(const ModelPackage& package)
-{
-    if (!package.weights_path.empty())
-        return SafetensorsArchive::open_file(package.weights_path);
-    return SafetensorsArchive::open(package.root, package.manifest.raw_json);
-}
-
-static Result<std::optional<SafetensorsArchive>> open_optional_sidecar(const ModelPackage& package)
+static Result<std::optional<SafetensorsArchive>> open_mxfp4_sidecar(const ModelPackage& package)
 {
     if (package.root.empty())
         return std::optional<SafetensorsArchive>{};
-    const std::filesystem::path sidecar_path = package.root / mxfp4_sidecar_filename;
-    auto exists = optional_artifact_exists(sidecar_path, "nemotron_h MXFP4 sidecar");
+    const std::filesystem::path path = package.root / mxfp4_sidecar_filename;
+    auto exists = optional_artifact_exists(path, "nemotron_h MXFP4 sidecar");
     if (!exists)
         return exists.error();
     if (!exists.value())
         return std::optional<SafetensorsArchive>{};
-    auto archive = SafetensorsArchive::open_file(sidecar_path);
+    auto archive = SafetensorsArchive::open_file(path);
     if (!archive)
         return archive.error();
-    return std::optional<SafetensorsArchive>{std::move(archive).value()};
+    return std::optional<SafetensorsArchive>(std::move(archive).value());
 }
 
 static Result<DType> resolved_tensor_dtype(const SafetensorsArchive& archive,
@@ -327,15 +296,16 @@ bool NemotronHModelAdapter::can_load(const ModelManifest& manifest) const
 
 Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage& package) const
 {
-    auto cfg_result = parse_nemotronh_config(package.manifest.raw_json);
+    auto cfg_result = parse_config(package.manifest.raw_json);
     if (!cfg_result)
         return cfg_result.error();
     const NemotronHConfig& cfg = cfg_result.value();
 
-    auto archive = open_package_archive(package);
+    auto archive = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path,
+                                            package.manifest.raw_json);
     if (!archive)
         return archive.error();
-    auto sidecar = open_optional_sidecar(package);
+    auto sidecar = open_mxfp4_sidecar(package);
     if (!sidecar)
         return sidecar.error();
 
@@ -378,8 +348,8 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             layer.attention.value_head_dimension = cfg.mamba_head_dim;
             layer.attention.max_context_length = cfg.max_position_embeddings;
             layer.attention.convolution_kernel_size = cfg.conv_kernel;
-            layer.attention.time_step_min = cfg.time_step_min;
-            layer.attention.time_step_max = cfg.time_step_max;
+            layer.attention.dt_min = cfg.dt_min;
+            layer.attention.dt_max = cfg.dt_max;
             auto proj_dtype = resolved_tensor_dtype(archive.value(),
                                                     src + "mixer.in_proj.weight",
                                                     float_flags,
@@ -490,17 +460,18 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
 Result<WeightMapping> NemotronHModelAdapter::map_weights(const ModelPackage& package,
                                                          const MoeModelDescriptor& descriptor) const
 {
-    auto cfg_result = parse_nemotronh_config(package.manifest.raw_json);
+    auto cfg_result = parse_config(package.manifest.raw_json);
     if (!cfg_result)
         return cfg_result.error();
     const NemotronHConfig& cfg = cfg_result.value();
 
-    auto archive_res = open_package_archive(package);
+    auto archive_res = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path,
+                                                package.manifest.raw_json);
     if (!archive_res)
         return archive_res.error();
     const SafetensorsArchive& archive = archive_res.value();
 
-    auto sidecar_res = open_optional_sidecar(package);
+    auto sidecar_res = open_mxfp4_sidecar(package);
     if (!sidecar_res)
         return sidecar_res.error();
     const std::optional<SafetensorsArchive>& sidecar = sidecar_res.value();

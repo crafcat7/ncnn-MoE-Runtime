@@ -16,7 +16,7 @@ namespace moe {
 struct CompiledModel;
 
 // Virtual visual-token range exposed by a multimodal tokenizer.
-struct VisionTokenRange
+struct VisionTokens
 {
     uint32_t start = 0;
     uint32_t count = 0;
@@ -47,9 +47,9 @@ public:
     [[nodiscard]] Result<std::string> decode(int32_t token_id, std::string& pending, bool final = false) const;
     [[nodiscard]] const std::vector<int32_t>& stop_tokens() const noexcept;
     [[nodiscard]] bool plain_chat() const noexcept;
-    // Virtual visual token range; disabled when the model has no visual
+    // Virtual visual tokens; count is zero when the model has no vision
     // vocabulary.
-    [[nodiscard]] VisionTokenRange vision_token_range() const noexcept;
+    [[nodiscard]] VisionTokens vision_tokens() const noexcept;
 
 private:
     explicit Model(std::shared_ptr<const CompiledModel> _compiled);
