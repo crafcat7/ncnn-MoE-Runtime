@@ -2116,8 +2116,6 @@ Result<void> forward_decode_batch(const CompiledModel& model,
             for (size_t row = 0; row < session_count; ++row)
             {
                 SessionState& state = *entries[row].state;
-                if (layer.layer_id >= state.layers.size())
-                    return Error{ErrorCode::InternalError, "Mamba2 layer cache is out of range"};
                 auto mamba2 = forward_mamba2(model.weights,
                                              model.operators,
                                              layer.attention,

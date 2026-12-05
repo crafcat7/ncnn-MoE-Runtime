@@ -985,20 +985,20 @@ Result<void> ModelLoader::configure_resident()
             for (const ExpertPlan* expert_ptr : experts)
             {
                 const ExpertPlan& expert = *expert_ptr;
-                const TensorHandle gate_handle = expert.gate_up_weight != invalid_tensor_handle
-                                                     ? expert.gate_up_weight
-                                                     : expert.gate_weight;
-                if (gate_handle == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle
-                    || (expert.gate_up_weight == invalid_tensor_handle && expert.up_weight == invalid_tensor_handle))
-                {
+                // Native cache sizing covers the gated and fused layouts.
+                if (expert.layout == ExpertLayout::UpDown || expert.down_weight == invalid_tensor_handle)
                     continue;
-                }
+                const TensorHandle primary = ffn_gate_weight(expert);
+                if (primary == invalid_tensor_handle)
+                    continue;
 
-                const TensorData& gate_up = model.weights.at(gate_handle);
+                const TensorData& gate_up = model.weights.at(primary);
                 const TensorData& down = model.weights.at(expert.down_weight);
-                const TensorData* up = expert.gate_up_weight == invalid_tensor_handle
-                                           ? &model.weights.at(expert.up_weight)
-                                           : nullptr;
+                const TensorHandle separate_up = ffn_up_weight(expert);
+                const TensorData* up = separate_up == invalid_tensor_handle
+                                           ? nullptr
+                                           : &model.weights.at(separate_up);
+                const TensorHandle gate_bias = ffn_gate_bias(expert);
                 const auto quantized = [&](const TensorData& matrix) {
                     return matrix.dtype == DType::Int4 || matrix.dtype == DType::MxFp4 || is_qnk_dtype(matrix.dtype)
                            || matrix.dtype == DType::BFloat16 || matrix.dtype == DType::Float32;
@@ -1011,9 +1011,7 @@ Result<void> ModelLoader::configure_resident()
                                                               device_indices[device],
                                                               model.vulkan_runtime,
                                                               model.opt.optimization_flags,
-                                                              (up ? expert.gate_bias : expert.gate_up_bias) == invalid_tensor_handle
-                                                                  ? nullptr
-                                                                  : &model.weights.at(up ? expert.gate_bias : expert.gate_up_bias),
+                                                              gate_bias == invalid_tensor_handle ? nullptr : &model.weights.at(gate_bias),
                                                               expert.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.up_bias),
                                                               expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias),
                                                               expert.activation, expert.activation_limit);

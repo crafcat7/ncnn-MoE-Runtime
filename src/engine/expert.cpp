@@ -576,13 +576,15 @@ Result<void> forward_dense_ffn(const CompiledModel& model,
             }
             if (require_gpu_execution)
                 return Error{ErrorCode::InternalError, gpu_expert_error(model, ffn.residency_group, "DenseFfn", "Vulkan dense FFN has no complete GPU operator")};
-            if (ffn.gate_up_weight == invalid_tensor_handle && ffn.gate_weight != invalid_tensor_handle)
+            const TensorHandle gate_handle = ffn_gate_weight(ffn);
+            const TensorHandle up_handle = ffn_up_weight(ffn);
+            if (up_handle != invalid_tensor_handle)
             {
                 const uint64_t flags = model.opt.optimization_flags;
-                forward_linear(model.weights.at(ffn.gate_weight), input, workspace.gate,
-                               flags, model.operators.find_weight(ffn.gate_weight), backend, &workspace.quantized_input);
-                forward_linear(model.weights.at(ffn.up_weight), input, workspace.projection,
-                               flags, model.operators.find_weight(ffn.up_weight), backend, &workspace.quantized_input);
+                forward_linear(model.weights.at(gate_handle), input, workspace.gate,
+                               flags, model.operators.find_weight(gate_handle), backend, &workspace.quantized_input);
+                forward_linear(model.weights.at(up_handle), input, workspace.projection,
+                               flags, model.operators.find_weight(up_handle), backend, &workspace.quantized_input);
                 for (size_t row = 0; row < input.rows(); ++row)
                 {
                     float* up = workspace.projection.row(row);

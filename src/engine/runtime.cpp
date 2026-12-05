@@ -122,7 +122,7 @@ bool Model::plain_chat() const noexcept
     return compiled->tokenizer && compiled->tokenizer->plain_chat();
 }
 
-VisionTokenRange Model::vision_token_range() const noexcept
+VisionTokens Model::vision_tokens() const noexcept
 {
     if (!compiled->tokenizer)
         return {};
