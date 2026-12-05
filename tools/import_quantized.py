@@ -29,8 +29,12 @@ from typing import Any, Iterator
 
 import numpy as np
 
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-MAX_HEADER_BYTES = 128 * 1024 * 1024
+from tools.safetensors_header import read_safetensors_header
+
+
 AWQ_REVERSE_ORDER = np.asarray([0, 4, 1, 5, 2, 6, 3, 7])
 DTYPES = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "I32": "<i4",
           "I64": "<i8", "U8": "u1", "I8": "i1", "F8_E4M3": "u1", "F8_E8M0": "u1"}
@@ -64,19 +68,7 @@ def scan_safetensors(source: Path) -> dict[str, TensorRange]:
     paths = sorted(source.glob("*.safetensors")) if source.is_dir() else [source]
     tensors: dict[str, TensorRange] = {}
     for path in paths:
-        with path.open("rb") as stream:
-            raw = stream.read(8)
-            if len(raw) != 8:
-                raise ValueError(f"truncated Safetensors header: {path}")
-            length = struct.unpack("<Q", raw)[0]
-            if length == 0 or length > MAX_HEADER_BYTES:
-                raise ValueError(f"invalid Safetensors header length: {path}")
-            encoded = stream.read(length)
-            if len(encoded) != length:
-                raise ValueError(f"truncated Safetensors header: {path}")
-            header = json.loads(encoded)
-        if not isinstance(header, dict):
-            raise ValueError(f"invalid Safetensors header: {path}")
+        header, data_start = read_safetensors_header(path)
         intervals = []
         for name, info in header.items():
             if name == "__metadata__":
@@ -87,11 +79,11 @@ def scan_safetensors(source: Path) -> dict[str, TensorRange]:
             if (not isinstance(shape, list) or any(type(x) is not int or x < 0 for x in shape)
                     or not isinstance(offsets, list) or len(offsets) != 2
                     or any(type(x) is not int or x < 0 for x in offsets)
-                    or offsets[1] < offsets[0] or 8 + length + offsets[1] > path.stat().st_size
+                    or offsets[1] < offsets[0] or data_start + offsets[1] > path.stat().st_size
                     or not isinstance(dtype, str) or name in tensors):
                 raise ValueError(f"invalid or duplicate tensor metadata: {name}")
             intervals.append(tuple(offsets))
-            tensors[name] = TensorRange(path, dtype, tuple(shape), 8 + length + offsets[0], offsets[1] - offsets[0])
+            tensors[name] = TensorRange(path, dtype, tuple(shape), data_start + offsets[0], offsets[1] - offsets[0])
         intervals.sort()
         if any(left[1] > right[0] for left, right in zip(intervals, intervals[1:])):
             raise ValueError(f"overlapping tensor ranges: {path}")

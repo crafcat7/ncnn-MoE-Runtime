@@ -17,6 +17,7 @@ for prefill, decode, generation, batching, and speculative decoding.
 | Gemma-4 26B-A4B | `gemma4`, `gemma4_text` | Parallel dense+MoE FFN, partial RoPE, optional MXFP4 Expert sidecar |
 | Phi-mini-MoE-instruct | `phimoe` | CPU and Hybrid |
 | Ling-3.0-tiny | `bailing_hybrid` | Hybrid attention/FFN layout |
+| Nemotron-Labs-Image / NemotronH | `nemotron_h` | Mamba2 selective scan, NoPE attention, routed/shared UpDown Experts, vision-token image generation |
 
 Supported weight formats:
 
@@ -30,11 +31,20 @@ Optional package tools:
 
 ```text
 tools/import_quantized.py          AWQ/GPTQ/GGUF -> native Safetensors
-tools/compile_expert_artifact.py   Routed BF16 Experts -> MXFP4 sidecar (Qwen3.6/Qwen3.8/Gemma-4)
+tools/compile_expert_artifact.py   Routed BF16 Experts -> MXFP4 sidecar (Qwen3.6/Qwen3.8/Gemma-4/Nemotron-H)
+tools/align_safetensors.py         Rewrite Safetensors shards with aligned payload offsets
+tools/ncnn_moe.py                  Unified CLI/TUI entry point (run/chat/gen/inspect/sessions)
 ```
 
 Native text requires tokenizer assets from the model package. Token-ID input
 works without them.
+
+Some F32/BF16 Safetensors exports start their payload at an unaligned offset.
+The runtime then copies large float weights to host memory instead of mapping
+them, which can exhaust the automatic host-memory budget on memory-tight
+machines. Repack such a checkpoint once with
+`python tools/align_safetensors.py PATH/TO/MODEL` (writes
+`PATH/TO/MODEL-aligned`) and load the aligned directory instead.
 
 ## Quick Start
 
@@ -53,17 +63,19 @@ python -m pip install -r requirements.txt
 python tools/ncnn_moe.py inspect --model PATH/TO/MODEL
 python tools/ncnn_moe.py run --model PATH/TO/MODEL --prompt "Hello" --max-new-tokens 32
 python tools/ncnn_moe.py chat --model PATH/TO/MODEL
+python tools/ncnn_moe.py gen --model PATH/TO/NEMOTRON-H --prompt "A red fox" --size 1024x1024 -o fox.png
 ```
 
 Common options:
 
 ```text
---backend auto|cpu|hybrid|gpu
---host-memory-mb N
+--backend auto|cpu|hybrid
+--device N
+--memory-mb N
 --expert-memory auto|eager|on-demand
 --expert-cache-mb N
---expert-gpu-cache-mb N
---vulkan-device N
+--gpu-cache-mb N
+--io-threads N
 ```
 
 ### Worker JSONL
@@ -164,8 +176,11 @@ build-test/Release/ncnn_moe_tests.exe --case norm_kernels
 Python CLI tests:
 
 ```bash
-python -m unittest discover -s tests_py -v
+python tests/test_worker_python.py
 ```
+
+They are also registered with ctest as `ncnn_moe_python_cli` when a Python 3
+interpreter is available at configure time.
 
 ## Features
 

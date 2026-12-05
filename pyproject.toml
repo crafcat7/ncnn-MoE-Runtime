@@ -13,6 +13,7 @@ dependencies = []
 hf = ["huggingface-hub", "numpy"]
 quantized = ["numpy", "gguf"]
 tui = ["rich", "prompt-toolkit"]
+vision = ["torch", "pillow", "numpy"]
 telemetry = ["psutil", "pynvml"]
 
 [project.scripts]
