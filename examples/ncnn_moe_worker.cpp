@@ -15,13 +15,10 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <fstream>
-#include <functional>
 #include <iostream>
 #include <limits>
 #include <mutex>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -37,6 +34,7 @@
 #include <windows.h>
 #include <psapi.h>
 #elif defined(__linux__)
+#include <fstream>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -44,7 +42,7 @@
 namespace ncnn {
 namespace moe {
 
-static std::string uint_array_json(const std::vector<uint32_t>& values)
+static std::string json_ints(const std::vector<int32_t>& values)
 {
     std::string result = "[";
     for (std::size_t index = 0; index < values.size(); ++index)
@@ -57,7 +55,7 @@ static std::string uint_array_json(const std::vector<uint32_t>& values)
     return result;
 }
 
-static std::string int_array_json(const std::vector<int32_t>& values)
+static std::string json_uints(const std::vector<uint32_t>& values)
 {
     std::string result = "[";
     for (std::size_t index = 0; index < values.size(); ++index)
@@ -334,6 +332,24 @@ static std::string gpu_telemetry_json(const GpuTelemetrySampler& sampler)
     return result.finish();
 }
 
+// Builds a protocol event with its kind and optional request correlation ID.
+static JsonObject event_json(std::string_view kind, std::string_view request_id)
+{
+    JsonObject event;
+    event.add_string("e", kind);
+    if (!request_id.empty())
+        event.add_string("request_id", request_id);
+    return event;
+}
+
+static JsonObject error_json(std::string_view request_id, std::string_view code, std::string_view message)
+{
+    JsonObject result = event_json("error", request_id);
+    result.add_string("code", code);
+    result.add_string("message", message);
+    return result;
+}
+
 static uint64_t require_uint64(std::string_view value, std::string_view option)
 {
     uint64_t result = 0;
@@ -522,6 +538,16 @@ static bool request_bool(std::string_view request, std::string_view key, bool de
     return *value;
 }
 
+static float request_float(std::string_view request, std::string_view key, float default_value)
+{
+    if (!find_manifest_member(request, key))
+        return default_value;
+    const auto value = json_number(request, key);
+    if (!value)
+        throw std::invalid_argument(std::string(key) + " must be a number");
+    return static_cast<float>(*value);
+}
+
 static std::vector<int32_t> request_tokens(std::string_view request, std::string_view key, bool required)
 {
     const auto values = json_integer_array(request, key);
@@ -597,6 +623,7 @@ private:
     Runtime& runtime;
     ModelPtr model;
     bool native_text_supported = false;
+    uint32_t model_context_limit = 0;
     WorkerVisionInfo vision;
     std::unordered_map<std::string, WorkerSession> sessions;
     std::mutex output_mutex;
@@ -607,28 +634,48 @@ private:
     ProcessTelemetrySampler telemetry_sampler;
     GpuTelemetrySampler gpu_telemetry_sampler;
 
+    [[nodiscard]] static uint32_t descriptor_context_limit(const MoeModelDescriptor& descriptor) noexcept
+    {
+        uint32_t maximum = 0;
+        for (const LayerDescriptor& layer : descriptor.layers)
+        {
+            if (layer.attention.kind != AttentionKind::None)
+                maximum = std::max(maximum, layer.attention.max_context_length);
+        }
+        return maximum;
+    }
+
+    [[nodiscard]] std::vector<int32_t> encode_text_ids(std::string_view text) const
+    {
+        auto encoded = model->encode_text(text);
+        if (!encoded)
+        {
+            if (encoded.error().code == ErrorCode::InvalidArgument)
+                throw std::invalid_argument(encoded.error().message);
+            throw std::runtime_error(encoded.error().message);
+        }
+        return std::move(encoded).value();
+    }
+
     void init_vision_metadata()
     {
-        const VisionTokenRange range = model->vision_token_range();
+        const VisionTokens range = model->vision_tokens();
         if (!range.enabled())
             return;
-        auto resolve_single = [this](std::string_view tok) -> int32_t {
-            auto encoded = model->encode_text(tok);
-            if (!encoded || encoded.value().size() != 1)
-                return -1;
-            return encoded.value().front();
+        const auto resolve_single = [this](std::string_view token) -> int32_t {
+            auto encoded = model->encode_text(token);
+            return encoded && encoded.value().size() == 1 ? encoded.value().front() : -1;
         };
         const int32_t img_start = resolve_single("<|img_start|>");
         const int32_t img_end = resolve_single("<|img_end|>");
         const int32_t vis_row = resolve_single("<|vis_row|>");
-        if (img_start >= 0 && img_end >= 0 && vis_row >= 0)
-        {
-            vision.start_id = range.start;
-            vision.count = range.count;
-            vision.img_start_id = img_start;
-            vision.img_end_id = img_end;
-            vision.vis_row_id = vis_row;
-        }
+        if (img_start < 0 || img_end < 0 || vis_row < 0)
+            return;
+        vision.start_id = range.start;
+        vision.count = range.count;
+        vision.img_start_id = img_start;
+        vision.img_end_id = img_end;
+        vision.vis_row_id = vis_row;
     }
 
     void emit(std::string value)
@@ -642,13 +689,7 @@ private:
     {
         try
         {
-            JsonObject result;
-            result.add_string("e", "error");
-            if (!request_id.empty())
-                result.add_string("request_id", request_id);
-            result.add_string("code", code);
-            result.add_string("message", message);
-            emit(result.finish());
+            emit(error_json(request_id, code, message).finish());
         }
         catch (...)
         {
@@ -658,47 +699,33 @@ private:
 
     void emit_context_overflow(std::string_view request_id, uint64_t prompt_count, uint32_t context_limit)
     {
-        JsonObject result;
-        result.add_string("e", "error");
-        if (!request_id.empty())
-            result.add_string("request_id", request_id);
-        result.add_string("code", "context_overflow");
-        result.add_string("message", "prompt and generation budget exceed the context limit");
+        JsonObject result = error_json(request_id, "context_overflow", "prompt and generation budget exceed the context limit");
         result.add_uint("prompt_count", prompt_count);
         result.add_uint("context_limit", context_limit);
         emit(result.finish());
     }
 
-    [[nodiscard]] uint32_t maximum_context_tokens() const
-    {
-        uint32_t maximum = 0;
-        for (const LayerDescriptor& layer : model->descriptor().layers)
-        {
-            if (layer.attention.kind != AttentionKind::None)
-                maximum = std::max(maximum, layer.attention.max_context_length);
-        }
-        return maximum;
-    }
-
     void emit_ready()
     {
         const RuntimeInfo& info = runtime.info();
-        const EffectiveOption& effective = model_compiled(*model).opt;
-        const ModelMemoryPlan& memory_plan = model_compiled(*model).memory_plan;
+        const MoeModelDescriptor& descriptor = model->descriptor();
+        const CompiledModel& compiled = model_compiled(*model);
+        const EffectiveOption& effective = compiled.opt;
+        const ModelMemoryPlan& memory_plan = compiled.memory_plan;
 
         JsonObject model_json;
-        model_json.add_string("model_type", model->descriptor().model_type);
-        model_json.add_uint("vocabulary_size", model->descriptor().vocabulary_size);
-        model_json.add_uint("hidden_size", model->descriptor().hidden_size);
-        model_json.add_uint("layer_count", model->descriptor().layers.size());
-        model_json.add_uint("expert_count", model->descriptor().expert_count);
-        model_json.add_uint("experts_per_token", model->descriptor().experts_per_token);
-        model_json.add_uint("max_context_tokens", maximum_context_tokens());
+        model_json.add_string("model_type", descriptor.model_type);
+        model_json.add_uint("vocabulary_size", descriptor.vocabulary_size);
+        model_json.add_uint("hidden_size", descriptor.hidden_size);
+        model_json.add_uint("layer_count", descriptor.layers.size());
+        model_json.add_uint("expert_count", descriptor.expert_count);
+        model_json.add_uint("experts_per_token", descriptor.experts_per_token);
+        model_json.add_uint("max_context_tokens", model_context_limit);
         model_json.add_bool("native_text", native_text_supported);
         if (native_text_supported)
         {
             model_json.add_bool("plain_chat", model->plain_chat());
-            model_json.add_raw("stop_tokens", int_array_json(model->stop_tokens()));
+            model_json.add_raw("stop_tokens", json_ints(model->stop_tokens()));
         }
         if (vision.enabled())
         {
@@ -717,10 +744,10 @@ private:
         resources.add_uint("host_memory_bytes", memory_plan.host_memory_budget);
         resources.add_uint("expert_cache_bytes", memory_plan.expert_cache_size);
         resources.add_uint("gpu_cache_bytes", effective.expert_gpu_cache_size);
-        resources.add_uint("gpu_bank_bytes", model_compiled(*model).gpu_expert_bank_size);
+        resources.add_uint("gpu_bank_bytes", compiled.gpu_expert_bank_size);
         resources.add_uint("io_threads", effective.num_expert_io_threads);
         resources.add_string("expert_io_mode", expert_io_mode_name(effective.expert_io_mode));
-        resources.add_raw("vulkan_devices", uint_array_json(effective.vulkan_device_indices));
+        resources.add_raw("vulkan_devices", json_uints(effective.vulkan_device_indices));
 
         JsonObject hardware;
         hardware.add_uint("memory_bytes", info.physical_memory_size);
@@ -729,8 +756,7 @@ private:
         hardware.add_string("cpu_isa", cpu_isa_names(info.cpu_isa_flags));
         hardware.add_raw("gpus", gpu_infos_json(info.gpu_infos));
 
-        JsonObject result;
-        result.add_string("e", "ready");
+        JsonObject result = event_json("ready", {});
         result.add_string("protocol", "ncnn-moe-v3");
         result.add_raw("model", model_json.finish());
         result.add_raw("resources", resources.finish());
@@ -846,10 +872,9 @@ private:
         {
             const WorkerImageSlot& slot = slots[slot_index];
             const std::string tag = "__NCNN_IMG_" + std::to_string(slot_index) + "__";
-            auto tag_ids_res = model->encode_text(tag);
-            if (!tag_ids_res || tag_ids_res.value().empty())
+            const std::vector<int32_t> tag_ids = encode_text_ids(tag);
+            if (tag_ids.empty())
                 throw std::runtime_error("failed to encode internal image marker");
-            const std::vector<int32_t>& tag_ids = tag_ids_res.value();
 
             std::vector<int32_t> pattern;
             pattern.reserve(tag_ids.size() + 2);
@@ -862,10 +887,9 @@ private:
                 throw std::runtime_error("failed to splice multimodal image slot into prompt tokens");
 
             const std::string size_header = "height=" + std::to_string(slot.height) + " width=" + std::to_string(slot.width);
-            auto header_ids_res = model->encode_text(size_header);
-            if (!header_ids_res || header_ids_res.value().empty())
+            const std::vector<int32_t> header_ids = encode_text_ids(size_header);
+            if (header_ids.empty())
                 throw std::runtime_error("failed to encode image size header");
-            const std::vector<int32_t>& header_ids = header_ids_res.value();
 
             const uint32_t grid_h = slot.height / 16;
             const uint32_t grid_w = slot.width / 16;
@@ -895,8 +919,7 @@ private:
         if (!extra)
             return;
         const uint32_t vocab_size = model->descriptor().vocabulary_size;
-        const std::vector<std::string_view> items = parse_json_array_elements(*extra, "extra_stop_tokens");
-        for (const std::string_view item : items)
+        for (const std::string_view item : parse_json_array_elements(*extra, "extra_stop_tokens"))
         {
             int32_t resolved_id = -1;
             if (!item.empty() && item.front() == '"')
@@ -928,6 +951,23 @@ private:
         }
     }
 
+    [[nodiscard]] static std::string reset_session_error(const SessionPtr& session) noexcept
+    {
+        try
+        {
+            auto reset = session->reset();
+            return reset ? std::string() : reset.error().message;
+        }
+        catch (const std::exception& exception)
+        {
+            return exception.what();
+        }
+        catch (...)
+        {
+            return "unknown reset exception";
+        }
+    }
+
     void execute_generate(GenerateRequest request, WorkerSession& worker_session)
     {
         const SessionPtr session = worker_session.session;
@@ -936,9 +976,7 @@ private:
         std::vector<int32_t> vis_batch;
 
         const auto emit_text_token = [this, &request](const StreamToken& token, std::string_view text) {
-            JsonObject event;
-            event.add_string("e", "t");
-            event.add_string("request_id", request.request_id);
+            JsonObject event = event_json("t", request.request_id);
             event.add_int("id", token.token_id);
             if (native_text_supported)
                 event.add_string("s", text);
@@ -954,63 +992,47 @@ private:
         const auto flush_vis_batch = [&]() {
             if (vis_batch.empty())
                 return;
-            JsonObject event;
-            event.add_string("e", "v");
-            event.add_string("request_id", request.request_id);
-            event.add_raw("ids", int_array_json(vis_batch));
+            JsonObject event = event_json("v", request.request_id);
+            event.add_raw("ids", json_ints(vis_batch));
             emit(event.finish());
             vis_batch.clear();
         };
-        const auto reset_session = [&]() -> std::string {
-            try
+        const auto fail = [&](std::string message, std::string_view code) {
+            pending_utf8.clear();
+            flush_pending_text();
+            flush_vis_batch();
+            worker_session.committed_tokens.clear();
+            const std::string reset_error = reset_session_error(session);
+            generation_running.store(false);
+            if (!reset_error.empty())
             {
-                auto reset = session->reset();
-                return reset ? std::string() : reset.error().message;
+                message += "; session reset failed: " + reset_error;
+                code = "worker_exception";
             }
-            catch (const std::exception& exception)
+            emit_error(request.request_id, message, code);
+        };
+
+        std::mutex metrics_mutex;
+        std::condition_variable metrics_condition;
+        bool metrics_stop = false;
+        std::exception_ptr metrics_error;
+        std::thread metrics_thread;
+        const auto stop_metrics = [&]() {
+            if (!metrics_thread.joinable())
+                return;
             {
-                return exception.what();
+                const std::lock_guard<std::mutex> lock(metrics_mutex);
+                metrics_stop = true;
             }
-            catch (...)
-            {
-                return "unknown reset exception";
-            }
+            metrics_condition.notify_all();
+            metrics_thread.join();
         };
 
         try
         {
-            std::mutex metrics_mutex;
-            std::condition_variable metrics_condition;
-            bool metrics_stop = false;
-            std::exception_ptr metrics_error;
-            struct MetricsThread
-            {
-                std::mutex& mutex;
-                std::condition_variable& condition;
-                bool& stop;
-                std::thread thread;
-
-                void finish()
-                {
-                    if (!thread.joinable())
-                        return;
-                    {
-                        std::lock_guard<std::mutex> lock(mutex);
-                        stop = true;
-                    }
-                    condition.notify_all();
-                    thread.join();
-                }
-
-                ~MetricsThread()
-                {
-                    finish();
-                }
-            } metrics_thread{metrics_mutex, metrics_condition, metrics_stop, {}};
-
             if (request.metrics_interval_ms != 0)
             {
-                metrics_thread.thread = std::thread([&] {
+                metrics_thread = std::thread([&] {
                     try
                     {
                         std::unique_lock<std::mutex> lock(metrics_mutex);
@@ -1021,12 +1043,10 @@ private:
                                 break;
                             lock.unlock();
                             const SessionMetrics snapshot = session->metrics();
-                            JsonObject ev;
-                            ev.add_string("e", "metrics");
-                            ev.add_string("request_id", request.request_id);
-                            ev.add_raw("timing", compact_timing_json(snapshot.timing));
-                            ev.add_raw("cache", compact_cache_json(snapshot.generation));
-                            emit(ev.finish());
+                            JsonObject event = event_json("metrics", request.request_id);
+                            event.add_raw("timing", compact_timing_json(snapshot.timing));
+                            event.add_raw("cache", compact_cache_json(snapshot.generation));
+                            emit(event.finish());
                             lock.lock();
                         }
                     }
@@ -1074,24 +1094,13 @@ private:
                                                    }
                                                    return !cancel_requested.load();
                                                });
-            metrics_thread.finish();
+            stop_metrics();
             if (metrics_error)
                 std::rethrow_exception(metrics_error);
 
             if (!generated)
             {
-                pending_utf8.clear();
-                flush_pending_text();
-                flush_vis_batch();
-                worker_session.committed_tokens.clear();
-                const std::string reset_error = reset_session();
-                generation_running.store(false);
-                if (reset_error.empty())
-                    emit_error(request.request_id, generated.error().message, error_code_name(generated.error().code));
-                else
-                    emit_error(request.request_id,
-                               generated.error().message + "; session reset failed: " + reset_error,
-                               "worker_exception");
+                fail(generated.error().message, error_code_name(generated.error().code));
                 return;
             }
 
@@ -1132,9 +1141,7 @@ private:
                                       : generation.stopped_by_callback                            ? "callback"
                                                                                                   : "max_tokens";
             const SessionMetrics metrics = session->metrics();
-            JsonObject done;
-            done.add_string("e", "done");
-            done.add_string("request_id", request.request_id);
+            JsonObject done = event_json("done", request.request_id);
             done.add_string("session_id", request.session_id);
             done.add_bool("ok", true);
             done.add_uint("tokens", generation.tokens.size());
@@ -1143,40 +1150,34 @@ private:
             done.add_string("stop", stop_reason);
             done.add_raw("timing", compact_timing_json(metrics.timing));
             done.add_raw("cache", compact_cache_json(metrics.generation));
-            std::string response = done.finish();
             generation_running.store(false);
-            emit(std::move(response));
+            emit(done.finish());
         }
         catch (const std::exception& exception)
         {
-            pending_utf8.clear();
-            flush_pending_text();
-            flush_vis_batch();
-            worker_session.committed_tokens.clear();
-            const std::string reset_error = reset_session();
-            generation_running.store(false);
-            if (reset_error.empty())
-                emit_error(request.request_id, exception.what(), "worker_exception");
-            else
-                emit_error(request.request_id,
-                           std::string(exception.what()) + "; session reset failed: " + reset_error,
-                           "worker_exception");
+            stop_metrics();
+            fail(exception.what(), "worker_exception");
         }
         catch (...)
         {
-            pending_utf8.clear();
-            flush_pending_text();
-            flush_vis_batch();
-            worker_session.committed_tokens.clear();
-            const std::string reset_error = reset_session();
-            generation_running.store(false);
-            if (reset_error.empty())
-                emit_error(request.request_id, "unknown exception in generation", "worker_exception");
-            else
-                emit_error(request.request_id,
-                           "unknown exception in generation; session reset failed: " + reset_error,
-                           "worker_exception");
+            stop_metrics();
+            fail("unknown exception in generation", "worker_exception");
         }
+    }
+
+    [[nodiscard]] uint32_t effective_context_limit(uint32_t requested) const noexcept
+    {
+        if (model_context_limit == 0)
+            return requested;
+        return requested == 0 ? model_context_limit : std::min(model_context_limit, requested);
+    }
+
+    [[nodiscard]] WorkerSession& find_session(std::string_view session_id)
+    {
+        const auto iterator = sessions.find(std::string(session_id));
+        if (iterator == sessions.end())
+            throw std::invalid_argument("unknown session: " + std::string(session_id));
+        return iterator->second;
     }
 
     void handle_create_session(std::string_view request)
@@ -1196,8 +1197,7 @@ private:
         WorkerSession entry;
         entry.session = std::move(session).value();
         sessions.emplace(*session_id, std::move(entry));
-        JsonObject result;
-        result.add_string("e", "session_created");
+        JsonObject result = event_json("session_created", {});
         result.add_string("session_id", *session_id);
         result.add_uint("seq", 0);
         emit(result.finish());
@@ -1210,18 +1210,15 @@ private:
             throw std::invalid_argument("reset requires session_id");
         if (generation_running.load())
             throw std::invalid_argument("cannot reset while a generation is active; cancel it first");
-        const auto iterator = sessions.find(*session_id);
-        if (iterator == sessions.end())
-            throw std::invalid_argument("unknown session: " + *session_id);
-        iterator->second.committed_tokens.clear();
-        auto reset = iterator->second.session->reset();
+        WorkerSession& worker_session = find_session(*session_id);
+        worker_session.committed_tokens.clear();
+        auto reset = worker_session.session->reset();
         if (!reset)
         {
             emit_error("", reset.error().message, error_code_name(reset.error().code));
             return;
         }
-        JsonObject result;
-        result.add_string("e", "reset");
+        JsonObject result = event_json("reset", {});
         result.add_string("session_id", *session_id);
         emit(result.finish());
     }
@@ -1233,23 +1230,17 @@ private:
             throw std::invalid_argument("compact requires session_id");
         if (generation_running.load())
             throw std::invalid_argument("cannot compact while a generation is active; cancel it first");
-        const auto iterator = sessions.find(*session_id);
-        if (iterator == sessions.end())
-            throw std::invalid_argument("unknown session: " + *session_id);
-        WorkerSession& worker_session = iterator->second;
+        WorkerSession& worker_session = find_session(*session_id);
         const auto messages = find_manifest_member(request, "messages");
         const auto replay = find_manifest_member(request, "replay_tokens");
         if (messages.has_value() == replay.has_value())
             throw std::invalid_argument("compact requires exactly one of messages or replay_tokens");
-        bool native_messages = false;
         std::vector<int32_t> replay_tokens;
         if (messages)
         {
-            const bool thinking = request_bool(request, "enable_thinking", true);
-            replay_tokens = encode_worker_messages(*messages, thinking);
+            replay_tokens = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true));
             if (replay_tokens.empty())
                 throw std::invalid_argument("chat template did not produce prompt tokens");
-            native_messages = true;
         }
         else
             replay_tokens = request_tokens(request, "replay_tokens", false);
@@ -1260,11 +1251,7 @@ private:
             if (token_id < 0 || static_cast<uint32_t>(token_id) >= vocabulary_size)
                 throw std::invalid_argument("replay_tokens contains an ID outside the model vocabulary");
         }
-        const uint32_t model_limit = maximum_context_tokens();
-        const uint32_t requested_limit = request_uint(request, "context_tokens", 0);
-        const uint32_t context_limit = model_limit == 0       ? requested_limit
-                                       : requested_limit == 0 ? model_limit
-                                                              : std::min(model_limit, requested_limit);
+        const uint32_t context_limit = effective_context_limit(request_uint(request, "context_tokens", 0));
         if (context_limit != 0 && replay_tokens.size() > context_limit)
         {
             emit_context_overflow("", replay_tokens.size(), context_limit);
@@ -1282,21 +1269,7 @@ private:
             auto replay_result = worker_session.session->prefill(replay_tokens);
             if (!replay_result)
             {
-                const std::string reset_error = [&]() {
-                    try
-                    {
-                        auto cleanup = worker_session.session->reset();
-                        return cleanup ? std::string() : cleanup.error().message;
-                    }
-                    catch (const std::exception& exception)
-                    {
-                        return std::string(exception.what());
-                    }
-                    catch (...)
-                    {
-                        return std::string("unknown reset exception");
-                    }
-                }();
+                const std::string reset_error = reset_session_error(worker_session.session);
                 const std::string message = reset_error.empty()
                                                 ? replay_result.error().message
                                                 : replay_result.error().message + "; session reset failed: " + reset_error;
@@ -1305,10 +1278,9 @@ private:
                 return;
             }
         }
-        if (native_messages)
+        if (messages)
             worker_session.committed_tokens = std::move(replay_tokens);
-        JsonObject result;
-        result.add_string("e", "compacted");
+        JsonObject result = event_json("compacted", {});
         result.add_string("session_id", *session_id);
         result.add_uint("seq", worker_session.session->sequence_length());
         emit(result.finish());
@@ -1319,35 +1291,30 @@ private:
         const auto session_id = json_string(request, "session_id");
         if (!session_id)
             throw std::invalid_argument("stats requires session_id");
-        const auto iterator = sessions.find(*session_id);
-        if (iterator == sessions.end())
-            throw std::invalid_argument("unknown session: " + *session_id);
+        WorkerSession& worker_session = find_session(*session_id);
         const auto messages = find_manifest_member(request, "messages");
         std::vector<int32_t> prompt_tokens;
         if (messages)
-        {
-            const bool thinking = request_bool(request, "enable_thinking", true);
-            prompt_tokens = encode_worker_messages(*messages, thinking);
-        }
-        const SessionMetrics metrics = iterator->second.session->metrics();
-        JsonObject result;
-        result.add_string("e", "stats");
+            prompt_tokens = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true));
+        const SessionMetrics metrics = worker_session.session->metrics();
+        JsonObject result = event_json("stats", {});
         result.add_string("session_id", *session_id);
-        result.add_uint("seq", iterator->second.session->sequence_length());
+        result.add_uint("seq", worker_session.session->sequence_length());
         if (messages)
             result.add_uint("prompt_count", prompt_tokens.size());
         result.add_raw("timing", compact_timing_json(metrics.timing));
         result.add_raw("generation", detailed_expert_metrics_json(metrics.generation));
         result.add_raw("cumulative", detailed_expert_metrics_json(metrics.cumulative));
-        result.add_raw("process", process_telemetry_json(telemetry_sampler));
-        result.add_raw("gpu", gpu_telemetry_json(gpu_telemetry_sampler));
         result.add_uint("kv_cache_logical_bytes", metrics.cumulative.kv_cache_logical_size);
         result.add_uint("kv_cache_allocated_bytes", metrics.cumulative.kv_cache_allocated_size);
+        result.add_raw("process", process_telemetry_json(telemetry_sampler));
+        result.add_raw("gpu", gpu_telemetry_json(gpu_telemetry_sampler));
         emit(result.finish());
     }
 
     void parse_generation_options(std::string_view request, bool messages, GenerateRequest& parsed) const
     {
+        SamplingOptions& sampling = parsed.options.sampling;
         parsed.options.max_new_tokens = request_uint(request, "max_new_tokens", parsed.options.max_new_tokens);
         parsed.options.use_speculative = request_bool(request, "enable_speculative", true);
         if (find_manifest_member(request, "stop_tokens"))
@@ -1356,40 +1323,15 @@ private:
             parsed.options.stop_tokens = model->stop_tokens();
         append_extra_stop_tokens(request, parsed.options.stop_tokens);
 
-        if (find_manifest_member(request, "temperature"))
-        {
-            const auto value = json_number(request, "temperature");
-            if (!value)
-                throw std::invalid_argument("temperature must be a number");
-            parsed.options.sampling.temperature = static_cast<float>(*value);
-        }
-        else
-            parsed.options.sampling.temperature = 0.0f;
-        if (find_manifest_member(request, "top_k"))
-            parsed.options.sampling.top_k = request_uint(request, "top_k", 0);
-        if (find_manifest_member(request, "top_p"))
-        {
-            const auto value = json_number(request, "top_p");
-            if (!value)
-                throw std::invalid_argument("top_p must be a number");
-            parsed.options.sampling.top_p = static_cast<float>(*value);
-        }
-        if (find_manifest_member(request, "min_p"))
-        {
-            const auto value = json_number(request, "min_p");
-            if (!value)
-                throw std::invalid_argument("min_p must be a number");
-            parsed.options.sampling.min_p = static_cast<float>(*value);
-        }
-        if (!std::isfinite(parsed.options.sampling.temperature) || parsed.options.sampling.temperature < 0.0f)
+        sampling.temperature = request_float(request, "temperature", 0.0f);
+        sampling.top_k = request_uint(request, "top_k", sampling.top_k);
+        sampling.top_p = request_float(request, "top_p", sampling.top_p);
+        sampling.min_p = request_float(request, "min_p", sampling.min_p);
+        if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.0f)
             throw std::invalid_argument("temperature must be finite and non-negative");
-        if (!std::isfinite(parsed.options.sampling.top_p)
-            || parsed.options.sampling.top_p <= 0.0f
-            || parsed.options.sampling.top_p > 1.0f)
+        if (!std::isfinite(sampling.top_p) || sampling.top_p <= 0.0f || sampling.top_p > 1.0f)
             throw std::invalid_argument("top_p must be in the range (0, 1]");
-        if (!std::isfinite(parsed.options.sampling.min_p)
-            || parsed.options.sampling.min_p < 0.0f
-            || parsed.options.sampling.min_p > 1.0f)
+        if (!std::isfinite(sampling.min_p) || sampling.min_p < 0.0f || sampling.min_p > 1.0f)
             throw std::invalid_argument("min_p must be in the range [0, 1]");
         parsed.metrics_interval_ms = request_uint(request, "metrics_interval_ms", 0);
     }
@@ -1398,10 +1340,7 @@ private:
                                           std::vector<int32_t>& full_prompt, bool messages,
                                           uint32_t requested_limit)
     {
-        const uint32_t model_limit = maximum_context_tokens();
-        const uint32_t context_limit = model_limit == 0       ? requested_limit
-                                       : requested_limit == 0 ? model_limit
-                                                              : std::min(model_limit, requested_limit);
+        const uint32_t context_limit = effective_context_limit(requested_limit);
         if (messages)
             parsed.prompt_count = full_prompt.size();
         else
@@ -1482,8 +1421,7 @@ private:
         std::vector<int32_t> full_prompt;
         if (messages)
         {
-            const bool thinking = request_bool(request, "enable_thinking", true);
-            full_prompt = encode_worker_messages(*messages, thinking);
+            full_prompt = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true));
             if (full_prompt.empty())
                 throw std::invalid_argument("chat template did not produce prompt tokens");
             if (find_manifest_member(request, "assistant_prefix"))
@@ -1491,17 +1429,8 @@ private:
                 const auto prefix = json_string(request, "assistant_prefix");
                 if (!prefix)
                     throw std::invalid_argument("assistant_prefix must be a string");
-                if (!prefix->empty())
-                {
-                    auto prefix_ids = model->encode_text(*prefix);
-                    if (!prefix_ids)
-                    {
-                        if (prefix_ids.error().code == ErrorCode::InvalidArgument)
-                            throw std::invalid_argument(prefix_ids.error().message);
-                        throw std::runtime_error(prefix_ids.error().message);
-                    }
-                    full_prompt.insert(full_prompt.end(), prefix_ids.value().begin(), prefix_ids.value().end());
-                }
+                const std::vector<int32_t> prefix_ids = prefix->empty() ? std::vector<int32_t>() : encode_text_ids(*prefix);
+                full_prompt.insert(full_prompt.end(), prefix_ids.begin(), prefix_ids.end());
             }
         }
         else
@@ -1515,10 +1444,7 @@ private:
             }
         }
         parse_generation_options(request, messages.has_value(), parsed);
-        const auto iterator = sessions.find(parsed.session_id);
-        if (iterator == sessions.end())
-            throw std::invalid_argument("unknown session: " + parsed.session_id);
-        WorkerSession& worker_session = iterator->second;
+        WorkerSession& worker_session = find_session(parsed.session_id);
         const uint32_t requested_limit = request_uint(request, "context_tokens", 0);
         if (!prepare_generation(parsed, worker_session, full_prompt, messages.has_value(), requested_limit))
             return;
@@ -1547,17 +1473,14 @@ private:
         if (!request_id.empty() && request_id != active_request_id)
             throw std::invalid_argument("request_id does not match the active generation");
         cancel_requested.store(true);
-        JsonObject result;
-        result.add_string("e", "cancel_requested");
-        if (!request_id.empty())
-            result.add_string("request_id", request_id);
-        emit(result.finish());
+        emit(event_json("cancel_requested", request_id).finish());
     }
 
 public:
     Worker(Runtime& _runtime, ModelPtr _model)
         : runtime(_runtime), model(std::move(_model)), gpu_telemetry_sampler(runtime.info(), model_compiled(*model).opt)
     {
+        model_context_limit = descriptor_context_limit(model->descriptor());
         native_text_supported = !model->stop_tokens().empty();
         if (native_text_supported)
             init_vision_metadata();
@@ -1607,9 +1530,7 @@ public:
                     cancel_requested.store(true);
                     if (generation_thread.joinable())
                         generation_thread.join();
-                    JsonObject result;
-                    result.add_string("e", "shutdown");
-                    emit(result.finish());
+                    emit(event_json("shutdown", {}).finish());
                     return 0;
                 }
                 else
@@ -1644,6 +1565,12 @@ static void print_usage(const char* executable)
               << "  --io-threads N\n";
 }
 
+static void print_json_error(std::string_view code, std::string_view message)
+{
+    std::cout << error_json({}, code, message).finish() << '\n'
+              << std::flush;
+}
+
 } // namespace moe
 } // namespace ncnn
 
@@ -1661,12 +1588,7 @@ int main(int argc, char** argv)
         auto model = runtime.load_model(std::filesystem::path(argv[1]), opt);
         if (!model)
         {
-            ncnn::moe::JsonObject error;
-            error.add_string("e", "error");
-            error.add_string("code", ncnn::moe::error_code_name(model.error().code));
-            error.add_string("message", model.error().message);
-            std::cout << error.finish() << '\n'
-                      << std::flush;
+            ncnn::moe::print_json_error(ncnn::moe::error_code_name(model.error().code), model.error().message);
             return 1;
         }
         ncnn::moe::Worker worker(runtime, std::move(model).value());
@@ -1674,12 +1596,7 @@ int main(int argc, char** argv)
     }
     catch (const std::exception& exception)
     {
-        ncnn::moe::JsonObject error;
-        error.add_string("e", "error");
-        error.add_string("code", "invalid_arguments");
-        error.add_string("message", exception.what());
-        std::cout << error.finish() << '\n'
-                  << std::flush;
+        ncnn::moe::print_json_error("invalid_arguments", exception.what());
         return 2;
     }
 }
