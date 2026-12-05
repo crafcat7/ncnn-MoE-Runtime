@@ -6,6 +6,7 @@
 #include "backends/vulkan/layer/attention_vulkan.h"
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
 #include "backends/vulkan/layer/latentattention_vulkan.h"
+#include "backends/vulkan/layer/mamba2_vulkan.h"
 #include "backends/vulkan/layer/qsaattention_vulkan.h"
 #include "backends/vulkan/layer/router_vulkan.h"
 #include "backends/vulkan/linear/linear.h"
@@ -55,8 +56,10 @@ static uint64_t const_buf_size(std::initializer_list<uint64_t> buffers,
     return size;
 }
 
-static uint64_t gated_delta_state_size(const CompiledModel& compiled,
-                                       const AttentionBlockPlan& attention) noexcept
+// Recurrent mixers (Gated DeltaNet and Mamba2) share the convolution and
+// recurrent state shapes; only their kernel formulas differ.
+static uint64_t recurrent_state_size(const CompiledModel& compiled,
+                                     const AttentionBlockPlan& attention) noexcept
 {
     const uint64_t convolution_columns = saturating_add_u64(saturating_multiply_u64(saturating_multiply_u64(attention.kv_head_count, attention.head_dimension), 2),
                                                             saturating_multiply_u64(attention.head_count, attention.value_head_dimension));
@@ -105,8 +108,8 @@ static uint64_t attention_session_state_size(const CompiledModel& compiled,
                                              uint32_t prefill_rows = default_prefill_rows) noexcept
 {
     const uint64_t sessions = std::max(1u, compiled.opt.num_concurrent_sessions);
-    if (attention.kind == AttentionKind::GatedDeltaNet)
-        return gated_delta_state_size(compiled, attention) / sessions;
+    if (attention.kind == AttentionKind::GatedDeltaNet || attention.kind == AttentionKind::Mamba2)
+        return recurrent_state_size(compiled, attention) / sessions;
     if (attention.kind == AttentionKind::Standard)
     {
         if (has_flag(attention.flags, AttentionBlockQsa))
@@ -355,6 +358,12 @@ bool attention_vulkan_supported(const CompiledOperatorTable& operators,
             return false;
         return static_cast<bool>(operators.at(attention.gated_delta_vulkan_operator).gated_delta);
     }
+    if (attention.kind == AttentionKind::Mamba2)
+    {
+        if (attention.mamba_vulkan_operator == invalid_compiled_operator_handle)
+            return false;
+        return static_cast<bool>(operators.at(attention.mamba_vulkan_operator).mamba2);
+    }
     if (attention.kind != AttentionKind::Standard
         && attention.kind != AttentionKind::MultiHeadLatent)
     {
@@ -549,6 +558,8 @@ AttentionConfig_vulkan attn_vk_config(const CompiledModel& compiled,
         config.flags |= AttentionPostNorm;
     if (has_flag(plan.flags, AttentionBlockOutputGate))
         config.flags |= AttentionOutputGate;
+    if (has_flag(plan.flags, AttentionBlockNoRope))
+        config.flags |= AttentionNoRope;
     return config;
 }
 
@@ -709,7 +720,30 @@ uint64_t attn_vk_size(const CompiledModel& compiled,
                                     static_cast<uint64_t>(attention.head_count) * sizeof(float),
                                     static_cast<uint64_t>(attention.value_head_dimension) * sizeof(float)},
                                    alignment);
-        state = gated_delta_state_size(compiled, attention);
+        state = recurrent_state_size(compiled, attention);
+    }
+    else if (attention.kind == AttentionKind::Mamba2)
+    {
+        if (attention.mamba_in_proj_weight == invalid_tensor_handle || attention.output_weight == invalid_tensor_handle)
+            return 0;
+        const TensorData& in_weight = compiled.weights.at(attention.mamba_in_proj_weight);
+        const TensorData& out_weight = compiled.weights.at(attention.output_weight);
+        input = dense_weight_size(compiled, in_weight, alignment, device_index, false);
+        const uint64_t out_size = dense_weight_size(compiled, out_weight, alignment, device_index, false);
+        if (input == 0 || out_size == 0)
+            return 0;
+        const uint64_t d_inner = saturating_multiply_u64(attention.head_count, attention.value_head_dimension);
+        const uint64_t bc_dim = saturating_multiply_u64(attention.kv_head_count, attention.head_dimension);
+        const uint64_t conv_dim = saturating_add_u64(d_inner, saturating_multiply_u64(bc_dim, 2));
+        constants = const_buf_size({saturating_multiply_u64(conv_dim, attention.convolution_kernel_size) * sizeof(float),
+                                    conv_dim * sizeof(float),
+                                    static_cast<uint64_t>(attention.head_count) * sizeof(float),
+                                    static_cast<uint64_t>(attention.head_count) * sizeof(float),
+                                    static_cast<uint64_t>(attention.head_count) * sizeof(float),
+                                    d_inner * sizeof(float)},
+                                   alignment);
+        state = recurrent_state_size(compiled, attention);
+        return saturating_add_u64(saturating_add_u64(input, out_size), saturating_add_u64(constants, state));
     }
     else
         return 0;
@@ -794,18 +828,17 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
         const uint64_t router = saturating_add_u64(saturating_multiply_u64(layer.moe.experts.size(), 3),
                                                    saturating_add_u64(saturating_multiply_u64(layer.moe.top_k, 3), 1));
         elements = saturating_add_u64(elements, saturating_add_u64(expert_intermediate, router));
-        if (attention.kind == AttentionKind::GatedDeltaNet)
+        if (attention.kind == AttentionKind::GatedDeltaNet || attention.kind == AttentionKind::Mamba2)
         {
             const uint64_t key = saturating_multiply_u64(attention.kv_head_count, attention.head_dimension);
             const uint64_t value = saturating_multiply_u64(attention.head_count, attention.value_head_dimension);
-            // Fused input, recurrent output, and output projection are live
-            // simultaneously while the GDN work ticket is pending.
             elements = saturating_add_u64(elements,
                                           saturating_add_u64(saturating_multiply_u64(key, 2),
                                                              saturating_add_u64(saturating_multiply_u64(value, 3),
                                                                                 saturating_add_u64(saturating_multiply_u64(attention.head_count, 2), hidden))));
-            const uint64_t convolution = saturating_multiply_u64(saturating_add_u64(saturating_multiply_u64(key, 2), value),
-                                                                 attention.convolution_kernel_size);
+            // Both recurrent mixers keep [value | 2 * key] convolution rows.
+            const uint64_t conv_cols = saturating_add_u64(value, saturating_multiply_u64(key, 2));
+            const uint64_t convolution = saturating_multiply_u64(conv_cols, attention.convolution_kernel_size);
             const uint64_t recurrent = saturating_multiply_u64(saturating_multiply_u64(attention.head_count, attention.head_dimension),
                                                                attention.value_head_dimension);
             const uint64_t state = saturating_multiply_u64(saturating_add_u64(convolution, recurrent), sizeof(float));
@@ -1152,15 +1185,24 @@ Result<GpuResourceRequest> attention_resource_request(const CompiledModel& model
                                           saturating_add_u64(query, saturating_add_u64(saturating_multiply_u64(key, 2), value)));
     if (attention.kind == AttentionKind::GatedDeltaNet)
     {
-        // record_forward owns fused(q,k,v,z,beta,alpha), recurrent output and
-        // projected output, alongside the uploaded layer input.
         columns = saturating_add_u64(saturating_multiply_u64(model.descriptor.hidden_size, 2),
                                      saturating_add_u64(saturating_multiply_u64(key, 2),
                                                         saturating_add_u64(saturating_multiply_u64(value, 3),
                                                                            saturating_multiply_u64(attention.head_count, 2))));
     }
+    else if (attention.kind == AttentionKind::Mamba2)
+    {
+        // Uploaded input, normalized input, in_proj rows, convolution input,
+        // SSM output, and the output projection can coexist until submission.
+        const uint64_t d_inner = saturating_multiply_u64(attention.head_count, attention.value_head_dimension);
+        const uint64_t conv_dim = saturating_add_u64(d_inner, saturating_multiply_u64(key, 2));
+        const uint64_t in_proj_rows = saturating_add_u64(saturating_add_u64(d_inner, conv_dim), attention.head_count);
+        columns = saturating_add_u64(saturating_multiply_u64(model.descriptor.hidden_size, 2),
+                                     saturating_add_u64(in_proj_rows, saturating_add_u64(conv_dim, d_inner)));
+    }
     request.workspace_size = saturating_multiply_u64(saturating_multiply_u64(rows, columns), sizeof(float));
-    if (attention.kind == AttentionKind::Standard || attention.kind == AttentionKind::GatedDeltaNet)
+    if (attention.kind == AttentionKind::Standard || attention.kind == AttentionKind::GatedDeltaNet
+        || attention.kind == AttentionKind::Mamba2)
     {
         const uint64_t total = attn_vk_size(model, layer, alignment, device);
         if (total == UINT64_MAX)
@@ -1227,38 +1269,57 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
     const ExpertPlan& ffn = shared ? layer.moe.shared_expert : layer.dense_ffn;
     const uint32_t device = layer.vulkan_device_index;
     const uint64_t alignment = gpu_buffer_alignment(model, device);
-    if (alignment == 0 || ffn.gate_weight == invalid_tensor_handle || ffn.up_weight == invalid_tensor_handle
+    const bool up_down = ffn.layout == ExpertLayout::UpDown;
+    if (alignment == 0
+        || (!up_down && ffn.gate_weight == invalid_tensor_handle)
+        || ffn.up_weight == invalid_tensor_handle
         || ffn.down_weight == invalid_tensor_handle)
         return {};
     if (shared)
     {
-        const TensorData& gate_weight = model.weights.at(ffn.gate_weight);
         const TensorData& up_weight = model.weights.at(ffn.up_weight);
         const TensorData& down_weight = model.weights.at(ffn.down_weight);
         const bool router_gate = layer.moe.shared_expert_gate_weight != invalid_tensor_handle;
-        const auto quantized = [](DType dtype) { return dtype == DType::Int4 || dtype == DType::MxFp4 || is_qnk_dtype(dtype); };
-        const bool projection_chain = quantized(gate_weight.dtype) || quantized(up_weight.dtype) || quantized(down_weight.dtype)
-                                      || (gate_weight.dtype == DType::BFloat16 && up_weight.dtype == DType::BFloat16
-                                          && (down_weight.dtype != DType::BFloat16
-                                              || (ffn.activation != ExpertActivation::Silu && ffn.activation != ExpertActivation::DeepSeekSwiGlu)
-                                              || up_weight.shape.size() != 2 || up_weight.shape[0] % 128 != 0));
-        const bool float8_chain = !router_gate && ffn.activation == ExpertActivation::DeepSeekSwiGlu
-                                  && gate_weight.dtype == DType::Float8E4M3 && up_weight.dtype == DType::Float8E4M3
-                                  && down_weight.dtype == DType::Float8E4M3;
-        const bool bfloat16_chain = gate_weight.dtype == DType::BFloat16 && up_weight.dtype == DType::BFloat16
-                                    && down_weight.dtype == DType::BFloat16
-                                    && (!router_gate || model.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::BFloat16)
-                                    && bf16_fused_storage_size(model,
-                                                               {ffn.gate_weight, ffn.up_weight, layer.moe.shared_expert_gate_weight}, alignment, device)
-                                           != 0;
-        // Shared Expert kernels support a narrower activation/router contract
-        // than their individual projections (notably FP8 DeepSeek SwiGLU).
-        // An unsupported chain is a CPU placement decision before allocation.
-        if (!projection_chain && !float8_chain && !bfloat16_chain)
-            return {};
+        if (up_down)
+        {
+            const bool supported = ffn.activation == ExpertActivation::Relu2
+                                   && up_weight.dtype == DType::BFloat16 && down_weight.dtype == DType::BFloat16
+                                   && up_weight.shape.size() == 2 && up_weight.shape[0] % 128 == 0
+                                   && (!router_gate || model.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::BFloat16)
+                                   && bf16_fused_storage_size(model,
+                                                              {ffn.up_weight, layer.moe.shared_expert_gate_weight},
+                                                              alignment, device)
+                                          != 0;
+            if (!supported)
+                return {};
+        }
+        else
+        {
+            const TensorData& gate_weight = model.weights.at(ffn.gate_weight);
+            const auto quantized = [](DType dtype) { return dtype == DType::Int4 || dtype == DType::MxFp4 || is_qnk_dtype(dtype); };
+            const bool projection_chain = quantized(gate_weight.dtype) || quantized(up_weight.dtype) || quantized(down_weight.dtype)
+                                          || (gate_weight.dtype == DType::BFloat16 && up_weight.dtype == DType::BFloat16
+                                              && (down_weight.dtype != DType::BFloat16
+                                                  || (ffn.activation != ExpertActivation::Silu && ffn.activation != ExpertActivation::DeepSeekSwiGlu)
+                                                  || up_weight.shape.size() != 2 || up_weight.shape[0] % 128 != 0));
+            const bool float8_chain = !router_gate && ffn.activation == ExpertActivation::DeepSeekSwiGlu
+                                      && gate_weight.dtype == DType::Float8E4M3 && up_weight.dtype == DType::Float8E4M3
+                                      && down_weight.dtype == DType::Float8E4M3;
+            const bool bfloat16_chain = gate_weight.dtype == DType::BFloat16 && up_weight.dtype == DType::BFloat16
+                                        && down_weight.dtype == DType::BFloat16
+                                        && (!router_gate || model.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::BFloat16)
+                                        && bf16_fused_storage_size(model,
+                                                                   {ffn.gate_weight, ffn.up_weight, layer.moe.shared_expert_gate_weight}, alignment, device)
+                                               != 0;
+            // Shared Expert kernels support a narrower activation/router contract
+            // than their individual projections (notably FP8 DeepSeek SwiGLU).
+            // An unsupported chain is a CPU placement decision before allocation.
+            if (!projection_chain && !float8_chain && !bfloat16_chain)
+                return {};
+        }
     }
     uint64_t size = 0;
-    if (!shared)
+    if (!shared && !up_down)
     {
         // Native FFNs own their complete projection chain; its physical
         // allocations can differ from three independently prepared linears.
@@ -1269,12 +1330,13 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
     }
     if (size == 0)
     {
-        const uint64_t gate = projection_storage(model, ffn.gate_weight, alignment, device);
+        const uint64_t gate = up_down ? 0 : projection_storage(model, ffn.gate_weight, alignment, device);
         const uint64_t up = projection_storage(model, ffn.up_weight, alignment, device);
         const uint64_t down = projection_storage(model, ffn.down_weight, alignment, device);
-        if (gate == 0 || up == 0 || down == 0)
+        if ((!up_down && gate == 0) || up == 0 || down == 0)
             return {};
-        uint64_t input = bf16_fused_storage_size(model, {ffn.gate_weight, ffn.up_weight, shared ? layer.moe.shared_expert_gate_weight : invalid_tensor_handle}, alignment, device);
+        const TensorHandle gate_or_invalid = up_down ? invalid_tensor_handle : ffn.gate_weight;
+        uint64_t input = bf16_fused_storage_size(model, {gate_or_invalid, ffn.up_weight, shared ? layer.moe.shared_expert_gate_weight : invalid_tensor_handle}, alignment, device);
         if (input == 0)
             input = saturating_add_u64(gate, up);
         size = saturating_add_u64(input, down);
@@ -1347,6 +1409,12 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
             elements = GatedDeltaNet_vulkan::scratch_elements(attention.head_count, attention.kv_head_count,
                                                               attention.head_dimension, attention.value_head_dimension,
                                                               attention.delta_gate_channels, rows);
+        }
+        else if (attention.kind == AttentionKind::Mamba2)
+        {
+            elements = Mamba2_vulkan::scratch_elements(attention.head_count, attention.kv_head_count,
+                                                       attention.head_dimension, attention.value_head_dimension,
+                                                       model.descriptor.hidden_size, rows);
         }
         else if (attention.kind == AttentionKind::Standard && !has_flag(attention.flags, AttentionBlockQsa))
         {
@@ -1779,7 +1847,7 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
                 const bool dense = layer.dense_ffn.down_weight != invalid_tensor_handle;
                 private_columns = dense ? std::vector<uint64_t>{hidden}
                                         : std::vector<uint64_t>{hidden, Router_vulkan::selected_columns(layer.moe.top_k)};
-                if (layer.attention.kind == AttentionKind::GatedDeltaNet)
+                if (layer.attention.kind == AttentionKind::GatedDeltaNet || layer.attention.kind == AttentionKind::Mamba2)
                     private_columns.push_back(hidden);
                 // InnerProduct can pack groups of four rows. The Router's
                 // pack1 logits then coexist with the projection allocation.
@@ -2009,7 +2077,7 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compil
                         growth[layer.vulkan_device_index] = std::max(growth[layer.vulkan_device_index], previous);
                 }
             }
-            else if (layer.attention.kind == AttentionKind::GatedDeltaNet)
+            else if (layer.attention.kind == AttentionKind::GatedDeltaNet || layer.attention.kind == AttentionKind::Mamba2)
             {
                 // A verification transaction stores live + initial + one
                 // snapshot for each nonfinal recorded row across all layers.

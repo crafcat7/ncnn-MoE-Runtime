@@ -252,8 +252,10 @@ static void record_swiglu_down(const ncnn::Pipeline* pipeline,
     constants[3].u32 = rows;
     constants[4].u32 = apply_router_gate ? 1u : 0u;
     constants[5].f = activation == ExpertActivation::DeepSeekSwiGlu ? activation_limit : 0.0f;
-    // Gated-down shader activation code: 0 = SiLU, 1 = GELU-tanh.
-    constants[6].u32 = activation == ExpertActivation::GeluTanh ? 1u : 0u;
+    // Gated-down shader activation code: 0 = SiLU, 1 = GELU-tanh, 2 = ReLU^2.
+    constants[6].u32 = activation == ExpertActivation::GeluTanh ? 1u
+                       : activation == ExpertActivation::Relu2  ? 2u
+                                                                : 0u;
 
     ncnn::VkMat dispatcher;
     dispatcher.w = static_cast<int>(down.output_columns * 32);
@@ -1784,10 +1786,11 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
 {
     const Implementation& first = *d;
     const Implementation& down = *down_operator.d;
-    const uint64_t expected_fused_columns = static_cast<uint64_t>(intermediate_columns) * 2
+    const uint64_t expected_fused_columns = static_cast<uint64_t>(intermediate_columns)
+                                                * (activation == ExpertActivation::Relu2 ? 1u : 2u)
                                             + (apply_router_gate ? 1u : 0u);
     if ((activation != ExpertActivation::Silu && activation != ExpertActivation::DeepSeekSwiGlu
-         && activation != ExpertActivation::GeluTanh)
+         && activation != ExpertActivation::GeluTanh && activation != ExpertActivation::Relu2)
         || first.vulkan_context.get() != down.vulkan_context.get()
         || activation_variant(first.option) != activation_variant(down.option)
         || first.output_columns != expected_fused_columns
@@ -1913,6 +1916,7 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
     const Implementation& down = *down_operator.d;
     const bool use_cm2_prefill = input.h >= 16
                                  && down.cm2_ok
+                                 && activation != ExpertActivation::Relu2
                                  && activation_variant(first.option) == 0
                                  && (!apply_router_gate || !down.has_nonzero_bias)
                                  && (first.swiglu_pipe
@@ -2115,12 +2119,15 @@ Bfloat16Expert_vulkan::create_with_allocator(const TensorData& gate_up,
                                              uint64_t optimization_flags,
                                              VkWeightBatch* upload_batch)
 {
-    if (activation != ExpertActivation::Silu
+    const bool up_down = activation == ExpertActivation::Relu2;
+    if ((activation != ExpertActivation::Silu && !up_down)
         || gate_up.dtype != DType::BFloat16 || down.dtype != DType::BFloat16
         || gate_up.shape.size() != 2 || down.shape.size() != 2
-        || gate_up.shape[0] == 0 || gate_up.shape[0] % 2 != 0
-        || down.shape[0] == 0 || down.shape[1] != gate_up.shape[0] / 2
-        || (gate_up.shape[0] / 2) % 128 != 0
+        || gate_up.shape[0] == 0
+        || (!up_down && gate_up.shape[0] % 2 != 0)
+        || down.shape[0] == 0
+        || down.shape[1] != (up_down ? gate_up.shape[0] : gate_up.shape[0] / 2)
+        || down.shape[1] % 128 != 0
         || activation_limit < 0.0f)
     {
         return {};
@@ -2150,7 +2157,7 @@ Bfloat16Expert_vulkan::create_with_allocator(const TensorData& gate_up,
     const Bfloat16Linear_vulkan::Implementation& down_projection = *implementation.down->d;
     if (gate.vulkan_context != down_projection.vulkan_context
         || gate.output_columns != gate_up.shape[0]
-        || down_projection.input_columns != gate_up.shape[0] / 2
+        || down_projection.input_columns != (up_down ? gate_up.shape[0] : gate_up.shape[0] / 2)
         || down_projection.output_columns != down.shape[0])
     {
         return {};
@@ -2159,7 +2166,7 @@ Bfloat16Expert_vulkan::create_with_allocator(const TensorData& gate_up,
     implementation.vulkan_context = gate.vulkan_context;
     implementation.option = gate.option;
     implementation.input_columns = gate.input_columns;
-    implementation.intermediate_columns = gate.output_columns / 2;
+    implementation.intermediate_columns = down_projection.input_columns;
     implementation.output_columns = down_projection.output_columns;
     implementation.activation_limit = activation_limit;
     implementation.activation = activation;

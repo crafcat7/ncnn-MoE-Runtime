@@ -2,6 +2,7 @@
 
 #include "ncnn/moe/runtime.h"
 
+#include "graph/layerplan.h"
 #include "kernels/cpu/cpu_macro_ops.h"
 #include "kernels/mxfp4.h"
 #include "kernels/qnk.h"
@@ -424,7 +425,9 @@ static Result<uint64_t> dense_size(const MoeModelDescriptor& descriptor)
 
     for (const LayerDescriptor& layer : descriptor.layers)
     {
-        uint64_t layer_elements = descriptor.hidden_size;
+        uint64_t layer_elements = (layer.dense.enabled() || layer.moe.expert_count != 0)
+                                      ? descriptor.hidden_size
+                                      : 0;
 
         if (layer.attention.kind != AttentionKind::None)
         {
@@ -459,7 +462,7 @@ static Result<uint64_t> dense_size(const MoeModelDescriptor& descriptor)
                 key_value = checked_add(static_cast<uint64_t>(descriptor.hidden_size) * kv_a_size + attention.kv_lora_rank, static_cast<uint64_t>(attention.kv_lora_rank) * kv_b_size, "MLA key/value projections");
                 output = checked_multiply(descriptor.hidden_size, static_cast<uint64_t>(attention.head_count) * attention.value_head_dimension, "MLA output projection");
             }
-            else
+            else if (attention.kind == AttentionKind::GatedDeltaNet)
             {
                 const uint64_t linear_key_size = static_cast<uint64_t>(attention.kv_head_count) * attention.head_dimension;
                 const uint64_t linear_value_size = static_cast<uint64_t>(attention.head_count) * attention.value_head_dimension;
@@ -473,6 +476,25 @@ static Result<uint64_t> dense_size(const MoeModelDescriptor& descriptor)
                                             "gated DeltaNet parameters");
                 }
                 output = checked_multiply(descriptor.hidden_size, linear_value_size, "gated DeltaNet output projection");
+            }
+            else if (attention.kind == AttentionKind::Mamba2)
+            {
+                const Mamba2PlanSize mamba_size = mamba2_plan_size(attention.head_count,
+                                                                   attention.kv_head_count,
+                                                                   attention.head_dimension,
+                                                                   attention.value_head_dimension);
+                const uint64_t d_inner = mamba_size.inner;
+                const uint64_t conv_dim = mamba_size.conv;
+                const uint64_t in_proj_rows = mamba_size.in_proj_rows;
+                query = checked_multiply(in_proj_rows, descriptor.hidden_size, "Mamba2 in_proj");
+                key_value = checked_multiply(conv_dim, attention.convolution_kernel_size, "Mamba2 convolution");
+                if (key_value)
+                {
+                    key_value = checked_add(key_value.value(),
+                                            conv_dim + attention.head_count * 3ull + d_inner,
+                                            "Mamba2 parameters");
+                }
+                output = checked_multiply(descriptor.hidden_size, d_inner, "Mamba2 out_proj");
             }
             if (!query)
                 return query.error();
@@ -547,10 +569,14 @@ static Result<uint64_t> dense_size(const MoeModelDescriptor& descriptor)
         uint64_t layer_auxiliary_size = 0;
         if (layer.dense.enabled())
         {
-            auto status = add_matrix_size(layer.dense.intermediate_size, descriptor.hidden_size,
-                                          layer.dense.gate_weight_dtype, "dense FFN gate", layer_auxiliary_size);
-            if (!status)
-                return status.error();
+            Result<void> status;
+            if (layer.dense.layout != ExpertLayout::UpDown)
+            {
+                status = add_matrix_size(layer.dense.intermediate_size, descriptor.hidden_size,
+                                         layer.dense.gate_weight_dtype, "dense FFN gate", layer_auxiliary_size);
+                if (!status)
+                    return status.error();
+            }
             status = add_matrix_size(layer.dense.intermediate_size, descriptor.hidden_size,
                                      layer.dense.up_weight_dtype, "dense FFN up", layer_auxiliary_size);
             if (!status)
@@ -673,7 +699,12 @@ static Result<uint64_t> dense_size(const MoeModelDescriptor& descriptor)
         }
         if (moe.shared_expert_count != 0)
         {
-            auto shared_elements = checked_multiply(static_cast<uint64_t>(descriptor.hidden_size) * moe.intermediate_size * 3, moe.shared_expert_count, "shared Expert weights");
+            const uint64_t shared_inter = moe.shared_intermediate_size != 0
+                                              ? moe.shared_intermediate_size
+                                              : moe.intermediate_size;
+            const uint64_t matrix_multiplier = moe.shared_expert_layout == ExpertLayout::UpDown ? 2ull : 3ull;
+            auto shared_elements = checked_multiply(static_cast<uint64_t>(descriptor.hidden_size) * shared_inter * matrix_multiplier,
+                                                    moe.shared_expert_count, "shared Expert weights");
             if (!shared_elements)
                 return shared_elements.error();
             auto with_shared = checked_add(layer_elements, shared_elements.value(), "layer dense weights");
@@ -810,12 +841,14 @@ static Result<uint64_t> dense_size(const MoeModelDescriptor& descriptor)
     return dense_total.value();
 }
 
-static Result<uint64_t> mxfp4_pair_size(const MoeModelDescriptor& descriptor)
+static Result<uint64_t> mxfp4_pair_size(const MoeModelDescriptor& descriptor, const MoeDescriptor& moe)
 {
-    auto elements = checked_multiply(descriptor.hidden_size, descriptor.intermediate_size, "expert pair");
+    const uint64_t inter = moe.intermediate_size != 0 ? moe.intermediate_size : descriptor.intermediate_size;
+    auto elements = checked_multiply(descriptor.hidden_size, inter, "expert pair");
     if (!elements)
         return elements.error();
-    elements = checked_multiply(elements.value(), 3, "expert pair");
+    const uint64_t factor = moe.layout == ExpertLayout::UpDown ? 2 : 3;
+    elements = checked_multiply(elements.value(), factor, "expert pair");
     if (!elements)
         return elements.error();
     auto encoded = checked_multiply(elements.value(), 17, "MXFP4 expert pair");
@@ -824,18 +857,21 @@ static Result<uint64_t> mxfp4_pair_size(const MoeModelDescriptor& descriptor)
     return encoded.value() / 32;
 }
 
-static Result<uint64_t> expert_pair_size(const MoeModelDescriptor& descriptor, DType dtype)
+static Result<uint64_t> expert_pair_size(const MoeModelDescriptor& descriptor, const MoeDescriptor& moe)
 {
+    const DType dtype = moe.expert_weight_dtype;
     if (dtype == DType::MxFp4)
-        return mxfp4_pair_size(descriptor);
-    auto gate_up = matrix_storage_size(static_cast<uint64_t>(descriptor.intermediate_size) * 2,
+        return mxfp4_pair_size(descriptor, moe);
+    const uint64_t inter = moe.intermediate_size != 0 ? moe.intermediate_size : descriptor.intermediate_size;
+    const uint64_t up_rows = moe.layout == ExpertLayout::UpDown ? inter : inter * 2;
+    auto gate_up = matrix_storage_size(up_rows,
                                        descriptor.hidden_size,
                                        dtype,
                                        "expert gate/up");
     if (!gate_up)
         return gate_up.error();
     auto down = matrix_storage_size(descriptor.hidden_size,
-                                    descriptor.intermediate_size,
+                                    inter,
                                     dtype,
                                     "expert down");
     if (!down)
@@ -895,14 +931,16 @@ static Result<uint64_t> packed_expert_pair_size(const MoeModelDescriptor& descri
                                                 const MoeDescriptor& moe)
 {
     const DType dtype = moe.expert_weight_dtype;
-    auto gate_up = packed_matrix_storage_size(static_cast<uint64_t>(descriptor.intermediate_size) * 2,
+    const uint64_t inter = moe.intermediate_size != 0 ? moe.intermediate_size : descriptor.intermediate_size;
+    const uint64_t up_rows = moe.layout == ExpertLayout::UpDown ? inter : inter * 2;
+    auto gate_up = packed_matrix_storage_size(up_rows,
                                               descriptor.hidden_size,
                                               dtype,
                                               "packed expert gate/up");
     if (!gate_up)
         return gate_up.error();
     auto down = packed_matrix_storage_size(descriptor.hidden_size,
-                                           descriptor.intermediate_size,
+                                           inter,
                                            dtype,
                                            "packed expert down");
     if (!down)
@@ -1180,6 +1218,18 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
             if (!total)
                 return total.error();
             plan.estimated_dense_size = total.value();
+            auto mapped_total = checked_add(plan.estimated_mapped_dense_size, tensor.mapped_size,
+                                            "mapped dense slices");
+            if (!mapped_total)
+                return mapped_total.error();
+            plan.estimated_mapped_dense_size = mapped_total.value();
+            const uint64_t owned_bytes = bytes > tensor.mapped_size ? bytes - tensor.mapped_size : 0;
+
+            auto owned_total = checked_add(plan.estimated_owned_dense_size, owned_bytes,
+                                           "owned dense storage");
+            if (!owned_total)
+                return owned_total.error();
+            plan.estimated_owned_dense_size = owned_total.value();
         }
     }
     for (const auto& [name, expert_size] : expert_sizes)
@@ -1298,7 +1348,7 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
     const MoeDescriptor& moe = first_moe->moe;
     const auto add_expert_layers = [&](const MoeDescriptor& layer_moe,
                                        uint64_t layer_count) -> Result<void> {
-        auto pair_size = expert_pair_size(descriptor, layer_moe.expert_weight_dtype);
+        auto pair_size = expert_pair_size(descriptor, layer_moe);
         if (!pair_size)
             return pair_size.error();
         uint64_t packed_pair_size = 0;
@@ -1507,8 +1557,35 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
             eager_capacity = plan.host_memory_budget - plan.estimated_dense_size - cache_safety_reserve;
         }
     }
+    if (budget_limited_by_available_memory && physical_memory_size != 0)
+    {
+        // Demand-paged dense slices are reclaimable page cache, so a transient
+        // drop in free physical memory must not shrink the automatic budget
+        // below the plan's minimum working set. Owned dense allocations keep
+        // the strict available-memory admission policy.
+        const bool reclaimable_dense = plan.estimated_mapped_dense_size != 0
+                                       && plan.estimated_mapped_dense_size >= plan.estimated_owned_dense_size;
+        auto required = checked_add(plan.estimated_dense_size, plan.minimum_active_expert_size,
+                                    "minimum resident Expert working set");
+        if (!required)
+            return required.error();
+        const uint64_t physical_budget = physical_memory_size / 4 * 3;
+        if (reclaimable_dense && plan.host_memory_budget < required.value()
+            && physical_budget >= required.value())
+        {
+            plan.host_memory_budget = physical_budget;
+            budget_limited_by_available_memory = false;
+            const uint64_t reserve = std::max(2 * gibibyte, physical_memory_size / 8);
+            eager_capacity = plan.host_memory_budget > plan.estimated_dense_size
+                                     && plan.host_memory_budget - plan.estimated_dense_size > reserve
+                                 ? plan.host_memory_budget - plan.estimated_dense_size - reserve
+                                 : 0;
+        }
+    }
     if (eager_capacity < plan.minimum_active_expert_size)
     {
+        if (plan.estimated_dense_size >= plan.host_memory_budget)
+            return Error{ErrorCode::InvalidArgument, "host memory budget cannot hold the resident dense weights"};
         return Error{ErrorCode::InvalidArgument, "host memory budget cannot hold one layer's active Expert set"};
     }
 
@@ -1573,7 +1650,9 @@ Result<void> finalize_model_memory_plan(ModelMemoryPlan& plan, const Option& opt
                                         ? host_capacity - cache_safety_reserve
                                         : 0;
     if (cache_capacity < plan.minimum_active_expert_size)
+    {
         return Error{ErrorCode::InvalidArgument, "host memory budget cannot hold one layer's active Expert set"};
+    }
     if (opt.expert_cache_size == 0)
     {
         const uint64_t automatic_target = plan.physical_memory_size == 0 ? 2 * gibibyte : cache_capacity;

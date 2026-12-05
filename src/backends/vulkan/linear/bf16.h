@@ -88,6 +88,7 @@ private:
     friend class LatentAttention_vulkan;
     friend class LayerHead_vulkan;
     friend class GatedDeltaNet_vulkan;
+    friend class Mamba2_vulkan;
     friend class Attention_vulkan;
     friend class Bfloat16Expert_vulkan;
     friend class SharedFfn_vulkan;

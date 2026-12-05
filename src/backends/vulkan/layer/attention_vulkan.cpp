@@ -677,6 +677,15 @@ static bool create_prefill_cm2_pipeline(const std::shared_ptr<VulkanContext>& co
                            0, variant, 128, destination, specs, subgroup_size);
 }
 
+static uint32_t effective_rope_dimension(const AttentionConfig_vulkan& config) noexcept
+{
+    if (has_flag(config.flags, AttentionNoRope))
+        return 0;
+    return config.rope_head_dimension == 0
+               ? config.head_dimension
+               : config.rope_head_dimension;
+}
+
 bool Attention_vulkan::support_qkv_rope(size_t token_count) const noexcept
 {
     const Implementation& implementation = *d;
@@ -699,9 +708,7 @@ bool Attention_vulkan::support_qkv_rope(size_t token_count) const noexcept
 
     const uint64_t heads = head_count + kv_head_count;
     const uint64_t half_dimension = head_dimension / 2;
-    const uint32_t rope_dimension = config.rope_head_dimension == 0
-                                        ? config.head_dimension
-                                        : config.rope_head_dimension;
+    const uint32_t rope_dimension = effective_rope_dimension(config);
     const bool norm_rope = implementation.query_key_norm
                            || implementation.output_gate
                            || rope_dimension != config.head_dimension;
@@ -888,9 +895,7 @@ bool Attention_vulkan::record_qkv_norm_rope(const ncnn::VkMat& fused_qkv,
     const uint64_t total_columns = static_cast<uint64_t>(query_columns)
                                    + static_cast<uint64_t>(key_value_columns) * 2
                                    + (implementation.output_gate ? query_columns : 0);
-    const uint32_t rope_dimension = config.rope_head_dimension == 0
-                                        ? config.head_dimension
-                                        : config.rope_head_dimension;
+    const uint32_t rope_dimension = effective_rope_dimension(config);
     const uint64_t work_items = static_cast<uint64_t>(token_count)
                                 * (static_cast<uint64_t>(config.head_count)
                                    + config.kv_head_count);
@@ -1457,9 +1462,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
     const bool use_bfloat16 = fused_qkv_gate || output_projection_bfloat16;
     const bool query_key_norm = query_norm_weight != nullptr;
     const bool output_gate = has_flag(config.flags, AttentionOutputGate);
-    const uint32_t rope_dimension = config.rope_head_dimension == 0
-                                        ? config.head_dimension
-                                        : config.rope_head_dimension;
+    const uint32_t rope_dimension = effective_rope_dimension(config);
     if ((query_key_norm && !key_norm_weight)
         || (has_flag(config.flags, AttentionSink) && (!sinks || sinks->element_count() != config.head_count))
         || config.head_dimension == 0 || rope_dimension > config.head_dimension)
@@ -1550,10 +1553,13 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
     if (config.rope_scaling_factor > 1.0f)
         implementation.rope_concentration = 0.1f * std::log(config.rope_scaling_factor) + 1.0f;
     implementation.rope_inverse_frequencies.assign(half_dimension, 0.0f);
-    compute_yarn_inv_freq(rope_dimension, config.rope_active, config.rope_theta,
-                          config.rope_scaling_factor, config.rope_ntk_alpha,
-                          config.rope_ntk_beta, config.initial_context_length,
-                          implementation.rope_inverse_frequencies.data());
+    if (rope_dimension != 0)
+    {
+        compute_yarn_inv_freq(rope_dimension, config.rope_active, config.rope_theta,
+                              config.rope_scaling_factor, config.rope_ntk_alpha,
+                              config.rope_ntk_beta, config.initial_context_length,
+                              implementation.rope_inverse_frequencies.data());
+    }
 
     ncnn::ParamDict permute_parameters;
     permute_parameters.set(0, 2);
@@ -2226,15 +2232,19 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     const bool bfloat16_storage = config.activation_dtype == DType::BFloat16 && implementation.option.use_bf16_storage;
     const bool device_rope = has_flag(config.optimization_flags, OptimizationVulkanDeviceRope)
                              && !implementation.rope_inverse_frequencies_gpu.empty();
+    const uint32_t rope_dimension = effective_rope_dimension(config);
     const bool use_norm_rope = implementation.query_key_norm || implementation.output_gate
-                               || (config.rope_head_dimension != 0
-                                   && config.rope_head_dimension < config.head_dimension);
+                               || rope_dimension != config.head_dimension;
     const bool use_native = static_cast<bool>(implementation.fused_native_qkv
                                               || implementation.native_projections[0].qnk
                                               || implementation.native_projections[0].float8);
     const bool use_qkv_rope = support_qkv_rope(token_count);
     const bool use_qkv_ring = uses_qkv_ring(token_count);
-    if (!use_qkv_rope && (device_rope || use_norm_rope))
+    const bool partial_rope = !has_flag(config.flags, AttentionNoRope)
+                              && config.rope_head_dimension != 0
+                              && config.rope_head_dimension < config.head_dimension;
+    if (!use_qkv_rope
+        && (device_rope || implementation.query_key_norm || implementation.output_gate || partial_rope))
         return false;
 
     const uint32_t query_columns = config.head_count * config.head_dimension;
@@ -2448,15 +2458,23 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
             }
         }
 
-        auto& query_rope_input = ticket.keep_list({query_heads, cosine_gpu, sine_gpu});
-        auto& key_rope_input = ticket.keep_list({key_heads, cosine_gpu, sine_gpu});
-        auto& query_rope_output = ticket.keep_list(1);
-        auto& key_rope_output = ticket.keep_list(1);
-        if (implementation.rotary->forward(query_rope_input, query_rope_output, command, implementation.option) != 0
-            || implementation.rotary->forward(key_rope_input, key_rope_output, command, implementation.option) != 0)
-            return false;
-        query_rope = query_rope_output[0];
-        key_rope = key_rope_output[0];
+        if (has_flag(config.flags, AttentionNoRope))
+        {
+            query_rope = query_heads;
+            key_rope = key_heads;
+        }
+        else
+        {
+            auto& query_rope_input = ticket.keep_list({query_heads, cosine_gpu, sine_gpu});
+            auto& key_rope_input = ticket.keep_list({key_heads, cosine_gpu, sine_gpu});
+            auto& query_rope_output = ticket.keep_list(1);
+            auto& key_rope_output = ticket.keep_list(1);
+            if (implementation.rotary->forward(query_rope_input, query_rope_output, command, implementation.option) != 0
+                || implementation.rotary->forward(key_rope_input, key_rope_output, command, implementation.option) != 0)
+                return false;
+            query_rope = query_rope_output[0];
+            key_rope = key_rope_output[0];
+        }
     }
 
     if (!use_qkv_ring
@@ -2993,9 +3011,9 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const Atte
     const uint64_t query_columns_u64 = static_cast<uint64_t>(config.head_count) * config.head_dimension;
     const uint32_t query_columns = static_cast<uint32_t>(query_columns_u64);
     const uint64_t sink_token_count = has_flag(config.flags, AttentionSink) ? 1 : 0;
+    const uint32_t rope_dimension = effective_rope_dimension(config);
     const bool use_norm_rope = implementation.query_key_norm || implementation.output_gate
-                               || (config.rope_head_dimension != 0
-                                   && config.rope_head_dimension < config.head_dimension);
+                               || rope_dimension != config.head_dimension;
     const bool use_native = static_cast<bool>(implementation.fused_native_qkv
                                               || implementation.native_projections[0].qnk
                                               || implementation.native_projections[0].float8);
@@ -3005,7 +3023,10 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const Atte
     const Bfloat16Linear_vulkan* projection_bfloat16 = implementation.output_projection_bfloat16.get();
     const bool use_qkv_rope = support_qkv_rope(1);
     const bool use_qkv_ring = uses_qkv_ring(1);
-    if (!use_qkv_rope && use_norm_rope)
+    const bool partial_rope = !has_flag(config.flags, AttentionNoRope)
+                              && config.rope_head_dimension != 0
+                              && config.rope_head_dimension < config.head_dimension;
+    if (!use_qkv_rope && (implementation.query_key_norm || implementation.output_gate || partial_rope))
         return AttentionBatchResult_vulkan::NotExecuted;
 
     VkTransferLease transfer_lease = implementation.vulkan_context->acquire_transfer_slot();
@@ -3243,19 +3264,27 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const Atte
             unpack_in_place(work.retained_gpu, work.key_heads_gpu);
             unpack_in_place(work.retained_gpu, work.value_heads);
 
-            std::vector<ncnn::VkMat> query_rope_input = {work.query_heads_gpu, work.cosine_gpu, work.sine_gpu};
-            std::vector<ncnn::VkMat> key_rope_input = {work.key_heads_gpu, work.cosine_gpu, work.sine_gpu};
-            work.query_rope_output.resize(1);
-            work.key_rope_output.resize(1);
-            if (implementation.rotary->forward(query_rope_input, work.query_rope_output,
-                                               command, implementation.option)
-                    != 0
-                || implementation.rotary->forward(key_rope_input, work.key_rope_output,
-                                                  command, implementation.option)
-                       != 0)
-                return AttentionBatchResult_vulkan::NotExecuted;
-            work.query_rope = work.query_rope_output[0];
-            work.key_rope = work.key_rope_output[0];
+            if (has_flag(config.flags, AttentionNoRope))
+            {
+                work.query_rope = work.query_heads_gpu;
+                work.key_rope = work.key_heads_gpu;
+            }
+            else
+            {
+                std::vector<ncnn::VkMat> query_rope_input = {work.query_heads_gpu, work.cosine_gpu, work.sine_gpu};
+                std::vector<ncnn::VkMat> key_rope_input = {work.key_heads_gpu, work.cosine_gpu, work.sine_gpu};
+                work.query_rope_output.resize(1);
+                work.key_rope_output.resize(1);
+                if (implementation.rotary->forward(query_rope_input, work.query_rope_output,
+                                                   command, implementation.option)
+                        != 0
+                    || implementation.rotary->forward(key_rope_input, work.key_rope_output,
+                                                      command, implementation.option)
+                           != 0)
+                    return AttentionBatchResult_vulkan::NotExecuted;
+                work.query_rope = work.query_rope_output[0];
+                work.key_rope = work.key_rope_output[0];
+            }
         }
 
         if (!use_qkv_ring

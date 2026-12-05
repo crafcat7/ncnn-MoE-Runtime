@@ -489,7 +489,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     // Keep the owner available for workspace.reset() if recording fails before publication.
     previous.context = impl.context;
 
-    GatedDeltaWork_vulkan delta_work;
+    RecurrentWork_vulkan delta_work;
     QsaAttentionWork_vulkan qsa_work;
     RouterWorkspace_vulkan router_work;
     uint64_t uploads = 0;

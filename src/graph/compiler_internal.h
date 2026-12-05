@@ -57,6 +57,12 @@ namespace moe {
                                                          const AttentionDescriptor& attention,
                                                          AttentionBlockPlan& plan);
 
+[[nodiscard]] Result<void> compile_mamba2(const WeightStore& weights,
+                                          const std::string& layer_name,
+                                          const MoeModelDescriptor& descriptor,
+                                          const AttentionDescriptor& attention,
+                                          AttentionBlockPlan& plan);
+
 [[nodiscard]] Result<void> compile_standard_attention(const WeightStore& weights,
                                                       const std::string& layer_name,
                                                       const MoeModelDescriptor& descriptor,

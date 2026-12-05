@@ -7,6 +7,7 @@
 #include "kernels/activation.h"
 #include "kernels/fastmath.h"
 #include "kernels/ops.h"
+#include "kernels/ops_internal.h"
 #include "kernels/qnk.h"
 #include "kernels/int4.h"
 #include "kernels/vector.h"
@@ -117,35 +118,6 @@ static void prefetch_weight(const WeightStore& weights, TensorHandle handle)
     if (handle != invalid_tensor_handle) prefetch_tensor(weights.at(handle));
 }
 
-static float activate(float value,
-                      ExpertActivation activation,
-                      float limit,
-                      uint64_t optimization_flags)
-{
-    switch (activation)
-    {
-    case ExpertActivation::Relu: return std::max(0.0f, value);
-    case ExpertActivation::Silu:
-        return scaled_silu(value, 1.0f, optimization_flags);
-    case ExpertActivation::Gelu: return 0.5f * value * (1.0f + std::erf(value / std::sqrt(2.0f)));
-    case ExpertActivation::GeluTanh:
-        // TODO: scalar std::tanh only; no vectorized GELU-tanh kernel yet.
-        return gelu_tanh(value);
-    case ExpertActivation::ClampedSilu:
-    {
-        const float clamped = limit > 0.0f ? std::clamp(value, -limit, limit) : value;
-        return scaled_silu(clamped, 1.0f, optimization_flags);
-    }
-    case ExpertActivation::DeepSeekSwiGlu:
-    {
-        const float clamped = limit > 0.0f ? std::min(value, limit) : value;
-        return scaled_silu(clamped, 1.0f, optimization_flags);
-    }
-    case ExpertActivation::GptOssSwiGlu: return value;
-    }
-    return value;
-}
-
 static float gated_product(float gate, float up, ExpertActivation activation,
                            float limit, uint64_t flags)
 {
@@ -160,7 +132,7 @@ static float gated_product(float gate, float up, ExpertActivation activation,
     }
     if (activation == ExpertActivation::DeepSeekSwiGlu && limit > 0.0f)
         up = std::clamp(up, -limit, limit);
-    return activate(gate, activation, limit, flags) * up;
+    return expert_activation(gate, activation, limit, flags) * up;
 }
 
 static void expert_linear(const TensorData& matrix,
@@ -284,16 +256,23 @@ static void forward_expert(const CompiledModel& model,
         return;
     }
 
+    // Cached leases only exist for fused or UpDown experts; both store their
+    // pre-down projection in up_weight.
+    const bool cached_pair = cached_weights && cached_weights->gate_up && cached_weights->down;
+    const TensorData& up_weight = cached_pair
+                                      ? *cached_weights->gate_up
+                                      : model.weights.at(expert.up_weight);
+    const CompiledOperator* up_operator = cached_pair
+                                              ? cached_weights->gate_up_operator
+                                              : operators.find_weight(expert.up_weight);
     if (prefetch)
-        prefetch_weight(model.weights, expert.up_weight);
-    const TensorData& up_weight = model.weights.at(expert.up_weight);
+        prefetch_tensor(up_weight);
     bool gate_prefetched = false;
-    if (expert.layout != ExpertLayout::UpDown && expert.gate_weight != invalid_tensor_handle)
+    if (expert.gate_weight != invalid_tensor_handle)
     {
         const TensorData& gate_weight = model.weights.at(expert.gate_weight);
         const TensorData& down_weight = model.weights.at(expert.down_weight);
         const CompiledOperator* gate_operator = operators.find_weight(expert.gate_weight);
-        const CompiledOperator* up_operator = operators.find_weight(expert.up_weight);
         const CompiledOperator* down_operator = operators.find_weight(expert.down_weight);
         if (has_flag(optimization_flags, OptimizationCpuFloat8FusedGateUp)
             && gate_weight.dtype == DType::Float8E4M3
@@ -334,9 +313,9 @@ static void forward_expert(const CompiledModel& model,
         }
     }
     ActivationBuffer& up = workspace.projection;
-    if (prefetch && !gate_prefetched && expert.layout != ExpertLayout::UpDown)
+    if (prefetch && !gate_prefetched && expert.gate_weight != invalid_tensor_handle)
         prefetch_weight(model.weights, expert.gate_weight);
-    const bool paired = expert.layout != ExpertLayout::UpDown
+    const bool paired = expert.gate_weight != invalid_tensor_handle
                         && expert.gate_bias == invalid_tensor_handle
                         && expert.up_bias == invalid_tensor_handle
                         && (up_weight.dtype == DType::BFloat16 || up_weight.dtype == DType::Float8E4M3
@@ -352,7 +331,7 @@ static void forward_expert(const CompiledModel& model,
     if (!paired)
         expert_linear(up_weight,
                       expert.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.up_bias),
-                      operators.find_weight(expert.up_weight),
+                      up_operator,
                       input,
                       up,
                       optimization_flags,
@@ -366,7 +345,7 @@ static void forward_expert(const CompiledModel& model,
     const int act_threads = act_rows > 1 && !nested
                                 ? static_cast<int>(std::min<size_t>(act_rows, static_cast<size_t>(cpu_linear_num_threads())))
                                 : 1;
-    if (expert.layout != ExpertLayout::UpDown)
+    if (expert.gate_weight != invalid_tensor_handle)
     {
         ActivationBuffer& gate = workspace.gate;
         if (!paired)
@@ -412,17 +391,23 @@ static void forward_expert(const CompiledModel& model,
         {
             float* token = up.row(static_cast<size_t>(index));
             for (uint32_t column = 0; column < up.columns(); ++column)
-                token[column] = activate(token[column],
-                                         expert.activation,
-                                         expert.activation_limit,
-                                         optimization_flags);
+                token[column] = expert_activation(token[column],
+                                                  expert.activation,
+                                                  expert.activation_limit,
+                                                  optimization_flags);
         }
     }
+    const TensorData& down_weight = cached_pair
+                                        ? *cached_weights->down
+                                        : model.weights.at(expert.down_weight);
+    const CompiledOperator* down_operator = cached_pair
+                                                ? cached_weights->down_operator
+                                                : operators.find_weight(expert.down_weight);
     if (prefetch)
-        prefetch_weight(model.weights, expert.down_weight);
-    expert_linear(model.weights.at(expert.down_weight),
+        prefetch_tensor(down_weight);
+    expert_linear(down_weight,
                   expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias),
-                  operators.find_weight(expert.down_weight),
+                  down_operator,
                   up,
                   output,
                   optimization_flags,
@@ -498,8 +483,8 @@ static bool forward_cached_dense_ffn(const CompiledModel& model,
     if (resident != ExpertStatus::NotResident)
         return false;
 
-    const TensorHandle gate = ffn.gate_up_weight == invalid_tensor_handle ? ffn.gate_weight : ffn.gate_up_weight;
-    const TensorHandle gate_bias = ffn.gate_up_weight == invalid_tensor_handle ? ffn.gate_bias : ffn.gate_up_bias;
+    const TensorHandle gate = ffn_gate_weight(ffn);
+    const TensorHandle gate_bias = ffn_gate_bias(ffn);
     ExpertDemandRequest demand;
     demand.key = ffn.cache_key;
     demand.gate_up = borrow_resident_tensor(model.weights.at(gate));
@@ -509,9 +494,10 @@ static bool forward_cached_dense_ffn(const CompiledModel& model,
     demand.residency_group = ffn.residency_group;
     demand.activation_limit = ffn.activation_limit;
     demand.activation = ffn.activation;
-    if (ffn.gate_up_weight == invalid_tensor_handle)
+    const TensorHandle separate_up = ffn_up_weight(ffn);
+    if (separate_up != invalid_tensor_handle)
     {
-        demand.up = borrow_resident_tensor(model.weights.at(ffn.up_weight));
+        demand.up = borrow_resident_tensor(model.weights.at(separate_up));
         demand.up_bias = ffn.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(ffn.up_bias);
     }
     if (!uses_vulkan(model.opt.hybrid_mode)
@@ -590,7 +576,7 @@ Result<void> forward_dense_ffn(const CompiledModel& model,
             }
             if (require_gpu_execution)
                 return Error{ErrorCode::InternalError, gpu_expert_error(model, ffn.residency_group, "DenseFfn", "Vulkan dense FFN has no complete GPU operator")};
-            if (ffn.gate_up_weight == invalid_tensor_handle)
+            if (ffn.gate_up_weight == invalid_tensor_handle && ffn.gate_weight != invalid_tensor_handle)
             {
                 const uint64_t flags = model.opt.optimization_flags;
                 forward_linear(model.weights.at(ffn.gate_weight), input, workspace.gate,
@@ -882,7 +868,7 @@ static void forward_experts(const CompiledModel& model,
     const TensorData* first_gate_up = first_active.lease.gate_up.get();
     if (!first_gate_up && first_expert.gate_up_weight != invalid_tensor_handle)
         first_gate_up = &model.weights.at(first_expert.gate_up_weight);
-    if (first_gate_up && first_gate_up->dtype == DType::MxFp4)
+    if (first_expert.gate_up_weight != invalid_tensor_handle && first_gate_up && first_gate_up->dtype == DType::MxFp4)
     {
         decode_tasks.reserve(active_indices.size());
         for (size_t active_index : active_indices)
@@ -1147,9 +1133,9 @@ static void forward_experts(const CompiledModel& model,
                                        1.0f, 0.0f, intermediate_size);
                     else
                         for (uint32_t column = 0; column < intermediate_size; ++column)
-                            values[column] = activate(values[column], expert.activation,
-                                                      expert.activation_limit,
-                                                      model.opt.optimization_flags)
+                            values[column] = expert_activation(values[column], expert.activation,
+                                                               expert.activation_limit,
+                                                               model.opt.optimization_flags)
                                              * values[intermediate_size + column];
                 }
 
@@ -1204,15 +1190,20 @@ bool support_vulkan_expert(const ExpertPlan& expert,
                            uint64_t optimization_flags,
                            const TensorData* up)
 {
-    if ((expert.activation != ExpertActivation::Silu
-         && expert.activation != ExpertActivation::GptOssSwiGlu
-         && expert.activation != ExpertActivation::DeepSeekSwiGlu)
+    // UpDown experts keep only the ungated projection in their primary handle.
+    const bool up_down = expert.layout == ExpertLayout::UpDown && !up;
+    const uint32_t intermediate_columns = (up || up_down) ? gate_up.shape[0] : gate_up.shape[0] / 2;
+    const bool act_ok = expert.activation == ExpertActivation::Silu
+                        || expert.activation == ExpertActivation::GptOssSwiGlu
+                        || expert.activation == ExpertActivation::DeepSeekSwiGlu
+                        || (expert.activation == ExpertActivation::Relu2 && up_down);
+    if (!act_ok
         || gate_up.shape.size() != 2
         || down.shape.size() != 2
         || gate_up.shape[0] == 0 || gate_up.shape[1] == 0
         || down.shape[0] == 0 || down.shape[1] == 0
         || (up ? up->shape != gate_up.shape || down.shape[1] != gate_up.shape[0]
-               : gate_up.shape[0] % 2 != 0 || down.shape[1] != gate_up.shape[0] / 2))
+               : (!up_down && gate_up.shape[0] % 2 != 0) || down.shape[1] != intermediate_columns))
     {
         return false;
     }
@@ -1220,12 +1211,12 @@ bool support_vulkan_expert(const ExpertPlan& expert,
     {
         if (gate_up.input_column_indices.empty() && down.input_column_indices.empty())
             return true;
-        return has_flag(optimization_flags, OptimizationVulkanQnK);
+        return !up_down && has_flag(optimization_flags, OptimizationVulkanQnK);
     }
     if (!up && gate_up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16)
     {
-        return expert.activation == ExpertActivation::Silu
-               && gate_up.shape[0] / 2 % 128 == 0
+        return (expert.activation == ExpertActivation::Silu || up_down)
+               && intermediate_columns % 128 == 0
                && gate_up.bfloat16_values().size() == gate_up.element_count()
                && down.bfloat16_values().size() == down.element_count();
     }
@@ -1363,10 +1354,11 @@ Result<void> request_experts(const CompiledModel& model,
     for (const ExpertState& active : layer_state.active_experts())
     {
         const ExpertPlan& expert = moe.experts[active.batch.expert_id];
-        if (expert.gate_up_weight == invalid_tensor_handle || expert.cache_key.empty())
+        const TensorHandle primary_weight = ffn_cache_primary_weight(expert);
+        if (primary_weight == invalid_tensor_handle || expert.cache_key.empty())
             continue;
         requests.push_back({
-            &model.weights.at(expert.gate_up_weight),
+            &model.weights.at(primary_weight),
             &model.weights.at(expert.down_weight),
             residency_group,
             expert.cache_key,
@@ -1476,13 +1468,12 @@ try
         if (!use_backend_batch
             || (!layer_state.region && (!layer_state.normalized_device || layer_state.normalized_device->empty()))) return false;
         const ExpertPlan& expert = moe.experts[active.batch.expert_id];
-        const TensorHandle gate_handle = expert.gate_up_weight != invalid_tensor_handle ? expert.gate_up_weight : expert.gate_weight;
+        const TensorHandle gate_handle = ffn_gate_weight(expert);
+        const TensorHandle separate_up = ffn_up_weight(expert);
         if (gate_handle == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle) return false;
         const TensorData& gate_up = model.weights.at(gate_handle);
         const TensorData& down = model.weights.at(expert.down_weight);
-        const TensorData* up = expert.gate_up_weight == invalid_tensor_handle && expert.up_weight != invalid_tensor_handle
-                                   ? &model.weights.at(expert.up_weight)
-                                   : nullptr;
+        const TensorData* up = separate_up == invalid_tensor_handle ? nullptr : &model.weights.at(separate_up);
         return support_vulkan_expert(expert, gate_up, down, model.opt.optimization_flags, up)
                && ((gate_up.dtype == DType::MxFp4 && down.dtype == DType::MxFp4)
                    || (gate_up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16)
@@ -1564,10 +1555,11 @@ try
         {
             ExpertState& active = layer_state.active_experts()[active_index];
             const ExpertPlan& expert = moe.experts[active.batch.expert_id];
-            const TensorHandle gate_handle = expert.gate_up_weight != invalid_tensor_handle ? expert.gate_up_weight : expert.gate_weight;
-            const TensorData* up_weight = expert.gate_up_weight == invalid_tensor_handle && expert.up_weight != invalid_tensor_handle
-                                              ? &model.weights.at(expert.up_weight)
-                                              : nullptr;
+            const TensorHandle gate_handle = ffn_gate_weight(expert);
+            const TensorHandle separate_up = ffn_up_weight(expert);
+            const TensorData* up_weight = separate_up == invalid_tensor_handle
+                                              ? nullptr
+                                              : &model.weights.at(separate_up);
             if (gate_handle == invalid_tensor_handle
                 || expert.down_weight == invalid_tensor_handle
                 || !support_vulkan_expert(expert,
@@ -1774,10 +1766,11 @@ try
                 ExpertState& active = layer_state.active_experts()[active_index];
                 active.device_output.reset();
                 const ExpertPlan& expert = moe.experts[active.batch.expert_id];
-                if (model.expert_cache && expert.gate_up_weight != invalid_tensor_handle
+                const TensorHandle primary_weight = ffn_cache_primary_weight(expert);
+                if (model.expert_cache && primary_weight != invalid_tensor_handle
                     && !expert.cache_key.empty())
                 {
-                    const TensorData& gate_up = model.weights.at(expert.gate_up_weight);
+                    const TensorData& gate_up = model.weights.at(primary_weight);
                     const TensorData& down = model.weights.at(expert.down_weight);
                     const auto wait_start = expert_cache_wait_start(model);
                     const std::array<ExpertCachePairRequest, 1> requests{{{
@@ -1853,7 +1846,10 @@ try
             for (size_t active_index : candidates)
             {
                 const auto& expert = moe.experts[layer_state.active_experts()[active_index].batch.expert_id];
-                requests.push_back({&model.weights.at(expert.gate_up_weight), &model.weights.at(expert.down_weight),
+                const TensorHandle primary_weight = ffn_cache_primary_weight(expert);
+                if (primary_weight == invalid_tensor_handle)
+                    continue;
+                requests.push_back({&model.weights.at(primary_weight), &model.weights.at(expert.down_weight),
                                     residency_group, expert.cache_key,
                                     victim_metadata(model, expert, layer_state.normalized.rows())});
             }
@@ -1874,18 +1870,19 @@ try
         {
             const auto& active = layer_state.active_experts()[active_index];
             const auto& expert = moe.experts[active.batch.expert_id];
-            const TensorHandle gate = expert.gate_up_weight != invalid_tensor_handle ? expert.gate_up_weight : expert.gate_weight;
-            const bool separate = expert.gate_up_weight == invalid_tensor_handle;
+            const TensorHandle primary = ffn_gate_weight(expert);
+            const TensorHandle primary_bias = ffn_gate_bias(expert);
+            const TensorHandle separate_up = ffn_up_weight(expert);
             prestaged_demands.push_back({expert.cache_key,
-                                         active.lease.gate_up ? active.lease.gate_up : borrow_resident_tensor(model.weights.at(gate)),
-                                         (separate ? expert.gate_bias : expert.gate_up_bias) == invalid_tensor_handle
-                                             ? nullptr
-                                             : &model.weights.at(separate ? expert.gate_bias : expert.gate_up_bias),
+                                         active.lease.gate_up ? active.lease.gate_up : borrow_resident_tensor(model.weights.at(primary)),
+                                         primary_bias == invalid_tensor_handle ? nullptr : &model.weights.at(primary_bias),
                                          active.lease.down ? active.lease.down : borrow_resident_tensor(model.weights.at(expert.down_weight)),
                                          expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias),
                                          residency_group, expert.activation_limit, expert.activation,
-                                         separate ? borrow_resident_tensor(model.weights.at(expert.up_weight)) : nullptr,
-                                         expert.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.up_bias)});
+                                         separate_up == invalid_tensor_handle ? nullptr : borrow_resident_tensor(model.weights.at(separate_up)),
+                                         separate_up == invalid_tensor_handle || expert.up_bias == invalid_tensor_handle
+                                             ? nullptr
+                                             : &model.weights.at(expert.up_bias)});
         }
         if (!prestaged_demands.empty())
         {
@@ -1956,8 +1953,8 @@ try
             continue;
         if (std::find(prestaged_indices.begin(), prestaged_indices.end(), active_index) != prestaged_indices.end())
             continue;
-        const TensorData* gate_up = expert.gate_up_weight == invalid_tensor_handle ? nullptr : &model.weights.at(expert.gate_up_weight);
-        if (!model.expert_cache || !gate_up || expert.cache_key.empty())
+        const TensorHandle primary_weight = ffn_cache_primary_weight(expert);
+        if (!model.expert_cache || primary_weight == invalid_tensor_handle || expert.cache_key.empty())
         {
             uncached.push_back(active_index);
             continue;
@@ -1978,7 +1975,7 @@ try
         {
             const ExpertPlan& expert = moe.experts[layer_state.active_experts()[active_index].batch.expert_id];
             requests.push_back({
-                &model.weights.at(expert.gate_up_weight),
+                &model.weights.at(ffn_cache_primary_weight(expert)),
                 &model.weights.at(expert.down_weight),
                 residency_group,
                 expert.cache_key,
@@ -2091,25 +2088,25 @@ try
             ExpertState& active = layer_state.active_experts()[active_index];
             const ExpertPlan& expert = moe.experts[active.batch.expert_id];
             bool supported = false;
-            const TensorHandle gate_handle = expert.gate_up_weight != invalid_tensor_handle ? expert.gate_up_weight : expert.gate_weight;
+            const TensorHandle gate_handle = ffn_gate_weight(expert);
             if (gpu_priority && use_backend_batch && !expert.cache_key.empty()
                 && gate_handle != invalid_tensor_handle && expert.down_weight != invalid_tensor_handle)
             {
                 const auto gate_up = active.lease.gate_up ? active.lease.gate_up : borrow_resident_tensor(model.weights.at(gate_handle));
                 const auto down = active.lease.down ? active.lease.down : borrow_resident_tensor(model.weights.at(expert.down_weight));
-                const auto up = expert.gate_up_weight == invalid_tensor_handle && expert.up_weight != invalid_tensor_handle
-                                    ? borrow_resident_tensor(model.weights.at(expert.up_weight))
-                                    : nullptr;
+                const TensorHandle separate_up = ffn_up_weight(expert);
+                const auto up = separate_up == invalid_tensor_handle
+                                    ? std::shared_ptr<const TensorData>{}
+                                    : borrow_resident_tensor(model.weights.at(separate_up));
                 supported = support_vulkan_expert(expert, *gate_up, *down, model.opt.optimization_flags, up.get());
                 if (supported)
                 {
+                    const TensorHandle bias_handle = ffn_gate_bias(expert);
                     demands.push_back({expert.cache_key, gate_up,
-                                       (up ? expert.gate_bias : expert.gate_up_bias) == invalid_tensor_handle
-                                           ? nullptr
-                                           : &model.weights.at(up ? expert.gate_bias : expert.gate_up_bias),
+                                       bias_handle == invalid_tensor_handle ? nullptr : &model.weights.at(bias_handle),
                                        down, expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias),
                                        residency_group, expert.activation_limit, expert.activation, up,
-                                       expert.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.up_bias)});
+                                       (!up || expert.up_bias == invalid_tensor_handle) ? nullptr : &model.weights.at(expert.up_bias)});
                     demand_indices.push_back(active_index);
                 }
             }
@@ -2268,7 +2265,7 @@ try
         {
             const ExpertPlan& expert = moe.experts[layer_state.active_experts()[active_index].batch.expert_id];
             requests.push_back({
-                &model.weights.at(expert.gate_up_weight),
+                &model.weights.at(ffn_cache_primary_weight(expert)),
                 &model.weights.at(expert.down_weight),
                 residency_group,
                 expert.cache_key,

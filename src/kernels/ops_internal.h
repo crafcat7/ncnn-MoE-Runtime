@@ -46,7 +46,16 @@ inline void require_dense_host_storage(const TensorData& tensor,
 {
     if (!dense_host_storage_available(tensor))
     {
-        throw std::runtime_error(std::string("Vulkan ") + role
+        std::string detail = role;
+        detail += " dtype=" + std::to_string(static_cast<int>(tensor.dtype));
+        for (uint32_t dimension : tensor.shape)
+        {
+            detail += "x" + std::to_string(dimension);
+        }
+        detail += " mapped=" + std::to_string(tensor.mapped_size)
+                  + " f32=" + std::to_string(tensor.float32_data.size())
+                  + " bf16=" + std::to_string(tensor.bfloat16_data.size());
+        throw std::runtime_error(std::string("Vulkan ") + detail
                                  + " execution failed after its host storage was released");
     }
 }

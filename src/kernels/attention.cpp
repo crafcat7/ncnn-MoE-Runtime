@@ -688,21 +688,24 @@ Result<void> append_attention_context(const WeightStore& weights,
                             plan.norm_epsilon,
                             0.0f);
 
-    const uint32_t rope_dimension = plan.rope_head_dimension == 0 ? plan.head_dimension : plan.rope_head_dimension;
-    scratch.rope_cosine.resize(rope_dimension / 2);
-    scratch.rope_sine.resize(rope_dimension / 2);
-    for (size_t token_index = 0; token_index < hidden.rows(); ++token_index)
+    if (!has_flag(plan.flags, AttentionBlockNoRope))
     {
-        const uint64_t position = position_offset + token_index;
-        prepare_rope_coefficients(rope_dimension,
-                                  position,
-                                  plan,
-                                  scratch.rope_cosine.data(),
-                                  scratch.rope_sine.data());
-        for (uint32_t head = 0; head < plan.kv_head_count; ++head)
+        const uint32_t rope_dimension = plan.rope_head_dimension == 0 ? plan.head_dimension : plan.rope_head_dimension;
+        scratch.rope_cosine.resize(rope_dimension / 2);
+        scratch.rope_sine.resize(rope_dimension / 2);
+        for (size_t token_index = 0; token_index < hidden.rows(); ++token_index)
         {
-            float_rope_inplace(key.row(token_index) + head * plan.head_dimension,
-                               scratch.rope_cosine.data(), scratch.rope_sine.data(), rope_dimension);
+            const uint64_t position = position_offset + token_index;
+            prepare_rope_coefficients(rope_dimension,
+                                      position,
+                                      plan,
+                                      scratch.rope_cosine.data(),
+                                      scratch.rope_sine.data());
+            for (uint32_t head = 0; head < plan.kv_head_count; ++head)
+            {
+                float_rope_inplace(key.row(token_index) + head * plan.head_dimension,
+                                   scratch.rope_cosine.data(), scratch.rope_sine.data(), rope_dimension);
+            }
         }
     }
 
@@ -979,60 +982,63 @@ Result<void> forward_attention(const WeightStore& weights,
                             plan.norm_epsilon,
                             0.0f);
 
-    const uint32_t rope_dimension = plan.rope_head_dimension == 0 ? plan.head_dimension : plan.rope_head_dimension;
-    const uint32_t rope_half_dimension = rope_dimension / 2;
-    const size_t rope_rows = hidden.rows();
-    const bool rope_cache_hit = scratch.rope_cache_rows == rope_rows
-                                && scratch.rope_cache_half_dim == rope_half_dimension
-                                && scratch.rope_cache_position == position_offset
-                                && scratch.rope_cache_theta == plan.rope_theta
-                                && scratch.rope_cache_factor == plan.rope_scaling_factor
-                                && scratch.rope_cache_ntk_alpha == plan.rope_ntk_alpha
-                                && scratch.rope_cache_ntk_beta == plan.rope_ntk_beta
-                                && scratch.rope_cache_active == plan.rope_active
-                                && scratch.rope_cache_context == plan.initial_context_length;
-    if (!rope_cache_hit)
+    if (!has_flag(plan.flags, AttentionBlockNoRope))
     {
-        scratch.rope_cosine_cache.resize(rope_rows * rope_half_dimension);
-        scratch.rope_sine_cache.resize(rope_rows * rope_half_dimension);
-        for (size_t token_index = 0; token_index < rope_rows; ++token_index)
+        const uint32_t rope_dimension = plan.rope_head_dimension == 0 ? plan.head_dimension : plan.rope_head_dimension;
+        const uint32_t rope_half_dimension = rope_dimension / 2;
+        const size_t rope_rows = hidden.rows();
+        const bool rope_cache_hit = scratch.rope_cache_rows == rope_rows
+                                    && scratch.rope_cache_half_dim == rope_half_dimension
+                                    && scratch.rope_cache_position == position_offset
+                                    && scratch.rope_cache_theta == plan.rope_theta
+                                    && scratch.rope_cache_factor == plan.rope_scaling_factor
+                                    && scratch.rope_cache_ntk_alpha == plan.rope_ntk_alpha
+                                    && scratch.rope_cache_ntk_beta == plan.rope_ntk_beta
+                                    && scratch.rope_cache_active == plan.rope_active
+                                    && scratch.rope_cache_context == plan.initial_context_length;
+        if (!rope_cache_hit)
         {
-            prepare_rope_coefficients(rope_dimension,
-                                      position_offset + token_index,
-                                      plan,
-                                      scratch.rope_cosine_cache.data() + token_index * rope_half_dimension,
-                                      scratch.rope_sine_cache.data() + token_index * rope_half_dimension);
+            scratch.rope_cosine_cache.resize(rope_rows * rope_half_dimension);
+            scratch.rope_sine_cache.resize(rope_rows * rope_half_dimension);
+            for (size_t token_index = 0; token_index < rope_rows; ++token_index)
+            {
+                prepare_rope_coefficients(rope_dimension,
+                                          position_offset + token_index,
+                                          plan,
+                                          scratch.rope_cosine_cache.data() + token_index * rope_half_dimension,
+                                          scratch.rope_sine_cache.data() + token_index * rope_half_dimension);
+            }
+            scratch.rope_cache_rows = static_cast<uint32_t>(rope_rows);
+            scratch.rope_cache_half_dim = rope_half_dimension;
+            scratch.rope_cache_position = position_offset;
+            scratch.rope_cache_theta = plan.rope_theta;
+            scratch.rope_cache_factor = plan.rope_scaling_factor;
+            scratch.rope_cache_ntk_alpha = plan.rope_ntk_alpha;
+            scratch.rope_cache_ntk_beta = plan.rope_ntk_beta;
+            scratch.rope_cache_active = plan.rope_active;
+            scratch.rope_cache_context = plan.initial_context_length;
         }
-        scratch.rope_cache_rows = static_cast<uint32_t>(rope_rows);
-        scratch.rope_cache_half_dim = rope_half_dimension;
-        scratch.rope_cache_position = position_offset;
-        scratch.rope_cache_theta = plan.rope_theta;
-        scratch.rope_cache_factor = plan.rope_scaling_factor;
-        scratch.rope_cache_ntk_alpha = plan.rope_ntk_alpha;
-        scratch.rope_cache_ntk_beta = plan.rope_ntk_beta;
-        scratch.rope_cache_active = plan.rope_active;
-        scratch.rope_cache_context = plan.initial_context_length;
-    }
-    const int rope_threads = rope_rows > 1
-                                 ? static_cast<int>(std::min<size_t>(rope_rows, static_cast<size_t>(cpu_linear_num_threads())))
-                                 : 1;
+        const int rope_threads = rope_rows > 1
+                                     ? static_cast<int>(std::min<size_t>(rope_rows, static_cast<size_t>(cpu_linear_num_threads())))
+                                     : 1;
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) num_threads(rope_threads) if (rope_threads > 1)
 #endif
-    for (int64_t token_index = 0; token_index < static_cast<int64_t>(rope_rows); ++token_index)
-    {
-        const size_t token = static_cast<size_t>(token_index);
-        const float* cosine = scratch.rope_cosine_cache.data() + token * rope_half_dimension;
-        const float* sine = scratch.rope_sine_cache.data() + token * rope_half_dimension;
-        for (uint32_t head = 0; head < plan.head_count; ++head)
+        for (int64_t token_index = 0; token_index < static_cast<int64_t>(rope_rows); ++token_index)
         {
-            float_rope_inplace(query.row(token) + head * plan.head_dimension,
-                               cosine, sine, rope_dimension);
-        }
-        for (uint32_t head = 0; head < plan.kv_head_count; ++head)
-        {
-            float_rope_inplace(key.row(token) + head * plan.head_dimension,
-                               cosine, sine, rope_dimension);
+            const size_t token = static_cast<size_t>(token_index);
+            const float* cosine = scratch.rope_cosine_cache.data() + token * rope_half_dimension;
+            const float* sine = scratch.rope_sine_cache.data() + token * rope_half_dimension;
+            for (uint32_t head = 0; head < plan.head_count; ++head)
+            {
+                float_rope_inplace(query.row(token) + head * plan.head_dimension,
+                                   cosine, sine, rope_dimension);
+            }
+            for (uint32_t head = 0; head < plan.kv_head_count; ++head)
+            {
+                float_rope_inplace(key.row(token) + head * plan.head_dimension,
+                                   cosine, sine, rope_dimension);
+            }
         }
     }
 

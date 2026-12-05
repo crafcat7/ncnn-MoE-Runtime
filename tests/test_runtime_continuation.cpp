@@ -303,15 +303,15 @@ void test_gated_delta_vulkan_budget_admission()
                     nonzero_output = nonzero_output || std::abs(reference) > 1e-5f;
                     check_near(actual.row(0)[column], reference, 2e-4f + 2e-4f * std::abs(reference));
                 }
-                check(gpu_caches[layer_id].gated_delta_token_count == token + 1);
-                check(static_cast<bool>(gpu_caches[layer_id].gated_delta_device_state) == (layer_id < admitted_layers));
+                check(gpu_caches[layer_id].recurrent_tokens == token + 1);
+                check(static_cast<bool>(gpu_caches[layer_id].recurrent_device_state) == (layer_id < admitted_layers));
                 check((gpu_caches[layer_id].device_allocated_size != 0) == (layer_id < admitted_layers));
             }
         }
         check(nonzero_output);
         const VulkanStatistics after = get_vulkan_statistics(model.vulkan_runtime);
-        check(after.gated_delta_fusions - before.gated_delta_fusions == admitted_layers * token_count);
-        check(after.gated_delta_submissions - before.gated_delta_submissions == admitted_layers * token_count);
+        check(after.recurrent_fusions - before.recurrent_fusions == admitted_layers * token_count);
+        check(after.recurrent_submissions - before.recurrent_submissions == admitted_layers * token_count);
         if (admitted_layers != 0)
             check(after.dispatches > before.dispatches && after.compute_submissions > before.compute_submissions);
         else
@@ -322,22 +322,22 @@ void test_gated_delta_vulkan_budget_admission()
             std::vector<float> convolution;
             std::vector<float> recurrent;
             const VulkanStatistics download_before = get_vulkan_statistics(model.vulkan_runtime);
-            if (!gpu_caches[layer_id].gated_delta_device_state->download(convolution, recurrent))
+            if (!gpu_caches[layer_id].recurrent_device_state->download(convolution, recurrent))
                 throw std::runtime_error(std::string("GDN state download failed (") + test_case.name + "), layer " + std::to_string(layer_id));
             const VulkanStatistics download_after = get_vulkan_statistics(model.vulkan_runtime);
             check(download_after.compute_submissions == download_before.compute_submissions + 1);
             check(download_after.batch_downloads == download_before.batch_downloads + 1);
             check(download_after.dispatches == download_before.dispatches);
-            check(download_after.gated_delta_fusions == download_before.gated_delta_fusions);
-            check(convolution.size() == cpu_caches[layer_id].gated_delta_convolution.size());
-            check(recurrent.size() == cpu_caches[layer_id].gated_delta_recurrent.size());
+            check(download_after.recurrent_fusions == download_before.recurrent_fusions);
+            check(convolution.size() == cpu_caches[layer_id].recurrent_convolution.size());
+            check(recurrent.size() == cpu_caches[layer_id].recurrent_state.size());
             for (size_t index = 0; index < convolution.size(); ++index)
-                check_near(convolution[index], cpu_caches[layer_id].gated_delta_convolution[index], 2e-5f);
+                check_near(convolution[index], cpu_caches[layer_id].recurrent_convolution[index], 2e-5f);
             for (size_t index = 0; index < recurrent.size(); ++index)
-                check_near(recurrent[index], cpu_caches[layer_id].gated_delta_recurrent[index], 2e-5f);
+                check_near(recurrent[index], cpu_caches[layer_id].recurrent_state[index], 2e-5f);
             std::vector<float> repeated_convolution;
             std::vector<float> repeated_recurrent;
-            if (!gpu_caches[layer_id].gated_delta_device_state->download(repeated_convolution, repeated_recurrent))
+            if (!gpu_caches[layer_id].recurrent_device_state->download(repeated_convolution, repeated_recurrent))
                 throw std::runtime_error(std::string("repeated GDN state download failed (") + test_case.name + "), layer " + std::to_string(layer_id));
             check(repeated_convolution == convolution);
             check(repeated_recurrent == recurrent);
@@ -1103,8 +1103,8 @@ void test_quantized_attention_scratch_reuse()
                                                                 reference_cache, delta_reference_scratch, input, expected, flags)));
                     check(static_cast<bool>(forward_gated_delta(weights, operators, plan, ExecutionBackend::Cpu,
                                                                 cache, delta_scratch, reused, actual, flags)));
-                    check(cache.gated_delta_convolution == reference_cache.gated_delta_convolution);
-                    check(cache.gated_delta_recurrent == reference_cache.gated_delta_recurrent);
+                    check(cache.recurrent_convolution == reference_cache.recurrent_convolution);
+                    check(cache.recurrent_state == reference_cache.recurrent_state);
                 }
                 else
                 {
@@ -2023,9 +2023,9 @@ void test_gated_delta_net_continuation()
                     check(actual.columns() == expected.columns());
                     for (size_t index = 0; index < expected.values().size(); ++index)
                         check_near(actual.values()[index], expected.values()[index], 1e-6f);
-                    check(alias_cache.gated_delta_token_count == reference_cache.gated_delta_token_count);
-                    check(alias_cache.gated_delta_convolution == reference_cache.gated_delta_convolution);
-                    check(alias_cache.gated_delta_recurrent == reference_cache.gated_delta_recurrent);
+                    check(alias_cache.recurrent_tokens == reference_cache.recurrent_tokens);
+                    check(alias_cache.recurrent_convolution == reference_cache.recurrent_convolution);
+                    check(alias_cache.recurrent_state == reference_cache.recurrent_state);
                 }
             }
     plan = original_plan;
@@ -2069,8 +2069,8 @@ void test_gated_delta_net_continuation()
         std::copy_n(token_output.row(0), 2, decode_output.row(row));
     }
 
-    check(prefill_cache.gated_delta_token_count == 2);
-    check(decode_cache.gated_delta_token_count == 2);
+    check(prefill_cache.recurrent_tokens == 2);
+    check(decode_cache.recurrent_tokens == 2);
     const float expected_output[2][2] = {
         {0.57723981f, -0.45983201f},
         {-0.41938064f, 1.32041629f},
@@ -2083,12 +2083,12 @@ void test_gated_delta_net_continuation()
             check_near(prefill_output.row(row)[column], expected_output[row][column], 1e-5f);
         }
     }
-    check(prefill_cache.gated_delta_convolution.size() == decode_cache.gated_delta_convolution.size());
-    for (size_t index = 0; index < prefill_cache.gated_delta_convolution.size(); ++index)
-        check_near(decode_cache.gated_delta_convolution[index], prefill_cache.gated_delta_convolution[index], 1e-6f);
-    check(prefill_cache.gated_delta_recurrent.size() == decode_cache.gated_delta_recurrent.size());
-    for (size_t index = 0; index < prefill_cache.gated_delta_recurrent.size(); ++index)
-        check_near(decode_cache.gated_delta_recurrent[index], prefill_cache.gated_delta_recurrent[index], 1e-6f);
+    check(prefill_cache.recurrent_convolution.size() == decode_cache.recurrent_convolution.size());
+    for (size_t index = 0; index < prefill_cache.recurrent_convolution.size(); ++index)
+        check_near(decode_cache.recurrent_convolution[index], prefill_cache.recurrent_convolution[index], 1e-6f);
+    check(prefill_cache.recurrent_state.size() == decode_cache.recurrent_state.size());
+    for (size_t index = 0; index < prefill_cache.recurrent_state.size(); ++index)
+        check_near(decode_cache.recurrent_state[index], prefill_cache.recurrent_state[index], 1e-6f);
     const std::array<float, 4> expected_recurrent = {
         -0.03332394f,
         0.04625921f,
@@ -2096,7 +2096,7 @@ void test_gated_delta_net_continuation()
         0.03136346f,
     };
     for (size_t index = 0; index < expected_recurrent.size(); ++index)
-        check_near(prefill_cache.gated_delta_recurrent[index], expected_recurrent[index], 1e-5f);
+        check_near(prefill_cache.recurrent_state[index], expected_recurrent[index], 1e-5f);
 
     const CompiledOperatorHandle fused_delta_handle = operators.allocate();
 #if NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
@@ -2135,24 +2135,24 @@ void test_gated_delta_net_continuation()
                        1e-5f);
         }
     }
-    check(fused_cache.gated_delta_convolution.size()
-          == prefill_cache.gated_delta_convolution.size());
+    check(fused_cache.recurrent_convolution.size()
+          == prefill_cache.recurrent_convolution.size());
     for (size_t index = 0;
-         index < fused_cache.gated_delta_convolution.size();
+         index < fused_cache.recurrent_convolution.size();
          ++index)
     {
-        check_near(fused_cache.gated_delta_convolution[index],
-                   prefill_cache.gated_delta_convolution[index],
+        check_near(fused_cache.recurrent_convolution[index],
+                   prefill_cache.recurrent_convolution[index],
                    1e-5f);
     }
-    check(fused_cache.gated_delta_recurrent.size()
-          == prefill_cache.gated_delta_recurrent.size());
+    check(fused_cache.recurrent_state.size()
+          == prefill_cache.recurrent_state.size());
     for (size_t index = 0;
-         index < fused_cache.gated_delta_recurrent.size();
+         index < fused_cache.recurrent_state.size();
          ++index)
     {
-        check_near(fused_cache.gated_delta_recurrent[index],
-                   prefill_cache.gated_delta_recurrent[index],
+        check_near(fused_cache.recurrent_state[index],
+                   prefill_cache.recurrent_state[index],
                    1e-5f);
     }
 
@@ -2191,14 +2191,14 @@ void test_gated_delta_net_continuation()
     auto committed = finish_state_cache_transaction(committed_cache,
                                                     1);
     check(static_cast<bool>(committed));
-    check(committed_cache.front().gated_delta_token_count == 1);
-    check(committed_cache.front().gated_delta_convolution
-          == first_row_cache.gated_delta_convolution);
-    check(committed_cache.front().gated_delta_recurrent
-          == first_row_cache.gated_delta_recurrent);
+    check(committed_cache.front().recurrent_tokens == 1);
+    check(committed_cache.front().recurrent_convolution
+          == first_row_cache.recurrent_convolution);
+    check(committed_cache.front().recurrent_state
+          == first_row_cache.recurrent_state);
     check(static_cast<bool>(!committed_cache.front().transaction.active));
     check(static_cast<bool>(committed_cache.front().transaction.rows.empty()));
-    check(static_cast<bool>(committed_cache.front().transaction.initial.gated_delta_recurrent.empty()));
+    check(static_cast<bool>(committed_cache.front().transaction.initial.recurrent_state.empty()));
 
     std::array<LayerCache, 1> rolled_back_cache;
     check(static_cast<bool>(begin_state_cache_transaction(rolled_back_cache, 2)));
@@ -2216,9 +2216,9 @@ void test_gated_delta_net_continuation()
     auto rolled_back = finish_state_cache_transaction(rolled_back_cache,
                                                       0);
     check(static_cast<bool>(rolled_back));
-    check(rolled_back_cache.front().gated_delta_token_count == 0);
-    check(rolled_back_cache.front().gated_delta_convolution.empty());
-    check(rolled_back_cache.front().gated_delta_recurrent.empty());
+    check(rolled_back_cache.front().recurrent_tokens == 0);
+    check(rolled_back_cache.front().recurrent_convolution.empty());
+    check(rolled_back_cache.front().recurrent_state.empty());
     check(static_cast<bool>(!rolled_back_cache.front().transaction.active));
     check(static_cast<bool>(rolled_back_cache.front().transaction.rows.empty()));
 
@@ -2330,13 +2330,13 @@ void test_gated_delta_net_continuation()
             batch.row(0)[i] = static_cast<float>(static_cast<int>((i * 13) % 37) - 18) / 64.0f;
 
         const auto check_cache = [&](const LayerCache& actual, const LayerCache& expected) {
-            check(actual.gated_delta_token_count == expected.gated_delta_token_count);
-            check(actual.gated_delta_convolution.size() == expected.gated_delta_convolution.size());
-            check(actual.gated_delta_recurrent.size() == expected.gated_delta_recurrent.size());
-            for (size_t i = 0; i < actual.gated_delta_convolution.size(); ++i)
-                check_near(actual.gated_delta_convolution[i], expected.gated_delta_convolution[i], 1e-5f);
-            for (size_t i = 0; i < actual.gated_delta_recurrent.size(); ++i)
-                check_near(actual.gated_delta_recurrent[i], expected.gated_delta_recurrent[i], 1e-5f);
+            check(actual.recurrent_tokens == expected.recurrent_tokens);
+            check(actual.recurrent_convolution.size() == expected.recurrent_convolution.size());
+            check(actual.recurrent_state.size() == expected.recurrent_state.size());
+            for (size_t i = 0; i < actual.recurrent_convolution.size(); ++i)
+                check_near(actual.recurrent_convolution[i], expected.recurrent_convolution[i], 1e-5f);
+            for (size_t i = 0; i < actual.recurrent_state.size(); ++i)
+                check_near(actual.recurrent_state[i], expected.recurrent_state[i], 1e-5f);
         };
         for (uint32_t flags : {uint32_t{0}, uint32_t{AttentionBlockSigmoidGate | AttentionBlockExternalResidual}})
         {

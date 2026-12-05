@@ -10,14 +10,27 @@
 namespace ncnn {
 namespace moe {
 
+// Must stay in sync with prepare_ffn_operators()/ffn_kernel_ready(): the fused
+// gated-down BF16 shader implements the Silu/DeepSeek/GELU-tanh epilogues, while
+// the ungated UpDown layout is only implemented for Relu2.
+static bool ffn_layout_activation_supported(ExpertLayout layout, ExpertActivation activation) noexcept
+{
+    if (layout == ExpertLayout::UpDown)
+        return activation == ExpertActivation::Relu2;
+    return activation == ExpertActivation::Silu || activation == ExpertActivation::DeepSeekSwiGlu
+           || activation == ExpertActivation::GeluTanh;
+}
+
 bool support_vulkan_ffn(const CompiledOperatorTable& operators, const ExpertPlan& ffn) noexcept
 {
     const CompiledOperator& fused = operators.at(ffn.vulkan_operator);
-    if (fused.qnk_expert)
+    if (ffn.layout != ExpertLayout::UpDown && fused.qnk_expert)
         return true;
-    if (fused.bfloat16 && operators.at_weight(ffn.down_weight).bfloat16)
+    if (fused.bfloat16 && operators.at_weight(ffn.down_weight).bfloat16
+        && ffn_layout_activation_supported(ffn.layout, ffn.activation))
         return true;
-    return fused.float8 && operators.at_weight(ffn.up_weight).float8
+    return ffn.layout != ExpertLayout::UpDown
+           && fused.float8 && operators.at_weight(ffn.up_weight).float8
            && operators.at_weight(ffn.down_weight).float8
            && (ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu);
 }
@@ -25,11 +38,15 @@ bool support_vulkan_ffn(const CompiledOperatorTable& operators, const ExpertPlan
 bool support_vulkan_shared_experts(const CompiledOperatorTable& operators,
                                    const MoeBlockPlan& moe) noexcept
 {
-    if (moe.fused_shared_input_bfloat16_operator != invalid_compiled_operator_handle
-        && operators.at(moe.fused_shared_input_bfloat16_operator).bfloat16)
-        return static_cast<bool>(operators.at_weight(moe.shared_expert.down_weight).bfloat16);
-
     const ExpertPlan& shared = moe.shared_expert;
+    if (moe.fused_shared_input_bfloat16_operator != invalid_compiled_operator_handle
+        && operators.at(moe.fused_shared_input_bfloat16_operator).bfloat16
+        && ffn_layout_activation_supported(shared.layout, shared.activation))
+        return static_cast<bool>(operators.at_weight(shared.down_weight).bfloat16);
+
+    if (shared.layout == ExpertLayout::UpDown || shared.activation == ExpertActivation::Relu2)
+        return false;
+
     const auto& qnk = operators.at(shared.vulkan_operator).qnk_expert;
     if (qnk)
         return moe.shared_expert_gate_weight == invalid_tensor_handle || qnk->has_router_gate();
@@ -68,7 +85,8 @@ SharedFfn_vulkan::~SharedFfn_vulkan() = default;
 
 std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& model, const MoeBlockPlan& moe)
 {
-    if (!uses_vulkan(model.opt.hybrid_mode) || !moe.has_shared_expert)
+    if (!uses_vulkan(model.opt.hybrid_mode) || !moe.has_shared_expert
+        || !support_vulkan_shared_experts(model.operators, moe))
         return {};
 
     auto result = std::shared_ptr<SharedFfn_vulkan>(new SharedFfn_vulkan);
@@ -78,13 +96,33 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
     prepared.activation_limit = expert.activation_limit;
     prepared.router_gate = moe.shared_expert_gate_weight != invalid_tensor_handle;
 
-    const auto& native = model.operators.at(expert.vulkan_operator).qnk_expert;
+    const auto& native = expert.layout == ExpertLayout::UpDown
+                             ? std::shared_ptr<QnkExpert_vulkan>{}
+                             : model.operators.at(expert.vulkan_operator).qnk_expert;
     if (native && (!prepared.router_gate || native->has_router_gate()))
     {
         prepared.qnk = native;
         prepared.context = native->context();
         prepared.input_columns = native->input_columns();
         prepared.output_columns = native->output_columns();
+    }
+    else if (expert.layout == ExpertLayout::UpDown)
+    {
+        const auto& bf16_up = model.operators.at(moe.fused_shared_input_bfloat16_operator).bfloat16;
+        const auto& bf16_down = model.operators.at_weight(expert.down_weight).bfloat16;
+        if (expert.activation == ExpertActivation::Relu2
+            && bf16_up && bf16_down && bf16_up->context() == bf16_down->context()
+            && bf16_down->input_columns() != 0 && bf16_down->input_columns() % 128 == 0
+            && static_cast<uint64_t>(bf16_up->output_columns())
+                   == static_cast<uint64_t>(bf16_down->input_columns()) + (prepared.router_gate ? 1u : 0u))
+        {
+            prepared.bfloat16 = bf16_up;
+            prepared.bfloat16_down = bf16_down;
+            prepared.context = bf16_up->context();
+            prepared.input_columns = bf16_up->input_columns();
+            prepared.output_columns = bf16_down->output_columns();
+            prepared.intermediate_columns = bf16_down->input_columns();
+        }
     }
     else
     {
@@ -132,7 +170,8 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
 
 std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& model, const ExpertPlan& ffn)
 {
-    if (!uses_vulkan(model.opt.hybrid_mode) || ffn.use_gpu_cache)
+    if (!uses_vulkan(model.opt.hybrid_mode) || ffn.use_gpu_cache
+        || !support_vulkan_ffn(model.operators, ffn))
         return {};
 
     auto result = std::shared_ptr<SharedFfn_vulkan>(new SharedFfn_vulkan);
@@ -140,7 +179,9 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
     prepared.activation = ffn.activation;
     prepared.activation_limit = ffn.activation_limit;
 
-    const auto& native = model.operators.at(ffn.vulkan_operator).qnk_expert;
+    const auto& native = ffn.layout == ExpertLayout::UpDown
+                             ? std::shared_ptr<QnkExpert_vulkan>{}
+                             : model.operators.at(ffn.vulkan_operator).qnk_expert;
     if (native && native->context())
     {
         prepared.qnk = native;
@@ -152,10 +193,12 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
     {
         const auto& bf16_gate = model.operators.at(ffn.vulkan_operator).bfloat16;
         const auto& bf16_down = model.operators.at_weight(ffn.down_weight).bfloat16;
-        if ((ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu)
+        const uint64_t down_columns = bf16_down ? bf16_down->input_columns() : 0;
+        const uint64_t expected_cols = ffn.layout == ExpertLayout::UpDown ? down_columns : down_columns * 2;
+        if (ffn_layout_activation_supported(ffn.layout, ffn.activation)
             && bf16_gate && bf16_down && bf16_gate->context() == bf16_down->context()
             && bf16_down->input_columns() != 0 && bf16_down->input_columns() % 128 == 0
-            && static_cast<uint64_t>(bf16_gate->output_columns()) == static_cast<uint64_t>(bf16_down->input_columns()) * 2)
+            && static_cast<uint64_t>(bf16_gate->output_columns()) == expected_cols)
         {
             prepared.bfloat16 = bf16_gate;
             prepared.bfloat16_down = bf16_down;

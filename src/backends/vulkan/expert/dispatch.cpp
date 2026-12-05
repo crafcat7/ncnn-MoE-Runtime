@@ -78,10 +78,13 @@ bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
             return false;
     }
 
+    const uint32_t first_intermediate_columns = first_expert.activation == ExpertActivation::Relu2
+                                                    ? first_gate.output_columns
+                                                    : first_gate.output_columns / 2;
     bool use_indexed = has_flag(optimization_flags, OptimizationVulkanIndexedExperts)
                        && selected.size() >= 4
                        && selected.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())
-                       && input_columns != 0 && first_gate.output_columns / 2 != 0 && output_columns != 0
+                       && input_columns != 0 && first_intermediate_columns != 0 && output_columns != 0
                        && first_gate.indexed_storage && first_down.indexed_storage
                        && !first_gate.storage.empty() && !first_down.storage.empty();
 
@@ -439,7 +442,7 @@ bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
             && !record_mapped_upload(slot.expert_row_offsets, expert_row_offsets_gpu, cmd, first_gate.option))
             return false;
 
-        intermediate_gpu.create(static_cast<int>(first_gate.output_columns / 2),
+        intermediate_gpu.create(static_cast<int>(first_intermediate_columns),
                                 static_cast<int>(total_rows),
                                 sizeof(float), first_gate.vulkan_context->blob_allocator());
         if (intermediate_gpu.empty())
@@ -461,7 +464,9 @@ bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
         constants[10].u32 = first_gate.indexed_bias_word_offset;
         constants[12].u32 = first_down.indexed_scales_word_offset;
         constants[13].u32 = first_down.indexed_bias_word_offset;
-        constants[15].u32 = first_expert.activation == ExpertActivation::GptOssSwiGlu ? 0u : 1u;
+        constants[15].u32 = first_expert.activation == ExpertActivation::GptOssSwiGlu ? 0u
+                            : first_expert.activation == ExpertActivation::Relu2      ? 2u
+                                                                                      : 1u;
         constants[16].f = first_expert.activation_limit;
 
         for (size_t chunk_begin = 0; chunk_begin < selected.size(); chunk_begin += indexed_max_experts)
@@ -493,7 +498,7 @@ bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
             constants[19].u32 = static_cast<uint32_t>(chunk_begin);
 
             ncnn::VkMat gate_dispatch;
-            gate_dispatch.w = static_cast<int>(static_cast<uint64_t>(first_gate.output_columns / 2)
+            gate_dispatch.w = static_cast<int>(static_cast<uint64_t>(first_intermediate_columns)
                                                * indexed_pipeline->local_size_x());
             gate_dispatch.h = static_cast<int>(chunk_tile_mode != 0 ? (chunk_max_rows + 1) / 2 : chunk_rows);
             gate_dispatch.c = static_cast<int>(chunk_tile_mode != 0 ? chunk_count : 1);
@@ -531,7 +536,9 @@ bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
             const ExpertRequest& request = requests[selection.request_index];
             const auto& expert = *selection.entry->operation->d;
             const auto& gate = *expert.gate_up->d;
-            const uint32_t intermediate_columns = gate.output_columns / 2;
+            const uint32_t intermediate_columns = expert.activation == ExpertActivation::Relu2
+                                                      ? gate.output_columns
+                                                      : gate.output_columns / 2;
 
             ncnn::VkMat input_view = aligned_row_view(input_gpu, shared_single_row ? 0 : row_offset,
                                                       request.rows(), cmd, first_gate.option,

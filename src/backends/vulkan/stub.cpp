@@ -13,6 +13,7 @@
 #include "backends/vulkan/layer/hyperconnection_vulkan.h"
 #include "backends/vulkan/layer/latentattention_vulkan.h"
 #include "backends/vulkan/layer/layernorm_vulkan.h"
+#include "backends/vulkan/layer/mamba2_vulkan.h"
 #include "backends/vulkan/layer/moecombine_vulkan.h"
 #include "backends/vulkan/layer/qsaattention_vulkan.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
@@ -1112,70 +1113,70 @@ uint64_t QsaAttention_vulkan::initial_state_bytes() const noexcept
     return 0;
 }
 
-class GatedDeltaState_vulkan::Implementation
+class RecurrentState_vulkan::Implementation
 {
 };
 
-GatedDeltaState_vulkan::GatedDeltaState_vulkan()
+RecurrentState_vulkan::RecurrentState_vulkan()
     : d(new Implementation)
 {
 }
 
-GatedDeltaState_vulkan::~GatedDeltaState_vulkan() = default;
+RecurrentState_vulkan::~RecurrentState_vulkan() = default;
 
-std::shared_ptr<GatedDeltaState_vulkan> GatedDeltaState_vulkan::create(const std::shared_ptr<VulkanContext>&,
-                                                                       uint32_t, uint32_t, uint32_t,
-                                                                       uint32_t, uint32_t, const ncnn::Option&)
+std::shared_ptr<RecurrentState_vulkan> RecurrentState_vulkan::create(const std::shared_ptr<VulkanContext>&,
+                                                                     uint32_t, uint32_t, uint32_t,
+                                                                     uint32_t, uint32_t, const ncnn::Option&)
 {
     return {};
 }
 
-bool GatedDeltaState_vulkan::begin_transaction(size_t) noexcept
+bool RecurrentState_vulkan::begin_transaction(size_t) noexcept
 {
     return false;
 }
 
-bool GatedDeltaState_vulkan::prepare_transaction_finish(size_t, size_t) noexcept
+bool RecurrentState_vulkan::prepare_transaction_finish(size_t, size_t) noexcept
 {
     return false;
 }
 
-void GatedDeltaState_vulkan::complete_transaction() noexcept
+void RecurrentState_vulkan::complete_transaction() noexcept
 {
 }
 
-bool GatedDeltaState_vulkan::prepare_cpu_state(const std::vector<float>&, const std::vector<float>&)
-{
-    return false;
-}
-
-bool GatedDeltaState_vulkan::download(std::vector<float>&, std::vector<float>&) const
+bool RecurrentState_vulkan::prepare_cpu_state(const std::vector<float>&, const std::vector<float>&)
 {
     return false;
 }
 
-uint64_t GatedDeltaState_vulkan::allocated_bytes() const noexcept
+bool RecurrentState_vulkan::download(std::vector<float>&, std::vector<float>&) const
+{
+    return false;
+}
+
+uint64_t RecurrentState_vulkan::allocated_bytes() const noexcept
 {
     return 0;
 }
 
-class GatedDeltaWork_vulkan::Implementation
+class RecurrentWork_vulkan::Implementation
 {
 };
 
-GatedDeltaWork_vulkan::GatedDeltaWork_vulkan()
+RecurrentWork_vulkan::RecurrentWork_vulkan()
     : d(new Implementation)
 {
 }
 
-GatedDeltaWork_vulkan::~GatedDeltaWork_vulkan() = default;
+RecurrentWork_vulkan::~RecurrentWork_vulkan() = default;
 
-bool GatedDeltaWork_vulkan::commit() noexcept
+bool RecurrentWork_vulkan::commit() noexcept
 {
     return false;
 }
 
-void GatedDeltaWork_vulkan::mark_submit_failed() noexcept
+void RecurrentWork_vulkan::mark_submit_failed() noexcept
 {
 }
 
@@ -1233,6 +1234,46 @@ GatedDeltaBatchResult_vulkan GatedDeltaNet_vulkan::forward_batch(std::span<const
 }
 
 std::vector<uint64_t> GatedDeltaNet_vulkan::scratch_elements(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)
+{
+    return {};
+}
+
+class Mamba2_vulkan::Implementation
+{
+};
+
+Mamba2_vulkan::Mamba2_vulkan()
+    : d(new Implementation)
+{
+}
+
+Mamba2_vulkan::~Mamba2_vulkan() = default;
+
+std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloat16Linear_vulkan>&,
+                                                     const std::shared_ptr<Bfloat16Linear_vulkan>&,
+                                                     const std::shared_ptr<Linear>&,
+                                                     const std::shared_ptr<Linear>&,
+                                                     const TensorData&, const TensorData*,
+                                                     const TensorData&, const TensorData&,
+                                                     const TensorData&, const TensorData&,
+                                                     uint32_t, uint32_t, uint32_t, uint32_t,
+                                                     uint32_t, float, float, float,
+                                                     uint32_t, const VulkanRuntimePtr&, uint64_t)
+{
+    return {};
+}
+
+bool Mamba2_vulkan::forward(const ActivationBuffer&, LayerCache&, ActivationBuffer&, bool) const
+{
+    return false;
+}
+
+bool Mamba2_vulkan::has_input_rms_norm() const noexcept
+{
+    return false;
+}
+
+std::vector<uint64_t> Mamba2_vulkan::scratch_elements(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)
 {
     return {};
 }

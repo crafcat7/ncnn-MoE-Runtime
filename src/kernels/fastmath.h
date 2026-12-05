@@ -52,14 +52,31 @@ inline float float_approximate_exp(float value) noexcept
     return (polynomial * scale_high) * scale_low;
 }
 
+// Logistic sigmoid sharing the scalar exp kernel.  The negative branch avoids
+// overflow for large magnitudes.
+inline float float_sigmoid(float value) noexcept
+{
+    if (value >= 0.0f)
+        return 1.0f / (1.0f + float_approximate_exp(-value));
+    const float exponential = float_approximate_exp(value);
+    return exponential / (1.0f + exponential);
+}
+
 // Degree-7 approximation over one range-reduced log2 interval.
 inline float float_silu(float value, float sigmoid_scale = 1.0f) noexcept
 {
-    const float scaled_value = sigmoid_scale * value;
-    if (scaled_value >= 0.0f)
-        return value / (1.0f + float_approximate_exp(-scaled_value));
-    const float exponential = float_approximate_exp(scaled_value);
-    return value * exponential / (1.0f + exponential);
+    return value * float_sigmoid(sigmoid_scale * value);
+}
+
+// Softplus with the standard linear/exponential tail cutoffs used by the
+// selective-scan kernels.
+inline float float_softplus(float value) noexcept
+{
+    if (value > 20.0f)
+        return value;
+    if (value < -20.0f)
+        return float_approximate_exp(value);
+    return std::log1p(float_approximate_exp(value));
 }
 
 } // namespace moe

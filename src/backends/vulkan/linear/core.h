@@ -58,6 +58,7 @@ public:
 private:
     friend class CommandGraph_vulkan;
     friend class Attention_vulkan;
+    friend class Mamba2_vulkan;
     friend class Router_vulkan;
     friend class LatentAttention_vulkan;
     friend class LayerHead_vulkan;

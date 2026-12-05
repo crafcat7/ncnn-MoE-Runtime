@@ -82,6 +82,7 @@ class AttentionCache_vulkan;
 #define NCNN_MOE_VULKAN_ATTN_OUTPUT_GATE_BIT 2
 #define NCNN_MOE_VULKAN_ATTN_VALUE_NORM_BIT  3
 #define NCNN_MOE_VULKAN_ATTN_POST_NORM_BIT   4
+#define NCNN_MOE_VULKAN_ATTN_NO_ROPE_BIT     5
 
 enum AttentionFlag : uint32_t
 {
@@ -91,7 +92,8 @@ enum AttentionFlag : uint32_t
     // Weight-less per-KV-head RMS normalization of the value projection output.
     AttentionValueNorm = UINT32_C(1) << NCNN_MOE_VULKAN_ATTN_VALUE_NORM_BIT,
     // Learned RMS normalization of the attention output before the residual add.
-    AttentionPostNorm = UINT32_C(1) << NCNN_MOE_VULKAN_ATTN_POST_NORM_BIT
+    AttentionPostNorm = UINT32_C(1) << NCNN_MOE_VULKAN_ATTN_POST_NORM_BIT,
+    AttentionNoRope = UINT32_C(1) << NCNN_MOE_VULKAN_ATTN_NO_ROPE_BIT
 };
 
 struct AttentionConfig_vulkan

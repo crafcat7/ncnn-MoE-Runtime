@@ -85,22 +85,6 @@ std::vector<uint64_t> GatedDeltaNet_vulkan::scratch_elements(uint32_t head_count
     return {fused_elements, recurrent_elements, fused_elements};
 }
 
-// Records one dispatch; group counts are in workgroup units, with token count in y.
-static void record_dispatch(ncnn::VkCompute& cmd,
-                            const std::shared_ptr<ncnn::Pipeline>& pipeline,
-                            const std::vector<ncnn::VkMat>& bindings,
-                            std::vector<unsigned char> readonly,
-                            const std::vector<ncnn::vk_constant_type>& constants,
-                            uint32_t groups,
-                            uint32_t rows = 1)
-{
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(static_cast<uint32_t>(pipeline->local_size_x()) * groups);
-    dispatcher.h = static_cast<int>(rows);
-    dispatcher.c = 1;
-    cmd.record_pipeline_readonly(pipeline.get(), bindings, readonly, constants, dispatcher);
-}
-
 static bool create_state_storage(ncnn::VkMat& destination,
                                  uint64_t elements,
                                  ncnn::VkAllocator* allocator)
@@ -124,7 +108,7 @@ static uint64_t vkmat_allocated_bytes(const ncnn::VkMat& value) noexcept
     return value.empty() ? 0 : static_cast<uint64_t>(value.buffer_capacity());
 }
 
-class GatedDeltaState_vulkan::Implementation
+class RecurrentState_vulkan::Implementation
 {
 public:
     std::shared_ptr<VulkanContext> vulkan_context;
@@ -289,11 +273,11 @@ public:
     };
 };
 
-class GatedDeltaWork_vulkan::Implementation
+class RecurrentWork_vulkan::Implementation
 {
 public:
     LayerCache* cache = nullptr;
-    std::shared_ptr<GatedDeltaState_vulkan> state;
+    std::shared_ptr<RecurrentState_vulkan> state;
     ncnn::VkMat input;
     ncnn::VkMat fused;
     // Destination of the token-parallel convolution, which cannot run in place.
@@ -302,6 +286,7 @@ public:
     ncnn::VkMat recurrent_output;
     ncnn::VkMat rec_bf16;
     ncnn::VkMat projected;
+    std::vector<ncnn::VkMat> extra_workspace;
     size_t rows = 0;
     uint32_t dispatches = 0;
     uint32_t int4_ops = 0;
@@ -324,19 +309,19 @@ public:
             implementation.transaction_row_pending = false;
             implementation.transaction_row_submitted = false;
         }
-        if (created_state && cache && cache->gated_delta_device_state == state)
-            cache->gated_delta_device_state.reset();
+        if (created_state && cache && cache->recurrent_device_state == state)
+            cache->recurrent_device_state.reset();
     }
 };
 
-GatedDeltaWork_vulkan::GatedDeltaWork_vulkan()
+RecurrentWork_vulkan::RecurrentWork_vulkan()
     : d(new Implementation)
 {
 }
 
-GatedDeltaWork_vulkan::~GatedDeltaWork_vulkan() = default;
+RecurrentWork_vulkan::~RecurrentWork_vulkan() = default;
 
-void GatedDeltaWork_vulkan::mark_submit_failed() noexcept
+void RecurrentWork_vulkan::mark_submit_failed() noexcept
 {
     if (!d->state || d->completed)
         return;
@@ -356,10 +341,10 @@ void GatedDeltaWork_vulkan::mark_submit_failed() noexcept
     }
 }
 
-bool GatedDeltaWork_vulkan::commit() noexcept
+bool RecurrentWork_vulkan::commit() noexcept
 {
     if (!d->recorded || d->failed || d->completed || !d->cache
-        || d->cache->gated_delta_device_state != d->state)
+        || d->cache->recurrent_device_state != d->state)
     {
         return false;
     }
@@ -385,19 +370,19 @@ bool GatedDeltaWork_vulkan::commit() noexcept
     state.zero_convolution = ncnn::VkMat();
     state.zero_recurrent = ncnn::VkMat();
 
-    d->cache->gated_delta_convolution.clear();
-    d->cache->gated_delta_recurrent.clear();
+    d->cache->recurrent_convolution.clear();
+    d->cache->recurrent_state.clear();
     for (size_t row = 0; row < d->rows; ++row)
-        record_gated_delta_cache_transaction_row(*d->cache);
-    d->cache->gated_delta_token_count += d->rows;
+        record_recurrent_cache_row(*d->cache);
+    d->cache->recurrent_tokens += d->rows;
     d->cache->device_allocated_size -= std::min(d->cache->device_allocated_size, d->previous_state_allocated_size);
     d->cache->device_allocated_size += d->state->allocated_bytes();
 
     VulkanRuntimeState& runtime = state.vulkan_context->runtime_state();
     runtime.dispatches += d->dispatches;
     runtime.int4_dispatches += d->int4_ops;
-    ++runtime.gated_delta_fusions;
-    ++runtime.gated_delta_submissions;
+    ++runtime.recurrent_fusions;
+    ++runtime.recurrent_submissions;
     d->completed = true;
     return true;
 }
@@ -447,12 +432,12 @@ public:
     float lower_bound = 0.0f;
 };
 
-GatedDeltaState_vulkan::GatedDeltaState_vulkan()
+RecurrentState_vulkan::RecurrentState_vulkan()
     : d(new Implementation)
 {
 }
 
-GatedDeltaState_vulkan::~GatedDeltaState_vulkan() = default;
+RecurrentState_vulkan::~RecurrentState_vulkan() = default;
 
 GatedDeltaNet_vulkan::GatedDeltaNet_vulkan()
     : d(new Implementation)
@@ -461,14 +446,14 @@ GatedDeltaNet_vulkan::GatedDeltaNet_vulkan()
 
 GatedDeltaNet_vulkan::~GatedDeltaNet_vulkan() = default;
 
-std::shared_ptr<GatedDeltaState_vulkan>
-GatedDeltaState_vulkan::create(const std::shared_ptr<VulkanContext>& context,
-                               uint32_t convolution_size,
-                               uint32_t kernel_size,
-                               uint32_t head_count,
-                               uint32_t head_dimension,
-                               uint32_t value_head_dimension,
-                               const ncnn::Option& opt)
+std::shared_ptr<RecurrentState_vulkan>
+RecurrentState_vulkan::create(const std::shared_ptr<VulkanContext>& context,
+                              uint32_t convolution_size,
+                              uint32_t kernel_size,
+                              uint32_t head_count,
+                              uint32_t head_dimension,
+                              uint32_t value_head_dimension,
+                              const ncnn::Option& opt)
 {
     const uint64_t head_elements = static_cast<uint64_t>(head_dimension) * value_head_dimension;
     const uint64_t convolution_elements = static_cast<uint64_t>(convolution_size) * kernel_size;
@@ -480,7 +465,7 @@ GatedDeltaState_vulkan::create(const std::shared_ptr<VulkanContext>& context,
         return {};
     }
 
-    std::shared_ptr<GatedDeltaState_vulkan> result(new GatedDeltaState_vulkan);
+    std::shared_ptr<RecurrentState_vulkan> result(new RecurrentState_vulkan);
     Implementation& implementation = *result->d;
     implementation.vulkan_context = context;
     implementation.opt = opt;
@@ -501,7 +486,7 @@ GatedDeltaState_vulkan::create(const std::shared_ptr<VulkanContext>& context,
     return result;
 }
 
-bool GatedDeltaState_vulkan::begin_transaction(size_t expected_rows) noexcept
+bool RecurrentState_vulkan::begin_transaction(size_t expected_rows) noexcept
 {
     Implementation& implementation = *d;
     if (implementation.state_unknown || implementation.transaction_active)
@@ -568,8 +553,8 @@ bool GatedDeltaState_vulkan::begin_transaction(size_t expected_rows) noexcept
     return true;
 }
 
-bool GatedDeltaState_vulkan::prepare_cpu_state(const std::vector<float>& convolution,
-                                               const std::vector<float>& recurrent)
+bool RecurrentState_vulkan::prepare_cpu_state(const std::vector<float>& convolution,
+                                              const std::vector<float>& recurrent)
 {
     Implementation& implementation = *d;
     const uint64_t expected_convolution = static_cast<uint64_t>(implementation.convolution_size)
@@ -599,7 +584,7 @@ bool GatedDeltaState_vulkan::prepare_cpu_state(const std::vector<float>& convolu
         return false;
     }
 
-    // Transpose CPU [tap][channel] layout into device [channel][tap] layout.
+    // Transpose host [tap][channel] convolution state into [channel][tap].
     float* destination = static_cast<float*>(implementation.cpu_convolution.mapped_ptr());
     const uint32_t convolution_columns = implementation.convolution_size;
     const uint32_t kernel_size = implementation.kernel_size;
@@ -615,8 +600,8 @@ bool GatedDeltaState_vulkan::prepare_cpu_state(const std::vector<float>& convolu
     return true;
 }
 
-bool GatedDeltaState_vulkan::prepare_transaction_finish(size_t committed_rows,
-                                                        size_t recorded_rows) noexcept
+bool RecurrentState_vulkan::prepare_transaction_finish(size_t committed_rows,
+                                                       size_t recorded_rows) noexcept
 {
     Implementation& implementation = *d;
     if (!implementation.transaction_active
@@ -649,7 +634,7 @@ bool GatedDeltaState_vulkan::prepare_transaction_finish(size_t committed_rows,
     return restored;
 }
 
-void GatedDeltaState_vulkan::complete_transaction() noexcept
+void RecurrentState_vulkan::complete_transaction() noexcept
 {
     Implementation& implementation = *d;
     implementation.transaction_active = false;
@@ -667,8 +652,8 @@ void GatedDeltaState_vulkan::complete_transaction() noexcept
     implementation.recurrent_snapshots.clear();
 }
 
-bool GatedDeltaState_vulkan::download(std::vector<float>& convolution,
-                                      std::vector<float>& recurrent) const
+bool RecurrentState_vulkan::download(std::vector<float>& convolution,
+                                     std::vector<float>& recurrent) const
 {
     const Implementation& implementation = *d;
     if (implementation.state_unknown
@@ -736,7 +721,7 @@ bool GatedDeltaState_vulkan::download(std::vector<float>& convolution,
     return true;
 }
 
-uint64_t GatedDeltaState_vulkan::allocated_bytes() const noexcept
+uint64_t RecurrentState_vulkan::allocated_bytes() const noexcept
 {
     const Implementation& implementation = *d;
     uint64_t bytes = vkmat_allocated_bytes(implementation.convolution)
@@ -752,6 +737,85 @@ uint64_t GatedDeltaState_vulkan::allocated_bytes() const noexcept
     for (const ncnn::VkMat& snapshot : implementation.recurrent_snapshots)
         bytes += vkmat_allocated_bytes(snapshot);
     return bytes;
+}
+
+bool RecurrentState_vulkan::prepare_recording(const std::shared_ptr<VulkanContext>& context,
+                                              const ncnn::Option& opt,
+                                              LayerCache& cache,
+                                              uint32_t convolution_size,
+                                              uint32_t kernel_size,
+                                              uint32_t head_count,
+                                              uint32_t head_dimension,
+                                              uint32_t value_head_dimension,
+                                              size_t token_count,
+                                              ncnn::VkCompute& cmd,
+                                              RecurrentWork_vulkan& work,
+                                              ncnn::VkMat& convolution_mat,
+                                              ncnn::VkMat& recurrent_mat)
+{
+    if (!context)
+        return false;
+    auto& pending = *work.d;
+    pending.cache = &cache;
+    pending.rows = token_count;
+    pending.previous_state_allocated_size = cache.recurrent_device_state ? cache.recurrent_device_state->allocated_bytes() : 0;
+    if (!cache.recurrent_device_state)
+    {
+        cache.recurrent_device_state = RecurrentState_vulkan::create(context,
+                                                                     convolution_size,
+                                                                     kernel_size,
+                                                                     head_count,
+                                                                     head_dimension,
+                                                                     value_head_dimension,
+                                                                     opt);
+        if (!cache.recurrent_device_state)
+            return false;
+        pending.created_state = true;
+    }
+
+    pending.state = cache.recurrent_device_state;
+    auto& state = *pending.state->d;
+    if (state.state_unknown || state.recording_pending || state.vulkan_context != context
+        || (state.transaction_active && !cache.transaction.active)
+        || state.transaction_initial_pending || state.transaction_row_pending)
+    {
+        return false;
+    }
+
+    pending.owns_recording = true;
+    state.recording_pending = true;
+    if (pending.created_state
+        && (!cache.recurrent_convolution.empty() || !cache.recurrent_state.empty())
+        && !pending.state->prepare_cpu_state(cache.recurrent_convolution, cache.recurrent_state))
+    {
+        return false;
+    }
+    if (cache.transaction.active && !state.transaction_active
+        && !pending.state->begin_transaction(cache.transaction.expected_rows))
+    {
+        return false;
+    }
+    if (!state.record_initial_state(cmd))
+        return false;
+    convolution_mat = state.convolution;
+    recurrent_mat = state.recurrent;
+    return true;
+}
+
+bool RecurrentState_vulkan::finish_recording(ncnn::VkCompute& cmd,
+                                             RecurrentWork_vulkan& work,
+                                             uint32_t dispatches,
+                                             std::vector<ncnn::VkMat> retained)
+{
+    auto& pending = *work.d;
+    if (!pending.state || !pending.owns_recording)
+        return false;
+    if (!pending.state->d->record_transaction_row(cmd))
+        return false;
+    pending.extra_workspace = std::move(retained);
+    pending.dispatches = dispatches;
+    pending.recorded = true;
+    return true;
 }
 
 std::shared_ptr<GatedDeltaNet_vulkan>
@@ -1072,50 +1136,30 @@ const ncnn::Option& GatedDeltaNet_vulkan::option() const noexcept
 
 bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& cache,
                                           size_t token_count, ncnn::VkMat& projected,
-                                          ncnn::VkCompute& command, GatedDeltaWork_vulkan& work,
+                                          ncnn::VkCompute& command, RecurrentWork_vulkan& work,
                                           bool apply_input_rms_norm) const
 {
     const Implementation& implementation = *d;
     auto& pending = *work.d;
-    pending.cache = &cache;
-    pending.rows = token_count;
-    pending.previous_state_allocated_size = cache.gated_delta_device_state ? cache.gated_delta_device_state->allocated_bytes() : 0;
-    if (!cache.gated_delta_device_state)
+    ncnn::VkMat convolution_state;
+    ncnn::VkMat recurrent_state;
+    if (!RecurrentState_vulkan::prepare_recording(implementation.vulkan_context,
+                                                  implementation.opt,
+                                                  cache,
+                                                  implementation.convolution_size,
+                                                  implementation.convolution_kernel_size,
+                                                  implementation.head_count,
+                                                  implementation.head_dimension,
+                                                  implementation.value_head_dimension,
+                                                  token_count,
+                                                  command,
+                                                  work,
+                                                  convolution_state,
+                                                  recurrent_state))
     {
-        cache.gated_delta_device_state = GatedDeltaState_vulkan::create(implementation.vulkan_context,
-                                                                        implementation.convolution_size,
-                                                                        implementation.convolution_kernel_size,
-                                                                        implementation.head_count,
-                                                                        implementation.head_dimension,
-                                                                        implementation.value_head_dimension,
-                                                                        implementation.opt);
-        if (!cache.gated_delta_device_state)
-            return false;
-        pending.created_state = true;
+        return false;
     }
-
-    pending.state = cache.gated_delta_device_state;
     auto& state = *pending.state->d;
-    if (state.state_unknown || state.recording_pending || state.vulkan_context != implementation.vulkan_context
-        || (state.transaction_active && !cache.transaction.active)
-        || state.transaction_initial_pending || state.transaction_row_pending)
-    {
-        return false;
-    }
-
-    pending.owns_recording = true;
-    state.recording_pending = true;
-    if (pending.created_state
-        && (!cache.gated_delta_convolution.empty() || !cache.gated_delta_recurrent.empty())
-        && !pending.state->prepare_cpu_state(cache.gated_delta_convolution, cache.gated_delta_recurrent))
-    {
-        return false;
-    }
-    if (cache.transaction.active && !state.transaction_active
-        && !pending.state->begin_transaction(cache.transaction.expected_rows))
-    {
-        return false;
-    }
 
     pending.fused.create(static_cast<int>(implementation.fused_columns), static_cast<int>(token_count),
                          sizeof(float), implementation.vulkan_context->blob_allocator());
@@ -1141,8 +1185,6 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
     }
 
     pending.input = input;
-    if (!state.record_initial_state(command))
-        return false;
     record_input_projection(input, pending.fused, command, apply_input_rms_norm && has_input_rms_norm(),
                             &pending.row_scale);
 
@@ -1223,14 +1265,16 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
                         static_cast<uint32_t>(token_count));
     }
 
-    if (!state.record_transaction_row(command))
+    if (!RecurrentState_vulkan::finish_recording(command, work,
+                                                 (implementation.quantized_output ? 4u : 1u) + 5,
+                                                 {}))
+    {
         return false;
+    }
     record_output_projection(use_norm_bf16 ? pending.rec_bf16 : pending.recurrent_output,
                              pending.projected, command);
     projected = pending.projected;
-    pending.dispatches = (implementation.quantized_output ? 4u : 1u) + 5;
     pending.int4_ops = implementation.int4_ops;
-    pending.recorded = true;
     return true;
 }
 
@@ -1253,7 +1297,7 @@ bool GatedDeltaNet_vulkan::forward_impl(const ActivationBuffer& input,
 
     const DType projected_dtype = projected.dtype();
     projected.reset(input.rows(), implementation.output_columns, false);
-    GatedDeltaWork_vulkan work;
+    RecurrentWork_vulkan work;
     {
         const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -1336,7 +1380,7 @@ GatedDeltaNet_vulkan::forward_batch(std::span<const GatedDeltaBatchEntry_vulkan>
 
     ActivationBuffer combined_normalized;
     combined_normalized.reset(total_rows, input_columns, false);
-    std::vector<std::shared_ptr<GatedDeltaState_vulkan>> states;
+    std::vector<std::shared_ptr<RecurrentState_vulkan>> states;
     states.reserve(entries.size());
     std::vector<bool> created_states;
     created_states.reserve(entries.size());
@@ -1356,7 +1400,7 @@ GatedDeltaNet_vulkan::forward_batch(std::span<const GatedDeltaBatchEntry_vulkan>
                 return;
             for (LayerCache* cache : *created_caches)
             {
-                cache->gated_delta_device_state.reset();
+                cache->recurrent_device_state.reset();
                 cache->device_allocated_size = 0;
             }
         }
@@ -1382,36 +1426,36 @@ GatedDeltaNet_vulkan::forward_batch(std::span<const GatedDeltaBatchEntry_vulkan>
         std::copy_n(entry.normalized->row(0), input_columns, combined_normalized.row(entry_index));
 
         LayerCache& cache = *entry.cache;
-        if (cache.transaction.active && !cache.gated_delta_device_state)
+        if (cache.transaction.active && !cache.recurrent_device_state)
             return GatedDeltaBatchResult_vulkan::NotExecuted;
 
         bool created_device_state = false;
-        if (!cache.gated_delta_device_state)
+        if (!cache.recurrent_device_state)
         {
-            const bool has_cpu_state = !cache.gated_delta_convolution.empty()
-                                       || !cache.gated_delta_recurrent.empty();
-            cache.gated_delta_device_state = GatedDeltaState_vulkan::create(implementation.vulkan_context,
-                                                                            implementation.convolution_size,
-                                                                            implementation.convolution_kernel_size,
-                                                                            implementation.head_count,
-                                                                            implementation.head_dimension,
-                                                                            implementation.value_head_dimension,
-                                                                            implementation.opt);
-            if (!cache.gated_delta_device_state)
+            const bool has_cpu_state = !cache.recurrent_convolution.empty()
+                                       || !cache.recurrent_state.empty();
+            cache.recurrent_device_state = RecurrentState_vulkan::create(implementation.vulkan_context,
+                                                                         implementation.convolution_size,
+                                                                         implementation.convolution_kernel_size,
+                                                                         implementation.head_count,
+                                                                         implementation.head_dimension,
+                                                                         implementation.value_head_dimension,
+                                                                         implementation.opt);
+            if (!cache.recurrent_device_state)
                 return GatedDeltaBatchResult_vulkan::Failed;
             created_device_state = true;
             if (has_cpu_state
-                && !cache.gated_delta_device_state->prepare_cpu_state(cache.gated_delta_convolution,
-                                                                      cache.gated_delta_recurrent))
+                && !cache.recurrent_device_state->prepare_cpu_state(cache.recurrent_convolution,
+                                                                    cache.recurrent_state))
             {
-                cache.gated_delta_device_state.reset();
+                cache.recurrent_device_state.reset();
                 return GatedDeltaBatchResult_vulkan::Failed;
             }
             created_state_caches.push_back(&cache);
         }
 
-        std::shared_ptr<GatedDeltaState_vulkan> state = cache.gated_delta_device_state;
-        GatedDeltaState_vulkan::Implementation& state_implementation = *state->d;
+        std::shared_ptr<RecurrentState_vulkan> state = cache.recurrent_device_state;
+        RecurrentState_vulkan::Implementation& state_implementation = *state->d;
         if (state_implementation.state_unknown || state_implementation.recording_pending)
             return GatedDeltaBatchResult_vulkan::Failed;
         if (state_implementation.vulkan_context != implementation.vulkan_context)
@@ -1476,13 +1520,13 @@ GatedDeltaNet_vulkan::forward_batch(std::span<const GatedDeltaBatchEntry_vulkan>
     if (fused_gpu.empty() || recurrent_output_gpu.empty() || output_gpu.empty())
         return GatedDeltaBatchResult_vulkan::Failed;
 
-    std::vector<GatedDeltaState_vulkan::Implementation*> transaction_states;
+    std::vector<RecurrentState_vulkan::Implementation*> transaction_states;
     transaction_states.reserve(states.size());
-    for (const std::shared_ptr<GatedDeltaState_vulkan>& state : states)
+    for (const std::shared_ptr<RecurrentState_vulkan>& state : states)
         transaction_states.push_back(state->d.get());
-    GatedDeltaState_vulkan::Implementation::RecordingGuard transaction_recording(transaction_states);
+    RecurrentState_vulkan::Implementation::RecordingGuard transaction_recording(transaction_states);
 
-    for (const std::shared_ptr<GatedDeltaState_vulkan>& state : states)
+    for (const std::shared_ptr<RecurrentState_vulkan>& state : states)
     {
         if (!state->d->record_initial_state(cmd))
             return GatedDeltaBatchResult_vulkan::Failed;
@@ -1492,7 +1536,7 @@ GatedDeltaNet_vulkan::forward_batch(std::span<const GatedDeltaBatchEntry_vulkan>
 
     for (size_t entry_index = 0; entry_index < entries.size(); ++entry_index)
     {
-        GatedDeltaState_vulkan::Implementation& state_implementation = *states[entry_index]->d;
+        RecurrentState_vulkan::Implementation& state_implementation = *states[entry_index]->d;
         ncnn::VkMat fused_view = row_view(fused_gpu, entry_index, 1);
         ncnn::VkMat recurrent_view = row_view(recurrent_output_gpu, entry_index, 1);
 
@@ -1541,7 +1585,7 @@ GatedDeltaNet_vulkan::forward_batch(std::span<const GatedDeltaBatchEntry_vulkan>
     transaction_recording.commit_rows();
     for (size_t entry_index = 0; entry_index < entries.size(); ++entry_index)
     {
-        GatedDeltaState_vulkan::Implementation& state_implementation = *states[entry_index]->d;
+        RecurrentState_vulkan::Implementation& state_implementation = *states[entry_index]->d;
         state_implementation.initialized = true;
         state_implementation.cpu_state_pending = false;
         state_implementation.cpu_convolution = ncnn::VkMat();
@@ -1555,16 +1599,16 @@ GatedDeltaNet_vulkan::forward_batch(std::span<const GatedDeltaBatchEntry_vulkan>
     {
         LayerCache& cache = *entries[entry_index].cache;
         std::copy_n(combined_projected.row(entry_index), output_columns, entries[entry_index].projected->row(0));
-        cache.gated_delta_convolution.clear();
-        cache.gated_delta_recurrent.clear();
-        cache.gated_delta_token_count += 1;
+        cache.recurrent_convolution.clear();
+        cache.recurrent_state.clear();
+        cache.recurrent_tokens += 1;
         cache.device_allocated_size = states[entry_index]->allocated_bytes();
     }
     runtime_state.dispatches += entries.size() * 4 + (implementation.quantized_output ? 4u : 1u) + 1;
     if (implementation.int4_ops != 0)
         runtime_state.int4_dispatches += implementation.int4_ops;
-    runtime_state.gated_delta_fusions += entries.size();
-    ++runtime_state.gated_delta_submissions;
+    runtime_state.recurrent_fusions += entries.size();
+    ++runtime_state.recurrent_submissions;
     ++runtime_state.compute_submissions;
     ++runtime_state.batch_uploads;
     ++runtime_state.batch_downloads;

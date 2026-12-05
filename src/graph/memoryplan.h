@@ -34,6 +34,8 @@ struct ModelMemoryPlan
     uint64_t physical_memory_size = 0;
     uint64_t host_memory_budget = 0;
     uint64_t estimated_dense_size = 0;
+    uint64_t estimated_mapped_dense_size = 0;
+    uint64_t estimated_owned_dense_size = 0;
     uint64_t estimated_vulkan_dense_host_release_size = 0;
     uint64_t estimated_expert_size = 0;
     uint64_t estimated_cpu_packed_expert_size = 0;

@@ -75,8 +75,8 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
         const MoeDescriptor& moe = layer.moe;
         const bool dense_enabled = layer.dense.enabled();
         const bool moe_enabled = moe.expert_count != 0;
-        if (!dense_enabled && !moe_enabled)
-            return Error{ErrorCode::InvalidModel, "layer must declare a dense or MoE FFN"};
+        if (!dense_enabled && !moe_enabled && layer.attention.kind == AttentionKind::None)
+            return Error{ErrorCode::InvalidModel, "layer must declare an attention mixer, dense FFN, or MoE FFN"};
         if (dense_enabled)
         {
             if (moe_enabled && !has_flag(moe.flags, MoeDescriptorParallelFfn))
@@ -87,9 +87,12 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                 return Error{ErrorCode::UnsupportedModel, "dense FFN requires standard residual connections and target-only execution"};
             if (layer.dense.activation != ExpertActivation::Silu
                 && layer.dense.activation != ExpertActivation::Relu
+                && layer.dense.activation != ExpertActivation::Relu2
                 && layer.dense.activation != ExpertActivation::Gelu
                 && layer.dense.activation != ExpertActivation::GeluTanh)
                 return Error{ErrorCode::InvalidModel, "dense FFN has an invalid activation"};
+            if (layer.dense.layout != ExpertLayout::GateUpDown && layer.dense.layout != ExpertLayout::UpDown)
+                return Error{ErrorCode::InvalidModel, "dense FFN has an invalid layout"};
             for (DType dtype : {layer.dense.gate_weight_dtype, layer.dense.up_weight_dtype, layer.dense.down_weight_dtype})
             {
                 if (dtype != DType::Float32 && dtype != DType::BFloat16 && dtype != DType::Int4
@@ -137,6 +140,7 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                 && moe.score_function != RouterScoreFunction::SparseMixer)
                 return Error{ErrorCode::InvalidModel, "model descriptor layer has an invalid router score function"};
             if (moe.activation != ExpertActivation::Relu
+                && moe.activation != ExpertActivation::Relu2
                 && moe.activation != ExpertActivation::Silu
                 && moe.activation != ExpertActivation::Gelu
                 && moe.activation != ExpertActivation::GeluTanh
@@ -149,6 +153,10 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                 && moe.layout != ExpertLayout::PackedGateUpDown
                 && moe.layout != ExpertLayout::InterleavedGateUpDown)
                 return Error{ErrorCode::InvalidModel, "model descriptor layer has an invalid expert layout"};
+            if (moe.shared_expert_count != 0
+                && moe.shared_expert_layout != ExpertLayout::GateUpDown
+                && moe.shared_expert_layout != ExpertLayout::UpDown)
+                return Error{ErrorCode::InvalidModel, "model descriptor layer has an invalid shared expert layout"};
             if ((moe.layout == ExpertLayout::PackedGateUpDown
                  || moe.layout == ExpertLayout::InterleavedGateUpDown
                  || has_flag(moe.flags, MoeDescriptorProjectionBias)
@@ -163,10 +171,12 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
         if (layer.attention.kind != AttentionKind::None
             && layer.attention.kind != AttentionKind::Standard
             && layer.attention.kind != AttentionKind::GatedDeltaNet
+            && layer.attention.kind != AttentionKind::Mamba2
             && layer.attention.kind != AttentionKind::MultiHeadLatent)
             return Error{ErrorCode::InvalidModel, "model descriptor layer has an invalid attention kind"};
         if (layer.attention.kind != AttentionKind::None
-            && layer.attention.kind != AttentionKind::GatedDeltaNet)
+            && layer.attention.kind != AttentionKind::GatedDeltaNet
+            && layer.attention.kind != AttentionKind::Mamba2)
         {
             const AttentionDescriptor& attention = layer.attention;
             if (attention.head_count == 0
@@ -193,7 +203,8 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                                          | AttentionDescriptorLatentValue
                                          | AttentionDescriptorDeltaGate
                                          | AttentionDescriptorValueNorm
-                                         | AttentionDescriptorPostNorm;
+                                         | AttentionDescriptorPostNorm
+                                         | AttentionDescriptorNoRope;
             if ((attention.flags & ~known_flags) != 0)
                 return Error{ErrorCode::InvalidModel, "model descriptor layer has unknown attention flags"};
 
@@ -207,16 +218,38 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                                 | AttentionDescriptorOutputGate
                                 | AttentionDescriptorQsa
                                 | AttentionDescriptorValueNorm
-                                | AttentionDescriptorPostNorm;
+                                | AttentionDescriptorPostNorm
+                                | AttentionDescriptorNoRope;
             }
             else if (attention.kind == AttentionKind::GatedDeltaNet)
             {
                 allowed_flags = AttentionDescriptorSigmoidGate | AttentionDescriptorDeltaGate;
             }
+            else if (attention.kind == AttentionKind::Mamba2)
+            {
+                allowed_flags = 0;
+            }
             if (attention.kind == AttentionKind::MultiHeadLatent)
                 allowed_flags |= AttentionDescriptorOutputGate;
             if ((attention.flags & ~allowed_flags) != 0)
                 return Error{ErrorCode::InvalidModel, "model descriptor layer has incompatible attention flags"};
+            if (attention.kind == AttentionKind::Mamba2)
+            {
+                if (attention.head_count == 0
+                    || attention.kv_head_count == 0
+                    || attention.head_count % attention.kv_head_count != 0
+                    || attention.head_dimension == 0
+                    || attention.value_head_dimension == 0
+                    || attention.convolution_kernel_size == 0
+                    || std::isnan(attention.time_step_min)
+                    || std::isnan(attention.time_step_max)
+                    || attention.time_step_min < 0.0f
+                    || attention.time_step_min > attention.time_step_max)
+                    return Error{ErrorCode::InvalidModel, "invalid Mamba2 mixer dimensions"};
+            }
+            if (has_flag(attention.flags, AttentionDescriptorNoRope)
+                && (attention.qk_rope_head_dimension != 0 || attention.rope_active != 0))
+                return Error{ErrorCode::InvalidModel, "NoPE attention cannot also configure RoPE dimensions"};
             if (has_flag(attention.flags, AttentionDescriptorValueNorm)
                 && !has_flag(attention.flags, AttentionDescriptorQueryKeyNorm))
                 return Error{ErrorCode::InvalidModel, "value attention norm requires query/key norm"};
@@ -225,8 +258,9 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                                                   : attention.qk_rope_head_dimension;
             if (!std::isfinite(attention.attn_scale) || attention.attn_scale < 0.0f)
                 return Error{ErrorCode::InvalidModel, "attention scale must be finite and non-negative"};
-            if ((attention.rope_active & 1) != 0
-                || attention.rope_active > rotary_dimension)
+            if (attention.kind != AttentionKind::Mamba2
+                && !has_flag(attention.flags, AttentionDescriptorNoRope)
+                && ((attention.rope_active & 1) != 0 || attention.rope_active > rotary_dimension))
                 return Error{ErrorCode::InvalidModel, "invalid rotary active dimension"};
         }
     }
@@ -708,7 +742,8 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
     {
         const LayerDescriptor& layer = compiled.descriptor.layers[layer_id];
         const MoeDescriptor& moe = layer.moe;
-        if (layer.pre_ffn_norm != NormType::RmsNorm
+        if ((layer.dense.enabled() || moe.expert_count != 0)
+            && layer.pre_ffn_norm != NormType::RmsNorm
             && layer.pre_ffn_norm != NormType::LayerNorm
             && !(compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual
                  && layer.pre_ffn_norm == NormType::None))
@@ -808,6 +843,16 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
                 if (!status)
                     return status.error();
             }
+            else if (attention.kind == AttentionKind::Mamba2)
+            {
+                auto status = compile_mamba2(compiled.weights,
+                                             layer_name,
+                                             compiled.descriptor,
+                                             attention,
+                                             plan);
+                if (!status)
+                    return status.error();
+            }
             else
             {
                 auto status = compile_standard_attention(compiled.weights, layer_name, compiled.descriptor, layer, plan);
@@ -868,7 +913,7 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
             if (!ret)
                 return ret.error();
         }
-        else
+        else if (moe.expert_count != 0)
         {
             ret = compile_moe_layer(compiled, layer_name, layer, layer_plan, use_file_backed_experts);
             if (!ret)

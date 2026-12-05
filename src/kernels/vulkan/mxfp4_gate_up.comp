@@ -86,31 +86,51 @@ void main()
     const uint token = gl_WorkGroupID.y;
     const uint lane = gl_LocalInvocationIndex;
     const bool valid = intermediate_column < p.intermediate_columns && token < p.token_count;
+    const bool up_down = p.activation == 3;
     float gate_sum = 0.0;
     float up_sum = 0.0;
     if (valid && lane < 32)
     {
-        const uint gate_row = intermediate_column * 2;
-        const uint up_row = gate_row + 1;
-        const uint gate_packed_row = gate_row * p.block_count * 16;
-        const uint up_packed_row = up_row * p.block_count * 16;
-        const uint gate_scale_row = gate_row * p.block_count;
-        const uint up_scale_row = up_row * p.block_count;
-        const uint input_row = token * p.input_columns;
-        for (uint block = 0; block < p.block_count; ++block)
+        if (up_down)
         {
-            const uint packed_index = block * 16 + lane / 2;
-            const uint gate_value = packed_byte(gate_packed_row + packed_index);
-            const uint up_value = packed_byte(up_packed_row + packed_index);
-            const uint gate_nibble = (lane & 1) == 0 ? gate_value & 15 : gate_value >> 4;
-            const uint up_nibble = (lane & 1) == 0 ? up_value & 15 : up_value >> 4;
-            const float input_value = input_data[input_row + block * 32 + lane];
-            gate_sum += mxfp4_product(decode_mxfp4(gate_nibble),
-                                      input_value,
-                                      decode_scale(scale_byte(gate_scale_row + block)));
-            up_sum += mxfp4_product(decode_mxfp4(up_nibble),
-                                    input_value,
-                                    decode_scale(scale_byte(up_scale_row + block)));
+            const uint up_packed_row = intermediate_column * p.block_count * 16;
+            const uint up_scale_row = intermediate_column * p.block_count;
+            const uint input_row = token * p.input_columns;
+            for (uint block = 0; block < p.block_count; ++block)
+            {
+                const uint packed_index = block * 16 + lane / 2;
+                const uint up_value = packed_byte(up_packed_row + packed_index);
+                const uint up_nibble = (lane & 1) == 0 ? up_value & 15 : up_value >> 4;
+                const float input_value = input_data[input_row + block * 32 + lane];
+                up_sum += mxfp4_product(decode_mxfp4(up_nibble),
+                                        input_value,
+                                        decode_scale(scale_byte(up_scale_row + block)));
+            }
+        }
+        else
+        {
+            const uint gate_row = intermediate_column * 2;
+            const uint up_row = gate_row + 1;
+            const uint gate_packed_row = gate_row * p.block_count * 16;
+            const uint up_packed_row = up_row * p.block_count * 16;
+            const uint gate_scale_row = gate_row * p.block_count;
+            const uint up_scale_row = up_row * p.block_count;
+            const uint input_row = token * p.input_columns;
+            for (uint block = 0; block < p.block_count; ++block)
+            {
+                const uint packed_index = block * 16 + lane / 2;
+                const uint gate_value = packed_byte(gate_packed_row + packed_index);
+                const uint up_value = packed_byte(up_packed_row + packed_index);
+                const uint gate_nibble = (lane & 1) == 0 ? gate_value & 15 : gate_value >> 4;
+                const uint up_nibble = (lane & 1) == 0 ? up_value & 15 : up_value >> 4;
+                const float input_value = input_data[input_row + block * 32 + lane];
+                gate_sum += mxfp4_product(decode_mxfp4(gate_nibble),
+                                          input_value,
+                                          decode_scale(scale_byte(gate_scale_row + block)));
+                up_sum += mxfp4_product(decode_mxfp4(up_nibble),
+                                        input_value,
+                                        decode_scale(scale_byte(up_scale_row + block)));
+            }
         }
     }
     float reduced_gate = 0.0;
@@ -141,27 +161,36 @@ void main()
     }
     if (valid && lane == 0)
     {
-        float gate = reduced_gate + bias_data[intermediate_column * 2];
-        float up = reduced_up + bias_data[intermediate_column * 2 + 1];
-        if (p.activation_limit > 0.0)
+        if (up_down)
         {
-            gate = min(gate, p.activation_limit);
-            up = clamp(up, -p.activation_limit, p.activation_limit);
-        }
-        if (p.activation == 2)
-        {
-            const float silu = gate / (1.0 + exp(-gate));
-            output_data[token * p.intermediate_columns + intermediate_column] = silu * up;
-        }
-        else if (p.activation == 1)
-        {
-            const float silu = gate / (1.0 + exp(-gate));
-            output_data[token * p.intermediate_columns + intermediate_column] = silu * up;
+            const float up = reduced_up + bias_data[intermediate_column];
+            const float r = max(up, 0.0);
+            output_data[token * p.intermediate_columns + intermediate_column] = r * r;
         }
         else
         {
-            const float silu = gate / (1.0 + exp(-1.702 * gate));
-            output_data[token * p.intermediate_columns + intermediate_column] = silu * (up + 1.0);
+            float gate = reduced_gate + bias_data[intermediate_column * 2];
+            float up = reduced_up + bias_data[intermediate_column * 2 + 1];
+            if (p.activation_limit > 0.0)
+            {
+                gate = min(gate, p.activation_limit);
+                up = clamp(up, -p.activation_limit, p.activation_limit);
+            }
+            if (p.activation == 2)
+            {
+                const float silu = gate / (1.0 + exp(-gate));
+                output_data[token * p.intermediate_columns + intermediate_column] = silu * up;
+            }
+            else if (p.activation == 1)
+            {
+                const float silu = gate / (1.0 + exp(-gate));
+                output_data[token * p.intermediate_columns + intermediate_column] = silu * up;
+            }
+            else
+            {
+                const float silu = gate / (1.0 + exp(-1.702 * gate));
+                output_data[token * p.intermediate_columns + intermediate_column] = silu * (up + 1.0);
+            }
         }
     }
 }

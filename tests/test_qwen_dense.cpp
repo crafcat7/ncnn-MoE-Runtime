@@ -255,7 +255,7 @@ static DenseBudgetTrace execute_budget_model(const CompiledModel& model)
     trace.counters.dispatches = after.dispatches - before.dispatches;
     trace.counters.compute_submissions = after.compute_submissions - before.compute_submissions;
     trace.counters.attention_blocks = after.attention_blocks - before.attention_blocks;
-    trace.counters.gated_delta_fusions = after.gated_delta_fusions - before.gated_delta_fusions;
+    trace.counters.recurrent_fusions = after.recurrent_fusions - before.recurrent_fusions;
     trace.counters.attention_cpu_fallbacks = after.attention_cpu_fallbacks - before.attention_cpu_fallbacks;
     for (size_t index = 0; index < state.layers.size(); ++index)
         if (model.net.layer_plans[index].attention.kind == AttentionKind::GatedDeltaNet)

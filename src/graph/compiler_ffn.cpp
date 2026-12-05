@@ -66,15 +66,23 @@ Result<void> compile_shared_expert(const WeightStore& weights, const std::string
                                    const MoeModelDescriptor& descriptor, const MoeDescriptor& moe,
                                    ExpertPlan& shared)
 {
+    const uint32_t intermediate = moe.shared_intermediate_size != 0
+                                      ? moe.shared_intermediate_size
+                                      : moe.intermediate_size;
     shared.activation = moe.activation;
+    shared.layout = moe.shared_expert_layout;
     shared.activation_limit = moe.activation_limit;
-    auto ret = bind_linear_tensor(weights, layer_name + "shared_expert.gate.weight", {moe.intermediate_size, descriptor.hidden_size}, moe.shared_expert_weight_dtype, shared.gate_weight);
+    Result<void> ret;
+    if (shared.layout != ExpertLayout::UpDown)
+    {
+        ret = bind_linear_tensor(weights, layer_name + "shared_expert.gate.weight", {intermediate, descriptor.hidden_size}, moe.shared_expert_weight_dtype, shared.gate_weight);
+        if (!ret)
+            return ret.error();
+    }
+    ret = bind_linear_tensor(weights, layer_name + "shared_expert.up.weight", {intermediate, descriptor.hidden_size}, moe.shared_expert_weight_dtype, shared.up_weight);
     if (!ret)
         return ret.error();
-    ret = bind_linear_tensor(weights, layer_name + "shared_expert.up.weight", {moe.intermediate_size, descriptor.hidden_size}, moe.shared_expert_weight_dtype, shared.up_weight);
-    if (!ret)
-        return ret.error();
-    ret = bind_linear_tensor(weights, layer_name + "shared_expert.down.weight", {descriptor.hidden_size, moe.intermediate_size}, moe.shared_expert_weight_dtype, shared.down_weight);
+    ret = bind_linear_tensor(weights, layer_name + "shared_expert.down.weight", {descriptor.hidden_size, intermediate}, moe.shared_expert_weight_dtype, shared.down_weight);
     if (!ret)
         return ret.error();
     shared.weight_size = expert_weight_size(weights, shared);
@@ -300,7 +308,10 @@ Result<void> finalize_expert(WeightStore& weights,
     }
 
     expert.weight_size = expert_weight_size(weights, expert);
-    if (expert.gate_up_weight != invalid_tensor_handle && down_weight
+    const bool has_pair_primary = expert.gate_up_weight != invalid_tensor_handle
+                                  || (expert.layout == ExpertLayout::UpDown
+                                      && expert.up_weight != invalid_tensor_handle);
+    if (has_pair_primary && gate_up_weight && down_weight
         && is_cache_file_backed_expert_pair(*gate_up_weight, *down_weight,
                                             allow_file_backed_bfloat16))
     {
@@ -497,11 +508,15 @@ Result<void> compile_dense_layer(CompiledModel& compiled, const std::string& lay
     }
     ExpertPlan& ffn = layer_plan.dense_ffn;
     ffn.activation = layer.dense.activation;
-    status = bind_linear_tensor(compiled.weights, layer_name + "ffn.gate.weight",
-                                {layer.dense.intermediate_size, hidden_size}, layer.dense.gate_weight_dtype,
-                                ffn.gate_weight);
-    if (!status)
-        return status.error();
+    ffn.layout = layer.dense.layout;
+    if (ffn.layout != ExpertLayout::UpDown)
+    {
+        status = bind_linear_tensor(compiled.weights, layer_name + "ffn.gate.weight",
+                                    {layer.dense.intermediate_size, hidden_size}, layer.dense.gate_weight_dtype,
+                                    ffn.gate_weight);
+        if (!status)
+            return status.error();
+    }
     status = bind_linear_tensor(compiled.weights, layer_name + "ffn.up.weight",
                                 {layer.dense.intermediate_size, hidden_size}, layer.dense.up_weight_dtype,
                                 ffn.up_weight);
@@ -514,6 +529,9 @@ Result<void> compile_dense_layer(CompiledModel& compiled, const std::string& lay
         return status.error();
     ffn.weight_size = expert_weight_size(compiled.weights, ffn);
     if (use_vulkan_experts && uses_vulkan(compiled.opt.hybrid_mode)
+        && ffn.gate_weight != invalid_tensor_handle
+        && ffn.layout != ExpertLayout::UpDown
+        && ffn.activation != ExpertActivation::Relu2
         && support_vulkan_expert(ffn, compiled.weights.at(ffn.gate_weight), compiled.weights.at(ffn.down_weight),
                                  compiled.opt.optimization_flags, &compiled.weights.at(ffn.up_weight)))
     {

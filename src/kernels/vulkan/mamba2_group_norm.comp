@@ -1,0 +1,60 @@
+#version 450
+
+// Gated group RMSNorm for Mamba2. One workgroup normalizes one group of
+// `d_inner / n_groups` channels for one token and applies the learned weight
+// in place.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) buffer y_blob
+{
+    float y[];
+};
+layout(binding = 1) readonly buffer norm_weight_blob
+{
+    float norm_weight[];
+};
+
+layout(push_constant) uniform parameter
+{
+    uint rows;
+    uint d_inner;
+    uint n_groups;
+    uint group_size;
+    float norm_epsilon;
+}
+p;
+
+shared float partial[64];
+
+void main()
+{
+    const uint group = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint lane = gl_LocalInvocationID.x;
+    if (group >= p.n_groups || row >= p.rows)
+        return;
+
+    const uint base = group * p.group_size;
+    const uint row_offset = row * p.d_inner + base;
+
+    float sq_sum = 0.0;
+    for (uint j = lane; j < p.group_size; j += 64u)
+    {
+        const float value = y[row_offset + j];
+        sq_sum += value * value;
+    }
+
+    partial[lane] = sq_sum;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u)
+    {
+        if (lane < stride)
+            partial[lane] += partial[lane + stride];
+        barrier();
+    }
+
+    const float inv_rms = inversesqrt(partial[0] / float(p.group_size) + p.norm_epsilon);
+    for (uint j = lane; j < p.group_size; j += 64u)
+        y[row_offset + j] *= inv_rms * norm_weight[base + j];
+}

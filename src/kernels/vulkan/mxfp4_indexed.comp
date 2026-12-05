@@ -167,12 +167,13 @@ void accumulate_indexed_row(uint slot,
                             uint row,
                             uint output_column,
                             bool gate_mode,
+                            bool up_down,
                             uint matrix_input_columns,
                             uint block_count,
                             inout float sum_0,
                             inout float sum_1)
 {
-    const uint weight_row = gate_mode ? output_column * 2u : output_column;
+    const uint weight_row = (gate_mode && !up_down) ? output_column * 2u : output_column;
     const uint packed_row_base = weight_row * block_count * 16u;
     const uint scale_row_base = weight_row * block_count;
     const uint input_row = row * matrix_input_columns;
@@ -186,7 +187,7 @@ void accumulate_indexed_row(uint slot,
         const uint value_0 = packed_byte(slot, packed_row_base + packed_index);
         const uint nibble_0 = (lane & 1u) == 0u ? value_0 & 15u : value_0 >> 4u;
         sum_0 += mxfp4_product(decode_mxfp4(nibble_0), input_value, scale_0);
-        if (gate_mode)
+        if (gate_mode && !up_down)
         {
             const float scale_1 = decode_scale(scale_byte(slot, scale_row_base + block_count + block));
             const uint value_1 = packed_byte(slot, packed_row_base + block_count * 16u + packed_index);
@@ -201,6 +202,14 @@ void store_indexed_result(uint slot, uint row, uint output_column, float sum_0, 
     if (p.mode == 1u)
     {
         output_data[row * p.down_output_columns + output_column] = sum_0 + bias_value(slot, output_column);
+        return;
+    }
+
+    if (p.activation == 2u)
+    {
+        const float up = sum_0 + bias_value(slot, output_column);
+        const float r = max(up, 0.0);
+        output_data[row * p.gate_output_columns + output_column] = r * r;
         return;
     }
 
@@ -220,6 +229,8 @@ void store_indexed_result(uint slot, uint row, uint output_column, float sum_0, 
 void main()
 {
     const bool gate_mode = p.mode == 0u;
+    const bool up_down = p.activation == 2u;
+    const uint gate_cols = up_down ? p.gate_output_columns : p.gate_output_columns / 2u;
     const uint output_column = gl_WorkGroupID.x;
     const uint token = gl_WorkGroupID.y;
     const uint lane = gl_LocalInvocationIndex;
@@ -232,7 +243,7 @@ void main()
         const uint table_slot = slot + p.expert_slot_base;
         const uint row_begin = expert_ids[table_slot] + row_tile * 2u;
         const uint row_end = expert_ids[table_slot + 1u];
-        const bool output_valid = output_column < (gate_mode ? p.gate_output_columns / 2u : p.down_output_columns);
+        const bool output_valid = output_column < (gate_mode ? gate_cols : p.down_output_columns);
         const bool row_0_valid = slot < p.expert_count && row_begin < row_end && row_begin < p.token_count;
         const bool row_1_valid = slot < p.expert_count && row_begin + 1u < row_end && row_begin + 1u < p.token_count;
         const uint matrix_input_columns = gate_mode ? p.gate_input_columns : p.down_input_columns;
@@ -244,9 +255,9 @@ void main()
         if (output_valid && (row_0_valid || row_1_valid) && lane < 32u)
         {
             if (row_0_valid)
-                accumulate_indexed_row(slot, row_begin, output_column, gate_mode, matrix_input_columns, block_count, tile_sum_0, tile_sum_1);
+                accumulate_indexed_row(slot, row_begin, output_column, gate_mode, up_down, matrix_input_columns, block_count, tile_sum_0, tile_sum_1);
             if (row_1_valid)
-                accumulate_indexed_row(slot, row_begin + 1u, output_column, gate_mode, matrix_input_columns, block_count, tile_sum_2, tile_sum_3);
+                accumulate_indexed_row(slot, row_begin + 1u, output_column, gate_mode, up_down, matrix_input_columns, block_count, tile_sum_2, tile_sum_3);
         }
         float reduced_tile_0 = 0.0;
         float reduced_tile_1 = 0.0;
@@ -298,7 +309,7 @@ void main()
     const uint block_count = gate_mode ? p.gate_block_count : p.down_block_count;
     const uint row = token + p.row_base;
     const uint slot = row < p.token_count ? expert_ids[row] - p.expert_slot_base : 0u;
-    const bool valid = output_column < (gate_mode ? p.gate_output_columns / 2u : p.down_output_columns)
+    const bool valid = output_column < (gate_mode ? gate_cols : p.down_output_columns)
                        && row < p.token_count
                        && slot < p.expert_count;
     float sum_0 = 0.0;
@@ -306,7 +317,7 @@ void main()
     if (valid && lane < 32u)
     {
         const uint input_row = row * matrix_input_columns;
-        const uint row_0 = gate_mode ? output_column * 2u : output_column;
+        const uint row_0 = (gate_mode && !up_down) ? output_column * 2u : output_column;
         const uint row_1 = row_0 + 1u;
         const uint row_0_packed = row_0 * block_count * 16u;
         const uint row_1_packed = row_1 * block_count * 16u;
@@ -321,7 +332,7 @@ void main()
             const uint value_0 = packed_byte(slot, row_0_packed + packed_index);
             const uint nibble_0 = (lane & 1u) == 0u ? value_0 & 15u : value_0 >> 4u;
             sum_0 += mxfp4_product(decode_mxfp4(nibble_0), input_value, scale_0);
-            if (gate_mode)
+            if (gate_mode && !up_down)
             {
                 const float scale_1 = decode_scale(scale_byte(slot, row_1_scale + block));
                 const uint value_1 = packed_byte(slot, row_1_packed + packed_index);

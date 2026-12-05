@@ -6,6 +6,7 @@
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
 #include "backends/vulkan/layer/hyperconnection_vulkan.h"
 #include "backends/vulkan/layer/latentattention_vulkan.h"
+#include "backends/vulkan/layer/mamba2_vulkan.h"
 #include "backends/vulkan/layer/qsaattention_vulkan.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/layer/router_vulkan.h"
@@ -130,12 +131,11 @@ bool support_vulkan_experts(const WeightStore& weights,
         return false;
     for (const ExpertPlan& expert : moe.experts)
     {
-        const TensorHandle gate = expert.gate_up_weight != invalid_tensor_handle ? expert.gate_up_weight : expert.gate_weight;
+        const TensorHandle gate = ffn_gate_weight(expert);
+        const TensorHandle separate_up = ffn_up_weight(expert);
         if (gate == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
             return false;
-        const TensorData* up = expert.gate_up_weight == invalid_tensor_handle && expert.up_weight != invalid_tensor_handle
-                                   ? &weights.at(expert.up_weight)
-                                   : nullptr;
+        const TensorData* up = separate_up == invalid_tensor_handle ? nullptr : &weights.at(separate_up);
         if (!support_vulkan_expert(expert, weights.at(gate), weights.at(expert.down_weight), optimization_flags, up))
             return false;
     }
@@ -269,6 +269,16 @@ void release_host_copies(CompiledModel& compiled)
             release_dense(compiled, attention.delta_beta_weight);
             release_dense(compiled, attention.delta_alpha_weight);
         }
+        if (attention.mamba_vulkan_operator != invalid_compiled_operator_handle
+            && compiled.operators.at(attention.mamba_vulkan_operator).mamba2)
+        {
+            release_dense(compiled, attention.mamba_in_proj_weight);
+            release_dense(compiled, attention.output_weight);
+            // The FP32 Mamba2 path keeps the input RMSNorm on the host, so its
+            // weight must stay resident unless the fused operator owns it.
+            if (compiled.operators.at(attention.mamba_vulkan_operator).mamba2->has_input_rms_norm())
+                release_dense(compiled, attention.pre_attention_norm_weight);
+        }
 
         if (attention.vulkan_attention_operator != invalid_compiled_operator_handle)
         {
@@ -341,6 +351,14 @@ void release_host_copies(CompiledModel& compiled)
     }
 }
 
+// BF16 UpDown experts skip the gate projection and use the ungated activation.
+static bool updown_bf16_ffn(const ExpertPlan& ffn, const TensorData& up, const TensorData& down)
+{
+    return ffn.activation == ExpertActivation::Relu2
+           && up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16
+           && up.shape.size() == 2 && up.shape[0] % 128 == 0;
+}
+
 static Result<void> prepare_ffn_operators(WeightStore& weights,
                                           CompiledOperatorTable& operators,
                                           ExpertPlan& ffn,
@@ -349,9 +367,37 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
                                           uint64_t optimization_flags,
                                           bool allow_float32_fallback = true)
 {
-    const TensorData& gate = weights.at(ffn.gate_weight);
     const TensorData& up = weights.at(ffn.up_weight);
     const TensorData& down = weights.at(ffn.down_weight);
+    if (ffn.layout == ExpertLayout::UpDown)
+    {
+        if (updown_bf16_ffn(ffn, up, down))
+        {
+            auto up_op = Bfloat16Linear_vulkan::create(up, nullptr, vulkan_device_index,
+                                                       vulkan_runtime, optimization_flags);
+            if (up_op)
+            {
+                ffn.vulkan_operator = operators.allocate();
+                operators.at_mutable(ffn.vulkan_operator).bfloat16 = std::move(up_op);
+                return prepare_linear_vk(weights, operators, ffn.down_weight, invalid_tensor_handle,
+                                         vulkan_device_index, vulkan_runtime, optimization_flags,
+                                         1, true, allow_float32_fallback);
+            }
+        }
+        if (!allow_float32_fallback)
+            return Error{ErrorCode::InternalError, "failed to create Vulkan UpDown FFN operator"};
+        for (TensorHandle handle : {ffn.up_weight, ffn.down_weight})
+        {
+            auto prepared = prepare_linear_vk(weights, operators, handle, invalid_tensor_handle,
+                                              vulkan_device_index, vulkan_runtime, optimization_flags,
+                                              1, true, allow_float32_fallback);
+            if (!prepared)
+                return prepared.error();
+        }
+        return {};
+    }
+
+    const TensorData& gate = weights.at(ffn.gate_weight);
     if (support_vulkan_expert(ffn, gate, down, optimization_flags, &up))
     {
         auto chain = QnkExpert_vulkan::create_separate(gate, nullptr, up, nullptr, down, nullptr,
@@ -417,10 +463,47 @@ static Result<void> prepare_shared_ops(WeightStore& weights,
                                        uint64_t optimization_flags)
 {
     ExpertPlan& shared = moe.shared_expert;
-    const TensorData& gate = weights.at(shared.gate_weight);
     const TensorData& up = weights.at(shared.up_weight);
     const TensorData& down = weights.at(shared.down_weight);
     const bool has_router_gate = moe.shared_expert_gate_weight != invalid_tensor_handle;
+    if (shared.layout == ExpertLayout::UpDown)
+    {
+        if (!updown_bf16_ffn(shared, up, down)
+            || (has_router_gate && weights.at(moe.shared_expert_gate_weight).dtype != DType::BFloat16))
+            return {};
+
+        std::shared_ptr<Bfloat16Linear_vulkan> up_operator;
+        if (has_router_gate)
+        {
+            up_operator = Bfloat16Linear_vulkan::create_fused({&up, &weights.at(moe.shared_expert_gate_weight)},
+                                                              {nullptr, nullptr},
+                                                              vulkan_device_index,
+                                                              vulkan_runtime,
+                                                              optimization_flags);
+        }
+        else
+        {
+            up_operator = Bfloat16Linear_vulkan::create(up,
+                                                        nullptr,
+                                                        vulkan_device_index,
+                                                        vulkan_runtime,
+                                                        optimization_flags);
+        }
+        if (!up_operator)
+            return {};
+        const CompiledOperatorHandle handle = operators.allocate();
+        operators.at_mutable(handle).bfloat16 = std::move(up_operator);
+        moe.fused_shared_input_bfloat16_operator = handle;
+        return prepare_linear_vk(weights,
+                                 operators,
+                                 shared.down_weight,
+                                 invalid_tensor_handle,
+                                 vulkan_device_index,
+                                 vulkan_runtime,
+                                 optimization_flags);
+    }
+
+    const TensorData& gate = weights.at(shared.gate_weight);
     const auto quantized = [](DType dtype) { return dtype == DType::Int4 || dtype == DType::MxFp4 || is_qnk_dtype(dtype); };
     const bool unsupported_bfloat16_chain = gate.dtype == DType::BFloat16
                                             && up.dtype == DType::BFloat16
@@ -880,6 +963,113 @@ static void prepare_gdn_ops(CompiledModel& compiled,
     compiled.operators.at_weight_mutable(plan.output_weight).bfloat16 = std::move(output_operator);
 }
 
+static void prepare_mamba2_ops(CompiledModel& compiled,
+                               CompiledLayerPlan& layer_plan)
+{
+    AttentionBlockPlan& plan = layer_plan.attention;
+    if (plan.mamba_in_proj_weight == invalid_tensor_handle
+        || plan.mamba_conv_weight == invalid_tensor_handle
+        || plan.mamba_a_log == invalid_tensor_handle
+        || plan.mamba_d == invalid_tensor_handle
+        || plan.mamba_dt_bias == invalid_tensor_handle
+        || plan.mamba_norm_weight == invalid_tensor_handle
+        || plan.output_weight == invalid_tensor_handle)
+    {
+        return;
+    }
+
+    const TensorData& in_matrix = compiled.weights.at(plan.mamba_in_proj_weight);
+    const TensorData& out_matrix = compiled.weights.at(plan.output_weight);
+    const TensorData* conv_bias = plan.mamba_conv_bias == invalid_tensor_handle
+                                      ? nullptr
+                                      : &compiled.weights.at(plan.mamba_conv_bias);
+
+    if (in_matrix.dtype == DType::BFloat16 && out_matrix.dtype == DType::BFloat16)
+    {
+        std::shared_ptr<Bfloat16Linear_vulkan> in_op = Bfloat16Linear_vulkan::create(in_matrix,
+                                                                                     nullptr,
+                                                                                     layer_plan.vulkan_device_index,
+                                                                                     compiled.vulkan_runtime,
+                                                                                     compiled.opt.optimization_flags);
+        std::shared_ptr<Bfloat16Linear_vulkan> out_op = Bfloat16Linear_vulkan::create(out_matrix,
+                                                                                      nullptr,
+                                                                                      layer_plan.vulkan_device_index,
+                                                                                      compiled.vulkan_runtime,
+                                                                                      compiled.opt.optimization_flags);
+        if (in_op && out_op)
+        {
+            if (plan.pre_attention_norm_weight != invalid_tensor_handle)
+            {
+                (void)in_op->prepare_rms_norm(compiled.weights.at(plan.pre_attention_norm_weight),
+                                              plan.norm_epsilon, plan.norm_weight_offset);
+                (void)in_op->prepare_input_rms_norm(compiled.weights.at(plan.pre_attention_norm_weight),
+                                                    plan.norm_epsilon, plan.norm_weight_offset);
+            }
+            auto mamba = Mamba2_vulkan::create(in_op, out_op, nullptr, nullptr,
+                                               compiled.weights.at(plan.mamba_conv_weight),
+                                               conv_bias,
+                                               compiled.weights.at(plan.mamba_a_log),
+                                               compiled.weights.at(plan.mamba_d),
+                                               compiled.weights.at(plan.mamba_dt_bias),
+                                               compiled.weights.at(plan.mamba_norm_weight),
+                                               plan.head_count,
+                                               plan.kv_head_count,
+                                               plan.head_dimension,
+                                               plan.value_head_dimension,
+                                               plan.convolution_kernel_size,
+                                               plan.norm_epsilon,
+                                               plan.mamba_dt_min,
+                                               plan.mamba_dt_max,
+                                               layer_plan.vulkan_device_index,
+                                               compiled.vulkan_runtime,
+                                               compiled.opt.optimization_flags);
+            if (mamba)
+            {
+                const CompiledOperatorHandle handle = compiled.operators.allocate();
+                compiled.operators.at_mutable(handle).mamba2 = std::move(mamba);
+                plan.mamba_vulkan_operator = handle;
+                compiled.operators.at_weight_mutable(plan.mamba_in_proj_weight).bfloat16 = std::move(in_op);
+                compiled.operators.at_weight_mutable(plan.output_weight).bfloat16 = std::move(out_op);
+                return;
+            }
+        }
+    }
+
+    std::shared_ptr<Linear> in_fp32 = Linear::create(in_matrix, nullptr, layer_plan.vulkan_device_index,
+                                                     compiled.vulkan_runtime, compiled.opt.optimization_flags);
+    std::shared_ptr<Linear> out_fp32 = Linear::create(out_matrix, nullptr, layer_plan.vulkan_device_index,
+                                                      compiled.vulkan_runtime, compiled.opt.optimization_flags);
+    if (!in_fp32 || !out_fp32)
+        return;
+
+    auto mamba = Mamba2_vulkan::create(nullptr, nullptr, in_fp32, out_fp32,
+                                       compiled.weights.at(plan.mamba_conv_weight),
+                                       conv_bias,
+                                       compiled.weights.at(plan.mamba_a_log),
+                                       compiled.weights.at(plan.mamba_d),
+                                       compiled.weights.at(plan.mamba_dt_bias),
+                                       compiled.weights.at(plan.mamba_norm_weight),
+                                       plan.head_count,
+                                       plan.kv_head_count,
+                                       plan.head_dimension,
+                                       plan.value_head_dimension,
+                                       plan.convolution_kernel_size,
+                                       plan.norm_epsilon,
+                                       plan.mamba_dt_min,
+                                       plan.mamba_dt_max,
+                                       layer_plan.vulkan_device_index,
+                                       compiled.vulkan_runtime,
+                                       compiled.opt.optimization_flags);
+    if (!mamba)
+        return;
+
+    const CompiledOperatorHandle handle = compiled.operators.allocate();
+    compiled.operators.at_mutable(handle).mamba2 = std::move(mamba);
+    plan.mamba_vulkan_operator = handle;
+    compiled.operators.at_weight_mutable(plan.mamba_in_proj_weight).linear = std::move(in_fp32);
+    compiled.operators.at_weight_mutable(plan.output_weight).linear = std::move(out_fp32);
+}
+
 static Result<void> prepare_native_attention(CompiledModel& compiled,
                                              CompiledLayerPlan& layer_plan)
 {
@@ -1287,9 +1477,17 @@ static Result<void> prepare_gated_residual_pipeline(CompiledModel& compiled)
 static bool ffn_kernel_ready(const CompiledModel& model, const CompiledLayerPlan& layer)
 {
     const ExpertPlan& ffn = layer.dense_ffn;
-    const TensorData& gate = model.weights.at(ffn.gate_weight);
     const TensorData& up = model.weights.at(ffn.up_weight);
     const TensorData& down = model.weights.at(ffn.down_weight);
+    const uint64_t alignment = gpu_buffer_alignment(model, layer.vulkan_device_index);
+    if (ffn.layout == ExpertLayout::UpDown)
+    {
+        return ffn.activation == ExpertActivation::Relu2
+               && up.shape.size() == 2 && up.shape[0] % 128 == 0
+               && bf16_projection_supported(model, up, alignment, layer.vulkan_device_index)
+               && bf16_projection_supported(model, down, alignment, layer.vulkan_device_index);
+    }
+    const TensorData& gate = model.weights.at(ffn.gate_weight);
     if (gate.dtype == DType::Float8E4M3 && up.dtype == DType::Float8E4M3 && down.dtype == DType::Float8E4M3
         && (ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu)
         && up.shape.size() == 2 && up.shape[0] % 128 == 0)
@@ -1298,7 +1496,6 @@ static bool ffn_kernel_ready(const CompiledModel& model, const CompiledLayerPlan
                            model.vulkan_runtime, model.opt.optimization_flags, nullptr, nullptr, nullptr, ffn.activation, ffn.activation_limit)
         != 0)
         return true;
-    const uint64_t alignment = gpu_buffer_alignment(model, layer.vulkan_device_index);
     return (ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu
             || ffn.activation == ExpertActivation::GeluTanh)
            && up.shape.size() == 2 && up.shape[0] % 128 == 0
@@ -1383,6 +1580,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             auto prepared = prepare_resource_group(compiled, resources, layer.vulkan_device_index, request, &layer, "attention at layer " + std::to_string(layer.layer_id), [&]() -> Result<void> {
                     if (kind == AttentionKind::Standard) return prepare_attn_ops(compiled, layer);
                     if (kind == AttentionKind::GatedDeltaNet) { prepare_gdn_ops(compiled, layer); return {}; }
+                    if (kind == AttentionKind::Mamba2) { prepare_mamba2_ops(compiled, layer); return {}; }
                     auto prepared = prepare_latent_ops(compiled, layer, "", attention_enabled);
                     if (prepared) prepare_latent_layer_ops(compiled, layer);
                     return prepared; }, [&] { return support_vulkan_attention(compiled.operators, layer.attention); });

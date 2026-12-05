@@ -17,20 +17,11 @@ static bool route_precedes(const RouteCandidate& left, const RouteCandidate& rig
     return left.score > right.score || (left.score == right.score && left.expert_id < right.expert_id);
 }
 
-static float stable_softplus(float value)
-{
-    if (value > 20.0f)
-        return value;
-    if (value < -20.0f)
-        return float_approximate_exp(value);
-    return std::log1p(float_approximate_exp(value));
-}
-
 static float score_router_logit(float logit, RouterScoreFunction score_function)
 {
     if (score_function == RouterScoreFunction::Sigmoid)
-        return 1.0f / (1.0f + float_approximate_exp(-logit));
-    return std::sqrt(stable_softplus(logit));
+        return float_sigmoid(logit);
+    return std::sqrt(float_softplus(logit));
 }
 
 static float mixer_weight(const float* logits, uint32_t n, uint32_t keep, uint32_t skip, float eps)
