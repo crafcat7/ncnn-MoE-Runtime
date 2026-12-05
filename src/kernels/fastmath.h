@@ -52,7 +52,7 @@ inline float float_approximate_exp(float value) noexcept
     return (polynomial * scale_high) * scale_low;
 }
 
-// Logistic sigmoid sharing the scalar exp kernel.  The negative branch avoids
+// Logistic sigmoid sharing the scalar exp kernel. The negative branch avoids
 // overflow for large magnitudes.
 inline float float_sigmoid(float value) noexcept
 {
@@ -68,8 +68,7 @@ inline float float_silu(float value, float sigmoid_scale = 1.0f) noexcept
     return value * float_sigmoid(sigmoid_scale * value);
 }
 
-// Softplus with the standard linear/exponential tail cutoffs used by the
-// selective-scan kernels.
+// Softplus with linear and exponential tails, shared by the recurrent mixers.
 inline float float_softplus(float value) noexcept
 {
     if (value > 20.0f)

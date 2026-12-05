@@ -30,40 +30,42 @@ static void configure_gated_delta_cache(LayerCache& cache, const AttentionBlockP
                           static_cast<size_t>(plan.head_count) * plan.head_dimension * plan.value_head_dimension);
 }
 
-static void conv_rows(const TensorData& weight,
-                      uint32_t kernel_size,
-                      LayerCache& cache,
-                      float* values,
-                      size_t value_stride,
-                      size_t first,
-                      size_t row_count,
-                      uint32_t columns)
+void prepare_conv_taps(const TensorData& weight,
+                       uint32_t kernel_size,
+                       uint32_t columns,
+                       LayerCache& cache)
 {
-    assert(weight.shape.size() == 3);
-    assert(weight.shape[0] == columns);
-    assert(weight.shape[1] == 1);
-    assert(weight.shape[2] == kernel_size);
-    if (row_count == 0 || columns == 0)
-        return;
-
-    // Cache the [tap][channel] FP32 filter with the session state.  The
-    // weights are immutable, so prefill and decode can share one vectorized
-    // convolution kernel instead of rebuilding or special-casing the filter.
+    // The weights are immutable, so the [tap][channel] FP32 filter is cached
+    // with the session state and rebuilt only when the geometry changes.
+    assert(weight.element_count() >= static_cast<uint64_t>(kernel_size) * columns);
     std::vector<float>& taps = cache.recurrent_conv_taps;
-    if (taps.size() != static_cast<size_t>(kernel_size) * columns)
-    {
-        taps.resize(static_cast<size_t>(kernel_size) * columns);
-        for (uint32_t tap = 0; tap < kernel_size; ++tap)
-            for (uint32_t channel = 0; channel < columns; ++channel)
-                taps[static_cast<size_t>(tap) * columns + channel] = tensor_value(weight, static_cast<size_t>(channel) * kernel_size + tap);
-    }
+    if (taps.size() == static_cast<size_t>(kernel_size) * columns)
+        return;
+    taps.resize(static_cast<size_t>(kernel_size) * columns);
+    for (uint32_t tap = 0; tap < kernel_size; ++tap)
+        for (uint32_t channel = 0; channel < columns; ++channel)
+            taps[static_cast<size_t>(tap) * columns + channel] = tensor_value(weight, static_cast<size_t>(channel) * kernel_size + tap);
+}
 
+void conv_rows(uint32_t kernel_size,
+               const float* bias,
+               LayerCache& cache,
+               float* values,
+               size_t value_stride,
+               size_t first,
+               size_t row_count,
+               uint32_t columns)
+{
+    std::vector<float>& taps = cache.recurrent_conv_taps;
+    assert(taps.size() == static_cast<size_t>(kernel_size) * columns);
+    std::vector<float>& state = cache.recurrent_convolution;
+
+    // Batch prefill parallelizes over channels; one decode row stays serial.
     const uint32_t team_size = row_count > 1
                                    ? static_cast<uint32_t>(cpu_linear_team_size(static_cast<uint64_t>(row_count) * columns * kernel_size,
                                                                                 DType::Float32))
                                    : 1;
     const auto process_range = [&](uint32_t begin, uint32_t end) {
-        std::vector<float>& state = cache.recurrent_convolution;
         if (kernel_size == 4)
         {
             gdn_conv4(state.data(), values, value_stride, first, row_count,
@@ -110,8 +112,13 @@ static void conv_rows(const TensorData& weight,
             }
         }
     }
-    // Activation is independent per element; run it through the vectorized
-    // kernel over each contiguous row instead of per-channel scalar calls.
+    // The optional bias and the activation are independent per element; each
+    // contiguous row is updated by one vectorized pass.
+    if (bias)
+    {
+        for (size_t token = 0; token < row_count; ++token)
+            float_scaled_add(values + (first + token) * value_stride, bias, 1.0f, columns);
+    }
     for (size_t token = 0; token < row_count; ++token)
         float_silu_inplace(values + (first + token) * value_stride, columns);
 }
@@ -491,10 +498,14 @@ Result<void> forward_gated_delta(const WeightStore& weights,
     const size_t rows = cache.transaction.active ? 1 : hidden_rows;
     float* conv_values = fused_input ? scratch.fused_input.row(0) : scratch.qkv.row(0);
     const size_t conv_stride = fused_input ? scratch.fused_input.columns() : scratch.qkv.columns();
+    prepare_conv_taps(weights.at(plan.delta_convolution_weight),
+                      plan.convolution_kernel_size,
+                      convolution_size,
+                      cache);
     for (size_t first = 0; first < hidden_rows; first += rows)
     {
-        conv_rows(weights.at(plan.delta_convolution_weight),
-                  plan.convolution_kernel_size,
+        conv_rows(plan.convolution_kernel_size,
+                  nullptr,
                   cache,
                   conv_values,
                   conv_stride,

@@ -117,6 +117,14 @@ static void prepare_rope_coefficients(uint32_t dimension,
     }
 }
 
+// Rotates every head of one token with coefficients prepared for its position.
+static void rotate_rope_heads(float* row, uint32_t head_count, uint32_t head_dimension,
+                              const float* cosine, const float* sine, uint32_t rope_dimension) noexcept
+{
+    for (uint32_t head = 0; head < head_count; ++head)
+        float_rope_inplace(row + head * head_dimension, cosine, sine, rope_dimension);
+}
+
 static void configure_cache(LayerCache& cache, uint32_t columns, DType dtype)
 {
     if (cache.columns == columns && cache.dtype == dtype)
@@ -695,17 +703,10 @@ Result<void> append_attention_context(const WeightStore& weights,
         scratch.rope_sine.resize(rope_dimension / 2);
         for (size_t token_index = 0; token_index < hidden.rows(); ++token_index)
         {
-            const uint64_t position = position_offset + token_index;
-            prepare_rope_coefficients(rope_dimension,
-                                      position,
-                                      plan,
-                                      scratch.rope_cosine.data(),
-                                      scratch.rope_sine.data());
-            for (uint32_t head = 0; head < plan.kv_head_count; ++head)
-            {
-                float_rope_inplace(key.row(token_index) + head * plan.head_dimension,
-                                   scratch.rope_cosine.data(), scratch.rope_sine.data(), rope_dimension);
-            }
+            prepare_rope_coefficients(rope_dimension, position_offset + token_index, plan,
+                                      scratch.rope_cosine.data(), scratch.rope_sine.data());
+            rotate_rope_heads(key.row(token_index), plan.kv_head_count, plan.head_dimension,
+                              scratch.rope_cosine.data(), scratch.rope_sine.data(), rope_dimension);
         }
     }
 
@@ -987,10 +988,10 @@ Result<void> forward_attention(const WeightStore& weights,
         const uint32_t rope_dimension = plan.rope_head_dimension == 0 ? plan.head_dimension : plan.rope_head_dimension;
         const uint32_t rope_half_dimension = rope_dimension / 2;
         const size_t rope_rows = hidden.rows();
-        const bool rope_cache_hit = scratch.rope_cache_rows == rope_rows
-                                    && scratch.rope_cache_half_dim == rope_half_dimension
-                                    && scratch.rope_cache_position == position_offset
-                                    && scratch.rope_cache_theta == plan.rope_theta
+        // Rebuild the cached per-token coefficients only when the row window or
+        // the rotary configuration changed; continuation steps reuse the table.
+        const bool rope_cache_hit = scratch.rope_cache_rows == rope_rows && scratch.rope_cache_half_dim == rope_half_dimension
+                                    && scratch.rope_cache_position == position_offset && scratch.rope_cache_theta == plan.rope_theta
                                     && scratch.rope_cache_factor == plan.rope_scaling_factor
                                     && scratch.rope_cache_ntk_alpha == plan.rope_ntk_alpha
                                     && scratch.rope_cache_ntk_beta == plan.rope_ntk_beta
@@ -1002,9 +1003,7 @@ Result<void> forward_attention(const WeightStore& weights,
             scratch.rope_sine_cache.resize(rope_rows * rope_half_dimension);
             for (size_t token_index = 0; token_index < rope_rows; ++token_index)
             {
-                prepare_rope_coefficients(rope_dimension,
-                                          position_offset + token_index,
-                                          plan,
+                prepare_rope_coefficients(rope_dimension, position_offset + token_index, plan,
                                           scratch.rope_cosine_cache.data() + token_index * rope_half_dimension,
                                           scratch.rope_sine_cache.data() + token_index * rope_half_dimension);
             }
@@ -1018,9 +1017,7 @@ Result<void> forward_attention(const WeightStore& weights,
             scratch.rope_cache_active = plan.rope_active;
             scratch.rope_cache_context = plan.initial_context_length;
         }
-        const int rope_threads = rope_rows > 1
-                                     ? static_cast<int>(std::min<size_t>(rope_rows, static_cast<size_t>(cpu_linear_num_threads())))
-                                     : 1;
+        const int rope_threads = rope_rows > 1 ? static_cast<int>(std::min<size_t>(rope_rows, static_cast<size_t>(cpu_linear_num_threads()))) : 1;
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) num_threads(rope_threads) if (rope_threads > 1)
 #endif
@@ -1029,16 +1026,8 @@ Result<void> forward_attention(const WeightStore& weights,
             const size_t token = static_cast<size_t>(token_index);
             const float* cosine = scratch.rope_cosine_cache.data() + token * rope_half_dimension;
             const float* sine = scratch.rope_sine_cache.data() + token * rope_half_dimension;
-            for (uint32_t head = 0; head < plan.head_count; ++head)
-            {
-                float_rope_inplace(query.row(token) + head * plan.head_dimension,
-                                   cosine, sine, rope_dimension);
-            }
-            for (uint32_t head = 0; head < plan.kv_head_count; ++head)
-            {
-                float_rope_inplace(key.row(token) + head * plan.head_dimension,
-                                   cosine, sine, rope_dimension);
-            }
+            rotate_rope_heads(query.row(token), plan.head_count, plan.head_dimension, cosine, sine, rope_dimension);
+            rotate_rope_heads(key.row(token), plan.kv_head_count, plan.head_dimension, cosine, sine, rope_dimension);
         }
     }
 

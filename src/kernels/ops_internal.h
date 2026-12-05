@@ -24,6 +24,24 @@ namespace moe {
 struct Mxfp4Task;
 struct Mxfp4Scratch;
 struct Mxfp4Q8PackedMatrix;
+struct LayerCache;
+
+// Causal depthwise convolution over cached [tap][channel] state, shared by the
+// Gated DeltaNet and Mamba2 recurrent mixers. prepare_conv_taps materializes the
+// immutable filter once per forward call; conv_rows then runs the token rows
+// without restructuring it.
+void prepare_conv_taps(const TensorData& weight,
+                       uint32_t kernel_size,
+                       uint32_t columns,
+                       LayerCache& cache);
+void conv_rows(uint32_t kernel_size,
+               const float* bias,
+               LayerCache& cache,
+               float* values,
+               size_t value_stride,
+               size_t first,
+               size_t row_count,
+               uint32_t columns);
 
 inline bool dense_host_storage_available(const TensorData& tensor) noexcept
 {
@@ -46,16 +64,7 @@ inline void require_dense_host_storage(const TensorData& tensor,
 {
     if (!dense_host_storage_available(tensor))
     {
-        std::string detail = role;
-        detail += " dtype=" + std::to_string(static_cast<int>(tensor.dtype));
-        for (uint32_t dimension : tensor.shape)
-        {
-            detail += "x" + std::to_string(dimension);
-        }
-        detail += " mapped=" + std::to_string(tensor.mapped_size)
-                  + " f32=" + std::to_string(tensor.float32_data.size())
-                  + " bf16=" + std::to_string(tensor.bfloat16_data.size());
-        throw std::runtime_error(std::string("Vulkan ") + detail
+        throw std::runtime_error(std::string("Vulkan ") + role
                                  + " execution failed after its host storage was released");
     }
 }

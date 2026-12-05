@@ -20,7 +20,6 @@ struct Mamba2Scratch
 {
     ActivationBuffer normalized;
     ActivationBuffer in_proj;
-    ActivationBuffer conv_xbc;
     ActivationBuffer y_norm;
     ActivationBuffer parameters;
     ActivationBuffer projected;
