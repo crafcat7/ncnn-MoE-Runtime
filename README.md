@@ -64,6 +64,7 @@ python tools/ncnn_moe.py inspect --model PATH/TO/MODEL
 python tools/ncnn_moe.py run --model PATH/TO/MODEL --prompt "Hello" --max-new-tokens 32
 python tools/ncnn_moe.py chat --model PATH/TO/MODEL
 python tools/ncnn_moe.py gen --model PATH/TO/NEMOTRON-H --prompt "A red fox" --size 1024x1024 -o fox.png
+python tools/ncnn_moe.py sessions list
 ```
 
 Common options:
@@ -91,9 +92,6 @@ Then send one JSON object per line:
 {"op":"generate","session_id":"demo","messages":[{"role":"user","content":"Reply with exactly: OK"}],"max_new_tokens":8}
 {"op":"shutdown"}
 ```
-
-The worker emits `ready`, `token`, `metrics`, `done`, and `error` events. A
-request may use either `messages` or `prompt_tokens`.
 
 ### C++ API
 
