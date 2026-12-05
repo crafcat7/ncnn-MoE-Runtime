@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """Import quantized checkpoints into native runtime Safetensors packages.
 
-AWQ/GPTQ retain their integer codes, scales, zero points and group indices.
-AWQ GEMM and legacy GPTQ use their upstream packing conventions:
-https://github.com/casper-hansen/AutoAWQ/blob/main/awq/utils/packing_utils.py
-https://github.com/AutoGPTQ/AutoGPTQ/blob/main/auto_gptq/nn_modules/qlinear/qlinear_cuda_old.py
-GGUF decoding uses llama.cpp's optional gguf package. The Qwen inverse
-transforms and family mappings follow its official converters, pinned for
-review at e467e5b5e5ba43071d6151b3d881deb9300d000e:
+AWQ/GPTQ retain their integer codes, scales, zero points and group indices using
+the upstream packing conventions of AutoAWQ and AutoGPTQ. GGUF decoding uses
+llama.cpp's optional gguf package; the Qwen inverse transforms and family
+mappings follow its official converters, pinned for review at e467e5b5e5ba:
 https://github.com/ggml-org/llama.cpp/tree/e467e5b5e5ba43071d6151b3d881deb9300d000e/conversion
 """
 
@@ -32,64 +29,15 @@ import numpy as np
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.safetensors_header import read_safetensors_header
+from tools.safetensors_header import DTYPES, scan_safetensors
 
 
 AWQ_REVERSE_ORDER = np.asarray([0, 4, 1, 5, 2, 6, 3, 7])
-DTYPES = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "I32": "<i4",
-          "I64": "<i8", "U8": "u1", "I8": "i1", "F8_E4M3": "u1", "F8_E8M0": "u1"}
 ASSETS = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json",
           "merges.txt", "special_tokens_map.json", "added_tokens.json",
           "generation_config.json", "chat_template.jinja", "preprocessor_config.json")
 QWEN_TYPES = {"qwen3_5", "qwen3_5_moe", "qwen4_exp"}
 MODEL_TYPES = QWEN_TYPES | {"qwen3", "gpt_oss", "deepseek_v4"}
-
-
-@dataclass(frozen=True)
-class TensorRange:
-    path: Path
-    dtype: str
-    shape: tuple[int, ...]
-    offset: int
-    size: int
-
-    def read(self) -> np.ndarray:
-        if self.dtype not in DTYPES:
-            raise ValueError(f"unsupported Safetensors dtype: {self.dtype}")
-        dtype = np.dtype(DTYPES[self.dtype])
-        if self.size != math.prod(self.shape) * dtype.itemsize:
-            raise ValueError(f"invalid tensor byte count: {self.path}")
-        if self.size == 0:
-            return np.empty(self.shape, dtype=dtype)
-        return np.memmap(self.path, dtype=dtype, mode="r", offset=self.offset, shape=self.shape)
-
-
-def scan_safetensors(source: Path) -> dict[str, TensorRange]:
-    paths = sorted(source.glob("*.safetensors")) if source.is_dir() else [source]
-    tensors: dict[str, TensorRange] = {}
-    for path in paths:
-        header, data_start = read_safetensors_header(path)
-        intervals = []
-        for name, info in header.items():
-            if name == "__metadata__":
-                continue
-            if not isinstance(info, dict):
-                raise ValueError(f"invalid tensor metadata: {name}")
-            shape, offsets, dtype = info.get("shape"), info.get("data_offsets"), info.get("dtype")
-            if (not isinstance(shape, list) or any(type(x) is not int or x < 0 for x in shape)
-                    or not isinstance(offsets, list) or len(offsets) != 2
-                    or any(type(x) is not int or x < 0 for x in offsets)
-                    or offsets[1] < offsets[0] or data_start + offsets[1] > path.stat().st_size
-                    or not isinstance(dtype, str) or name in tensors):
-                raise ValueError(f"invalid or duplicate tensor metadata: {name}")
-            intervals.append(tuple(offsets))
-            tensors[name] = TensorRange(path, dtype, tuple(shape), data_start + offsets[0], offsets[1] - offsets[0])
-        intervals.sort()
-        if any(left[1] > right[0] for left, right in zip(intervals, intervals[1:])):
-            raise ValueError(f"overlapping tensor ranges: {path}")
-    if not tensors:
-        raise ValueError("source contains no Safetensors tensors")
-    return tensors
 
 
 def as_float(values: np.ndarray, dtype: str) -> np.ndarray:
@@ -226,27 +174,6 @@ def repack_linear(weight: np.ndarray, zeros: np.ndarray, scales: np.ndarray,
             None if g_idx is None else g_idx.astype("<i8"))
 
 
-def dequantize_fp8(values: np.ndarray, scales: np.ndarray) -> np.ndarray:
-    if values.dtype != np.dtype("uint8") or values.ndim < 2:
-        raise ValueError("FP8 weights must have at least two dimensions")
-    rows, columns = values.shape[-2:]
-    if (scales.shape != (*values.shape[:-2], (rows + 127) // 128, (columns + 127) // 128)
-            or not np.all(np.isfinite(scales)) or np.any(scales <= 0)):
-        raise ValueError("invalid FP8 weight_scale_inv shape or values")
-    bits = np.arange(256, dtype=np.uint8)
-    exponent, mantissa = ((bits >> 3) & 15).astype(np.int16), (bits & 7).astype(np.float32)
-    table = np.where(exponent == 0, mantissa * np.float32(2 ** -9),
-                     np.ldexp(1 + mantissa / 8, exponent - 7))
-    table = np.where(bits & 128, -table, table).astype(np.float32)
-    table[(bits & 127) == 127] = np.nan
-    output = table[values]
-    # weight_scale_inv is the multiplier used to reconstruct the weight.
-    for row in range(0, rows, 128):
-        for column in range(0, columns, 128):
-            output[..., row:row + 128, column:column + 128] *= scales[..., row // 128, column // 128, None, None]
-    return output
-
-
 def safetensor_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[str, str, np.ndarray]]:
     method, quant = validate_quantization(config)
     tensors = scan_safetensors(source)
@@ -258,10 +185,8 @@ def safetensor_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[s
         if name.endswith("_blocks"):
             scale_name = name[:-len("blocks")] + "scales"
             scale = tensors.get(scale_name)
-            if (config.get("model_type") != "gpt_oss" or scale is None
-                    or info.dtype != "U8" or scale.dtype != "U8"
-                    or len(info.shape) != 4 or info.shape[-1] != 16
-                    or scale.shape != info.shape[:-1]):
+            if (config.get("model_type") != "gpt_oss" or scale is None or info.dtype != "U8" or scale.dtype != "U8"
+                    or len(info.shape) != 4 or info.shape[-1] != 16 or scale.shape != info.shape[:-1]):
                 raise ValueError(f"invalid source MXFP4 pair: {name}")
             consumed.update((name, scale_name))
             quantized_count += 1
@@ -270,9 +195,9 @@ def safetensor_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[s
         elif info.dtype == "I8" and name.endswith(".weight"):
             scale_name = name[:-len("weight")] + "scale"
             scale = tensors.get(scale_name)
-            if (scale is None or scale.dtype != "F8_E8M0" or len(info.shape) != 2
-                    or info.shape[0] <= 0 or info.shape[1] <= 0
-                    or info.shape[1] % 16 or scale.shape != (info.shape[0], info.shape[1] // 16)):
+            if (scale is None or scale.dtype != "F8_E8M0" or len(info.shape) != 2 or info.shape[0] <= 0
+                    or info.shape[1] <= 0 or info.shape[1] % 16
+                    or scale.shape != (info.shape[0], info.shape[1] // 16)):
                 raise ValueError(f"invalid source MXFP4 pair: {name}")
             consumed.update((name, scale_name))
             quantized_count += 1
@@ -543,10 +468,9 @@ def validate_gguf_metadata(reader: Any, architecture: str, config: dict[str, Any
     if architecture == "qwen35" or architecture == "qwen3":
         expected["feed_forward_length"] = text.get("intermediate_size")
     elif architecture in {"qwen35moe", "qwen4exp"}:
-        expected["expert_feed_forward_length"] = text.get("moe_intermediate_size")
-        expected["expert_shared_feed_forward_length"] = text.get("shared_expert_intermediate_size")
-        expected["expert_count"] = text.get("num_experts")
-        expected["expert_used_count"] = text.get("num_experts_per_tok")
+        expected.update({"expert_feed_forward_length": text.get("moe_intermediate_size"),
+                         "expert_shared_feed_forward_length": text.get("shared_expert_intermediate_size"),
+                         "expert_count": text.get("num_experts"), "expert_used_count": text.get("num_experts_per_tok")})
     elif architecture == "gpt-oss":
         expected.update({"expert_feed_forward_length": text.get("intermediate_size"),
                          "expert_count": text.get("num_local_experts"), "expert_used_count": text.get("experts_per_token"),
@@ -593,8 +517,7 @@ GGUF_NATIVE_FORMATS = {
 
 
 def native_gguf_matrix(name: str, tensor: Any, shape: tuple[int, ...],
-                       config: dict[str, Any], data: np.ndarray | None = None
-                       ) -> Iterator[tuple[str, str, np.ndarray]]:
+                       config: dict[str, Any], data: np.ndarray | None = None) -> Iterator[tuple[str, str, np.ndarray]]:
     """Keep GGML blocks intact and describe column transforms on input vectors."""
     encoding = GGUF_NATIVE_FORMATS.get(tensor.tensor_type.name)
     if encoding is None or len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
@@ -648,8 +571,7 @@ def gguf_mxfp4_rows(data: np.ndarray, rows: int, columns: int) -> tuple[np.ndarr
 
 
 def native_gguf_mxfp4_matrix(name: str, tensor: Any, shape: tuple[int, ...],
-                             config: dict[str, Any], data: np.ndarray | None = None
-                             ) -> Iterator[tuple[str, str, np.ndarray]]:
+                             config: dict[str, Any], data: np.ndarray | None = None) -> Iterator[tuple[str, str, np.ndarray]]:
     """Store GGUF MXFP4 codes/scales in the canonical separated Safetensors pair."""
     if (tensor.tensor_type.name != "MXFP4" or len(shape) != 2
             or not name.endswith(".weight") or name.endswith(("norm.weight", "conv1d.weight"))):
@@ -831,8 +753,7 @@ def gguf_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[str, st
                 _, block_elements, block_bytes = encoding
                 if columns % block_elements:
                     raise ValueError("PLE native block embedding columns are not block-aligned")
-                values = np.asarray(table.data).view(np.uint8).reshape(
-                    rows, columns // block_elements * block_bytes)
+                values = np.asarray(table.data).view(np.uint8).reshape(rows, columns // block_elements * block_bytes)
             elif table.tensor_type.name == "MXFP4":
                 values = np.asarray(table.data).view(np.uint8).reshape(rows, columns // 32 * 17)
             else:
@@ -920,8 +841,7 @@ def gguf_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[str, st
         if expert:
             count, hidden, intermediate = expert_geometry(config)
             role = expert[2]
-            rows, columns = ((hidden, intermediate) if role == "down" else
-                             (intermediate * (2 if role == "gate_up" else 1), hidden))
+            rows, columns = (hidden, intermediate) if role == "down" else (intermediate * (2 if role == "gate_up" else 1), hidden)
             if tuple(reversed(tensor.shape)) != (count, rows, columns):
                 raise ValueError(f"GGUF expert shape disagrees with canonical config: {tensor.name}")
             encoding = GGUF_NATIVE_FORMATS.get(tensor.tensor_type.name)
@@ -1085,8 +1005,8 @@ class ShardWriter:
             if set(sources) != {(expert, role) for expert in range(count) for role in ("gate", "up", "down")}:
                 raise ValueError(f"incomplete unfused Expert bank: {prefix}")
             if any(name + suffix in self.weight_map for name in sources.values()
-                   for suffix in (".__int4_shape", ".__qnk_shape")) or any(
-                       self.weight_map.get(name[:-len("weight")] + "scale") for name in sources.values()):
+                   for suffix in (".__int4_shape", ".__qnk_shape")
+                   ) or any(self.weight_map.get(name[:-len("weight")] + "scale") for name in sources.values()):
                 # Keep the entire bank separate, including any floating-point
                 # projections; the runtime binds each expert projection once.
                 for (_, role), name in sources.items():
@@ -1112,7 +1032,7 @@ class ShardWriter:
                         raise ValueError(f"invalid unfused Expert shape: {name}")
                 continue
             for destination, roles, shape in (("gate_up_proj", ("gate", "up"), (count, intermediate * 2, hidden)),
-                                               ("down_proj", ("down",), (count, hidden, intermediate))):
+                                              ("down_proj", ("down",), (count, hidden, intermediate))):
                 path = self.root / "expert-bank.tmp"
                 bank = np.memmap(path, dtype="<u2", mode="w+", shape=shape)
                 for expert in range(count):
@@ -1126,7 +1046,7 @@ class ShardWriter:
                             raise ValueError(f"invalid unfused Expert shape/dtype: {name}")
                         converted = values if info.dtype == "BF16" else to_bfloat16(values)
                         bank[expert, index * expected[0]:(index + 1) * expected[0], :] = converted
-                        self.total_size -= info.size
+                        self.total_size -= info.byte_count
                         del self.weight_map[name]
                         del values, converted
                         (self.root / filename).unlink()
@@ -1188,7 +1108,8 @@ def import_package(source: Path, output: Path, config_directory: Path | None = N
         for name in ASSETS:
             if (assets / name).is_file():
                 shutil.copyfile(assets / name, temporary / name)
-        (temporary / "config.json").write_text(json.dumps(normalized_config(config, source.suffix.lower() == ".gguf"), indent=2) + "\n")
+        (temporary / "config.json").write_text(
+            json.dumps(normalized_config(config, source.suffix.lower() == ".gguf"), indent=2) + "\n")
         os.rename(temporary, output)
         return writer.total_size
     except BaseException:
@@ -1197,18 +1118,16 @@ def import_package(source: Path, output: Path, config_directory: Path | None = N
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Requires NumPy; GGUF additionally requires gguf. Outputs one tensor per shard.\n"
-               "AWQ/GPTQ retain packed INT4 codes, scales, zero points and GPTQ group indices.\n"
-               "GGUF quantized embeddings and linear matrices retain blocks, with input column maps when needed.\n"
-               "GGUF MXFP4 experts and HF FP8/MXFP4 retain codes and scales. Unsupported quantized matrices fail.\n"
-               "Supports AWQ GEMM 4-bit; legacy GPTQ 4-bit (including g_idx/desc_act);\n"
-               "FP8 E4M3 weight_scale_inv 128x128; plain BF16/F16/F32 Safetensors.\n"
-               "Uses canonical config/tokenizer assets; Qwen requires wrapped text_config.\n"
-               "GGUF: qwen35/qwen35moe/qwen4exp/gpt-oss/deepseek4, target-only (MTP tensors skipped).\n"
-               "Standalone DSpark dflash contains only draft weights and requires a complete HF target+mtp source. No Hadamard,\n"
-               "Standard numbered split GGUF packages are supported. No GPTQ v2/Marlin, AWQ GEMV, or compressed-tensors packages.\n"
-               "Unknown schemas/tensors fail; runtime architecture restrictions still apply.")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog=(
+            "Requires NumPy; GGUF additionally requires gguf. Outputs one tensor per shard.\n"
+            "AWQ/GPTQ retain packed INT4 codes/scales/zero points/group indices; FP8 E4M3 keeps "
+            "weight_scale_inv 128x128; plain BF16/F16/F32 Safetensors are converted.\n"
+            "GGUF quantized embeddings/linears keep blocks with input column maps; GGUF MXFP4 experts "
+            "and HF MXFP4/FP8 keep codes and scales; unsupported quantized matrices fail.\n"
+            "GGUF: qwen35/qwen35moe/qwen4exp/gpt-oss/deepseek4, target-only (MTP tensors skipped); "
+            "standalone DSpark dflash is rejected. Standard numbered split GGUF packages are supported.\n"
+            "No GPTQ v2/Marlin, AWQ GEMV, or compressed-tensors packages; unknown schemas/tensors fail."
+        ))
     parser.add_argument("source", type=Path, help="HF Safetensors directory/file or GGUF file (any shard of a standard split)")
     parser.add_argument("output", type=Path, help="New destination directory; must not exist")
     parser.add_argument("--config", type=Path, help="Canonical HF config/tokenizer directory (required for GGUF)")

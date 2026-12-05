@@ -23,10 +23,15 @@ from tools.vision_l24sq import (
     VisionError,
     extract_image_blocks,
     image_generation_budget,
+    image_grid,
     parse_image_size,
+    parse_size_header,
 )
 from tools.worker_client import (
-    THINK_TAG_RE,
+    GEMMA4_CLOSE,
+    GEMMA4_OPEN,
+    THINK_CLOSE,
+    THINK_OPEN,
     AdapterError,
     Completion,
     ModelProfile,
@@ -37,6 +42,10 @@ from tools.worker_client import (
 
 _LARGE_IMAGE_TOKENS = 8192
 _SUGGESTED_GPU_CACHE_MB = 2000
+_COMMANDS = (
+    "/gen", "/img", "/size", "/think", "/open", "/save", "/stats", "/reasoning",
+    "/context", "/compact", "/reset", "/new", "/sessions", "/clear", "/help", "/quit",
+)
 
 
 def _optional_rich() -> tuple[Any, Any]:
@@ -61,13 +70,11 @@ def _optional_prompt_toolkit() -> tuple[Any, Any, Any]:
 
 
 def _input_key_bindings() -> Any:
-    """Keep pasted multi-line drafts buffered; only a manual Enter sends them.
+    """Buffer pasted multi-line drafts so only a manual Enter submits them.
 
-    The session runs in multiline mode so a bracketed paste (multi-line text,
-    blank lines included) lands in the buffer instead of executing per line.
     Enter always submits the whole draft; Ctrl+J (and Alt+Enter where the
-    terminal forwards it) inserts a newline for hand-written multi-line prompts;
-    Ctrl+D submits a non-empty draft and exits on an empty one.
+    terminal forwards it) inserts a newline; Ctrl+D submits a non-empty draft
+    and exits on an empty one.
     """
     from prompt_toolkit.key_binding import KeyBindings
 
@@ -87,9 +94,8 @@ def _input_key_bindings() -> Any:
 
     @bindings.add("c-d")
     def _(event: Any) -> None:
-        buffer = event.current_buffer
-        if buffer.text:
-            buffer.validate_and_handle()
+        if event.current_buffer.text:
+            event.current_buffer.validate_and_handle()
         else:
             event.app.exit(exception=EOFError)
 
@@ -99,41 +105,34 @@ def _input_key_bindings() -> Any:
 def _format_bytes_gb(value: Any) -> str:
     if not isinstance(value, (int, float)):
         return "N/A"
-    gb = float(value) / 1_000_000_000.0
-    if gb < 0.01 and value > 0:
+    if 0 < value < 10_000_000:
         return f"{float(value) / 1_000_000.0:.1f} MB"
-    return f"{gb:.2f} GB"
+    return f"{float(value) / 1_000_000_000.0:.2f} GB"
 
 
 def _format_duration_ms(value: Any) -> str:
     if not isinstance(value, (int, float)):
         return "N/A"
-    ms = float(value)
-    return f"{ms / 1000.0:.2f} s" if ms >= 1000.0 else f"{ms:.0f} ms"
+    return f"{float(value) / 1000.0:.2f} s" if value >= 1000.0 else f"{float(value):.0f} ms"
 
 
 def _file_link(path: Path) -> str:
     """Clickable file:// hyperlink on terminals; plain path otherwise."""
     resolved = path.expanduser().resolve()
-    if not sys.stderr.isatty():
-        return str(resolved)
-    return f"\x1b]8;;{resolved.as_uri()}\x1b\\{resolved}\x1b]8;;\x1b\\"
+    return f"\x1b]8;;{resolved.as_uri()}\x1b\\{resolved}\x1b]8;;\x1b\\" if sys.stderr.isatty() else str(resolved)
 
 
 def format_summary_bar(done: dict[str, Any], context_limit: int | None, reused: bool) -> str:
-    timing = done.get("timing", {}) if isinstance(done.get("timing"), dict) else {}
-    cache = done.get("cache", {}) if isinstance(done.get("cache"), dict) else {}
+    timing = done.get("timing") if isinstance(done.get("timing"), dict) else {}
+    cache = done.get("cache") if isinstance(done.get("cache"), dict) else {}
     parts: list[str] = []
-    if isinstance(timing.get("prompt_tps"), (int, float)):
-        parts.append(f"Prompt {float(timing['prompt_tps']):.1f} t/s")
-    if isinstance(timing.get("gen_tps"), (int, float)):
-        parts.append(f"Gen {float(timing['gen_tps']):.1f} t/s")
+    for key, label in (("prompt_tps", "Prompt"), ("gen_tps", "Gen")):
+        if isinstance(timing.get(key), (int, float)):
+            parts.append(f"{label} {float(timing[key]):.1f} t/s")
     if isinstance(timing.get("ttft_ms"), (int, float)):
         parts.append(f"TTFT {_format_duration_ms(timing['ttft_ms'])}")
-    seq = done.get("seq")
-    if isinstance(seq, int):
-        lim = f"{context_limit:,}" if context_limit else "auto"
-        parts.append(f"Ctx {seq:,}/{lim}")
+    if isinstance(done.get("seq"), int):
+        parts.append(f"Ctx {done['seq']:,}/{f'{context_limit:,}' if context_limit else 'auto'}")
     if isinstance(cache.get("hit_rate"), (int, float)):
         parts.append(f"Cache {float(cache['hit_rate']) * 100:.0f}%")
     if reused:
@@ -144,17 +143,15 @@ def format_summary_bar(done: dict[str, Any], context_limit: int | None, reused: 
 def _extract_inline_images(prompt: str) -> tuple[str, list[Path]]:
     """Extract @path/to/image.png or @"path with spaces" references from user prompt."""
     found: list[Path] = []
-    pattern = re.compile(r'@(?:"([^"]+)"|\'([^\']+)\'|([^\s]+))')
 
     def replace(match: re.Match[str]) -> str:
-        raw = match.group(1) or match.group(2) or match.group(3)
-        candidate = Path(raw).expanduser()
+        candidate = Path(match.group(1) or match.group(2) or match.group(3)).expanduser()
         if candidate.is_file():
             found.append(candidate.resolve())
             return ""
         return match.group(0)
 
-    cleaned = re.sub(r"\s{2,}", " ", pattern.sub(replace, prompt)).strip()
+    cleaned = re.sub(r"\s{2,}", " ", re.sub(r'@(?:"([^"]+)"|\'([^\']+)\'|([^\s]+))', replace, prompt)).strip()
     return cleaned, found
 
 
@@ -162,52 +159,23 @@ class ConversationApp:
     """Unified controller for one-shot runs, image generation, and interactive chat."""
 
     def __init__(
-        self,
-        *,
-        profile: ModelProfile,
-        client: WorkerClient,
-        store: SessionStore,
-        settings: dict[str, Any],
-        stream: bool = True,
-        max_new_tokens: int = 0,
-        temperature: float | None = None,
-        top_k: int | None = None,
-        top_p: float | None = None,
-        min_p: float = 0.0,
-        seed: int = 0,
-        prefill_chunk_size: int = 0,
-        context_tokens: int = 0,
-        metrics_interval_ms: int = 0,
-        vision_device: str = "auto",
-        keep_vision_loaded: bool = False,
-        default_size: tuple[int, int] = DEFAULT_IMAGE_SIZE,
-        system_prompt: str = "",
-        record: dict[str, Any] | None = None,
-        ephemeral: bool = False,
-        title: str = "",
-        banner: bool = True,
+        self, *, profile: ModelProfile, client: WorkerClient, store: SessionStore,
+        settings: dict[str, Any], stream: bool = True, max_new_tokens: int = 0,
+        temperature: float | None = None, top_k: int | None = None, top_p: float | None = None,
+        min_p: float = 0.0, seed: int = 0, prefill_chunk_size: int = 0, context_tokens: int = 0,
+        metrics_interval_ms: int = 0, vision_device: str = "auto", keep_vision_loaded: bool = False,
+        default_size: tuple[int, int] = DEFAULT_IMAGE_SIZE, system_prompt: str = "",
+        record: dict[str, Any] | None = None, ephemeral: bool = False, title: str = "",
         strict_image_grid: bool = False,
     ) -> None:
-        self.profile = profile
-        self.client = client
-        self.store = store
-        self.settings = settings
+        self.profile, self.client, self.store, self.settings = profile, client, store, settings
         self.output_dir = (Path.cwd() / "outputs").resolve()
-        self.stream = stream
-        self.max_new_tokens = max_new_tokens
-        self.temperature = temperature
-        self.top_k = top_k
-        self.top_p = top_p
-        self.min_p = min_p
-        self.seed = seed
-        self.prefill_chunk_size = prefill_chunk_size
-        self.context_tokens = context_tokens
+        self.stream, self.max_new_tokens = stream, max_new_tokens
+        self.temperature, self.top_k, self.top_p, self.min_p = temperature, top_k, top_p, min_p
+        self.seed, self.prefill_chunk_size, self.context_tokens = seed, prefill_chunk_size, context_tokens
         self.metrics_interval_ms = metrics_interval_ms
-        self.vision_device = vision_device
-        self.keep_vision_loaded = keep_vision_loaded
-        self.default_size = default_size
-        self.ephemeral = ephemeral
-        self.banner = banner
+        self.vision_device, self.keep_vision_loaded = vision_device, keep_vision_loaded
+        self.default_size, self.ephemeral = default_size, ephemeral
         self.strict_image_grid = strict_image_grid
 
         console_cls, panel_cls = _optional_rich()
@@ -224,24 +192,17 @@ class ConversationApp:
         self.record = record or self._new_record(title or "New conversation")
         if record:
             self.messages = [
-                msg for msg in record.get("messages", [])
-                if isinstance(msg, dict) and "role" in msg and "content" in msg
+                msg for msg in record.get("messages", []) if isinstance(msg, dict) and "role" in msg and "content" in msg
             ]
-        if system_prompt and not any(m.get("role") == "system" for m in self.messages):
+        if system_prompt and not any(msg.get("role") == "system" for msg in self.messages):
             self.messages.insert(0, {"role": "system", "content": system_prompt})
 
-        self.client.create_session(
-            self.native_session_id,
-            seed=self.seed,
-            prefill_chunk_size=self.prefill_chunk_size,
-        )
+        self.client.create_session(self.native_session_id, seed=self.seed, prefill_chunk_size=self.prefill_chunk_size)
         if record and self.messages:
             try:
                 replay = self.client.compact(
-                    self.native_session_id,
-                    messages=self.messages,
-                    enable_thinking=self.profile.thinking,
-                    context_tokens=self.context_limit,
+                    self.native_session_id, messages=self.messages,
+                    enable_thinking=self.profile.thinking, context_tokens=self.context_limit,
                 )
                 self._status(f"resumed {record.get('id')} ({len(self.messages)} msgs, {replay.get('seq', 0)} tokens)")
             except (WorkerError, AdapterError) as error:
@@ -249,17 +210,12 @@ class ConversationApp:
 
     @property
     def context_limit(self) -> int | None:
-        if self.context_tokens > 0:
-            return self.context_tokens
-        return self.profile.context_limit
+        return self.context_tokens if self.context_tokens > 0 else self.profile.context_limit
 
     def _new_record(self, title: str) -> dict[str, Any]:
         return {
-            "id": self.store.new_id(),
-            "title": title,
-            "model_type": self.profile.model_type,
-            "model_fingerprint": self.profile.model_fingerprint,
-            "messages": self.messages,
+            "id": self.store.new_id(), "title": title, "model_type": self.profile.model_type,
+            "model_fingerprint": self.profile.model_fingerprint, "messages": self.messages,
         }
 
     def _vision_tokenizer(self) -> L24SQVisionTokenizer:
@@ -267,9 +223,7 @@ class ConversationApp:
             if self.profile.vision_tokenizer_dir is None:
                 raise VisionError("Nemotron-Labs-Image-Tokenizer directory not found alongside model")
             self._vision = L24SQVisionTokenizer(
-                self.profile.vision_tokenizer_dir,
-                device=self.vision_device,
-                offload=not self.keep_vision_loaded,
+                self.profile.vision_tokenizer_dir, device=self.vision_device, offload=not self.keep_vision_loaded
             )
         return self._vision
 
@@ -287,42 +241,12 @@ class ConversationApp:
             if msg.get("role") == "user":
                 content = msg.get("content")
                 text = content if isinstance(content, str) else " ".join(
-                    p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+                    part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"
                 )
                 if text.strip() and self.record.get("title") == "New conversation":
                     self.record["title"] = text.strip().splitlines()[0][:60]
                 break
         self.store.save(self.record)
-
-    def show_banner(self) -> None:
-        ready = self.client.ready
-        res = ready.get("resources", {})
-        hw = ready.get("hardware", {})
-        gpus = hw.get("gpus", [])
-        gpu_text = ", ".join(f"{g.get('name')} ({_format_bytes_gb(g.get('heap_budget_bytes'))})" for g in gpus) or "CPU only"
-        prompt_cls, _, _ = _optional_prompt_toolkit()
-        input_hint = "Enter to send · Ctrl+J newline · Ctrl+D send/quit" if prompt_cls is not None else "Enter to send"
-        vis_status = self.profile.vision_summary()
-        lines = [
-            f"Model     {self.profile.model.name} ({self.profile.model_type})",
-            f"Backend   {res.get('backend', 'auto')} · {res.get('expert_memory', 'auto')} · {gpu_text}",
-            f"Memory    RAM budget {_format_bytes_gb(res.get('host_memory_bytes'))} · Expert cache {_format_bytes_gb(res.get('expert_cache_bytes'))}",
-            f"Vision    {vis_status} · default size {self.default_size[0]}x{self.default_size[1]}",
-            f"Session   {self.record['id']} · type /help for commands or @image.png to attach images",
-            f"Input     {input_hint}",
-        ]
-        if self.console is not None and self.panel_cls is not None:
-            if self.banner:
-                self.console.print(f"[bold]{APP_NAME}[/bold]  [dim]{TAGLINE}[/dim]", highlight=False)
-            self.console.print(self.panel_cls("\n".join(lines), title=APP_NAME, border_style="cyan"))
-        else:
-            print("-" * 64, file=sys.stderr)
-            if self.banner:
-                print(f"{APP_NAME} - {TAGLINE}", file=sys.stderr)
-                print("-" * 64, file=sys.stderr)
-            for line in lines:
-                print(line, file=sys.stderr)
-            print("-" * 64, file=sys.stderr, flush=True)
 
     def _sampling_params(self) -> tuple[float, int, float]:
         def_temp, def_k, def_p = self.profile.default_sampling()
@@ -346,49 +270,230 @@ class ConversationApp:
             self._status(f"gen {timing.get('gen_tps', 'N/A')} t/s · {timing.get('output_tokens', 0)} tokens")
             return
         if kind == "v":
-            ids = event.get("ids", [])
             vis_row = self.profile.vision.vis_row_id
-            for tid in ids:
-                if tid == vis_row:
-                    state["vis_rows"] += 1
-                else:
-                    state["vis_codes"] += 1
+            for token_id in event.get("ids", []):
+                state["vis_rows" if token_id == vis_row else "vis_codes"] += 1
             if self.stream:
                 elapsed = max(1e-3, time.monotonic() - state["t0"])
-                total_toks = state["vis_codes"] + state["vis_rows"] + len(state["text_ids"])
-                rate = total_toks / elapsed
+                total = state["vis_codes"] + state["vis_rows"] + len(state["text_ids"])
+                rate = total / elapsed
                 if expected_grid is not None:
                     gw, gh = expected_grid
-                    target = gw * gh
-                    eta = max(0.0, (target - state["vis_codes"]) / max(rate, 0.1))
-                    msg = f"  Rendering {gw * 16}x{gh * 16} [row {state['vis_rows']}/{gh} · {state['vis_codes']}/{target} vis · {rate:.1f} t/s · ETA {eta:.0f}s]"
+                    eta = max(0.0, (gw * gh - state["vis_codes"]) / max(rate, 0.1))
+                    message = (f"  Rendering {gw * 16}x{gh * 16} [row {state['vis_rows']}/{gh} · "
+                               f"{state['vis_codes']}/{gw * gh} vis · {rate:.1f} t/s · ETA {eta:.0f}s]")
                 else:
-                    msg = f"  Rendering image [row {state['vis_rows']} · {state['vis_codes']} vis · {rate:.1f} t/s]"
-                sys.stderr.write("\r" + msg.ljust(78))
+                    message = f"  Rendering image [row {state['vis_rows']} · {state['vis_codes']} vis · {rate:.1f} t/s]"
+                sys.stderr.write("\r" + message.ljust(78))
                 sys.stderr.flush()
                 state["vis_line_active"] = True
             return
         if kind != "t":
             return
-
-        text = str(event.get("s", ""))
-        tid = int(event.get("id", -1))
-        state["text_ids"].append(tid)
-        if tid in self.profile.stop_tokens:
-            return
-        if self.profile.vision.enabled and tid in (self.profile.vision.img_start_id, self.profile.vision.img_end_id):
-            if tid == self.profile.vision.img_end_id:
+        text, token_id = str(event.get("s", "")), int(event.get("id", -1))
+        state["text_ids"].append(token_id)
+        vision = self.profile.vision
+        if vision.enabled and token_id in (vision.img_start_id, vision.img_end_id):
+            if token_id == vision.img_end_id:
                 self._clear_progress_line(state)
             return
-
+        name = self.profile.name
+        token_is_stop = event.get("stop") is True or token_id in self.profile.stop_tokens
+        if name == "gemma4" and token_is_stop:
+            return
+        if name == "deepseek-v4" and token_id == 1:
+            marker = "\uff5cend\u2581of\u2581sentence\uff5c"
+            if text.endswith(marker):
+                text = text[: -len(marker)]
+            if not text:
+                return
+        if token_is_stop and name != "gpt-oss" and not name.startswith("qwen"):
+            return
         state["text_chunks"].append(text)
         if not self.stream:
             return
         self._clear_progress_line(state)
-        visible = THINK_TAG_RE.sub("", text)
-        if visible:
-            sys.stdout.write(visible)
-            sys.stdout.flush()
+        if name.startswith("qwen") and token_is_stop:
+            state["ended_with_stop_token"] = True
+        if name == "gpt-oss":
+            self._stream_harmony(token_id, text, state)
+            return
+        stream_text = self._stream_gemma4(text, state) if name == "gemma4" else text
+        if stream_text:
+            self._stream_thinking(stream_text, state)
+
+    @staticmethod
+    def _marker_suffix(text: str, marker: str) -> str:
+        """Longest tail that could still grow into the marker at a chunk boundary."""
+        for length in range(min(len(marker) - 1, len(text)), 0, -1):
+            if text.endswith(marker[:length]):
+                return text[-length:]
+        return ""
+
+    def _stream_channel(self, kind: str, chunk: str, state: dict[str, Any]) -> None:
+        if kind == "reasoning":
+            if not self.profile.thinking:
+                return
+            if not state.get("reasoning_started"):
+                chunk = chunk.lstrip("\n")
+                if not chunk:
+                    return
+                state["reasoning_started"] = True
+                sys.stdout.write("\n[reasoning]\n")
+        else:
+            if state.get("reasoning_started") and not state.get("answer_started"):
+                chunk = chunk.lstrip("\n")
+                if not chunk:
+                    return
+                state["answer_started"] = True
+                sys.stdout.write("\n[answer]\n")
+            else:
+                state["answer_started"] = True
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+
+    def _stream_thinking(self, text: str, state: dict[str, Any]) -> None:
+        markers = ((THINK_OPEN, True), (THINK_CLOSE, False))
+        buffer = state.get("think_carry", "") + text
+        reasoning = state.get("think_reasoning", self.profile.thinking and self.profile.name != "gemma4")
+        segments: list[tuple[bool, str]] = []
+        while True:
+            match = None
+            for marker, next_reasoning in markers:
+                index = buffer.find(marker)
+                if index >= 0 and (match is None or index < match[0]
+                                   or (index == match[0] and len(marker) > len(match[1]))):
+                    match = (index, marker, next_reasoning)
+            if match is None:
+                break
+            index, marker, next_reasoning = match
+            if index:
+                segments.append((reasoning, buffer[:index]))
+            reasoning = next_reasoning
+            buffer = buffer[index + len(marker) :]
+            if buffer.startswith("\n"):
+                buffer = buffer[1:]
+        carry = 0
+        for marker, _ in markers:
+            carry = max(carry, len(self._marker_suffix(buffer, marker)))
+        if carry < len(buffer):
+            segments.append((reasoning, buffer[: len(buffer) - carry]))
+        state["think_carry"] = buffer[len(buffer) - carry :]
+        state["think_reasoning"] = reasoning
+        for in_reasoning, chunk in segments:
+            self._stream_channel("reasoning" if in_reasoning else "answer", chunk, state)
+
+    def _stream_gemma4(self, text: str, state: dict[str, Any]) -> str:
+        gemma = state.setdefault("gemma4_state", {"buffer": "", "in_thought": False, "opened": False})
+        gemma["buffer"] += text
+        output: list[str] = []
+        while True:
+            buffer = gemma["buffer"]
+            if gemma["in_thought"]:
+                index = buffer.find(GEMMA4_CLOSE)
+                if index < 0:
+                    keep = self._marker_suffix(buffer, GEMMA4_CLOSE)
+                    if self.profile.thinking:
+                        output.append(buffer[: len(buffer) - len(keep)] if keep else buffer)
+                    gemma["buffer"] = keep
+                    break
+                if self.profile.thinking:
+                    output.append(buffer[:index])
+                    output.append(THINK_CLOSE)
+                gemma["buffer"] = buffer[index + len(GEMMA4_CLOSE) :]
+                gemma["in_thought"] = False
+                continue
+            if gemma["opened"]:
+                output.append(buffer)
+                gemma["buffer"] = ""
+                break
+            index = buffer.find(GEMMA4_OPEN)
+            if index < 0:
+                keep = self._marker_suffix(buffer, GEMMA4_OPEN)
+                output.append(buffer[: len(buffer) - len(keep)] if keep else buffer)
+                gemma["buffer"] = keep
+                break
+            output.append(buffer[:index])
+            rest = buffer[index + len(GEMMA4_OPEN) :]
+            if "\n" not in rest:
+                gemma["buffer"] = GEMMA4_OPEN + rest
+                break
+            channel, gemma["buffer"] = rest.split("\n", 1)
+            if channel == "thought":
+                if self.profile.thinking:
+                    output.append(THINK_OPEN)
+                gemma["in_thought"] = True
+                gemma["opened"] = True
+            else:
+                output.append(GEMMA4_OPEN + channel + "\n")
+        return "".join(output)
+
+    def _stream_harmony(self, token_id: int, text: str, state: dict[str, Any]) -> None:
+        harmony = state.setdefault(
+            "harmony_state",
+            {
+                "body": False,
+                "channel": "answer",
+                "expect_channel": False,
+                "channel_text": [],
+                "reasoning_parts": [],
+                "answer_parts": [],
+                "reasoning_started": False,
+                "answer_started": False,
+            },
+        )
+        special = {
+            200006: ("start", "<|start|>"),
+            200007: ("end", "<|end|>"),
+            200008: ("message", "<|message|>"),
+            200005: ("channel", "<|channel|>"),
+            200002: ("return", "<|return|>"),
+            200012: ("call", "<|call|>"),
+        }.get(token_id)
+        kind, framing_text = special if special is not None else (None, "")
+        body_text = text[: -len(framing_text)] if framing_text and text.endswith(framing_text) else text
+        if harmony["body"] and kind is None:
+            harmony["reasoning_parts" if harmony["channel"] == "reasoning" else "answer_parts"].append(text)
+            self._stream_channel(harmony["channel"], text, harmony)
+            return
+        if harmony["body"] and kind is not None:
+            if body_text:
+                harmony["reasoning_parts" if harmony["channel"] == "reasoning" else "answer_parts"].append(body_text)
+                self._stream_channel(harmony["channel"], body_text, harmony)
+            harmony["body"] = False
+        if kind == "start":
+            harmony["channel"] = "answer"
+            harmony["expect_channel"] = False
+            harmony["channel_text"].clear()
+        elif kind == "channel":
+            harmony["expect_channel"] = True
+            harmony["channel_text"].clear()
+        elif kind == "message":
+            channel = "".join(harmony["channel_text"]).strip()
+            harmony["channel"] = "reasoning" if channel == "analysis" else "answer"
+            harmony["channel_text"].clear()
+            harmony["expect_channel"] = False
+            harmony["body"] = True
+        elif kind in {"end", "return", "call"}:
+            harmony["body"] = False
+            harmony["channel"] = "answer"
+            harmony["expect_channel"] = False
+            harmony["channel_text"].clear()
+        elif harmony["expect_channel"]:
+            harmony["channel_text"].append(text)
+
+    def _decode_streamed(self, state: dict[str, Any]) -> Completion:
+        name = self.profile.name
+        if name == "gpt-oss":
+            harmony = state.get("harmony_state") or {}
+            return Completion(
+                "".join(harmony.get("reasoning_parts", [])).strip(),
+                "".join(harmony.get("answer_parts", [])).strip(),
+            )
+        text = "".join(state["text_chunks"])
+        if name.startswith("qwen") and state.get("ended_with_stop_token"):
+            text = text.rstrip().rstrip("\ufffd").rstrip()
+        return self.profile.decode_completion_text(text)
 
     def _save_images(
         self,
@@ -398,53 +503,42 @@ class ConversationApp:
         *,
         raw_text: str = "",
     ) -> None:
-        header_size: tuple[int, int] | None = None
-        match = re.search(r"height\s*=\s*(\d+)\s+width\s*=\s*(\d+)", raw_text)
-        if match is not None:
-            header_size = (int(match.group(2)), int(match.group(1)))
         blocks = extract_image_blocks(
-            token_stream,
-            self.profile.vision,
-            expected_size=expected_size,
-            header_size=header_size,
-            repair=not self.strict_image_grid,
+            token_stream, self.profile.vision, expected_size=expected_size,
+            header_size=parse_size_header(raw_text), repair=not self.strict_image_grid,
         )
         if not blocks:
             return
-        vt = self._vision_tokenizer()
-        for idx, block in enumerate(blocks):
+        vision_tokenizer = self._vision_tokenizer()
+        for index, block in enumerate(blocks):
             if block.repaired:
                 self._status(f"image grid repaired: {block.repair_note}")
-            img = vt.decode_codes(block.codes, block.height, block.width)
+            image = vision_tokenizer.decode_codes(block.codes, block.height, block.width)
             if output_path is not None:
-                dest = output_path if idx == 0 else output_path.with_stem(f"{output_path.stem}_{idx}")
+                destination = output_path if index == 0 else output_path.with_stem(f"{output_path.stem}_{index}")
             else:
                 self.output_dir.mkdir(parents=True, exist_ok=True)
-                stamp = time.strftime("%Y%m%d_%H%M%S")
-                suffix = f"_{idx}" if idx > 0 else ""
-                dest = self.output_dir / f"img_{stamp}{suffix}.png"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            img.save(dest)
-            self.last_image = img
-            self.last_image_path = dest
-            print(f"[saved {block.width}x{block.height} image: {_file_link(dest)}]", file=sys.stderr, flush=True)
+                suffix = f"_{index}" if index > 0 else ""
+                destination = self.output_dir / f"img_{time.strftime('%Y%m%d_%H%M%S')}{suffix}.png"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            image.save(destination)
+            self.last_image, self.last_image_path = image, destination
+            print(f"[saved {block.width}x{block.height} image: {_file_link(destination)}]", file=sys.stderr, flush=True)
 
     def attach_image(self, path_str: str) -> EncodedImage:
         path = Path(path_str).expanduser().resolve()
-        vt = self._vision_tokenizer()
         self._status(f"encoding {path.name} with L24SQ-ViT...")
-        encoded = vt.encode_image(path)
+        encoded = self._vision_tokenizer().encode_image(path)
         self.pending_images.append(encoded)
         self._status(f"attached {path.name} ({encoded.width}x{encoded.height}, {len(encoded.codes)} vis tokens)")
         return encoded
 
     def send(self, user_text: str, *, images: list[Path] | None = None, output_path: Path | None = None) -> tuple[Completion, dict[str, Any]]:
         cleaned, inline_paths = _extract_inline_images(user_text)
-        for p in [*(images or []), *inline_paths]:
-            self.attach_image(str(p))
-
+        for path in [*(images or []), *inline_paths]:
+            self.attach_image(str(path))
         if self.pending_images:
-            parts: list[dict[str, Any]] = [img.to_message_part() for img in self.pending_images]
+            parts: list[dict[str, Any]] = [image.to_message_part() for image in self.pending_images]
             if cleaned:
                 parts.append({"type": "text", "text": cleaned})
             self.messages.append({"role": "user", "content": parts})
@@ -453,39 +547,31 @@ class ConversationApp:
             self.messages.append({"role": "user", "content": user_text})
 
         state: dict[str, Any] = {
-            "t0": time.monotonic(),
-            "text_chunks": [],
-            "text_ids": [],
-            "vis_codes": 0,
-            "vis_rows": 0,
-            "vis_line_active": False,
+            "t0": time.monotonic(), "text_chunks": [], "text_ids": [],
+            "vis_codes": 0, "vis_rows": 0, "vis_line_active": False,
         }
-        temp, top_k, top_p = self._sampling_params()
+        temperature, top_k, top_p = self._sampling_params()
         done, tokens = self.client.generate(
-            self.native_session_id,
-            messages=self.messages,
-            enable_thinking=self.profile.thinking,
-            context_tokens=self.context_limit,
-            max_new_tokens=self.max_new_tokens,
-            temperature=temp,
-            top_k=top_k,
-            top_p=top_p,
-            min_p=self.min_p,
-            metrics_interval_ms=self.metrics_interval_ms,
-            on_event=lambda ev: self._on_event(ev, state),
+            self.native_session_id, messages=self.messages, enable_thinking=self.profile.thinking,
+            context_tokens=self.context_limit, max_new_tokens=self.max_new_tokens,
+            temperature=temperature, top_k=top_k, top_p=top_p, min_p=self.min_p,
+            metrics_interval_ms=self.metrics_interval_ms, on_event=lambda event: self._on_event(event, state),
         )
         self._clear_progress_line(state)
         if self.stream and state["text_chunks"]:
             sys.stdout.write("\n")
             sys.stdout.flush()
-
-        completion = self.profile.decode_completion_text("".join(state["text_chunks"]))
+        completion = self._decode_streamed(state)
         if not self.stream:
-            if completion.reasoning:
-                print(f"[thinking]\n{completion.reasoning}\n")
+            show_reasoning = self.profile.thinking and bool(completion.reasoning)
+            if show_reasoning:
+                print("[reasoning]")
+                print(completion.reasoning)
+                print()
             if completion.answer:
+                if show_reasoning:
+                    print("[answer]")
                 print(completion.answer)
-
         if self.profile.vision.enabled and self.profile.vision.img_start_id in tokens:
             try:
                 self._save_images(tokens, None, output_path, raw_text="".join(state["text_chunks"]))
@@ -494,76 +580,53 @@ class ConversationApp:
                 if any(marker in str(error) for marker in ("jagged", "incomplete image block", "does not match expected")):
                     hint = "; the visual grid could not be repaired - use `gen --size WxH` to prefill a valid grid"
                 self._status(f"image decode skipped: {error}{hint}")
-
         self.last_reasoning = completion.reasoning
         self.messages.append({"role": "assistant", "content": completion.answer or completion.reasoning})
         self._save_session()
         self._status(format_summary_bar(done, self.context_limit, bool(done.get("reused"))))
         return completion, done
 
-    def generate_image(
-        self,
-        prompt: str,
-        *,
-        width: int,
-        height: int,
-        output_path: Path | None = None,
-    ) -> Path | None:
+    def generate_image(self, prompt: str, *, width: int, height: int, output_path: Path | None = None) -> Path | None:
         if not self.profile.vision.enabled:
             raise VisionError("this model does not support visual token generation")
-        w, h = width, height
-        if f"{w}x{h}" not in RECOMMENDED_IMAGE_SIZES:
+        if f"{width}x{height}" not in RECOMMENDED_IMAGE_SIZES:
             self._status(
-                f"warning: {w}x{h} is outside the validated resolution set "
+                f"warning: {width}x{height} is outside the validated resolution set "
                 f"({', '.join(RECOMMENDED_IMAGE_SIZES)}); the visual grid may not close"
             )
-        budget = image_generation_budget(w, h)
-        # Decode KV state grows with the generated grid; very large images can
-        # exhaust the device heap while the KV ring doubles, which surfaces as
-        # "Vulkan Attention execution failed" mid-generation. A smaller Expert
-        # GPU cache keeps enough device memory for the long-context KV.
-        grid_tokens = image_generation_budget(w, h, margin=0)
+        grid_h, grid_w = image_grid(width, height)
+        grid_tokens = grid_h * grid_w
+        # Decode KV state grows with the grid, so very large images can exhaust the
+        # device heap while the KV ring doubles; a smaller Expert GPU cache leaves
+        # enough device memory for the long-context KV.
         if grid_tokens > _LARGE_IMAGE_TOKENS and not (self.settings or {}).get("gpu_cache_mb"):
-            self._status(
-                f"warning: {w}x{h} needs ~{grid_tokens} decode tokens; pass "
-                f"--gpu-cache-mb {_SUGGESTED_GPU_CACHE_MB} if generation fails with a Vulkan attention error"
-            )
-        sys_msg = {"role": "system", "content": NEMOTRON_IMAGE_SYSTEM_PROMPT}
-        user_msg = {"role": "user", "content": f"Generate a {w}x{h} image.\n\n{prompt}"}
-        prefix = f"<|img_start|>height={h} width={w}<|vis_row|>"
-        grid = (w // 16, h // 16)
-
+            self._status(f"warning: {width}x{height} needs ~{grid_tokens} decode tokens; pass "
+                         f"--gpu-cache-mb {_SUGGESTED_GPU_CACHE_MB} if generation fails with a Vulkan attention error")
+        messages = [
+            {"role": "system", "content": NEMOTRON_IMAGE_SYSTEM_PROMPT},
+            {"role": "user", "content": f"Generate a {width}x{height} image.\n\n{prompt}"},
+        ]
+        prefix = f"<|img_start|>height={height} width={width}<|vis_row|>"
         state: dict[str, Any] = {
-            "t0": time.monotonic(),
-            "text_chunks": [],
-            "text_ids": [],
-            "vis_codes": 0,
-            "vis_rows": 1,
-            "vis_line_active": False,
+            "t0": time.monotonic(), "text_chunks": [], "text_ids": [],
+            "vis_codes": 0, "vis_rows": 1, "vis_line_active": False,
         }
-        temp, top_k, top_p = self._sampling_params()
+        temperature, top_k, top_p = self._sampling_params()
         done, tokens = self.client.generate(
-            self.native_session_id,
-            messages=[sys_msg, user_msg],
-            assistant_prefix=prefix,
-            enable_thinking=False,
+            self.native_session_id, messages=messages, assistant_prefix=prefix, enable_thinking=False,
             context_tokens=self.context_limit,
-            max_new_tokens=self.max_new_tokens or budget,
-            temperature=temp,
-            top_k=top_k,
-            top_p=top_p,
-            min_p=self.min_p,
-            extra_stop_tokens=["<|img_end|>"],
-            metrics_interval_ms=self.metrics_interval_ms,
-            on_event=lambda ev: self._on_event(ev, state, expected_grid=grid),
+            max_new_tokens=self.max_new_tokens or image_generation_budget(width, height),
+            temperature=temperature, top_k=top_k, top_p=top_p, min_p=self.min_p,
+            extra_stop_tokens=["<|img_end|>"], metrics_interval_ms=self.metrics_interval_ms,
+            on_event=lambda event: self._on_event(event, state, expected_grid=(grid_w, grid_h)),
         )
         self._clear_progress_line(state)
         full_tokens = [self.profile.vision.img_start_id, self.profile.vision.vis_row_id, *tokens]
         try:
-            self._save_images(full_tokens, (w, h), output_path)
+            self._save_images(full_tokens, (width, height), output_path)
         except VisionError as error:
             raise VisionError(
-                f"{error} (requested {w}x{h}; validated sizes: {', '.join(RECOMMENDED_IMAGE_SIZES)})"
+                f"{error} (requested {width}x{height}; validated sizes: {', '.join(RECOMMENDED_IMAGE_SIZES)})"
             ) from error
         self._status(format_summary_bar(done, self.context_limit, bool(done.get("reused"))))
         return self.last_image_path
@@ -580,6 +643,73 @@ class ConversationApp:
             subprocess.Popen(["xdg-open", str(self.last_image_path)])
         self._status(f"opened {self.last_image_path}")
 
+    def _help_text(self) -> str:
+        return (
+            "Commands:\n"
+            "  /gen [WxH] <prompt>   Generate an image via L24SQ-ViT (e.g. /gen 1024x1024 A fox)\n"
+            "  /img <path>           Attach an input image for next prompt (/img clear to drop)\n"
+            f"  /size WxH             Set default image size (presets: {', '.join(RECOMMENDED_IMAGE_SIZES)})\n"
+            "  /think on|off         Toggle <think> reasoning channel\n"
+            "  /open                 Open the last generated image\n"
+            "  /save <path>          Save the last generated image to a custom path\n"
+            "  /stats                Show detailed worker/process/GPU metrics\n"
+            "  /context              Show message and context-token usage\n"
+            "  /reasoning            Print reasoning from last turn\n"
+            "  /reset /compact /new /sessions /clear /quit"
+        )
+
+    def _command_gen(self, parts: list[str], rest: str) -> None:
+        if not rest:
+            self._status("usage: /gen [WxH] <prompt>")
+            return
+        first = parts[1] if len(parts) > 1 else ""
+        size_override = parse_image_size(first) if re.fullmatch(r"\d+[xX×]\d+", first) else None
+        prompt = rest[len(first) :].strip() if size_override else rest
+        if not prompt:
+            self._status("usage: /gen [WxH] <prompt>")
+            return
+        width, height = size_override or self.default_size
+        self.generate_image(prompt, width=width, height=height)
+
+    def _command_img(self, parts: list[str], rest: str) -> None:
+        if len(parts) < 2:
+            self._status(f"{len(self.pending_images)} image(s) attached; use /img <path> or /img clear")
+        elif parts[1].lower() == "clear":
+            self.pending_images.clear()
+            self._status("cleared attached images")
+        else:
+            self.attach_image(rest.strip("\"'"))
+
+    def _command_size(self, parts: list[str]) -> None:
+        if len(parts) < 2:
+            self._status(f"current size {self.default_size[0]}x{self.default_size[1]} "
+                         f"(recommended: {', '.join(RECOMMENDED_IMAGE_SIZES)})")
+        else:
+            self.default_size = parse_image_size(parts[1])
+            self._status(f"default image size set to {self.default_size[0]}x{self.default_size[1]}")
+
+    def _command_think(self, parts: list[str]) -> None:
+        mode = parts[1].lower() if len(parts) > 1 else ""
+        if mode in {"on", "true", "1"}:
+            self.profile.thinking = True
+        elif mode in {"off", "false", "0"}:
+            self.profile.thinking = False
+        else:
+            self.profile.thinking = not self.profile.thinking
+        self._status(f"thinking={'on' if self.profile.thinking else 'off'}")
+
+    def _command_save(self, parts: list[str], rest: str) -> None:
+        if self.last_image is None:
+            self._status("no generated image in memory")
+        elif len(parts) < 2:
+            self._status("usage: /save <output.png>")
+        else:
+            destination = Path(rest.strip("\"'")).expanduser().resolve()
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            self.last_image.save(destination)
+            self.last_image_path = destination
+            print(f"[saved: {_file_link(destination)}]", file=sys.stderr, flush=True)
+
     def handle_command(self, line: str) -> bool:
         try:
             parts = shlex.split(line)
@@ -588,132 +718,97 @@ class ConversationApp:
             return True
         if not parts:
             return True
-        cmd = parts[0].lower()
-        rest = line[len(parts[0]) :].strip()
-
+        cmd, rest = parts[0].lower(), line[len(parts[0]) :].strip()
         if cmd in {"/quit", "/exit", "/q"}:
             return False
         if cmd == "/help":
-            print(
-                "Commands:\n"
-                "  /gen [WxH] <prompt>   Generate an image via L24SQ-ViT (e.g. /gen 1024x1024 A fox)\n"
-                "  /img <path>           Attach an input image for next prompt (/img clear to drop)\n"
-                f"  /size WxH             Set default image size (presets: {', '.join(RECOMMENDED_IMAGE_SIZES)})\n"
-                "  /think on|off         Toggle <think> reasoning channel\n"
-                "  /open                 Open the last generated image\n"
-                "  /save <path>          Save the last generated image to a custom path\n"
-                "  /stats                Show detailed worker/process/GPU metrics\n"
-                "  /context              Show message and context-token usage\n"
-                "  /reasoning            Print reasoning from last turn\n"
-                "  /reset /compact /new /sessions /clear /quit"
-            )
+            print(self._help_text())
         elif cmd == "/gen":
-            if not rest:
-                self._status("usage: /gen [WxH] <prompt>")
-                return True
-            first = parts[1] if len(parts) > 1 else ""
-            size_override: tuple[int, int] | None = None
-            prompt = rest
-            if re.fullmatch(r"\d+[xX×]\d+", first):
-                size_override = parse_image_size(first)
-                prompt = rest[len(first) :].strip()
-            if not prompt:
-                self._status("usage: /gen [WxH] <prompt>")
-                return True
-            w, h = size_override or self.default_size
-            self.generate_image(prompt, width=w, height=h)
+            self._command_gen(parts, rest)
         elif cmd == "/img":
-            if len(parts) < 2:
-                self._status(f"{len(self.pending_images)} image(s) attached; use /img <path> or /img clear")
-            elif parts[1].lower() == "clear":
-                self.pending_images.clear()
-                self._status("cleared attached images")
-            else:
-                self.attach_image(rest.strip("\"'"))
+            self._command_img(parts, rest)
         elif cmd == "/size":
-            if len(parts) < 2:
-                self._status(f"current size {self.default_size[0]}x{self.default_size[1]} (recommended: {', '.join(RECOMMENDED_IMAGE_SIZES)})")
-            else:
-                self.default_size = parse_image_size(parts[1])
-                self._status(f"default image size set to {self.default_size[0]}x{self.default_size[1]}")
+            self._command_size(parts)
         elif cmd == "/think":
-            mode = parts[1].lower() if len(parts) > 1 else ""
-            if mode in {"on", "true", "1"}:
-                self.profile.thinking = True
-            elif mode in {"off", "false", "0"}:
-                self.profile.thinking = False
-            else:
-                self.profile.thinking = not self.profile.thinking
-            self._status(f"thinking={'on' if self.profile.thinking else 'off'}")
+            self._command_think(parts)
         elif cmd == "/open":
             self._open_last_image()
         elif cmd == "/save":
-            if self.last_image is None:
-                self._status("no generated image in memory")
-            elif len(parts) < 2:
-                self._status("usage: /save <output.png>")
-            else:
-                dest = Path(rest.strip("\"'")).expanduser().resolve()
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                self.last_image.save(dest)
-                self.last_image_path = dest
-                print(f"[saved: {_file_link(dest)}]", file=sys.stderr, flush=True)
+            self._command_save(parts, rest)
         elif cmd == "/stats":
             print(json.dumps(self.client.stats(self.native_session_id), ensure_ascii=False, indent=2))
         elif cmd == "/reasoning":
             print(self.last_reasoning or "(no reasoning in last response)")
         elif cmd == "/reset":
             self.client.reset(self.native_session_id)
-            self.messages = [m for m in self.messages if m.get("role") == "system"]
+            self.messages = [msg for msg in self.messages if msg.get("role") == "system"]
             self.pending_images.clear()
             self._save_session()
             self._status("session reset")
         elif cmd == "/compact":
-            ev = self.client.compact(self.native_session_id, messages=self.messages, enable_thinking=self.profile.thinking, context_tokens=self.context_limit)
-            self._status(f"compacted ({ev.get('seq', 0)} context tokens)")
+            event = self.client.compact(self.native_session_id, messages=self.messages,
+                                        enable_thinking=self.profile.thinking, context_tokens=self.context_limit)
+            self._status(f"compacted ({event.get('seq', 0)} context tokens)")
         elif cmd == "/new":
             self._save_session()
             self.native_session_id = f"main-{int(time.time() * 1000)}"
             self.client.create_session(self.native_session_id, seed=self.seed, prefill_chunk_size=self.prefill_chunk_size)
-            self.messages = [m for m in self.messages if m.get("role") == "system"][:1]
+            self.messages = [msg for msg in self.messages if msg.get("role") == "system"][:1]
             self.record = self._new_record("New conversation")
             self._status(f"started session {self.record['id']}")
         elif cmd == "/sessions":
-            for line in self.store.summary_lines():
-                print(line)
+            for summary in self.store.summary_lines():
+                print(summary)
         elif cmd == "/clear":
             os.system("cls" if os.name == "nt" else "clear")
         elif cmd == "/context":
-            st = self.client.stats(self.native_session_id, messages=self.messages or None, enable_thinking=self.profile.thinking)
-            self._status(f"messages={len(self.messages)} seq={st.get('seq', 0)} limit={self.context_limit or 'auto'}")
+            stats = self.client.stats(self.native_session_id, messages=self.messages or None,
+                                      enable_thinking=self.profile.thinking)
+            self._status(f"messages={len(self.messages)} seq={stats.get('seq', 0)} limit={self.context_limit or 'auto'}")
         else:
             self._status(f"unknown command: {cmd}; type /help")
         return True
 
     def run_repl(self) -> int:
-        self.show_banner()
         prompt_cls, completer_cls, history_cls = _optional_prompt_toolkit()
+        ready = self.client.ready
+        resources = ready.get("resources", {})
+        gpus = ready.get("hardware", {}).get("gpus", [])
+        gpu_text = ", ".join(f"{gpu.get('name')} ({_format_bytes_gb(gpu.get('heap_budget_bytes'))})" for gpu in gpus) or "CPU only"
+        input_hint = "Enter to send · Ctrl+J newline · Ctrl+D send/quit" if prompt_cls is not None else "Enter to send"
+        lines = [
+            f"Model     {self.profile.model.name} ({self.profile.model_type})",
+            f"Backend   {resources.get('backend', 'auto')} · {resources.get('expert_memory', 'auto')} · {gpu_text}",
+            f"Memory    RAM budget {_format_bytes_gb(resources.get('host_memory_bytes'))} · "
+            f"Expert cache {_format_bytes_gb(resources.get('expert_cache_bytes'))}",
+            f"Vision    {self.profile.vision_summary()} · default size {self.default_size[0]}x{self.default_size[1]}",
+            f"Session   {self.record['id']} · type /help for commands or @image.png to attach images",
+            f"Input     {input_hint}",
+        ]
+        if self.console is not None and self.panel_cls is not None:
+            self.console.print(f"[bold]{APP_NAME}[/bold]  [dim]{TAGLINE}[/dim]", highlight=False)
+            self.console.print(self.panel_cls("\n".join(lines), title=APP_NAME, border_style="cyan"))
+        else:
+            print("-" * 64, file=sys.stderr)
+            print(f"{APP_NAME} - {TAGLINE}", file=sys.stderr)
+            print("-" * 64, file=sys.stderr)
+            for line in lines:
+                print(line, file=sys.stderr)
+            print("-" * 64, file=sys.stderr, flush=True)
+
         session = None
         if sys.stdin.isatty() and prompt_cls is not None:
-            commands = [
-                "/gen", "/img", "/size", "/think", "/open", "/save",
-                "/stats", "/reasoning", "/context", "/compact", "/reset",
-                "/new", "/sessions", "/clear", "/help", "/quit",
-            ]
             history_path = self.store.root / "history.txt"
             history_path.parent.mkdir(parents=True, exist_ok=True)
             session = prompt_cls(
                 history=history_cls(str(history_path)),
-                completer=completer_cls(commands, ignore_case=True, sentence=True),
+                completer=completer_cls(_COMMANDS, ignore_case=True, sentence=True),
                 multiline=True,
                 key_bindings=_input_key_bindings(),
             )
         elif sys.stdin.isatty():
-            self._status(
-                "prompt-toolkit is not installed; falling back to single-line input "
-                "(install with: pip install -e .[tui])"
-            )
-
+            self._status("prompt-toolkit is not installed; falling back to single-line input "
+                         "(install with: pip install -e .[tui])")
         while True:
             try:
                 if session is not None:
@@ -728,18 +823,14 @@ class ConversationApp:
             except (EOFError, KeyboardInterrupt):
                 print()
                 break
-
             if not line.strip():
                 continue
-            if line.startswith("/"):
-                try:
+            try:
+                if line.startswith("/"):
                     if not self.handle_command(line):
                         break
-                except (AdapterError, WorkerError, VisionError, ValueError, OSError) as error:
-                    self._status(f"error: {error}")
-                continue
-            try:
-                self.send(line)
+                else:
+                    self.send(line)
             except (AdapterError, WorkerError, VisionError, ValueError, OSError) as error:
                 self._status(f"error: {error}")
         self._save_session()

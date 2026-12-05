@@ -70,17 +70,21 @@ def parse_image_size(spec: str) -> tuple[int, int]:
 
 
 def image_generation_budget(width: int, height: int, margin: int = 32) -> int:
+    """Return the decode-token budget that closes one WxH visual grid."""
     return (width // 16) * (height // 16) + (height // 16) + margin
 
 
-def inspect_safetensors_header(path: Path) -> tuple[int, dict[str, dict[str, Any]]]:
-    """Read only the JSON header of a Safetensors file without mapping payloads."""
-    try:
-        header, data_start = read_safetensors_header(path)
-    except ValueError as error:
-        raise VisionError(str(error)) from error
-    tensors = {name: info for name, info in header.items() if name != "__metadata__" and isinstance(info, dict)}
-    return data_start, tensors
+def image_grid(width: int, height: int) -> tuple[int, int]:
+    """Return the (grid_h, grid_w) visual-token grid of a WxH image."""
+    return height // 16, width // 16
+
+
+def parse_size_header(raw_text: str) -> tuple[int, int] | None:
+    """Parse the model's ``height=H width=W`` header into (width, height)."""
+    match = re.search(r"height\s*=\s*(\d+)\s+width\s*=\s*(\d+)", raw_text)
+    if match is None:
+        return None
+    return int(match.group(2)), int(match.group(1))
 
 
 def _require_pillow() -> Any:
@@ -119,15 +123,13 @@ def prepare_image_pixels(
         orig_w, orig_h = img.size
         if max_side > 0 and max(orig_w, orig_h) > max_side:
             scale = max_side / float(max(orig_w, orig_h))
-            new_w = max(divisor, int(round(orig_w * scale)))
-            new_h = max(divisor, int(round(orig_h * scale)))
+            new_w, new_h = max(divisor, int(round(orig_w * scale))), max(divisor, int(round(orig_h * scale)))
             resampling = getattr(pil_image, "Resampling", pil_image).LANCZOS
             img = img.resize((new_w, new_h), resampling)
         arr = np.asarray(img, dtype=np.float32) / 255.0
 
     h, w, _ = arr.shape
-    pad_h = (divisor - h % divisor) % divisor
-    pad_w = (divisor - w % divisor) % divisor
+    pad_h, pad_w = (divisor - h % divisor) % divisor, (divisor - w % divisor) % divisor
     if pad_h or pad_w:
         arr = np.pad(arr, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
     if zero_mean:
@@ -147,9 +149,9 @@ def extract_image_blocks(
     """Extract and validate one or more <|img_start|>...<|img_end|> image blocks.
 
     Strict mode requires every ``<|vis_row|>`` row to hold the same number of
-    visual tokens and to match the announced header or expected size. Repair
-    mode rebuilds grids whose flat token count matches a known grid and pads or
-    truncates a rectangular grid to the expected size.
+    visual tokens and to match the announced size. Repair mode rebuilds grids
+    whose flat token count matches a known grid and pads or truncates a
+    rectangular grid to the expected size.
 
     Args:
         token_ids: Generated token IDs.
@@ -164,126 +166,95 @@ def extract_image_blocks(
     if not vision.enabled:
         raise VisionError("model does not expose visual token metadata")
 
+    def jagged_error(row_lengths: list[int]) -> VisionError:
+        lengths = sorted(set(row_lengths)) if row_lengths else []
+        return VisionError(f"jagged visual token rows ({lengths}) inside image block")
+
+    header_grid = None
+    if header_size is not None and min(header_size) > 0 and not (header_size[0] % 16 or header_size[1] % 16):
+        header_grid = image_grid(*header_size)
+    expected_grid = None
+    if expected_size is not None:
+        if expected_size[0] % 16 or expected_size[1] % 16:
+            raise VisionError(f"expected size {expected_size[0]}x{expected_size[1]} is not a multiple of 16")
+        expected_grid = image_grid(*expected_size)
+
+    tokens = list(token_ids)
+    vis_end = vision.start_id + vision.count
     blocks: list[ExtractedImageBlock] = []
     index = 0
-    total = len(token_ids)
-    while index < total:
-        if token_ids[index] != vision.img_start_id:
-            index += 1
-            continue
+    while True:
         try:
-            end = list(token_ids).index(vision.img_end_id, index + 1)
+            start = tokens.index(vision.img_start_id, index)
+        except ValueError:
+            return blocks
+        try:
+            end = tokens.index(vision.img_end_id, start + 1)
         except ValueError as error:
-            partial_vis = sum(
-                1 for tid in token_ids[index + 1 :] if vision.start_id <= tid < vision.start_id + vision.count
-            )
-            raise VisionError(f"incomplete image block (missing <|img_end|> after {partial_vis} visual tokens)") from error
+            partial = sum(vision.start_id <= tid < vis_end for tid in tokens[start + 1 :])
+            raise VisionError(f"incomplete image block (missing <|img_end|> after {partial} visual tokens)") from error
 
         codes: list[int] = []
         row_lengths: list[int] = []
-        current_length = 0
-        saw_row_marker = False
-        for tid in token_ids[index + 1 : end]:
+        current = 0
+        saw_row = False
+        for tid in tokens[start + 1 : end]:
             if tid == vision.vis_row_id:
-                if saw_row_marker:
-                    row_lengths.append(current_length)
-                saw_row_marker = True
-                current_length = 0
-            elif vision.start_id <= tid < vision.start_id + vision.count:
-                if not saw_row_marker:
+                if saw_row:
+                    row_lengths.append(current)
+                saw_row, current = True, 0
+            elif vision.start_id <= tid < vis_end:
+                if not saw_row:
                     raise VisionError("visual token appeared before the first <|vis_row|> marker")
                 codes.append(tid - vision.start_id)
-                current_length += 1
-            elif saw_row_marker:
+                current += 1
+            elif saw_row:
                 raise VisionError(f"unexpected non-visual token {tid} inside image grid")
-        if saw_row_marker:
-            row_lengths.append(current_length)
+        if saw_row:
+            row_lengths.append(current)
 
-        header_grid = None
-        if header_size is not None and min(header_size) > 0 and header_size[0] % 16 == 0 and header_size[1] % 16 == 0:
-            header_grid = (header_size[1] // 16, header_size[0] // 16)
-        expected_grid: tuple[int, int] | None = None
-        if expected_size is not None:
-            if expected_size[0] % 16 != 0 or expected_size[1] % 16 != 0:
-                raise VisionError(f"expected size {expected_size[0]}x{expected_size[1]} is not a multiple of 16")
-            expected_grid = (expected_size[1] // 16, expected_size[0] // 16)
-        rectangular = bool(row_lengths) and row_lengths[0] > 0 and all(
-            length == row_lengths[0] for length in row_lengths
-        )
-        repaired = False
-        repair_note = ""
-        grid_h = grid_w = 0
-
-        if rectangular:
+        repaired, note = False, ""
+        if row_lengths and row_lengths[0] > 0 and len(set(row_lengths)) == 1:
             grid_h, grid_w = len(row_lengths), row_lengths[0]
-            if header_grid is not None and header_grid != (grid_h, grid_w):
-                if header_grid[0] * header_grid[1] == len(codes):
-                    grid_h, grid_w = header_grid
-                    repaired = True
-                    repair_note = (
-                        f"row markers disagreed with the header; rebuilt the "
-                        f"{grid_w * 16}x{grid_h * 16} raster"
-                    )
+            if header_grid is not None and header_grid != (grid_h, grid_w) and header_grid[0] * header_grid[1] == len(codes):
+                grid_h, grid_w = header_grid
+                repaired, note = True, f"row markers disagreed with the header; rebuilt the {grid_w * 16}x{grid_h * 16} raster"
+        elif not repair:
+            raise jagged_error(row_lengths)
         else:
-            if not repair:
-                lengths = sorted({length for length in row_lengths}) if row_lengths else []
-                raise VisionError(f"jagged visual token rows ({lengths}) inside image block")
-            candidates = [candidate for candidate in (expected_grid, header_grid) if candidate is not None]
             chosen = next(
-                (
-                    candidate
-                    for candidate in candidates
-                    if candidate[0] > 0 and candidate[1] > 0 and candidate[0] * candidate[1] == len(codes)
-                ),
+                (grid for grid in (expected_grid, header_grid)
+                 if grid is not None and grid[0] > 0 and grid[1] > 0 and grid[0] * grid[1] == len(codes)),
                 None,
             )
             if chosen is None:
-                lengths = sorted({length for length in row_lengths}) if row_lengths else []
-                raise VisionError(f"jagged visual token rows ({lengths}) inside image block")
+                raise jagged_error(row_lengths)
             grid_h, grid_w = chosen
-            repaired = True
-            repair_note = f"jagged rows rebuilt from a {grid_w * 16}x{grid_h * 16} grid"
+            repaired, note = True, f"jagged rows rebuilt from a {grid_w * 16}x{grid_h * 16} grid"
 
         if expected_grid is not None and (grid_h, grid_w) != expected_grid:
             expected_area = expected_grid[0] * expected_grid[1]
-            if expected_area == len(codes):
+            delta = len(codes) - expected_area
+            if delta == 0:
                 grid_h, grid_w = expected_grid
-                repaired = True
-                repair_note = f"rebuilt the raster from the requested {grid_w * 16}x{grid_h * 16} size"
-            elif repair and grid_w == expected_grid[1] and abs(len(codes) - expected_area) <= expected_grid[1]:
-                if not codes:
-                    raise VisionError("image block contains an empty visual grid")
-                if len(codes) > expected_area:
-                    drift = f"truncated {len(codes) - expected_area}"
-                    codes = codes[:expected_area]
-                else:
-                    drift = f"padded {expected_area - len(codes)}"
-                    codes = codes + [codes[-1]] * (expected_area - len(codes))
-                grid_h, grid_w = expected_grid
-                repaired = True
-                repair_note = f"repaired to the requested {grid_w * 16}x{grid_h * 16} size ({drift} tail tokens)"
-            else:
+                repaired, note = True, f"rebuilt the raster from the requested {grid_w * 16}x{grid_h * 16} size"
+            elif not (repair and grid_w == expected_grid[1] and abs(delta) <= expected_grid[1]):
                 raise VisionError(
                     f"generated visual grid {grid_w * 16}x{grid_h * 16} does not match "
                     f"expected {expected_size[0]}x{expected_size[1]}"
                 )
+            else:
+                if not codes:
+                    raise VisionError("image block contains an empty visual grid")
+                codes = codes[:expected_area] if delta > 0 else codes + [codes[-1]] * -delta
+                grid_h, grid_w = expected_grid
+                drift = f"{'truncated' if delta > 0 else 'padded'} {abs(delta)}"
+                repaired, note = True, f"repaired to the requested {grid_w * 16}x{grid_h * 16} size ({drift} tail tokens)"
 
         if grid_h <= 0 or grid_w <= 0 or len(codes) != grid_h * grid_w:
             raise VisionError(f"image grid {grid_w}x{grid_h} does not hold {len(codes)} visual tokens")
-
-        height, width = grid_h * 16, grid_w * 16
-        blocks.append(
-            ExtractedImageBlock(
-                height=height,
-                width=width,
-                codes=tuple(codes),
-                repaired=repaired,
-                repair_note=repair_note,
-            )
-        )
+        blocks.append(ExtractedImageBlock(grid_h * 16, grid_w * 16, tuple(codes), repaired, note))
         index = end + 1
-
-    return blocks
 
 
 def _require_torch() -> Any:
@@ -300,30 +271,26 @@ def _require_torch() -> Any:
 def _load_selective_tensors(path: Path, prefixes: tuple[str, ...], device: str, dtype: Any) -> dict[str, Any]:
     """Memory-map safetensors and load only keys matching prefixes (e.g. decoder-only or encoder-only)."""
     torch = _require_torch()
-    dtype_map = {
-        "F32": torch.float32,
-        "F16": torch.float16,
-        "BF16": torch.bfloat16,
-    }
-    data_start, header = inspect_safetensors_header(path)
+    dtype_map = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+    try:
+        header, data_start = read_safetensors_header(path)
+    except ValueError as error:
+        raise VisionError(str(error)) from error
     state: dict[str, Any] = {}
     with path.open("rb") as stream:
         mm = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
         try:
             mv = memoryview(mm)
             for key, info in header.items():
-                if not any(key.startswith(prefix) for prefix in prefixes):
-                    continue
-                if key.startswith("decoder.distill_mlp."):
+                if not isinstance(info, dict) or not key.startswith(prefixes) or key.startswith("decoder.distill_mlp."):
                     continue
                 src_dtype = dtype_map.get(str(info.get("dtype", "")))
                 if src_dtype is None:
                     raise VisionError(f"unsupported tensor dtype {info.get('dtype')!r} for {key}")
                 begin, end = info["data_offsets"]
-                shape = tuple(int(dim) for dim in info["shape"])
-                tensor = torch.frombuffer(mv, dtype=src_dtype, count=int((end - begin) // torch.empty((), dtype=src_dtype).element_size()), offset=data_start + int(begin))
-                tensor = tensor.reshape(shape).to(device=device, dtype=dtype, copy=True)
-                state[key] = tensor
+                count = int((end - begin) // torch.empty((), dtype=src_dtype).element_size())
+                tensor = torch.frombuffer(mv, dtype=src_dtype, count=count, offset=data_start + int(begin))
+                state[key] = tensor.reshape(info["shape"]).to(device=device, dtype=dtype, copy=True)
             mv.release()
         finally:
             mm.close()
@@ -339,21 +306,17 @@ def _build_l24sq_components(config: dict[str, Any]) -> Any:
     class RMSNorm(nn.Module):
         def __init__(self, dim: int, eps: float = 1e-6) -> None:
             super().__init__()
-            self.eps = eps
-            self.weight = nn.Parameter(torch.ones(dim))
+            self.eps, self.weight = eps, nn.Parameter(torch.ones(dim))
 
         def forward(self, x: Any) -> Any:
             xf = x.float()
-            normed = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
-            return normed.to(dtype=x.dtype) * self.weight.to(dtype=x.dtype)
+            return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).to(dtype=x.dtype) * self.weight.to(dtype=x.dtype)
 
     class SwiGLUMLP(nn.Module):
         def __init__(self, dim: int, mlp_ratio: float = 4.0) -> None:
             super().__init__()
-            raw_hidden = int(dim * mlp_ratio * 2 / 3)
-            hidden = (raw_hidden + 63) // 64 * 64
-            self.gate_proj = nn.Linear(dim, hidden, bias=False)
-            self.up_proj = nn.Linear(dim, hidden, bias=False)
+            hidden = (int(dim * mlp_ratio * 2 / 3) + 63) // 64 * 64
+            self.gate_proj, self.up_proj = nn.Linear(dim, hidden, bias=False), nn.Linear(dim, hidden, bias=False)
             self.down_proj = nn.Linear(hidden, dim, bias=False)
 
         def forward(self, x: Any) -> Any:
@@ -380,13 +343,9 @@ def _build_l24sq_components(config: dict[str, Any]) -> Any:
     class SelfAttn(nn.Module):
         def __init__(self, dim: int, num_heads: int) -> None:
             super().__init__()
-            self.num_heads = num_heads
-            self.head_dim = dim // num_heads
-            self.dim = dim
-            self.q_proj = nn.Linear(dim, dim, bias=False)
-            self.k_proj = nn.Linear(dim, dim, bias=False)
-            self.v_proj = nn.Linear(dim, dim, bias=False)
-            self.out_proj = nn.Linear(dim, dim, bias=False)
+            self.num_heads, self.head_dim, self.dim = num_heads, dim // num_heads, dim
+            self.q_proj, self.k_proj = nn.Linear(dim, dim, bias=False), nn.Linear(dim, dim, bias=False)
+            self.v_proj, self.out_proj = nn.Linear(dim, dim, bias=False), nn.Linear(dim, dim, bias=False)
 
         def forward(self, x: Any, cos: Any, sin: Any) -> Any:
             n = x.shape[0]
@@ -408,20 +367,16 @@ def _build_l24sq_components(config: dict[str, Any]) -> Any:
     class ViTBlock(nn.Module):
         def __init__(self, dim: int, heads: int, mlp_ratio: float) -> None:
             super().__init__()
-            self.norm1 = RMSNorm(dim)
-            self.attn = SelfAttn(dim, heads)
-            self.norm2 = RMSNorm(dim)
-            self.mlp = SwiGLUMLP(dim, mlp_ratio)
+            self.norm1, self.attn = RMSNorm(dim), SelfAttn(dim, heads)
+            self.norm2, self.mlp = RMSNorm(dim), SwiGLUMLP(dim, mlp_ratio)
 
         def forward(self, x: Any, cos: Any, sin: Any) -> Any:
-            x = x + self.attn(self.norm1(x), cos, sin)
-            return x + self.mlp(self.norm2(x))
+            return x + self.mlp(self.norm2(x + self.attn(self.norm1(x), cos, sin)))
 
     class Encoder(nn.Module):
         def __init__(self, patch: int, width: int, layers: int, heads: int, mlp_ratio: float, theta: float) -> None:
             super().__init__()
-            self.head_dim = width // heads
-            self.theta = theta
+            self.head_dim, self.theta = width // heads, theta
             self.patch_embed = nn.Conv2d(3, width, kernel_size=(patch, patch), stride=(patch, patch), bias=True)
             self.blocks = nn.ModuleList([ViTBlock(width, heads, mlp_ratio) for _ in range(layers)])
             self.norm = RMSNorm(width)
@@ -438,14 +393,11 @@ def _build_l24sq_components(config: dict[str, Any]) -> Any:
     class Decoder(nn.Module):
         def __init__(self, patch: int, width: int, layers: int, heads: int, mlp_ratio: float, use_ffn: bool, dim_ffn: int, theta: float) -> None:
             super().__init__()
-            self.patch = patch
-            self.head_dim = width // heads
-            self.theta = theta
+            self.patch, self.head_dim, self.theta = patch, width // heads, theta
             self.blocks = nn.ModuleList([ViTBlock(width, heads, mlp_ratio) for _ in range(layers)])
             self.norm = RMSNorm(width)
             self.ffn = nn.Sequential(nn.Linear(width, dim_ffn), nn.Tanh()) if use_ffn else nn.Identity()
-            in_feat = dim_ffn if use_ffn else width
-            self.conv_out = nn.Linear(in_feat, 3 * patch * patch, bias=True)
+            self.conv_out = nn.Linear(dim_ffn if use_ffn else width, 3 * patch * patch, bias=True)
 
         def forward(self, x: Any, grid_h: int, grid_w: int) -> Any:
             cos, sin = build_2d_rope(grid_h, grid_w, self.head_dim, self.theta, x.device, x.dtype)
@@ -458,23 +410,20 @@ def _build_l24sq_components(config: dict[str, Any]) -> Any:
     class Quantizer(nn.Module):
         def __init__(self, n_embed: int, embed_dim: int, l2_norm: bool) -> None:
             super().__init__()
-            self.l2_norm = l2_norm
-            self.embedding = nn.Embedding(n_embed, embed_dim)
+            self.l2_norm, self.embedding = l2_norm, nn.Embedding(n_embed, embed_dim)
 
         def encode(self, z: Any, chunk_size: int = 2048) -> Any:
             if self.l2_norm:
                 zn = F.normalize(z.float(), dim=-1)
                 cb = F.normalize(self.embedding.weight.float(), dim=-1)
-                parts = [torch.argmax(zn[i : i + chunk_size] @ cb.t(), dim=1) for i in range(0, zn.shape[0], chunk_size)]
-                return torch.cat(parts, dim=0)
+                return torch.cat([torch.argmax(zn[i:i + chunk_size] @ cb.t(), dim=1)
+                                  for i in range(0, zn.shape[0], chunk_size)], dim=0)
             cb = self.embedding.weight.float()
             cb_sq = (cb ** 2).sum(dim=1)
             zf = z.float()
-            parts = [
-                torch.argmin((zf[i : i + chunk_size] ** 2).sum(dim=1, keepdim=True) + cb_sq - 2 * (zf[i : i + chunk_size] @ cb.t()), dim=1)
-                for i in range(0, zf.shape[0], chunk_size)
-            ]
-            return torch.cat(parts, dim=0)
+            return torch.cat([torch.argmin((zf[i:i + chunk_size] ** 2).sum(dim=1, keepdim=True) + cb_sq
+                                           - 2 * (zf[i:i + chunk_size] @ cb.t()), dim=1)
+                              for i in range(0, zf.shape[0], chunk_size)], dim=0)
 
         def lookup(self, indices: Any) -> Any:
             zq = self.embedding(indices)
@@ -491,22 +440,13 @@ def _build_l24sq_components(config: dict[str, Any]) -> Any:
             theta = float(config.get("vit_rope_theta", 10000.0))
             self.encoder = Encoder(patch, width, layers, heads, mlp_ratio, theta)
             self.decoder = Decoder(
-                patch,
-                width,
-                layers,
-                heads,
-                mlp_ratio,
-                bool(config.get("use_ffn_output", True)),
-                int(config.get("dim_ffn_output", 3072)),
-                theta,
+                patch, width, layers, heads, mlp_ratio, bool(config.get("use_ffn_output", True)),
+                int(config.get("dim_ffn_output", 3072)), theta,
             )
-            self.quantize = Quantizer(
-                int(config.get("n_embed", 196560)),
-                int(config.get("embed_dim", 24)),
-                bool(config.get("l2_norm", True)),
-            )
-            self.quant_embed = nn.Linear(width, int(config.get("embed_dim", 24)))
-            self.post_quant_embed = nn.Linear(int(config.get("embed_dim", 24)), width)
+            embed_dim = int(config.get("embed_dim", 24))
+            self.quantize = Quantizer(int(config.get("n_embed", 196560)), embed_dim, bool(config.get("l2_norm", True)))
+            self.quant_embed = nn.Linear(width, embed_dim)
+            self.post_quant_embed = nn.Linear(embed_dim, width)
 
     return FullModel()
 
@@ -531,8 +471,7 @@ class L24SQVisionTokenizer:
         pref = self.device_pref.lower()
         if pref == "auto":
             pref = "cuda" if torch.cuda.is_available() else "cpu"
-        dtype = torch.bfloat16 if pref.startswith("cuda") else torch.float32
-        return pref, dtype
+        return pref, torch.bfloat16 if pref.startswith("cuda") else torch.float32
 
     def _ensure_loaded(self, need: set[str]) -> tuple[Any, str, Any]:
         torch = _require_torch()
@@ -543,8 +482,7 @@ class L24SQVisionTokenizer:
         missing = need - self._loaded_parts
         if missing:
             prefixes = tuple(f"{name}." for name in sorted(missing))
-            tensors = _load_selective_tensors(self.weights_path, prefixes, device, dtype)
-            self._model.load_state_dict(tensors, strict=False)
+            self._model.load_state_dict(_load_selective_tensors(self.weights_path, prefixes, device, dtype), strict=False)
             self._loaded_parts.update(missing)
         self._model.to(device=device, dtype=dtype)
         return self._model, device, dtype
@@ -583,7 +521,7 @@ class L24SQVisionTokenizer:
     def decode_codes(self, codes: Sequence[int], height: int, width: int) -> Any:
         torch = _require_torch()
         pil_image = _require_pillow()
-        grid_h, grid_w = height // 16, width // 16
+        grid_h, grid_w = image_grid(width, height)
         if len(codes) != grid_h * grid_w:
             raise VisionError(f"code count {len(codes)} does not match grid {grid_w}x{grid_h}")
         lo, hi = self.config.get("clamp_range", [-1.0, 1.0])

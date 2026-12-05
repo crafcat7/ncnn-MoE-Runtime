@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -38,8 +39,7 @@ def configure_standard_streams() -> None:
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             encoding = stream.encoding if stream.isatty() or os.environ.get("PYTHONIOENCODING") else "utf-8"
-            errors = "strict" if stream is sys.stdin else "backslashreplace"
-            reconfigure(encoding=encoding, errors=errors)
+            reconfigure(encoding=encoding, errors="strict" if stream is sys.stdin else "backslashreplace")
 
 
 def _add_model_args(parser: argparse.ArgumentParser) -> None:
@@ -117,7 +117,6 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     chat_p.add_argument("--image", action="append", default=[], help="Initial image attachment (repeatable)")
     chat_p.add_argument("--no-thinking", action="store_true")
     chat_p.add_argument("--ephemeral", action="store_true")
-    chat_p.add_argument("--no-banner", action="store_true", help="Skip the ASCII flag banner on startup")
     _add_worker_args(chat_p)
     _add_gen_args(chat_p)
 
@@ -152,7 +151,7 @@ def _resolve_prompt(args: argparse.Namespace) -> str:
 
 
 def _runtime_settings(args: argparse.Namespace) -> dict[str, Any]:
-    return {k: getattr(args, k) for k in RUNTIME_SETTINGS if getattr(args, k, None) is not None}
+    return {key: getattr(args, key) for key in RUNTIME_SETTINGS if getattr(args, key, None) is not None}
 
 
 def _warn_unaligned_model(model: Path) -> None:
@@ -167,12 +166,19 @@ def _warn_unaligned_model(model: Path) -> None:
     )
 
 
-def _open_client(args: argparse.Namespace, model: Path) -> tuple[WorkerClient, dict[str, Any]]:
+@contextlib.contextmanager
+def _open_client(args: argparse.Namespace) -> Iterator[tuple[Path, WorkerClient, dict[str, Any]]]:
+    model = _resolve_model(args)
     _warn_unaligned_model(model)
     worker = find_worker(getattr(args, "worker", None), repo_root())
     settings = _runtime_settings(args)
-    client = WorkerClient(worker, model, runtime_args_from_settings(settings), verbose=getattr(args, "verbose", False))
-    return client, settings
+    client = WorkerClient(
+        worker, model, runtime_args_from_settings(settings), verbose=getattr(args, "verbose", False)
+    )
+    try:
+        yield model, client, settings
+    finally:
+        client.close()
 
 
 def _make_app(
@@ -187,122 +193,93 @@ def _make_app(
     record: dict[str, Any] | None = None,
     ephemeral: bool = True,
 ) -> ConversationApp:
+    options = {
+        name: getattr(args, name)
+        for name in (
+            "stream", "max_new_tokens", "temperature", "top_k", "top_p", "min_p", "seed",
+            "prefill_chunk_size", "context_tokens", "metrics_interval_ms", "vision_device",
+            "keep_vision_loaded", "strict_image_grid",
+        )
+    }
     if profile is None:
         profile = ModelProfile(model, thinking=not getattr(args, "no_thinking", False), ready=client.ready)
     return ConversationApp(
-        profile=profile,
-        client=client,
-        store=store or SessionStore(),
-        settings=settings,
-        stream=getattr(args, "stream", True),
-        max_new_tokens=getattr(args, "max_new_tokens", 0),
-        temperature=getattr(args, "temperature", None),
-        top_k=getattr(args, "top_k", None),
-        top_p=getattr(args, "top_p", None),
-        min_p=getattr(args, "min_p", 0.0),
-        seed=getattr(args, "seed", 0),
-        prefill_chunk_size=getattr(args, "prefill_chunk_size", 0),
-        context_tokens=getattr(args, "context_tokens", 0),
-        metrics_interval_ms=getattr(args, "metrics_interval_ms", 0),
-        vision_device=getattr(args, "vision_device", "auto"),
-        keep_vision_loaded=getattr(args, "keep_vision_loaded", False),
-        default_size=default_size,
-        system_prompt=getattr(args, "system", ""),
-        record=record,
-        ephemeral=ephemeral,
-        title=getattr(args, "title", ""),
-        banner=not getattr(args, "no_banner", False),
-        strict_image_grid=getattr(args, "strict_image_grid", False),
+        profile=profile, client=client, store=store or SessionStore(), settings=settings,
+        default_size=default_size, system_prompt=getattr(args, "system", ""), record=record,
+        ephemeral=ephemeral, title=getattr(args, "title", ""),
+        **options,
     )
 
 
+def _output_path(args: argparse.Namespace) -> Path | None:
+    return Path(args.output).expanduser().resolve() if args.output else None
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
-    model = _resolve_model(args)
     prompt = _resolve_prompt(args)
-    client, settings = _open_client(args, model)
-    try:
+    with _open_client(args) as (model, client, settings):
         app = _make_app(args, model, client, settings, ephemeral=True)
-        images = [Path(p) for p in args.image]
-        out = Path(args.output).expanduser().resolve() if args.output else None
-        app.send(prompt, images=images, output_path=out)
-        return 0
-    finally:
-        client.close()
+        app.send(prompt, images=[Path(path) for path in args.image], output_path=_output_path(args))
+    return 0
 
 
 def _cmd_gen(args: argparse.Namespace) -> int:
-    model = _resolve_model(args)
     prompt = _resolve_prompt(args)
-    w, h = parse_image_size(args.size)
+    width, height = parse_image_size(args.size)
     if getattr(args, "context_tokens", 0) == 0:
         # Image generation only needs the prompt plus the visual grid. Using the
         # model-wide context would reserve a much larger KV ring than the decode
         # can use and can exhaust host memory on 32GB machines.
-        args.context_tokens = image_generation_budget(w, h) + 1024
-    client, settings = _open_client(args, model)
-    try:
-        app = _make_app(args, model, client, settings, default_size=(w, h), ephemeral=True)
-        out = Path(args.output).expanduser().resolve() if args.output else None
-        app.generate_image(prompt, width=w, height=h, output_path=out)
-        return 0
-    finally:
-        client.close()
+        args.context_tokens = image_generation_budget(width, height) + 1024
+    with _open_client(args) as (model, client, settings):
+        app = _make_app(args, model, client, settings, default_size=(width, height), ephemeral=True)
+        app.generate_image(prompt, width=width, height=height, output_path=_output_path(args))
+    return 0
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
-    model = _resolve_model(args)
     default_size = parse_image_size(args.size)
     store = SessionStore()
     record = store.load(args.session) if args.session else None
     if args.session and record is None:
         raise ValueError(f"session does not exist: {args.session}")
-    client, settings = _open_client(args, model)
-    try:
+    with _open_client(args) as (model, client, settings):
         profile = ModelProfile(model, thinking=not getattr(args, "no_thinking", False), ready=client.ready)
         if record and record.get("model_fingerprint") and record["model_fingerprint"] != profile.model_fingerprint:
             raise ValueError("session belongs to a different model fingerprint")
-        app = _make_app(args, model, client, settings, profile=profile, store=store,
-                        default_size=default_size, record=record, ephemeral=args.ephemeral)
-        for img_path in args.image:
-            app.attach_image(img_path)
+        app = _make_app(
+            args, model, client, settings, profile=profile, store=store,
+            default_size=default_size, record=record, ephemeral=args.ephemeral,
+        )
+        for image_path in args.image:
+            app.attach_image(image_path)
         return app.run_repl()
-    finally:
-        client.close()
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    model = _resolve_model(args)
-    client, _ = _open_client(args, model)
-    try:
-        if args.json:
-            print(json.dumps(client.ready, ensure_ascii=False, indent=2, sort_keys=True))
-            return 0
+    with _open_client(args) as (model, client, _):
         ready = client.ready
-        profile = ModelProfile(model, ready=ready)
-        m = ready.get("model", {})
-        r = ready.get("resources", {})
-        hw = ready.get("hardware", {})
-        print(f"model      : {m.get('model_type')} (layers={m.get('layer_count')}, vocab={m.get('vocabulary_size')}, ctx={m.get('max_context_tokens')})")
-        print(f"vision     : {profile.vision_summary()}")
-        print(f"backend    : {r.get('backend')} · expert_memory={r.get('expert_memory')}")
-        print(f"memory     : host={r.get('host_memory_bytes')} B · expert_cache={r.get('expert_cache_bytes')} B · gpu_cache={r.get('gpu_cache_bytes')} B")
-        print(f"cpu        : {hw.get('cpu_cores')} cores / {hw.get('cpu_threads')} threads ({hw.get('cpu_isa')})")
-        for dev in hw.get("gpus", []):
-            print(f"gpu [{dev.get('index')}]    : {dev.get('name')} ({dev.get('type')}, heap={dev.get('heap_budget_bytes')} B)")
-        return 0
-    finally:
-        client.close()
+        if args.json:
+            print(json.dumps(ready, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
+        info = ready.get("model", {})
+        resources = ready.get("resources", {})
+        hardware = ready.get("hardware", {})
+        print(f"model      : {info.get('model_type')} (layers={info.get('layer_count')}, vocab={info.get('vocabulary_size')}, ctx={info.get('max_context_tokens')})")
+        print(f"vision     : {ModelProfile(model, ready=ready).vision_summary()}")
+        print(f"backend    : {resources.get('backend')} · expert_memory={resources.get('expert_memory')}")
+        print(f"memory     : host={resources.get('host_memory_bytes')} B · expert_cache={resources.get('expert_cache_bytes')} B · gpu_cache={resources.get('gpu_cache_bytes')} B")
+        print(f"cpu        : {hardware.get('cpu_cores')} cores / {hardware.get('cpu_threads')} threads ({hardware.get('cpu_isa')})")
+        for device in hardware.get("gpus", []):
+            print(f"gpu [{device.get('index')}]    : {device.get('name')} ({device.get('type')}, heap={device.get('heap_budget_bytes')} B)")
+    return 0
 
 
 def _cmd_sessions(args: argparse.Namespace) -> int:
     store = SessionStore()
     if args.action == "list":
         lines = store.summary_lines()
-        if not lines:
-            print("No saved sessions.")
-            return 0
-        for line in lines:
-            print(line)
+        print("\n".join(lines) if lines else "No saved sessions.")
         return 0
     if not args.session_id:
         raise ValueError(f"sessions {args.action} requires a session_id")

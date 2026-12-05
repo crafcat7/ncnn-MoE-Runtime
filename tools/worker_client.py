@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _datetime
 import hashlib
 import json
@@ -14,8 +15,36 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from tools.safetensors_header import read_safetensors_header
+
 
 PROTOCOL_VERSION = "ncnn-moe-v3"
+THINK_OPEN = "<think>"
+THINK_CLOSE = "</think>"
+GEMMA4_OPEN = "<|channel>"
+GEMMA4_THOUGHT_OPEN = GEMMA4_OPEN + "thought"
+GEMMA4_CLOSE = "<channel|>"
+# Worker model_type aliases mapped to the CLI profile names.
+MODEL_NAMES = {
+    "gpt_oss": "gpt-oss", "gpt-oss": "gpt-oss", "gpt_oss_moe": "gpt-oss",
+    "deepseek_v4": "deepseek-v4", "deepseek-v4": "deepseek-v4",
+    "deepseek_v4_flash": "deepseek-v4", "deepseek4": "deepseek-v4",
+    "qwen4_exp": "qwen3.8", "qwen4_exp_text": "qwen3.8", "qwen4exp": "qwen3.8",
+    "qwen3": "qwen3",
+    "qwen3_5_moe": "qwen3.6", "qwen3_6": "qwen3.6", "qwen3.6": "qwen3.6",
+    "qwen3_5": "qwen3.6", "qwen35": "qwen3.6", "qwen35moe": "qwen3.6",
+    "gemma4": "gemma4", "gemma4_text": "gemma4",
+    "phimoe": "phimoe", "bailing_hybrid": "ling", "nemotron_h": "nemotron_h",
+}
+RUNTIME_SETTINGS = (
+    "backend",
+    "device",
+    "memory_mb",
+    "expert_cache_mb",
+    "gpu_cache_mb",
+    "expert_memory",
+    "io_threads",
+)
 
 
 class AdapterError(RuntimeError):
@@ -29,8 +58,18 @@ class WorkerError(RuntimeError):
 EventCallback = Callable[[dict[str, Any]], None]
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 @dataclass(frozen=True)
 class VisionMeta:
+    """Visual token range and marker IDs reported by the native worker."""
+
     start_id: int = 0
     count: int = 0
     img_start_id: int = -1
@@ -39,11 +78,11 @@ class VisionMeta:
 
     @property
     def enabled(self) -> bool:
-        return self.count > 0 and self.img_start_id >= 0 and self.img_end_id >= 0 and self.vis_row_id >= 0
+        return self.count > 0 and min(self.img_start_id, self.img_end_id, self.vis_row_id) >= 0
 
     @classmethod
     def from_ready(cls, ready: dict[str, Any]) -> "VisionMeta":
-        model_info = ready.get("model", {})
+        model_info = ready.get("model")
         vision = model_info.get("vision") if isinstance(model_info, dict) else None
         if not isinstance(vision, dict):
             return cls()
@@ -64,10 +103,6 @@ class Completion:
 
 def model_asset_root(model: Path) -> Path:
     return model.parent if model.is_file() else model
-
-
-def model_config_path(model: Path) -> Path:
-    return model_asset_root(model) / "config.json"
 
 
 def model_weight_files(model: Path) -> list[Path]:
@@ -103,24 +138,12 @@ def _load_json(path: Path) -> dict[str, Any]:
     return value
 
 
-_THINK_OPEN = "<think>"
-_THINK_CLOSE = "</think>"
-_GEMMA4_OPEN = "<|channel>"
-_GEMMA4_THOUGHT_OPEN = _GEMMA4_OPEN + "thought"
-_GEMMA4_CLOSE = "<channel|>"
-# Tags that wrap hidden reasoning in streamed model text.
-THINK_TAG_RE = re.compile(
-    re.escape(_THINK_OPEN) + "|" + re.escape(_THINK_CLOSE) + "|"
-    + re.escape(_GEMMA4_THOUGHT_OPEN) + "|" + re.escape(_GEMMA4_CLOSE)
-)
-
-
 def _split_thinking(text: str, thinking: bool) -> Completion:
     if not thinking:
         return Completion("", text.strip())
-    text = text.lstrip().removeprefix(_THINK_OPEN)
-    if _THINK_CLOSE in text:
-        reasoning, answer = text.split(_THINK_CLOSE, 1)
+    text = text.lstrip().removeprefix(THINK_OPEN)
+    if THINK_CLOSE in text:
+        reasoning, answer = text.split(THINK_CLOSE, 1)
         return Completion(reasoning.strip(), answer.lstrip("\r\n"))
     return Completion(text.strip(), "")
 
@@ -128,40 +151,35 @@ def _split_thinking(text: str, thinking: bool) -> Completion:
 class ModelProfile:
     """Lightweight model descriptor and channel formatter; tokenization stays in C++."""
 
-    def __init__(
-        self,
-        model: Path,
-        *,
-        thinking: bool = True,
-        ready: dict[str, Any] | None = None,
-    ) -> None:
+    def __init__(self, model: Path, *, thinking: bool = True, ready: dict[str, Any] | None = None) -> None:
         self.model = Path(model).resolve()
         self._asset_root = model_asset_root(self.model)
-        self._config_path = model_config_path(self.model)
+        self._config_path = self._asset_root / "config.json"
         self._weight_files = model_weight_files(self.model)
         self._gguf = bool(self._weight_files and self._weight_files[0].suffix.lower() == ".gguf")
         self.config = _load_json(self._config_path) if self._config_path.is_file() else {}
         self.generation_config = self._read_generation_config()
         self.ready = ready or {}
-        model_info = self.ready.get("model", {}) if isinstance(self.ready, dict) else {}
-        if not isinstance(model_info, dict):
-            model_info = {}
-        self.model_info = model_info
+        model_info = self.ready.get("model")
+        self.model_info = model_info if isinstance(model_info, dict) else {}
 
         if not self.config and not self._gguf:
             raise AdapterError(f"config.json is missing from: {self._asset_root}")
         config_type = self.config.get("model_type")
-        native_type = model_info.get("model_type")
+        native_type = self.model_info.get("model_type")
         resolved_type = (native_type or config_type) if self._gguf else (config_type or native_type)
         self.model_type = str(resolved_type or "unknown").lower()
-        self.name = self._model_name(self.model_type)
-        plain = self.name == "qwen3" and model_info.get("plain_chat") is True
+        name = MODEL_NAMES.get(self.model_type)
+        if name is None:
+            raise AdapterError(f"unsupported model_type: {self.model_type or '<missing>'}")
+        self.name = name
+        plain = self.name == "qwen3" and self.model_info.get("plain_chat") is True
         self.thinking = bool(thinking) and self.name != "phimoe" and not plain
         self.vision = VisionMeta.from_ready(self.ready)
         self.vision_tokenizer_dir = self._detect_vision_tokenizer_dir()
 
-        stops = model_info.get("stop_tokens")
-        if isinstance(stops, list) and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in stops):
+        stops = self.model_info.get("stop_tokens")
+        if isinstance(stops, list) and all(_is_int(token) and token >= 0 for token in stops):
             self.stop_tokens = list(dict.fromkeys(stops))
         else:
             self.stop_tokens = []
@@ -178,71 +196,38 @@ class ModelProfile:
         if not path.is_file():
             return {}
         try:
-            value = _load_json(path)
+            return _load_json(path)
         except AdapterError:
             return {}
-        return value if isinstance(value, dict) else {}
-
-    @staticmethod
-    def _model_name(model_type: str) -> str:
-        mapping = {
-            "gpt_oss": "gpt-oss",
-            "gpt-oss": "gpt-oss",
-            "gpt_oss_moe": "gpt-oss",
-            "deepseek_v4": "deepseek-v4",
-            "deepseek-v4": "deepseek-v4",
-            "deepseek_v4_flash": "deepseek-v4",
-            "deepseek4": "deepseek-v4",
-            "qwen4_exp": "qwen3.8",
-            "qwen4_exp_text": "qwen3.8",
-            "qwen4exp": "qwen3.8",
-            "qwen3": "qwen3",
-            "qwen3_5_moe": "qwen3.6",
-            "qwen3_6": "qwen3.6",
-            "qwen3.6": "qwen3.6",
-            "qwen3_5": "qwen3.6",
-            "qwen35": "qwen3.6",
-            "qwen35moe": "qwen3.6",
-            "gemma4": "gemma4",
-            "gemma4_text": "gemma4",
-            "phimoe": "phimoe",
-            "bailing_hybrid": "ling",
-            "nemotron_h": "nemotron_h",
-        }
-        name = mapping.get(model_type)
-        if name is None:
-            raise AdapterError(f"unsupported model_type: {model_type or '<missing>'}")
-        return name
 
     @property
     def context_limit(self) -> int | None:
         native_limit = self.model_info.get("max_context_tokens")
-        valid_native = isinstance(native_limit, int) and not isinstance(native_limit, bool) and native_limit > 0
+        valid_native = _is_int(native_limit) and native_limit > 0
         if self._gguf and valid_native:
             return native_limit
-        configs = [self.config]
-        text_config = self.config.get("text_config")
-        if isinstance(text_config, dict):
-            configs.append(text_config)
-        for cfg in configs:
+        for config in (self.config, self.config.get("text_config")):
+            if not isinstance(config, dict):
+                continue
             for key in ("max_position_embeddings", "max_sequence_length", "max_seq_len", "max_context_length"):
-                value = cfg.get(key)
-                if isinstance(value, int) and value > 0:
+                value = config.get(key)
+                if _is_int(value) and value > 0:
                     return value
         return native_limit if valid_native else None
 
     def default_sampling(self) -> tuple[float, int, float]:
         cfg = self.generation_config
-        temp = cfg.get("temperature")
-        if not isinstance(temp, (int, float)) or isinstance(temp, bool) or temp <= 0:
-            temp = 0.9 if self.name == "nemotron_h" else 1.0
+        greedy = self.name in {"gpt-oss", "deepseek-v4", "nemotron_h"}
+        temperature = cfg.get("temperature")
+        if not _is_number(temperature) or temperature <= 0:
+            temperature = 0.9 if self.name == "nemotron_h" else 1.0
         top_k = cfg.get("top_k")
-        if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 0:
-            top_k = 0 if self.name in {"gpt-oss", "deepseek-v4", "nemotron_h"} else 20
+        if not _is_int(top_k) or top_k < 0:
+            top_k = 0 if greedy else 20
         top_p = cfg.get("top_p")
-        if not isinstance(top_p, (int, float)) or isinstance(top_p, bool) or not (0.0 < top_p <= 1.0):
-            top_p = 1.0 if self.name in {"gpt-oss", "deepseek-v4", "nemotron_h"} else 0.95
-        return float(temp), int(top_k), float(top_p)
+        if not _is_number(top_p) or not 0.0 < top_p <= 1.0:
+            top_p = 1.0 if greedy else 0.95
+        return float(temperature), int(top_k), float(top_p)
 
     def vision_summary(self) -> str:
         """One-line vision capability shared by the inspect output and the TUI."""
@@ -266,37 +251,39 @@ class ModelProfile:
         if self.name == "phimoe":
             return Completion("", text.strip())
         if self.name == "gemma4":
+            # Stop tokens are protocol markers; legacy events may still carry them.
+            text = text.rstrip()
+            stripping = True
+            while stripping:
+                stripping = False
+                for marker in ("<turn|>", "<end_of_turn>", "<eos>"):
+                    if text.endswith(marker):
+                        text = text[: -len(marker)].rstrip()
+                        stripping = True
+                        break
             if not self.thinking:
                 normalized = re.sub(
-                    re.escape(_GEMMA4_THOUGHT_OPEN) + ".*?" + re.escape(_GEMMA4_CLOSE),
+                    re.escape(GEMMA4_THOUGHT_OPEN) + ".*?" + re.escape(GEMMA4_CLOSE),
                     "",
                     text,
                     flags=re.S,
                 )
                 return Completion("", normalized.strip())
             normalized = (
-                text.replace(_GEMMA4_THOUGHT_OPEN + "\n", "<think>")
-                .replace(_GEMMA4_THOUGHT_OPEN, "<think>")
-                .replace(_GEMMA4_CLOSE, "</think>")
+                text.replace(GEMMA4_THOUGHT_OPEN + "\n", "<think>")
+                .replace(GEMMA4_THOUGHT_OPEN, "<think>")
+                .replace(GEMMA4_CLOSE, "</think>")
             )
             if "<think>" not in normalized:
                 return Completion("", normalized.strip())
-            comp = _split_thinking(normalized, True)
-            return Completion(comp.reasoning, comp.answer)
-        comp = _split_thinking(text, self.thinking)
-        return Completion(comp.reasoning, comp.answer)
+            return _split_thinking(normalized, True)
+        return _split_thinking(text, self.thinking)
 
 
 def default_worker_path(root: Path) -> Path:
     worker_name = "ncnn_moe_worker.exe" if os.name == "nt" else "ncnn_moe_worker"
-    candidates = [
-        root / "build-ncnn" / "Release" / worker_name,
-        root / "build-ncnn" / worker_name,
-        root / "build-test" / "Release" / worker_name,
-        root / "build-test" / worker_name,
-        root / "build" / "Release" / worker_name,
-        root / "build" / worker_name,
-    ]
+    candidates = [root / base / variant / worker_name for base in ("build-ncnn", "build-test", "build") for variant in ("Release", "")]
+    candidates += [root / base / worker_name for base in ("build-ncnn", "build-test", "build")]
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -304,59 +291,38 @@ def default_worker_path(root: Path) -> Path:
 
 
 def find_worker(explicit: str | None, root: Path) -> Path:
-    source = "default"
     if explicit:
-        candidate = Path(explicit).expanduser()
-        source = "--worker"
+        candidate, source = Path(explicit).expanduser(), "--worker"
     elif os.environ.get("NCNN_MOE_WORKER"):
-        candidate = Path(os.environ["NCNN_MOE_WORKER"]).expanduser()
-        source = "NCNN_MOE_WORKER"
+        candidate, source = Path(os.environ["NCNN_MOE_WORKER"]).expanduser(), "NCNN_MOE_WORKER"
     else:
-        candidate = default_worker_path(root)
+        candidate, source = default_worker_path(root), "default"
     if candidate.is_file():
         return candidate.resolve()
-    resolved = candidate.resolve()
     if source == "default":
-        raise ValueError(f"worker executable not found (checked under build-ncnn/ and build-test/); pass --worker PATH or build ncnn_moe_worker")
-    raise ValueError(f"worker from {source} was not found at {resolved}")
-
-
-RUNTIME_SETTINGS = (
-    "backend",
-    "device",
-    "memory_mb",
-    "expert_cache_mb",
-    "gpu_cache_mb",
-    "expert_memory",
-    "io_threads",
-)
+        raise ValueError("worker executable not found (checked under build-ncnn/ and build-test/); "
+                         "pass --worker PATH or build ncnn_moe_worker")
+    raise ValueError(f"worker from {source} was not found at {candidate.resolve()}")
 
 
 def runtime_args_from_settings(settings: dict[str, Any]) -> list[str]:
     args: list[str] = []
     backend = settings.get("backend")
-    if isinstance(backend, str) and backend and backend != "auto":
+    if backend and backend != "auto":
         if backend not in ("cpu", "hybrid"):
             raise ValueError(f"unknown backend: {backend}")
-        args.extend(["--backend", backend])
-
+        args += ["--backend", backend]
     device = settings.get("device")
-    if device is not None:
-        if isinstance(device, (list, tuple)):
-            args.extend(["--device", ",".join(str(d) for d in device)])
-        else:
-            args.extend(["--device", str(device)])
-
-    for key, flag in (
-        ("memory_mb", "--memory-mb"),
-        ("expert_cache_mb", "--expert-cache-mb"),
-        ("gpu_cache_mb", "--gpu-cache-mb"),
-        ("expert_memory", "--expert-memory"),
-        ("io_threads", "--io-threads"),
-    ):
+    if isinstance(device, (list, tuple)):
+        args += ["--device", ",".join(str(index) for index in device)]
+    elif device is not None:
+        args += ["--device", str(device)]
+    for key, flag in (("memory_mb", "--memory-mb"), ("expert_cache_mb", "--expert-cache-mb"),
+                      ("gpu_cache_mb", "--gpu-cache-mb"), ("expert_memory", "--expert-memory"),
+                      ("io_threads", "--io-threads")):
         value = settings.get(key)
         if value is not None and value != 0 and value != "auto":
-            args.extend([flag, str(value)])
+            args += [flag, str(value)]
     return args
 
 
@@ -371,28 +337,15 @@ def resolve_model_path(model: str | Path) -> Path:
 class WorkerClient:
     """Strict UTF-8 NDJSON v3 client with single-launch lifecycle."""
 
-    def __init__(
-        self,
-        worker: Path,
-        model: Path,
-        runtime_args: Iterable[str] = (),
-        *,
-        verbose: bool = False,
-    ) -> None:
+    def __init__(self, worker: Path, model: Path, runtime_args: Iterable[str] = (), *, verbose: bool = False) -> None:
         self.worker = Path(worker).resolve()
         self.model = resolve_model_path(model)
         if not self.worker.is_file():
             raise WorkerError(f"worker does not exist: {self.worker}")
-
-        self._process = subprocess.Popen(
-            [str(self.worker), str(self.model), *map(str, runtime_args)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
+        self._process = subprocess.Popen( [str(self.worker), str(self.model), *map(str, runtime_args)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=None if verbose else subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="strict",
-            bufsize=1,
+            text=True, encoding="utf-8", errors="strict", bufsize=1,
         )
         self._closed = False
         try:
@@ -422,8 +375,7 @@ class WorkerClient:
         except UnicodeDecodeError as error:
             raise WorkerError("worker emitted invalid UTF-8") from error
         if not line:
-            code = self._process.poll()
-            raise WorkerError(f"worker exited unexpectedly (return code {code})")
+            raise WorkerError(f"worker exited unexpectedly (return code {self._process.poll()})")
         try:
             event = json.loads(line)
         except json.JSONDecodeError as error:
@@ -435,9 +387,7 @@ class WorkerClient:
     @staticmethod
     def _raise_for_error(event: dict[str, Any]) -> None:
         if event.get("e") == "error":
-            code = event.get("code", "worker_error")
-            message = event.get("message", "native worker error")
-            raise WorkerError(f"{code}: {message}")
+            raise WorkerError(f"{event.get('code', 'worker_error')}: {event.get('message', 'native worker error')}")
 
     def request(self, payload: dict[str, Any], *, expected: str) -> dict[str, Any]:
         self._send(payload)
@@ -447,79 +397,46 @@ class WorkerClient:
             raise WorkerError(f"expected {expected!r}, received {event.get('e')!r}")
         return event
 
-    def create_session(
-        self,
-        session_id: str,
-        *,
-        seed: int = 0,
-        prefill_chunk_size: int = 0,
-    ) -> dict[str, Any]:
-        return self.request(
-            {
-                "op": "create_session",
-                "session_id": session_id,
-                "seed": seed,
-                "prefill_chunk_size": prefill_chunk_size,
-            },
-            expected="session_created",
-        )
+    def create_session(self, session_id: str, *, seed: int = 0, prefill_chunk_size: int = 0) -> dict[str, Any]:
+        payload = {"op": "create_session", "session_id": session_id, "seed": seed, "prefill_chunk_size": prefill_chunk_size}
+        return self.request(payload, expected="session_created")
 
     def generate(
-        self,
-        session_id: str,
-        *,
-        messages: list[dict[str, Any]],
-        assistant_prefix: str | None = None,
-        enable_thinking: bool | None = None,
-        context_tokens: int | None = None,
-        request_id: str = "generate",
-        max_new_tokens: int = 0,
-        temperature: float = 0.0,
-        top_k: int = 0,
-        top_p: float = 1.0,
-        min_p: float = 0.0,
-        extra_stop_tokens: list[int | str] | None = None,
-        metrics_interval_ms: int = 0,
-        on_event: EventCallback | None = None,
+        self, session_id: str, *, messages: list[dict[str, Any]], assistant_prefix: str | None = None,
+        enable_thinking: bool | None = None, context_tokens: int | None = None, request_id: str = "generate",
+        max_new_tokens: int = 0, temperature: float = 0.0, top_k: int = 0, top_p: float = 1.0,
+        min_p: float = 0.0, extra_stop_tokens: list[int | str] | None = None,
+        metrics_interval_ms: int = 0, on_event: EventCallback | None = None,
     ) -> tuple[dict[str, Any], list[int]]:
         payload: dict[str, Any] = {
-            "op": "generate",
-            "request_id": request_id,
-            "session_id": session_id,
-            "messages": messages,
-            "max_new_tokens": max_new_tokens,
-            "temperature": temperature,
-            "top_k": top_k,
-            "top_p": top_p,
-            "min_p": min_p,
-            "metrics_interval_ms": metrics_interval_ms,
+            "op": "generate", "request_id": request_id, "session_id": session_id, "messages": messages,
+            "max_new_tokens": max_new_tokens, "temperature": temperature, "top_k": top_k,
+            "top_p": top_p, "min_p": min_p, "metrics_interval_ms": metrics_interval_ms,
         }
-        if assistant_prefix:
-            payload["assistant_prefix"] = assistant_prefix
-        if enable_thinking is not None:
-            payload["enable_thinking"] = enable_thinking
-        if context_tokens is not None:
-            payload["context_tokens"] = context_tokens
-        if extra_stop_tokens:
-            payload["extra_stop_tokens"] = extra_stop_tokens
+        for key, value in (
+            ("assistant_prefix", assistant_prefix), ("enable_thinking", enable_thinking),
+            ("context_tokens", context_tokens), ("extra_stop_tokens", extra_stop_tokens),
+        ):
+            if value not in (None, [], ""):
+                payload[key] = value
 
         self._send(payload)
         tokens: list[int] = []
         callback_error: Exception | None = None
 
-        def consume(ev: dict[str, Any]) -> None:
+        def consume(event: dict[str, Any]) -> None:
             nonlocal callback_error
-            self._raise_for_error(ev)
-            kind = ev.get("e")
+            self._raise_for_error(event)
+            kind = event.get("e")
             if kind == "t":
-                tokens.append(int(ev["id"]))
+                tokens.append(int(event["id"]))
             elif kind == "v":
-                tokens.extend(int(i) for i in ev.get("ids", ()))
+                tokens.extend(int(index) for index in event.get("ids", ()))
             if on_event is not None and callback_error is None:
                 try:
-                    on_event(ev)
-                except Exception as exc:
-                    callback_error = exc
+                    on_event(event)
+                except Exception as error:  # noqa: BLE001 - re-raised after the stream drains
+                    callback_error = error
 
         try:
             while True:
@@ -533,9 +450,9 @@ class WorkerClient:
             try:
                 self._send({"op": "cancel", "request_id": request_id})
                 while True:
-                    event = self._read_event()
-                    consume(event)
-                    if event.get("e") == "done":
+                    cancelled = self._read_event()
+                    consume(cancelled)
+                    if cancelled.get("e") == "done":
                         break
             except (OSError, WorkerError):
                 pass
@@ -544,28 +461,16 @@ class WorkerClient:
     def reset(self, session_id: str) -> dict[str, Any]:
         return self.request({"op": "reset", "session_id": session_id}, expected="reset")
 
-    def compact(
-        self,
-        session_id: str,
-        *,
-        messages: list[dict[str, Any]],
-        enable_thinking: bool | None = None,
-        context_tokens: int | None = None,
-    ) -> dict[str, Any]:
+    def compact(self, session_id: str, *, messages: list[dict[str, Any]],
+                enable_thinking: bool | None = None, context_tokens: int | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"op": "compact", "session_id": session_id, "messages": messages}
-        if enable_thinking is not None:
-            payload["enable_thinking"] = enable_thinking
-        if context_tokens is not None:
-            payload["context_tokens"] = context_tokens
+        for key, value in (("enable_thinking", enable_thinking), ("context_tokens", context_tokens)):
+            if value is not None:
+                payload[key] = value
         return self.request(payload, expected="compacted")
 
-    def stats(
-        self,
-        session_id: str,
-        *,
-        messages: list[dict[str, Any]] | None = None,
-        enable_thinking: bool | None = None,
-    ) -> dict[str, Any]:
+    def stats(self, session_id: str, *, messages: list[dict[str, Any]] | None = None,
+              enable_thinking: bool | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"op": "stats", "session_id": session_id}
         if messages is not None:
             payload["messages"] = messages
@@ -581,10 +486,8 @@ class WorkerClient:
             if self._process.poll() is None and self._process.stdin is not None:
                 self._process.stdin.write('{"op":"shutdown"}\n')
                 self._process.stdin.flush()
-                while True:
-                    event = self._read_event()
-                    if event.get("e") in {"shutdown", "error"}:
-                        break
+                while self._read_event().get("e") not in {"shutdown", "error"}:
+                    pass
         except (BrokenPipeError, OSError, WorkerError):
             pass
         finally:
@@ -600,10 +503,8 @@ class WorkerClient:
                 self._process.wait(timeout=3)
         for stream in (self._process.stdin, self._process.stdout):
             if stream is not None:
-                try:
+                with contextlib.suppress(OSError):
                     stream.close()
-                except OSError:
-                    pass
 
 
 def repo_root() -> Path:
@@ -630,12 +531,10 @@ def unaligned_safetensors_shards(model: Path) -> list[Path]:
     """Shards whose payload start is not 8-byte aligned, defeating zero-copy mmap."""
     if not model.is_dir():
         return []
-    from tools.safetensors_header import read_safetensors_header
-
     unaligned: list[Path] = []
     for path in sorted(model.glob("*.safetensors")):
         try:
-            _, data_start = read_safetensors_header(path)
+            data_start = read_safetensors_header(path)[1]
         except (OSError, ValueError):
             continue
         if data_start % 8 != 0:
@@ -644,6 +543,8 @@ def unaligned_safetensors_shards(model: Path) -> list[Path]:
 
 
 class SessionStore:
+    """Session records persisted as JSON under the configured state root."""
+
     def __init__(self, root: Path | None = None) -> None:
         self.root = (root or state_root()).resolve()
         self.sessions_dir = self.root / "sessions"
@@ -654,12 +555,16 @@ class SessionStore:
     def path_for(self, session_id: str) -> Path:
         return self.sessions_dir / f"{safe_name(session_id)}.json"
 
-    def load(self, session_id: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _read(path: Path) -> dict[str, Any] | None:
         try:
-            value = json.loads(self.path_for(session_id).read_text(encoding="utf-8"))
-            return value if isinstance(value, dict) else None
+            value = json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError, OSError):
             return None
+        return value if isinstance(value, dict) else None
+
+    def load(self, session_id: str) -> dict[str, Any] | None:
+        return self._read(self.path_for(session_id))
 
     def save(self, record: dict[str, Any]) -> None:
         session_id = str(record.get("id", ""))
@@ -669,9 +574,9 @@ class SessionStore:
         updated["updated_at"] = _datetime.datetime.now(_datetime.timezone.utc).isoformat()
         target = self.path_for(session_id)
         target.parent.mkdir(parents=True, exist_ok=True)
-        temp = target.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(updated, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        temp.replace(target)
+        temporary = target.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(updated, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        temporary.replace(target)
 
     def delete(self, session_id: str) -> bool:
         try:
@@ -691,15 +596,10 @@ class SessionStore:
     def list(self) -> list[dict[str, Any]]:
         if not self.sessions_dir.is_dir():
             return []
-        records: list[dict[str, Any]] = []
-        for path in sorted(self.sessions_dir.glob("*.json"), reverse=True):
-            try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                continue
-            if isinstance(value, dict) and value.get("id"):
-                records.append(value)
-        return records
+        return [ record
+            for path in sorted(self.sessions_dir.glob("*.json"), reverse=True)
+            if (record := self._read(path)) and record.get("id")
+        ]
 
     def summary_lines(self) -> list[str]:
         keys = ("id", "title", "model_type", "updated_at")

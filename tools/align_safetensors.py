@@ -109,22 +109,16 @@ def main() -> int:
     if not shards:
         raise SystemExit(f"no *.safetensors shards found in {model}")
     print(f"repacking {len(shards)} shard(s) into {output} (align={args.align})", flush=True)
-
     for path in sorted(model.iterdir()):
         destination = output / path.name
         if path.is_dir():
             # Tokenizer/vision assets are not Safetensors shards; copy verbatim.
             shutil.copytree(path, destination, dirs_exist_ok=True)
-            continue
-        if not path.is_file():
-            continue
-        if path.suffix == ".safetensors":
-            if path.stat().st_size == 0:
-                continue
+        elif path.is_file() and path.suffix != ".safetensors":
+            shutil.copy2(path, destination)
+        elif path.is_file() and path.stat().st_size:
             print(f"  shard {path.name}: {(path.stat().st_size / (1024 ** 3)):.2f} GiB", flush=True)
             repack_shard(path, destination, args.align)
-        else:
-            shutil.copy2(path, destination)
 
     print("done; verifying alignment", flush=True)
     for path in sorted(output.glob("*.safetensors")):
@@ -134,9 +128,7 @@ def main() -> int:
         if data_start % args.align != 0:
             raise SystemExit(f"unaligned payload start: {path.name}")
         for name, info in header.items():
-            if name == "__metadata__":
-                continue
-            if info["data_offsets"][0] % args.align != 0:
+            if name != "__metadata__" and info["data_offsets"][0] % args.align != 0:
                 raise SystemExit(f"unaligned tensor {name} in {path.name}")
     print(f"verified: {output}", flush=True)
     return 0
