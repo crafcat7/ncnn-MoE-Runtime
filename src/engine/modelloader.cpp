@@ -886,8 +886,10 @@ Result<void> ModelLoader::configure_expert_cache()
     // mapped-file loader feeds compute straight from the page cache and is
     // substantially faster than the adaptive/buffered file reads used for
     // deferred quantized blocks; keep the adaptive policy for those.
+    // The loader's descriptor was moved into the compiled model, so the
+    // decisions after compilation must read model.descriptor.
     if (model.opt.expert_io_mode == ExpertIoMode::Auto
-        && std::all_of(descriptor.layers.begin(), descriptor.layers.end(), [](const LayerDescriptor& layer) {
+        && std::all_of(model.descriptor.layers.begin(), model.descriptor.layers.end(), [](const LayerDescriptor& layer) {
                return layer.moe.expert_count == 0
                       || (layer.moe.expert_weight_dtype == DType::BFloat16
                           && has_flag(layer.moe.flags, MoeDescriptorFileBackedExperts));

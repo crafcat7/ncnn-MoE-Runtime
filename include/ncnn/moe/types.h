@@ -258,7 +258,8 @@ enum class ExpertActivation
     GeluTanh,
     ClampedSilu,
     DeepSeekSwiGlu,
-    GptOssSwiGlu
+    GptOssSwiGlu,
+    Relu2
 };
 
 enum class ExpertLayout

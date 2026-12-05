@@ -1,158 +1,37 @@
 # Example entry points
 
-The supported user-facing example workflow is the unified Python CLI from the
-repository root:
+The user-facing entry point is the unified Python CLI from the repository root:
 
 ```powershell
 python tools\ncnn_moe.py inspect --model PATH
 python tools\ncnn_moe.py run --model PATH --prompt "Hello"
+python tools\ncnn_moe.py gen --model PATH "A cinematic photograph of a red fox in snow" --size 1024x1024 -o fox.png
 python tools\ncnn_moe.py chat --model PATH
 ```
 
-Build the long-lived native worker with the examples target:
+Build the long-lived native worker:
 
 ```powershell
-cmake -S . -B build-ncnn `
-  -DNCNN_MOE_BUILD_TESTS=OFF
+cmake -S . -B build-ncnn -DNCNN_MOE_BUILD_TESTS=OFF
 cmake --build build-ncnn --config Release --target ncnn_moe_worker --parallel
 ```
 
-The unified CLI uses `build-ncnn` by default and does not search other build
-directories or executables on `PATH`. On Windows its default worker path is
-`build-ncnn/Release/ncnn_moe_worker.exe`; pass `--worker PATH` or set
-`NCNN_MOE_WORKER=PATH` when a different build is intentionally selected.
+`ncnn_moe.py` automatically searches `build-ncnn/` and `build-test/` for `ncnn_moe_worker(.exe)`; pass `--worker PATH` or set `NCNN_MOE_WORKER=PATH` to override.
 
-`ncnn_moe_worker` loads Runtime/Model once and accepts one JSON object per line
-on stdin. It emits `ready`, `token`, `metrics`, `done`, and `error` events. Its
-native sessions contain token IDs and KV state:
+## Worker ↔ Python boundary (`ncnn-moe-v3`)
 
-- Runtime owns the model's tokenizer, text-message template, stop IDs, and
-  incremental text decoding for all supported model families.
-- Python provides message history, summaries, compaction policy, persistence,
-  and reasoning/final presentation. It requires no model tokenizer package.
-- Worker validates context limits and reuses committed token prefixes, then
-  invokes Session generation, reset, cancellation, and runtime statistics.
-
-Text prompts require the supported tokenizer assets in the model directory.
-The CLI reports an unsupported text profile instead of falling back to Python.
-
-Use `inspect` before a run to see the detected CPU/Vulkan devices and effective
-resource plan; human-readable memory and I/O sizes are shown as decimal `GB`.
-The JSONL protocol still reports exact `*_bytes` fields. `Auto` selects Hybrid only when a real Vulkan device is
-available; otherwise it falls back to CPU. Use `--cpu`, `--hybrid`, or the
-advanced memory, Expert-cache, I/O, and device options when an explicit plan is
-needed. Hybrid automatically issues bounded cache-prefetch hints before CPU
-Expert kernels; there is no separate prefetch backend. A plan change that
-requires a new worker is reported instead of being
-silently applied to the current session.
-
-Hybrid execution automatically sends resident, backend-compatible routed
-Experts to Vulkan, including single-token decode waves; non-resident or
-unsupported requests retain the CPU fallback. The policy is shared by all
-adapters and does not require a model-specific GPU-decode option. The Qwen3.8-
-Flash-Next `qwen4_exp` adapter can use its checkpoint-bound MXFP4 artifact to
-reduce routed-Expert storage and improve GPU residency; without it, the
-official file-backed BF16 Experts remain supported. Use `--cpu` for a CPU-only
-comparison.
-
-CPU weight repacking is opt-in. Pass
-`--cpu-packed-weights on` to enable it for supported MXFP4-Q8 or Qn_K weights.
-When the option is absent, the worker keeps repacking off and does not reserve
-an in-memory packed layout.
-
-Hybrid loading automatically releases eligible dense host weight copies after
-resident Vulkan operators own them. On-demand Expert caches can use the recovered
-RAM; weights required by CPU paths remain available.
-Normal generation automatically uses a model-provided speculative plan when
-supported. These policies do not require separate CLI switches.
-
-The CLI is the interactive text entry point; C++ consumers can use
-`Model::encode`, `Model::decode`, and `Model::stop_tokens`.
-
-## Metrics trace
-
-The CLI streams text and shows reasoning by default, while periodic `metrics`
-events are disabled by default. Enable the live trace without losing the final
-`done` statistics when needed:
-
-```powershell
-python tools\ncnn_moe.py run --model PATH --prompt "Hello" --metrics
-python tools\ncnn_moe.py run --model PATH --prompt "Hello" --metrics-interval-ms 0
-python tools\ncnn_moe.py run --model PATH --prompt "Hello" --no-stream --hide-reasoning
-```
-
-The native JSONL request accepts `"metrics_enabled": false` as the equivalent
-protocol-level switch. `stats`, cache counters, and final telemetry remain
-available.
-
-The human-readable trace is intentionally a summary rather than a dump of
-Runtime internals:
-
-```text
-metrics
-  Prompt: 3.70 t/s | Generation: 7.30 t/s · TTFT 1.20 s · TPOT 250.00 ms
-  Expert: cache hit 12 · cache miss 3 · IO 1.23 GB
-  Process CPU: 759.1%
-  GPU: submit 42 · utilization 4.0%
-```
-
-The JSONL payload also exposes `prompt_tokens_per_second` and
-`generation_tokens_per_second` (plus the shorter `prompt_tok_per_second` and
-`generation_tok_per_second` aliases) for internal benchmark tooling. It keeps
-exact microseconds and bytes for tooling. `IO` in the
-CLI is the Runtime's logical Expert-cache read volume, while process-level
-read/write counters remain under `process` for diagnostics.
-`Prompt` measures input-token prefill throughput until the first generated token
-is ready. `Generation` measures steady-state output throughput after that first
-token; it is also exposed under the compatibility field
-`decode_tokens_per_second`. `TTFT` uses the same prompt boundary and `TPOT`
-is the average interval for the remaining output tokens.
-
-The native public boundary includes Model text encoding/decoding, `Option`,
-token IDs, generation controls, Session state, and `SessionMetrics`.
-`SamplingOptions` controls distribution selection over token IDs. Python
-retains conversation history and human-readable channel presentation.
-
-## Optional Python dependencies
-
-For a complete local Example setup, run this from the repository root:
-
-```powershell
-python -m pip install -r requirements.txt
-```
-
-This installs model-download, Qwen artifact-build, TUI, and telemetry tools.
-The CLI no longer loads the checkpoint's Python encoding script or any Python
-tokenizer package. Smaller installations remain available:
-
-```powershell
-python -m pip install -e .
-python -m pip install -e ".[tui]"
-python -m pip install -e ".[hf]"
-python -m pip install -e ".[telemetry]"
-```
-
-The `ncnn-moe` console script is equivalent to
-`python tools\ncnn_moe.py`. Without the optional TUI packages, `chat` falls back
-to a plain Python REPL.
-
-## Local state
-
-The CLI stores persistent session history, user configuration, and tuning
-profiles under `.ncnn-moe/` in the project root:
-
-```text
-.ncnn-moe/
-  config.json
-  tuning_profiles.json
-  sessions/<session-id>.json
-```
-
-Use `--config-dir PATH` or `NCNN_MOE_CONFIG_DIR` to select another location.
-`--ephemeral` keeps a chat out of persistent storage. Native KV state and
-runtime Expert/GPU caches remain process-local and are not written to disk.
-
-For the JSONL operation schema, see
-`tools/ncnn_moe.py` and the native implementation in
-`examples/ncnn_moe_worker.cpp`. Private tokenizer and template handling live
-in `src/models/tokenizer.cpp` and are loaded with the Model.
+- **Streamlined worker options** (`7` core switches):
+  - `--backend auto|cpu|hybrid`
+  - `--device N[,N...]`
+  - `--memory-mb N`
+  - `--expert-cache-mb N`
+  - `--gpu-cache-mb N`
+  - `--expert-memory auto|eager|on-demand`
+  - `--io-threads N`
+- **Native tokenizer & multimodal framing in C++**:
+  - `messages` accepts both text strings and structured content parts (`{"type":"text","text":"..."}`, `{"type":"image","height":H,"width":W,"codes":[...]}`).
+  - `generate` supports `assistant_prefix` and `extra_stop_tokens` (strings or IDs) directly in C++.
+  - Streaming events separate text tokens (`{"e":"t","id":...,"s":"..."}`) from batched visual codebook tokens (`{"e":"v","ids":[...]}`), eliminating string decoding and reducing IPC overhead by >15× during image generation.
+- **L24SQ-ViT image tokenizer (`tools/vision_l24sq.py`)**:
+  - Automatically loads `Nemotron-Labs-Image-Tokenizer/` (`l24sq_vit`) on demand using PyTorch + Pillow + NumPy (no `transformers` dependency) with automatic offload after each encode/decode step.
+  - Supports `--image PATH` / `@image.png` / `/img PATH` for image input, `gen` / `/gen [WxH] <prompt>` for image output, live 2D visual grid progress, and clickable terminal links to the saved image path.

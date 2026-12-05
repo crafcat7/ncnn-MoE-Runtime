@@ -1,10 +1,10 @@
-#include "models/json.h"
-#include "internal/gputelemetry.h"
-#include "ncnn/moe/runtime.h"
 #include "engine/cpu.h"
 #include "engine/graphresources.h"
 #include "graph/compiledmodel.h"
+#include "internal/gputelemetry.h"
 #include "kernels/bfloat16.h"
+#include "models/json.h"
+#include "ncnn/moe/runtime.h"
 
 #include <algorithm>
 #include <atomic>
@@ -44,7 +44,20 @@
 namespace ncnn {
 namespace moe {
 
-static std::string uint_array(const std::vector<uint32_t>& values)
+static std::string uint_array_json(const std::vector<uint32_t>& values)
+{
+    std::string result = "[";
+    for (std::size_t index = 0; index < values.size(); ++index)
+    {
+        if (index != 0)
+            result.push_back(',');
+        result += std::to_string(values[index]);
+    }
+    result.push_back(']');
+    return result;
+}
+
+static std::string int_array_json(const std::vector<int32_t>& values)
 {
     std::string result = "[";
     for (std::size_t index = 0; index < values.size(); ++index)
@@ -130,22 +143,53 @@ static std::string gpu_infos_json(const std::vector<GpuInfo>& gpu_infos)
         item.add_uint("index", gpu_info.device_index);
         item.add_string("name", gpu_info.device_name);
         item.add_string("type", vulkan_type_name(gpu_info.type));
-        item.add_uint("vendor_id", gpu_info.vendor_id);
-        item.add_uint("device_id", gpu_info.device_id);
-        item.add_uint("rough_score", gpu_info.rough_score);
-        item.add_uint("compute_queue_count", gpu_info.compute_queue_count);
-        item.add_uint("transfer_queue_count", gpu_info.transfer_queue_count);
         item.add_uint("heap_budget_bytes", gpu_info.heap_budget);
-        item.add_uint("heap_usage_bytes", gpu_info.heap_usage);
         item.add_uint("heap_available_bytes", gpu_info.heap_available);
-        item.add_uint("flags", gpu_info.flags);
         result += item.finish();
     }
     result.push_back(']');
     return result;
 }
 
-static std::string expert_metrics_json(const RuntimeMetricCounters& counters)
+static std::string compact_cache_json(const RuntimeMetricCounters& counters)
+{
+    JsonObject result;
+    result.add_uint("hit", counters.expert_cache_hits);
+    result.add_uint("miss", counters.expert_cache_misses);
+    const uint64_t requests = counters.expert_cache_hits + counters.expert_cache_misses;
+    if (requests == 0)
+        result.add_null("hit_rate");
+    else
+        result.add_double("hit_rate", static_cast<double>(counters.expert_cache_hits) / static_cast<double>(requests));
+    result.add_uint("io_bytes", counters.expert_io_bytes);
+    result.add_uint("gpu_hit", counters.expert_gpu_cache_hits);
+    result.add_uint("gpu_miss", counters.expert_gpu_cache_misses);
+    result.add_uint("gpu_resident_bytes", counters.expert_gpu_cache_resident_size);
+    result.add_uint("gpu_routes", counters.expert_gpu_routes);
+    result.add_uint("cpu_routes", counters.expert_cpu_routes);
+    return result.finish();
+}
+
+static std::string compact_timing_json(const GenerationTimingMetrics& timing)
+{
+    JsonObject result;
+    result.add_uint("input_tokens", timing.input_tokens);
+    result.add_uint("output_tokens", timing.output_tokens);
+    result.add_double("elapsed_ms", static_cast<double>(timing.elapsed_microseconds) / 1000.0);
+    result.add_optional_double("prompt_tps", timing.prompt_tokens_per_second);
+    result.add_optional_double("gen_tps", timing.generation_tokens_per_second);
+    if (timing.ttft_microseconds)
+        result.add_double("ttft_ms", static_cast<double>(*timing.ttft_microseconds) / 1000.0);
+    else
+        result.add_null("ttft_ms");
+    if (timing.tpot_microseconds)
+        result.add_double("tpot_ms", *timing.tpot_microseconds / 1000.0);
+    else
+        result.add_null("tpot_ms");
+    return result.finish();
+}
+
+static std::string detailed_expert_metrics_json(const RuntimeMetricCounters& counters)
 {
     JsonObject result;
     result.add_uint("assignments", counters.expert_assignments);
@@ -160,140 +204,9 @@ static std::string expert_metrics_json(const RuntimeMetricCounters& counters)
     result.add_uint("cache_resident_bytes", counters.expert_cache_resident_size);
     result.add_uint("gpu_cache_hit", counters.expert_gpu_cache_hits);
     result.add_uint("gpu_cache_miss", counters.expert_gpu_cache_misses);
-    result.add_uint("gpu_cache_stores", counters.expert_gpu_cache_stores);
     result.add_uint("gpu_cache_evictions", counters.expert_gpu_cache_evictions);
     result.add_uint("gpu_cache_resident_bytes", counters.expert_gpu_cache_resident_size);
-    result.add_uint("gpu_cache_pending_bytes", counters.expert_gpu_cache_pending_size);
     result.add_uint("gpu_executions", counters.expert_gpu_executions);
-    result.add_uint("gpu_execution_failures", counters.expert_gpu_execution_failures);
-    result.add_uint("speculative_proposals", counters.speculative_proposals);
-    result.add_uint("speculative_draft_tokens", counters.speculative_draft_tokens);
-    result.add_uint("speculative_accepted_tokens", counters.speculative_accepted_tokens);
-    const uint64_t cache_requests = counters.expert_cache_hits + counters.expert_cache_misses;
-    if (cache_requests == 0)
-        result.add_null("cache_hit_rate");
-    else
-        result.add_double("cache_hit_rate", static_cast<double>(counters.expert_cache_hits) / static_cast<double>(cache_requests));
-    return result.finish();
-}
-
-static std::string gpu_metrics_json(const RuntimeMetricCounters& counters, bool available)
-{
-    JsonObject result;
-    result.add_bool("available", available);
-    if (available)
-        result.add_uint("submit_count", counters.gpu_submit_count);
-    else
-        result.add_null("submit_count");
-    result.add_uint("linear_dispatches", counters.vulkan_linear_dispatches);
-    result.add_uint("int4_dispatches", counters.vulkan_int4_dispatches);
-    result.add_uint("attention_blocks", counters.vulkan_attention_blocks);
-    result.add_uint("gated_delta_submissions", counters.vulkan_gated_delta_submissions);
-    result.add_uint("batch_uploads", counters.vulkan_batch_uploads);
-    result.add_uint("batch_downloads", counters.vulkan_batch_downloads);
-    result.add_uint("attention_qkv_rope_fusions", counters.vulkan_attention_qkv_rope_fusions);
-    result.add_uint("attention_device_rope_fusions", counters.vulkan_attention_device_rope_fusions);
-    result.add_uint("attention_qkv_ring_fusions", counters.vulkan_attention_qkv_ring_fusions);
-    result.add_uint("attention_cpu_fallbacks", counters.vulkan_attention_cpu_fallbacks);
-    return result.finish();
-}
-
-static std::string generation_timing_json(const GenerationTimingMetrics& timing)
-{
-    JsonObject result;
-    result.add_bool("active", timing.active);
-    result.add_uint("input_tokens", timing.input_tokens);
-    result.add_uint("output_tokens", timing.output_tokens);
-    result.add_uint("elapsed_microseconds", timing.elapsed_microseconds);
-    result.add_optional_uint("prompt_elapsed_microseconds", timing.prompt_elapsed_microseconds);
-    result.add_optional_uint("generation_elapsed_microseconds", timing.generation_elapsed_microseconds);
-    result.add_optional_double("prompt_tokens_per_second", timing.prompt_tokens_per_second);
-    result.add_optional_double("generation_tokens_per_second", timing.generation_tokens_per_second);
-    result.add_optional_uint("ttft_microseconds", timing.ttft_microseconds);
-    result.add_optional_double("tpot_microseconds", timing.tpot_microseconds);
-    result.add_optional_double("decode_tokens_per_second", timing.decode_tokens_per_second);
-    return result.finish();
-}
-
-static std::string stats_json(const SessionMetrics& metrics)
-{
-    JsonObject result;
-    result.add_raw("generation", expert_metrics_json(metrics.generation));
-    result.add_raw("generation_gpu", gpu_metrics_json(metrics.generation, metrics.gpu_available));
-    result.add_raw("cumulative", expert_metrics_json(metrics.cumulative));
-    result.add_raw("cumulative_gpu", gpu_metrics_json(metrics.cumulative, metrics.gpu_available));
-    result.add_raw("timing", generation_timing_json(metrics.timing));
-    result.add_bool("gpu_available", metrics.gpu_available);
-    result.add_uint("kv_cache_logical_bytes", metrics.cumulative.kv_cache_logical_size);
-    result.add_uint("kv_cache_allocated_bytes", metrics.cumulative.kv_cache_allocated_size);
-
-    return result.finish();
-}
-
-static std::string gpu_resource_plan_json(const CompiledModel& model)
-{
-    const ModelMemoryPlan& memory_plan = model.memory_plan;
-    if (memory_plan.gpu_devices.empty())
-        return "[]";
-    GraphResources& graph_resources = *model.graph_resources;
-    const std::lock_guard<std::mutex> graph_lock(graph_resources.mutex);
-    const ModelGraphMemoryPlan& graph_plan = graph_resources.plan;
-    std::string result = "[";
-    for (const GpuResourcePlan& plan : memory_plan.gpu_devices)
-    {
-        if (result.size() != 1)
-            result.push_back(',');
-        JsonObject device;
-        device.add_uint("device_index", plan.initial.device_index);
-        device.add_uint("heap_budget_bytes", plan.initial.heap_budget);
-        device.add_uint("initial_heap_usage_bytes", plan.initial.heap_usage);
-        device.add_uint("estimated_persistent_bytes", plan.admitted.persistent_size);
-        device.add_uint("session_state_bytes", plan.admitted.session_state_size);
-        device.add_uint("peak_workspace_bytes", plan.admitted.workspace_size);
-        device.add_uint("expected_concurrency", plan.num_concurrent_sessions);
-        device.add_uint("execution_reserve_bytes", gpu_exec_reserve(plan));
-        device.add_uint("allocated_execution_bytes", plan.allocated_execution_size);
-        const auto physical = query_vulkan_graph_compute(model.vulkan_runtime, plan.initial.device_index, model.opt.optimization_flags);
-        device.add_uint("arena_preparation_physical_bytes", physical.preparation_physical_size);
-        device.add_uint("arena_compute_physical_bytes", physical.total_physical_size - physical.preparation_physical_size);
-        device.add_uint("arena_total_physical_bytes", physical.total_physical_size);
-        device.add_uint("planned_prefill_rows", graph_plan.prefill_rows);
-        device.add_uint("planned_context_tokens", graph_plan.context_tokens);
-        for (const auto& arena : graph_plan.prefill.devices)
-            if (arena.device_index == plan.initial.device_index)
-                device.add_uint("prefill_graph_peak_bytes", arena.peak_size);
-        for (const auto& arena : graph_plan.decode.devices)
-            if (arena.device_index == plan.initial.device_index)
-                device.add_uint("decode_graph_peak_bytes", arena.peak_size);
-        device.add_uint("expert_cache_reserve_bytes", plan.expert_cache_reserve);
-        result += device.finish();
-    }
-    result.push_back(']');
-    return result;
-}
-
-static std::string placement_json(const CompiledModel& compiled)
-{
-    JsonObject result;
-    uint64_t attention_gpu = 0;
-    uint64_t attention_cpu = 0;
-    uint64_t gated_delta_gpu = 0;
-    uint64_t gated_delta_cpu = 0;
-    for (const Layer& node : compiled.net.layers)
-    {
-        if (node.kind != LayerKind::Attention || node.plan_index >= compiled.net.layer_plans.size())
-            continue;
-        const bool gpu = node.backend == ExecutionBackend::Vulkan;
-        (gpu ? attention_gpu : attention_cpu)++;
-        if (compiled.net.layer_plans[node.plan_index].attention.kind == AttentionKind::GatedDeltaNet)
-            (gpu ? gated_delta_gpu : gated_delta_cpu)++;
-    }
-    result.add_uint("attention_gpu_layers", attention_gpu);
-    result.add_uint("attention_cpu_layers", attention_cpu);
-    result.add_uint("gated_delta_gpu_layers", gated_delta_gpu);
-    result.add_uint("gated_delta_cpu_layers", gated_delta_cpu);
-    result.add_bool("gpu_expert_backend_available", compiled.expert_backend || !compiled.gpu_expert_banks.empty());
-    result.add_bool("gpu_expert_bank_available", !compiled.gpu_expert_banks.empty());
     return result.finish();
 }
 
@@ -303,9 +216,6 @@ struct ProcessTelemetry
     std::optional<uint64_t> rss_bytes;
     std::optional<uint64_t> read_bytes;
     std::optional<uint64_t> write_bytes;
-    std::string cpu_reason;
-    std::string rss_reason;
-    std::string io_reason;
 };
 
 class ProcessTelemetrySampler
@@ -342,31 +252,19 @@ public:
             const uint64_t wall_microseconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - previous_wall).count());
             if (has_previous_cpu && wall_microseconds != 0)
                 result.cpu_percent = 100.0 * static_cast<double>(cpu_microseconds - previous_cpu_microseconds) / static_cast<double>(wall_microseconds);
-            else
-                result.cpu_reason = "warming_up";
             previous_cpu_microseconds = cpu_microseconds;
             previous_wall = now;
             has_previous_cpu = true;
-        }
-        else
-        {
-            result.cpu_reason = "GetProcessTimes_failed";
         }
         PROCESS_MEMORY_COUNTERS memory{};
         memory.cb = sizeof(memory);
         if (GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)))
             result.rss_bytes = static_cast<uint64_t>(memory.WorkingSetSize);
-        else
-            result.rss_reason = "GetProcessMemoryInfo_failed";
         IO_COUNTERS io{};
         if (GetProcessIoCounters(GetCurrentProcess(), &io))
         {
             result.read_bytes = static_cast<uint64_t>(io.ReadTransferCount);
             result.write_bytes = static_cast<uint64_t>(io.WriteTransferCount);
-        }
-        else
-        {
-            result.io_reason = "GetProcessIoCounters_failed";
         }
 #elif defined(__linux__)
         struct rusage usage{};
@@ -380,18 +278,10 @@ public:
             const uint64_t wall_microseconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - previous_wall).count());
             if (has_previous_cpu && wall_microseconds != 0)
                 result.cpu_percent = 100.0 * static_cast<double>(cpu_microseconds - previous_cpu_microseconds) / static_cast<double>(wall_microseconds);
-            else
-                result.cpu_reason = "warming_up";
             previous_cpu_microseconds = cpu_microseconds;
             previous_wall = now;
             has_previous_cpu = true;
             result.rss_bytes = static_cast<uint64_t>(usage.ru_maxrss) * 1024;
-            result.rss_reason = "peak_rss";
-        }
-        else
-        {
-            result.cpu_reason = "getrusage_failed";
-            result.rss_reason = "getrusage_failed";
         }
         std::ifstream io_stream("/proc/self/io");
         std::string line;
@@ -414,12 +304,6 @@ public:
             else if (line.starts_with("write_bytes"))
                 result.write_bytes = value;
         }
-        if (!result.read_bytes || !result.write_bytes)
-            result.io_reason = "/proc/self/io_unavailable";
-#else
-        result.cpu_reason = "process_cpu_provider_unavailable";
-        result.rss_reason = "process_memory_provider_unavailable";
-        result.io_reason = "process_io_provider_unavailable";
 #endif
         return result;
     }
@@ -433,11 +317,6 @@ static std::string process_telemetry_json(ProcessTelemetrySampler& sampler)
     result.add_optional_uint("rss_bytes", process.rss_bytes);
     result.add_optional_uint("read_bytes", process.read_bytes);
     result.add_optional_uint("write_bytes", process.write_bytes);
-    result.add_null("io_utilization_percent");
-    result.add_string("io_utilization_reason", "process_provider_exposes_counters_only");
-    result.add_string("cpu_reason", process.cpu_percent ? "" : process.cpu_reason);
-    result.add_string("rss_reason", process.rss_bytes ? "" : process.rss_reason);
-    result.add_string("io_reason", process.read_bytes && process.write_bytes ? "" : process.io_reason);
     return result.finish();
 }
 
@@ -447,42 +326,11 @@ static std::string gpu_telemetry_json(const GpuTelemetrySampler& sampler)
     JsonObject result;
     result.add_bool("active", telemetry.active);
     result.add_optional_uint("device_index", telemetry.device_index);
-    result.add_uint("vendor_id", telemetry.vendor_id);
     result.add_string("device_name", telemetry.device_name);
     result.add_string("provider", telemetry.provider);
     result.add_optional_double("utilization_percent", telemetry.utilization_percent);
-    result.add_optional_double("memory_utilization_percent", telemetry.memory_utilization_percent);
     result.add_optional_uint("used_bytes", telemetry.used_bytes);
     result.add_optional_uint("total_bytes", telemetry.total_bytes);
-    result.add_string("reason", telemetry.reason);
-    return result.finish();
-}
-
-static std::string runtime_metrics_json(const SessionMetrics& metrics,
-                                        const std::string& process_json,
-                                        const std::string& gpu_device_json)
-{
-    JsonObject result;
-    result.add_optional_double("prompt_tok_per_second", metrics.timing.prompt_tokens_per_second);
-    result.add_optional_double("prompt_tokens_per_second", metrics.timing.prompt_tokens_per_second);
-    result.add_optional_double("generation_tok_per_second", metrics.timing.generation_tokens_per_second);
-    result.add_optional_double("generation_tokens_per_second", metrics.timing.generation_tokens_per_second);
-    result.add_optional_double("decode_tok_per_second", metrics.timing.decode_tokens_per_second);
-    result.add_optional_double("tokens_per_second", metrics.timing.decode_tokens_per_second);
-    result.add_optional_double("token_per_second", metrics.timing.decode_tokens_per_second);
-    result.add_optional_uint("prompt_elapsed_microseconds", metrics.timing.prompt_elapsed_microseconds);
-    result.add_optional_uint("generation_elapsed_microseconds", metrics.timing.generation_elapsed_microseconds);
-    result.add_optional_uint("ttft_microseconds", metrics.timing.ttft_microseconds);
-    result.add_optional_double("tpot_microseconds", metrics.timing.tpot_microseconds);
-    result.add_uint("input_tokens", metrics.timing.input_tokens);
-    result.add_uint("output_tokens", metrics.timing.output_tokens);
-    result.add_uint("elapsed_microseconds", metrics.timing.elapsed_microseconds);
-    result.add_raw("expert", expert_metrics_json(metrics.generation));
-    result.add_raw("gpu", gpu_metrics_json(metrics.generation, metrics.gpu_available));
-    result.add_raw("process", process_json);
-    result.add_raw("gpu_device", gpu_device_json);
-    result.add_raw("cumulative", expert_metrics_json(metrics.cumulative));
-    result.add_raw("cumulative_gpu", gpu_metrics_json(metrics.cumulative, metrics.gpu_available));
     return result.finish();
 }
 
@@ -527,39 +375,50 @@ static std::vector<uint32_t> parse_device_indices(std::string_view value)
         const std::size_t comma = value.find(',', start);
         const std::string_view item = value.substr(start, comma == std::string_view::npos ? value.size() - start : comma - start);
         if (item.empty())
-            throw std::invalid_argument("--vulkan-devices contains an empty device index");
-        result.push_back(require_uint32(item, "--vulkan-devices"));
+            throw std::invalid_argument("--device contains an empty device index");
+        result.push_back(require_uint32(item, "--device"));
         if (comma == std::string_view::npos)
             break;
         start = comma + 1;
     }
     if (result.empty())
-        throw std::invalid_argument("--vulkan-devices requires at least one device index");
+        throw std::invalid_argument("--device requires at least one device index");
     return result;
 }
 
 static HybridMode parse_hybrid_mode(std::string_view value)
 {
-    if (value == "auto") return HybridMode::Auto;
-    if (value == "cpu") return HybridMode::CpuOnly;
-    if (value == "hybrid") return HybridMode::HybridExperts;
-    if (value == "gpu") return HybridMode::GpuOnly;
+    if (value == "auto")
+        return HybridMode::Auto;
+    if (value == "cpu")
+        return HybridMode::CpuOnly;
+    if (value == "hybrid")
+        return HybridMode::HybridExperts;
     throw std::invalid_argument("unknown backend: " + std::string(value));
 }
 
 static ExpertMemoryMode parse_expert_memory_mode(std::string_view value)
 {
-    if (value == "auto") return ExpertMemoryMode::Auto;
-    if (value == "eager") return ExpertMemoryMode::Eager;
-    if (value == "on-demand") return ExpertMemoryMode::OnDemand;
-    throw std::invalid_argument("unknown Expert memory mode: " + std::string(value));
+    if (value == "auto")
+        return ExpertMemoryMode::Auto;
+    if (value == "eager")
+        return ExpertMemoryMode::Eager;
+    if (value == "on-demand")
+        return ExpertMemoryMode::OnDemand;
+    throw std::invalid_argument("unknown expert memory mode: " + std::string(value));
 }
 
-static CpuPackedWeightMode parse_cpu_packed_weight_mode(std::string_view value)
+static ExpertIoMode parse_expert_io_mode(std::string_view value)
 {
-    if (value == "on") return CpuPackedWeightMode::Enabled;
-    if (value == "off") return CpuPackedWeightMode::Disabled;
-    throw std::invalid_argument("CPU packed-weight mode must be on or off");
+    if (value == "auto")
+        return ExpertIoMode::Auto;
+    if (value == "mmap")
+        return ExpertIoMode::Mmap;
+    if (value == "direct")
+        return ExpertIoMode::Direct;
+    if (value == "buffered")
+        return ExpertIoMode::Buffered;
+    throw std::invalid_argument("unknown expert io mode: " + std::string(value));
 }
 
 static Option parse_options(int argc, char** argv, int first_argument)
@@ -570,74 +429,75 @@ static Option parse_options(int argc, char** argv, int first_argument)
         const std::string argument = argv[index];
         if (argument == "--backend")
             result.hybrid_mode = parse_hybrid_mode(require_value(argc, argv, index, "--backend"));
-        else if (argument == "--cpu")
-            result.hybrid_mode = HybridMode::CpuOnly;
-        else if (argument == "--hybrid")
-            result.hybrid_mode = HybridMode::HybridExperts;
-        else if (argument == "--gpu")
-            result.hybrid_mode = HybridMode::GpuOnly;
-        else if (argument == "--host-memory-mb")
-            result.host_memory_budget = require_mebibytes(require_value(argc, argv, index, "--host-memory-mb"), "--host-memory-mb");
+        else if (argument == "--device")
+        {
+            std::vector<uint32_t> devices = parse_device_indices(require_value(argc, argv, index, "--device"));
+            if (devices.size() == 1)
+                result.vulkan_device_index = devices.front();
+            else
+                result.vulkan_device_indices = std::move(devices);
+        }
+        else if (argument == "--memory-mb")
+            result.host_memory_budget = require_mebibytes(require_value(argc, argv, index, "--memory-mb"), "--memory-mb");
         else if (argument == "--expert-cache-mb")
             result.expert_cache_size = require_mebibytes(require_value(argc, argv, index, "--expert-cache-mb"), "--expert-cache-mb");
-        else if (argument == "--expert-gpu-cache-mb")
-            result.expert_gpu_cache_size = require_mebibytes(require_value(argc, argv, index, "--expert-gpu-cache-mb"), "--expert-gpu-cache-mb");
-        else if (argument == "--expert-gpu-victim-cache-mb")
-            result.expert_gpu_victim_cache_size = require_mebibytes(require_value(argc, argv, index, "--expert-gpu-victim-cache-mb"), "--expert-gpu-victim-cache-mb");
-        else if (argument == "--expert-gpu-victim-reuse-probe")
-            result.expert_gpu_victim_reuse_probe_interval = require_uint32(require_value(argc, argv, index, "--expert-gpu-victim-reuse-probe"), "--expert-gpu-victim-reuse-probe");
-        else if (argument == "--expert-io-workers")
-            result.num_expert_io_threads = require_uint32(require_value(argc, argv, index, "--expert-io-workers"), "--expert-io-workers");
+        else if (argument == "--gpu-cache-mb")
+            result.expert_gpu_cache_size = require_mebibytes(require_value(argc, argv, index, "--gpu-cache-mb"), "--gpu-cache-mb");
         else if (argument == "--expert-memory")
             result.expert_memory_mode = parse_expert_memory_mode(require_value(argc, argv, index, "--expert-memory"));
-        else if (argument == "--cpu-packed-weights")
-            result.cpu_packed_weight_mode = parse_cpu_packed_weight_mode(require_value(argc, argv, index, "--cpu-packed-weights"));
-        else if (argument == "--vulkan-device")
-            result.vulkan_device_index = require_uint32(require_value(argc, argv, index, "--vulkan-device"), "--vulkan-device");
-        else if (argument == "--vulkan-devices")
-            result.vulkan_device_indices = parse_device_indices(require_value(argc, argv, index, "--vulkan-devices"));
-        else if (argument == "--expected-concurrency")
-            result.num_concurrent_sessions = require_uint32(require_value(argc, argv, index, "--expected-concurrency"), "--expected-concurrency");
-        else if (argument == "--mmap-experts")
-        {
-            if (result.expert_io_mode != ExpertIoMode::Auto && result.expert_io_mode != ExpertIoMode::Mmap)
-                throw std::invalid_argument("Expert mmap and buffered I/O modes are mutually exclusive");
-            result.expert_io_mode = ExpertIoMode::Mmap;
-        }
-        else if (argument == "--buffered-expert-io")
-        {
-            if (result.expert_io_mode != ExpertIoMode::Auto && result.expert_io_mode != ExpertIoMode::Buffered)
-                throw std::invalid_argument("Expert mmap and buffered I/O modes are mutually exclusive");
-            result.expert_io_mode = ExpertIoMode::Buffered;
-        }
-        else if (argument == "--disable-gpu-victim-execution")
-            result.flags |= OptionDisableGpuVictimExecution;
-        else if (argument == "--disable-gpu-expert-execution")
-            result.flags |= OptionDisableGpuExpertExecution;
-        else if (argument == "--disable-vulkan-joint-cache-eviction")
-            result.optimization_flags &= ~OptimizationVulkanJointCacheEviction;
-        else if (argument == "--disable-vulkan-mxfp4-row-tile")
-            result.optimization_flags &= ~OptimizationVulkanMxfp4RowTile;
-        else if (argument == "--disable-vulkan-expert-direct-staging")
-            result.optimization_flags &= ~OptimizationVulkanExpertDirectStaging;
-        else if (argument == "--disable-vulkan-shared-expert-overlap")
-            result.optimization_flags &= ~OptimizationVulkanSharedExpertOverlap;
-        else if (argument == "--disable-vulkan-qnk")
-            result.optimization_flags &= ~OptimizationVulkanQnK;
-        else if (argument == "--cpu-f16-attention")
-        {
-            const std::string_view mode = require_value(argc, argv, index, "--cpu-f16-attention");
-            if (mode == "on")
-                result.optimization_flags |= OptimizationCpuFlashAttentionF16;
-            else if (mode == "off")
-                result.optimization_flags &= ~OptimizationCpuFlashAttentionF16;
-            else
-                throw std::invalid_argument("CPU f16 attention mode must be on or off");
-        }
+        else if (argument == "--io-threads")
+            result.num_expert_io_threads = require_uint32(require_value(argc, argv, index, "--io-threads"), "--io-threads");
+        else if (argument == "--expert-io-mode")
+            result.expert_io_mode = parse_expert_io_mode(require_value(argc, argv, index, "--expert-io-mode"));
         else
             throw std::invalid_argument("unknown worker option: " + argument);
     }
     return result;
+}
+
+static bool extract_json_element(std::string_view array_json, std::size_t& position, std::string_view& element)
+{
+    position = skip_space(array_json, position);
+    if (position >= array_json.size())
+        return false;
+    const std::size_t start = position;
+    if (!parse_json_value(array_json, position))
+        return false;
+    element = array_json.substr(start, position - start);
+    return true;
+}
+
+static std::vector<std::string_view> parse_json_array_elements(std::string_view array_json, std::string_view field_name)
+{
+    std::size_t position = skip_space(array_json, 0);
+    if (position >= array_json.size() || array_json[position] != '[')
+        throw std::invalid_argument(std::string(field_name) + " must be a JSON array");
+    ++position;
+    std::vector<std::string_view> items;
+    for (;;)
+    {
+        position = skip_space(array_json, position);
+        if (position >= array_json.size())
+            throw std::invalid_argument("unterminated JSON array in " + std::string(field_name));
+        if (array_json[position] == ']')
+        {
+            if (skip_space(array_json, position + 1) != array_json.size())
+                throw std::invalid_argument("trailing characters after JSON array in " + std::string(field_name));
+            return items;
+        }
+        std::string_view element;
+        if (!extract_json_element(array_json, position, element))
+            throw std::invalid_argument("invalid JSON value in " + std::string(field_name));
+        items.push_back(element);
+        position = skip_space(array_json, position);
+        if (position >= array_json.size())
+            throw std::invalid_argument("unterminated JSON array in " + std::string(field_name));
+        if (array_json[position] == ']')
+            continue;
+        if (array_json[position] != ',')
+            throw std::invalid_argument("expected ',' in " + std::string(field_name));
+        ++position;
+    }
 }
 
 static uint32_t request_uint(std::string_view request, std::string_view key, uint32_t default_value)
@@ -684,6 +544,35 @@ static std::vector<int32_t> request_tokens(std::string_view request, std::string
     return result;
 }
 
+struct WorkerVisionInfo
+{
+    uint32_t start_id = 0;
+    uint32_t count = 0;
+    int32_t img_start_id = -1;
+    int32_t img_end_id = -1;
+    int32_t vis_row_id = -1;
+
+    [[nodiscard]] bool enabled() const noexcept
+    {
+        return count != 0 && img_start_id >= 0 && img_end_id >= 0 && vis_row_id >= 0;
+    }
+
+    [[nodiscard]] bool is_stream_visual_token(int32_t token_id) const noexcept
+    {
+        if (!enabled() || token_id < 0)
+            return false;
+        const uint32_t uid = static_cast<uint32_t>(token_id);
+        return (uid >= start_id && uid < start_id + count) || token_id == vis_row_id;
+    }
+};
+
+struct WorkerImageSlot
+{
+    uint32_t height = 0;
+    uint32_t width = 0;
+    std::vector<int32_t> codes;
+};
+
 struct GenerateRequest
 {
     std::string request_id;
@@ -693,7 +582,7 @@ struct GenerateRequest
     uint64_t prompt_count = 0;
     bool track_prefix = false;
     bool prefix_reused = false;
-    uint32_t metrics_interval_ms = 1000;
+    uint32_t metrics_interval_ms = 0;
 };
 
 struct WorkerSession
@@ -708,6 +597,7 @@ private:
     Runtime& runtime;
     ModelPtr model;
     bool native_text_supported = false;
+    WorkerVisionInfo vision;
     std::unordered_map<std::string, WorkerSession> sessions;
     std::mutex output_mutex;
     std::thread generation_thread;
@@ -716,6 +606,30 @@ private:
     std::string active_request_id;
     ProcessTelemetrySampler telemetry_sampler;
     GpuTelemetrySampler gpu_telemetry_sampler;
+
+    void init_vision_metadata()
+    {
+        const VisionTokenRange range = model->vision_token_range();
+        if (!range.enabled())
+            return;
+        auto resolve_single = [this](std::string_view tok) -> int32_t {
+            auto encoded = model->encode_text(tok);
+            if (!encoded || encoded.value().size() != 1)
+                return -1;
+            return encoded.value().front();
+        };
+        const int32_t img_start = resolve_single("<|img_start|>");
+        const int32_t img_end = resolve_single("<|img_end|>");
+        const int32_t vis_row = resolve_single("<|vis_row|>");
+        if (img_start >= 0 && img_end >= 0 && vis_row >= 0)
+        {
+            vision.start_id = range.start;
+            vision.count = range.count;
+            vision.img_start_id = img_start;
+            vision.img_end_id = img_end;
+            vision.vis_row_id = vis_row;
+        }
+    }
 
     void emit(std::string value)
     {
@@ -729,7 +643,7 @@ private:
         try
         {
             JsonObject result;
-            result.add_string("event", "error");
+            result.add_string("e", "error");
             if (!request_id.empty())
                 result.add_string("request_id", request_id);
             result.add_string("code", code);
@@ -745,104 +659,13 @@ private:
     void emit_context_overflow(std::string_view request_id, uint64_t prompt_count, uint32_t context_limit)
     {
         JsonObject result;
-        result.add_string("event", "error");
+        result.add_string("e", "error");
         if (!request_id.empty())
             result.add_string("request_id", request_id);
         result.add_string("code", "context_overflow");
         result.add_string("message", "prompt and generation budget exceed the context limit");
         result.add_uint("prompt_count", prompt_count);
         result.add_uint("context_limit", context_limit);
-        emit(result.finish());
-    }
-
-    void emit_ready()
-    {
-        const RuntimeInfo& info = runtime.info();
-        const EffectiveOption& effective = model_compiled(*model).opt;
-        const ModelMemoryPlan& memory_plan = model_compiled(*model).memory_plan;
-        const char* cpu_packed_weights = has_flag(effective.optimization_flags, OptimizationCpuPackedWeights) ? "on" : "off";
-        const char* cpu_f16_attention = has_flag(effective.optimization_flags, OptimizationCpuFlashAttentionF16)
-                                            ? "on"
-                                            : "off";
-        JsonObject model_json;
-        model_json.add_string("model_type", model->descriptor().model_type);
-        model_json.add_uint("vocabulary_size", model->descriptor().vocabulary_size);
-        model_json.add_uint("hidden_size", model->descriptor().hidden_size);
-        model_json.add_uint("layer_count", model->descriptor().layers.size());
-        model_json.add_uint("expert_count", model->descriptor().expert_count);
-        model_json.add_uint("experts_per_token", model->descriptor().experts_per_token);
-        model_json.add_uint("max_context_tokens", maximum_context_tokens());
-        model_json.add_bool("native_text_supported", native_text_supported);
-        if (native_text_supported)
-        {
-            model_json.add_string("native_text_version", "ncnn-moe-text-v2");
-            model_json.add_bool("native_plain_chat", model->plain_chat());
-            const std::vector<int32_t>& native_stop_tokens = model->stop_tokens();
-            std::string stop_tokens = "[";
-            for (size_t index = 0; index < native_stop_tokens.size(); ++index)
-            {
-                if (index != 0)
-                    stop_tokens.push_back(',');
-                stop_tokens += std::to_string(native_stop_tokens[index]);
-            }
-            stop_tokens.push_back(']');
-            model_json.add_raw("native_stop_tokens", stop_tokens);
-        }
-
-        JsonObject resources;
-        resources.add_string("backend", hybrid_mode_name(effective.hybrid_mode));
-        resources.add_string("requested_expert_memory", expert_memory_mode_name(memory_plan.requested_mode));
-        resources.add_string("selected_expert_memory", expert_memory_mode_name(memory_plan.selected_mode));
-        resources.add_string("expert_io_mode", expert_io_mode_name(effective.expert_io_mode));
-        resources.add_string("requested_cpu_packed_weights", cpu_packed_weights);
-        resources.add_string("selected_cpu_packed_weights", cpu_packed_weights);
-        resources.add_string("cpu_f16_attention", cpu_f16_attention);
-        resources.add_uint("host_memory_budget_bytes", memory_plan.host_memory_budget);
-        resources.add_uint("expert_cache_bytes", memory_plan.expert_cache_size);
-        resources.add_uint("expert_gpu_cache_bytes", effective.expert_gpu_cache_size);
-        resources.add_uint("expert_gpu_bank_bytes", model_compiled(*model).gpu_expert_bank_size);
-        resources.add_uint("expert_gpu_bank_layers", model_compiled(*model).resident_bank_layers);
-        resources.add_uint("expert_gpu_bank_submission_rows", model_compiled(*model).gpu_expert_banks.empty() ? 0 : model_compiled(*model).resident_submission_rows);
-        resources.add_uint("expert_gpu_victim_cache_bytes", effective.expert_gpu_victim_cache_size);
-        resources.add_uint("expert_io_workers", effective.num_expert_io_threads);
-        resources.add_uint("expected_concurrency", effective.num_concurrent_sessions);
-        resources.add_uint("flags", effective.flags);
-        resources.add_uint("optimization_flags", effective.optimization_flags);
-        resources.add_bool("file_backed_experts", memory_plan.selected_mode == ExpertMemoryMode::OnDemand);
-        if (effective.vulkan_device_index == automatic_vulkan_device_index)
-            resources.add_null("vulkan_device_index");
-        else
-            resources.add_uint("vulkan_device_index", effective.vulkan_device_index);
-        resources.add_raw("vulkan_device_indices", uint_array(effective.vulkan_device_indices));
-        resources.add_uint("estimated_dense_bytes", memory_plan.estimated_dense_size);
-        resources.add_uint("estimated_expert_bytes", memory_plan.estimated_expert_size);
-        resources.add_uint("expert_pair_bytes", memory_plan.expert_pair_size);
-        resources.add_uint("expert_pair_resident_bytes", memory_plan.expert_pair_resident_size);
-        resources.add_uint("estimated_cpu_packed_expert_bytes", memory_plan.estimated_cpu_packed_expert_size);
-        resources.add_uint("estimated_expert_resident_bytes", memory_plan.estimated_expert_resident_size);
-        resources.add_uint("minimum_active_expert_bytes", memory_plan.minimum_active_expert_size);
-        resources.add_raw("gpu_resource_plan", gpu_resource_plan_json(model_compiled(*model)));
-        resources.add_raw("placement", placement_json(model_compiled(*model)));
-
-        JsonObject info_json;
-        info_json.add_uint("physical_memory_bytes", info.physical_memory_size);
-        info_json.add_uint("logical_cpu_count", info.cpu_count);
-        info_json.add_uint("physical_cpu_core_count", info.physical_cpu_count);
-        info_json.add_uint("openmp_thread_count", info.num_threads);
-        info_json.add_uint("flags", info.flags);
-        info_json.add_string("cpu_isa", cpu_isa_names(info.cpu_isa_flags));
-        info_json.add_string("bfloat16_batched_linear_kernel",
-                             bfloat16_batched_linear_kernel_name(effective.optimization_flags));
-        info_json.add_uint("vulkan_device_count", info.gpu_infos.size());
-        info_json.add_uint("selected_vulkan_device_index", info.default_gpu_index);
-        info_json.add_raw("vulkan_devices", gpu_infos_json(info.gpu_infos));
-
-        JsonObject result;
-        result.add_string("event", "ready");
-        result.add_raw("model", model_json.finish());
-        result.add_raw("resources", resources.finish());
-        result.add_raw("capabilities", info_json.finish());
-        result.add_raw("telemetry", gpu_telemetry_json(gpu_telemetry_sampler));
         emit(result.finish());
     }
 
@@ -857,32 +680,286 @@ private:
         return maximum;
     }
 
+    void emit_ready()
+    {
+        const RuntimeInfo& info = runtime.info();
+        const EffectiveOption& effective = model_compiled(*model).opt;
+        const ModelMemoryPlan& memory_plan = model_compiled(*model).memory_plan;
+
+        JsonObject model_json;
+        model_json.add_string("model_type", model->descriptor().model_type);
+        model_json.add_uint("vocabulary_size", model->descriptor().vocabulary_size);
+        model_json.add_uint("hidden_size", model->descriptor().hidden_size);
+        model_json.add_uint("layer_count", model->descriptor().layers.size());
+        model_json.add_uint("expert_count", model->descriptor().expert_count);
+        model_json.add_uint("experts_per_token", model->descriptor().experts_per_token);
+        model_json.add_uint("max_context_tokens", maximum_context_tokens());
+        model_json.add_bool("native_text", native_text_supported);
+        if (native_text_supported)
+        {
+            model_json.add_bool("plain_chat", model->plain_chat());
+            model_json.add_raw("stop_tokens", int_array_json(model->stop_tokens()));
+        }
+        if (vision.enabled())
+        {
+            JsonObject vision_json;
+            vision_json.add_uint("start_id", vision.start_id);
+            vision_json.add_uint("count", vision.count);
+            vision_json.add_int("img_start_id", vision.img_start_id);
+            vision_json.add_int("img_end_id", vision.img_end_id);
+            vision_json.add_int("vis_row_id", vision.vis_row_id);
+            model_json.add_raw("vision", vision_json.finish());
+        }
+
+        JsonObject resources;
+        resources.add_string("backend", hybrid_mode_name(effective.hybrid_mode));
+        resources.add_string("expert_memory", expert_memory_mode_name(memory_plan.selected_mode));
+        resources.add_uint("host_memory_bytes", memory_plan.host_memory_budget);
+        resources.add_uint("expert_cache_bytes", memory_plan.expert_cache_size);
+        resources.add_uint("gpu_cache_bytes", effective.expert_gpu_cache_size);
+        resources.add_uint("gpu_bank_bytes", model_compiled(*model).gpu_expert_bank_size);
+        resources.add_uint("io_threads", effective.num_expert_io_threads);
+        resources.add_string("expert_io_mode", expert_io_mode_name(effective.expert_io_mode));
+        resources.add_raw("vulkan_devices", uint_array_json(effective.vulkan_device_indices));
+
+        JsonObject hardware;
+        hardware.add_uint("memory_bytes", info.physical_memory_size);
+        hardware.add_uint("cpu_cores", info.physical_cpu_count);
+        hardware.add_uint("cpu_threads", info.num_threads);
+        hardware.add_string("cpu_isa", cpu_isa_names(info.cpu_isa_flags));
+        hardware.add_raw("gpus", gpu_infos_json(info.gpu_infos));
+
+        JsonObject result;
+        result.add_string("e", "ready");
+        result.add_string("protocol", "ncnn-moe-v3");
+        result.add_raw("model", model_json.finish());
+        result.add_raw("resources", resources.finish());
+        result.add_raw("hardware", hardware.finish());
+        emit(result.finish());
+    }
+
+    [[nodiscard]] std::vector<int32_t> encode_worker_messages(std::string_view messages_json,
+                                                              bool enable_thinking) const
+    {
+        if (!native_text_supported)
+            throw std::invalid_argument("native message input is not supported for this model");
+        const std::vector<std::string_view> message_views = parse_json_array_elements(messages_json, "messages");
+        if (message_views.empty())
+            throw std::invalid_argument("messages must not be empty");
+
+        std::vector<WorkerImageSlot> slots;
+        std::string normalized = "[";
+        bool any_structured = false;
+
+        for (std::size_t msg_index = 0; msg_index < message_views.size(); ++msg_index)
+        {
+            const std::string_view item = message_views[msg_index];
+            if (msg_index != 0)
+                normalized.push_back(',');
+            const auto role = json_string(item, "role");
+            const auto content_view = find_manifest_member(item, "content");
+            if (!role || !content_view)
+                throw std::invalid_argument("each message requires role and content");
+
+            if (!content_view->empty() && content_view->front() == '"')
+            {
+                normalized += item;
+                continue;
+            }
+            if (content_view->empty() || content_view->front() != '[')
+                throw std::invalid_argument("message content must be a string or an array of content parts");
+
+            any_structured = true;
+            std::string flattened;
+            const std::vector<std::string_view> parts = parse_json_array_elements(*content_view, "content");
+            for (const std::string_view part : parts)
+            {
+                const auto kind = json_string(part, "type");
+                if (!kind)
+                    throw std::invalid_argument("content part requires a type field");
+                if (*kind == "text")
+                {
+                    const auto text = json_string(part, "text");
+                    if (!text)
+                        throw std::invalid_argument("text part requires a text string");
+                    flattened += *text;
+                }
+                else if (*kind == "image")
+                {
+                    if (!vision.enabled())
+                        throw std::invalid_argument("model does not support multimodal image input tokens");
+                    const auto h = json_integer(part, "height");
+                    const auto w = json_integer(part, "width");
+                    const auto codes_i64 = json_integer_array(part, "codes");
+                    if (!h || !w || !codes_i64)
+                        throw std::invalid_argument("image part requires integer height, width, and codes array");
+                    if (*h <= 0 || *w <= 0 || *h % 16 != 0 || *w % 16 != 0
+                        || *h > std::numeric_limits<uint32_t>::max()
+                        || *w > std::numeric_limits<uint32_t>::max())
+                    {
+                        throw std::invalid_argument("image height and width must be positive multiples of 16");
+                    }
+                    const uint32_t grid_h = static_cast<uint32_t>(*h) / 16;
+                    const uint32_t grid_w = static_cast<uint32_t>(*w) / 16;
+                    if (static_cast<uint64_t>(grid_h) * grid_w != codes_i64->size())
+                        throw std::invalid_argument("image codes length does not match (height/16)*(width/16)");
+                    WorkerImageSlot slot;
+                    slot.height = static_cast<uint32_t>(*h);
+                    slot.width = static_cast<uint32_t>(*w);
+                    slot.codes.reserve(codes_i64->size());
+                    for (const int64_t code : *codes_i64)
+                    {
+                        if (code < 0 || static_cast<uint64_t>(code) >= vision.count)
+                            throw std::invalid_argument("image codebook index is outside model vision vocabulary");
+                        slot.codes.push_back(static_cast<int32_t>(code));
+                    }
+                    const std::string tag = "__NCNN_IMG_" + std::to_string(slots.size()) + "__";
+                    slots.push_back(std::move(slot));
+                    flattened += "<|img_start|>";
+                    flattened += tag;
+                    flattened += "<|img_end|>";
+                }
+                else
+                {
+                    throw std::invalid_argument("unsupported content part type: " + *kind);
+                }
+            }
+            JsonObject msg_obj;
+            msg_obj.add_string("role", *role);
+            msg_obj.add_string("content", flattened);
+            normalized += msg_obj.finish();
+        }
+        normalized.push_back(']');
+
+        auto encoded = model->encode(any_structured ? std::string_view(normalized) : messages_json, enable_thinking);
+        if (!encoded)
+        {
+            if (encoded.error().code == ErrorCode::InvalidArgument)
+                throw std::invalid_argument(encoded.error().message);
+            throw std::runtime_error(encoded.error().message);
+        }
+        std::vector<int32_t> tokens = std::move(encoded).value();
+        if (slots.empty())
+            return tokens;
+
+        for (std::size_t slot_index = 0; slot_index < slots.size(); ++slot_index)
+        {
+            const WorkerImageSlot& slot = slots[slot_index];
+            const std::string tag = "__NCNN_IMG_" + std::to_string(slot_index) + "__";
+            auto tag_ids_res = model->encode_text(tag);
+            if (!tag_ids_res || tag_ids_res.value().empty())
+                throw std::runtime_error("failed to encode internal image marker");
+            const std::vector<int32_t>& tag_ids = tag_ids_res.value();
+
+            std::vector<int32_t> pattern;
+            pattern.reserve(tag_ids.size() + 2);
+            pattern.push_back(vision.img_start_id);
+            pattern.insert(pattern.end(), tag_ids.begin(), tag_ids.end());
+            pattern.push_back(vision.img_end_id);
+
+            auto found = std::search(tokens.begin(), tokens.end(), pattern.begin(), pattern.end());
+            if (found == tokens.end())
+                throw std::runtime_error("failed to splice multimodal image slot into prompt tokens");
+
+            const std::string size_header = "height=" + std::to_string(slot.height) + " width=" + std::to_string(slot.width);
+            auto header_ids_res = model->encode_text(size_header);
+            if (!header_ids_res || header_ids_res.value().empty())
+                throw std::runtime_error("failed to encode image size header");
+            const std::vector<int32_t>& header_ids = header_ids_res.value();
+
+            const uint32_t grid_h = slot.height / 16;
+            const uint32_t grid_w = slot.width / 16;
+            std::vector<int32_t> replacement;
+            replacement.reserve(2 + header_ids.size() + grid_h + slot.codes.size());
+            replacement.push_back(vision.img_start_id);
+            replacement.insert(replacement.end(), header_ids.begin(), header_ids.end());
+            for (uint32_t row = 0; row < grid_h; ++row)
+            {
+                replacement.push_back(vision.vis_row_id);
+                const std::size_t row_base = static_cast<std::size_t>(row) * grid_w;
+                for (uint32_t col = 0; col < grid_w; ++col)
+                    replacement.push_back(static_cast<int32_t>(vision.start_id) + slot.codes[row_base + col]);
+            }
+            replacement.push_back(vision.img_end_id);
+
+            const std::ptrdiff_t pos = std::distance(tokens.begin(), found);
+            tokens.erase(tokens.begin() + pos, tokens.begin() + pos + static_cast<std::ptrdiff_t>(pattern.size()));
+            tokens.insert(tokens.begin() + pos, replacement.begin(), replacement.end());
+        }
+        return tokens;
+    }
+
+    void append_extra_stop_tokens(std::string_view request, std::vector<int32_t>& stop_tokens) const
+    {
+        const auto extra = find_manifest_member(request, "extra_stop_tokens");
+        if (!extra)
+            return;
+        const uint32_t vocab_size = model->descriptor().vocabulary_size;
+        const std::vector<std::string_view> items = parse_json_array_elements(*extra, "extra_stop_tokens");
+        for (const std::string_view item : items)
+        {
+            int32_t resolved_id = -1;
+            if (!item.empty() && item.front() == '"')
+            {
+                if (!native_text_supported)
+                    throw std::invalid_argument("string stop tokens require native tokenizer support");
+                std::size_t pos = 0;
+                std::string text;
+                if (!parse_json_string(item, pos, &text) || pos != item.size() || text.empty())
+                    throw std::invalid_argument("extra_stop_tokens contains an invalid string");
+                auto encoded = model->encode_text(text);
+                if (!encoded || encoded.value().size() != 1)
+                    throw std::invalid_argument("stop token string did not map to a single token ID: " + text);
+                resolved_id = encoded.value().front();
+            }
+            else
+            {
+                int64_t parsed_id = -1;
+                const auto res = std::from_chars(item.data(), item.data() + item.size(), parsed_id);
+                if (res.ec != std::errc() || res.ptr != item.data() + item.size()
+                    || parsed_id < 0 || static_cast<uint64_t>(parsed_id) >= vocab_size)
+                {
+                    throw std::invalid_argument("extra_stop_tokens contains an invalid token ID");
+                }
+                resolved_id = static_cast<int32_t>(parsed_id);
+            }
+            if (std::find(stop_tokens.begin(), stop_tokens.end(), resolved_id) == stop_tokens.end())
+                stop_tokens.push_back(resolved_id);
+        }
+    }
+
     void execute_generate(GenerateRequest request, WorkerSession& worker_session)
     {
         const SessionPtr session = worker_session.session;
-        const auto started = std::chrono::steady_clock::now();
         std::string pending_utf8;
-        std::vector<std::pair<StreamToken, double>> pending_tokens;
-        const auto emit_token = [this, &request](const StreamToken& token,
-                                                 std::string_view text,
-                                                 double elapsed_seconds) {
+        std::vector<StreamToken> pending_tokens;
+        std::vector<int32_t> vis_batch;
+
+        const auto emit_text_token = [this, &request](const StreamToken& token, std::string_view text) {
             JsonObject event;
-            event.add_string("event", "token");
+            event.add_string("e", "t");
             event.add_string("request_id", request.request_id);
-            event.add_string("session_id", request.session_id);
-            event.add_uint("index", token.index);
-            event.add_int("token_id", token.token_id);
+            event.add_int("id", token.token_id);
             if (native_text_supported)
-                event.add_string("text", text);
-            event.add_double("probability", token.probability);
-            event.add_bool("is_stop_token", token.is_stop_token);
-            event.add_double("elapsed_seconds", elapsed_seconds);
+                event.add_string("s", text);
+            if (token.is_stop_token)
+                event.add_bool("stop", true);
             emit(event.finish());
         };
-        const auto emit_pending_tokens = [&]() {
-            for (const auto& pending : pending_tokens)
-                emit_token(pending.first, pending.first.text, pending.second);
+        const auto flush_pending_text = [&]() {
+            for (const StreamToken& pending : pending_tokens)
+                emit_text_token(pending, pending.text);
             pending_tokens.clear();
+        };
+        const auto flush_vis_batch = [&]() {
+            if (vis_batch.empty())
+                return;
+            JsonObject event;
+            event.add_string("e", "v");
+            event.add_string("request_id", request.request_id);
+            event.add_raw("ids", int_array_json(vis_batch));
+            emit(event.finish());
+            vis_batch.clear();
         };
         const auto reset_session = [&]() -> std::string {
             try
@@ -899,14 +976,13 @@ private:
                 return "unknown reset exception";
             }
         };
+
         try
         {
             std::mutex metrics_mutex;
             std::condition_variable metrics_condition;
             bool metrics_stop = false;
             std::exception_ptr metrics_error;
-            // Stops and joins the metrics thread, also while unwinding, before the
-            // captured state is destroyed. Declared last for the same reason.
             struct MetricsThread
             {
                 std::mutex& mutex;
@@ -931,6 +1007,7 @@ private:
                     finish();
                 }
             } metrics_thread{metrics_mutex, metrics_condition, metrics_stop, {}};
+
             if (request.metrics_interval_ms != 0)
             {
                 metrics_thread.thread = std::thread([&] {
@@ -943,7 +1020,13 @@ private:
                             if (metrics_stop)
                                 break;
                             lock.unlock();
-                            emit_runtime_metrics(request, session, started);
+                            const SessionMetrics snapshot = session->metrics();
+                            JsonObject ev;
+                            ev.add_string("e", "metrics");
+                            ev.add_string("request_id", request.request_id);
+                            ev.add_raw("timing", compact_timing_json(snapshot.timing));
+                            ev.add_raw("cache", compact_cache_json(snapshot.generation));
+                            emit(ev.finish());
                             lock.lock();
                         }
                     }
@@ -953,14 +1036,24 @@ private:
                     }
                 });
             }
+
             auto generated = session->generate(request.prompt_tokens,
                                                request.options,
-                                               [this, &emit_token, &pending_utf8, &pending_tokens,
-                                                &emit_pending_tokens, started](const StreamToken& token) {
-                                                   const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                                               [this, &emit_text_token, &pending_utf8, &pending_tokens,
+                                                &flush_pending_text, &vis_batch, &flush_vis_batch](const StreamToken& token) {
+                                                   if (native_text_supported && !token.is_stop_token && vision.is_stream_visual_token(token.token_id))
+                                                   {
+                                                       flush_pending_text();
+                                                       pending_utf8.clear();
+                                                       vis_batch.push_back(token.token_id);
+                                                       if (vis_batch.size() >= 16 || token.token_id == vision.vis_row_id)
+                                                           flush_vis_batch();
+                                                       return !cancel_requested.load();
+                                                   }
+                                                   flush_vis_batch();
                                                    if (!native_text_supported)
                                                    {
-                                                       emit_token(token, {}, elapsed);
+                                                       emit_text_token(token, {});
                                                    }
                                                    else
                                                    {
@@ -970,25 +1063,26 @@ private:
                                                        std::string text = std::move(decoded).value();
                                                        if (!pending_tokens.empty() || !pending_utf8.empty())
                                                        {
-                                                           StreamToken buffered_token = token;
-                                                           buffered_token.text = std::move(text);
-                                                           pending_tokens.emplace_back(std::move(buffered_token), elapsed);
+                                                           StreamToken buffered = token;
+                                                           buffered.text = std::move(text);
+                                                           pending_tokens.push_back(std::move(buffered));
                                                            if (pending_utf8.empty())
-                                                               emit_pending_tokens();
+                                                               flush_pending_text();
                                                        }
                                                        else
-                                                           emit_token(token, text, elapsed);
+                                                           emit_text_token(token, text);
                                                    }
-
                                                    return !cancel_requested.load();
                                                });
             metrics_thread.finish();
             if (metrics_error)
                 std::rethrow_exception(metrics_error);
+
             if (!generated)
             {
                 pending_utf8.clear();
-                emit_pending_tokens();
+                flush_pending_text();
+                flush_vis_batch();
                 worker_session.committed_tokens.clear();
                 const std::string reset_error = reset_session();
                 generation_running.store(false);
@@ -998,78 +1092,66 @@ private:
                     emit_error(request.request_id,
                                generated.error().message + "; session reset failed: " + reset_error,
                                "worker_exception");
+                return;
+            }
+
+            const GenerationResult& generation = generated.value();
+            flush_vis_batch();
+            if (native_text_supported)
+            {
+                if (generation.stopped_by_callback || cancel_requested.load() || generation.stopped_by_stop_token)
+                    pending_utf8.clear();
+                else if (!pending_utf8.empty())
+                {
+                    if (!pending_tokens.empty())
+                    {
+                        auto decoded = model->decode(-1, pending_utf8, true);
+                        if (!decoded)
+                            throw std::runtime_error(decoded.error().message);
+                        pending_tokens.back().text += std::move(decoded).value();
+                    }
+                    else
+                        pending_utf8.clear();
+                }
+                flush_pending_text();
+            }
+
+            const uint64_t sequence_length = session->sequence_length();
+            if (request.track_prefix
+                && request.prompt_count <= sequence_length
+                && sequence_length - request.prompt_count <= generation.tokens.size())
+            {
+                for (uint64_t index = 0; index < sequence_length - request.prompt_count; ++index)
+                    worker_session.committed_tokens.push_back(generation.tokens[static_cast<size_t>(index)].token_id);
             }
             else
-            {
-                const GenerationResult& generation = generated.value();
-                if (native_text_supported)
-                {
-                    if (generation.stopped_by_callback || cancel_requested.load() || generation.stopped_by_stop_token)
-                        pending_utf8.clear();
-                    else if (!pending_utf8.empty())
-                    {
-                        if (!pending_tokens.empty())
-                        {
-                            auto decoded = model->decode(-1, pending_utf8, true);
-                            if (!decoded)
-                                throw std::runtime_error(decoded.error().message);
-                            pending_tokens.back().first.text += std::move(decoded).value();
-                        }
-                        else
-                            pending_utf8.clear();
-                    }
-                    emit_pending_tokens();
-                }
-                const uint64_t sequence_length = session->sequence_length();
-                if (request.track_prefix
-                    && request.prompt_count <= sequence_length
-                    && sequence_length - request.prompt_count <= generation.tokens.size())
-                {
-                    for (uint64_t index = 0; index < sequence_length - request.prompt_count; ++index)
-                        worker_session.committed_tokens.push_back(generation.tokens[static_cast<size_t>(index)].token_id);
-                }
-                else
-                    worker_session.committed_tokens.clear();
-                JsonObject done;
-                done.add_string("event", "done");
-                done.add_string("request_id", request.request_id);
-                done.add_string("session_id", request.session_id);
-                done.add_bool("ok", true);
-                done.add_bool("metrics_enabled", request.metrics_interval_ms != 0);
-                done.add_uint("generated_tokens", generation.tokens.size());
-                done.add_bool("stopped_by_stop_token", generation.stopped_by_stop_token);
-                done.add_bool("stopped_by_callback", generation.stopped_by_callback);
-                done.add_bool("cancelled", generation.stopped_by_callback && cancel_requested.load());
-                const SessionMetrics metrics = session->metrics();
-                done.add_double("elapsed_seconds", static_cast<double>(metrics.timing.elapsed_microseconds) / 1000000.0);
-                done.add_optional_double("prompt_tok_per_second", metrics.timing.prompt_tokens_per_second);
-                done.add_optional_double("prompt_tokens_per_second", metrics.timing.prompt_tokens_per_second);
-                done.add_optional_double("generation_tok_per_second", metrics.timing.generation_tokens_per_second);
-                done.add_optional_double("generation_tokens_per_second", metrics.timing.generation_tokens_per_second);
-                done.add_optional_double("tokens_per_second", metrics.timing.decode_tokens_per_second);
-                done.add_optional_double("decode_tok_per_second", metrics.timing.decode_tokens_per_second);
-                done.add_optional_uint("prompt_elapsed_microseconds", metrics.timing.prompt_elapsed_microseconds);
-                done.add_optional_uint("generation_elapsed_microseconds", metrics.timing.generation_elapsed_microseconds);
-                done.add_optional_uint("ttft_microseconds", metrics.timing.ttft_microseconds);
-                done.add_optional_double("tpot_microseconds", metrics.timing.tpot_microseconds);
-                done.add_uint("sequence_length", sequence_length);
-                done.add_bool("prefix_reused", request.prefix_reused);
-                const std::string process_json = process_telemetry_json(telemetry_sampler);
-                const std::string gpu_device_json = gpu_telemetry_json(gpu_telemetry_sampler);
-                done.add_raw("metrics", runtime_metrics_json(metrics, process_json, gpu_device_json));
-                done.add_raw("stats", stats_json(metrics));
-                done.add_raw("telemetry", process_json);
-                done.add_raw("gpu", gpu_device_json);
-                std::string response = done.finish();
-                // A terminal event may immediately trigger the next request.
-                generation_running.store(false);
-                emit(std::move(response));
-            }
+                worker_session.committed_tokens.clear();
+
+            const char* stop_reason = (generation.stopped_by_callback && cancel_requested.load()) ? "cancelled"
+                                      : generation.stopped_by_stop_token                          ? "stop_token"
+                                      : generation.stopped_by_callback                            ? "callback"
+                                                                                                  : "max_tokens";
+            const SessionMetrics metrics = session->metrics();
+            JsonObject done;
+            done.add_string("e", "done");
+            done.add_string("request_id", request.request_id);
+            done.add_string("session_id", request.session_id);
+            done.add_bool("ok", true);
+            done.add_uint("tokens", generation.tokens.size());
+            done.add_uint("seq", sequence_length);
+            done.add_bool("reused", request.prefix_reused);
+            done.add_string("stop", stop_reason);
+            done.add_raw("timing", compact_timing_json(metrics.timing));
+            done.add_raw("cache", compact_cache_json(metrics.generation));
+            std::string response = done.finish();
+            generation_running.store(false);
+            emit(std::move(response));
         }
         catch (const std::exception& exception)
         {
             pending_utf8.clear();
-            emit_pending_tokens();
+            flush_pending_text();
+            flush_vis_batch();
             worker_session.committed_tokens.clear();
             const std::string reset_error = reset_session();
             generation_running.store(false);
@@ -1083,7 +1165,8 @@ private:
         catch (...)
         {
             pending_utf8.clear();
-            emit_pending_tokens();
+            flush_pending_text();
+            flush_vis_batch();
             worker_session.committed_tokens.clear();
             const std::string reset_error = reset_session();
             generation_running.store(false);
@@ -1094,21 +1177,6 @@ private:
                            "unknown exception in generation; session reset failed: " + reset_error,
                            "worker_exception");
         }
-    }
-
-    void emit_runtime_metrics(const GenerateRequest& request, const SessionPtr& session, std::chrono::steady_clock::time_point started)
-    {
-        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-        const SessionMetrics metrics = session->metrics();
-        JsonObject event;
-        event.add_string("event", "metrics");
-        event.add_string("request_id", request.request_id);
-        event.add_string("session_id", request.session_id);
-        event.add_double("elapsed_seconds", elapsed);
-        const std::string process_json = process_telemetry_json(telemetry_sampler);
-        const std::string gpu_device_json = gpu_telemetry_json(gpu_telemetry_sampler);
-        event.add_raw("metrics", runtime_metrics_json(metrics, process_json, gpu_device_json));
-        emit(event.finish());
     }
 
     void handle_create_session(std::string_view request)
@@ -1129,9 +1197,9 @@ private:
         entry.session = std::move(session).value();
         sessions.emplace(*session_id, std::move(entry));
         JsonObject result;
-        result.add_string("event", "session_created");
+        result.add_string("e", "session_created");
         result.add_string("session_id", *session_id);
-        result.add_uint("sequence_length", 0);
+        result.add_uint("seq", 0);
         emit(result.finish());
     }
 
@@ -1153,7 +1221,7 @@ private:
             return;
         }
         JsonObject result;
-        result.add_string("event", "reset");
+        result.add_string("e", "reset");
         result.add_string("session_id", *session_id);
         emit(result.finish());
     }
@@ -1177,23 +1245,15 @@ private:
         std::vector<int32_t> replay_tokens;
         if (messages)
         {
-            if (!native_text_supported)
-                throw std::invalid_argument("native message input is not supported for this model");
             const bool thinking = request_bool(request, "enable_thinking", true);
-            auto encoded = model->encode(*messages, thinking);
-            if (!encoded)
-            {
-                if (encoded.error().code == ErrorCode::InvalidArgument)
-                    throw std::invalid_argument(encoded.error().message);
-                throw std::runtime_error(encoded.error().message);
-            }
-            replay_tokens = std::move(encoded).value();
+            replay_tokens = encode_worker_messages(*messages, thinking);
             if (replay_tokens.empty())
                 throw std::invalid_argument("chat template did not produce prompt tokens");
             native_messages = true;
         }
         else
             replay_tokens = request_tokens(request, "replay_tokens", false);
+
         const uint32_t vocabulary_size = model->descriptor().vocabulary_size;
         for (const int32_t token_id : replay_tokens)
         {
@@ -1202,8 +1262,7 @@ private:
         }
         const uint32_t model_limit = maximum_context_tokens();
         const uint32_t requested_limit = request_uint(request, "context_tokens", 0);
-        const uint32_t context_limit = model_limit == 0
-                                           ? requested_limit
+        const uint32_t context_limit = model_limit == 0       ? requested_limit
                                        : requested_limit == 0 ? model_limit
                                                               : std::min(model_limit, requested_limit);
         if (context_limit != 0 && replay_tokens.size() > context_limit)
@@ -1241,9 +1300,7 @@ private:
                 const std::string message = reset_error.empty()
                                                 ? replay_result.error().message
                                                 : replay_result.error().message + "; session reset failed: " + reset_error;
-                const char* code = reset_error.empty()
-                                       ? error_code_name(replay_result.error().code)
-                                       : "worker_exception";
+                const char* code = reset_error.empty() ? error_code_name(replay_result.error().code) : "worker_exception";
                 emit_error("", message, code);
                 return;
             }
@@ -1251,10 +1308,9 @@ private:
         if (native_messages)
             worker_session.committed_tokens = std::move(replay_tokens);
         JsonObject result;
-        result.add_string("event", "compacted");
+        result.add_string("e", "compacted");
         result.add_string("session_id", *session_id);
-        result.add_uint("replayed_tokens", worker_session.session->sequence_length());
-        result.add_uint("sequence_length", worker_session.session->sequence_length());
+        result.add_uint("seq", worker_session.session->sequence_length());
         emit(result.finish());
     }
 
@@ -1270,25 +1326,23 @@ private:
         std::vector<int32_t> prompt_tokens;
         if (messages)
         {
-            if (!native_text_supported)
-                throw std::invalid_argument("native message input is not supported for this model");
             const bool thinking = request_bool(request, "enable_thinking", true);
-            auto encoded = model->encode(*messages, thinking);
-            if (!encoded)
-            {
-                if (encoded.error().code == ErrorCode::InvalidArgument)
-                    throw std::invalid_argument(encoded.error().message);
-                throw std::runtime_error(encoded.error().message);
-            }
-            prompt_tokens = std::move(encoded).value();
+            prompt_tokens = encode_worker_messages(*messages, thinking);
         }
+        const SessionMetrics metrics = iterator->second.session->metrics();
         JsonObject result;
-        result.add_string("event", "stats");
+        result.add_string("e", "stats");
         result.add_string("session_id", *session_id);
-        result.add_uint("sequence_length", iterator->second.session->sequence_length());
+        result.add_uint("seq", iterator->second.session->sequence_length());
         if (messages)
             result.add_uint("prompt_count", prompt_tokens.size());
-        result.add_raw("stats", stats_json(iterator->second.session->metrics()));
+        result.add_raw("timing", compact_timing_json(metrics.timing));
+        result.add_raw("generation", detailed_expert_metrics_json(metrics.generation));
+        result.add_raw("cumulative", detailed_expert_metrics_json(metrics.cumulative));
+        result.add_raw("process", process_telemetry_json(telemetry_sampler));
+        result.add_raw("gpu", gpu_telemetry_json(gpu_telemetry_sampler));
+        result.add_uint("kv_cache_logical_bytes", metrics.cumulative.kv_cache_logical_size);
+        result.add_uint("kv_cache_allocated_bytes", metrics.cumulative.kv_cache_allocated_size);
         emit(result.finish());
     }
 
@@ -1300,6 +1354,8 @@ private:
             parsed.options.stop_tokens = request_tokens(request, "stop_tokens", false);
         else if (messages)
             parsed.options.stop_tokens = model->stop_tokens();
+        append_extra_stop_tokens(request, parsed.options.stop_tokens);
+
         if (find_manifest_member(request, "temperature"))
         {
             const auto value = json_number(request, "temperature");
@@ -1325,13 +1381,6 @@ private:
                 throw std::invalid_argument("min_p must be a number");
             parsed.options.sampling.min_p = static_cast<float>(*value);
         }
-        if (find_manifest_member(request, "speculative_confidence"))
-        {
-            const auto value = json_number(request, "speculative_confidence");
-            if (!value)
-                throw std::invalid_argument("speculative_confidence must be a number");
-            parsed.options.speculative_confidence_threshold = static_cast<float>(*value);
-        }
         if (!std::isfinite(parsed.options.sampling.temperature) || parsed.options.sampling.temperature < 0.0f)
             throw std::invalid_argument("temperature must be finite and non-negative");
         if (!std::isfinite(parsed.options.sampling.top_p)
@@ -1342,14 +1391,7 @@ private:
             || parsed.options.sampling.min_p < 0.0f
             || parsed.options.sampling.min_p > 1.0f)
             throw std::invalid_argument("min_p must be in the range [0, 1]");
-        if (!std::isfinite(parsed.options.speculative_confidence_threshold)
-            || parsed.options.speculative_confidence_threshold < 0.0f
-            || parsed.options.speculative_confidence_threshold > 1.0f)
-            throw std::invalid_argument("speculative_confidence must be in the range [0, 1]");
-        parsed.options.speculative_max_draft_tokens = request_uint(request, "speculative_max_draft", 0);
-        parsed.metrics_interval_ms = request_uint(request, "metrics_interval_ms", 1000);
-        if (!request_bool(request, "metrics_enabled", true))
-            parsed.metrics_interval_ms = 0;
+        parsed.metrics_interval_ms = request_uint(request, "metrics_interval_ms", 0);
     }
 
     [[nodiscard]] bool prepare_generation(GenerateRequest& parsed, WorkerSession& worker_session,
@@ -1357,8 +1399,7 @@ private:
                                           uint32_t requested_limit)
     {
         const uint32_t model_limit = maximum_context_tokens();
-        const uint32_t context_limit = model_limit == 0
-                                           ? requested_limit
+        const uint32_t context_limit = model_limit == 0       ? requested_limit
                                        : requested_limit == 0 ? model_limit
                                                               : std::min(model_limit, requested_limit);
         if (messages)
@@ -1441,19 +1482,27 @@ private:
         std::vector<int32_t> full_prompt;
         if (messages)
         {
-            if (!native_text_supported)
-                throw std::invalid_argument("native message input is not supported for this model");
             const bool thinking = request_bool(request, "enable_thinking", true);
-            auto encoded = model->encode(*messages, thinking);
-            if (!encoded)
-            {
-                if (encoded.error().code == ErrorCode::InvalidArgument)
-                    throw std::invalid_argument(encoded.error().message);
-                throw std::runtime_error(encoded.error().message);
-            }
-            full_prompt = std::move(encoded).value();
+            full_prompt = encode_worker_messages(*messages, thinking);
             if (full_prompt.empty())
                 throw std::invalid_argument("chat template did not produce prompt tokens");
+            if (find_manifest_member(request, "assistant_prefix"))
+            {
+                const auto prefix = json_string(request, "assistant_prefix");
+                if (!prefix)
+                    throw std::invalid_argument("assistant_prefix must be a string");
+                if (!prefix->empty())
+                {
+                    auto prefix_ids = model->encode_text(*prefix);
+                    if (!prefix_ids)
+                    {
+                        if (prefix_ids.error().code == ErrorCode::InvalidArgument)
+                            throw std::invalid_argument(prefix_ids.error().message);
+                        throw std::runtime_error(prefix_ids.error().message);
+                    }
+                    full_prompt.insert(full_prompt.end(), prefix_ids.value().begin(), prefix_ids.value().end());
+                }
+            }
         }
         else
         {
@@ -1473,7 +1522,6 @@ private:
         const uint32_t requested_limit = request_uint(request, "context_tokens", 0);
         if (!prepare_generation(parsed, worker_session, full_prompt, messages.has_value(), requested_limit))
             return;
-        // Only the request loop owns the active ID; the worker publishes completion.
         active_request_id = parsed.request_id;
         const std::string request_id = parsed.request_id;
         cancel_requested.store(false);
@@ -1500,7 +1548,7 @@ private:
             throw std::invalid_argument("request_id does not match the active generation");
         cancel_requested.store(true);
         JsonObject result;
-        result.add_string("event", "cancel_requested");
+        result.add_string("e", "cancel_requested");
         if (!request_id.empty())
             result.add_string("request_id", request_id);
         emit(result.finish());
@@ -1511,6 +1559,8 @@ public:
         : runtime(_runtime), model(std::move(_model)), gpu_telemetry_sampler(runtime.info(), model_compiled(*model).opt)
     {
         native_text_supported = !model->stop_tokens().empty();
+        if (native_text_supported)
+            init_vision_metadata();
         (void)telemetry_sampler.sample();
         emit_ready();
     }
@@ -1533,7 +1583,7 @@ public:
                 continue;
             try
             {
-                size_t position = skip_space(line, 0);
+                std::size_t position = skip_space(line, 0);
                 if (position == line.size() || line[position] != '{'
                     || !parse_json_value(line, position) || skip_space(line, position) != line.size())
                     throw std::invalid_argument("request must be a UTF-8 JSON object");
@@ -1558,7 +1608,7 @@ public:
                     if (generation_thread.joinable())
                         generation_thread.join();
                     JsonObject result;
-                    result.add_string("event", "shutdown");
+                    result.add_string("e", "shutdown");
                     emit(result.finish());
                     return 0;
                 }
@@ -1583,21 +1633,15 @@ public:
 
 static void print_usage(const char* executable)
 {
-    std::cerr << "usage: " << executable << " <model-directory> [runtime options]\n"
-              << "  runtime: --backend auto|cpu|hybrid|gpu,\n"
-              << "           --host-memory-mb N,\n"
-              << "           --expert-cache-mb N, --expert-gpu-cache-mb N, --expert-io-workers N,\n"
-              << "           --expert-memory auto|eager|on-demand, --cpu-packed-weights on|off,\n"
-              << "           --cpu-f16-attention on|off,\n"
-              << "           --disable-vulkan-qnk,\n"
-              << "           --vulkan-device N, --vulkan-devices N[,N...]\n"
-              << "  io/cache: --mmap-experts, --buffered-expert-io,\n"
-              << "            --disable-gpu-expert-execution,\n"
-              << "            --expected-concurrency N\n"
-              << "  debug: --disable-vulkan-joint-cache-eviction\n"
-              << "  debug: --disable-vulkan-mxfp4-row-tile\n"
-              << "  debug: --disable-vulkan-expert-direct-staging\n"
-              << "  debug: --disable-vulkan-shared-expert-overlap\n";
+    std::cerr << "usage: " << executable << " <model-directory> [options]\n"
+              << "  --backend auto|cpu|hybrid\n"
+              << "  --device N[,N...]\n"
+              << "  --memory-mb N\n"
+              << "  --expert-cache-mb N\n"
+              << "  --gpu-cache-mb N\n"
+              << "  --expert-memory auto|eager|on-demand\n"
+              << "  --expert-io-mode auto|mmap|direct|buffered\n"
+              << "  --io-threads N\n";
 }
 
 } // namespace moe
@@ -1618,7 +1662,7 @@ int main(int argc, char** argv)
         if (!model)
         {
             ncnn::moe::JsonObject error;
-            error.add_string("event", "error");
+            error.add_string("e", "error");
             error.add_string("code", ncnn::moe::error_code_name(model.error().code));
             error.add_string("message", model.error().message);
             std::cout << error.finish() << '\n'
@@ -1631,7 +1675,7 @@ int main(int argc, char** argv)
     catch (const std::exception& exception)
     {
         ncnn::moe::JsonObject error;
-        error.add_string("event", "error");
+        error.add_string("e", "error");
         error.add_string("code", "invalid_arguments");
         error.add_string("message", exception.what());
         std::cout << error.finish() << '\n'

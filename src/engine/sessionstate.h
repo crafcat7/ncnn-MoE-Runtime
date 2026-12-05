@@ -8,6 +8,7 @@
 #include "backends/vulkan/net/segment.h"
 #include "kernels/attention.h"
 #include "kernels/gateddeltanet.h"
+#include "kernels/mamba2.h"
 #include "kernels/hyperconnection.h"
 #include "kernels/ops.h"
 #include "kernels/statecache.h"
@@ -207,6 +208,7 @@ public:
     std::vector<uint64_t> attention_positions;
     std::vector<LayerCache*> attention_caches;
     GatedDeltaScratch gated_delta_scratch;
+    Mamba2Scratch mamba2_scratch;
     std::unique_ptr<CpuTaskWorker> router_prediction_worker;
     ActivationBuffer hidden;
     ActivationBuffer final_norm;
