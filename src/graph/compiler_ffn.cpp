@@ -308,10 +308,10 @@ Result<void> finalize_expert(WeightStore& weights,
     }
 
     expert.weight_size = expert_weight_size(weights, expert);
-    const bool has_pair_primary = expert.gate_up_weight != invalid_tensor_handle
-                                  || (expert.layout == ExpertLayout::UpDown
-                                      && expert.up_weight != invalid_tensor_handle);
-    if (has_pair_primary && gate_up_weight && down_weight
+    // Only fused and UpDown Experts keep one primary pre-down projection, so
+    // only their two matrices can form a cacheable pair.
+    if (ffn_cache_primary_weight(expert) != invalid_tensor_handle
+        && gate_up_weight && down_weight
         && is_cache_file_backed_expert_pair(*gate_up_weight, *down_weight,
                                             allow_file_backed_bfloat16))
     {
@@ -432,9 +432,11 @@ Result<void> compile_moe_layer(CompiledModel& compiled, const std::string& layer
         expert.activation = moe.activation;
         expert.layout = moe.layout;
         expert.activation_limit = moe.activation_limit;
+        const bool packed = expert.layout == ExpertLayout::InterleavedGateUpDown
+                            || expert.layout == ExpertLayout::PackedGateUpDown;
         const std::string prefix = expert_prefix(layer_plan.layer_id, expert_id);
 
-        if (expert.layout == ExpertLayout::InterleavedGateUpDown || expert.layout == ExpertLayout::PackedGateUpDown)
+        if (packed)
         {
             ret = bind_linear_tensor(compiled.weights, prefix + "gate_up.weight", {moe.intermediate_size * 2, compiled.descriptor.hidden_size}, moe.expert_weight_dtype, expert.gate_up_weight);
             if (!ret)
@@ -444,14 +446,14 @@ Result<void> compile_moe_layer(CompiledModel& compiled, const std::string& layer
                 compiled.weights.at_mutable(expert.gate_up_weight).qnk_interleave_rows = expert.layout == ExpertLayout::InterleavedGateUpDown;
             }
         }
-        else if (expert.layout != ExpertLayout::UpDown)
+        else if (expert.layout == ExpertLayout::GateUpDown)
         {
             ret = bind_linear_tensor(compiled.weights, prefix + "gate.weight", {moe.intermediate_size, compiled.descriptor.hidden_size}, moe.expert_weight_dtype, expert.gate_weight);
             if (!ret)
                 return ret.error();
         }
 
-        if (expert.layout != ExpertLayout::InterleavedGateUpDown && expert.layout != ExpertLayout::PackedGateUpDown)
+        if (!packed)
         {
             ret = bind_linear_tensor(compiled.weights, prefix + "up.weight", {moe.intermediate_size, compiled.descriptor.hidden_size}, moe.expert_weight_dtype, expert.up_weight);
             if (!ret)
@@ -530,7 +532,6 @@ Result<void> compile_dense_layer(CompiledModel& compiled, const std::string& lay
     ffn.weight_size = expert_weight_size(compiled.weights, ffn);
     if (use_vulkan_experts && uses_vulkan(compiled.opt.hybrid_mode)
         && ffn.gate_weight != invalid_tensor_handle
-        && ffn.layout != ExpertLayout::UpDown
         && ffn.activation != ExpertActivation::Relu2
         && support_vulkan_expert(ffn, compiled.weights.at(ffn.gate_weight), compiled.weights.at(ffn.down_weight),
                                  compiled.opt.optimization_flags, &compiled.weights.at(ffn.up_weight)))

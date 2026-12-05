@@ -420,16 +420,14 @@ void test_automatic_expert_memory_planning()
             TensorData& tensor = entry.second;
             if (entry.first.find(".experts.") != std::string::npos)
                 continue;
-            if (tensor.dtype == DType::Float32 && !tensor.float32_data.empty())
-            {
+            if (!tensor.float32_data.empty())
                 tensor.mapped_size = tensor.float32_data.size() * sizeof(float);
-                tensor.float32_data.clear();
-            }
-            else if (tensor.dtype == DType::BFloat16 && !tensor.bfloat16_data.empty())
-            {
+            else if (!tensor.bfloat16_data.empty())
                 tensor.mapped_size = tensor.bfloat16_data.size() * sizeof(uint16_t);
-                tensor.bfloat16_data.clear();
-            }
+            else
+                continue;
+            tensor.float32_data.clear();
+            tensor.bfloat16_data.clear();
         }
 
         Option transient = hybrid;

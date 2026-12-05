@@ -11,11 +11,6 @@ namespace ncnn {
 namespace moe {
 
 // Shared tensor-binding helpers implemented in `compiler.cpp`.
-[[nodiscard]] Result<TensorHandle> require_tensor(const WeightStore& weights,
-                                                  const std::string& name,
-                                                  std::initializer_list<uint32_t> shape,
-                                                  DType dtype);
-
 [[nodiscard]] Result<void> assign_required_tensor(const WeightStore& weights,
                                                   const std::string& name,
                                                   std::initializer_list<uint32_t> shape,

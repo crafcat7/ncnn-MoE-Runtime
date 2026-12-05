@@ -445,30 +445,18 @@ Result<void> compile_mamba2(const WeightStore& weights,
                             const AttentionDescriptor& attention,
                             AttentionBlockPlan& plan)
 {
-    if (attention.head_count == 0
-        || attention.kv_head_count == 0
-        || attention.head_count % attention.kv_head_count != 0
-        || attention.head_dimension == 0
-        || attention.value_head_dimension == 0
-        || attention.convolution_kernel_size == 0)
-        return Error{ErrorCode::InvalidModel, "invalid Mamba2 mixer dimensions"};
-
     const Mamba2PlanSize mamba_size = mamba2_plan_size(attention.head_count,
                                                        attention.kv_head_count,
                                                        attention.head_dimension,
                                                        attention.value_head_dimension);
-    const uint32_t d_inner = mamba_size.inner;
-    const uint32_t conv_dim = mamba_size.conv;
-    const uint32_t in_proj_rows = mamba_size.in_proj_rows;
-
     plan.kind = AttentionKind::Mamba2;
     plan.head_count = attention.head_count;
     plan.kv_head_count = attention.kv_head_count;
     plan.head_dimension = attention.head_dimension;
     plan.value_head_dimension = attention.value_head_dimension;
     plan.convolution_kernel_size = attention.convolution_kernel_size;
-    plan.mamba_dt_min = attention.time_step_min;
-    plan.mamba_dt_max = attention.time_step_max;
+    plan.mamba_dt_min = attention.dt_min;
+    plan.mamba_dt_max = attention.dt_max;
 
     Result<void> status = assign_required_tensor(weights,
                                                  layer_name + "pre_attention_norm.weight",
@@ -479,14 +467,14 @@ Result<void> compile_mamba2(const WeightStore& weights,
         return status.error();
     status = bind_linear_tensor(weights,
                                 layer_name + "attention.mamba.in_proj.weight",
-                                {in_proj_rows, descriptor.hidden_size},
+                                {mamba_size.in_proj_rows, descriptor.hidden_size},
                                 attention.projection_weight_dtype,
                                 plan.mamba_in_proj_weight);
     if (!status)
         return status.error();
     status = assign_float_parameter(weights,
                                     layer_name + "attention.mamba.conv.weight",
-                                    {conv_dim, attention.convolution_kernel_size},
+                                    {mamba_size.conv, attention.convolution_kernel_size},
                                     descriptor.activation_dtype,
                                     plan.mamba_conv_weight);
     if (!status)
@@ -495,7 +483,7 @@ Result<void> compile_mamba2(const WeightStore& weights,
     {
         status = assign_float_parameter(weights,
                                         layer_name + "attention.mamba.conv.bias",
-                                        {conv_dim},
+                                        {mamba_size.conv},
                                         descriptor.activation_dtype,
                                         plan.mamba_conv_bias);
         if (!status)
@@ -524,14 +512,14 @@ Result<void> compile_mamba2(const WeightStore& weights,
         return status.error();
     status = assign_float_parameter(weights,
                                     layer_name + "attention.mamba.norm.weight",
-                                    {d_inner},
+                                    {mamba_size.inner},
                                     descriptor.activation_dtype,
                                     plan.mamba_norm_weight);
     if (!status)
         return status.error();
     return bind_linear_tensor(weights,
                               layer_name + "attention.output.weight",
-                              {descriptor.hidden_size, d_inner},
+                              {descriptor.hidden_size, mamba_size.inner},
                               attention.projection_weight_dtype,
                               plan.output_weight);
 }

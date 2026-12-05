@@ -241,10 +241,10 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                     || attention.head_dimension == 0
                     || attention.value_head_dimension == 0
                     || attention.convolution_kernel_size == 0
-                    || std::isnan(attention.time_step_min)
-                    || std::isnan(attention.time_step_max)
-                    || attention.time_step_min < 0.0f
-                    || attention.time_step_min > attention.time_step_max)
+                    || std::isnan(attention.dt_min)
+                    || std::isnan(attention.dt_max)
+                    || attention.dt_min < 0.0f
+                    || attention.dt_min > attention.dt_max)
                     return Error{ErrorCode::InvalidModel, "invalid Mamba2 mixer dimensions"};
             }
             if (has_flag(attention.flags, AttentionDescriptorNoRope)
@@ -271,7 +271,7 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
     return {};
 }
 
-Result<TensorHandle> require_tensor(const WeightStore& weights, const std::string& name, std::initializer_list<uint32_t> shape, DType dtype)
+static Result<TensorHandle> require_tensor(const WeightStore& weights, const std::string& name, std::initializer_list<uint32_t> shape, DType dtype)
 {
     const TensorHandle handle = weights.find_handle(name);
     if (handle == invalid_tensor_handle)
