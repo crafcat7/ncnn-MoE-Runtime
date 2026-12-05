@@ -563,7 +563,7 @@ public:
     std::vector<ncnn::VkMat> storage;
     std::vector<std::unique_ptr<AttentionWork_vulkan>> attention_work;
     size_t attention_work_used = 0;
-    std::vector<std::unique_ptr<RecurrentWork_vulkan>> delta_work;
+    std::vector<std::unique_ptr<RecurrentWork_vulkan>> recurrent_work;
     std::vector<std::unique_ptr<LatentValueWork_vulkan>> mla_work;
     std::vector<std::unique_ptr<QsaAttentionWork_vulkan>> qsa_work;
     RouterWorkspace_vulkan router_work;
@@ -590,7 +590,7 @@ public:
         for (auto& work : active_attention_work()) work->retire();
         attention_work_used = 0;
         // These tickets do not yet expose a reusable-state API.
-        delta_work.clear();
+        recurrent_work.clear();
         mla_work.clear();
         qsa_work.clear();
         storage.clear();
@@ -703,16 +703,16 @@ public:
             }
             else if (d->delta)
             {
-                delta_work.push_back(std::make_unique<RecurrentWork_vulkan>());
+                recurrent_work.push_back(std::make_unique<RecurrentWork_vulkan>());
                 if (positions[first] != caches[first]->recurrent_tokens
-                    || !d->delta->record_forward(source, *caches[first], count, attn_output, command, *delta_work.back(), d->delta->has_input_rms_norm()))
+                    || !d->delta->record_forward(source, *caches[first], count, attn_output, command, *recurrent_work.back(), d->delta->has_input_rms_norm()))
                     return fail("GatedDeltaNet device recording failed");
             }
             else if (d->mamba2)
             {
-                delta_work.push_back(std::make_unique<RecurrentWork_vulkan>());
+                recurrent_work.push_back(std::make_unique<RecurrentWork_vulkan>());
                 if (positions[first] != caches[first]->recurrent_tokens
-                    || !d->mamba2->record_forward(source, *caches[first], count, attn_output, command, *delta_work.back(), d->mamba2->has_input_rms_norm()))
+                    || !d->mamba2->record_forward(source, *caches[first], count, attn_output, command, *recurrent_work.back(), d->mamba2->has_input_rms_norm()))
                     return fail("Mamba2 device recording failed");
             }
             else if (d->mla)
@@ -1099,7 +1099,7 @@ void GpuSegmentContinuation_vulkan::abort() noexcept
     if (d->attempted)
     {
         for (auto& work : d->active_attention_work()) work->mark_submit_failed();
-        for (auto& work : d->delta_work) work->mark_submit_failed();
+        for (auto& work : d->recurrent_work) work->mark_submit_failed();
         for (auto& work : d->mla_work) work->abort();
         // QSA can append into a shared allocation before metadata publication.
         // A submitted, discarded transaction cannot leave it reusable as old KV.
@@ -1215,7 +1215,7 @@ bool GpuSegmentContinuation_vulkan::publish(ExpertDispatchPlan& routes, GpuSegme
     {
         if (!work->commit()) return fail("Standard Attention cache publication failed");
     }
-    for (auto& work : d->delta_work)
+    for (auto& work : d->recurrent_work)
     {
         if (!work->commit()) return fail("GatedDeltaNet state publication failed");
     }
@@ -1405,7 +1405,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
                 for (auto& pending : work)
                 {
                     for (auto& attention : pending->active_attention_work()) attention->mark_submit_failed();
-                    for (auto& delta : pending->delta_work) delta->mark_submit_failed();
+                    for (auto& delta : pending->recurrent_work) delta->mark_submit_failed();
                     for (auto& mla : pending->mla_work) mla->abort();
                 }
             }
@@ -1570,7 +1570,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             {
                 if (!attention->commit()) return fail("resident graph Attention cache publication failed");
             }
-            for (auto& delta : pending->delta_work)
+            for (auto& delta : pending->recurrent_work)
             {
                 if (!delta->commit()) return fail("resident graph GatedDeltaNet publication failed");
             }

@@ -1786,11 +1786,11 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
 {
     const Implementation& first = *d;
     const Implementation& down = *down_operator.d;
-    const uint64_t expected_fused_columns = static_cast<uint64_t>(intermediate_columns)
-                                                * (activation == ExpertActivation::Relu2 ? 1u : 2u)
+    const bool up_down = activation == ExpertActivation::Relu2;
+    const uint64_t expected_fused_columns = static_cast<uint64_t>(intermediate_columns) * (up_down ? 1u : 2u)
                                             + (apply_router_gate ? 1u : 0u);
-    if ((activation != ExpertActivation::Silu && activation != ExpertActivation::DeepSeekSwiGlu
-         && activation != ExpertActivation::GeluTanh && activation != ExpertActivation::Relu2)
+    if ((!up_down && activation != ExpertActivation::Silu && activation != ExpertActivation::DeepSeekSwiGlu
+         && activation != ExpertActivation::GeluTanh)
         || first.vulkan_context.get() != down.vulkan_context.get()
         || activation_variant(first.option) != activation_variant(down.option)
         || first.output_columns != expected_fused_columns
@@ -1914,9 +1914,11 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
 
     const Implementation& first = *d;
     const Implementation& down = *down_operator.d;
+    const bool up_down = activation == ExpertActivation::Relu2;
+    // CM2 prefill fuses the gated epilogue, which UpDown does not have.
     const bool use_cm2_prefill = input.h >= 16
                                  && down.cm2_ok
-                                 && activation != ExpertActivation::Relu2
+                                 && !up_down
                                  && activation_variant(first.option) == 0
                                  && (!apply_router_gate || !down.has_nonzero_bias)
                                  && (first.swiglu_pipe

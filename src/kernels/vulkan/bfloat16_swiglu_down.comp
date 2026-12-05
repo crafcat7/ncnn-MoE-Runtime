@@ -85,10 +85,14 @@ void main()
     const uint lane = gl_LocalInvocationID.x;
     const bool valid = output_column < p.output_columns && token < p.token_count;
     const bool is_relu2 = p.activation == 2u;
+    // The router gate follows the fused projection; UpDown keeps a single row.
+    const uint gate_offset = token * p.fused_columns
+                             + (is_relu2 ? p.intermediate_columns : p.intermediate_columns * 2u);
     float sum = 0.0;
     if (valid)
     {
         const uint input_row = token * p.fused_columns;
+        const uint up_row = input_row + p.intermediate_columns;
         const uint weight_row = output_column * p.intermediate_columns;
         for (uint block = 0; block < p.intermediate_columns / 128; ++block)
         {
@@ -112,10 +116,10 @@ void main()
             }
             else
             {
-                const float first_up = buffer_ld1(input_data, input_row + p.intermediate_columns + column);
-                const float second_up = buffer_ld1(input_data, input_row + p.intermediate_columns + column + 2);
-                const float third_up = buffer_ld1(input_data, input_row + p.intermediate_columns + column + 1);
-                const float fourth_up = buffer_ld1(input_data, input_row + p.intermediate_columns + column + 3);
+                const float first_up = buffer_ld1(input_data, up_row + column);
+                const float second_up = buffer_ld1(input_data, up_row + column + 2);
+                const float third_up = buffer_ld1(input_data, up_row + column + 1);
+                const float fourth_up = buffer_ld1(input_data, up_row + column + 3);
                 first_value = gated_product(first_gate, first_up);
                 second_value = gated_product(second_gate, second_up);
                 third_value = gated_product(third_gate, third_up);
@@ -133,10 +137,7 @@ void main()
     {
         float result = reduced_sum + buffer_ld1(bias_data, output_column);
         if (p.apply_router_gate != 0)
-        {
-            const uint gate_offset = is_relu2 ? p.intermediate_columns : p.intermediate_columns * 2u;
-            result *= sigmoid(buffer_ld1(input_data, token * p.fused_columns + gate_offset));
-        }
+            result *= sigmoid(buffer_ld1(input_data, gate_offset));
         buffer_st1(output_data, token * p.output_columns + output_column, result);
     }
 #else
@@ -152,10 +153,7 @@ void main()
     {
         float result = partial_sum[0] + buffer_ld1(bias_data, output_column);
         if (p.apply_router_gate != 0)
-        {
-            const uint gate_offset = is_relu2 ? p.intermediate_columns : p.intermediate_columns * 2u;
-            result *= sigmoid(buffer_ld1(input_data, token * p.fused_columns + gate_offset));
-        }
+            result *= sigmoid(buffer_ld1(input_data, gate_offset));
         buffer_st1(output_data, token * p.output_columns + output_column, result);
     }
 #endif

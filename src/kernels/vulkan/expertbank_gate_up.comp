@@ -38,6 +38,7 @@ layout(push_constant) uniform parameter
     uint down_stride;
     uint down_scales;
     uint down_bias;
+    // 0 = GptOss SwiGLU, 1 = gated SiLU/SwiGLU, 2 = ungated ReLU^2.
     uint activation;
     float activation_limit;
 }

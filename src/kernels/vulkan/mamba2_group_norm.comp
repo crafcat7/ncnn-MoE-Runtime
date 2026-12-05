@@ -2,7 +2,7 @@
 
 // Gated group RMSNorm for Mamba2. One workgroup normalizes one group of
 // `d_inner / n_groups` channels for one token and applies the learned weight
-// in place.
+// in place. The dispatch covers exactly [n_groups][rows] workgroups.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -17,9 +17,7 @@ layout(binding = 1) readonly buffer norm_weight_blob
 
 layout(push_constant) uniform parameter
 {
-    uint rows;
     uint d_inner;
-    uint n_groups;
     uint group_size;
     float norm_epsilon;
 }
@@ -32,8 +30,6 @@ void main()
     const uint group = gl_WorkGroupID.x;
     const uint row = gl_WorkGroupID.y;
     const uint lane = gl_LocalInvocationID.x;
-    if (group >= p.n_groups || row >= p.rows)
-        return;
 
     const uint base = group * p.group_size;
     const uint row_offset = row * p.d_inner + base;

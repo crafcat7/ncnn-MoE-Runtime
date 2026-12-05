@@ -387,6 +387,70 @@ bool RecurrentWork_vulkan::commit() noexcept
     return true;
 }
 
+bool forward_recurrent(const std::shared_ptr<VulkanContext>& context,
+                       const ncnn::Option& opt,
+                       const ActivationBuffer& input,
+                       LayerCache& cache,
+                       ActivationBuffer& projected,
+                       uint32_t output_columns,
+                       bool apply_input_rms_norm,
+                       RecurrentRecord_vulkan record,
+                       const void* layer)
+{
+    VkTransferLease transfer_lease = context->acquire_transfer_slot();
+    VkTransferSlot& transfer_slot = transfer_lease.slot();
+    const bool direct_host_input = activation_variant(opt) == 0
+                                   && context->support_direct_host_buffer(input.rows() * input.columns() * sizeof(float), input.dtype());
+    if (!fill_staging_upload(input, transfer_slot.upload, transfer_slot.staging_allocator)
+        || !prepare_staging_batch(transfer_slot.download, input.rows(), output_columns,
+                                  transfer_slot.staging_allocator))
+    {
+        return false;
+    }
+
+    const DType projected_dtype = projected.dtype();
+    projected.reset(input.rows(), output_columns, false);
+    RecurrentWork_vulkan work;
+    {
+        const std::lock_guard<std::mutex> lock(context->command_mutex());
+        ncnn::VkCompute& command = *transfer_slot.command;
+        if (transfer_slot.command_used && command.reset() != 0)
+            return false;
+        transfer_slot.command_used = true;
+
+        ncnn::VkMat input_gpu;
+        if (direct_host_input)
+            input_gpu = bind_host_in(transfer_slot.upload);
+        else if (!record_mapped_upload(transfer_slot.upload, input_gpu, command, opt))
+            return false;
+
+        ncnn::VkMat output_gpu;
+        if (!record(layer, input_gpu, cache, input.rows(), output_gpu, command, work, apply_input_rms_norm)
+            || !record_staging_download(output_gpu, input.rows(), output_columns,
+                                        transfer_slot.download, command, context->device(),
+                                        opt, projected_dtype))
+        {
+            return false;
+        }
+        if (submit_wait(command, context->device()) != 0)
+        {
+            work.mark_submit_failed();
+            return false;
+        }
+    }
+
+    if (!work.commit())
+        return false;
+    if (!copy_staging_to_cpu_batch(transfer_slot.download, projected))
+        return false;
+
+    VulkanRuntimeState& runtime = context->runtime_state();
+    ++runtime.compute_submissions;
+    ++runtime.batch_uploads;
+    ++runtime.batch_downloads;
+    return true;
+}
+
 class GatedDeltaNet_vulkan::Implementation
 {
 public:
@@ -753,8 +817,6 @@ bool RecurrentState_vulkan::prepare_recording(const std::shared_ptr<VulkanContex
                                               ncnn::VkMat& convolution_mat,
                                               ncnn::VkMat& recurrent_mat)
 {
-    if (!context)
-        return false;
     auto& pending = *work.d;
     pending.cache = &cache;
     pending.rows = token_count;
@@ -1278,64 +1340,27 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
     return true;
 }
 
+static bool record_gated_delta(const void* layer,
+                               const ncnn::VkMat& input,
+                               LayerCache& cache,
+                               size_t token_count,
+                               ncnn::VkMat& projected,
+                               ncnn::VkCompute& command,
+                               RecurrentWork_vulkan& work,
+                               bool apply_input_rms_norm)
+{
+    return static_cast<const GatedDeltaNet_vulkan*>(layer)->record_forward(input, cache, token_count,
+                                                                           projected, command, work,
+                                                                           apply_input_rms_norm);
+}
+
 bool GatedDeltaNet_vulkan::forward_impl(const ActivationBuffer& input,
                                         LayerCache& cache,
                                         ActivationBuffer& projected,
                                         bool apply_input_rms_norm) const
 {
-    const Implementation& implementation = *d;
-    VkTransferLease transfer_lease = implementation.vulkan_context->acquire_transfer_slot();
-    VkTransferSlot& transfer_slot = transfer_lease.slot();
-    const bool direct_host_input = activation_variant(implementation.opt) == 0
-                                   && implementation.vulkan_context->support_direct_host_buffer(input.rows() * input.columns() * sizeof(float), input.dtype());
-    if (!fill_staging_upload(input, transfer_slot.upload, transfer_slot.staging_allocator)
-        || !prepare_staging_batch(transfer_slot.download, input.rows(), implementation.output_columns,
-                                  transfer_slot.staging_allocator))
-    {
-        return false;
-    }
-
-    const DType projected_dtype = projected.dtype();
-    projected.reset(input.rows(), implementation.output_columns, false);
-    RecurrentWork_vulkan work;
-    {
-        const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
-        ncnn::VkCompute& command = *transfer_slot.command;
-        if (transfer_slot.command_used && command.reset() != 0)
-            return false;
-        transfer_slot.command_used = true;
-
-        ncnn::VkMat input_gpu;
-        if (direct_host_input)
-            input_gpu = bind_host_in(transfer_slot.upload);
-        else if (!record_mapped_upload(transfer_slot.upload, input_gpu, command, implementation.opt))
-            return false;
-
-        ncnn::VkMat output_gpu;
-        if (!record_forward(input_gpu, cache, input.rows(), output_gpu, command, work, apply_input_rms_norm)
-            || !record_staging_download(output_gpu, input.rows(), implementation.output_columns,
-                                        transfer_slot.download, command, implementation.vulkan_context->device(),
-                                        implementation.opt, projected_dtype))
-        {
-            return false;
-        }
-        if (submit_wait(command, implementation.vulkan_context->device()) != 0)
-        {
-            work.mark_submit_failed();
-            return false;
-        }
-    }
-
-    if (!work.commit())
-        return false;
-    if (!copy_staging_to_cpu_batch(transfer_slot.download, projected))
-        return false;
-
-    VulkanRuntimeState& runtime = implementation.vulkan_context->runtime_state();
-    ++runtime.compute_submissions;
-    ++runtime.batch_uploads;
-    ++runtime.batch_downloads;
-    return true;
+    return forward_recurrent(d->vulkan_context, d->opt, input, cache, projected,
+                             d->output_columns, apply_input_rms_norm, &record_gated_delta, this);
 }
 
 bool GatedDeltaNet_vulkan::forward(const ActivationBuffer& normalized,

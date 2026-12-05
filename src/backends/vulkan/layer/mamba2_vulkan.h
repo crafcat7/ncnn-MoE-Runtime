@@ -64,6 +64,8 @@ public:
                                                                 uint32_t rows);
 
 #if NCNN_MOE_WITH_VULKAN
+    // The caller holds the context command lock; only the dispatched row count
+    // changes the cached push-constant block.
     [[nodiscard]] bool record_forward(const ncnn::VkMat& input,
                                       LayerCache& cache,
                                       size_t token_count,

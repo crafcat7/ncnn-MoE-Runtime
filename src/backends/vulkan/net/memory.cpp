@@ -61,9 +61,7 @@ static uint64_t const_buf_size(std::initializer_list<uint64_t> buffers,
 static uint64_t recurrent_state_size(const CompiledModel& compiled,
                                      const AttentionBlockPlan& attention) noexcept
 {
-    const uint64_t convolution_columns = saturating_add_u64(saturating_multiply_u64(saturating_multiply_u64(attention.kv_head_count, attention.head_dimension), 2),
-                                                            saturating_multiply_u64(attention.head_count, attention.value_head_dimension));
-    const uint64_t convolution = saturating_multiply_u64(saturating_multiply_u64(convolution_columns, attention.convolution_kernel_size), sizeof(float));
+    const uint64_t convolution = saturating_multiply_u64(saturating_multiply_u64(mamba2_plan_size(attention).conv, attention.convolution_kernel_size), sizeof(float));
     const uint64_t recurrent = saturating_multiply_u64(saturating_multiply_u64(attention.head_count, attention.head_dimension),
                                                        static_cast<uint64_t>(attention.value_head_dimension) * sizeof(float));
     // Cached decode keeps the live state and an initial transaction copy.
@@ -724,23 +722,19 @@ uint64_t attn_vk_size(const CompiledModel& compiled,
     }
     else if (attention.kind == AttentionKind::Mamba2)
     {
-        if (attention.mamba_in_proj_weight == invalid_tensor_handle || attention.output_weight == invalid_tensor_handle)
-            return 0;
         const TensorData& in_weight = compiled.weights.at(attention.mamba_in_proj_weight);
         const TensorData& out_weight = compiled.weights.at(attention.output_weight);
         input = dense_weight_size(compiled, in_weight, alignment, device_index, false);
         const uint64_t out_size = dense_weight_size(compiled, out_weight, alignment, device_index, false);
         if (input == 0 || out_size == 0)
             return 0;
-        const uint64_t d_inner = saturating_multiply_u64(attention.head_count, attention.value_head_dimension);
-        const uint64_t bc_dim = saturating_multiply_u64(attention.kv_head_count, attention.head_dimension);
-        const uint64_t conv_dim = saturating_add_u64(d_inner, saturating_multiply_u64(bc_dim, 2));
-        constants = const_buf_size({saturating_multiply_u64(conv_dim, attention.convolution_kernel_size) * sizeof(float),
-                                    conv_dim * sizeof(float),
+        const Mamba2PlanSize mamba = mamba2_plan_size(attention);
+        constants = const_buf_size({saturating_multiply_u64(mamba.conv, attention.convolution_kernel_size) * sizeof(float),
+                                    mamba.conv * sizeof(float),
                                     static_cast<uint64_t>(attention.head_count) * sizeof(float),
                                     static_cast<uint64_t>(attention.head_count) * sizeof(float),
                                     static_cast<uint64_t>(attention.head_count) * sizeof(float),
-                                    d_inner * sizeof(float)},
+                                    mamba.inner * sizeof(float)},
                                    alignment);
         state = recurrent_state_size(compiled, attention);
         return saturating_add_u64(saturating_add_u64(input, out_size), saturating_add_u64(constants, state));
@@ -837,8 +831,7 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
                                                              saturating_add_u64(saturating_multiply_u64(value, 3),
                                                                                 saturating_add_u64(saturating_multiply_u64(attention.head_count, 2), hidden))));
             // Both recurrent mixers keep [value | 2 * key] convolution rows.
-            const uint64_t conv_cols = saturating_add_u64(value, saturating_multiply_u64(key, 2));
-            const uint64_t convolution = saturating_multiply_u64(conv_cols, attention.convolution_kernel_size);
+            const uint64_t convolution = saturating_multiply_u64(mamba2_plan_size(attention).conv, attention.convolution_kernel_size);
             const uint64_t recurrent = saturating_multiply_u64(saturating_multiply_u64(attention.head_count, attention.head_dimension),
                                                                attention.value_head_dimension);
             const uint64_t state = saturating_multiply_u64(saturating_add_u64(convolution, recurrent), sizeof(float));
@@ -939,13 +932,15 @@ uint64_t minimum_gpu_expert_reserve(const CompiledModel& compiled, uint32_t devi
             uint64_t largest = 0;
             for (const ExpertPlan& expert : layer.moe.experts)
             {
-                const TensorHandle gate = expert.gate_up_weight != invalid_tensor_handle ? expert.gate_up_weight : expert.gate_weight;
-                if (gate == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
+                // The native cache reserve covers gated and fused layouts only.
+                if (expert.layout == ExpertLayout::UpDown || expert.down_weight == invalid_tensor_handle)
                     continue;
-                const TensorData* up = expert.gate_up_weight == invalid_tensor_handle && expert.up_weight != invalid_tensor_handle
-                                           ? &compiled.weights.at(expert.up_weight)
-                                           : nullptr;
-                const TensorHandle gate_bias = up ? expert.gate_bias : expert.gate_up_bias;
+                const TensorHandle gate = ffn_gate_weight(expert);
+                const TensorHandle separate_up = ffn_up_weight(expert);
+                const TensorData* up = separate_up == invalid_tensor_handle
+                                           ? nullptr
+                                           : &compiled.weights.at(separate_up);
+                const TensorHandle gate_bias = ffn_gate_bias(expert);
                 const uint64_t bytes = quant_expert_bytes(compiled.weights.at(gate), up,
                                                           compiled.weights.at(expert.down_weight), device_index, compiled.vulkan_runtime, compiled.opt.optimization_flags,
                                                           gate_bias == invalid_tensor_handle ? nullptr : &compiled.weights.at(gate_bias),
@@ -979,22 +974,23 @@ uint64_t expert_wave_workspace_size(const CompiledModel& model, uint32_t device)
             if (layer.vulkan_device_index != device)
                 continue;
             const auto inspect = [&](const ExpertPlan& expert, uint32_t top_k) {
-                if (expert.down_weight == invalid_tensor_handle)
+                if (expert.layout == ExpertLayout::UpDown || expert.down_weight == invalid_tensor_handle)
                     return;
                 const TensorData& down = model.weights.at(expert.down_weight);
                 if (down.shape.size() != 2)
                     return;
-                const TensorHandle gate = expert.gate_up_weight != invalid_tensor_handle ? expert.gate_up_weight : expert.gate_weight;
-                if (gate == invalid_tensor_handle)
+                const TensorHandle primary = ffn_gate_weight(expert);
+                if (primary == invalid_tensor_handle)
                     return;
-                const TensorData& input = model.weights.at(gate);
+                const TensorData& input = model.weights.at(primary);
                 if (input.dtype != DType::BFloat16 && input.dtype != DType::Float32
                     && input.dtype != DType::Int4 && input.dtype != DType::MxFp4 && !is_qnk_dtype(input.dtype))
                     return;
-                const TensorData* up = expert.gate_up_weight == invalid_tensor_handle && expert.up_weight != invalid_tensor_handle
-                                           ? &model.weights.at(expert.up_weight)
-                                           : nullptr;
-                const TensorHandle gate_bias = up ? expert.gate_bias : expert.gate_up_bias;
+                const TensorHandle separate_up = ffn_up_weight(expert);
+                const TensorData* up = separate_up == invalid_tensor_handle
+                                           ? nullptr
+                                           : &model.weights.at(separate_up);
+                const TensorHandle gate_bias = ffn_gate_bias(expert);
                 if (quant_expert_bytes(input, up, down, device, model.vulkan_runtime, model.opt.optimization_flags,
                                        gate_bias == invalid_tensor_handle ? nullptr : &model.weights.at(gate_bias),
                                        expert.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.up_bias),
@@ -1194,11 +1190,9 @@ Result<GpuResourceRequest> attention_resource_request(const CompiledModel& model
     {
         // Uploaded input, normalized input, in_proj rows, convolution input,
         // SSM output, and the output projection can coexist until submission.
-        const uint64_t d_inner = saturating_multiply_u64(attention.head_count, attention.value_head_dimension);
-        const uint64_t conv_dim = saturating_add_u64(d_inner, saturating_multiply_u64(key, 2));
-        const uint64_t in_proj_rows = saturating_add_u64(saturating_add_u64(d_inner, conv_dim), attention.head_count);
+        const Mamba2PlanSize mamba = mamba2_plan_size(attention);
         columns = saturating_add_u64(saturating_multiply_u64(model.descriptor.hidden_size, 2),
-                                     saturating_add_u64(in_proj_rows, saturating_add_u64(conv_dim, d_inner)));
+                                     saturating_add_u64(mamba.in_proj_rows, saturating_add_u64(mamba.conv, mamba.inner)));
     }
     request.workspace_size = saturating_multiply_u64(saturating_multiply_u64(rows, columns), sizeof(float));
     if (attention.kind == AttentionKind::Standard || attention.kind == AttentionKind::GatedDeltaNet
@@ -1270,14 +1264,14 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
     const uint32_t device = layer.vulkan_device_index;
     const uint64_t alignment = gpu_buffer_alignment(model, device);
     const bool up_down = ffn.layout == ExpertLayout::UpDown;
-    if (alignment == 0
-        || (!up_down && ffn.gate_weight == invalid_tensor_handle)
-        || ffn.up_weight == invalid_tensor_handle
-        || ffn.down_weight == invalid_tensor_handle)
+    // Dense FFNs keep both projections; UpDown stores its ungated one in up.
+    const TensorHandle gate = up_down ? invalid_tensor_handle : ffn.gate_weight;
+    const TensorHandle up = ffn.up_weight;
+    if (alignment == 0)
         return {};
     if (shared)
     {
-        const TensorData& up_weight = model.weights.at(ffn.up_weight);
+        const TensorData& up_weight = model.weights.at(up);
         const TensorData& down_weight = model.weights.at(ffn.down_weight);
         const bool router_gate = layer.moe.shared_expert_gate_weight != invalid_tensor_handle;
         if (up_down)
@@ -1287,7 +1281,7 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
                                    && up_weight.shape.size() == 2 && up_weight.shape[0] % 128 == 0
                                    && (!router_gate || model.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::BFloat16)
                                    && bf16_fused_storage_size(model,
-                                                              {ffn.up_weight, layer.moe.shared_expert_gate_weight},
+                                                              {up, layer.moe.shared_expert_gate_weight},
                                                               alignment, device)
                                           != 0;
             if (!supported)
@@ -1295,7 +1289,7 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
         }
         else
         {
-            const TensorData& gate_weight = model.weights.at(ffn.gate_weight);
+            const TensorData& gate_weight = model.weights.at(gate);
             const auto quantized = [](DType dtype) { return dtype == DType::Int4 || dtype == DType::MxFp4 || is_qnk_dtype(dtype); };
             const bool projection_chain = quantized(gate_weight.dtype) || quantized(up_weight.dtype) || quantized(down_weight.dtype)
                                           || (gate_weight.dtype == DType::BFloat16 && up_weight.dtype == DType::BFloat16
@@ -1309,7 +1303,7 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
                                         && down_weight.dtype == DType::BFloat16
                                         && (!router_gate || model.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::BFloat16)
                                         && bf16_fused_storage_size(model,
-                                                                   {ffn.gate_weight, ffn.up_weight, layer.moe.shared_expert_gate_weight}, alignment, device)
+                                                                   {gate, up, layer.moe.shared_expert_gate_weight}, alignment, device)
                                                != 0;
             // Shared Expert kernels support a narrower activation/router contract
             // than their individual projections (notably FP8 DeepSeek SwiGLU).
@@ -1323,29 +1317,30 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
     {
         // Native FFNs own their complete projection chain; its physical
         // allocations can differ from three independently prepared linears.
-        size = quant_expert_bytes(model.weights.at(ffn.gate_weight),
-                                  &model.weights.at(ffn.up_weight), model.weights.at(ffn.down_weight),
+        size = quant_expert_bytes(model.weights.at(gate),
+                                  &model.weights.at(up), model.weights.at(ffn.down_weight),
                                   device, model.vulkan_runtime, model.opt.optimization_flags,
                                   nullptr, nullptr, nullptr, ffn.activation, ffn.activation_limit);
     }
     if (size == 0)
     {
-        const uint64_t gate = up_down ? 0 : projection_storage(model, ffn.gate_weight, alignment, device);
-        const uint64_t up = projection_storage(model, ffn.up_weight, alignment, device);
-        const uint64_t down = projection_storage(model, ffn.down_weight, alignment, device);
-        if ((!up_down && gate == 0) || up == 0 || down == 0)
+        const uint64_t gate_size = gate == invalid_tensor_handle ? 0 : projection_storage(model, gate, alignment, device);
+        const uint64_t up_size = projection_storage(model, up, alignment, device);
+        const uint64_t down_size = projection_storage(model, ffn.down_weight, alignment, device);
+        if (gate_size == 0 && !up_down)
             return {};
-        const TensorHandle gate_or_invalid = up_down ? invalid_tensor_handle : ffn.gate_weight;
-        uint64_t input = bf16_fused_storage_size(model, {gate_or_invalid, ffn.up_weight, shared ? layer.moe.shared_expert_gate_weight : invalid_tensor_handle}, alignment, device);
+        if (up_size == 0 || down_size == 0)
+            return {};
+        uint64_t input = bf16_fused_storage_size(model, {gate, up, shared ? layer.moe.shared_expert_gate_weight : invalid_tensor_handle}, alignment, device);
         if (input == 0)
-            input = saturating_add_u64(gate, up);
-        size = saturating_add_u64(input, down);
+            input = saturating_add_u64(gate_size, up_size);
+        size = saturating_add_u64(input, down_size);
     }
     if (shared && layer.moe.shared_expert_gate_weight != invalid_tensor_handle)
         size = saturating_add_u64(size, projection_storage(model, layer.moe.shared_expert_gate_weight, alignment, device));
     const uint64_t rows = default_prefill_rows;
     const uint64_t columns = saturating_add_u64(saturating_multiply_u64(model.descriptor.hidden_size, 2),
-                                                saturating_multiply_u64(model.weights.at(ffn.up_weight).shape[0], 3));
+                                                saturating_multiply_u64(model.weights.at(up).shape[0], 3));
     return {size, 0, saturating_multiply_u64(saturating_multiply_u64(rows, columns), sizeof(float))};
 }
 

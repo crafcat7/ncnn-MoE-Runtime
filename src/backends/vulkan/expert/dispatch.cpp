@@ -78,9 +78,7 @@ bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
             return false;
     }
 
-    const uint32_t first_intermediate_columns = first_expert.activation == ExpertActivation::Relu2
-                                                    ? first_gate.output_columns
-                                                    : first_gate.output_columns / 2;
+    const uint32_t first_intermediate_columns = first_down.input_columns;
     bool use_indexed = has_flag(optimization_flags, OptimizationVulkanIndexedExperts)
                        && selected.size() >= 4
                        && selected.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())
@@ -165,7 +163,7 @@ bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
         const uint64_t lx = indexed_pipeline->local_size_x();
         const uint64_t max_w = static_cast<uint64_t>(std::numeric_limits<int>::max());
         if (lx == 0 || lx > max_w
-            || static_cast<uint64_t>(first_gate.output_columns / 2) > (max_w - (lx - 1)) / lx
+            || static_cast<uint64_t>(first_intermediate_columns) > (max_w - (lx - 1)) / lx
             || static_cast<uint64_t>(output_columns) > (max_w - (lx - 1)) / lx)
         {
             use_indexed = false;
@@ -535,10 +533,7 @@ bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
             const Selection& selection = selected[s];
             const ExpertRequest& request = requests[selection.request_index];
             const auto& expert = *selection.entry->operation->d;
-            const auto& gate = *expert.gate_up->d;
-            const uint32_t intermediate_columns = expert.activation == ExpertActivation::Relu2
-                                                      ? gate.output_columns
-                                                      : gate.output_columns / 2;
+            const uint32_t intermediate_columns = expert.down->d->input_columns;
 
             ncnn::VkMat input_view = aligned_row_view(input_gpu, shared_single_row ? 0 : row_offset,
                                                       request.rows(), cmd, first_gate.option,
@@ -963,7 +958,7 @@ bool VulkanExpertBackend::forward_device_batch(std::span<const ExpertRequest> re
         else
         {
             auto& intermediate = workspace.emplace_back();
-            intermediate.create(static_cast<int>(selection.entry->operation->d->gate_up->d->output_columns / 2),
+            intermediate.create(static_cast<int>(selection.entry->operation->d->down->d->input_columns),
                                 static_cast<int>(request.rows()), sizeof(float), context->blob_allocator());
             if (intermediate.empty())
                 return false;

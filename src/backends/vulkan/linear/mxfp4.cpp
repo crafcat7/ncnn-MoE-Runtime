@@ -340,8 +340,9 @@ uint32_t Mxfp4Linear_vulkan::output_columns() const noexcept
 bool Mxfp4Expert_vulkan::init_pipelines(Implementation& impl, uint64_t optimization_flags, bool hold_lock)
 {
     auto& gate = *impl.gate_up->d;
-    const bool up_down = impl.activation == ExpertActivation::Relu2;
-    const bool row_tile = !up_down && has_flag(optimization_flags, OptimizationVulkanMxfp4RowTile);
+    // UpDown experts are ungated, so the row-tiled gated shader does not apply.
+    const bool row_tile = impl.activation != ExpertActivation::Relu2
+                          && has_flag(optimization_flags, OptimizationVulkanMxfp4RowTile);
     const int gate_len = static_cast<int>(sizeof(mxfp4_gate_up_shader) - 1);
     const int tile_len = static_cast<int>(sizeof(mxfp4_row_tile_shader) - 1);
 
@@ -353,7 +354,7 @@ bool Mxfp4Expert_vulkan::init_pipelines(Implementation& impl, uint64_t optimizat
         || (row_tile && !create_mxfp4_pipeline(gate.vulkan_context, gate.option, mxfp4_row_tile_shader, tile_len, impl.row_tile_pipeline)))
         return false;
 
-    const uint32_t intermediate_columns = up_down ? gate.output_columns : gate.output_columns / 2;
+    const uint32_t intermediate_columns = impl.down->d->input_columns;
     if (!valid_dispatch_columns(impl.gate_up_pipeline.get(), intermediate_columns))
         return false;
     if (impl.row_tile_pipeline
@@ -580,9 +581,7 @@ bool Mxfp4Expert_vulkan::forward(const ActivationBuffer& input, ActivationBuffer
     const Implementation& impl = *d;
     const Mxfp4Linear_vulkan::Implementation& gate = *impl.gate_up->d;
     const Mxfp4Linear_vulkan::Implementation& down = *impl.down->d;
-    const uint32_t intermediate_columns = impl.activation == ExpertActivation::Relu2
-                                              ? gate.output_columns
-                                              : gate.output_columns / 2;
+    const uint32_t intermediate_columns = down.input_columns;
     VulkanRuntimeState& state = gate.vulkan_context->runtime_state();
 
     VkTransferLease lease = gate.vulkan_context->acquire_transfer_slot();
@@ -639,9 +638,7 @@ void Mxfp4Expert_vulkan::record(const ncnn::VkMat& input,
     const Implementation& impl = *d;
     const Mxfp4Linear_vulkan::Implementation& gate = *impl.gate_up->d;
     const Mxfp4Linear_vulkan::Implementation& down = *impl.down->d;
-    const uint32_t intermediate_columns = impl.activation == ExpertActivation::Relu2
-                                              ? gate.output_columns
-                                              : gate.output_columns / 2;
+    const uint32_t intermediate_columns = down.input_columns;
     const uint32_t rows = static_cast<uint32_t>(input.h);
     const uint32_t act_mode = impl.activation == ExpertActivation::Relu2            ? 3
                               : impl.activation == ExpertActivation::Silu           ? 2

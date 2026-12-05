@@ -686,6 +686,17 @@ static uint32_t effective_rope_dimension(const AttentionConfig_vulkan& config) n
                : config.rope_head_dimension;
 }
 
+// The fused qk-norm/rope pipeline also owns qk normalization, output gating,
+// partial RoPE, and the RoPE-free layout (dispatched with a zero rope width).
+static bool needs_norm_rope(const AttentionConfig_vulkan& config,
+                            bool query_key_norm, bool output_gate) noexcept
+{
+    if (has_flag(config.flags, AttentionNoRope))
+        return true;
+    return query_key_norm || output_gate
+           || (config.rope_head_dimension != 0 && config.rope_head_dimension < config.head_dimension);
+}
+
 bool Attention_vulkan::support_qkv_rope(size_t token_count) const noexcept
 {
     const Implementation& implementation = *d;
@@ -708,10 +719,7 @@ bool Attention_vulkan::support_qkv_rope(size_t token_count) const noexcept
 
     const uint64_t heads = head_count + kv_head_count;
     const uint64_t half_dimension = head_dimension / 2;
-    const uint32_t rope_dimension = effective_rope_dimension(config);
-    const bool norm_rope = implementation.query_key_norm
-                           || implementation.output_gate
-                           || rope_dimension != config.head_dimension;
+    const bool norm_rope = needs_norm_rope(config, implementation.query_key_norm, implementation.output_gate);
     const uint64_t work_items_per_token = norm_rope
                                               ? heads
                                               : heads * half_dimension + key_value_columns;
@@ -1568,7 +1576,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
                              implementation.permute_heads_tokens))
         return {};
 
-    if (!query_key_norm && !output_gate && rope_dimension == config.head_dimension)
+    if (!needs_norm_rope(config, query_key_norm, output_gate))
     {
         ncnn::Mat slice_sizes(3, sizeof(int));
         if (slice_sizes.empty())
@@ -1705,7 +1713,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
 
     const uint64_t opt_variant = pipeline_opt_variant(implementation.option);
     const uint64_t kv_variant = pipeline_opt_variant(implementation.kv_option);
-    const bool needs_norm_rope = query_key_norm || output_gate || rope_dimension != config.head_dimension;
+    const bool norm_rope_needed = needs_norm_rope(config, query_key_norm, output_gate);
 
     std::vector<ncnn::vk_specialization_type> decode_sdpa_specs(1);
     {
@@ -1717,12 +1725,12 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
         decode_sdpa_specs[0].u32 = subgroup_reductions ? 1u : 0u;
     }
 
-    if ((!needs_norm_rope
+    if ((!norm_rope_needed
          && !create_pipeline(implementation.vulkan_context, attention_qkv_rope_shader,
                              static_cast<int>(sizeof(attention_qkv_rope_shader) - 1),
                              implementation.kv_option, kv_variant, kv_variant, 64,
                              implementation.qkv_rope_pipeline))
-        || (needs_norm_rope
+        || (norm_rope_needed
             && !create_pipeline(implementation.vulkan_context, attention_qkv_norm_rope_shader,
                                 static_cast<int>(sizeof(attention_qkv_norm_rope_shader) - 1),
                                 implementation.kv_option, kv_variant, kv_variant, 32,
@@ -2232,9 +2240,9 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     const bool bfloat16_storage = config.activation_dtype == DType::BFloat16 && implementation.option.use_bf16_storage;
     const bool device_rope = has_flag(config.optimization_flags, OptimizationVulkanDeviceRope)
                              && !implementation.rope_inverse_frequencies_gpu.empty();
-    const uint32_t rope_dimension = effective_rope_dimension(config);
-    const bool use_norm_rope = implementation.query_key_norm || implementation.output_gate
-                               || rope_dimension != config.head_dimension;
+    // The fused norm/rope shader owns qk normalization, output gating, partial
+    // RoPE and the RoPE-free layout; the split path handles none of those.
+    const bool use_norm_rope = needs_norm_rope(config, implementation.query_key_norm, implementation.output_gate);
     const bool use_native = static_cast<bool>(implementation.fused_native_qkv
                                               || implementation.native_projections[0].qnk
                                               || implementation.native_projections[0].float8);
@@ -3011,9 +3019,7 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const Atte
     const uint64_t query_columns_u64 = static_cast<uint64_t>(config.head_count) * config.head_dimension;
     const uint32_t query_columns = static_cast<uint32_t>(query_columns_u64);
     const uint64_t sink_token_count = has_flag(config.flags, AttentionSink) ? 1 : 0;
-    const uint32_t rope_dimension = effective_rope_dimension(config);
-    const bool use_norm_rope = implementation.query_key_norm || implementation.output_gate
-                               || rope_dimension != config.head_dimension;
+    const bool use_norm_rope = needs_norm_rope(config, implementation.query_key_norm, implementation.output_gate);
     const bool use_native = static_cast<bool>(implementation.fused_native_qkv
                                               || implementation.native_projections[0].qnk
                                               || implementation.native_projections[0].float8);

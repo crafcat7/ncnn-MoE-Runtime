@@ -110,6 +110,31 @@ private:
     std::unique_ptr<Implementation> d;
 };
 
+// Layer entry point shared by the recurrent mixers; it records the forward pass
+// but must not submit the command buffer.
+using RecurrentRecord_vulkan = bool (*)(const void* layer,
+                                        const ncnn::VkMat& input,
+                                        LayerCache& cache,
+                                        size_t token_count,
+                                        ncnn::VkMat& projected,
+                                        ncnn::VkCompute& command,
+                                        RecurrentWork_vulkan& work,
+                                        bool apply_input_rms_norm);
+
+#if NCNN_MOE_WITH_VULKAN
+// Uploads the layer input, records `record`, downloads the projection and
+// publishes the recurrent state transaction on success.
+[[nodiscard]] bool forward_recurrent(const std::shared_ptr<VulkanContext>& context,
+                                     const ncnn::Option& opt,
+                                     const ActivationBuffer& input,
+                                     LayerCache& cache,
+                                     ActivationBuffer& projected,
+                                     uint32_t output_columns,
+                                     bool apply_input_rms_norm,
+                                     RecurrentRecord_vulkan record,
+                                     const void* layer);
+#endif
+
 class GatedDeltaNet_vulkan
 {
 public:

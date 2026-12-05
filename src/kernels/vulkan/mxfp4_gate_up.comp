@@ -39,6 +39,7 @@ layout(push_constant) uniform parameter
     uint intermediate_columns;
     uint block_count;
     uint token_count;
+    // 0 = GptOss SwiGLU, 1 = DeepSeek SwiGLU, 2 = SiLU, 3 = ungated ReLU^2.
     uint activation;
     float activation_limit;
 }

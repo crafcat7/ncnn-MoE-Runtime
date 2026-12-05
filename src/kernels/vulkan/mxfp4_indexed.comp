@@ -74,6 +74,7 @@ layout(push_constant) uniform parameter
     uint down_scale_word_offset;
     uint down_bias_word_offset;
     uint mode;
+    // Gate pass: 0 = GptOss SwiGLU, 1 = gated SiLU/SwiGLU, 2 = ungated ReLU^2.
     uint activation;
     float activation_limit;
     uint tile_mode;

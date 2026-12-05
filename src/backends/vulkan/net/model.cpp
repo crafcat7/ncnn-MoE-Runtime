@@ -967,35 +967,49 @@ static void prepare_mamba2_ops(CompiledModel& compiled,
                                CompiledLayerPlan& layer_plan)
 {
     AttentionBlockPlan& plan = layer_plan.attention;
-    if (plan.mamba_in_proj_weight == invalid_tensor_handle
-        || plan.mamba_conv_weight == invalid_tensor_handle
-        || plan.mamba_a_log == invalid_tensor_handle
-        || plan.mamba_d == invalid_tensor_handle
-        || plan.mamba_dt_bias == invalid_tensor_handle
-        || plan.mamba_norm_weight == invalid_tensor_handle
-        || plan.output_weight == invalid_tensor_handle)
-    {
-        return;
-    }
-
     const TensorData& in_matrix = compiled.weights.at(plan.mamba_in_proj_weight);
     const TensorData& out_matrix = compiled.weights.at(plan.output_weight);
+    const TensorData& conv_weight = compiled.weights.at(plan.mamba_conv_weight);
+    const TensorData& a_log = compiled.weights.at(plan.mamba_a_log);
+    const TensorData& d_param = compiled.weights.at(plan.mamba_d);
+    const TensorData& dt_bias = compiled.weights.at(plan.mamba_dt_bias);
+    const TensorData& norm_weight = compiled.weights.at(plan.mamba_norm_weight);
     const TensorData* conv_bias = plan.mamba_conv_bias == invalid_tensor_handle
                                       ? nullptr
                                       : &compiled.weights.at(plan.mamba_conv_bias);
+    const uint32_t device = layer_plan.vulkan_device_index;
+    const uint64_t optimization_flags = compiled.opt.optimization_flags;
+    const auto create_operator = [&](const std::shared_ptr<Bfloat16Linear_vulkan>& bf16_in,
+                                     const std::shared_ptr<Bfloat16Linear_vulkan>& bf16_out,
+                                     const std::shared_ptr<Linear>& fp32_in,
+                                     const std::shared_ptr<Linear>& fp32_out) {
+        return Mamba2_vulkan::create(bf16_in, bf16_out, fp32_in, fp32_out,
+                                     conv_weight, conv_bias, a_log, d_param, dt_bias, norm_weight,
+                                     plan.head_count,
+                                     plan.kv_head_count,
+                                     plan.head_dimension,
+                                     plan.value_head_dimension,
+                                     plan.convolution_kernel_size,
+                                     plan.norm_epsilon,
+                                     plan.mamba_dt_min,
+                                     plan.mamba_dt_max,
+                                     device,
+                                     compiled.vulkan_runtime,
+                                     optimization_flags);
+    };
 
     if (in_matrix.dtype == DType::BFloat16 && out_matrix.dtype == DType::BFloat16)
     {
         std::shared_ptr<Bfloat16Linear_vulkan> in_op = Bfloat16Linear_vulkan::create(in_matrix,
                                                                                      nullptr,
-                                                                                     layer_plan.vulkan_device_index,
+                                                                                     device,
                                                                                      compiled.vulkan_runtime,
-                                                                                     compiled.opt.optimization_flags);
+                                                                                     optimization_flags);
         std::shared_ptr<Bfloat16Linear_vulkan> out_op = Bfloat16Linear_vulkan::create(out_matrix,
                                                                                       nullptr,
-                                                                                      layer_plan.vulkan_device_index,
+                                                                                      device,
                                                                                       compiled.vulkan_runtime,
-                                                                                      compiled.opt.optimization_flags);
+                                                                                      optimization_flags);
         if (in_op && out_op)
         {
             if (plan.pre_attention_norm_weight != invalid_tensor_handle)
@@ -1005,24 +1019,7 @@ static void prepare_mamba2_ops(CompiledModel& compiled,
                 (void)in_op->prepare_input_rms_norm(compiled.weights.at(plan.pre_attention_norm_weight),
                                                     plan.norm_epsilon, plan.norm_weight_offset);
             }
-            auto mamba = Mamba2_vulkan::create(in_op, out_op, nullptr, nullptr,
-                                               compiled.weights.at(plan.mamba_conv_weight),
-                                               conv_bias,
-                                               compiled.weights.at(plan.mamba_a_log),
-                                               compiled.weights.at(plan.mamba_d),
-                                               compiled.weights.at(plan.mamba_dt_bias),
-                                               compiled.weights.at(plan.mamba_norm_weight),
-                                               plan.head_count,
-                                               plan.kv_head_count,
-                                               plan.head_dimension,
-                                               plan.value_head_dimension,
-                                               plan.convolution_kernel_size,
-                                               plan.norm_epsilon,
-                                               plan.mamba_dt_min,
-                                               plan.mamba_dt_max,
-                                               layer_plan.vulkan_device_index,
-                                               compiled.vulkan_runtime,
-                                               compiled.opt.optimization_flags);
+            auto mamba = create_operator(in_op, out_op, nullptr, nullptr);
             if (mamba)
             {
                 const CompiledOperatorHandle handle = compiled.operators.allocate();
@@ -1035,31 +1032,14 @@ static void prepare_mamba2_ops(CompiledModel& compiled,
         }
     }
 
-    std::shared_ptr<Linear> in_fp32 = Linear::create(in_matrix, nullptr, layer_plan.vulkan_device_index,
-                                                     compiled.vulkan_runtime, compiled.opt.optimization_flags);
-    std::shared_ptr<Linear> out_fp32 = Linear::create(out_matrix, nullptr, layer_plan.vulkan_device_index,
-                                                      compiled.vulkan_runtime, compiled.opt.optimization_flags);
+    std::shared_ptr<Linear> in_fp32 = Linear::create(in_matrix, nullptr, device,
+                                                     compiled.vulkan_runtime, optimization_flags);
+    std::shared_ptr<Linear> out_fp32 = Linear::create(out_matrix, nullptr, device,
+                                                      compiled.vulkan_runtime, optimization_flags);
     if (!in_fp32 || !out_fp32)
         return;
 
-    auto mamba = Mamba2_vulkan::create(nullptr, nullptr, in_fp32, out_fp32,
-                                       compiled.weights.at(plan.mamba_conv_weight),
-                                       conv_bias,
-                                       compiled.weights.at(plan.mamba_a_log),
-                                       compiled.weights.at(plan.mamba_d),
-                                       compiled.weights.at(plan.mamba_dt_bias),
-                                       compiled.weights.at(plan.mamba_norm_weight),
-                                       plan.head_count,
-                                       plan.kv_head_count,
-                                       plan.head_dimension,
-                                       plan.value_head_dimension,
-                                       plan.convolution_kernel_size,
-                                       plan.norm_epsilon,
-                                       plan.mamba_dt_min,
-                                       plan.mamba_dt_max,
-                                       layer_plan.vulkan_device_index,
-                                       compiled.vulkan_runtime,
-                                       compiled.opt.optimization_flags);
+    auto mamba = create_operator(nullptr, nullptr, in_fp32, out_fp32);
     if (!mamba)
         return;
 
@@ -1482,8 +1462,8 @@ static bool ffn_kernel_ready(const CompiledModel& model, const CompiledLayerPlan
     const uint64_t alignment = gpu_buffer_alignment(model, layer.vulkan_device_index);
     if (ffn.layout == ExpertLayout::UpDown)
     {
-        return ffn.activation == ExpertActivation::Relu2
-               && up.shape.size() == 2 && up.shape[0] % 128 == 0
+        // Keep the placement predicate identical to prepare_ffn_operators().
+        return updown_bf16_ffn(ffn, up, down)
                && bf16_projection_supported(model, up, alignment, layer.vulkan_device_index)
                && bf16_projection_supported(model, down, alignment, layer.vulkan_device_index);
     }
