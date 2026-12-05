@@ -107,3 +107,6 @@ Desktop.ini
 
 # Local runtime scratch
 /tmp/
+
+# Generated image and report outputs
+/outputs/

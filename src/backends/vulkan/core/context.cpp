@@ -987,8 +987,8 @@ VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr& runtime) noexcept
     out.attention_decode_sdpa_fusions = s.attention_decode_sdpa_fusions.load();
     out.attention_cpu_fallbacks = s.attention_cpu_fallbacks.load();
     out.shared_expert_swiglu_fusions = s.shared_expert_swiglu_fusions.load();
-    out.gated_delta_fusions = s.gated_delta_fusions.load();
-    out.gated_delta_submissions = s.gated_delta_submissions.load();
+    out.recurrent_fusions = s.recurrent_fusions.load();
+    out.recurrent_submissions = s.recurrent_submissions.load();
     out.kv_ring_appends = s.kv_ring_appends.load();
     out.kv_ring_resizes = s.kv_ring_resizes.load();
     out.kv_ring_wrapped_views = s.kv_ring_wrapped_views.load();

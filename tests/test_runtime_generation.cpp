@@ -411,6 +411,38 @@ void test_automatic_expert_memory_planning()
             legacy.optimization_flags &= ~disabled;
             check(!plan_model_memory(qwen, legacy, 4 * gibibyte, true, available, false, &weights, true));
         }
+        // Demand-paged dense slices may fall back to the physical-memory policy
+        // when transient free-memory pressure shrinks the automatic budget;
+        // owned allocations must keep the strict admission policy.
+        WeightMapping paged_weights = weights;
+        for (auto& entry : paged_weights)
+        {
+            TensorData& tensor = entry.second;
+            if (entry.first.find(".experts.") != std::string::npos)
+                continue;
+            if (!tensor.float32_data.empty())
+                tensor.mapped_size = tensor.float32_data.size() * sizeof(float);
+            else if (!tensor.bfloat16_data.empty())
+                tensor.mapped_size = tensor.bfloat16_data.size() * sizeof(uint16_t);
+            else
+                continue;
+            tensor.float32_data.clear();
+            tensor.bfloat16_data.clear();
+        }
+
+        Option transient = hybrid;
+        transient.host_memory_budget = 0;
+        const uint64_t transient_available = 2 * gibibyte + 1;
+        auto reclaimed = plan_model_memory(qwen, transient, 4 * gibibyte, true,
+                                           transient_available, false, &paged_weights, true);
+        check(static_cast<bool>(reclaimed));
+        check(reclaimed.value().host_memory_budget == 3 * gibibyte);
+        check(reclaimed.value().estimated_mapped_dense_size != 0);
+
+        auto owned_rejected = plan_model_memory(qwen, transient, 4 * gibibyte, true,
+                                                transient_available, false, &weights, true);
+        check(!owned_rejected);
+
         ModelMemoryPlan partial = predicted.value();
         check(static_cast<bool>(finalize_model_memory_plan(partial, hybrid, expected_release / 2)));
         check(partial.estimated_dense_size == full_dense_size - expected_release / 2);

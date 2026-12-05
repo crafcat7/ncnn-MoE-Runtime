@@ -173,7 +173,11 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled,
     {
         ExpertPlan expert;
         expert.activation = moe.activation;
-        expert.layout = moe.layout;
+        // MTP draft Experts load one fused gate/up projection, so the plan layout
+        // must describe fused rows even when the target layer keeps them separate.
+        expert.layout = moe.layout == ExpertLayout::InterleavedGateUpDown
+                            ? ExpertLayout::InterleavedGateUpDown
+                            : ExpertLayout::PackedGateUpDown;
         expert.activation_limit = moe.activation_limit;
         const std::string prefix = speculative_expert_prefix(0, expert_id);
         status = bind_linear_tensor(compiled.weights,
@@ -185,7 +189,7 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled,
             return status.error();
         if (is_qnk_dtype(compiled.weights.at(expert.gate_up_weight).dtype))
         {
-            compiled.weights.at_mutable(expert.gate_up_weight).qnk_interleave_rows = moe.layout == ExpertLayout::InterleavedGateUpDown;
+            compiled.weights.at_mutable(expert.gate_up_weight).qnk_interleave_rows = expert.layout == ExpertLayout::InterleavedGateUpDown;
         }
         status = bind_linear_tensor(compiled.weights,
                                     prefix + "down.weight",

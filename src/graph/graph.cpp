@@ -645,6 +645,8 @@ Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts)
         if (layer.attention.kind != AttentionKind::None)
         {
             const bool gated_delta_attention = layer.attention.kind == AttentionKind::GatedDeltaNet;
+            const bool mamba2_mixer = layer.attention.kind == AttentionKind::Mamba2;
+            const bool recurrent_mixer = gated_delta_attention || mamba2_mixer;
             const bool supports_vulkan_attention = layer.layer_id < compiled.descriptor.layers.size()
                                                    && use_vulkan_attention(compiled, layer.attention);
             if (gpu_only && !supports_vulkan_attention)
@@ -664,9 +666,18 @@ Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts)
                     layer.attention.value_head_dimension,
                 };
             }
+            else if (mamba2_mixer)
+            {
+                cache_shape = {
+                    0,
+                    layer.attention.head_count,
+                    layer.attention.value_head_dimension,
+                    layer.attention.head_dimension,
+                };
+            }
             const BlobId cache = add_blob(graph,
                                           prefix + "kv_cache",
-                                          gated_delta_attention ? DType::Float32 : compiled.descriptor.kv_cache_dtype,
+                                          recurrent_mixer ? DType::Float32 : compiled.descriptor.kv_cache_dtype,
                                           std::move(cache_shape),
                                           BlobLifetime::Session);
             const BlobId attention_output = add_blob(graph, prefix + "attention.hidden", compiled.descriptor.activation_dtype, {0, compiled.descriptor.hidden_size});
@@ -724,7 +735,7 @@ Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts)
                      0);
             hidden = output;
         }
-        else
+        else if (!layer.moe.experts.empty())
         {
             auto moe_ret = add_moe_nodes(graph, compiled, plan_index, prefix, hidden, use_vulkan_experts);
             if (!moe_ret)

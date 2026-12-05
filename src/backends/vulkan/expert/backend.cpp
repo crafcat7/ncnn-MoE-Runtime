@@ -154,14 +154,19 @@ static uint64_t exec_expert_bytes(const TensorData& gate_up, const TensorData* u
         return bias->dtype == DType::BFloat16 && bias->bfloat16_values().size() == columns;
     };
 
+    const bool up_down = activation == ExpertActivation::Relu2;
+    const uint32_t expected_down_in = up_down ? gate_up.shape[0] : gate_up.shape[0] / 2;
     const bool bfloat16_expert = !up && gate_up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16
-                                 && activation == ExpertActivation::Silu && context.device()->info.subgroup_size() == 32
-                                 && gate_up.shape[0] % 2 == 0 && gate_up.shape[0] / 2 % 128 == 0
-                                 && down.shape[1] == gate_up.shape[0] / 2
+                                 && (activation == ExpertActivation::Silu || up_down)
+                                 && context.device()->info.subgroup_size() == 32
+                                 && (up_down || gate_up.shape[0] % 2 == 0)
+                                 && expected_down_in % 128 == 0
+                                 && down.shape[1] == expected_down_in
                                  && gate_up.bfloat16_values().size() == gate_up.element_count()
                                  && down.bfloat16_values().size() == down.element_count();
     const bool mxfp4_expert = !up && gate_up.dtype == DType::MxFp4 && down.dtype == DType::MxFp4
-                              && gate_up.shape[0] % 2 == 0 && down.shape[1] == gate_up.shape[0] / 2
+                              && (up_down || gate_up.shape[0] % 2 == 0)
+                              && down.shape[1] == expected_down_in
                               && valid_mxfp4_matrix(gate_up) && valid_mxfp4_matrix(down);
     const bool specialized_mxfp4_expert = mxfp4_expert && is_packed_mxfp4_expert(&gate_up, up, &down);
     const bool mapped_mxfp4_expert = mxfp4_expert && !specialized_mxfp4_expert;
@@ -175,7 +180,7 @@ static uint64_t exec_expert_bytes(const TensorData& gate_up, const TensorData* u
         || !valid_bias(gate_up_bias, gate_up.shape[0]) || !valid_bias(down_bias, down.shape[0])
         || (up && !valid_bias(up_bias, up->shape[0]))
         || (activation != ExpertActivation::Silu && activation != ExpertActivation::GptOssSwiGlu
-            && activation != ExpertActivation::DeepSeekSwiGlu)
+            && activation != ExpertActivation::DeepSeekSwiGlu && activation != ExpertActivation::Relu2)
         || !std::isfinite(activation_limit) || activation_limit < 0.0f)
         return 0;
 

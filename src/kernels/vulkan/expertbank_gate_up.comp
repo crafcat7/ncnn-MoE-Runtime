@@ -38,6 +38,7 @@ layout(push_constant) uniform parameter
     uint down_stride;
     uint down_scales;
     uint down_bias;
+    // 0 = GptOss SwiGLU, 1 = gated SiLU/SwiGLU, 2 = ungated ReLU^2.
     uint activation;
     float activation_limit;
 }
@@ -136,6 +137,12 @@ float mxfp4_dot8(uint base, uint matrix_row, uint blocks, uint k, vec4 x0, vec4 
     return sum;
 }
 
+float eval_relu2(float value)
+{
+    const float r = max(value, 0.0);
+    return r * r;
+}
+
 void mxfp4_gate_up()
 {
     const uint tid = gl_LocalInvocationIndex;
@@ -145,6 +152,7 @@ void mxfp4_gate_up()
     const uint selected_base = row * (2u * p.top_k + 1u);
     const float id_value = selected[selected_base + route];
     const float weight = selected[selected_base + p.top_k + route];
+    const bool up_down = p.activation == 2u;
     const bool valid = route < p.top_k && row < p.rows && column < p.intermediate_columns
                        && selected[selected_base + 2u * p.top_k] == 0.0
                        && !isnan(id_value) && !isinf(id_value) && id_value >= 0.0
@@ -162,22 +170,35 @@ void mxfp4_gate_up()
             const vec4 x0 = input_data_v4[(input_base + k) / 4u];
             const vec4 x1 = input_data_v4[(input_base + k) / 4u + 1u];
             const bool safe_input = dot8_input_range(x0) && dot8_input_range(x1);
-            gate_sum.x += mxfp4_dot8(base, column * 2u, blocks, k, x0, x1, safe_input);
-            up_sum.x += mxfp4_dot8(base, column * 2u + 1u, blocks, k, x0, x1, safe_input);
-            if (column + 1u < p.intermediate_columns)
+            if (up_down)
             {
-                gate_sum.y += mxfp4_dot8(base, column * 2u + 2u, blocks, k, x0, x1, safe_input);
-                up_sum.y += mxfp4_dot8(base, column * 2u + 3u, blocks, k, x0, x1, safe_input);
+                up_sum.x += mxfp4_dot8(base, column, blocks, k, x0, x1, safe_input);
+                if (column + 1u < p.intermediate_columns)
+                    up_sum.y += mxfp4_dot8(base, column + 1u, blocks, k, x0, x1, safe_input);
+                if (column + 2u < p.intermediate_columns)
+                    up_sum.z += mxfp4_dot8(base, column + 2u, blocks, k, x0, x1, safe_input);
+                if (column + 3u < p.intermediate_columns)
+                    up_sum.w += mxfp4_dot8(base, column + 3u, blocks, k, x0, x1, safe_input);
             }
-            if (column + 2u < p.intermediate_columns)
+            else
             {
-                gate_sum.z += mxfp4_dot8(base, column * 2u + 4u, blocks, k, x0, x1, safe_input);
-                up_sum.z += mxfp4_dot8(base, column * 2u + 5u, blocks, k, x0, x1, safe_input);
-            }
-            if (column + 3u < p.intermediate_columns)
-            {
-                gate_sum.w += mxfp4_dot8(base, column * 2u + 6u, blocks, k, x0, x1, safe_input);
-                up_sum.w += mxfp4_dot8(base, column * 2u + 7u, blocks, k, x0, x1, safe_input);
+                gate_sum.x += mxfp4_dot8(base, column * 2u, blocks, k, x0, x1, safe_input);
+                up_sum.x += mxfp4_dot8(base, column * 2u + 1u, blocks, k, x0, x1, safe_input);
+                if (column + 1u < p.intermediate_columns)
+                {
+                    gate_sum.y += mxfp4_dot8(base, column * 2u + 2u, blocks, k, x0, x1, safe_input);
+                    up_sum.y += mxfp4_dot8(base, column * 2u + 3u, blocks, k, x0, x1, safe_input);
+                }
+                if (column + 2u < p.intermediate_columns)
+                {
+                    gate_sum.z += mxfp4_dot8(base, column * 2u + 4u, blocks, k, x0, x1, safe_input);
+                    up_sum.z += mxfp4_dot8(base, column * 2u + 5u, blocks, k, x0, x1, safe_input);
+                }
+                if (column + 3u < p.intermediate_columns)
+                {
+                    gate_sum.w += mxfp4_dot8(base, column * 2u + 6u, blocks, k, x0, x1, safe_input);
+                    up_sum.w += mxfp4_dot8(base, column * 2u + 7u, blocks, k, x0, x1, safe_input);
+                }
             }
         }
     }
@@ -224,16 +245,24 @@ void mxfp4_gate_up()
         float result = 0.0;
         if (valid)
         {
-            const uint bias = uint(id_value) * p.gate_stride + p.gate_bias + output_column * 2u;
-            float gate = gate_reduced + uintBitsToFloat(weights[bias]);
-            float up = up_reduced + uintBitsToFloat(weights[bias + 1u]);
-            if (p.activation_limit > 0.0)
+            if (up_down)
             {
-                gate = min(gate, p.activation_limit);
-                up = clamp(up, -p.activation_limit, p.activation_limit);
+                const uint bias = uint(id_value) * p.gate_stride + p.gate_bias + output_column;
+                result = eval_relu2(up_reduced + uintBitsToFloat(weights[bias]));
             }
-            result = p.activation == 0u ? (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0)
-                                        : (gate / (1.0 + exp(-gate))) * up;
+            else
+            {
+                const uint bias = uint(id_value) * p.gate_stride + p.gate_bias + output_column * 2u;
+                float gate = gate_reduced + uintBitsToFloat(weights[bias]);
+                float up = up_reduced + uintBitsToFloat(weights[bias + 1u]);
+                if (p.activation_limit > 0.0)
+                {
+                    gate = min(gate, p.activation_limit);
+                    up = clamp(up, -p.activation_limit, p.activation_limit);
+                }
+                result = p.activation == 0u ? (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0)
+                                            : (gate / (1.0 + exp(-gate))) * up;
+            }
         }
         output_data[(row * p.top_k + route) * p.intermediate_columns + output_column] = result;
     }
@@ -263,6 +292,7 @@ void main()
     const uint selected_base = row * (2u * p.top_k + 1u);
     const float id_value = selected[selected_base + route];
     const float weight = selected[selected_base + p.top_k + route];
+    const bool up_down = p.activation == 2u;
     const bool valid = column < p.intermediate_columns && route < p.top_k && row < p.rows
                        && selected[selected_base + 2u * p.top_k] == 0.0
                        && !isnan(id_value) && !isinf(id_value) && id_value >= 0.0
@@ -273,28 +303,52 @@ void main()
     if (valid)
     {
         const uint base = uint(id_value) * p.gate_stride;
-        const uint gate_row = 2u * column;
-        const uint up_row = gate_row + 1u;
-        if (weight_format == 1u && (p.input_columns & 7u) == 0u)
+        if (up_down)
         {
-            // Each lane consumes eight packed BF16 values per iteration.
-            for (uint k = lane * 8u; k < p.input_columns; k += 256u)
+            if (weight_format == 1u && (p.input_columns & 7u) == 0u)
             {
-                const vec4 x0 = input_data_v4[(row * p.input_columns + k) / 4u];
-                const vec4 x1 = input_data_v4[(row * p.input_columns + k) / 4u + 1u];
-                const uvec4 gate_word = weights_v4[(2u * base + gate_row * p.input_columns + k) / 8u];
-                const uvec4 up_word = weights_v4[(2u * base + up_row * p.input_columns + k) / 8u];
-                gate_sum += dot(bf16_first(gate_word), x0) + dot(bf16_second(gate_word), x1);
-                up_sum += dot(bf16_first(up_word), x0) + dot(bf16_second(up_word), x1);
+                for (uint k = lane * 8u; k < p.input_columns; k += 256u)
+                {
+                    const vec4 x0 = input_data_v4[(row * p.input_columns + k) / 4u];
+                    const vec4 x1 = input_data_v4[(row * p.input_columns + k) / 4u + 1u];
+                    const uvec4 up_word = weights_v4[(2u * base + column * p.input_columns + k) / 8u];
+                    up_sum += dot(bf16_first(up_word), x0) + dot(bf16_second(up_word), x1);
+                }
+            }
+            else
+            {
+                for (uint k = lane; k < p.input_columns; k += 32u)
+                {
+                    const float x = input_data[row * p.input_columns + k];
+                    up_sum += native_weight(base, column * p.input_columns + k) * x;
+                }
             }
         }
         else
         {
-            for (uint k = lane; k < p.input_columns; k += 32u)
+            const uint gate_row = 2u * column;
+            const uint up_row = gate_row + 1u;
+            if (weight_format == 1u && (p.input_columns & 7u) == 0u)
             {
-                const float x = input_data[row * p.input_columns + k];
-                gate_sum += native_weight(base, gate_row * p.input_columns + k) * x;
-                up_sum += native_weight(base, up_row * p.input_columns + k) * x;
+                // Each lane consumes eight packed BF16 values per iteration.
+                for (uint k = lane * 8u; k < p.input_columns; k += 256u)
+                {
+                    const vec4 x0 = input_data_v4[(row * p.input_columns + k) / 4u];
+                    const vec4 x1 = input_data_v4[(row * p.input_columns + k) / 4u + 1u];
+                    const uvec4 gate_word = weights_v4[(2u * base + gate_row * p.input_columns + k) / 8u];
+                    const uvec4 up_word = weights_v4[(2u * base + up_row * p.input_columns + k) / 8u];
+                    gate_sum += dot(bf16_first(gate_word), x0) + dot(bf16_second(gate_word), x1);
+                    up_sum += dot(bf16_first(up_word), x0) + dot(bf16_second(up_word), x1);
+                }
+            }
+            else
+            {
+                for (uint k = lane; k < p.input_columns; k += 32u)
+                {
+                    const float x = input_data[row * p.input_columns + k];
+                    gate_sum += native_weight(base, gate_row * p.input_columns + k) * x;
+                    up_sum += native_weight(base, up_row * p.input_columns + k) * x;
+                }
             }
         }
     }
@@ -329,16 +383,24 @@ void main()
         float result = 0.0;
         if (valid)
         {
-            const uint bias = uint(id_value) * p.gate_stride + p.gate_bias + column * 2u;
-            gate += uintBitsToFloat(weights[bias]);
-            up += uintBitsToFloat(weights[bias + 1u]);
-            if (p.activation_limit > 0.0)
+            if (up_down)
             {
-                gate = min(gate, p.activation_limit);
-                up = clamp(up, -p.activation_limit, p.activation_limit);
+                const uint bias = uint(id_value) * p.gate_stride + p.gate_bias + column;
+                result = eval_relu2(up + uintBitsToFloat(weights[bias]));
             }
-            result = p.activation == 0u ? (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0)
-                                        : (gate / (1.0 + exp(-gate))) * up;
+            else
+            {
+                const uint bias = uint(id_value) * p.gate_stride + p.gate_bias + column * 2u;
+                gate += uintBitsToFloat(weights[bias]);
+                up += uintBitsToFloat(weights[bias + 1u]);
+                if (p.activation_limit > 0.0)
+                {
+                    gate = min(gate, p.activation_limit);
+                    up = clamp(up, -p.activation_limit, p.activation_limit);
+                }
+                result = p.activation == 0u ? (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0)
+                                            : (gate / (1.0 + exp(-gate))) * up;
+            }
         }
         output_data[(row * p.top_k + route) * p.intermediate_columns + column] = result;
     }

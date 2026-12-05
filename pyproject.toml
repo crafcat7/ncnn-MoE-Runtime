@@ -10,10 +10,9 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-hf = ["huggingface-hub", "numpy"]
 quantized = ["numpy", "gguf"]
 tui = ["rich", "prompt-toolkit"]
-telemetry = ["psutil", "pynvml"]
+vision = ["torch", "pillow", "numpy"]
 
 [project.scripts]
 ncnn-moe = "tools.ncnn_moe:main"

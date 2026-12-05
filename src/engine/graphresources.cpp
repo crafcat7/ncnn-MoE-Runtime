@@ -162,11 +162,13 @@ static ExpertBankWeights_vulkan bank_expert_weights(const CompiledModel& model, 
         return handle == invalid_tensor_handle ? nullptr : &model.weights.at(handle);
     };
     ExpertBankWeights_vulkan result;
-    result.gate_up = tensor(expert.gate_up_weight != invalid_tensor_handle ? expert.gate_up_weight : expert.gate_weight);
-    result.up = tensor(expert.up_weight);
+    const TensorHandle primary = ffn_gate_weight(expert);
+    const TensorHandle separate_up = ffn_up_weight(expert);
+    result.gate_up = tensor(primary);
+    result.gate_up_bias = tensor(ffn_gate_bias(expert));
+    result.up = tensor(separate_up);
+    result.up_bias = separate_up == invalid_tensor_handle ? nullptr : tensor(expert.up_bias);
     result.down = tensor(expert.down_weight);
-    result.gate_up_bias = tensor(expert.gate_up_weight != invalid_tensor_handle ? expert.gate_up_bias : expert.gate_bias);
-    result.up_bias = tensor(expert.up_bias);
     result.down_bias = tensor(expert.down_bias);
     result.layout = expert.layout;
     result.activation = expert.activation;

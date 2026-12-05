@@ -4,6 +4,7 @@
 #include "ncnn/moe/types.h"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,7 @@ namespace moe {
 #define NCNN_MOE_ATTN_DELTA_GATE_BIT   7
 #define NCNN_MOE_ATTN_VALUE_NORM_BIT   8
 #define NCNN_MOE_ATTN_POST_NORM_BIT    9
+#define NCNN_MOE_ATTN_NO_ROPE_BIT      10
 
 enum AttentionDescriptorFlag : uint32_t
 {
@@ -37,7 +39,9 @@ enum AttentionDescriptorFlag : uint32_t
     // Weight-less value RMS normalization applied per KV head before RoPE.
     AttentionDescriptorValueNorm = UINT32_C(1) << NCNN_MOE_ATTN_VALUE_NORM_BIT,
     // RMS normalization of the attention output before the residual add.
-    AttentionDescriptorPostNorm = UINT32_C(1) << NCNN_MOE_ATTN_POST_NORM_BIT
+    AttentionDescriptorPostNorm = UINT32_C(1) << NCNN_MOE_ATTN_POST_NORM_BIT,
+    // Standard attention without rotary position embeddings (NoPE).
+    AttentionDescriptorNoRope = UINT32_C(1) << NCNN_MOE_ATTN_NO_ROPE_BIT
 };
 
 enum class AttentionKind
@@ -45,7 +49,8 @@ enum class AttentionKind
     Standard = 0,
     GatedDeltaNet = 1,
     MultiHeadLatent = 2,
-    None = 3
+    None = 3,
+    Mamba2 = 4
 };
 
 struct AttentionDescriptor
@@ -79,6 +84,10 @@ struct AttentionDescriptor
     float rope_ntk_alpha = 1.0f;
     float rope_ntk_beta = 32.0f;
     float delta_lower_bound = 0.0f;
+    // Bounds of the Mamba2 selective-scan timestep, exposed by configs as
+    // time_step_limit.
+    float dt_min = 0.0f;
+    float dt_max = std::numeric_limits<float>::infinity();
     // Zero keeps the conventional 1/sqrt(head_dimension) attention scale.
     float attn_scale = 0.0f;
     DType projection_weight_dtype = DType::Float32;
@@ -113,6 +122,7 @@ struct MoeDescriptor
     uint32_t top_k = 0;
     uint32_t intermediate_size = 0;
     uint32_t shared_expert_count = 0;
+    uint32_t shared_intermediate_size = 0;
     uint32_t router_group_count = 0;
     uint32_t router_top_k_groups = 0;
 
@@ -120,6 +130,7 @@ struct MoeDescriptor
     RouterNormalization normalization = RouterNormalization::SelectedExperts;
     ExpertActivation activation = ExpertActivation::Silu;
     ExpertLayout layout = ExpertLayout::GateUpDown;
+    ExpertLayout shared_expert_layout = ExpertLayout::GateUpDown;
     DType expert_weight_dtype = DType::Float32;
     DType shared_expert_weight_dtype = DType::Float32;
 
@@ -137,6 +148,7 @@ struct DenseDescriptor
     DType up_weight_dtype = DType::Float32;
     DType down_weight_dtype = DType::Float32;
     ExpertActivation activation = ExpertActivation::Silu;
+    ExpertLayout layout = ExpertLayout::GateUpDown;
 
     [[nodiscard]] bool enabled() const noexcept
     {

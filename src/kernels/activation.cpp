@@ -62,6 +62,11 @@ float expert_activation(float value,
         return scaled_silu(clamped, 1.0f, optimization_flags);
     }
     case ExpertActivation::GptOssSwiGlu: return value;
+    case ExpertActivation::Relu2:
+    {
+        const float rect = std::max(0.0f, value);
+        return rect * rect;
+    }
     }
     return value;
 }

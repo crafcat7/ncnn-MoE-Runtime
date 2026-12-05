@@ -135,8 +135,8 @@ struct VulkanRuntimeState
     AtomicCounter attention_decode_sdpa_fusions;
     AtomicCounter attention_cpu_fallbacks;
     AtomicCounter shared_expert_swiglu_fusions;
-    AtomicCounter gated_delta_fusions;
-    AtomicCounter gated_delta_submissions;
+    AtomicCounter recurrent_fusions;
+    AtomicCounter recurrent_submissions;
     AtomicCounter kv_ring_appends;
     AtomicCounter kv_ring_resizes;
     AtomicCounter kv_ring_wrapped_views;
@@ -399,6 +399,22 @@ inline ncnn::VkMat bind_host_out(ncnn::VkMat& staging)
     staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
     staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
     return staging;
+}
+
+// Records one dispatch; groups is in workgroup units, with the row count in y.
+inline void record_dispatch(ncnn::VkCompute& cmd,
+                            const std::shared_ptr<ncnn::Pipeline>& pipeline,
+                            const std::vector<ncnn::VkMat>& bindings,
+                            std::vector<unsigned char> readonly,
+                            const std::vector<ncnn::vk_constant_type>& constants,
+                            uint32_t groups,
+                            uint32_t rows = 1)
+{
+    ncnn::VkMat dispatcher;
+    dispatcher.w = static_cast<int>(static_cast<uint32_t>(pipeline->local_size_x()) * groups);
+    dispatcher.h = static_cast<int>(rows);
+    dispatcher.c = 1;
+    cmd.record_pipeline_readonly(pipeline.get(), bindings, readonly, constants, dispatcher);
 }
 
 // --- Command wait, staging, and pipeline utilities ---------------------------

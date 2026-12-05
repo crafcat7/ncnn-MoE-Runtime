@@ -9,7 +9,7 @@ namespace moe {
 
 static void refresh_gdn_size(LayerCache& cache) noexcept
 {
-    cache.device_allocated_size = cache.gated_delta_device_state ? cache.gated_delta_device_state->allocated_bytes() : 0;
+    cache.device_allocated_size = cache.recurrent_device_state ? cache.recurrent_device_state->allocated_bytes() : 0;
     if (cache.qsa_device_state)
         cache.device_allocated_size += cache.qsa_device_state->allocated_bytes();
     if (cache.ple_device_state)
@@ -17,17 +17,17 @@ static void refresh_gdn_size(LayerCache& cache) noexcept
 }
 
 static void capture_gdn(const LayerCache& cache,
-                        GatedDeltaSnapshot& snapshot)
+                        RecurrentSnapshot& snapshot)
 {
-    snapshot.gated_delta_convolution = cache.gated_delta_convolution;
-    snapshot.gated_delta_recurrent = cache.gated_delta_recurrent;
+    snapshot.recurrent_convolution = cache.recurrent_convolution;
+    snapshot.recurrent_state = cache.recurrent_state;
 }
 
 static void restore_gdn(LayerCache& cache,
-                        GatedDeltaSnapshot& snapshot) noexcept
+                        RecurrentSnapshot& snapshot) noexcept
 {
-    cache.gated_delta_convolution.swap(snapshot.gated_delta_convolution);
-    cache.gated_delta_recurrent.swap(snapshot.gated_delta_recurrent);
+    cache.recurrent_convolution.swap(snapshot.recurrent_convolution);
+    cache.recurrent_state.swap(snapshot.recurrent_state);
 }
 
 Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
@@ -47,9 +47,9 @@ Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
                 ErrorCode::UnsupportedModel,
                 "state cache transactions do not support device QSA or PLE state"};
         }
-        if (!cache.gated_delta_device_state
-            && cache.gated_delta_convolution.empty()
-            && cache.gated_delta_recurrent.empty()
+        if (!cache.recurrent_device_state
+            && cache.recurrent_convolution.empty()
+            && cache.recurrent_state.empty()
             && cache.first_slot != 0)
         {
             return Error{
@@ -64,7 +64,7 @@ Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
         }
     }
 
-    std::vector<GatedDeltaState_vulkan*> device_transactions;
+    std::vector<RecurrentState_vulkan*> device_transactions;
     try
     {
         device_transactions.reserve(caches.size());
@@ -77,17 +77,17 @@ Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
     }
     for (LayerCache& cache : caches)
     {
-        if (cache.gated_delta_device_state)
+        if (cache.recurrent_device_state)
         {
-            if (!cache.gated_delta_device_state->begin_transaction(expected_rows))
+            if (!cache.recurrent_device_state->begin_transaction(expected_rows))
             {
-                for (GatedDeltaState_vulkan* state : device_transactions)
+                for (RecurrentState_vulkan* state : device_transactions)
                 {
                     state->complete_transaction();
                 }
                 for (LayerCache& cleanup_cache : caches)
                 {
-                    if (cleanup_cache.gated_delta_device_state)
+                    if (cleanup_cache.recurrent_device_state)
                     {
                         refresh_gdn_size(cleanup_cache);
                     }
@@ -96,7 +96,7 @@ Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
                     ErrorCode::InternalError,
                     "failed to begin Vulkan Gated DeltaNet transaction"};
             }
-            device_transactions.push_back(cache.gated_delta_device_state.get());
+            device_transactions.push_back(cache.recurrent_device_state.get());
             refresh_gdn_size(cache);
         }
     }
@@ -109,14 +109,14 @@ Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
             transaction.initial_start_position = cache.start_position;
             transaction.initial_token_count = cache.token_count;
             transaction.initial_first_slot = cache.first_slot;
-            transaction.initial_gated_delta_token_count = cache.gated_delta_token_count;
+            transaction.initial_recurrent_tokens = cache.recurrent_tokens;
             transaction.expected_rows = expected_rows;
             transaction.recorded_rows = 0;
-            transaction.initial.gated_delta_convolution.clear();
-            transaction.initial.gated_delta_recurrent.clear();
+            transaction.initial.recurrent_convolution.clear();
+            transaction.initial.recurrent_state.clear();
             transaction.rows.clear();
-            if (!cache.gated_delta_convolution.empty()
-                || !cache.gated_delta_recurrent.empty())
+            if (!cache.recurrent_convolution.empty()
+                || !cache.recurrent_state.empty())
             {
                 capture_gdn(cache,
                             transaction.initial);
@@ -133,15 +133,15 @@ Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
             transaction.active = false;
             transaction.expected_rows = 0;
             transaction.recorded_rows = 0;
-            transaction.initial.gated_delta_convolution.clear();
-            transaction.initial.gated_delta_recurrent.clear();
+            transaction.initial.recurrent_convolution.clear();
+            transaction.initial.recurrent_state.clear();
             transaction.rows.clear();
         }
-        for (GatedDeltaState_vulkan* state : device_transactions)
+        for (RecurrentState_vulkan* state : device_transactions)
             state->complete_transaction();
         for (LayerCache& cleanup_cache : caches)
         {
-            if (cleanup_cache.gated_delta_device_state)
+            if (cleanup_cache.recurrent_device_state)
             {
                 refresh_gdn_size(cleanup_cache);
             }
@@ -153,6 +153,18 @@ Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
     return {};
 }
 
+void reset_recurrent_cache(LayerCache& cache,
+                           size_t convolution_elements,
+                           size_t state_elements)
+{
+    if (cache.recurrent_convolution.size() == convolution_elements
+        && cache.recurrent_state.size() == state_elements)
+        return;
+    cache.recurrent_convolution.assign(convolution_elements, 0.0f);
+    cache.recurrent_state.assign(state_elements, 0.0f);
+    cache.recurrent_tokens = 0;
+}
+
 void record_standard_cache_transaction_rows(LayerCache& cache,
                                             size_t rows)
 {
@@ -162,14 +174,14 @@ void record_standard_cache_transaction_rows(LayerCache& cache,
     transaction.recorded_rows += rows;
 }
 
-void record_gated_delta_cache_transaction_row(LayerCache& cache)
+void record_recurrent_cache_row(LayerCache& cache)
 {
     LayerCacheTransaction& transaction = cache.transaction;
     if (!transaction.active)
         return;
     ++transaction.recorded_rows;
     if (transaction.recorded_rows < transaction.expected_rows
-        && !cache.gated_delta_device_state)
+        && !cache.recurrent_device_state)
     {
         const size_t index = transaction.recorded_rows - 1;
         if (transaction.rows.size() <= index)
@@ -195,8 +207,8 @@ Result<void> finish_state_cache_transaction(std::span<LayerCache> caches,
                 ErrorCode::InternalError,
                 "state cache transaction row count is inconsistent"};
         }
-        if ((!cache.gated_delta_convolution.empty()
-             || !cache.gated_delta_recurrent.empty())
+        if ((!cache.recurrent_convolution.empty()
+             || !cache.recurrent_state.empty())
             && committed_rows != transaction.recorded_rows
             && committed_rows > 0
             && transaction.rows.size() < committed_rows)
@@ -205,9 +217,9 @@ Result<void> finish_state_cache_transaction(std::span<LayerCache> caches,
                 ErrorCode::InternalError,
                 "state cache transaction is missing a committed row"};
         }
-        if (!cache.gated_delta_device_state
-            && cache.gated_delta_convolution.empty()
-            && cache.gated_delta_recurrent.empty()
+        if (!cache.recurrent_device_state
+            && cache.recurrent_convolution.empty()
+            && cache.recurrent_state.empty()
             && (cache.first_slot != 0
                 || transaction.initial_first_slot != 0))
         {
@@ -220,10 +232,10 @@ Result<void> finish_state_cache_transaction(std::span<LayerCache> caches,
     for (LayerCache& cache : caches)
     {
         LayerCacheTransaction& transaction = cache.transaction;
-        if (!transaction.active || !cache.gated_delta_device_state)
+        if (!transaction.active || !cache.recurrent_device_state)
             continue;
-        if (!cache.gated_delta_device_state->prepare_transaction_finish(committed_rows,
-                                                                        transaction.recorded_rows))
+        if (!cache.recurrent_device_state->prepare_transaction_finish(committed_rows,
+                                                                      transaction.recorded_rows))
         {
             return Error{
                 ErrorCode::InternalError,
@@ -234,9 +246,9 @@ Result<void> finish_state_cache_transaction(std::span<LayerCache> caches,
     for (LayerCache& cache : caches)
     {
         if (cache.transaction.active
-            && cache.gated_delta_device_state)
+            && cache.recurrent_device_state)
         {
-            cache.gated_delta_device_state->complete_transaction();
+            cache.recurrent_device_state->complete_transaction();
         }
     }
 
@@ -246,29 +258,29 @@ Result<void> finish_state_cache_transaction(std::span<LayerCache> caches,
         if (!transaction.active)
             continue;
 
-        const bool gated_delta = cache.gated_delta_device_state
-                                 || !transaction.initial.gated_delta_convolution.empty()
-                                 || !transaction.initial.gated_delta_recurrent.empty()
-                                 || !cache.gated_delta_convolution.empty()
-                                 || !cache.gated_delta_recurrent.empty();
+        const bool gated_delta = cache.recurrent_device_state
+                                 || !transaction.initial.recurrent_convolution.empty()
+                                 || !transaction.initial.recurrent_state.empty()
+                                 || !cache.recurrent_convolution.empty()
+                                 || !cache.recurrent_state.empty();
         if (gated_delta)
         {
             if (committed_rows == 0)
             {
-                if (!cache.gated_delta_device_state)
+                if (!cache.recurrent_device_state)
                     restore_gdn(cache, transaction.initial);
             }
             else if (committed_rows < transaction.recorded_rows)
             {
-                if (!cache.gated_delta_device_state)
+                if (!cache.recurrent_device_state)
                 {
                     restore_gdn(cache,
                                 transaction.rows[committed_rows - 1]);
                 }
             }
-            cache.gated_delta_token_count = transaction.initial_gated_delta_token_count
-                                            + committed_rows;
-            if (cache.gated_delta_device_state)
+            cache.recurrent_tokens = transaction.initial_recurrent_tokens
+                                     + committed_rows;
+            if (cache.recurrent_device_state)
             {
                 refresh_gdn_size(cache);
             }
@@ -291,8 +303,8 @@ Result<void> finish_state_cache_transaction(std::span<LayerCache> caches,
         transaction.active = false;
         transaction.expected_rows = 0;
         transaction.recorded_rows = 0;
-        transaction.initial.gated_delta_convolution.clear();
-        transaction.initial.gated_delta_recurrent.clear();
+        transaction.initial.recurrent_convolution.clear();
+        transaction.initial.recurrent_state.clear();
         transaction.rows.clear();
     }
     return {};

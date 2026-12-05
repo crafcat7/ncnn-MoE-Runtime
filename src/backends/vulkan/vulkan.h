@@ -67,8 +67,8 @@ struct VulkanStatistics
     uint64_t attention_decode_sdpa_fusions = 0;
     uint64_t attention_cpu_fallbacks = 0;
     uint64_t shared_expert_swiglu_fusions = 0;
-    uint64_t gated_delta_fusions = 0;
-    uint64_t gated_delta_submissions = 0;
+    uint64_t recurrent_fusions = 0;
+    uint64_t recurrent_submissions = 0;
     uint64_t kv_ring_appends = 0;
     uint64_t kv_ring_resizes = 0;
     uint64_t kv_ring_wrapped_views = 0;

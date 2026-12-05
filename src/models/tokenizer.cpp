@@ -1336,6 +1336,10 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
         stops = qwen ? std::vector<int32_t>{248046, 248044} : std::vector<int32_t>{1};
     family = new_family;
     ignore_merges = gpt;
+    vision_prefix.clear();
+    vision_suffix.clear();
+    vision_start_id = 0;
+    vision_count = 0;
     merge_leading_system_messages = new_merge_leading_system_messages;
     plain = new_plain_chat;
     return true;
@@ -1347,6 +1351,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
     static const std::string qwen_regex = R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
     static const std::string ling_regex = R"LING('(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)LING";
     static const std::string gpt_regex = R"GPT([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)GPT";
+    static const std::string nemotronh_regex = R"NH([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)NH";
     static const std::array<std::string, 3> deepseek_regexes = {
         R"(\p{N}{1,3})",
         R"([一-龥぀-ゟ゠-ヿ]+)",
@@ -1452,10 +1457,26 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
         has_nfc = true;
         split_regexes.push_back(ling_regex);
     }
+    else if (model_type == "nemotron_h")
+    {
+        if (!manifest_vocab || *manifest_vocab <= 0 || *manifest_vocab > static_cast<int64_t>(max_id))
+            return false;
+        new_family = Family::NemotronH;
+        total_vocab_size = static_cast<size_t>(*manifest_vocab);
+        base_vocab_size = total_vocab_size;
+        split_regexes.push_back(nemotronh_regex);
+    }
     else
         return false;
+    // Family predicates used by the profile checks below.
+    const bool qwen36_family = new_family == Family::Qwen36 || new_family == Family::Qwen38;
+    const bool qwen3_family = new_family == Family::Qwen3;
+    const bool gpt_oss_family = new_family == Family::GptOss;
+    const bool deepseek_family = new_family == Family::DeepSeekV4;
+    const bool ling_family = new_family == Family::Ling;
+    const bool nemotron_family = new_family == Family::NemotronH;
     std::optional<std::string_view> text_config;
-    if (new_family == Family::Qwen36 || new_family == Family::Qwen38)
+    if (qwen36_family)
     {
         text_config = find_manifest_member(std::string_view(model_config), "text_config");
         const std::string expected_text_type = model_type == "qwen3_5"       ? "qwen3_5_text"
@@ -1483,7 +1504,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
         if (!qwen3_chat(*chat_template, new_plain_chat))
             return false;
     }
-    else if (new_family == Family::Qwen36 || new_family == Family::Qwen38)
+    else if (qwen36_family)
     {
         std::ifstream template_input(std::filesystem::path(model_directory) / "chat_template.jinja", std::ios::binary);
         if (!template_input)
@@ -1610,7 +1631,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
         if (json_string(normalizer, "type") != std::optional<std::string>("NFC"))
             return false;
     }
-    else if (new_family == Family::GptOss)
+    else if (gpt_oss_family || nemotron_family)
     {
         if (normalizer != "null")
             return false;
@@ -1667,8 +1688,8 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
         if (json_string(stages[i], "type") != std::optional<std::string>("Split") || json_string(stages[i], "behavior") != std::optional<std::string>("Isolated") || json_boolean(stages[i], "invert") != std::optional<bool>(false) || json_string(pattern, "Regex") != std::optional<std::string>(split_regexes[i]))
             return false;
     }
-    const bool qwen_bytelevel = new_family == Family::Qwen3 || new_family == Family::Qwen36 || new_family == Family::Qwen38;
-    const bool bytelevel_prefixed = !qwen_bytelevel || new_family == Family::Ling;
+    const bool qwen_bytelevel = qwen3_family || qwen36_family;
+    const bool bytelevel_prefixed = !qwen_bytelevel || ling_family;
     if (!is_byte_level(stages.back(), false, bytelevel_prefixed, false)
         || !is_byte_level(member(tokenizer, "post_processor"), bytelevel_prefixed, false, bytelevel_prefixed)
         || !is_byte_level(member(tokenizer, "decoder"), bytelevel_prefixed, bytelevel_prefixed, bytelevel_prefixed))
@@ -1704,6 +1725,17 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
             || json_boolean(config, "trust_remote_code") != std::optional<bool>(true)
             || json_boolean(config, "fast_tokenizer") != std::optional<bool>(true)
             || member(config, "merges_file") != "null")
+            return false;
+    }
+    else if (new_family == Family::NemotronH)
+    {
+        const std::optional<std::string> tok_class = json_string(config, "tokenizer_class");
+        if ((tok_class != std::optional<std::string>("TokenizersBackend")
+             && tok_class != std::optional<std::string>("PreTrainedTokenizerFast"))
+            || json_boolean(config, "clean_up_tokenization_spaces") != std::optional<bool>(false)
+            || json_boolean(config, "add_prefix_space") == std::optional<bool>(true)
+            || json_string(config, "bos_token") != std::optional<std::string>("<s>")
+            || json_string(config, "eos_token") != std::optional<std::string>("<|im_end|>"))
             return false;
     }
     else
@@ -1766,9 +1798,8 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
 
     const std::string_view model = member(tokenizer, "model");
     require_size(model, new_family == Family::DeepSeekV4 ? 9 : 10);
-    const bool profile_ignore_merges = new_family == Family::GptOss;
-    const bool null_affixes = new_family == Family::GptOss || new_family == Family::DeepSeekV4
-                              || new_family == Family::Ling;
+    const bool profile_ignore_merges = gpt_oss_family || nemotron_family;
+    const bool null_affixes = gpt_oss_family || deepseek_family || ling_family || nemotron_family;
     const bool bad_ignore_merges = new_family == Family::DeepSeekV4
                                        ? find_manifest_member(model, "ignore_merges").has_value()
                                        : json_boolean(model, "ignore_merges") != std::optional<bool>(profile_ignore_merges);
@@ -1792,6 +1823,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
     std::vector<Entry> new_index;
     std::vector<uint8_t> new_bytes;
     std::unordered_map<uint64_t, Merge> new_merges;
+    std::unordered_map<std::string, uint32_t> new_raw_piece_ids;
     std::unordered_map<std::string, uint32_t> vocab;
     struct AddedToken
     {
@@ -1911,7 +1943,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
         {
             const Entry& entry = new_index[id];
             const char* raw_data = entry.length == 0 ? "" : reinterpret_cast<const char*>(new_bytes.data() + entry.offset);
-            if (!raw_piece_ids.emplace(std::string(raw_data, entry.length), id).second)
+            if (!new_raw_piece_ids.emplace(std::string(raw_data, entry.length), id).second)
                 return false;
         }
         position = skip_space(vocab_json, position);
@@ -1932,19 +1964,24 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
     }
     if (vocab.empty())
         return false;
-    if (new_family == Family::Qwen3)
+    if (qwen3_family || nemotron_family)
     {
         base_vocab_size = vocab.size();
         for (size_t id = 0; id < base_vocab_size; ++id)
             if (!base_ids[id])
                 return false;
+        if (new_index.size() < total_vocab_size)
+            new_index.resize(total_vocab_size);
     }
 
-    const bool bytelevel_added = qwen_bytelevel || new_family == Family::Ling;
-    const size_t bytelevel_added_count = new_family == Family::Qwen3 ? 26 : new_family == Family::Ling ? 262
-                                                                                                       : 33;
+    const bool bytelevel_added = qwen_bytelevel || ling_family;
+    const size_t bytelevel_added_count = qwen3_family ? 26 : ling_family ? 262
+                                                                         : 33;
     auto read_added = [&](uint32_t id, std::string_view item, bool id_in_object) {
-        if (id >= total_vocab_size || (bytelevel_added && (id < base_vocab_size || id >= base_vocab_size + bytelevel_added_count)) || (new_family == Family::GptOss && (id < 199998 || id > 200018)))
+        if (id >= total_vocab_size
+            || (nemotron_family && id >= base_vocab_size)
+            || (bytelevel_added && (id < base_vocab_size || id >= base_vocab_size + bytelevel_added_count))
+            || (gpt_oss_family && (id < 199998 || id > 200018)))
             throw std::runtime_error("AddedToken ID outside the supported range");
         size_t count = 0;
         if (!object_size(item, count) || count != (id_in_object ? 7u : 6u))
@@ -2019,15 +2056,35 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
         if (position >= added_json.size() || added_json[position] == ']')
             return false;
     }
-    const size_t expected_tokenizer_added_count = new_family == Family::Qwen3 || new_family == Family::Qwen36 ? 26 : new_family == Family::Qwen38 ? 33
-                                                                                                                 : new_family == Family::GptOss   ? 21
-                                                                                                                 : new_family == Family::Ling     ? 262
-                                                                                                                                                  : 1283;
-    if (added_count != expected_tokenizer_added_count)
+    size_t expected_tokenizer_added_count = 1283;
+    if (qwen3_family || new_family == Family::Qwen36)
+        expected_tokenizer_added_count = 26;
+    else if (new_family == Family::Qwen38)
+        expected_tokenizer_added_count = 33;
+    else if (gpt_oss_family)
+        expected_tokenizer_added_count = 21;
+    else if (ling_family)
+        expected_tokenizer_added_count = 262;
+    if (nemotron_family)
+    {
+        if (added_count == 0)
+            return false;
+        for (uint32_t id = 0; id < base_vocab_size; ++id)
+        {
+            if (added_by_id.find(id) != added_by_id.end())
+                continue;
+            const Entry& entry = new_index[id];
+            if ((entry.flags & Present) == 0)
+                continue;
+            const char* raw_data = entry.length == 0 ? "" : reinterpret_cast<const char*>(new_bytes.data() + entry.offset);
+            new_raw_piece_ids.emplace(std::string(raw_data, entry.length), id);
+        }
+    }
+    else if (added_count != expected_tokenizer_added_count)
         return false;
 
     size_t config_added_count = 0;
-    if (new_family != Family::DeepSeekV4)
+    if (new_family != Family::DeepSeekV4 && new_family != Family::NemotronH)
     {
         const std::string_view config_added = member(config, "added_tokens_decoder");
         const size_t expected_config_added_count = new_family == Family::Qwen3                                    ? 26
@@ -2083,11 +2140,12 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
                 return false;
         }
     }
-    const size_t expected_union_added_count = new_family == Family::Qwen36 || new_family == Family::Qwen38 ? 33 : expected_tokenizer_added_count;
-    if ((new_family != Family::DeepSeekV4 && config_added_count != (new_family == Family::GptOss ? 21u : new_family == Family::Qwen3 ? 26u
-                                                                                                     : new_family == Family::Ling    ? 262u
-                                                                                                                                     : 33u))
-        || added_by_id.size() != expected_union_added_count)
+    const size_t expected_union_added_count = qwen36_family ? 33 : expected_tokenizer_added_count;
+    if (!nemotron_family
+        && ((!deepseek_family && config_added_count != (gpt_oss_family ? 21u : qwen3_family ? 26u
+                                                                           : ling_family    ? 262u
+                                                                                            : 33u))
+            || added_by_id.size() != expected_union_added_count))
         return false;
     if (vocabulary_size != 0 && vocabulary_size != total_vocab_size)
         return false;
@@ -2122,7 +2180,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
         position = skip_space(merges_json, position);
         std::string left_piece;
         std::string right_piece;
-        if (new_family == Family::GptOss || new_family == Family::Qwen3 || new_family == Family::Ling)
+        if (gpt_oss_family || qwen3_family || ling_family || nemotron_family)
         {
             if (position >= merges_json.size() || merges_json[position++] != '[')
                 return false;
@@ -2239,6 +2297,14 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
                 return false;
         }
     }
+    else if (new_family == Family::NemotronH)
+    {
+        for (const std::string_view req : {"<|im_start|>", "<|im_end|>", "<s>"})
+        {
+            if (added_by_content.find(std::string(req)) == added_by_content.end())
+                return false;
+        }
+    }
     else
     {
         static const std::array<std::string_view, 33> expected_qwen_tokens = {
@@ -2257,6 +2323,11 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
                 return false;
         }
     }
+
+    std::string new_vision_prefix;
+    std::string new_vision_suffix;
+    uint32_t new_vision_start_id = 0;
+    uint32_t new_vision_count = 0;
 
     std::vector<int32_t> new_stops;
     if (new_family == Family::GptOss)
@@ -2293,6 +2364,94 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
         if (eos == added_by_content.end() || eos->second != 156895 || (new_index[156895].flags & Special) == 0)
             return false;
         new_stops.push_back(156895);
+    }
+    else if (new_family == Family::NemotronH)
+    {
+        const uint32_t eos_id = added_by_content.at("<|im_end|>");
+        if ((new_index[eos_id].flags & Special) == 0)
+            return false;
+        new_stops.push_back(static_cast<int32_t>(eos_id));
+
+        const std::filesystem::path ext_path = std::filesystem::path(model_directory) / "unitron_extension_manifest.json";
+        std::error_code ext_error;
+        if (std::filesystem::exists(ext_path, ext_error) && !ext_error)
+        {
+            std::ifstream ext_input(ext_path, std::ios::binary);
+            if (!ext_input)
+                return false;
+            const std::string ext_text((std::istreambuf_iterator<char>(ext_input)), std::istreambuf_iterator<char>());
+            if (ext_input.bad())
+                return false;
+            const std::optional<std::string_view> ranges = find_manifest_member(ext_text, "unitron_token_ranges");
+            const std::string_view range_root = ranges ? *ranges : std::string_view(ext_text);
+            const std::optional<std::string_view> framing = find_manifest_member(range_root, "framing");
+            if (framing)
+            {
+                size_t fpos = skip_space(*framing, 0);
+                if (fpos >= framing->size() || (*framing)[fpos++] != '{')
+                    return false;
+                for (;;)
+                {
+                    fpos = skip_space(*framing, fpos);
+                    if (fpos >= framing->size())
+                        return false;
+                    if ((*framing)[fpos] == '}')
+                        break;
+                    std::string tok;
+                    if (!parse_json_string(*framing, fpos, &tok))
+                        return false;
+                    fpos = skip_space(*framing, fpos);
+                    if (fpos >= framing->size() || (*framing)[fpos++] != ':')
+                        return false;
+                    fpos = skip_space(*framing, fpos);
+                    const size_t nstart = fpos;
+                    while (fpos < framing->size() && (*framing)[fpos] >= '0' && (*framing)[fpos] <= '9')
+                        ++fpos;
+                    uint32_t id = 0;
+                    const auto parsed = std::from_chars(framing->data() + nstart, framing->data() + fpos, id);
+                    if (parsed.ec != std::errc() || parsed.ptr != framing->data() + fpos || id >= total_vocab_size)
+                        return false;
+                    store(id, tok, true, true);
+                    new_added_tokens.push_back({tok, id});
+                    fpos = skip_space(*framing, fpos);
+                    if (fpos < framing->size() && (*framing)[fpos] == ',')
+                        ++fpos;
+                }
+            }
+            const std::optional<std::string_view> vision = find_manifest_member(range_root, "vision");
+            if (vision)
+            {
+                std::optional<std::string> prefix = json_string(*vision, "prefix");
+                std::optional<std::string> suffix = json_string(*vision, "suffix");
+                if (!prefix || !suffix)
+                {
+                    const std::optional<std::string> token_format = json_string(*vision, "token_format");
+                    if (token_format)
+                    {
+                        const size_t placeholder = token_format->find("{i}");
+                        if (placeholder != std::string::npos)
+                        {
+                            prefix = token_format->substr(0, placeholder);
+                            suffix = token_format->substr(placeholder + 3);
+                        }
+                    }
+                }
+                const auto start_id = json_integer(*vision, "start_id");
+                const auto count = json_integer(*vision, "count");
+                if (!prefix || prefix->empty() || !suffix || !start_id || *start_id < 0
+                    || !count || *count <= 0
+                    || static_cast<uint64_t>(*start_id) + static_cast<uint64_t>(*count) > total_vocab_size)
+                    return false;
+                new_vision_prefix = *prefix;
+                new_vision_suffix = *suffix;
+                new_vision_start_id = static_cast<uint32_t>(*start_id);
+                new_vision_count = static_cast<uint32_t>(*count);
+            }
+        }
+        else if (ext_error)
+        {
+            return false;
+        }
     }
     else
     {
@@ -2422,12 +2581,17 @@ bool Tokenizer::load_impl(const std::string& model_directory, size_t vocabulary_
     index.swap(new_index);
     bytes.swap(new_bytes);
     merges.swap(new_merges);
+    raw_piece_ids.swap(new_raw_piece_ids);
     added_token_trie.swap(new_added_token_trie);
     stops.swap(new_stops);
     family = new_family;
     ignore_merges = profile_ignore_merges;
     merge_leading_system_messages = new_merge_leading_system_messages;
     plain = new_plain_chat;
+    vision_prefix.swap(new_vision_prefix);
+    vision_suffix.swap(new_vision_suffix);
+    vision_start_id = new_vision_start_id;
+    vision_count = new_vision_count;
     return true;
 }
 
@@ -2466,6 +2630,10 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
             if ((!type || (*type != "gemma4_text" && *type != "gemma4"))
                 && (!root_type || *root_type != "gemma4"))
                 return false;
+            // E2B/E4B carry per-layer inputs; the larger variants instead open
+            // the model turn with an empty thought channel in non-thinking mode.
+            const auto per_layer_input = json_integer(config_scope, "hidden_size_per_layer_input");
+            gemma4_empty_thought_channel = !per_layer_input || *per_layer_input == 0;
         }
         else
         {
@@ -2576,6 +2744,10 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
         bytes.clear();
         merges.clear();
         raw_piece_ids.clear();
+        vision_prefix.clear();
+        vision_suffix.clear();
+        vision_start_id = 0;
+        vision_count = 0;
         added_token_trie.assign(1, AddedTokenNode{});
         std::array<int32_t, 256> phi_byte_ids{};
         phi_byte_ids.fill(-1);
@@ -2783,6 +2955,7 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
         // instead of hardcoded ids, so vocabulary variants keep working.
         int32_t eos_token_id = -1;
         int32_t turn_end_token_id = -1;
+        int32_t turn_start_token_id = -1;
         for (;;)
         {
             position = skip_space(added_array, position);
@@ -2810,6 +2983,8 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
                     eos_token_id = static_cast<int32_t>(*id);
                 else if (*content == "<turn|>" || *content == "<end_of_turn>")
                     turn_end_token_id = static_cast<int32_t>(*id);
+                else if (*content == "<|turn>" || *content == "<start_of_turn>")
+                    turn_start_token_id = static_cast<int32_t>(*id);
             }
             position = skip_space(added_array, position);
             if (position >= added_array.size())
@@ -2839,10 +3014,19 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
                 stops.push_back(eos_token_id);
             if (turn_end_token_id >= 0 && turn_end_token_id != eos_token_id)
                 stops.push_back(turn_end_token_id);
+            // A model turn that starts another turn has already answered; cut it
+            // there instead of letting the model simulate the next user turn.
+            if (turn_start_token_id >= 0
+                && turn_start_token_id != eos_token_id
+                && turn_start_token_id != turn_end_token_id)
+            {
+                stops.push_back(turn_start_token_id);
+            }
             if (stops.empty())
             {
-                // Standard Gemma-4 vocabulary: <eos> = 1, <turn|> = 106.
-                stops = {1, 106};
+                // Standard Gemma-4 vocabulary: <eos> = 1, <|turn> = 105,
+                // <turn|> = 106.
+                stops = {1, 105, 106};
             }
         }
         else
@@ -3013,6 +3197,7 @@ void Tokenizer::encode_impl(std::string_view text,
     const bool markless = family == Family::Qwen3 || family == Family::Ling;
     const bool qwen = family == Family::Qwen3 || family == Family::Qwen36 || family == Family::Qwen38 || markless;
     const bool gpt = family == Family::GptOss;
+    const bool nemotron = family == Family::NemotronH;
     const bool deepseek = family == Family::DeepSeekV4;
     std::string_view input;
     auto encode_range = [&](size_t start, size_t end) {
@@ -3136,7 +3321,7 @@ void Tokenizer::encode_impl(std::string_view text,
             size_t pos = start;
             if ((deepseek && stage == 0) || (!deepseek && (props[start] & UnicodeNumber) != 0))
             {
-                const size_t limit = std::min(end, start + (qwen ? 1 : 3));
+                const size_t limit = std::min(end, start + ((qwen || nemotron) ? 1 : 3));
                 while (pos < limit && (props[pos] & UnicodeNumber) != 0)
                     ++pos;
                 return pos;
@@ -3166,13 +3351,13 @@ void Tokenizer::encode_impl(std::string_view text,
             const bool prefix = points[start] != '\r' && points[start] != '\n' && (props[start] & prefix_mask) == 0;
             // These scans preserve the alternative order and greedy backtracking
             // of the fixed, validated tokenizer patterns without a regex engine.
-            for (size_t alternative = 0; alternative < (gpt ? 2 : 1); ++alternative)
+            for (size_t alternative = 0; alternative < ((gpt || nemotron) ? 2 : 1); ++alternative)
             {
                 for (size_t attempt = 0; attempt < (prefix ? 2 : 1); ++attempt)
                 {
                     const size_t begin = start + (prefix && attempt == 0 ? 1 : 0);
                     pos = begin;
-                    if (!gpt)
+                    if (!gpt && !nemotron)
                     {
                         while (pos < end && (props[pos] & (UnicodeLetter | (markless ? 0 : UnicodeMark))) != 0)
                             ++pos;
@@ -3216,7 +3401,7 @@ void Tokenizer::encode_impl(std::string_view text,
                     ++pos;
                 if (pos > begin)
                 {
-                    while (pos < end && (points[pos] == '\r' || points[pos] == '\n' || (gpt && points[pos] == '/')))
+                    while (pos < end && (points[pos] == '\r' || points[pos] == '\n' || ((gpt || nemotron) && points[pos] == '/')))
                         ++pos;
                     return pos;
                 }
@@ -3286,7 +3471,7 @@ void Tokenizer::encode_impl(std::string_view text,
         }
     };
 
-    if (!use_added || added_token_trie.size() <= 1)
+    if (!use_added || (added_token_trie.size() <= 1 && vision_count == 0))
     {
         encode_segment(text);
         return;
@@ -3300,6 +3485,38 @@ void Tokenizer::encode_impl(std::string_view text,
         uint32_t match_id = 0;
         for (size_t start = cursor; start < text.size(); ++start)
         {
+            if (vision_count != 0 && !vision_prefix.empty()
+                && text.size() - start >= vision_prefix.size() + 1 + vision_suffix.size()
+                && text.compare(start, vision_prefix.size(), vision_prefix) == 0)
+            {
+                size_t p = start + vision_prefix.size();
+                if (p < text.size() && text[p] >= '0' && text[p] <= '9')
+                {
+                    uint64_t val = 0;
+                    const size_t digits_start = p;
+                    bool leading_zero_invalid = false;
+                    while (p < text.size() && text[p] >= '0' && text[p] <= '9')
+                    {
+                        if (p > digits_start && text[digits_start] == '0')
+                        {
+                            leading_zero_invalid = true;
+                            break;
+                        }
+                        val = val * 10 + static_cast<uint64_t>(text[p] - '0');
+                        if (val >= vision_count)
+                            break;
+                        ++p;
+                    }
+                    if (!leading_zero_invalid && val < vision_count && p > digits_start
+                        && text.size() - p >= vision_suffix.size()
+                        && (vision_suffix.empty() || text.compare(p, vision_suffix.size(), vision_suffix) == 0))
+                    {
+                        match_start = start;
+                        match_end = p + vision_suffix.size();
+                        match_id = vision_start_id + static_cast<uint32_t>(val);
+                    }
+                }
+            }
             uint32_t node_index = 0;
             for (size_t position = start; position < text.size(); ++position)
             {
@@ -3313,9 +3530,13 @@ void Tokenizer::encode_impl(std::string_view text,
                 const AddedTokenNode& node = added_token_trie[node_index];
                 if (node.terminal)
                 {
-                    match_start = start;
-                    match_end = position + 1;
-                    match_id = node.token_id;
+                    const size_t cand_end = position + 1;
+                    if (match_start == std::string_view::npos || start < match_start || cand_end > match_end)
+                    {
+                        match_start = start;
+                        match_end = cand_end;
+                        match_id = node.token_id;
+                    }
                 }
             }
             if (match_start != std::string_view::npos)
@@ -3475,7 +3696,9 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json, bool
             prompt += role;
             prompt += '\n';
             prompt += content;
-            prompt += "<turn|>";
+            // Gemma4 templates terminate a turn with the turn-end token followed
+            // by a newline before the next <|turn>.
+            prompt += "<turn|>\n";
         };
         const auto role_name = [](const std::string& role) -> std::string {
             if (role == "assistant")
@@ -3496,11 +3719,13 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json, bool
                 system_content = message.content;
             }
         }
-        if (has_system || enable_thinking)
+        // Gemma4 opens a system turn only for an explicit system message or when
+        // thinking is enabled; the <|think|> token at its start selects the mode.
+        if (enable_thinking || has_system)
         {
             std::string content;
             if (enable_thinking)
-                content += "<|think|>";
+                content += "<|think|>\n";
             content += system_content;
             append_turn("system", content);
         }
@@ -3512,6 +3737,12 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json, bool
             append_turn(role, message.content);
         }
         prompt += "<|turn>model\n";
+        if (!enable_thinking && gemma4_empty_thought_channel)
+        {
+            // The larger Gemma4 variants pre-fill an empty thought channel so a
+            // disabled thinking mode does not leak a ghost thought block.
+            prompt += "<|channel>thought\n<channel|>";
+        }
         std::vector<int32_t> ids;
         encode_impl(prompt, true, scratch, ids);
         return ids;
@@ -3797,6 +4028,36 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json, bool
         return ids;
     }
 
+    if (family == Family::NemotronH)
+    {
+        if (messages.empty())
+            throw std::invalid_argument("No messages provided.");
+        std::string prompt = "<|im_start|>system\n";
+        size_t start_index = 0;
+        if (messages.front().role == "system" || messages.front().role == "developer")
+        {
+            prompt += messages.front().content;
+            start_index = 1;
+        }
+        prompt += "<|im_end|>\n";
+        for (size_t i = start_index; i < messages.size(); ++i)
+        {
+            const Message& message = messages[i];
+            if (message.role != "user" && message.role != "assistant" && message.role != "tool")
+                throw std::invalid_argument("Unexpected message role.");
+            prompt += "<|im_start|>";
+            prompt += message.role;
+            prompt += '\n';
+            prompt += message.content;
+            prompt += "<|im_end|>\n";
+        }
+        prompt += "<|im_start|>assistant\n";
+        prompt += enable_thinking ? "<think>\n" : "<think></think>";
+        std::vector<int32_t> ids;
+        encode_impl(prompt, true, scratch, ids);
+        return ids;
+    }
+
     if (messages.empty())
         throw std::invalid_argument("No messages provided.");
     // Qwen templates share the message framing, but Qwen3 preserves content
@@ -3969,7 +4230,14 @@ std::string Tokenizer::decode(int32_t id, std::string& pending, bool final) cons
 {
     if (index.empty())
         throw std::runtime_error("tokenizer is not loaded");
-    if (id >= 0 && static_cast<size_t>(id) < index.size())
+    if (vision_count != 0 && id >= static_cast<int32_t>(vision_start_id)
+        && static_cast<uint64_t>(id) - vision_start_id < vision_count)
+    {
+        pending += vision_prefix;
+        pending += std::to_string(static_cast<uint32_t>(id) - vision_start_id);
+        pending += vision_suffix;
+    }
+    else if (id >= 0 && static_cast<size_t>(id) < index.size())
     {
         const Entry& entry = index[static_cast<size_t>(id)];
         const bool skip_special = family == Family::Qwen3 || family == Family::Qwen36 || family == Family::Qwen38

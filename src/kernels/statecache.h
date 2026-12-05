@@ -15,7 +15,7 @@ namespace ncnn {
 namespace moe {
 
 class AttentionCache_vulkan;
-class GatedDeltaState_vulkan;
+class RecurrentState_vulkan;
 class LatentCache_vulkan;
 class QsaCache_vulkan;
 class PleState_vulkan;
@@ -58,15 +58,15 @@ struct LatentCacheUndo
     }
 };
 
-struct GatedDeltaSnapshot
+struct RecurrentSnapshot
 {
-    std::vector<float> gated_delta_convolution;
-    std::vector<float> gated_delta_recurrent;
+    std::vector<float> recurrent_convolution;
+    std::vector<float> recurrent_state;
 
     [[nodiscard]] uint64_t allocated_bytes() const noexcept
     {
-        return static_cast<uint64_t>(gated_delta_convolution.capacity()
-                                     + gated_delta_recurrent.capacity())
+        return static_cast<uint64_t>(recurrent_convolution.capacity()
+                                     + recurrent_state.capacity())
                * sizeof(float);
     }
 };
@@ -74,12 +74,12 @@ struct GatedDeltaSnapshot
 // Session transactions record reversible KV, DeltaNet, and latent state.
 struct LayerCacheTransaction
 {
-    GatedDeltaSnapshot initial;
-    std::vector<GatedDeltaSnapshot> rows;
+    RecurrentSnapshot initial;
+    std::vector<RecurrentSnapshot> rows;
     uint64_t initial_start_position = 0;
     uint64_t initial_token_count = 0;
     uint64_t initial_first_slot = 0;
-    uint64_t initial_gated_delta_token_count = 0;
+    uint64_t initial_recurrent_tokens = 0;
     size_t expected_rows = 0;
     size_t recorded_rows = 0;
     bool active = false;
@@ -90,8 +90,8 @@ struct LayerCacheTransaction
     {
         uint64_t bytes = initial.allocated_bytes()
                          + static_cast<uint64_t>(rows.capacity())
-                               * sizeof(GatedDeltaSnapshot);
-        for (const GatedDeltaSnapshot& row : rows)
+                               * sizeof(RecurrentSnapshot);
+        for (const RecurrentSnapshot& row : rows)
             bytes += row.allocated_bytes();
         bytes += static_cast<uint64_t>(latent_undo.capacity())
                  * sizeof(LatentCacheUndo);
@@ -120,12 +120,12 @@ struct LayerCache
     bool vulkan_attention_promotion_disabled = false;
     bool vulkan_attention_state_unknown = false;
 
-    // Gated DeltaNet state.
-    std::vector<float> gated_delta_convolution;
-    std::vector<float> gated_delta_conv_taps;
-    std::vector<float> gated_delta_recurrent;
-    std::shared_ptr<GatedDeltaState_vulkan> gated_delta_device_state;
-    uint64_t gated_delta_token_count = 0;
+    // Recurrent mixer state (Gated DeltaNet or Mamba2).
+    std::vector<float> recurrent_convolution;
+    std::vector<float> recurrent_conv_taps;
+    std::vector<float> recurrent_state;
+    std::shared_ptr<RecurrentState_vulkan> recurrent_device_state;
+    uint64_t recurrent_tokens = 0;
     uint64_t device_allocated_size = 0;
 
     // MLA compression and index state.
@@ -169,8 +169,8 @@ struct LayerCache
     [[nodiscard]] uint64_t allocated_bytes() const noexcept
     {
         return static_cast<uint64_t>(keys.capacity() + values.capacity()
-                                     + gated_delta_convolution.capacity() + gated_delta_conv_taps.capacity()
-                                     + gated_delta_recurrent.capacity()
+                                     + recurrent_convolution.capacity() + recurrent_conv_taps.capacity()
+                                     + recurrent_state.capacity()
                                      + latent_window.capacity() + latent_compressed.capacity() + latent_index_compressed.capacity()
                                      + compressor_pending_values.capacity() + compressor_pending_scores.capacity()
                                      + compressor_previous_values.capacity() + compressor_previous_scores.capacity()
@@ -202,12 +202,12 @@ struct LayerCache
             return (window_tokens * columns + latent_compressed.size() + latent_index_compressed.size()) * sizeof(float)
                    + auxiliary_size;
         }
-        if (!gated_delta_convolution.empty() || !gated_delta_recurrent.empty())
+        if (!recurrent_convolution.empty() || !recurrent_state.empty())
         {
-            return static_cast<uint64_t>(gated_delta_convolution.size() + gated_delta_recurrent.size()) * sizeof(float)
+            return static_cast<uint64_t>(recurrent_convolution.size() + recurrent_state.size()) * sizeof(float)
                    + auxiliary_size;
         }
-        if (gated_delta_device_state || qsa_device_state || ple_device_state)
+        if (recurrent_device_state || qsa_device_state || ple_device_state)
         {
             return device_allocated_size + auxiliary_size;
         }
@@ -219,10 +219,16 @@ struct LayerCache
 [[nodiscard]] Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
                                                          size_t expected_rows);
 
+// Resizes the recurrent mixer state to the planned geometry, resetting it when
+// the shape changes.
+void reset_recurrent_cache(LayerCache& cache,
+                           size_t convolution_elements,
+                           size_t state_elements);
+
 void record_standard_cache_transaction_rows(LayerCache& cache,
                                             size_t rows);
 
-void record_gated_delta_cache_transaction_row(LayerCache& cache);
+void record_recurrent_cache_row(LayerCache& cache);
 
 [[nodiscard]] Result<void> finish_state_cache_transaction(std::span<LayerCache> caches,
                                                           size_t committed_rows);

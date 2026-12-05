@@ -149,6 +149,7 @@ set(NCNN_MOE_SOURCES
     src/kernels/bfloat16.cpp
     src/kernels/float8.cpp
     src/kernels/gateddeltanet.cpp
+    src/kernels/mamba2.cpp
     src/kernels/gatedresidual.cpp
     src/kernels/hyperconnection.cpp
     src/kernels/latentattention.cpp
@@ -186,6 +187,7 @@ set(NCNN_MOE_SOURCES
     src/models/modeladapter_qwen4exp.cpp
     src/models/modeladapter_phimoe.cpp
     src/models/modeladapter_ling.cpp
+    src/models/modeladapter_nemotronh.cpp
     src/models/safetensors.cpp
     src/models/gguf.cpp
     src/models/ggufmodel.cpp
@@ -227,6 +229,7 @@ if(NCNN_MOE_SIZE_OPTIMIZE_COLD_PATHS AND NOT NCNN_MOE_OPT_LEVEL STREQUAL "O0")
         src/models/modeladapter_gemma4.cpp
         src/models/modeladapter_gptoss.cpp
         src/models/modeladapter_ling.cpp
+        src/models/modeladapter_nemotronh.cpp
         src/models/modeladapter_phimoe.cpp
         src/models/modeladapter_qwen3.cpp
         src/models/modeladapter_qwen3_5.cpp
@@ -607,6 +610,7 @@ if(TARGET ncnn)
             src/backends/vulkan/layer/attentiondecode_vulkan.cpp
             src/backends/vulkan/layer/latentattention_vulkan.cpp
             src/backends/vulkan/layer/gateddeltanet_vulkan.cpp
+            src/backends/vulkan/layer/mamba2_vulkan.cpp
             src/backends/vulkan/layer/qsaattention_vulkan.cpp
             src/backends/vulkan/layer/gatedresidual_vulkan.cpp
             src/backends/vulkan/layer/hyperconnection_vulkan.cpp
@@ -685,6 +689,9 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/gated_delta_rule_reg.comp
         src/kernels/vulkan/gated_delta_qk.comp
         src/kernels/vulkan/gated_delta_norm.comp
+        src/kernels/vulkan/mamba2_conv.comp
+        src/kernels/vulkan/mamba2_ssm.comp
+        src/kernels/vulkan/mamba2_group_norm.comp
         src/kernels/vulkan/residual_ple.comp
         src/kernels/vulkan/qsa_norm_rope.comp
         src/kernels/vulkan/qsa_cache_write.comp
@@ -788,6 +795,7 @@ if(NCNN_MOE_BUILD_TESTS)
         tests/test_int4.cpp
         tests/test_quant_archive.cpp
         tests/test_native_awq.cpp
+        tests/test_nemotronh.cpp
         tests/test_runtime_main.cpp
         tests/test_runtime_continuation.cpp
         tests/test_runtime_cpu_kernels.cpp
@@ -813,7 +821,7 @@ if(NCNN_MOE_BUILD_TESTS)
     foreach(NCNN_MOE_SUITE IN ITEMS
             cpu_kernels quant_cpu linear_vulkan storage_cache
             graph_adapter prefill_session continuation generation
-            deepseek qwen operators)
+            deepseek qwen operators nemotronh)
         ncnn_moe_add_suite_test(${NCNN_MOE_SUITE})
     endforeach()
     if(UNIX)
@@ -840,6 +848,13 @@ if(NCNN_MOE_BUILD_TESTS)
     target_link_libraries(ncnn_moe_public_api_test PRIVATE ncnn::moe)
     add_test(NAME ncnn_moe_public_api_test COMMAND ncnn_moe_public_api_test)
     set_tests_properties(ncnn_moe_public_api_test PROPERTIES TIMEOUT 60)
+
+    # Python CLI/TUI and NDJSON client checks; skipped without an interpreter.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME ncnn_moe_python_cli
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_worker_python.py)
+    endif()
 
     # Model-driven JSONL harness; run manually against a tokenizer package.
     add_executable(ncnn_moe_tokenizer_test tests/test_tokenizer.cpp)

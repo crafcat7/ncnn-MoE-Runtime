@@ -49,12 +49,15 @@ struct GgufTensorTransform
     std::vector<int64_t> generated_i64;
 };
 
-#define NCNN_MOE_SAFETENSOR_DEFER_MXFP4_BIT 0
+#define NCNN_MOE_SAFETENSOR_DEFER_MXFP4_BIT      0
+#define NCNN_MOE_SAFETENSOR_CONVERT_F32_BF16_BIT 1
 
 enum SafetensorLoadFlag : uint32_t
 {
     // Defers native MXFP4 and Qn_K expert ranges until cache admission.
-    SafetensorLoadDeferMxfp4Data = UINT32_C(1) << NCNN_MOE_SAFETENSOR_DEFER_MXFP4_BIT
+    SafetensorLoadDeferMxfp4Data = UINT32_C(1) << NCNN_MOE_SAFETENSOR_DEFER_MXFP4_BIT,
+    // Converts stored F32 floating weights to BFloat16 during loading.
+    SafetensorLoadConvertFloat32ToBFloat16 = UINT32_C(1) << NCNN_MOE_SAFETENSOR_CONVERT_F32_BF16_BIT
 };
 
 class SafetensorsArchive

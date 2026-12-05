@@ -1,0 +1,70 @@
+#version 450
+
+// Causal depthwise convolution for the Mamba2 mixer. One workgroup owns
+// `d_inner + 2 * n_groups * ssm_state_size` channels and replays the token
+// rows in order, updating the [channel][tap] history, adding the convolution
+// bias, and applying SiLU.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer in_proj_blob
+{
+    float in_proj[];
+};
+layout(binding = 1) readonly buffer conv_weight_blob
+{
+    float conv_weight[];
+};
+layout(binding = 2) readonly buffer conv_bias_blob
+{
+    float conv_bias[];
+};
+layout(binding = 3) buffer conv_state_blob
+{
+    float conv_state[];
+};
+layout(binding = 4) writeonly buffer act_xbc_blob
+{
+    float act_xbc[];
+};
+
+layout(push_constant) uniform parameter
+{
+    uint rows;
+    uint d_inner;
+    uint conv_dim;
+    uint in_proj_rows;
+    uint kernel_size;
+}
+p;
+
+float silu(float value)
+{
+    if (value >= 0.0)
+        return value / (1.0 + exp(-value));
+    const float exponential = exp(value);
+    return value * (exponential / (1.0 + exponential));
+}
+
+void main()
+{
+    const uint channel = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (channel >= p.conv_dim)
+        return;
+
+    const uint state_base = channel * p.kernel_size;
+    const float bias = conv_bias[channel];
+
+    for (uint token = 0u; token < p.rows; ++token)
+    {
+        for (uint tap = 0u; tap + 1u < p.kernel_size; ++tap)
+            conv_state[state_base + tap] = conv_state[state_base + tap + 1u];
+        conv_state[state_base + p.kernel_size - 1u] = in_proj[token * p.in_proj_rows + p.d_inner + channel];
+
+        float sum = bias;
+        for (uint tap = 0u; tap < p.kernel_size; ++tap)
+            sum += conv_state[state_base + tap] * conv_weight[state_base + tap];
+
+        act_xbc[token * p.conv_dim + channel] = silu(sum);
+    }
+}

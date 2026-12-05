@@ -71,6 +71,15 @@ static bool managed_expert_storage(const WeightMapping& weights, const std::stri
     // does not have a lossless gate/up pair representation for them.
     const TensorData* gate = find("gate");
     const TensorData* up = find("up");
+    if (!gate && up)
+    {
+        if (up->shape.size() != 2 || up->shape[1] != down->shape[0] || up->shape[0] != down->shape[1])
+            return false;
+        if (mapped_bfloat16_expert(*up) && mapped_bfloat16_expert(*down))
+            return true;
+        return up->dtype == DType::MxFp4 && down->dtype == DType::MxFp4
+               && deferred_quantized_expert(*up) && deferred_quantized_expert(*down);
+    }
     if (!gate || !up || gate->shape.size() != 2 || gate->shape != up->shape
         || gate->shape[1] != down->shape[0] || gate->shape[0] != down->shape[1]
         || !is_qnk_dtype(gate->dtype) || gate->dtype != up->dtype || !is_qnk_dtype(down->dtype)

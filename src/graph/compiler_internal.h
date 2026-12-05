@@ -11,11 +11,6 @@ namespace ncnn {
 namespace moe {
 
 // Shared tensor-binding helpers implemented in `compiler.cpp`.
-[[nodiscard]] Result<TensorHandle> require_tensor(const WeightStore& weights,
-                                                  const std::string& name,
-                                                  std::initializer_list<uint32_t> shape,
-                                                  DType dtype);
-
 [[nodiscard]] Result<void> assign_required_tensor(const WeightStore& weights,
                                                   const std::string& name,
                                                   std::initializer_list<uint32_t> shape,
@@ -56,6 +51,12 @@ namespace moe {
                                                          const MoeModelDescriptor& descriptor,
                                                          const AttentionDescriptor& attention,
                                                          AttentionBlockPlan& plan);
+
+[[nodiscard]] Result<void> compile_mamba2(const WeightStore& weights,
+                                          const std::string& layer_name,
+                                          const MoeModelDescriptor& descriptor,
+                                          const AttentionDescriptor& attention,
+                                          AttentionBlockPlan& plan);
 
 [[nodiscard]] Result<void> compile_standard_attention(const WeightStore& weights,
                                                       const std::string& layer_name,

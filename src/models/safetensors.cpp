@@ -1157,7 +1157,10 @@ Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint
         if (!status)
             return Error{ErrorCode::InvalidModel, status.error().message + ": " + name};
     }
-    else if (info->dtype == "F16" || (info->dtype == "F32" && (!quant_method.empty() || gguf_source)))
+    else if (info->dtype == "F16"
+             || (info->dtype == "F32"
+                 && (!quant_method.empty() || gguf_source
+                     || has_flag(flags, SafetensorLoadConvertFloat32ToBFloat16))))
     {
         const size_t element_size = info->dtype == "F16" ? sizeof(uint16_t) : sizeof(float);
         if (tensor.element_count() > std::numeric_limits<uint64_t>::max() / element_size
@@ -1165,14 +1168,26 @@ Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint
         {
             return Error{ErrorCode::InvalidModel, "invalid floating-point byte count: " + name};
         }
-        auto bytes = read_range(info->path, info->offset, info->size);
-        if (!bytes)
-            return bytes.error();
+        auto mapped = MappedFileRange::open(info->path, info->offset, info->size);
+        std::vector<uint8_t> owned_bytes;
+        const uint8_t* raw_ptr = nullptr;
+        if (mapped)
+        {
+            raw_ptr = mapped.value()->data();
+        }
+        else
+        {
+            auto bytes = read_range(info->path, info->offset, info->size);
+            if (!bytes)
+                return bytes.error();
+            owned_bytes = std::move(bytes).value();
+            raw_ptr = owned_bytes.data();
+        }
         tensor.dtype = DType::BFloat16;
         tensor.bfloat16_data.resize(static_cast<size_t>(tensor.element_count()));
         for (size_t index = 0; index < tensor.bfloat16_data.size(); ++index)
         {
-            const float value = read_safetensor_float(bytes.value().data(), index, info->dtype);
+            const float value = read_safetensor_float(raw_ptr, index, info->dtype);
             if (!std::isfinite(value))
                 return Error{ErrorCode::InvalidModel, "non-finite floating-point tensor: " + name};
             const uint16_t rounded = float_to_bfloat16(value);

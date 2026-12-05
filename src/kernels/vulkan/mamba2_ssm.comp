@@ -1,0 +1,109 @@
+#version 450
+
+// Mamba2 selective scan. Each invocation owns one (head, channel) state row
+// of `ssm_state_size` elements, replays the token rows in order, and writes
+// the gated output (SiLU applied to the z projection) for the following norm.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer in_proj_blob
+{
+    float in_proj[];
+};
+layout(binding = 1) readonly buffer act_xbc_blob
+{
+    float act_xbc[];
+};
+layout(binding = 2) readonly buffer a_log_blob
+{
+    float a_log[];
+};
+layout(binding = 3) readonly buffer d_param_blob
+{
+    float d_param[];
+};
+layout(binding = 4) readonly buffer dt_bias_blob
+{
+    float dt_bias[];
+};
+layout(binding = 5) buffer ssm_state_blob
+{
+    float ssm_state[];
+};
+layout(binding = 6) writeonly buffer y_gated_blob
+{
+    float y_gated[];
+};
+
+layout(push_constant) uniform parameter
+{
+    uint rows;
+    uint num_heads;
+    uint head_dim;
+    uint n_groups;
+    uint ssm_state_size;
+    uint d_inner;
+    uint conv_dim;
+    uint in_proj_rows;
+    float dt_min;
+    float dt_max;
+}
+p;
+
+float silu(float value)
+{
+    if (value >= 0.0)
+        return value / (1.0 + exp(-value));
+    const float exponential = exp(value);
+    return value * (exponential / (1.0 + exponential));
+}
+
+float softplus(float value)
+{
+    if (value > 20.0)
+        return value;
+    if (value < -20.0)
+        return exp(value);
+    return log(1.0 + exp(value));
+}
+
+void main()
+{
+    const uint idx = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (idx >= p.d_inner)
+        return;
+
+    const uint head = idx / p.head_dim;
+    const uint heads_per_group = p.num_heads / p.n_groups;
+    const uint group = head / heads_per_group;
+    const uint bc_dim = p.n_groups * p.ssm_state_size;
+    const uint b_offset = p.d_inner + group * p.ssm_state_size;
+    const uint c_offset = p.d_inner + bc_dim + group * p.ssm_state_size;
+    const uint state_base = idx * p.ssm_state_size;
+
+    const float a = -exp(a_log[head]);
+    const float d_skip = d_param[head];
+    const float bias_dt = dt_bias[head];
+
+    for (uint token = 0u; token < p.rows; ++token)
+    {
+        const uint in_base = token * p.in_proj_rows;
+        const uint conv_base = token * p.conv_dim;
+        const float dt_raw = in_proj[in_base + p.d_inner + p.conv_dim + head] + bias_dt;
+        const float dt = clamp(softplus(dt_raw), p.dt_min, p.dt_max);
+        const float decay = exp(dt * a);
+        const float x_val = act_xbc[conv_base + idx];
+        const float xp_dt = x_val * dt;
+
+        float acc = 0.0;
+        for (uint n = 0u; n < p.ssm_state_size; ++n)
+        {
+            const float updated = ssm_state[state_base + n] * decay + xp_dt * act_xbc[conv_base + b_offset + n];
+            ssm_state[state_base + n] = updated;
+            acc += updated * act_xbc[conv_base + c_offset + n];
+        }
+
+        const float y = acc + d_skip * x_val;
+        y_gated[token * p.d_inner + idx] = y * silu(in_proj[in_base + idx]);
+    }
+}

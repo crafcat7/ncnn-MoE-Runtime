@@ -3,6 +3,7 @@
 #include "kernels/attention.h"
 #include "kernels/activationbuffer.h"
 #include "kernels/gateddeltanet.h"
+#include "kernels/mamba2.h"
 #include "kernels/gatedresidual.h"
 #include "kernels/hyperconnection.h"
 #include "kernels/latentattention.h"
@@ -65,7 +66,7 @@ void record_vulkan_delta(SessionStatistics& stats,
     stats.vulkan_kv_ring_appends += after.kv_ring_appends - before.kv_ring_appends;
     stats.vulkan_kv_ring_resizes += after.kv_ring_resizes - before.kv_ring_resizes;
     stats.vulkan_kv_ring_wrapped_views += after.kv_ring_wrapped_views - before.kv_ring_wrapped_views;
-    stats.vulkan_gated_delta_submissions += after.gated_delta_submissions - before.gated_delta_submissions;
+    stats.vulkan_recurrent_submissions += after.recurrent_submissions - before.recurrent_submissions;
 }
 
 struct ScopedResidentContinuation
@@ -1117,6 +1118,33 @@ Result<void> forward_model(const CompiledModel& model,
                 hidden.swap(state.gated_delta_scratch.output);
             }
         }
+        else if (layer.attention.kind == AttentionKind::Mamba2)
+        {
+            auto mamba2 = forward_mamba2(weights,
+                                         model.operators,
+                                         layer.attention,
+                                         backend,
+                                         state.layers[layer.layer_id],
+                                         state.mamba2_scratch,
+                                         *attn_input,
+                                         state.mamba2_scratch.output,
+                                         model.opt.optimization_flags);
+            if (!mamba2)
+                return mamba2.error();
+            if (model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
+            {
+                auto connected = gr_post(state.mamba2_scratch.output, hidden,
+                                         attn_mix,
+                                         model.descriptor.hyper_connection_multiplier,
+                                         hidden);
+                if (!connected)
+                    return connected.error();
+            }
+            else
+            {
+                hidden.swap(state.mamba2_scratch.output);
+            }
+        }
         else if (layer.attention.kind == AttentionKind::MultiHeadLatent)
         {
             const auto& fused = model.operators.at_weight(layer.attention.query_a_weight).latent_layer;
@@ -2081,6 +2109,25 @@ Result<void> forward_decode_batch(const CompiledModel& model,
             {
                 SessionState& state = *entries[session_index].state;
                 state.hidden.swap(state.gated_delta_scratch.output);
+            }
+        }
+        else if (layer.attention.kind == AttentionKind::Mamba2)
+        {
+            for (size_t row = 0; row < session_count; ++row)
+            {
+                SessionState& state = *entries[row].state;
+                auto mamba2 = forward_mamba2(model.weights,
+                                             model.operators,
+                                             layer.attention,
+                                             node->backend,
+                                             state.layers[layer.layer_id],
+                                             state.mamba2_scratch,
+                                             state.hidden,
+                                             state.mamba2_scratch.output,
+                                             model.opt.optimization_flags);
+                if (!mamba2)
+                    return mamba2.error();
+                state.hidden.swap(state.mamba2_scratch.output);
             }
         }
         else if (layer.attention.kind == AttentionKind::MultiHeadLatent)

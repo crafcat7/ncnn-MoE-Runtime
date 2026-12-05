@@ -423,6 +423,107 @@ Result<void> compile_gated_delta_attention(const WeightStore& weights,
                               plan.output_weight);
 }
 
+static Result<void> assign_float_parameter(const WeightStore& weights,
+                                           const std::string& name,
+                                           std::initializer_list<uint32_t> shape,
+                                           DType preferred_dtype,
+                                           TensorHandle& destination)
+{
+    const TensorHandle handle = weights.find_handle(name);
+    if (handle != invalid_tensor_handle)
+    {
+        const DType stored_dtype = weights.at(handle).dtype;
+        if (stored_dtype == DType::Float32 || stored_dtype == DType::BFloat16)
+            preferred_dtype = stored_dtype;
+    }
+    return assign_required_tensor(weights, name, shape, preferred_dtype, destination);
+}
+
+Result<void> compile_mamba2(const WeightStore& weights,
+                            const std::string& layer_name,
+                            const MoeModelDescriptor& descriptor,
+                            const AttentionDescriptor& attention,
+                            AttentionBlockPlan& plan)
+{
+    const Mamba2PlanSize mamba_size = mamba2_plan_size(attention.head_count,
+                                                       attention.kv_head_count,
+                                                       attention.head_dimension,
+                                                       attention.value_head_dimension);
+    plan.kind = AttentionKind::Mamba2;
+    plan.head_count = attention.head_count;
+    plan.kv_head_count = attention.kv_head_count;
+    plan.head_dimension = attention.head_dimension;
+    plan.value_head_dimension = attention.value_head_dimension;
+    plan.convolution_kernel_size = attention.convolution_kernel_size;
+    plan.mamba_dt_min = attention.dt_min;
+    plan.mamba_dt_max = attention.dt_max;
+
+    Result<void> status = assign_required_tensor(weights,
+                                                 layer_name + "pre_attention_norm.weight",
+                                                 {descriptor.hidden_size},
+                                                 descriptor.activation_dtype,
+                                                 plan.pre_attention_norm_weight);
+    if (!status)
+        return status.error();
+    status = bind_linear_tensor(weights,
+                                layer_name + "attention.mamba.in_proj.weight",
+                                {mamba_size.in_proj_rows, descriptor.hidden_size},
+                                attention.projection_weight_dtype,
+                                plan.mamba_in_proj_weight);
+    if (!status)
+        return status.error();
+    status = assign_float_parameter(weights,
+                                    layer_name + "attention.mamba.conv.weight",
+                                    {mamba_size.conv, attention.convolution_kernel_size},
+                                    descriptor.activation_dtype,
+                                    plan.mamba_conv_weight);
+    if (!status)
+        return status.error();
+    if (weights.find_handle(layer_name + "attention.mamba.conv.bias") != invalid_tensor_handle)
+    {
+        status = assign_float_parameter(weights,
+                                        layer_name + "attention.mamba.conv.bias",
+                                        {mamba_size.conv},
+                                        descriptor.activation_dtype,
+                                        plan.mamba_conv_bias);
+        if (!status)
+            return status.error();
+    }
+    status = assign_float_parameter(weights,
+                                    layer_name + "attention.mamba.a_log",
+                                    {attention.head_count},
+                                    DType::Float32,
+                                    plan.mamba_a_log);
+    if (!status)
+        return status.error();
+    status = assign_float_parameter(weights,
+                                    layer_name + "attention.mamba.d",
+                                    {attention.head_count},
+                                    DType::Float32,
+                                    plan.mamba_d);
+    if (!status)
+        return status.error();
+    status = assign_float_parameter(weights,
+                                    layer_name + "attention.mamba.dt_bias",
+                                    {attention.head_count},
+                                    DType::Float32,
+                                    plan.mamba_dt_bias);
+    if (!status)
+        return status.error();
+    status = assign_float_parameter(weights,
+                                    layer_name + "attention.mamba.norm.weight",
+                                    {mamba_size.inner},
+                                    descriptor.activation_dtype,
+                                    plan.mamba_norm_weight);
+    if (!status)
+        return status.error();
+    return bind_linear_tensor(weights,
+                              layer_name + "attention.output.weight",
+                              {descriptor.hidden_size, mamba_size.inner},
+                              attention.projection_weight_dtype,
+                              plan.output_weight);
+}
+
 Result<void> compile_standard_attention(const WeightStore& weights, const std::string& layer_name,
                                         const MoeModelDescriptor& descriptor, const LayerDescriptor& layer,
                                         AttentionBlockPlan& plan)
@@ -448,6 +549,8 @@ Result<void> compile_standard_attention(const WeightStore& weights, const std::s
         plan.flags |= AttentionBlockQueryKeyNorm;
     if (has_flag(attention.flags, AttentionDescriptorOutputGate))
         plan.flags |= AttentionBlockOutputGate;
+    if (has_flag(attention.flags, AttentionDescriptorNoRope))
+        plan.flags |= AttentionBlockNoRope;
     if (has_flag(attention.flags, AttentionDescriptorQsa))
     {
         plan.flags |= AttentionBlockQsa;

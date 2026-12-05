@@ -127,7 +127,8 @@ struct SessionStatistics
     uint64_t vulkan_kv_ring_appends = 0;
     uint64_t vulkan_kv_ring_resizes = 0;
     uint64_t vulkan_kv_ring_wrapped_views = 0;
-    uint64_t vulkan_gated_delta_submissions = 0;
+    // Device submissions of a recurrent mixer (Gated DeltaNet or Mamba2).
+    uint64_t vulkan_recurrent_submissions = 0;
     uint64_t speculative_proposals = 0;
     uint64_t speculative_draft_tokens = 0;
     uint64_t speculative_accepted_tokens = 0;
@@ -171,7 +172,8 @@ struct RuntimeMetricCounters
     uint64_t vulkan_attention_device_rope_fusions = 0;
     uint64_t vulkan_attention_qkv_ring_fusions = 0;
     uint64_t vulkan_attention_cpu_fallbacks = 0;
-    uint64_t vulkan_gated_delta_submissions = 0;
+    // Device submissions of a recurrent mixer (Gated DeltaNet or Mamba2).
+    uint64_t vulkan_recurrent_submissions = 0;
     uint64_t kv_cache_logical_size = 0;
     uint64_t kv_cache_allocated_size = 0;
 };

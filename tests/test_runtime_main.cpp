@@ -125,6 +125,10 @@ static const TestCase k_test_cases[] = {
     {"operators", "int4", test_int4},
     {"operators", "quant_archive", test_quant_archive},
     {"operators", "native_awq", test_native_awq},
+
+    {"nemotronh", "mamba2_prefill_decode_and_reference", test_mamba2_prefill_decode_and_reference},
+    {"nemotronh", "hybrid_compile_and_execute", test_nemotronh_hybrid_compile_and_execute},
+    {"nemotronh", "tokenizer_and_vision_tokens", test_nemotronh_tokenizer_and_vision_tokens},
 };
 
 static bool matches_case_filter(const TestCase& tc, std::string_view filter) noexcept

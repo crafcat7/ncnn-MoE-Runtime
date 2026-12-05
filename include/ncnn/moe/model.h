@@ -15,6 +15,18 @@ namespace moe {
 
 struct CompiledModel;
 
+// Virtual visual-token range exposed by a multimodal tokenizer.
+struct VisionTokens
+{
+    uint32_t start = 0;
+    uint32_t count = 0;
+
+    [[nodiscard]] bool enabled() const noexcept
+    {
+        return count != 0;
+    }
+};
+
 class Model
 {
 public:
@@ -28,11 +40,16 @@ public:
     // Tokenizer assets are loaded once with the model. An empty stop list
     // means native text handling is unavailable; token-ID execution still works.
     [[nodiscard]] Result<std::vector<int32_t>> encode(std::string_view messages, bool enable_thinking = true) const;
+    // Encode plain text with the model tokenizer, without chat framing.
+    [[nodiscard]] Result<std::vector<int32_t>> encode_text(std::string_view text) const;
     // Each text stream owns its pending UTF-8 bytes. Pass -1 and final=true
     // to flush an incomplete final character without appending another token.
     [[nodiscard]] Result<std::string> decode(int32_t token_id, std::string& pending, bool final = false) const;
     [[nodiscard]] const std::vector<int32_t>& stop_tokens() const noexcept;
     [[nodiscard]] bool plain_chat() const noexcept;
+    // Virtual visual tokens; count is zero when the model has no vision
+    // vocabulary.
+    [[nodiscard]] VisionTokens vision_tokens() const noexcept;
 
 private:
     explicit Model(std::shared_ptr<const CompiledModel> _compiled);

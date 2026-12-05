@@ -8,6 +8,7 @@
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
 #include "backends/vulkan/layer/latentattention_vulkan.h"
 #include "backends/vulkan/layer/layernorm_vulkan.h"
+#include "backends/vulkan/layer/mamba2_vulkan.h"
 #include "backends/vulkan/layer/qsaattention_vulkan.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/layer/router_vulkan.h"
@@ -147,6 +148,7 @@ public:
     ncnn::Option option;
     std::shared_ptr<Attention_vulkan> attention;
     std::shared_ptr<GatedDeltaNet_vulkan> delta;
+    std::shared_ptr<Mamba2_vulkan> mamba2;
     std::shared_ptr<LatentAttention_vulkan> mla;
     std::shared_ptr<QsaAttention_vulkan> qsa;
     std::shared_ptr<RmsNorm_vulkan> attention_norm;
@@ -258,6 +260,11 @@ bool GpuSegment_vulkan::supports(const CompiledModel& model, const CompiledLayer
         const auto& operation = model.operators.at(layer.attention.gated_delta_vulkan_operator).gated_delta;
         return operation && activation_variant(operation->option()) == 0;
     }
+    if (layer.attention.kind == AttentionKind::Mamba2)
+    {
+        const auto& operation = model.operators.at(layer.attention.mamba_vulkan_operator).mamba2;
+        return operation && activation_variant(operation->option()) == 0;
+    }
     if (layer.attention.kind == AttentionKind::MultiHeadLatent)
     {
         if (!has_flag(layer.attention.flags, AttentionBlockLatentValue)) return false;
@@ -302,6 +309,19 @@ std::shared_ptr<GpuSegment_vulkan> GpuSegment_vulkan::create(const CompiledModel
         impl.context = impl.delta->context();
         impl.option = impl.delta->option();
         if (!impl.delta->has_input_rms_norm() && attention.pre_attention_norm_weight != invalid_tensor_handle)
+        {
+            impl.attention_norm = RmsNorm_vulkan::create(model.weights.at(attention.pre_attention_norm_weight),
+                                                         attention.norm_epsilon, attention.norm_weight_offset,
+                                                         impl.context, impl.option);
+            if (!impl.attention_norm) return {};
+        }
+    }
+    else if (attention.kind == AttentionKind::Mamba2)
+    {
+        impl.mamba2 = model.operators.at(attention.mamba_vulkan_operator).mamba2;
+        impl.context = impl.mamba2->context();
+        impl.option = impl.mamba2->option();
+        if (!impl.mamba2->has_input_rms_norm() && attention.pre_attention_norm_weight != invalid_tensor_handle)
         {
             impl.attention_norm = RmsNorm_vulkan::create(model.weights.at(attention.pre_attention_norm_weight),
                                                          attention.norm_epsilon, attention.norm_weight_offset,
@@ -543,7 +563,7 @@ public:
     std::vector<ncnn::VkMat> storage;
     std::vector<std::unique_ptr<AttentionWork_vulkan>> attention_work;
     size_t attention_work_used = 0;
-    std::vector<std::unique_ptr<GatedDeltaWork_vulkan>> delta_work;
+    std::vector<std::unique_ptr<RecurrentWork_vulkan>> recurrent_work;
     std::vector<std::unique_ptr<LatentValueWork_vulkan>> mla_work;
     std::vector<std::unique_ptr<QsaAttentionWork_vulkan>> qsa_work;
     RouterWorkspace_vulkan router_work;
@@ -570,7 +590,7 @@ public:
         for (auto& work : active_attention_work()) work->retire();
         attention_work_used = 0;
         // These tickets do not yet expose a reusable-state API.
-        delta_work.clear();
+        recurrent_work.clear();
         mla_work.clear();
         qsa_work.clear();
         storage.clear();
@@ -683,10 +703,17 @@ public:
             }
             else if (d->delta)
             {
-                delta_work.push_back(std::make_unique<GatedDeltaWork_vulkan>());
-                if (positions[first] != caches[first]->gated_delta_token_count
-                    || !d->delta->record_forward(source, *caches[first], count, attn_output, command, *delta_work.back(), d->delta->has_input_rms_norm()))
+                recurrent_work.push_back(std::make_unique<RecurrentWork_vulkan>());
+                if (positions[first] != caches[first]->recurrent_tokens
+                    || !d->delta->record_forward(source, *caches[first], count, attn_output, command, *recurrent_work.back(), d->delta->has_input_rms_norm()))
                     return fail("GatedDeltaNet device recording failed");
+            }
+            else if (d->mamba2)
+            {
+                recurrent_work.push_back(std::make_unique<RecurrentWork_vulkan>());
+                if (positions[first] != caches[first]->recurrent_tokens
+                    || !d->mamba2->record_forward(source, *caches[first], count, attn_output, command, *recurrent_work.back(), d->mamba2->has_input_rms_norm()))
+                    return fail("Mamba2 device recording failed");
             }
             else if (d->mla)
             {
@@ -1072,7 +1099,7 @@ void GpuSegmentContinuation_vulkan::abort() noexcept
     if (d->attempted)
     {
         for (auto& work : d->active_attention_work()) work->mark_submit_failed();
-        for (auto& work : d->delta_work) work->mark_submit_failed();
+        for (auto& work : d->recurrent_work) work->mark_submit_failed();
         for (auto& work : d->mla_work) work->abort();
         // QSA can append into a shared allocation before metadata publication.
         // A submitted, discarded transaction cannot leave it reusable as old KV.
@@ -1188,7 +1215,7 @@ bool GpuSegmentContinuation_vulkan::publish(ExpertDispatchPlan& routes, GpuSegme
     {
         if (!work->commit()) return fail("Standard Attention cache publication failed");
     }
-    for (auto& work : d->delta_work)
+    for (auto& work : d->recurrent_work)
     {
         if (!work->commit()) return fail("GatedDeltaNet state publication failed");
     }
@@ -1378,7 +1405,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
                 for (auto& pending : work)
                 {
                     for (auto& attention : pending->active_attention_work()) attention->mark_submit_failed();
-                    for (auto& delta : pending->delta_work) delta->mark_submit_failed();
+                    for (auto& delta : pending->recurrent_work) delta->mark_submit_failed();
                     for (auto& mla : pending->mla_work) mla->abort();
                 }
             }
@@ -1543,7 +1570,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             {
                 if (!attention->commit()) return fail("resident graph Attention cache publication failed");
             }
-            for (auto& delta : pending->delta_work)
+            for (auto& delta : pending->recurrent_work)
             {
                 if (!delta->commit()) return fail("resident graph GatedDeltaNet publication failed");
             }

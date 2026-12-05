@@ -1,7 +1,10 @@
+#include "test_runtime_support.h"
+
 #include "engine/executor.h"
 #include "engine/expert.h"
 #include "engine/sessionstate.h"
 #include "graph/compiler.h"
+#include "kernels/ops_internal.h"
 #include "models/tensornames.h"
 #include "ncnn/moe/session.h"
 
@@ -274,6 +277,11 @@ static void test_native_expert_layouts()
             }
         }
     }
+
+    // Analytic ungated UpDown epilogue: relu(x)^2, independent of the gated
+    // expert layouts exercised above.
+    dense_near(expert_activation(2.0f, ExpertActivation::Relu2, 0.0f, g_test_optimization_flags), 4.0f);
+    dense_near(expert_activation(-3.0f, ExpertActivation::Relu2, 0.0f, g_test_optimization_flags), 0.0f);
 }
 
 static void test_gated_activation_projection_contract()

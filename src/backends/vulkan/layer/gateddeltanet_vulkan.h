@@ -18,6 +18,8 @@ namespace moe {
 
 class ActivationBuffer;
 class Bfloat16Linear_vulkan;
+class RecurrentWork_vulkan;
+class Mamba2_vulkan;
 class QnkLinear_vulkan;
 class VulkanContext;
 struct LayerCache;
@@ -37,18 +39,18 @@ enum class GatedDeltaBatchResult_vulkan
     Failed
 };
 
-class GatedDeltaState_vulkan
+class RecurrentState_vulkan
 {
 public:
-    [[nodiscard]] static std::shared_ptr<GatedDeltaState_vulkan> create(const std::shared_ptr<VulkanContext>& context,
-                                                                        uint32_t convolution_size,
-                                                                        uint32_t kernel_size,
-                                                                        uint32_t head_count,
-                                                                        uint32_t head_dimension,
-                                                                        uint32_t value_head_dimension,
-                                                                        const ncnn::Option& opt);
+    [[nodiscard]] static std::shared_ptr<RecurrentState_vulkan> create(const std::shared_ptr<VulkanContext>& context,
+                                                                       uint32_t convolution_size,
+                                                                       uint32_t kernel_size,
+                                                                       uint32_t head_count,
+                                                                       uint32_t head_dimension,
+                                                                       uint32_t value_head_dimension,
+                                                                       const ncnn::Option& opt);
 
-    ~GatedDeltaState_vulkan();
+    ~RecurrentState_vulkan();
 
     [[nodiscard]] bool begin_transaction(size_t expected_rows) noexcept;
     [[nodiscard]] bool prepare_transaction_finish(size_t committed_rows,
@@ -62,19 +64,40 @@ public:
 
 private:
     friend class GatedDeltaNet_vulkan;
-    friend class GatedDeltaWork_vulkan;
+    friend class RecurrentWork_vulkan;
+    friend class Mamba2_vulkan;
     class Implementation;
-    GatedDeltaState_vulkan();
+    RecurrentState_vulkan();
     std::unique_ptr<Implementation> d;
+
+#if NCNN_MOE_WITH_VULKAN
+    [[nodiscard]] static bool prepare_recording(const std::shared_ptr<VulkanContext>& context,
+                                                const ncnn::Option& opt,
+                                                LayerCache& cache,
+                                                uint32_t convolution_size,
+                                                uint32_t kernel_size,
+                                                uint32_t head_count,
+                                                uint32_t head_dimension,
+                                                uint32_t value_head_dimension,
+                                                size_t token_count,
+                                                ncnn::VkCompute& cmd,
+                                                RecurrentWork_vulkan& work,
+                                                ncnn::VkMat& convolution_mat,
+                                                ncnn::VkMat& recurrent_mat);
+    [[nodiscard]] static bool finish_recording(ncnn::VkCompute& cmd,
+                                               RecurrentWork_vulkan& work,
+                                               uint32_t dispatches,
+                                               std::vector<ncnn::VkMat> retained);
+#endif
 };
 
-class GatedDeltaWork_vulkan
+class RecurrentWork_vulkan
 {
 public:
-    GatedDeltaWork_vulkan();
-    ~GatedDeltaWork_vulkan();
-    GatedDeltaWork_vulkan(const GatedDeltaWork_vulkan&) = delete;
-    GatedDeltaWork_vulkan& operator=(const GatedDeltaWork_vulkan&) = delete;
+    RecurrentWork_vulkan();
+    ~RecurrentWork_vulkan();
+    RecurrentWork_vulkan(const RecurrentWork_vulkan&) = delete;
+    RecurrentWork_vulkan& operator=(const RecurrentWork_vulkan&) = delete;
     // Publish recurrent state and logical token counts only after a successful wait.
     [[nodiscard]] bool commit() noexcept;
     // A failed submit/wait may have partially changed authoritative device state.
@@ -82,9 +105,35 @@ public:
 
 private:
     friend class GatedDeltaNet_vulkan;
+    friend class RecurrentState_vulkan;
     class Implementation;
     std::unique_ptr<Implementation> d;
 };
+
+// Layer entry point shared by the recurrent mixers; it records the forward pass
+// but must not submit the command buffer.
+using RecurrentRecord_vulkan = bool (*)(const void* layer,
+                                        const ncnn::VkMat& input,
+                                        LayerCache& cache,
+                                        size_t token_count,
+                                        ncnn::VkMat& projected,
+                                        ncnn::VkCompute& command,
+                                        RecurrentWork_vulkan& work,
+                                        bool apply_input_rms_norm);
+
+#if NCNN_MOE_WITH_VULKAN
+// Uploads the layer input, records `record`, downloads the projection and
+// publishes the recurrent state transaction on success.
+[[nodiscard]] bool forward_recurrent(const std::shared_ptr<VulkanContext>& context,
+                                     const ncnn::Option& opt,
+                                     const ActivationBuffer& input,
+                                     LayerCache& cache,
+                                     ActivationBuffer& projected,
+                                     uint32_t output_columns,
+                                     bool apply_input_rms_norm,
+                                     RecurrentRecord_vulkan record,
+                                     const void* layer);
+#endif
 
 class GatedDeltaNet_vulkan
 {
@@ -147,7 +196,7 @@ public:
     // Discarding an unsubmitted recording leaves logical cache metadata unchanged.
     [[nodiscard]] bool record_forward(const ncnn::VkMat& input, LayerCache& cache,
                                       size_t token_count, ncnn::VkMat& projected,
-                                      ncnn::VkCompute& command, GatedDeltaWork_vulkan& work,
+                                      ncnn::VkCompute& command, RecurrentWork_vulkan& work,
                                       bool apply_input_rms_norm = false) const;
     [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
     [[nodiscard]] const ncnn::Option& option() const noexcept;

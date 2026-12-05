@@ -12,6 +12,7 @@
 #include "models/modeladapter_qwen4exp.h"
 #include "models/modeladapter_phimoe.h"
 #include "models/modeladapter_ling.h"
+#include "models/modeladapter_nemotronh.h"
 #include "models/tokenizer.h"
 #include "kernels/mxfp4.h"
 #include "kernels/float8.h"
@@ -75,6 +76,24 @@ Result<std::vector<int32_t>> Model::encode(std::string_view messages, bool enabl
     }
 }
 
+Result<std::vector<int32_t>> Model::encode_text(std::string_view text) const
+{
+    if (!compiled->tokenizer)
+        return Error{ErrorCode::UnsupportedModel, "native text requires supported tokenizer assets in the model directory"};
+    try
+    {
+        return compiled->tokenizer->encode(text);
+    }
+    catch (const std::invalid_argument& error)
+    {
+        return Error{ErrorCode::InvalidArgument, error.what()};
+    }
+    catch (const std::exception& error)
+    {
+        return Error{ErrorCode::InternalError, error.what()};
+    }
+}
+
 Result<std::string> Model::decode(int32_t token_id, std::string& pending, bool final) const
 {
     if (!compiled->tokenizer)
@@ -101,6 +120,13 @@ const std::vector<int32_t>& Model::stop_tokens() const noexcept
 bool Model::plain_chat() const noexcept
 {
     return compiled->tokenizer && compiled->tokenizer->plain_chat();
+}
+
+VisionTokens Model::vision_tokens() const noexcept
+{
+    if (!compiled->tokenizer)
+        return {};
+    return {compiled->tokenizer->vision_start_token(), compiled->tokenizer->vision_token_count()};
 }
 
 const CompiledModel& model_compiled(const Model& model) noexcept
@@ -156,6 +182,7 @@ Runtime::Runtime()
     register_adapter(std::make_shared<Qwen4ExpModelAdapter>());
     register_adapter(std::make_shared<PhiMoeModelAdapter>());
     register_adapter(std::make_shared<LingModelAdapter>());
+    register_adapter(std::make_shared<NemotronHModelAdapter>());
 }
 
 void Runtime::register_adapter(std::shared_ptr<ModelAdapter> adapter)

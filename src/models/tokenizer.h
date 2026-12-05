@@ -36,6 +36,14 @@ public:
     {
         return plain;
     }
+    uint32_t vision_start_token() const noexcept
+    {
+        return vision_start_id;
+    }
+    uint32_t vision_token_count() const noexcept
+    {
+        return vision_count;
+    }
 
 private:
     struct EncodeScratch;
@@ -77,7 +85,8 @@ private:
         Qwen38,
         Phi,
         Gemma4,
-        Ling
+        Ling,
+        NemotronH
     };
 
     bool load_impl(const std::string& model_directory, size_t vocabulary_size);
@@ -107,6 +116,13 @@ private:
     bool ignore_merges = false;
     bool merge_leading_system_messages = false;
     bool plain = false;
+    // Gemma4 12B/26B/31B open the model turn with an empty thought channel when
+    // thinking is disabled; E2B/E4B do not.
+    bool gemma4_empty_thought_channel = false;
+    std::string vision_prefix;
+    std::string vision_suffix;
+    uint32_t vision_start_id = 0;
+    uint32_t vision_count = 0;
 };
 
 } // namespace moe

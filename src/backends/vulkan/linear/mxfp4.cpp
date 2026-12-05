@@ -340,7 +340,9 @@ uint32_t Mxfp4Linear_vulkan::output_columns() const noexcept
 bool Mxfp4Expert_vulkan::init_pipelines(Implementation& impl, uint64_t optimization_flags, bool hold_lock)
 {
     auto& gate = *impl.gate_up->d;
-    const bool row_tile = has_flag(optimization_flags, OptimizationVulkanMxfp4RowTile);
+    // UpDown experts are ungated, so the row-tiled gated shader does not apply.
+    const bool row_tile = impl.activation != ExpertActivation::Relu2
+                          && has_flag(optimization_flags, OptimizationVulkanMxfp4RowTile);
     const int gate_len = static_cast<int>(sizeof(mxfp4_gate_up_shader) - 1);
     const int tile_len = static_cast<int>(sizeof(mxfp4_row_tile_shader) - 1);
 
@@ -352,7 +354,7 @@ bool Mxfp4Expert_vulkan::init_pipelines(Implementation& impl, uint64_t optimizat
         || (row_tile && !create_mxfp4_pipeline(gate.vulkan_context, gate.option, mxfp4_row_tile_shader, tile_len, impl.row_tile_pipeline)))
         return false;
 
-    const uint32_t intermediate_columns = gate.output_columns / 2;
+    const uint32_t intermediate_columns = impl.down->d->input_columns;
     if (!valid_dispatch_columns(impl.gate_up_pipeline.get(), intermediate_columns))
         return false;
     if (impl.row_tile_pipeline
@@ -397,8 +399,11 @@ std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create_with_allocator(co
                                                                               uint64_t optimization_flags,
                                                                               VkWeightBatch* upload_batch)
 {
-    if (gate_up.shape.size() != 2 || gate_up.shape[0] % 2 != 0 || down.shape.size() != 2
-        || down.shape[1] != gate_up.shape[0] / 2 || activation_limit < 0.0f
+    const bool up_down = activation == ExpertActivation::Relu2;
+    if (gate_up.shape.size() != 2 || down.shape.size() != 2
+        || (!up_down && gate_up.shape[0] % 2 != 0)
+        || down.shape[1] != (up_down ? gate_up.shape[0] : gate_up.shape[0] / 2)
+        || activation_limit < 0.0f
         || !gate_up.input_column_indices.empty() || !down.input_column_indices.empty())
         return {};
 
@@ -446,9 +451,12 @@ std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create_from_device_stora
                                                                                    uint64_t optimization_flags)
 {
 #if NCNN_BATCH
-    if (storage.empty() || gate_up.output_columns == 0 || gate_up.output_columns % 2 != 0
+    const bool up_down = activation == ExpertActivation::Relu2;
+    if (storage.empty() || gate_up.output_columns == 0
+        || (!up_down && gate_up.output_columns % 2 != 0)
         || gate_up.input_columns == 0 || down.output_columns == 0
-        || down.input_columns != gate_up.output_columns / 2 || activation_limit < 0.0f)
+        || down.input_columns != (up_down ? gate_up.output_columns : gate_up.output_columns / 2)
+        || activation_limit < 0.0f)
         return {};
 
     const auto create_projection = [&](const Mxfp4DeviceMatrixView_vulkan& matrix,
@@ -573,7 +581,7 @@ bool Mxfp4Expert_vulkan::forward(const ActivationBuffer& input, ActivationBuffer
     const Implementation& impl = *d;
     const Mxfp4Linear_vulkan::Implementation& gate = *impl.gate_up->d;
     const Mxfp4Linear_vulkan::Implementation& down = *impl.down->d;
-    const uint32_t intermediate_columns = gate.output_columns / 2;
+    const uint32_t intermediate_columns = down.input_columns;
     VulkanRuntimeState& state = gate.vulkan_context->runtime_state();
 
     VkTransferLease lease = gate.vulkan_context->acquire_transfer_slot();
@@ -630,9 +638,10 @@ void Mxfp4Expert_vulkan::record(const ncnn::VkMat& input,
     const Implementation& impl = *d;
     const Mxfp4Linear_vulkan::Implementation& gate = *impl.gate_up->d;
     const Mxfp4Linear_vulkan::Implementation& down = *impl.down->d;
-    const uint32_t intermediate_columns = gate.output_columns / 2;
+    const uint32_t intermediate_columns = down.input_columns;
     const uint32_t rows = static_cast<uint32_t>(input.h);
-    const uint32_t act_mode = impl.activation == ExpertActivation::Silu             ? 2
+    const uint32_t act_mode = impl.activation == ExpertActivation::Relu2            ? 3
+                              : impl.activation == ExpertActivation::Silu           ? 2
                               : impl.activation == ExpertActivation::DeepSeekSwiGlu ? 1
                                                                                     : 0;
 

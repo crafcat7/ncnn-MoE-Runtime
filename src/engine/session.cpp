@@ -135,8 +135,8 @@ static RuntimeMetricCounters metric_counters(const SessionStatistics& stats,
                                                              start.vulkan_attention_qkv_ring_fusions);
     result.vulkan_attention_cpu_fallbacks = counter_delta(stats.vulkan_attention_cpu_fallbacks,
                                                           start.vulkan_attention_cpu_fallbacks);
-    result.vulkan_gated_delta_submissions = counter_delta(stats.vulkan_gated_delta_submissions,
-                                                          start.vulkan_gated_delta_submissions);
+    result.vulkan_recurrent_submissions = counter_delta(stats.vulkan_recurrent_submissions,
+                                                        start.vulkan_recurrent_submissions);
     result.kv_cache_logical_size = stats.kv_cache_logical_size;
     result.kv_cache_allocated_size = stats.kv_cache_allocated_size;
     return result;
@@ -220,7 +220,12 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids)
     stats_scratch = stats;
     SessionStatistics& updated_statistics = stats_scratch;
     size_t processed_tokens = 0;
+    // Device workspaces and resident graph resources are planned for
+    // default_prefill_rows; never run a larger default prefill chunk than the
+    // plan anticipates on Vulkan sessions. An explicit chunk size still wins.
     size_t chunk_cap = prefill_chunk_size;
+    if (chunk_cap == 0 && !compiled.memory_plan.gpu_devices.empty())
+        chunk_cap = default_prefill_rows;
     while (processed_tokens < input_ids.size())
     {
         const size_t remaining_tokens = input_ids.size() - processed_tokens;
