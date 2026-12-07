@@ -2630,8 +2630,9 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
             if ((!type || (*type != "gemma4_text" && *type != "gemma4"))
                 && (!root_type || *root_type != "gemma4"))
                 return false;
-            // E2B/E4B carry per-layer inputs; the larger variants instead open
-            // the model turn with an empty thought channel in non-thinking mode.
+            // Gemma4 12B/26B/31B open the model turn with an empty thought
+            // channel when thinking is disabled; E2B/E4B (per-layer inputs) do
+            // not.
             const auto per_layer_input = json_integer(config_scope, "hidden_size_per_layer_input");
             gemma4_empty_thought_channel = !per_layer_input || *per_layer_input == 0;
         }

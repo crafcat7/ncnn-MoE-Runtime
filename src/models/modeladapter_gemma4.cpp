@@ -3,6 +3,7 @@
 #include "json.h"
 #include "kernels/bfloat16.h"
 #include "modeladapter.h"
+#include "multimodal/mm.h"
 #include "safetensors.h"
 #include "tensornames.h"
 
@@ -260,15 +261,28 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
     auto norm_epsilon = read_manifest_float(text_json, "rms_norm_eps", "Gemma4 ");
     if (!norm_epsilon)
         return norm_epsilon.error();
-    auto expert_count = read_manifest_uint32(text_json, "num_experts", "Gemma4 ");
-    if (!expert_count)
-        return expert_count.error();
-    auto top_k = read_manifest_uint32(text_json, "top_k_experts", "Gemma4 ");
-    if (!top_k)
-        return top_k.error();
-    auto moe_intermediate_size = read_manifest_uint32(text_json, "moe_intermediate_size", "Gemma4 ");
-    if (!moe_intermediate_size)
-        return moe_intermediate_size.error();
+    auto enable_moe_block = read_manifest_bool(text_json, "enable_moe_block", "Gemma4 ");
+    if (!enable_moe_block)
+        return enable_moe_block.error();
+    const bool has_moe = enable_moe_block.value();
+    uint32_t expert_count_val = 0;
+    uint32_t top_k_val = 0;
+    uint32_t moe_intermediate_val = 0;
+    if (has_moe)
+    {
+        auto expert_count = read_manifest_uint32(text_json, "num_experts", "Gemma4 ");
+        if (!expert_count)
+            return expert_count.error();
+        auto top_k = read_manifest_uint32(text_json, "top_k_experts", "Gemma4 ");
+        if (!top_k)
+            return top_k.error();
+        auto moe_intermediate_size = read_manifest_uint32(text_json, "moe_intermediate_size", "Gemma4 ");
+        if (!moe_intermediate_size)
+            return moe_intermediate_size.error();
+        expert_count_val = expert_count.value();
+        top_k_val = top_k.value();
+        moe_intermediate_val = moe_intermediate_size.value();
+    }
     auto sliding_window = read_manifest_uint32(text_json, "sliding_window", "Gemma4 ");
     if (!sliding_window)
         return sliding_window.error();
@@ -284,9 +298,6 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
     auto attention_k_eq_v = read_manifest_bool(text_json, "attention_k_eq_v", "Gemma4 ");
     if (!attention_k_eq_v)
         return attention_k_eq_v.error();
-    auto enable_moe_block = read_manifest_bool(text_json, "enable_moe_block", "Gemma4 ");
-    if (!enable_moe_block)
-        return enable_moe_block.error();
     auto rope_parameters = find_manifest_member(text_json, "rope_parameters");
     if (!rope_parameters)
         return Error{ErrorCode::InvalidModel, "Gemma4 rope_parameters is missing"};
@@ -312,7 +323,7 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
                                     ? read_manifest_float(text_json, "final_logit_softcapping", "Gemma4 ").value()
                                     : softcap_default;
 
-    if (attention_bias.value() || !attention_k_eq_v.value() || !enable_moe_block.value()
+    if (attention_bias.value() || !attention_k_eq_v.value()
         || use_double_wide_mlp || kv_shared_layers != 0 || per_layer_input_size != 0
         || activation.value() != "gelu_pytorch_tanh"
         || !tie_word_embeddings
@@ -326,8 +337,8 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
         || head_dimension.value() % 2 != 0 || global_head_dimension % 2 != 0
         || attention_head_count.value() % kv_head_count.value() != 0
         || attention_head_count.value() % global_kv_head_count != 0
-        || top_k.value() == 0 || top_k.value() > expert_count.value()
-        || dense_intermediate_size.value() == 0 || moe_intermediate_size.value() == 0
+        || (has_moe && (top_k_val == 0 || top_k_val > expert_count_val || moe_intermediate_val == 0))
+        || dense_intermediate_size.value() == 0
         || !std::isfinite(norm_epsilon.value()) || norm_epsilon.value() <= 0.0f
         || !std::isfinite(logit_softcap) || logit_softcap < 0.0f)
     {
@@ -350,7 +361,7 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
     else
         return Error{ErrorCode::UnsupportedModel, "unsupported Gemma4 dtype: " + activation_dtype_name.value()};
 
-    auto artifact_status = artifact_exists(package);
+    auto artifact_status = has_moe ? artifact_exists(package) : Result<bool>(false);
     if (!artifact_status)
         return artifact_status.error();
     const bool mxfp4 = artifact_status.value();
@@ -358,9 +369,9 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
     {
         auto valid_artifact = validate_artifact(package,
                                                 layer_count.value(),
-                                                expert_count.value(),
+                                                expert_count_val,
                                                 hidden_size.value(),
-                                                moe_intermediate_size.value());
+                                                moe_intermediate_val);
         if (!valid_artifact)
             return valid_artifact.error();
     }
@@ -374,12 +385,12 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
     descriptor.model_type = "gemma4";
     descriptor.vocabulary_size = vocabulary_size.value();
     descriptor.hidden_size = hidden_size.value();
-    descriptor.intermediate_size = moe_intermediate_size.value();
+    descriptor.intermediate_size = has_moe ? moe_intermediate_val : aligned_dense_intermediate;
     descriptor.attention_head_count = attention_head_count.value();
     descriptor.kv_head_count = std::max(kv_head_count.value(), global_kv_head_count);
     descriptor.head_dimension = std::max(head_dimension.value(), global_head_dimension);
-    descriptor.expert_count = expert_count.value();
-    descriptor.experts_per_token = top_k.value();
+    descriptor.expert_count = expert_count_val;
+    descriptor.experts_per_token = top_k_val;
     descriptor.activation_dtype = weight_dtype;
     descriptor.kv_cache_dtype = weight_dtype;
     descriptor.norm_epsilon = norm_epsilon.value();
@@ -438,18 +449,105 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
         layer.dense.up_weight_dtype = weight_dtype;
         layer.dense.down_weight_dtype = weight_dtype;
 
-        layer.moe.expert_count = expert_count.value();
-        layer.moe.top_k = top_k.value();
-        layer.moe.intermediate_size = moe_intermediate_size.value();
-        layer.moe.score_function = RouterScoreFunction::Softmax;
-        layer.moe.normalization = RouterNormalization::SelectedExperts;
-        layer.moe.activation = ExpertActivation::GeluTanh;
-        layer.moe.layout = ExpertLayout::PackedGateUpDown;
-        layer.moe.expert_weight_dtype = mxfp4 ? DType::MxFp4 : weight_dtype;
-        layer.moe.routed_scaling_factor = 1.0f;
-        layer.moe.flags = MoeDescriptorParallelFfn
-                          | MoeDescriptorRouterNorm
-                          | MoeDescriptorPerExpertScale;
+        if (has_moe)
+        {
+            layer.moe.expert_count = expert_count_val;
+            layer.moe.top_k = top_k_val;
+            layer.moe.intermediate_size = moe_intermediate_val;
+            layer.moe.score_function = RouterScoreFunction::Softmax;
+            layer.moe.normalization = RouterNormalization::SelectedExperts;
+            layer.moe.activation = ExpertActivation::GeluTanh;
+            layer.moe.layout = ExpertLayout::PackedGateUpDown;
+            layer.moe.expert_weight_dtype = mxfp4 ? DType::MxFp4 : weight_dtype;
+            layer.moe.routed_scaling_factor = 1.0f;
+            layer.moe.flags = MoeDescriptorParallelFfn
+                              | MoeDescriptorRouterNorm
+                              | MoeDescriptorPerExpertScale;
+        }
+    }
+
+    MmCfg mm;
+    if (const auto vis_member = find_manifest_member(root_json, "vision_config");
+        vis_member && *vis_member != "null" && !vis_member->empty() && vis_member->front() == '{')
+    {
+        const std::string vis_json(*vis_member);
+        VitCfg v;
+        v.arch = VisArch::Gemma4;
+        v.depth = static_cast<uint32_t>(json_integer(vis_json, "num_hidden_layers").value_or(27));
+        v.dim = static_cast<uint32_t>(json_integer(vis_json, "hidden_size").value_or(1152));
+        v.nh = static_cast<uint32_t>(json_integer(vis_json, "num_attention_heads").value_or(16));
+        v.kv_nh = static_cast<uint32_t>(json_integer(vis_json, "num_key_value_heads").value_or(v.nh));
+        v.hd = static_cast<uint32_t>(json_integer(vis_json, "head_dim").value_or(v.nh != 0 ? v.dim / v.nh : 72));
+        v.inter = static_cast<uint32_t>(json_integer(vis_json, "intermediate_size").value_or(4304));
+        v.patch = static_cast<uint32_t>(json_integer(vis_json, "patch_size").value_or(16));
+        v.tp = 1;
+        v.merge = static_cast<uint32_t>(json_integer(vis_json, "pooling_kernel_size").value_or(3));
+        v.pos_sz = static_cast<uint32_t>(json_integer(vis_json, "position_embedding_size").value_or(10240));
+        const int64_t def_out = json_integer(vis_json, "default_output_length").value_or(280);
+        v.max_tok = static_cast<uint32_t>(json_integer(root_json, "vision_soft_tokens_per_image").value_or(def_out));
+        v.out_dim = descriptor.hidden_size;
+        v.eps = optional_manifest_float(vis_json, "rms_norm_eps", 1e-6f);
+        float vis_theta = optional_manifest_float(vis_json, "rope_theta", 100.0f);
+        if (const auto vis_rope = find_manifest_member(vis_json, "rope_parameters"); vis_rope && vis_rope->front() == '{')
+            vis_theta = optional_manifest_float(std::string(*vis_rope), "rope_theta", vis_theta);
+        v.theta = vis_theta;
+        if (v.depth != 0 && v.dim != 0 && v.nh != 0 && v.kv_nh != 0
+            && v.nh * v.hd == v.dim && v.nh % v.kv_nh == 0
+            && v.inter != 0 && v.patch != 0 && v.merge != 0)
+        {
+            mm.in_mods |= MmModImage | MmModVideo;
+            mm.vis_mode = VisMode::Continuous;
+            mm.vit = v;
+            mm.text_first = true;
+            mm.vid_frames = true;
+        }
+    }
+
+    if (const auto aud_member = find_manifest_member(root_json, "audio_config");
+        aud_member && *aud_member != "null" && !aud_member->empty() && aud_member->front() == '{')
+    {
+        const std::string aud_json(*aud_member);
+        AudCfg a;
+        a.arch = AudArch::Gemma4;
+        a.depth = static_cast<uint32_t>(json_integer(aud_json, "num_hidden_layers").value_or(12));
+        a.dim = static_cast<uint32_t>(json_integer(aud_json, "hidden_size").value_or(1024));
+        a.nh = static_cast<uint32_t>(json_integer(aud_json, "num_attention_heads").value_or(8));
+        a.inter = static_cast<uint32_t>(json_integer(aud_json, "intermediate_size").value_or(a.dim * 4));
+        const int64_t def_mel_bins = json_integer(aud_json, "num_mel_bins").value_or(128);
+        a.mel_bins = static_cast<uint32_t>(json_integer(aud_json, "input_feat_size").value_or(def_mel_bins));
+        a.conv_k = static_cast<uint32_t>(json_integer(aud_json, "conv_kernel_size").value_or(5));
+        a.out_dim = descriptor.hidden_size;
+        a.lctx = static_cast<uint32_t>(json_integer(aud_json, "attention_context_left").value_or(0));
+        a.rctx = static_cast<uint32_t>(json_integer(aud_json, "attention_context_right").value_or(0));
+        a.eps = optional_manifest_float(aud_json, "rms_norm_eps", 1e-6f);
+        a.logit_cap = optional_manifest_float(aud_json, "attention_logit_cap", 50.0f);
+        a.res_w = optional_manifest_float(aud_json, "residual_weight", 0.5f);
+        if (a.depth != 0 && a.dim != 0 && a.nh != 0 && a.dim % a.nh == 0)
+        {
+            mm.in_mods |= MmModAudio;
+            mm.aud = a;
+        }
+    }
+
+    if (const auto id = json_integer(root_json, "image_token_id"); id && *id >= 0)
+        mm.img_tok = static_cast<int32_t>(*id);
+    if (const auto id = json_integer(root_json, "video_token_id"); id && *id >= 0)
+        mm.vid_tok = static_cast<int32_t>(*id);
+    if (const auto id = json_integer(root_json, "boi_token_id"); id && *id >= 0)
+        mm.vis_start = static_cast<int32_t>(*id);
+    if (const auto id = json_integer(root_json, "eoi_token_id"); id && *id >= 0)
+        mm.vis_end = static_cast<int32_t>(*id);
+    if (const auto id = json_integer(root_json, "audio_token_id"); id && *id >= 0)
+        mm.aud_tok = static_cast<int32_t>(*id);
+    if (const auto id = json_integer(root_json, "boa_token_id"); id && *id >= 0)
+        mm.aud_start = static_cast<int32_t>(*id);
+    if (const auto id = json_integer(root_json, "eoa_token_id"); id && *id >= 0)
+        mm.aud_end = static_cast<int32_t>(*id);
+
+    if (mm.enabled())
+    {
+        descriptor.mm_info = mm.to_info();
+        descriptor.mm_cfg = std::make_shared<MmCfg>(std::move(mm));
     }
     return descriptor;
 }
@@ -494,7 +592,8 @@ Result<WeightMapping> Gemma4ModelAdapter::map_weights(const ModelPackage& packag
         const LayerDescriptor& layer = descriptor.layers[layer_id];
         const std::string source = source_root + "layers." + std::to_string(layer_id) + ".";
         const std::string target = layer_prefix(layer_id);
-        const std::pair<const char*, const char*> layer_tensors[] = {
+        const bool has_layer_moe = layer.moe.expert_count != 0;
+        const std::pair<const char*, const char*> common_layer_tensors[] = {
             {"pre_attention_norm.weight", "input_layernorm.weight"},
             {"post_attention_norm.weight", "post_attention_layernorm.weight"},
             {"attention.query.weight", "self_attn.q_proj.weight"},
@@ -502,17 +601,34 @@ Result<WeightMapping> Gemma4ModelAdapter::map_weights(const ModelPackage& packag
             {"attention.output.weight", "self_attn.o_proj.weight"},
             {"attention.query_norm.weight", "self_attn.q_norm.weight"},
             {"attention.key_norm.weight", "self_attn.k_norm.weight"},
-            {"dense_pre_ffn_norm.weight", "pre_feedforward_layernorm.weight"},
-            {"pre_ffn_norm.weight", "pre_feedforward_layernorm_2.weight"},
-            {"dense_post_ffn_norm.weight", "post_feedforward_layernorm_1.weight"},
-            {"moe_post_ffn_norm.weight", "post_feedforward_layernorm_2.weight"},
-            {"post_ffn_norm.weight", "post_feedforward_layernorm.weight"},
-            {"router.weight", "router.proj.weight"},
-            {"output_scale", "layer_scalar"},
         };
-        for (const auto& item : layer_tensors)
+        for (const auto& item : common_layer_tensors)
         {
             status = add_tensor(mapping, archive, target + item.first, source + item.second);
+            if (!status)
+                return status.error();
+        }
+        if (has_layer_moe)
+        {
+            const std::pair<const char*, const char*> moe_norm_tensors[] = {
+                {"dense_pre_ffn_norm.weight", "pre_feedforward_layernorm.weight"},
+                {"pre_ffn_norm.weight", "pre_feedforward_layernorm_2.weight"},
+                {"dense_post_ffn_norm.weight", "post_feedforward_layernorm_1.weight"},
+                {"moe_post_ffn_norm.weight", "post_feedforward_layernorm_2.weight"},
+                {"post_ffn_norm.weight", "post_feedforward_layernorm.weight"},
+                {"router.weight", "router.proj.weight"},
+                {"output_scale", "layer_scalar"},
+            };
+            for (const auto& item : moe_norm_tensors)
+            {
+                status = add_tensor(mapping, archive, target + item.first, source + item.second);
+                if (!status)
+                    return status.error();
+            }
+        }
+        else
+        {
+            status = add_tensor(mapping, archive, target + "pre_ffn_norm.weight", source + "pre_feedforward_layernorm.weight");
             if (!status)
                 return status.error();
         }
@@ -570,6 +686,8 @@ Result<WeightMapping> Gemma4ModelAdapter::map_weights(const ModelPackage& packag
                           descriptor.activation_dtype);
         if (!status)
             return status.error();
+        if (!has_layer_moe)
+            continue;
         status = add_scaled(mapping, archive,
                             target + "router.norm.weight",
                             source + "router.scale",

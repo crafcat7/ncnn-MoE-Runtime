@@ -14,6 +14,7 @@
 #include "models/safetensors.h"
 #include "models/tokenizer.h"
 #include "models/ggufmodel.h"
+#include "multimodal/mm.h"
 #include "storage/expertcache.h"
 #include "storage/expertresidency.h"
 #include "storage/expertcache_victim.h"
@@ -25,6 +26,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -1211,6 +1213,55 @@ Result<void> ModelLoader::load(const std::filesystem::path& model_path)
     auto tokenizer = std::make_shared<Tokenizer>();
     if (tokenizer->load((package.weights_path.empty() ? package.root : package.weights_path).string(), model.descriptor.vocabulary_size))
         model.tokenizer = std::move(tokenizer);
+
+    if (model.tokenizer && model.descriptor.mm_cfg && model.descriptor.mm_cfg->enabled())
+    {
+        auto resolve_special = [&](const char* piece) -> int32_t {
+            const std::vector<int32_t> ids = model.tokenizer->encode(piece);
+            return ids.size() == 1 ? ids[0] : -1;
+        };
+        auto resolve_if_unset = [&](int32_t& dst, std::initializer_list<const char*> candidates) {
+            if (dst >= 0)
+                return;
+            for (const char* c : candidates)
+            {
+                const int32_t id = resolve_special(c);
+                if (id >= 0)
+                {
+                    dst = id;
+                    return;
+                }
+            }
+        };
+        MmCfg mm = *model.descriptor.mm_cfg;
+        if (mm.disc_count == 0 && model.tokenizer->vision_token_count() != 0)
+        {
+            mm.disc_start = static_cast<uint32_t>(std::max<int32_t>(0, model.tokenizer->vision_start_token()));
+            mm.disc_count = model.tokenizer->vision_token_count();
+        }
+        if (mm.vis_mode != VisMode::None)
+        {
+            resolve_if_unset(mm.vis_start, {"<|vision_start|>", "<|image>", "<|vis_start|>"});
+            resolve_if_unset(mm.vis_end, {"<|vision_end|>", "<image|>", "<|vis_end|>"});
+            resolve_if_unset(mm.img_tok, {"<|image_pad|>", "<|image|>", "<image>"});
+            resolve_if_unset(mm.vid_tok, {"<|video_pad|>"});
+            resolve_if_unset(mm.vis_row, {"<|vis_sep|>"});
+        }
+        if ((mm.in_mods & MmModAudio) != 0)
+        {
+            resolve_if_unset(mm.aud_start, {"<|audio>"});
+            resolve_if_unset(mm.aud_end, {"<audio|>"});
+            resolve_if_unset(mm.aud_tok, {"<|audio|>"});
+        }
+        model.descriptor.mm_info = mm.to_info();
+        model.descriptor.mm_cfg = std::make_shared<MmCfg>(std::move(mm));
+    }
+
+    if (model.descriptor.mm_cfg && model.descriptor.mm_cfg->enabled())
+    {
+        const std::filesystem::path mm_root = package.root.empty() ? package.weights_path.parent_path() : package.root;
+        model.mm = std::make_shared<MmEngine>(*model.descriptor.mm_cfg, mm_root, model.opt.optimization_flags);
+    }
 
     return {};
 }

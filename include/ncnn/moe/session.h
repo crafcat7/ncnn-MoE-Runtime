@@ -210,6 +210,28 @@ struct SessionOptions
     bool use_speculative_context = true;
 };
 
+// Multimodal prefill payload. One contiguous run of prompt rows replaced by
+// caller-supplied embeddings.
+struct MultimodalEmbeddingSpan
+{
+    // Prompt row of the first replaced token.
+    uint32_t row_begin = 0;
+    // Row-major hidden-size vectors, one row per replaced token.
+    std::span<const float> values;
+    // MmModFlag bits for this span (e.g. MmModImage).
+    uint32_t modality = 0;
+};
+
+struct MultimodalPrefill
+{
+    // Each span replaces the token-table embeddings of a contiguous prompt
+    // range; spans may be separated by text (e.g. multiple images).
+    std::span<const MultimodalEmbeddingSpan> embedding_spans;
+    // Three int64 positions (temporal, height, width) per prompt row for
+    // multimodal RoPE; empty keeps the standard text positions.
+    std::span<const int64_t> mrope_positions;
+};
+
 class Session
 {
 public:
@@ -217,12 +239,20 @@ public:
 
     // Argument validation leaves the session usable; an execution failure may
     // leave partial state and requires reset before another operation.
-    [[nodiscard]] Result<PrefillResult> prefill(std::span<const int32_t> input_ids);
+    // Multimodal prefill requires CPU attention for the multimodal RoPE path.
+    [[nodiscard]] Result<PrefillResult> prefill(std::span<const int32_t> input_ids,
+                                                const MultimodalPrefill* multimodal = nullptr);
     [[nodiscard]] Result<DecodeResult> decode(int32_t input_id);
     [[nodiscard]] Result<SampledToken> sample(std::span<const float> logits, const SamplingOptions& opt = {});
     // Callback and text-decoder exceptions are reported as
     // Error{InternalError} with the original message; they do not escape.
-    [[nodiscard]] Result<GenerationResult> generate(std::span<const int32_t> input_ids, const GenerationOptions& opt = {}, TokenStreamCallback on_token = {}, TokenTextDecoder decode_text = {});
+    // Multimodal generation carries image embeddings and mRoPE positions in the
+    // prefill; decode continues from the last mRoPE position.
+    [[nodiscard]] Result<GenerationResult> generate(std::span<const int32_t> input_ids,
+                                                    const GenerationOptions& opt = {},
+                                                    TokenStreamCallback on_token = {},
+                                                    TokenTextDecoder decode_text = {},
+                                                    const MultimodalPrefill* multimodal = nullptr);
     [[nodiscard]] Result<void> reset();
 
     [[nodiscard]] uint64_t sequence_length() const noexcept
@@ -236,10 +266,10 @@ public:
 private:
     explicit Session(ModelPtr _model, const SessionOptions& opt);
     [[nodiscard]] static uint32_t context_limit(const MoeModelDescriptor& descriptor) noexcept;
-    [[nodiscard]] Result<void> prefill_unlocked(std::span<const int32_t> input_ids);
+    [[nodiscard]] Result<void> prefill_unlocked(std::span<const int32_t> input_ids, const MultimodalPrefill* multimodal = nullptr);
     [[nodiscard]] Result<void> decode_unlocked(int32_t input_id);
     [[nodiscard]] Result<SampledToken> sample_unlocked(std::span<const float> logits, const SamplingOptions& opt);
-    [[nodiscard]] Result<GenerationResult> generate_unlocked(std::span<const int32_t> input_ids, const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock);
+    [[nodiscard]] Result<GenerationResult> generate_unlocked(std::span<const int32_t> input_ids, const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock, const MultimodalPrefill* multimodal = nullptr);
     [[nodiscard]] Result<GenerationResult> generate_speculative(const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock);
     [[nodiscard]] Result<bool> emit_token(StreamToken& token, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock);
     void begin_generation(uint64_t input_tokens);
@@ -258,6 +288,10 @@ private:
     std::mt19937_64 random_generator;
     uint32_t prefill_chunk_size = 512;
     bool use_speculative_context = true;
+    // Multimodal prefill leaves the next decode position past the last mRoPE
+    // position (which is not the token count after image spans).
+    bool mrope_active = false;
+    int64_t mrope_next_position = 0;
     RuntimeMetricCounters metrics_base;
     bool metrics_valid = false;
     bool generation_active = false;

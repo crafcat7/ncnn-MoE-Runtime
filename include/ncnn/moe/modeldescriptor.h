@@ -1,10 +1,12 @@
 #ifndef NCNN_MOE_MODELDESCRIPTOR_H
 #define NCNN_MOE_MODELDESCRIPTOR_H
 
+#include "ncnn/moe/multimodal.h"
 #include "ncnn/moe/types.h"
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -22,6 +24,7 @@ namespace moe {
 #define NCNN_MOE_ATTN_VALUE_NORM_BIT   8
 #define NCNN_MOE_ATTN_POST_NORM_BIT    9
 #define NCNN_MOE_ATTN_NO_ROPE_BIT      10
+#define NCNN_MOE_ATTN_MROPE_BIT        11
 
 enum AttentionDescriptorFlag : uint32_t
 {
@@ -41,7 +44,9 @@ enum AttentionDescriptorFlag : uint32_t
     // RMS normalization of the attention output before the residual add.
     AttentionDescriptorPostNorm = UINT32_C(1) << NCNN_MOE_ATTN_POST_NORM_BIT,
     // Standard attention without rotary position embeddings (NoPE).
-    AttentionDescriptorNoRope = UINT32_C(1) << NCNN_MOE_ATTN_NO_ROPE_BIT
+    AttentionDescriptorNoRope = UINT32_C(1) << NCNN_MOE_ATTN_NO_ROPE_BIT,
+    // Multimodal RoPE: the active rotary dimension is split over T/H/W axes.
+    AttentionDescriptorMrope = UINT32_C(1) << NCNN_MOE_ATTN_MROPE_BIT
 };
 
 enum class AttentionKind
@@ -90,6 +95,11 @@ struct AttentionDescriptor
     float dt_max = std::numeric_limits<float>::infinity();
     // Zero keeps the conventional 1/sqrt(head_dimension) attention scale.
     float attn_scale = 0.0f;
+    // mRoPE frequency split over (temporal, height, width). The sections must
+    // sum to the active rotary half dimension. Interleaved maps T/H/W to
+    // consecutive indices [T,H,W,T,H,W,...]; otherwise the sections are chunked.
+    uint32_t mrope_section[3] = {0, 0, 0};
+    uint32_t mrope_interleaved = 0;
     DType projection_weight_dtype = DType::Float32;
     uint32_t flags = 0;
 };
@@ -237,6 +247,9 @@ struct MoeModelDescriptor
     std::vector<LayerDescriptor> layers;
     // DSpark target layers are unique main-layer indices in projection order.
     std::vector<uint32_t> speculative_target_layer_ids;
+    // Model-level summary and internal multimodal configuration.
+    MmInfo mm_info;
+    std::shared_ptr<const MmCfg> mm_cfg;
 };
 
 } // namespace moe

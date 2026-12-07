@@ -80,6 +80,7 @@ struct ExpertPlan
 #define NCNN_MOE_ATTN_PLAN_VALUE_NORM_BIT 8
 #define NCNN_MOE_ATTN_PLAN_POST_NORM_BIT  9
 #define NCNN_MOE_ATTN_PLAN_NO_ROPE_BIT    10
+#define NCNN_MOE_ATTN_PLAN_MROPE_BIT      11
 
 enum AttentionBlockFlag : uint32_t
 {
@@ -93,7 +94,8 @@ enum AttentionBlockFlag : uint32_t
     AttentionBlockDeltaGate = UINT32_C(1) << NCNN_MOE_ATTN_PLAN_DELTA_BIT,
     AttentionBlockValueNorm = UINT32_C(1) << NCNN_MOE_ATTN_PLAN_VALUE_NORM_BIT,
     AttentionBlockPostNorm = UINT32_C(1) << NCNN_MOE_ATTN_PLAN_POST_NORM_BIT,
-    AttentionBlockNoRope = UINT32_C(1) << NCNN_MOE_ATTN_PLAN_NO_ROPE_BIT
+    AttentionBlockNoRope = UINT32_C(1) << NCNN_MOE_ATTN_PLAN_NO_ROPE_BIT,
+    AttentionBlockMrope = UINT32_C(1) << NCNN_MOE_ATTN_PLAN_MROPE_BIT
 };
 
 struct AttentionBlockPlan
@@ -197,6 +199,15 @@ struct AttentionBlockPlan
     float rope_ntk_beta = 32.0f;
     // Zero keeps the conventional 1/sqrt(head_dimension) attention scale.
     float attn_scale = 0.0f;
+    // mRoPE sections over (temporal, height, width); sum to the active half
+    // dimension. Interleaved repeats T,H,W across consecutive indices.
+    uint32_t mrope_section[3] = {0, 0, 0};
+    uint32_t mrope_interleaved = 0;
+    // Rotary coefficients for the active half dimension, resolved once at
+    // compile time. mrope_axis maps each active pair to T/H/W (0/1/2).
+    std::vector<float> rope_inv_freq;
+    std::vector<float> rope_conc;
+    std::vector<uint8_t> mrope_axis;
     float norm_weight_offset = 0.0f;
     float norm_epsilon = 1e-5f;
     DType kv_cache_dtype = DType::Float32;
@@ -282,6 +293,7 @@ struct MoeBlockPlan
     TensorHandle router_weight = invalid_tensor_handle;
     TensorHandle router_bias = invalid_tensor_handle;
     TensorHandle router_selection_bias = invalid_tensor_handle;
+    TensorHandle router_selection_bias_vl = invalid_tensor_handle;
     TensorHandle router_norm = invalid_tensor_handle;
     TensorHandle expert_scale = invalid_tensor_handle;
     TensorHandle token_experts = invalid_tensor_handle;

@@ -70,8 +70,6 @@ def _add_gen_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--context-tokens", type=int, default=0, help="Override context limit")
     parser.add_argument("--prefill-chunk-size", type=int, default=0, help="Prompt prefill chunk size")
     parser.add_argument("--metrics-interval-ms", type=int, default=0, help="Periodic metrics interval (0 = off)")
-    parser.add_argument("--vision-device", choices=("auto", "cuda", "cpu"), default="auto")
-    parser.add_argument("--keep-vision-loaded", action="store_true", help="Keep L24SQ-ViT weights resident between images")
     parser.add_argument("--strict-image-grid", action="store_true", help="Reject jagged/mismatched visual grids instead of repairing them")
     stream_group = parser.add_mutually_exclusive_group()
     stream_group.add_argument("--stream", dest="stream", action="store_true")
@@ -93,6 +91,8 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     run_p.add_argument("prompt_pos", nargs="?", help="Prompt text")
     run_p.add_argument("--prompt", dest="prompt_opt", help="Prompt text")
     run_p.add_argument("--image", action="append", default=[], help="Input image path (repeatable)")
+    run_p.add_argument("--video", action="append", default=[], help="Input video path (GIF/animated image, frame directory, or video container)")
+    run_p.add_argument("--audio", action="append", default=[], help="Input WAV audio path (repeatable)")
     run_p.add_argument("-o", "--output", help="Output path if the response generates an image")
     run_p.add_argument("--system", default="", help="System prompt")
     run_p.add_argument("--no-thinking", action="store_true")
@@ -115,6 +115,8 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     chat_p.add_argument("--system", default="", help="System prompt")
     chat_p.add_argument("--size", default=_DEFAULT_SIZE_SPEC, help="Default /gen image resolution (default %(default)s)")
     chat_p.add_argument("--image", action="append", default=[], help="Initial image attachment (repeatable)")
+    chat_p.add_argument("--video", action="append", default=[], help="Initial video attachment (repeatable)")
+    chat_p.add_argument("--audio", action="append", default=[], help="Initial WAV audio attachment (repeatable)")
     chat_p.add_argument("--no-thinking", action="store_true")
     chat_p.add_argument("--ephemeral", action="store_true")
     _add_worker_args(chat_p)
@@ -197,8 +199,7 @@ def _make_app(
         name: getattr(args, name)
         for name in (
             "stream", "max_new_tokens", "temperature", "top_k", "top_p", "min_p", "seed",
-            "prefill_chunk_size", "context_tokens", "metrics_interval_ms", "vision_device",
-            "keep_vision_loaded", "strict_image_grid",
+            "prefill_chunk_size", "context_tokens", "metrics_interval_ms", "strict_image_grid",
         )
     }
     if profile is None:
@@ -219,7 +220,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     prompt = _resolve_prompt(args)
     with _open_client(args) as (model, client, settings):
         app = _make_app(args, model, client, settings, ephemeral=True)
-        app.send(prompt, images=[Path(path) for path in args.image], output_path=_output_path(args))
+        try:
+            app.send(
+                prompt,
+                images=[Path(path) for path in args.image],
+                videos=[Path(path) for path in getattr(args, "video", [])],
+                audios=[Path(path) for path in getattr(args, "audio", [])],
+                output_path=_output_path(args),
+            )
+        finally:
+            app.close()
     return 0
 
 
@@ -233,7 +243,10 @@ def _cmd_gen(args: argparse.Namespace) -> int:
         args.context_tokens = image_generation_budget(width, height) + 1024
     with _open_client(args) as (model, client, settings):
         app = _make_app(args, model, client, settings, default_size=(width, height), ephemeral=True)
-        app.generate_image(prompt, width=width, height=height, output_path=_output_path(args))
+        try:
+            app.generate_image(prompt, width=width, height=height, output_path=_output_path(args))
+        finally:
+            app.close()
     return 0
 
 
@@ -251,9 +264,16 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             args, model, client, settings, profile=profile, store=store,
             default_size=default_size, record=record, ephemeral=args.ephemeral,
         )
-        for image_path in args.image:
-            app.attach_image(image_path)
-        return app.run_repl()
+        try:
+            for image_path in args.image:
+                app.attach_image(image_path)
+            for video_path in getattr(args, "video", []):
+                app.attach_video(video_path)
+            for audio_path in getattr(args, "audio", []):
+                app.attach_audio(audio_path)
+            return app.run_repl()
+        finally:
+            app.close()
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:

@@ -331,6 +331,9 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
     full_attention.max_context_length = maximum_context.value();
     full_attention.rope_theta = rope_theta.value();
     full_attention.flags = AttentionDescriptorQueryKeyNorm | AttentionDescriptorOutputGate | AttentionDescriptorQsa;
+    auto mrope_status = parse_mrope_config(*rope_json, rotary_dimension, full_attention, "Qwen4 Exp ");
+    if (!mrope_status)
+        return mrope_status.error();
     full_attention.index_head_count = index_head_count.value();
     full_attention.index_head_dimension = index_head_dimension.value();
     full_attention.index_token_budget = index_budget.value();
@@ -519,6 +522,9 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
             layer.ple.eos_token_id = eos_token_id.value();
         }
     }
+    auto mm_status = parse_qwen_vision_config(package.manifest.raw_json, descriptor, "Qwen4 Exp ");
+    if (!mm_status)
+        return mm_status.error();
     return descriptor;
 }
 

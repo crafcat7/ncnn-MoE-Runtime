@@ -14,6 +14,7 @@
 #include "models/modeladapter_ling.h"
 #include "models/modeladapter_nemotronh.h"
 #include "models/tokenizer.h"
+#include "multimodal/mm.h"
 #include "kernels/mxfp4.h"
 #include "kernels/float8.h"
 #include "kernels/ops.h"
@@ -127,6 +128,39 @@ VisionTokens Model::vision_tokens() const noexcept
     if (!compiled->tokenizer)
         return {};
     return {compiled->tokenizer->vision_start_token(), compiled->tokenizer->vision_token_count()};
+}
+
+const MmInfo& Model::mm_info() const noexcept
+{
+    return compiled->descriptor.mm_info;
+}
+
+Result<VisOut> Model::encode_bmp(std::span<const uint8_t> bmp) const
+{
+    if (!compiled->mm)
+        return Error{ErrorCode::UnsupportedModel, "model does not enable multimodal encoding"};
+    return compiled->mm->enc_bmp(bmp);
+}
+
+Result<VisOut> Model::encode_bmp_frames(std::span<const std::span<const uint8_t>> bmps) const
+{
+    if (!compiled->mm)
+        return Error{ErrorCode::UnsupportedModel, "model does not enable multimodal encoding"};
+    return compiled->mm->enc_bmp_frames(bmps);
+}
+
+Result<std::vector<uint8_t>> Model::decode_bmp(std::span<const int32_t> codes, uint32_t h, uint32_t w) const
+{
+    if (!compiled->mm)
+        return Error{ErrorCode::UnsupportedModel, "model does not enable multimodal decoding"};
+    return compiled->mm->dec_bmp(codes, h, w);
+}
+
+Result<AudOut> Model::encode_wav(std::span<const uint8_t> wav) const
+{
+    if (!compiled->mm)
+        return Error{ErrorCode::UnsupportedModel, "model does not enable audio encoding"};
+    return compiled->mm->enc_wav(wav);
 }
 
 const CompiledModel& model_compiled(const Model& model) noexcept

@@ -103,6 +103,13 @@ void test_bfloat16_vector_kernels();
 void test_activation_buffer_reset();
 void test_bfloat16_batched_linear_kernel();
 void test_cpu_resource_coordination();
+void test_mrope_coefficients();
+void test_mm_bmp_and_wav();
+void test_mm_adapters();
+void test_mm_bmp_discrete_roundtrip();
+void test_mm_audio_conformer();
+void test_mm_multispan_prefill();
+void test_mm_vit_forward();
 
 } // namespace moe
 } // namespace ncnn

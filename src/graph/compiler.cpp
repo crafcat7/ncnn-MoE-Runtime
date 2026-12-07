@@ -204,7 +204,8 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                                          | AttentionDescriptorDeltaGate
                                          | AttentionDescriptorValueNorm
                                          | AttentionDescriptorPostNorm
-                                         | AttentionDescriptorNoRope;
+                                         | AttentionDescriptorNoRope
+                                         | AttentionDescriptorMrope;
             if ((attention.flags & ~known_flags) != 0)
                 return Error{ErrorCode::InvalidModel, "model descriptor layer has unknown attention flags"};
 
@@ -219,7 +220,8 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                                 | AttentionDescriptorQsa
                                 | AttentionDescriptorValueNorm
                                 | AttentionDescriptorPostNorm
-                                | AttentionDescriptorNoRope;
+                                | AttentionDescriptorNoRope
+                                | AttentionDescriptorMrope;
             }
             else if (attention.kind == AttentionKind::GatedDeltaNet)
             {

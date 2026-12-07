@@ -408,6 +408,12 @@ Result<void> compile_moe_layer(CompiledModel& compiled, const std::string& layer
         if (!ret)
             return ret.error();
     }
+    if (compiled.weights.find_handle(layer_name + "router.selection_bias_vl") != invalid_tensor_handle)
+    {
+        ret = assign_required_tensor(compiled.weights, layer_name + "router.selection_bias_vl", {moe.expert_count}, DType::Float32, layer_plan.moe.router_selection_bias_vl);
+        if (!ret)
+            return ret.error();
+    }
     if (layer_plan.moe.has_shared_expert)
     {
         if (moe.shared_expert_count != 1)

@@ -4,6 +4,7 @@
 #include "internal/gputelemetry.h"
 #include "kernels/bfloat16.h"
 #include "models/json.h"
+#include "multimodal/mm.h"
 #include "ncnn/moe/runtime.h"
 
 #include <algorithm>
@@ -15,8 +16,11 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -66,6 +70,32 @@ static std::string json_uints(const std::vector<uint32_t>& values)
     }
     result.push_back(']');
     return result;
+}
+
+static std::string json_strings(const std::vector<std::string_view>& values)
+{
+    std::string result = "[";
+    for (std::size_t index = 0; index < values.size(); ++index)
+    {
+        if (index != 0)
+            result.push_back(',');
+        result.push_back('"');
+        result.append(values[index]);
+        result.push_back('"');
+    }
+    result.push_back(']');
+    return result;
+}
+
+static const char* vis_mode_name(VisMode mode) noexcept
+{
+    switch (mode)
+    {
+    case VisMode::None: return "none";
+    case VisMode::Discrete: return "discrete";
+    case VisMode::Continuous: return "continuous";
+    }
+    return "none";
 }
 
 static const char* error_code_name(ErrorCode code) noexcept
@@ -570,6 +600,23 @@ static std::vector<int32_t> request_tokens(std::string_view request, std::string
     return result;
 }
 
+static std::vector<std::string> json_string_array(std::string_view obj, std::string_view key)
+{
+    const auto member = find_manifest_member(obj, key);
+    if (!member)
+        return {};
+    std::vector<std::string> out;
+    for (const std::string_view item : parse_json_array_elements(*member, key))
+    {
+        std::size_t pos = 0;
+        std::string text;
+        if (item.empty() || item.front() != '"' || !parse_json_string(item, pos, &text) || pos != item.size() || text.empty())
+            throw std::invalid_argument(std::string(key) + " must contain non-empty strings");
+        out.push_back(std::move(text));
+    }
+    return out;
+}
+
 struct WorkerVisionInfo
 {
     uint32_t start_id = 0;
@@ -599,11 +646,72 @@ struct WorkerImageSlot
     std::vector<int32_t> codes;
 };
 
+struct WorkerEmbeddingSpan
+{
+    uint32_t row_begin = 0;
+    std::vector<float> values;
+    uint32_t modality = 0;
+};
+
+// Content identity of one encoded media slot and the prompt row where it ends.
+// Prefix reuse is only safe while the reused prefix still carries the same
+// tensors, so historical entries are compared before reusing the KV state.
+struct WorkerMediaIdentity
+{
+    std::string key;
+    uint32_t row_end = 0;
+
+    [[nodiscard]] bool operator==(const WorkerMediaIdentity& other) const noexcept
+    {
+        return key == other.key && row_end == other.row_end;
+    }
+};
+
+struct WorkerMultimodalPrompt
+{
+    bool active = false;
+    uint32_t hidden_size = 0;
+    std::vector<WorkerEmbeddingSpan> spans;
+    std::vector<int64_t> mrope_positions;
+    std::vector<WorkerMediaIdentity> media;
+};
+
+// Stable per-file identity used by the encode cache and the prefix guard.
+static std::string file_media_key(const std::string& path)
+{
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error)
+        return {};
+    const auto time = std::filesystem::last_write_time(path, error);
+    if (error)
+        return {};
+    return path + "|" + std::to_string(static_cast<uint64_t>(size))
+           + "|" + std::to_string(static_cast<int64_t>(time.time_since_epoch().count()));
+}
+
+static std::vector<uint8_t> read_bytes_file(const std::string& path, const char* kind)
+{
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    if (!stream)
+        throw std::invalid_argument(std::string("cannot open the ") + kind + " file");
+    const std::streamoff size = stream.tellg();
+    if (size <= 0)
+        throw std::invalid_argument(std::string(kind) + " file is empty");
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    stream.seekg(0);
+    stream.read(reinterpret_cast<char*>(bytes.data()), size);
+    if (!stream)
+        throw std::invalid_argument(std::string("cannot read the ") + kind + " file");
+    return bytes;
+}
+
 struct GenerateRequest
 {
     std::string request_id;
     std::string session_id;
     std::vector<int32_t> prompt_tokens;
+    std::shared_ptr<WorkerMultimodalPrompt> multimodal;
     GenerationOptions options;
     uint64_t prompt_count = 0;
     bool track_prefix = false;
@@ -615,6 +723,7 @@ struct WorkerSession
 {
     SessionPtr session;
     std::vector<int32_t> committed_tokens;
+    std::vector<WorkerMediaIdentity> committed_media;
 };
 
 class Worker
@@ -633,6 +742,38 @@ private:
     std::string active_request_id;
     ProcessTelemetrySampler telemetry_sampler;
     GpuTelemetrySampler gpu_telemetry_sampler;
+
+    // Vision encodings are deterministic per source file and chat turns resend
+    // the same history images, so a small FIFO cache avoids rerunning the ViT.
+    struct CachedVision
+    {
+        std::string key;
+        std::shared_ptr<const VisOut> value;
+    };
+
+    static constexpr size_t vision_cache_limit = 8;
+    mutable std::vector<CachedVision> vision_cache;
+
+    [[nodiscard]] std::shared_ptr<const VisOut> cached_vision(const std::string& key) const
+    {
+        if (key.empty())
+            return nullptr;
+        for (const CachedVision& entry : vision_cache)
+        {
+            if (entry.key == key)
+                return entry.value;
+        }
+        return nullptr;
+    }
+
+    void store_vision(const std::string& key, std::shared_ptr<const VisOut> value) const
+    {
+        if (key.empty())
+            return;
+        if (vision_cache.size() >= vision_cache_limit)
+            vision_cache.erase(vision_cache.begin());
+        vision_cache.push_back({key, std::move(value)});
+    }
 
     [[nodiscard]] static uint32_t descriptor_context_limit(const MoeModelDescriptor& descriptor) noexcept
     {
@@ -705,6 +846,19 @@ private:
         emit(result.finish());
     }
 
+    [[nodiscard]] std::string pick_special_token(int32_t expected_id, std::initializer_list<const char*> candidates) const
+    {
+        if (expected_id < 0)
+            return {};
+        for (const char* candidate : candidates)
+        {
+            auto encoded = model->encode_text(candidate);
+            if (encoded && encoded.value().size() == 1 && encoded.value().front() == expected_id)
+                return candidate;
+        }
+        return {};
+    }
+
     void emit_ready()
     {
         const RuntimeInfo& info = runtime.info();
@@ -712,6 +866,7 @@ private:
         const CompiledModel& compiled = model_compiled(*model);
         const EffectiveOption& effective = compiled.opt;
         const ModelMemoryPlan& memory_plan = compiled.memory_plan;
+        const MmInfo& mm = model->mm_info();
 
         JsonObject model_json;
         model_json.add_string("model_type", descriptor.model_type);
@@ -736,6 +891,29 @@ private:
             vision_json.add_int("img_end_id", vision.img_end_id);
             vision_json.add_int("vis_row_id", vision.vis_row_id);
             model_json.add_raw("vision", vision_json.finish());
+        }
+        if (mm.enabled())
+        {
+            std::vector<std::string_view> inputs;
+            if ((mm.in_mods & MmModImage) != 0)
+                inputs.push_back("image");
+            if ((mm.in_mods & MmModVideo) != 0)
+                inputs.push_back("video");
+            if ((mm.in_mods & MmModAudio) != 0)
+                inputs.push_back("audio");
+            std::vector<std::string_view> outputs;
+            if ((mm.out_mods & MmModImage) != 0)
+                outputs.push_back("image");
+
+            JsonObject mm_json;
+            mm_json.add_raw("inputs", json_strings(inputs));
+            mm_json.add_raw("outputs", json_strings(outputs));
+            mm_json.add_string("vision_mode", vis_mode_name(mm.vis_mode));
+            mm_json.add_uint("patch", mm.patch);
+            mm_json.add_uint("mel_bins", mm.mel_bins);
+            mm_json.add_bool("uses_mrope", mm.uses_mrope);
+            mm_json.add_bool("text_first", mm.text_first);
+            model_json.add_raw("multimodal", mm_json.finish());
         }
 
         JsonObject resources;
@@ -765,7 +943,8 @@ private:
     }
 
     [[nodiscard]] std::vector<int32_t> encode_worker_messages(std::string_view messages_json,
-                                                              bool enable_thinking) const
+                                                              bool enable_thinking,
+                                                              WorkerMultimodalPrompt* multimodal) const
     {
         if (!native_text_supported)
             throw std::invalid_argument("native message input is not supported for this model");
@@ -773,7 +952,25 @@ private:
         if (message_views.empty())
             throw std::invalid_argument("messages must not be empty");
 
+        const MmCfg mm = model->descriptor().mm_cfg ? *model->descriptor().mm_cfg : MmCfg{};
         std::vector<WorkerImageSlot> slots;
+        struct WorkerMediaSlot
+        {
+            uint32_t modality = 0;
+            std::string tag;
+            std::string key;
+            int32_t left_anchor_id = -1;
+            int32_t right_anchor_id = -1;
+            int32_t pad_id = -1;
+            int32_t vis_row_id = -1;
+            bool emit_outer_anchors = false;
+            uint32_t token_count = 0;
+            uint32_t grid_t = 1;
+            uint32_t grid_h = 0;
+            uint32_t grid_w = 0;
+            std::vector<float> embeddings;
+        };
+        std::vector<WorkerMediaSlot> media_slots;
         std::string normalized = "[";
         bool any_structured = false;
 
@@ -810,40 +1007,225 @@ private:
                         throw std::invalid_argument("text part requires a text string");
                     flattened += *text;
                 }
-                else if (*kind == "image")
+                else if ((*kind == "image" || *kind == "video")
+                         && *kind == "image"
+                         && mm.vis_mode == VisMode::Discrete)
                 {
                     if (!vision.enabled())
-                        throw std::invalid_argument("model does not support multimodal image input tokens");
-                    const auto h = json_integer(part, "height");
-                    const auto w = json_integer(part, "width");
-                    const auto codes_i64 = json_integer_array(part, "codes");
-                    if (!h || !w || !codes_i64)
-                        throw std::invalid_argument("image part requires integer height, width, and codes array");
-                    if (*h <= 0 || *w <= 0 || *h % 16 != 0 || *w % 16 != 0
-                        || *h > std::numeric_limits<uint32_t>::max()
-                        || *w > std::numeric_limits<uint32_t>::max())
-                    {
-                        throw std::invalid_argument("image height and width must be positive multiples of 16");
-                    }
-                    const uint32_t grid_h = static_cast<uint32_t>(*h) / 16;
-                    const uint32_t grid_w = static_cast<uint32_t>(*w) / 16;
-                    if (static_cast<uint64_t>(grid_h) * grid_w != codes_i64->size())
-                        throw std::invalid_argument("image codes length does not match (height/16)*(width/16)");
+                        throw std::invalid_argument("model does not support multimodal discrete image tokens");
+                    const uint32_t patch = mm.vit.patch != 0 ? mm.vit.patch : 16;
                     WorkerImageSlot slot;
-                    slot.height = static_cast<uint32_t>(*h);
-                    slot.width = static_cast<uint32_t>(*w);
-                    slot.codes.reserve(codes_i64->size());
-                    for (const int64_t code : *codes_i64)
+                    if (find_manifest_member(part, "codes"))
                     {
-                        if (code < 0 || static_cast<uint64_t>(code) >= vision.count)
-                            throw std::invalid_argument("image codebook index is outside model vision vocabulary");
-                        slot.codes.push_back(static_cast<int32_t>(code));
+                        const auto h = json_integer(part, "height");
+                        const auto w = json_integer(part, "width");
+                        const auto codes_i64 = json_integer_array(part, "codes");
+                        if (!h || !w || !codes_i64)
+                            throw std::invalid_argument("image part requires integer height, width, and codes array");
+                        if (*h <= 0 || *w <= 0 || *h % patch != 0 || *w % patch != 0
+                            || *h > std::numeric_limits<uint32_t>::max()
+                            || *w > std::numeric_limits<uint32_t>::max())
+                        {
+                            throw std::invalid_argument("image height and width must be positive multiples of patch size");
+                        }
+                        const uint32_t grid_h = static_cast<uint32_t>(*h) / patch;
+                        const uint32_t grid_w = static_cast<uint32_t>(*w) / patch;
+                        if (static_cast<uint64_t>(grid_h) * grid_w != codes_i64->size())
+                            throw std::invalid_argument("image codes length does not match (height/patch)*(width/patch)");
+                        slot.height = static_cast<uint32_t>(*h);
+                        slot.width = static_cast<uint32_t>(*w);
+                        slot.codes.reserve(codes_i64->size());
+                        for (const int64_t code : *codes_i64)
+                        {
+                            if (code < 0 || static_cast<uint64_t>(code) >= vision.count)
+                                throw std::invalid_argument("image codebook index is outside model vision vocabulary");
+                            slot.codes.push_back(static_cast<int32_t>(code));
+                        }
+                    }
+                    else
+                    {
+                        const auto path_value = json_string(part, "path");
+                        if (!path_value)
+                            throw std::invalid_argument("discrete image part requires codes or path");
+                        const std::vector<uint8_t> bmp = read_bytes_file(*path_value, "image");
+                        auto encoded_vis = model->encode_bmp(bmp);
+                        if (!encoded_vis)
+                            throw std::runtime_error("discrete vision encoder failed: " + encoded_vis.error().message);
+                        slot.height = encoded_vis.value().h * patch;
+                        slot.width = encoded_vis.value().w * patch;
+                        slot.codes = std::move(encoded_vis).value().codes;
                     }
                     const std::string tag = "__NCNN_IMG_" + std::to_string(slots.size()) + "__";
                     slots.push_back(std::move(slot));
                     flattened += "<|img_start|>";
                     flattened += tag;
                     flattened += "<|img_end|>";
+                }
+                else if (*kind == "image" || *kind == "video")
+                {
+                    const bool is_video = (*kind == "video");
+                    const uint32_t req_modality = is_video ? MmModVideo : MmModImage;
+                    if (mm.vis_mode != VisMode::Continuous
+                        || (mm.in_mods & req_modality) == 0
+                        || !mm.vit.enabled())
+                    {
+                        throw std::invalid_argument(is_video
+                                                        ? "model does not support continuous video embeddings"
+                                                        : "model does not support continuous image embeddings");
+                    }
+                    std::vector<std::string> paths = json_string_array(part, "paths");
+                    if (paths.empty())
+                    {
+                        if (const auto path_value = json_string(part, "path"))
+                            paths.push_back(*path_value);
+                    }
+                    if (paths.empty() || (!is_video && paths.size() != 1))
+                        throw std::invalid_argument(*kind + " part requires BMP path or paths");
+
+                    const int32_t pad_id = (is_video && !mm.vid_frames && mm.vid_tok >= 0) ? mm.vid_tok : mm.img_tok;
+                    if (pad_id < 0)
+                        throw std::invalid_argument("model vision placeholder token ID is not configured");
+                    const std::string start_text = pick_special_token(mm.vis_start,
+                                                                      {"<|vision_start|>", "<|image>", "<|vis_start|>"});
+                    const std::string end_text = pick_special_token(mm.vis_end,
+                                                                    {"<|vision_end|>", "<image|>", "<|vis_end|>"});
+                    const std::string pad_text = (start_text.empty() || end_text.empty())
+                                                     ? pick_special_token(pad_id, {"<image>", "<|image_pad|>", "<|image|>"})
+                                                     : std::string();
+                    if ((start_text.empty() || end_text.empty()) && pad_text.empty())
+                        throw std::invalid_argument("cannot resolve vision delimiter token text");
+
+                    auto append_vis_slot = [&](const VisOut& ve, const std::string& key) {
+                        if (ve.emb.size() != static_cast<size_t>(ve.n_tok) * mm.vit.out_dim)
+                            throw std::runtime_error("vision feature count does not match token_count * out_hidden_size");
+                        WorkerMediaSlot slot;
+                        slot.modality = req_modality;
+                        slot.tag = "__NCNN_MM_" + std::to_string(media_slots.size()) + "__";
+                        slot.key = key;
+                        slot.pad_id = pad_id;
+                        slot.vis_row_id = mm.vis_row;
+                        slot.token_count = ve.n_tok;
+                        slot.grid_t = ve.t;
+                        slot.grid_h = ve.h;
+                        slot.grid_w = ve.w;
+                        slot.embeddings = ve.emb;
+                        if (!start_text.empty() && !end_text.empty())
+                        {
+                            slot.left_anchor_id = mm.vis_start;
+                            slot.right_anchor_id = mm.vis_end;
+                            slot.emit_outer_anchors = true;
+                            flattened += start_text + slot.tag + end_text;
+                        }
+                        else
+                        {
+                            slot.left_anchor_id = pad_id;
+                            slot.right_anchor_id = pad_id;
+                            slot.emit_outer_anchors = false;
+                            flattened += pad_text + slot.tag + pad_text;
+                        }
+                        media_slots.push_back(std::move(slot));
+                    };
+
+                    if (!is_video || mm.vid_frames)
+                    {
+                        for (const std::string& p : paths)
+                        {
+                            const std::string key = file_media_key(p);
+                            std::shared_ptr<const VisOut> encoded = cached_vision(key);
+                            if (encoded == nullptr)
+                            {
+                                const std::vector<uint8_t> bmp = read_bytes_file(p, "image");
+                                auto vis_out = model->encode_bmp(bmp);
+                                if (!vis_out)
+                                    throw std::runtime_error("vision encoder failed: " + vis_out.error().message);
+                                encoded = std::make_shared<const VisOut>(std::move(vis_out).value());
+                                store_vision(key, encoded);
+                            }
+                            append_vis_slot(*encoded, key);
+                        }
+                    }
+                    else
+                    {
+                        std::string key;
+                        for (const std::string& p : paths)
+                        {
+                            const std::string part_key = file_media_key(p);
+                            if (part_key.empty())
+                            {
+                                key.clear();
+                                break;
+                            }
+                            key += part_key;
+                            key.push_back(';');
+                        }
+                        std::shared_ptr<const VisOut> encoded = cached_vision(key);
+                        if (encoded == nullptr)
+                        {
+                            std::vector<std::vector<uint8_t>> bufs;
+                            std::vector<std::span<const uint8_t>> spans;
+                            bufs.reserve(paths.size());
+                            spans.reserve(paths.size());
+                            for (const std::string& p : paths)
+                            {
+                                bufs.push_back(read_bytes_file(p, "video frame"));
+                                spans.push_back(bufs.back());
+                            }
+                            auto vis_out = model->encode_bmp_frames(spans);
+                            if (!vis_out)
+                                throw std::runtime_error("vision encoder failed: " + vis_out.error().message);
+                            encoded = std::make_shared<const VisOut>(std::move(vis_out).value());
+                            store_vision(key, encoded);
+                        }
+                        append_vis_slot(*encoded, key);
+                    }
+                }
+                else if (*kind == "audio")
+                {
+                    if ((mm.in_mods & MmModAudio) == 0 || !mm.aud.enabled())
+                        throw std::invalid_argument("model does not support audio input");
+                    const auto path_value = json_string(part, "path");
+                    if (!path_value)
+                        throw std::invalid_argument("audio part requires a WAV path");
+                    const std::vector<uint8_t> wav = read_bytes_file(*path_value, "audio");
+                    auto aud_out = model->encode_wav(wav);
+                    if (!aud_out)
+                        throw std::runtime_error("audio encoder failed: " + aud_out.error().message);
+                    AudOut& ae = aud_out.value();
+                    if (ae.emb.size() != static_cast<size_t>(ae.n_tok) * mm.aud.out_dim)
+                        throw std::runtime_error("audio feature count does not match token_count * out_hidden_size");
+                    if (mm.aud_tok < 0)
+                        throw std::invalid_argument("model audio token ID is not configured");
+
+                    const std::string start_text = pick_special_token(mm.aud_start, {"<|audio>"});
+                    const std::string end_text = pick_special_token(mm.aud_end, {"<audio|>"});
+                    const std::string pad_text = (start_text.empty() || end_text.empty())
+                                                     ? pick_special_token(mm.aud_tok, {"<|audio|>"})
+                                                     : std::string();
+                    if ((start_text.empty() || end_text.empty()) && pad_text.empty())
+                        throw std::invalid_argument("cannot resolve audio delimiter token text");
+
+                    WorkerMediaSlot slot;
+                    slot.modality = MmModAudio;
+                    slot.tag = "__NCNN_MM_" + std::to_string(media_slots.size()) + "__";
+                    slot.key = file_media_key(*path_value);
+                    slot.pad_id = mm.aud_tok;
+                    slot.token_count = ae.n_tok;
+                    slot.embeddings = std::move(ae.emb);
+                    if (!start_text.empty() && !end_text.empty())
+                    {
+                        slot.left_anchor_id = mm.aud_start;
+                        slot.right_anchor_id = mm.aud_end;
+                        slot.emit_outer_anchors = true;
+                        flattened += start_text + slot.tag + end_text;
+                    }
+                    else
+                    {
+                        slot.left_anchor_id = mm.aud_tok;
+                        slot.right_anchor_id = mm.aud_tok;
+                        slot.emit_outer_anchors = false;
+                        flattened += pad_text + slot.tag + pad_text;
+                    }
+                    media_slots.push_back(std::move(slot));
                 }
                 else
                 {
@@ -865,9 +1247,10 @@ private:
             throw std::runtime_error(encoded.error().message);
         }
         std::vector<int32_t> tokens = std::move(encoded).value();
-        if (slots.empty())
+        if (slots.empty() && media_slots.empty())
             return tokens;
 
+        const uint32_t discrete_patch = mm.vit.patch != 0 ? mm.vit.patch : 16;
         for (std::size_t slot_index = 0; slot_index < slots.size(); ++slot_index)
         {
             const WorkerImageSlot& slot = slots[slot_index];
@@ -891,8 +1274,8 @@ private:
             if (header_ids.empty())
                 throw std::runtime_error("failed to encode image size header");
 
-            const uint32_t grid_h = slot.height / 16;
-            const uint32_t grid_w = slot.width / 16;
+            const uint32_t grid_h = slot.height / discrete_patch;
+            const uint32_t grid_w = slot.width / discrete_patch;
             std::vector<int32_t> replacement;
             replacement.reserve(2 + header_ids.size() + grid_h + slot.codes.size());
             replacement.push_back(vision.img_start_id);
@@ -909,6 +1292,150 @@ private:
             const std::ptrdiff_t pos = std::distance(tokens.begin(), found);
             tokens.erase(tokens.begin() + pos, tokens.begin() + pos + static_cast<std::ptrdiff_t>(pattern.size()));
             tokens.insert(tokens.begin() + pos, replacement.begin(), replacement.end());
+        }
+
+        if (media_slots.empty())
+            return tokens;
+
+        struct MropeRegion
+        {
+            uint32_t row_begin = 0;
+            uint32_t token_count = 0;
+            uint32_t grid_t = 1;
+            uint32_t grid_h = 0;
+            uint32_t grid_w = 0;
+        };
+        std::vector<MropeRegion> mrope_regions;
+
+        if (multimodal != nullptr)
+        {
+            multimodal->active = true;
+            multimodal->hidden_size = model->descriptor().hidden_size;
+        }
+
+        for (WorkerMediaSlot& slot : media_slots)
+        {
+            const std::vector<int32_t> tag_ids = encode_text_ids(slot.tag);
+            if (tag_ids.empty())
+                throw std::runtime_error("failed to encode internal multimodal marker");
+            std::vector<int32_t> pattern;
+            pattern.reserve(tag_ids.size() + 2);
+            pattern.push_back(slot.left_anchor_id);
+            pattern.insert(pattern.end(), tag_ids.begin(), tag_ids.end());
+            pattern.push_back(slot.right_anchor_id);
+            auto found = std::search(tokens.begin(), tokens.end(), pattern.begin(), pattern.end());
+            if (found == tokens.end())
+                throw std::runtime_error("failed to splice multimodal media into prompt tokens");
+
+            const bool use_vis_rows = slot.vis_row_id >= 0
+                                      && slot.modality != MmModAudio
+                                      && slot.grid_h > 0
+                                      && slot.grid_w > 0
+                                      && slot.token_count == slot.grid_h * slot.grid_w;
+            std::vector<int32_t> replacement;
+            replacement.reserve(slot.token_count + (use_vis_rows ? slot.grid_h : 0) + 2);
+            if (slot.emit_outer_anchors)
+                replacement.push_back(slot.left_anchor_id);
+            if (use_vis_rows)
+            {
+                for (uint32_t r = 0; r < slot.grid_h; ++r)
+                {
+                    replacement.insert(replacement.end(), slot.grid_w, slot.pad_id);
+                    replacement.push_back(slot.vis_row_id);
+                }
+            }
+            else
+            {
+                replacement.insert(replacement.end(), slot.token_count, slot.pad_id);
+            }
+            if (slot.emit_outer_anchors)
+                replacement.push_back(slot.right_anchor_id);
+
+            const std::ptrdiff_t position = std::distance(tokens.begin(), found);
+            tokens.erase(tokens.begin() + position,
+                         tokens.begin() + position + static_cast<std::ptrdiff_t>(pattern.size()));
+            tokens.insert(tokens.begin() + position, replacement.begin(), replacement.end());
+
+            const std::ptrdiff_t delta = static_cast<std::ptrdiff_t>(replacement.size())
+                                         - static_cast<std::ptrdiff_t>(pattern.size());
+            const uint32_t splice_pos = static_cast<uint32_t>(position);
+            if (multimodal != nullptr)
+            {
+                for (WorkerEmbeddingSpan& existing : multimodal->spans)
+                {
+                    if (existing.row_begin > splice_pos)
+                        existing.row_begin = static_cast<uint32_t>(static_cast<std::ptrdiff_t>(existing.row_begin) + delta);
+                }
+            }
+            for (MropeRegion& existing : mrope_regions)
+            {
+                if (existing.row_begin > splice_pos)
+                    existing.row_begin = static_cast<uint32_t>(static_cast<std::ptrdiff_t>(existing.row_begin) + delta);
+            }
+
+            const uint32_t embed_start = splice_pos + (slot.emit_outer_anchors ? 1u : 0u);
+            if (multimodal != nullptr)
+            {
+                if (use_vis_rows)
+                {
+                    const size_t row_elems = static_cast<size_t>(slot.grid_w) * multimodal->hidden_size;
+                    for (uint32_t r = 0; r < slot.grid_h; ++r)
+                    {
+                        std::vector<float> slice(slot.embeddings.begin() + static_cast<std::ptrdiff_t>(r * row_elems),
+                                                 slot.embeddings.begin() + static_cast<std::ptrdiff_t>((r + 1) * row_elems));
+                        multimodal->spans.push_back({embed_start + r * (slot.grid_w + 1), std::move(slice), slot.modality});
+                    }
+                }
+                else
+                {
+                    multimodal->spans.push_back({embed_start, std::move(slot.embeddings), slot.modality});
+                }
+                if (!slot.key.empty())
+                    multimodal->media.push_back({slot.key, embed_start + slot.token_count});
+            }
+            if (!use_vis_rows && mm.uses_mrope && slot.modality != MmModAudio)
+                mrope_regions.push_back({embed_start, slot.token_count, slot.grid_t, slot.grid_h, slot.grid_w});
+        }
+
+        if (multimodal != nullptr && mm.uses_mrope && !mrope_regions.empty())
+        {
+            std::sort(mrope_regions.begin(), mrope_regions.end(),
+                      [](const MropeRegion& a, const MropeRegion& b) { return a.row_begin < b.row_begin; });
+            multimodal->mrope_positions.assign(tokens.size() * 3, 0);
+            int64_t current = 0;
+            size_t index = 0;
+            size_t region_idx = 0;
+            while (index < tokens.size())
+            {
+                if (region_idx < mrope_regions.size() && index == mrope_regions[region_idx].row_begin)
+                {
+                    const MropeRegion& reg = mrope_regions[region_idx++];
+                    const uint32_t llm_t = std::max<uint32_t>(1, reg.grid_t);
+                    const uint32_t llm_h = std::max<uint32_t>(1, reg.grid_h);
+                    const uint32_t llm_w = std::max<uint32_t>(1, reg.grid_w);
+                    const uint32_t spatial_count = llm_h * llm_w;
+                    const uint32_t frame_advance = std::max(llm_h, llm_w);
+                    for (uint32_t token_index = 0; token_index < reg.token_count && index + token_index < tokens.size(); ++token_index)
+                    {
+                        const uint32_t frame = token_index / spatial_count;
+                        const uint32_t spatial = token_index % spatial_count;
+                        const int64_t base = current + static_cast<int64_t>(frame) * frame_advance;
+                        multimodal->mrope_positions[(index + token_index) * 3] = base;
+                        multimodal->mrope_positions[(index + token_index) * 3 + 1] = base + spatial / llm_w;
+                        multimodal->mrope_positions[(index + token_index) * 3 + 2] = base + spatial % llm_w;
+                    }
+                    current += static_cast<int64_t>(llm_t) * frame_advance;
+                    index += reg.token_count;
+                }
+                else
+                {
+                    multimodal->mrope_positions[index * 3] = current;
+                    multimodal->mrope_positions[index * 3 + 1] = current;
+                    multimodal->mrope_positions[index * 3 + 2] = current;
+                    ++current;
+                    ++index;
+                }
+            }
         }
         return tokens;
     }
@@ -1002,6 +1529,7 @@ private:
             flush_pending_text();
             flush_vis_batch();
             worker_session.committed_tokens.clear();
+            worker_session.committed_media.clear();
             const std::string reset_error = reset_session_error(session);
             generation_running.store(false);
             if (!reset_error.empty())
@@ -1057,43 +1585,55 @@ private:
                 });
             }
 
-            auto generated = session->generate(request.prompt_tokens,
-                                               request.options,
-                                               [this, &emit_text_token, &pending_utf8, &pending_tokens,
-                                                &flush_pending_text, &vis_batch, &flush_vis_batch](const StreamToken& token) {
-                                                   if (native_text_supported && !token.is_stop_token && vision.is_stream_visual_token(token.token_id))
-                                                   {
-                                                       flush_pending_text();
-                                                       pending_utf8.clear();
-                                                       vis_batch.push_back(token.token_id);
-                                                       if (vis_batch.size() >= 16 || token.token_id == vision.vis_row_id)
-                                                           flush_vis_batch();
-                                                       return !cancel_requested.load();
-                                                   }
-                                                   flush_vis_batch();
-                                                   if (!native_text_supported)
-                                                   {
-                                                       emit_text_token(token, {});
-                                                   }
-                                                   else
-                                                   {
-                                                       auto decoded = model->decode(token.token_id, pending_utf8);
-                                                       if (!decoded)
-                                                           throw std::runtime_error(decoded.error().message);
-                                                       std::string text = std::move(decoded).value();
-                                                       if (!pending_tokens.empty() || !pending_utf8.empty())
-                                                       {
-                                                           StreamToken buffered = token;
-                                                           buffered.text = std::move(text);
-                                                           pending_tokens.push_back(std::move(buffered));
-                                                           if (pending_utf8.empty())
-                                                               flush_pending_text();
-                                                       }
-                                                       else
-                                                           emit_text_token(token, text);
-                                                   }
-                                                   return !cancel_requested.load();
-                                               });
+            const TokenStreamCallback stream_callback = [this, &emit_text_token, &pending_utf8, &pending_tokens,
+                                                         &flush_pending_text, &vis_batch, &flush_vis_batch](const StreamToken& token) {
+                if (native_text_supported && !token.is_stop_token && vision.is_stream_visual_token(token.token_id))
+                {
+                    flush_pending_text();
+                    pending_utf8.clear();
+                    vis_batch.push_back(token.token_id);
+                    if (vis_batch.size() >= 16 || token.token_id == vision.vis_row_id)
+                        flush_vis_batch();
+                    return !cancel_requested.load();
+                }
+                flush_vis_batch();
+                if (!native_text_supported)
+                {
+                    emit_text_token(token, {});
+                }
+                else
+                {
+                    auto decoded = model->decode(token.token_id, pending_utf8);
+                    if (!decoded)
+                        throw std::runtime_error(decoded.error().message);
+                    std::string text = std::move(decoded).value();
+                    if (!pending_tokens.empty() || !pending_utf8.empty())
+                    {
+                        StreamToken buffered = token;
+                        buffered.text = std::move(text);
+                        pending_tokens.push_back(std::move(buffered));
+                        if (pending_utf8.empty())
+                            flush_pending_text();
+                    }
+                    else
+                        emit_text_token(token, text);
+                }
+                return !cancel_requested.load();
+            };
+            const bool multimodal_request = request.multimodal && request.multimodal->active;
+            MultimodalPrefill multimodal;
+            std::vector<MultimodalEmbeddingSpan> spans;
+            if (multimodal_request)
+            {
+                spans.reserve(request.multimodal->spans.size());
+                for (const WorkerEmbeddingSpan& span : request.multimodal->spans)
+                    spans.push_back({span.row_begin, span.values, span.modality});
+                multimodal.embedding_spans = spans;
+                multimodal.mrope_positions = request.multimodal->mrope_positions;
+            }
+            Result<GenerationResult> generated = multimodal_request
+                                                     ? session->generate(request.prompt_tokens, request.options, stream_callback, {}, &multimodal)
+                                                     : session->generate(request.prompt_tokens, request.options, stream_callback);
             stop_metrics();
             if (metrics_error)
                 std::rethrow_exception(metrics_error);
@@ -1132,9 +1672,16 @@ private:
             {
                 for (uint64_t index = 0; index < sequence_length - request.prompt_count; ++index)
                     worker_session.committed_tokens.push_back(generation.tokens[static_cast<size_t>(index)].token_id);
+                if (request.multimodal && request.multimodal->active)
+                    worker_session.committed_media = request.multimodal->media;
+                else
+                    worker_session.committed_media.clear();
             }
             else
+            {
                 worker_session.committed_tokens.clear();
+                worker_session.committed_media.clear();
+            }
 
             const char* stop_reason = (generation.stopped_by_callback && cancel_requested.load()) ? "cancelled"
                                       : generation.stopped_by_stop_token                          ? "stop_token"
@@ -1212,6 +1759,7 @@ private:
             throw std::invalid_argument("cannot reset while a generation is active; cancel it first");
         WorkerSession& worker_session = find_session(*session_id);
         worker_session.committed_tokens.clear();
+        worker_session.committed_media.clear();
         auto reset = worker_session.session->reset();
         if (!reset)
         {
@@ -1238,7 +1786,10 @@ private:
         std::vector<int32_t> replay_tokens;
         if (messages)
         {
-            replay_tokens = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true));
+            WorkerMultimodalPrompt compact_mm;
+            replay_tokens = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true), &compact_mm);
+            if (compact_mm.active)
+                throw std::invalid_argument("compact supports text-only message replay");
             if (replay_tokens.empty())
                 throw std::invalid_argument("chat template did not produce prompt tokens");
         }
@@ -1258,6 +1809,7 @@ private:
             return;
         }
         worker_session.committed_tokens.clear();
+        worker_session.committed_media.clear();
         auto reset = worker_session.session->reset();
         if (!reset)
         {
@@ -1295,7 +1847,7 @@ private:
         const auto messages = find_manifest_member(request, "messages");
         std::vector<int32_t> prompt_tokens;
         if (messages)
-            prompt_tokens = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true));
+            prompt_tokens = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true), nullptr);
         const SessionMetrics metrics = worker_session.session->metrics();
         JsonObject result = event_json("stats", {});
         result.add_string("session_id", *session_id);
@@ -1373,15 +1925,80 @@ private:
         if (!messages)
         {
             worker_session.committed_tokens.clear();
+            worker_session.committed_media.clear();
             return true;
         }
 
         const std::vector<int32_t>& committed = worker_session.committed_tokens;
         const uint64_t sequence_length = worker_session.session->sequence_length();
-        parsed.prefix_reused = !committed.empty()
-                               && committed.size() == sequence_length
-                               && full_prompt.size() > committed.size()
-                               && std::equal(committed.begin(), committed.end(), full_prompt.begin());
+        bool reusable = !committed.empty()
+                        && committed.size() == sequence_length
+                        && full_prompt.size() > committed.size()
+                        && std::equal(committed.begin(), committed.end(), full_prompt.begin());
+        if (reusable && parsed.multimodal && parsed.multimodal->active)
+        {
+            const size_t prefix = committed.size();
+            const uint32_t hidden_size = parsed.multimodal->hidden_size;
+            for (const WorkerEmbeddingSpan& span : parsed.multimodal->spans)
+            {
+                const size_t rows = hidden_size == 0 ? 0 : span.values.size() / hidden_size;
+                if (rows == 0)
+                    continue;
+                const size_t span_end = static_cast<size_t>(span.row_begin) + rows;
+                if (span.row_begin < prefix && span_end > prefix)
+                {
+                    reusable = false;
+                    break;
+                }
+            }
+            if (reusable)
+            {
+                // Reused KV rows still carry the historical embeddings, so their
+                // source tensors must match what was committed with the prefix.
+                const auto historical = [prefix](const std::vector<WorkerMediaIdentity>& media) {
+                    std::vector<WorkerMediaIdentity> subset;
+                    for (const WorkerMediaIdentity& identity : media)
+                    {
+                        if (identity.row_end <= prefix)
+                            subset.push_back(identity);
+                    }
+                    return subset;
+                };
+                reusable = historical(worker_session.committed_media) == historical(parsed.multimodal->media);
+            }
+            if (reusable)
+            {
+                // Only media in the delta needs embeddings; historical spans are
+                // already represented in the committed KV state.
+                std::vector<WorkerEmbeddingSpan> delta_spans;
+                delta_spans.reserve(parsed.multimodal->spans.size());
+                for (WorkerEmbeddingSpan& span : parsed.multimodal->spans)
+                {
+                    const size_t rows = hidden_size == 0 ? 0 : span.values.size() / hidden_size;
+                    if (rows == 0 || static_cast<size_t>(span.row_begin) + rows <= prefix)
+                        continue;
+                    span.row_begin = static_cast<uint32_t>(static_cast<size_t>(span.row_begin) - prefix);
+                    delta_spans.push_back(std::move(span));
+                }
+                parsed.multimodal->spans = std::move(delta_spans);
+                if (!parsed.multimodal->mrope_positions.empty())
+                {
+                    if (parsed.multimodal->mrope_positions.size() == full_prompt.size() * 3)
+                    {
+                        const int64_t* begin = parsed.multimodal->mrope_positions.data() + prefix * 3;
+                        parsed.multimodal->mrope_positions.assign(begin, begin + (full_prompt.size() - prefix) * 3);
+                    }
+                    else
+                    {
+                        parsed.multimodal->mrope_positions.clear();
+                    }
+                }
+                // Keep the non-speculative multimodal prefill path even for a
+                // text-only delta: the committed KV holds embedding rows.
+                parsed.multimodal->active = true;
+            }
+        }
+        parsed.prefix_reused = reusable;
         if (parsed.prefix_reused)
         {
             parsed.prompt_tokens.assign(full_prompt.begin() + static_cast<std::ptrdiff_t>(committed.size()),
@@ -1393,10 +2010,12 @@ private:
             if (!reset)
             {
                 worker_session.committed_tokens.clear();
+                worker_session.committed_media.clear();
                 emit_error(parsed.request_id, reset.error().message, error_code_name(reset.error().code));
                 return false;
             }
             worker_session.committed_tokens.clear();
+            worker_session.committed_media.clear();
             parsed.prompt_tokens = std::move(full_prompt);
         }
         worker_session.committed_tokens.insert(worker_session.committed_tokens.end(),
@@ -1419,11 +2038,14 @@ private:
         if (messages.has_value() == prompt.has_value())
             throw std::invalid_argument("generate requires exactly one of messages or prompt_tokens");
         std::vector<int32_t> full_prompt;
+        WorkerMultimodalPrompt multimodal;
         if (messages)
         {
-            full_prompt = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true));
+            full_prompt = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true), &multimodal);
             if (full_prompt.empty())
                 throw std::invalid_argument("chat template did not produce prompt tokens");
+            if (multimodal.active)
+                parsed.multimodal = std::make_shared<WorkerMultimodalPrompt>(std::move(multimodal));
             if (find_manifest_member(request, "assistant_prefix"))
             {
                 const auto prefix = json_string(request, "assistant_prefix");
@@ -1459,10 +2081,55 @@ private:
         catch (...)
         {
             worker_session.committed_tokens.clear();
+            worker_session.committed_media.clear();
             generation_running.store(false);
             active_request_id.clear();
             emit_error(request_id, "could not start generation thread", "worker_exception");
         }
+    }
+
+    void handle_decode_image(std::string_view request)
+    {
+        const std::string request_id = json_string(request, "request_id").value_or("decode_image");
+        const auto h = json_integer(request, "height");
+        const auto w = json_integer(request, "width");
+        const auto codes_i64 = json_integer_array(request, "codes");
+        const auto out_path = json_string(request, "path");
+        if (!h || !w || !codes_i64 || !out_path || out_path->empty() || *h <= 0 || *w <= 0
+            || *h > std::numeric_limits<uint32_t>::max()
+            || *w > std::numeric_limits<uint32_t>::max())
+        {
+            throw std::invalid_argument("decode_image requires positive height, width, codes array, and output BMP path");
+        }
+        std::vector<int32_t> codes;
+        codes.reserve(codes_i64->size());
+        for (const int64_t code : *codes_i64)
+        {
+            if (code < std::numeric_limits<int32_t>::min() || code > std::numeric_limits<int32_t>::max())
+                throw std::invalid_argument("decode_image codes contains an out-of-range integer");
+            codes.push_back(static_cast<int32_t>(code));
+        }
+        auto decoded = model->decode_bmp(codes, static_cast<uint32_t>(*h), static_cast<uint32_t>(*w));
+        if (!decoded)
+        {
+            emit_error(request_id, decoded.error().message, error_code_name(decoded.error().code));
+            return;
+        }
+        const std::vector<uint8_t>& bmp = decoded.value();
+        std::ofstream out(*out_path, std::ios::binary | std::ios::trunc);
+        if (!out)
+            throw std::runtime_error("cannot open decode_image output file: " + *out_path);
+        out.write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));
+        if (!out)
+            throw std::runtime_error("cannot write decode_image output file: " + *out_path);
+
+        JsonObject result = event_json("decoded_image", request_id);
+        result.add_bool("ok", true);
+        result.add_uint("height", static_cast<uint64_t>(*h));
+        result.add_uint("width", static_cast<uint64_t>(*w));
+        result.add_uint("bytes", bmp.size());
+        result.add_string("path", *out_path);
+        emit(result.finish());
     }
 
     void handle_cancel(std::string_view request)
@@ -1525,6 +2192,8 @@ public:
                     handle_stats(line);
                 else if (*operation == "cancel")
                     handle_cancel(line);
+                else if (*operation == "decode_image")
+                    handle_decode_image(line);
                 else if (*operation == "shutdown")
                 {
                     cancel_requested.store(true);

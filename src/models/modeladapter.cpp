@@ -3,6 +3,7 @@
 #include "json.h"
 #include "kernels/int4.h"
 #include "kernels/qnk.h"
+#include "multimodal/mm.h"
 #include "ncnn/moe/modeladapter.h"
 #include "safetensors.h"
 #include "storage/mappedfile.h"
@@ -1284,6 +1285,113 @@ Result<void> add_mxfp4_expert(WeightMapping& mapping,
     if (!tensor)
         return tensor.error();
     mapping.emplace(target_name, std::move(tensor).value());
+    return {};
+}
+
+Result<void> parse_mrope_config(const std::string& rope_json,
+                                uint32_t rotary_dimension,
+                                AttentionDescriptor& attention,
+                                const char* prefix)
+{
+    if (!find_manifest_member(rope_json, "mrope_section"))
+        return {};
+    auto sections = read_manifest_uint32_array(rope_json, "mrope_section", prefix);
+    if (!sections || sections.value().size() != 3)
+        return Error{ErrorCode::InvalidModel, std::string("unsupported ") + prefix + "mRoPE sections"};
+    const uint32_t sum = sections.value()[0] + sections.value()[1] + sections.value()[2];
+    if (sum == 0 || sum * 2 != rotary_dimension)
+        return Error{ErrorCode::InvalidModel, std::string("unsupported ") + prefix + "mRoPE sections"};
+    attention.mrope_section[0] = sections.value()[0];
+    attention.mrope_section[1] = sections.value()[1];
+    attention.mrope_section[2] = sections.value()[2];
+    attention.mrope_interleaved = 0;
+    if (find_manifest_member(rope_json, "mrope_interleaved"))
+    {
+        auto interleaved = read_manifest_bool(rope_json, "mrope_interleaved", prefix);
+        if (!interleaved)
+            return interleaved.error();
+        attention.mrope_interleaved = interleaved.value() ? 1u : 0u;
+    }
+    attention.flags |= AttentionDescriptorMrope;
+    return {};
+}
+
+Result<void> parse_qwen_vision_config(const std::string& root_json,
+                                      MoeModelDescriptor& descriptor,
+                                      const char* prefix)
+{
+    const auto vision_member = find_manifest_member(root_json, "vision_config");
+    if (!vision_member || *vision_member == "null")
+        return {};
+    if (vision_member->empty() || vision_member->front() != '{')
+        return Error{ErrorCode::InvalidModel, std::string("invalid ") + prefix + "vision_config"};
+    const std::string vision_json(*vision_member);
+
+    const auto read_u32_opt = [&](const char* primary, const char* fallback, uint32_t def) -> uint32_t {
+        if (find_manifest_member(vision_json, primary))
+        {
+            auto v = read_manifest_uint32(vision_json, primary, prefix);
+            if (v)
+                return v.value();
+        }
+        if (fallback != nullptr && find_manifest_member(vision_json, fallback))
+        {
+            auto v = read_manifest_uint32(vision_json, fallback, prefix);
+            if (v)
+                return v.value();
+        }
+        return def;
+    };
+
+    VitCfg v;
+    v.arch = VisArch::Qwen;
+    v.depth = read_u32_opt("depth", "num_hidden_layers", 12);
+    v.dim = read_u32_opt("hidden_size", nullptr, 768);
+    v.nh = read_u32_opt("num_heads", "num_attention_heads", 12);
+    v.kv_nh = v.nh;
+    v.hd = v.nh != 0 ? v.dim / v.nh : 0;
+    v.inter = read_u32_opt("intermediate_size", nullptr, 3072);
+    v.patch = read_u32_opt("patch_size", nullptr, 16);
+    v.tp = read_u32_opt("temporal_patch_size", nullptr, 2);
+    v.merge = read_u32_opt("spatial_merge_size", nullptr, 2);
+    v.out_dim = read_u32_opt("out_hidden_size", nullptr, descriptor.hidden_size);
+    v.pos_sz = read_u32_opt("num_position_embeddings", nullptr, 2304);
+    v.eps = optional_manifest_float(vision_json, "layer_norm_epsilon",
+                                    optional_manifest_float(vision_json, "rms_norm_eps", 1e-6f));
+    v.theta = optional_manifest_float(vision_json, "rope_theta", 10000.0f);
+
+    if (v.depth == 0 || v.dim == 0 || v.nh == 0
+        || v.dim % v.nh != 0 || v.inter == 0
+        || v.patch == 0 || v.tp == 0 || v.merge == 0
+        || v.out_dim != descriptor.hidden_size)
+    {
+        return Error{ErrorCode::InvalidModel, std::string("unsupported ") + prefix + "vision_config dimensions"};
+    }
+
+    MmCfg mm = descriptor.mm_cfg ? *descriptor.mm_cfg : MmCfg{};
+    mm.in_mods |= MmModImage | MmModVideo;
+    mm.vis_mode = VisMode::Continuous;
+    mm.vit = v;
+    mm.uses_mrope = true;
+    mm.min_px = 65536;
+    mm.max_px = 16777216;
+    for (int i = 0; i < 3; ++i)
+    {
+        mm.mean[i] = 0.5f;
+        mm.std[i] = 0.5f;
+    }
+
+    if (const auto id = json_integer(root_json, "image_token_id"); id && *id >= 0)
+        mm.img_tok = static_cast<int32_t>(*id);
+    if (const auto id = json_integer(root_json, "video_token_id"); id && *id >= 0)
+        mm.vid_tok = static_cast<int32_t>(*id);
+    if (const auto id = json_integer(root_json, "vision_start_token_id"); id && *id >= 0)
+        mm.vis_start = static_cast<int32_t>(*id);
+    if (const auto id = json_integer(root_json, "vision_end_token_id"); id && *id >= 0)
+        mm.vis_end = static_cast<int32_t>(*id);
+
+    descriptor.mm_info = mm.to_info();
+    descriptor.mm_cfg = std::make_shared<MmCfg>(std::move(mm));
     return {};
 }
 

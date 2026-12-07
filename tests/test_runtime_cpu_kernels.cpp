@@ -2,6 +2,8 @@
 #include "test_runtime_support.h"
 
 #include "graph/compiledoperator.h"
+#include "graph/layerplan.h"
+#include "kernels/attention.h"
 #include "kernels/cpu/cpu_macro_ops.h"
 
 namespace ncnn {
@@ -2146,6 +2148,103 @@ void test_cpu_resource_coordination()
         const SchedulerStatistics statistics = scheduler.value()->statistics();
         const uint32_t expected_threads = std::min(requested_threads == 0 ? 4u : requested_threads, scheduler_budget.num_threads);
         check(statistics.num_threads == expected_threads);
+    }
+}
+
+void test_mrope_coefficients()
+{
+    AttentionBlockPlan plan;
+    plan.rope_head_dimension = 64;
+    plan.rope_theta = 10000000.0f;
+    plan.mrope_section[0] = 11;
+    plan.mrope_section[1] = 11;
+    plan.mrope_section[2] = 10;
+    plan.mrope_interleaved = 1;
+    plan.flags |= AttentionBlockMrope;
+    build_rope_plan(plan);
+
+    // Reference: transformers Qwen3_5TextRotaryEmbedding with mrope_section
+    // [11, 11, 10], mrope_interleaved=True, partial_rotary_factor=0.25,
+    // rope_theta=1e7. Only the first 32 of the 64 cos/sin entries are needed
+    // because rotate-half duplicates them.
+    static constexpr int64_t positions[4][3] = {{0, 0, 0}, {1, 2, 3}, {5, 7, 11}, {100, 3, 200}};
+    static constexpr float expected_cosine[4][32] = {
+        {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+         1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+         1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+         1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        {0.540302336f, 0.354335666f, 0.457582027f, 0.975750268f,
+         0.964644730f, 0.970919907f, 0.998814523f, 0.998268545f,
+         0.998577297f, 0.999942243f, 0.999915659f, 0.999930680f,
+         0.999997199f, 0.999995887f, 0.999996603f, 0.999999881f,
+         0.999999821f, 0.999999821f, 1.0f, 1.0f,
+         1.0f, 1.0f, 1.0f, 1.0f,
+         1.0f, 1.0f, 1.0f, 1.0f,
+         1.0f, 1.0f, 1.0f, 1.0f},
+        {0.283662200f, -0.463830531f, -0.640748799f, 0.450592875f,
+         0.595052779f, 0.632184982f, 0.970503986f, 0.978858769f,
+         0.980929136f, 0.998556852f, 0.998966992f, 0.999068499f,
+         0.999929726f, 0.999949694f, 0.999954641f, 0.999996603f,
+         0.999997556f, 0.999997795f, 0.999999821f, 0.999999881f,
+         0.999999881f, 1.0f, 1.0f, 1.0f,
+         1.0f, 1.0f, 1.0f, 1.0f,
+         1.0f, 1.0f, 1.0f, 1.0f},
+        {0.862318873f, -0.239734888f, -0.712180257f, -0.997098923f,
+         0.921039045f, -0.917567074f, 0.156638458f, 0.996105671f,
+         -0.915129960f, 0.476077139f, 0.999810219f, 0.707502842f,
+         0.972014427f, 0.999990761f, 0.985039592f, 0.998631120f,
+         0.999999583f, 0.999269724f, 0.999933302f, 1.0f,
+         0.999964416f, 0.999996781f, 1.0f, 0.999998271f,
+         0.999999821f, 1.0f, 0.999999940f, 1.0f,
+         1.0f, 1.0f, 1.0f, 1.0f},
+    };
+    static constexpr float expected_sine[4][32] = {
+        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {0.841470957f, 0.935118318f, 0.889167428f, 0.218886748f,
+         0.263553679f, 0.239404663f, 0.048677508f, 0.058820575f,
+         0.053323083f, 0.010745872f, 0.012987268f, 0.011772297f,
+         0.002371371f, 0.002866021f, 0.002597890f, 0.000523299f,
+         0.000632456f, 0.000573286f, 0.000115478f, 0.000139566f,
+         0.000126509f, 0.000025483f, 0.000030799f, 0.000027917f,
+         0.000005623f, 0.000006796f, 0.000006161f, 0.000001241f,
+         0.000001500f, 0.000001359f, 0.000000274f, 0.000000331f},
+        {-0.958924294f, -0.885923922f, -0.767750621f, 0.892729521f,
+         0.803686619f, 0.774817467f, 0.241085097f, 0.204537228f,
+         0.194365650f, 0.053704541f, 0.045441061f, 0.043152682f,
+         0.011856591f, 0.010030920f, 0.009525463f, 0.002616492f,
+         0.002213593f, 0.002102047f, 0.000577391f, 0.000488481f,
+         0.000463866f, 0.000127415f, 0.000107795f, 0.000102363f,
+         0.000028117f, 0.000023787f, 0.000022589f, 0.000006205f,
+         0.000005249f, 0.000004985f, 0.000001369f, 0.000001158f},
+        {-0.506365657f, 0.970838368f, -0.701996624f, -0.076116674f,
+         0.389470309f, -0.397580981f, -0.987655997f, 0.088167191f,
+         -0.403158993f, 0.879403532f, 0.019480217f, 0.706710517f,
+         0.234921083f, 0.004299025f, 0.172328323f, 0.052306030f,
+         0.000948683f, 0.038209759f, 0.011547563f, 0.000209349f,
+         0.008433831f, 0.002548294f, 0.000046198f, 0.001861143f,
+         0.000562341f, 0.000010195f, 0.000410705f, 0.000124094f,
+         0.000002250f, 0.000090632f, 0.000027384f, 0.000000496f},
+    };
+
+    for (size_t position = 0; position < 4; ++position)
+    {
+        std::array<float, 32> cosine{};
+        std::array<float, 32> sine{};
+        prepare_mrope_coefficients(64,
+                                   positions[position][0],
+                                   positions[position][1],
+                                   positions[position][2],
+                                   plan,
+                                   cosine.data(),
+                                   sine.data());
+        for (size_t index = 0; index < 32; ++index)
+        {
+            check_near(cosine[index], expected_cosine[position][index], 1e-5f);
+            check_near(sine[index], expected_sine[position][index], 1e-5f);
+        }
     }
 }
 

@@ -160,6 +160,10 @@ static Result<void> dispatch_experts_general(std::span<const float> router_logit
         return Error{ErrorCode::InvalidArgument, "invalid group-limited routing dimensions"};
     if (!options.explicit_expert_ids.empty() && options.explicit_expert_ids.size() != static_cast<size_t>(token_count) * options.top_k)
         return Error{ErrorCode::InvalidArgument, "explicit expert ids must match token_count * top_k"};
+    if (!options.vision_selection_bias.empty() && options.vision_selection_bias.size() != options.expert_count)
+        return Error{ErrorCode::InvalidArgument, "vision selection bias size must match expert count"};
+    if (!options.token_is_vision.empty() && options.token_is_vision.size() != token_count)
+        return Error{ErrorCode::InvalidArgument, "vision token mask size must match token count"};
     if (!std::isfinite(options.routed_scaling_factor) || options.routed_scaling_factor <= 0.0f)
         return Error{ErrorCode::InvalidArgument, "routed scaling factor must be finite and positive"};
     if (options.normalization != RouterNormalization::None && options.normalization != RouterNormalization::SelectedExperts)
@@ -178,9 +182,11 @@ static Result<void> dispatch_experts_general(std::span<const float> router_logit
                               && renormalize
                               && options.group_count == 0
                               && options.selection_bias.empty()
-                              && options.explicit_expert_ids.empty();
+                              && options.explicit_expert_ids.empty()
+                              && options.token_is_vision.empty();
     const bool explicit_scores = !options.explicit_expert_ids.empty()
-                                 && options.score_function != RouterScoreFunction::Softmax;
+                                 && options.score_function != RouterScoreFunction::Softmax
+                                 && options.token_is_vision.empty();
     std::vector<float>& scores = result.scores;
     if (!softmax_topk && !explicit_scores)
         scores.reserve(options.expert_count);
@@ -244,14 +250,20 @@ static Result<void> dispatch_experts_general(std::span<const float> router_logit
         }
         else
         {
-            if (!explicit_scores)
+            const bool is_vision = !options.token_is_vision.empty() && options.token_is_vision[token_index] != 0;
+            const std::span<const float> active_bias = (is_vision && !options.vision_selection_bias.empty())
+                                                           ? options.vision_selection_bias
+                                                           : options.selection_bias;
+            const bool use_explicit = !options.explicit_expert_ids.empty() && !is_vision;
+            const bool token_explicit_scores = use_explicit && options.score_function != RouterScoreFunction::Softmax;
+            if (!token_explicit_scores)
                 router_scores(logits, options.expert_count, options.score_function, scores);
-            if (options.explicit_expert_ids.empty())
+            if (!use_explicit)
             {
                 if (options.group_count != 0)
-                    select_group_topk_routes(scores.data(), options.selection_bias, options, group_scores, selected);
+                    select_group_topk_routes(scores.data(), active_bias, options, group_scores, selected);
                 else
-                    select_topk_routes(scores.data(), options.selection_bias, options.expert_count, options.top_k, selected);
+                    select_topk_routes(scores.data(), active_bias, options.expert_count, options.top_k, selected);
             }
             else
             {
@@ -261,21 +273,25 @@ static Result<void> dispatch_experts_general(std::span<const float> router_logit
                     const uint32_t expert_id = options.explicit_expert_ids[static_cast<size_t>(token_index) * options.top_k + route_index];
                     if (expert_id >= options.expert_count)
                         return Error{ErrorCode::InvalidArgument, "explicit expert id is out of range"};
-                    const float score = explicit_scores ? score_router_logit(logits[expert_id], options.score_function)
-                                                        : scores[expert_id];
+                    const float score = token_explicit_scores ? score_router_logit(logits[expert_id], options.score_function)
+                                                              : scores[expert_id];
                     selected.push_back({expert_id, score});
                 }
             }
             for (const RouteCandidate& candidate : selected)
-                selected_sum += explicit_scores ? candidate.score : scores[candidate.expert_id];
+                selected_sum += token_explicit_scores ? candidate.score : scores[candidate.expert_id];
         }
 
         if (renormalize && selected_sum <= 0.0f)
             return Error{ErrorCode::InvalidModel, "selected router weights have a non-positive sum"};
+        const bool use_candidate_score = softmax_topk
+                                         || (!options.explicit_expert_ids.empty()
+                                             && options.score_function != RouterScoreFunction::Softmax
+                                             && !(!options.token_is_vision.empty() && options.token_is_vision[token_index] != 0));
         for (uint32_t rank = 0; rank < selected.size(); ++rank)
         {
             const RouteCandidate& candidate = selected[rank];
-            const float score = softmax_topk || explicit_scores ? candidate.score : scores[candidate.expert_id];
+            const float score = use_candidate_score ? candidate.score : scores[candidate.expert_id];
             float weight = (renormalize ? score / selected_sum : score) * options.routed_scaling_factor;
             if (!options.expert_scale.empty())
                 weight *= options.expert_scale[candidate.expert_id];
@@ -321,7 +337,8 @@ Result<void> forward_router(std::span<const float> router_logits,
     static constexpr uint32_t stack_top_k = 16;
     if (token_count != 1
         || options.top_k > stack_top_k
-        || options.group_count != 0)
+        || options.group_count != 0
+        || !options.token_is_vision.empty())
     {
         return dispatch_experts_general(router_logits, token_count, options, result);
     }

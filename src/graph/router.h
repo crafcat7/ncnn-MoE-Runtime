@@ -43,6 +43,9 @@ struct ExpertDispatchOptions
     float routed_scaling_factor = 1.0f;
     float jitter = 0.0f;
     std::span<const float> selection_bias;
+    // Optional per-token override selection bias and mask for multimodal vision tokens.
+    std::span<const float> vision_selection_bias;
+    std::span<const uint8_t> token_is_vision;
     // Applied after top-k normalization, once per selected Expert.
     std::span<const float> expert_scale;
     std::span<const uint32_t> explicit_expert_ids;
