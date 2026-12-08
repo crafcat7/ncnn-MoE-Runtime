@@ -26,6 +26,7 @@
 
 #include "graph/router.h"
 #include "graph/compiledmodel.h"
+#include "multimodal/mm.h"
 #include "ncnn/moe/session.h"
 
 #include <algorithm>
@@ -436,7 +437,8 @@ static void run_shared_overlap(void* raw)
 static ExpertDispatchOptions route_opt(const CompiledModel& model,
                                        const MoeBlockPlan& moe,
                                        std::span<const int32_t> input_ids,
-                                       std::vector<uint32_t>& explicit_ids)
+                                       std::vector<uint32_t>& explicit_ids,
+                                       std::span<const uint8_t> token_is_vision = {})
 {
     ExpertDispatchOptions options;
     options.expert_count = static_cast<uint32_t>(moe.experts.size());
@@ -449,6 +451,10 @@ static ExpertDispatchOptions route_opt(const CompiledModel& model,
     options.jitter = moe.jitter;
     if (moe.router_selection_bias != invalid_tensor_handle)
         options.selection_bias = model.weights.at(moe.router_selection_bias).float32_values();
+    if (moe.router_selection_bias_vl != invalid_tensor_handle)
+        options.vision_selection_bias = model.weights.at(moe.router_selection_bias_vl).float32_values();
+    if (!token_is_vision.empty())
+        options.token_is_vision = token_is_vision;
     if (moe.expert_scale != invalid_tensor_handle)
         options.expert_scale = model.weights.at(moe.expert_scale).float32_values();
     explicit_ids.clear();
@@ -722,13 +728,14 @@ Result<void> forward_model(const CompiledModel& model,
                            SessionStatistics& statistics,
                            SessionState& state,
                            uint64_t position_offset,
-                           LogitsOutput logits_output)
+                           LogitsOutput logits_output,
+                           std::span<const EmbeddingOverride> embedding_overrides,
+                           std::span<const int64_t> mrope_positions)
 {
     const CpuOpenMpThreadLimitScope openmp_scope;
     const ScopedExpertBackendForeground backend_fg(model.expert_backend);
     const WeightStore& weights = model.weights;
     const std::vector<Layer>& layers = model.net.layers;
-    const bool gpu_chain = model.gated_residual_chain;
     if (attn_state_unknown(state))
     {
         return Error{
@@ -753,6 +760,37 @@ Result<void> forward_model(const CompiledModel& model,
 
     const bool use_speculative_context = model.speculative.enabled()
                                          && state.use_speculative_context;
+    if (!mrope_positions.empty())
+    {
+        if (mrope_positions.size() < input_ids.size() * 3)
+            return Error{ErrorCode::InvalidArgument,
+                         "mRoPE positions do not cover the input rows"};
+        if (use_speculative_context)
+            return Error{ErrorCode::InvalidArgument,
+                         "multimodal mRoPE cannot reuse the speculative context"};
+    }
+    std::vector<uint8_t> vision_token_mask;
+    if (!embedding_overrides.empty()
+        && ((model.descriptor.mm_cfg && model.descriptor.mm_cfg->uses_vl_bias)
+            || model.descriptor.hash_routing_layer_count != 0))
+    {
+        vision_token_mask.assign(input_ids.size(), 0);
+        const size_t hidden_size = model.descriptor.hidden_size;
+        for (const EmbeddingOverride& override : embedding_overrides)
+        {
+            if (override.values.empty() || hidden_size == 0)
+                continue;
+            if (override.modality != 0
+                && (override.modality & (MmModImage | MmModVideo)) == 0)
+                continue;
+            const size_t rows = override.values.size() / hidden_size;
+            const size_t end = std::min(input_ids.size(), override.row_begin + rows);
+            for (size_t row = override.row_begin; row < end; ++row)
+                vision_token_mask[row] = 1;
+        }
+    }
+    const bool bypass_gpu_segments = !mrope_positions.empty() || !vision_token_mask.empty();
+    const bool gpu_chain = model.gated_residual_chain && !bypass_gpu_segments;
     const bool needs_mtp_final_hidden = use_speculative_context
                                         && model.speculative.kind == SpeculativeModelKind::Mtp;
     ActivationBuffer& hidden = state.hidden;
@@ -811,8 +849,22 @@ Result<void> forward_model(const CompiledModel& model,
                           input_ids,
                           hidden,
                           model.descriptor.embed_scale);
+        for (const EmbeddingOverride& override : embedding_overrides)
+        {
+            if (override.values.empty())
+                continue;
+            try
+            {
+                overwrite_embedding_rows(hidden, override.row_begin, override.values);
+            }
+            catch (const std::exception& error)
+            {
+                return Error{ErrorCode::InvalidArgument,
+                             std::string("embedding override failed: ") + error.what()};
+            }
+        }
         hyper_connection_expand(hidden, model.descriptor.hyper_connection_multiplier, state.expert_scratch.staged_output);
-        if (model.resident_submission_rows != 0)
+        if (model.resident_submission_rows != 0 && !bypass_gpu_segments)
         {
             if (use_speculative_context)
                 return Error{ErrorCode::InternalError, "resident graph plan cannot consume speculative hidden captures"};
@@ -1008,7 +1060,9 @@ Result<void> forward_model(const CompiledModel& model,
     };
     const auto fwd_attn = [&](const Layer* node, const CompiledLayerPlan& layer, LayerState& layer_state, const MoeBlockPlan& moe) -> Result<void> {
         const ExecutionBackend backend = node->backend;
-        const auto segment = node->backend == ExecutionBackend::Vulkan && node->plan_index < model.gpu_segments.size()
+        const auto segment = (!bypass_gpu_segments
+                              && node->backend == ExecutionBackend::Vulkan
+                              && node->plan_index < model.gpu_segments.size())
                                  ? model.gpu_segments[node->plan_index]
                                  : nullptr;
         if (segment)
@@ -1148,7 +1202,7 @@ Result<void> forward_model(const CompiledModel& model,
         else if (layer.attention.kind == AttentionKind::MultiHeadLatent)
         {
             const auto& fused = model.operators.at_weight(layer.attention.query_a_weight).latent_layer;
-            if (use_layer_fusion && backend == ExecutionBackend::Vulkan && fused)
+            if (use_layer_fusion && !bypass_gpu_segments && backend == ExecutionBackend::Vulkan && fused)
             {
                 auto& positions = state.attention_positions;
                 auto& caches = state.attention_caches;
@@ -1218,16 +1272,18 @@ Result<void> forward_model(const CompiledModel& model,
         }
         else
         {
+            const ExecutionBackend attn_backend = !mrope_positions.empty() ? ExecutionBackend::Cpu : backend;
             auto attention = forward_attention(weights,
                                                model.operators,
                                                layer.attention,
-                                               backend,
+                                               attn_backend,
                                                position_offset,
                                                state.layers[layer.layer_id],
                                                state.attention_scratch,
                                                *attn_input,
                                                state.attention_scratch.output,
-                                               model.opt.optimization_flags);
+                                               model.opt.optimization_flags,
+                                               mrope_positions);
             if (!attention)
                 return attention.error();
             if (model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
@@ -1298,7 +1354,8 @@ Result<void> forward_model(const CompiledModel& model,
     };
     const auto fwd_dispatch = [&](const Layer* node, const CompiledLayerPlan& layer, LayerState& layer_state, const MoeBlockPlan& moe) -> Result<void> {
         ExpertDispatchOptions options = route_opt(model, moe, input_ids,
-                                                  state.expert_scratch.explicit_expert_ids);
+                                                  state.expert_scratch.explicit_expert_ids,
+                                                  vision_token_mask);
         if (!router_fused)
         {
             auto dispatched = forward_router(layer_state.router_logits.values(), static_cast<uint32_t>(layer_state.router_logits.rows()), options, layer_state.dispatch_plan);
@@ -3105,12 +3162,13 @@ static void admit_predict(const CompiledModel& model,
         }
 
         const ExpertPlan& expert = layer.moe.experts[expert_id];
-        if (expert.gate_up_weight == invalid_tensor_handle
+        const TensorHandle primary_weight = ffn_cache_primary_weight(expert);
+        if (primary_weight == invalid_tensor_handle
             || expert.down_weight == invalid_tensor_handle)
         {
             continue;
         }
-        const TensorData& gate_up = model.weights.at(expert.gate_up_weight);
+        const TensorData& gate_up = model.weights.at(primary_weight);
         const TensorData& down = model.weights.at(expert.down_weight);
         if (!gate_up.mxfp4_file_storage
             || !down.mxfp4_file_storage
@@ -3134,12 +3192,13 @@ static void admit_predict(const CompiledModel& model,
         if (token_count >= vulkan_expert_gpu_admission_min_rows
             || uses_vulkan(model.opt.hybrid_mode))
         {
+            const TensorHandle bias_handle = ffn_gate_bias(expert);
             ExpertDemandRequest demand;
             demand.key = expert.cache_key;
             demand.gate_up = std::move(lease.gate_up);
-            demand.gate_up_bias = expert.gate_up_bias == invalid_tensor_handle
+            demand.gate_up_bias = bias_handle == invalid_tensor_handle
                                       ? nullptr
-                                      : &model.weights.at(expert.gate_up_bias);
+                                      : &model.weights.at(bias_handle);
             demand.down = std::move(lease.down);
             demand.down_bias = expert.down_bias == invalid_tensor_handle
                                    ? nullptr

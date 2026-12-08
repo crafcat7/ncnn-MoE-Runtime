@@ -1,5 +1,7 @@
 #include "compiler_internal.h"
 
+#include "kernels/attention.h"
+
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -542,7 +544,13 @@ Result<void> compile_standard_attention(const WeightStore& weights, const std::s
     plan.rope_ntk_alpha = attention.rope_ntk_alpha;
     plan.rope_ntk_beta = attention.rope_ntk_beta;
     plan.attn_scale = attention.attn_scale;
+    plan.mrope_section[0] = attention.mrope_section[0];
+    plan.mrope_section[1] = attention.mrope_section[1];
+    plan.mrope_section[2] = attention.mrope_section[2];
+    plan.mrope_interleaved = attention.mrope_interleaved;
     plan.norm_weight_offset = descriptor.norm_weight_offset;
+    if (has_flag(attention.flags, AttentionDescriptorMrope))
+        plan.flags |= AttentionBlockMrope;
     if (has_flag(attention.flags, AttentionDescriptorSinks))
         plan.flags |= AttentionBlockSink;
     if (has_flag(attention.flags, AttentionDescriptorQueryKeyNorm))
@@ -566,6 +574,13 @@ Result<void> compile_standard_attention(const WeightStore& weights, const std::s
             || plan.rope_head_dimension % 2 != 0))
     {
         return Error{ErrorCode::InvalidModel, "invalid partial rotary dimension"};
+    }
+    if (has_flag(plan.flags, AttentionBlockMrope))
+    {
+        const uint32_t rope_half = (plan.rope_active != 0 ? plan.rope_active : plan.rope_head_dimension) / 2;
+        const uint32_t section_sum = plan.mrope_section[0] + plan.mrope_section[1] + plan.mrope_section[2];
+        if (plan.rope_head_dimension == 0 || rope_half == 0 || section_sum != rope_half)
+            return Error{ErrorCode::InvalidModel, "invalid mRoPE sections"};
     }
     if (has_flag(plan.flags, AttentionBlockQsa))
     {
@@ -697,6 +712,7 @@ Result<void> compile_standard_attention(const WeightStore& weights, const std::s
         if (!ret)
             return ret.error();
     }
+    build_rope_plan(plan);
     return {};
 }
 

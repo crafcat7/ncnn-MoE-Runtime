@@ -4,6 +4,7 @@
 #include "engine/expert.h"
 #include "engine/sessionstate.h"
 #include "graph/compiler.h"
+#include "kernels/ops.h"
 #include "kernels/ops_internal.h"
 #include "models/tensornames.h"
 #include "ncnn/moe/session.h"
@@ -383,6 +384,62 @@ void test_dense_ffn()
             for (uint32_t column = 0; column < expected.size(); ++column)
                 dense_near(state.logits.row(row)[column], expected[column]);
         }
+
+        // Overrides replace prepared rows after the token-table lookup: using
+        // token 5's embedding for row 1 must reproduce token 5's logits while
+        // leaving the other rows unchanged.
+        const TensorData& token_embedding = model.weights.at(model.token_embedding);
+        std::vector<float> replacement(token_embedding.shape[1]);
+        forward_embedding_row(token_embedding, tokens[2], replacement.data());
+        std::array<EmbeddingOverride, 1> overrides{};
+        overrides[0].row_begin = 1;
+        overrides[0].values = std::span<const float>(replacement.data(), replacement.size());
+        SessionState override_state;
+        SessionStatistics override_statistics;
+        auto overridden = forward_model(model,
+                                        tokens,
+                                        override_statistics,
+                                        override_state,
+                                        0,
+                                        LogitsOutput::All,
+                                        overrides);
+        dense_check(static_cast<bool>(overridden), "embedding override prefill failed");
+        for (size_t row = 0; row < tokens.size(); ++row)
+        {
+            const size_t reference_token = row == 1 ? static_cast<size_t>(tokens[2]) : static_cast<size_t>(tokens[row]);
+            const std::vector<float> expected = dense_reference(model, reference_token);
+            for (uint32_t column = 0; column < expected.size(); ++column)
+                dense_near(override_state.logits.row(row)[column], expected[column]);
+        }
+        // Two independent override spans must both be applied (multi-image
+        // prompts replace several separated image-token runs).
+        std::array<EmbeddingOverride, 2> multi_overrides{};
+        multi_overrides[0].row_begin = 1;
+        multi_overrides[0].values = std::span<const float>(replacement.data(), replacement.size());
+        std::vector<float> second_replacement(token_embedding.shape[1]);
+        forward_embedding_row(token_embedding, tokens[0], second_replacement.data());
+        multi_overrides[1].row_begin = 2;
+        multi_overrides[1].values = std::span<const float>(second_replacement.data(), second_replacement.size());
+        SessionState multi_state;
+        SessionStatistics multi_statistics;
+        auto multi = forward_model(model,
+                                   tokens,
+                                   multi_statistics,
+                                   multi_state,
+                                   0,
+                                   LogitsOutput::All,
+                                   multi_overrides);
+        dense_check(static_cast<bool>(multi), "multi-span embedding override prefill failed");
+        for (size_t row = 0; row < tokens.size(); ++row)
+        {
+            const size_t reference_token = row == 1   ? static_cast<size_t>(tokens[2])
+                                           : row == 2 ? static_cast<size_t>(tokens[0])
+                                                      : static_cast<size_t>(tokens[row]);
+            const std::vector<float> expected = dense_reference(model, reference_token);
+            for (uint32_t column = 0; column < expected.size(); ++column)
+                dense_near(multi_state.logits.row(row)[column], expected[column]);
+        }
+
         dense_no_routes(statistics);
         BatchWorkspace workspace;
         std::array<SessionState, 3> states;

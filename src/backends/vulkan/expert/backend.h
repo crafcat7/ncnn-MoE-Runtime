@@ -78,6 +78,7 @@ public:
     uint64_t capacity() const noexcept override;
 
 private:
+    uint64_t reclaim_vram(uint64_t target);
     struct DeviceEntry
     {
         std::shared_ptr<ncnn::VkBlobAllocator> weight_allocator;
@@ -165,6 +166,7 @@ private:
     bool stopping = false;
     std::array<DownloadSlot, 2> download_slots;
     std::atomic<size_t> next_download_slot{0};
+    uint64_t reclaim_id = 0;
     std::thread worker;
 };
 
@@ -209,6 +211,7 @@ public:
     [[nodiscard]] uint64_t physical_limit_rejections() const;
 
 private:
+    uint64_t reclaim_vram(uint64_t target);
     enum class ArcList
     {
         Recent,
@@ -405,6 +408,7 @@ private:
     std::shared_ptr<VulkanContext> vulkan_context;
     std::shared_ptr<ncnn::VkBlobAllocator> expert_weight_allocator;
     std::unique_ptr<VkStagingAllocator> admission_staging_allocator;
+    uint64_t reclaim_id = 0;
     ncnn::Mat admission_upload_scratch;
     std::shared_ptr<ncnn::Pipeline> indexed_pipeline;
     std::shared_ptr<ncnn::Pipeline> input_gather_pipeline;

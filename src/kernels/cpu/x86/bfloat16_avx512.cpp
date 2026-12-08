@@ -1,6 +1,7 @@
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 
 #include "kernels/cpu/x86/x86_internal.h"
+#include "kernels/cpu/scalar/scalar_internal.h"
 
 #include "engine/cpu.h"
 
@@ -318,6 +319,25 @@ void avx512_float_to_bfloat16_array(uint16_t* output,
         const uint32_t rounding = 0x7fffu + ((bits >> 16) & 1u);
         output[index] = static_cast<uint16_t>((bits + rounding) >> 16);
     }
+}
+
+Bf16Status avx512_f32_to_bf16_checked(uint16_t* dst, const float* src, size_t n) noexcept
+{
+    const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
+    const __m512i max_bf16 = _mm512_set1_epi32(0x7f7f7fff);
+    __mmask16 bad = 0;
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16)
+    {
+        const __m512 v = _mm512_loadu_ps(src + i);
+        bad = static_cast<__mmask16>(bad
+                                     | _mm512_cmpgt_epu32_mask(_mm512_and_si512(_mm512_castps_si512(v), abs_mask),
+                                                               max_bf16));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), (__m256i)_mm512_cvtneps_pbh(v));
+    }
+    if (bad != 0)
+        return scalar_f32_to_bf16_checked(dst, src, i);
+    return scalar_f32_to_bf16_checked(dst + i, src + i, n - i);
 }
 
 float avx512_bfloat16_pair_dot(const uint16_t* left,

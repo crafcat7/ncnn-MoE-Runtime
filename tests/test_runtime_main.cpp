@@ -29,6 +29,7 @@ static const TestCase k_test_cases[] = {
     {"cpu_kernels", "int8_float_dot", test_int8_float_dot},
     {"cpu_kernels", "hyper_connection_vector_kernels", test_hyper_connection_vector_kernels},
     {"cpu_kernels", "float_rope_kernel", test_float_rope_kernel},
+    {"cpu_kernels", "mrope_coefficients", test_mrope_coefficients},
     {"cpu_kernels", "float_silu_mul", test_float_silu_mul},
     {"cpu_kernels", "float_sigmoid_mul", test_float_sigmoid_mul},
     {"cpu_kernels", "dense_expert_thread_budget", test_dense_expert_thread_budget},
@@ -129,6 +130,14 @@ static const TestCase k_test_cases[] = {
     {"nemotronh", "mamba2_prefill_decode_and_reference", test_mamba2_prefill_decode_and_reference},
     {"nemotronh", "hybrid_compile_and_execute", test_nemotronh_hybrid_compile_and_execute},
     {"nemotronh", "tokenizer_and_vision_tokens", test_nemotronh_tokenizer_and_vision_tokens},
+    {"nemotronh", "vulkan_experts_and_deferred_bf16", test_nemotronh_vulkan_experts_and_deferred_bf16},
+
+    {"multimodal", "bmp_and_wav", test_mm_bmp_and_wav},
+    {"multimodal", "adapters", test_mm_adapters},
+    {"multimodal", "bmp_discrete_roundtrip", test_mm_bmp_discrete_roundtrip},
+    {"multimodal", "audio_conformer", test_mm_audio_conformer},
+    {"multimodal", "multispan_prefill", test_mm_multispan_prefill},
+    {"multimodal", "vit_forward", test_mm_vit_forward},
 };
 
 static bool matches_case_filter(const TestCase& tc, std::string_view filter) noexcept

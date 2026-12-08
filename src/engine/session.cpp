@@ -198,7 +198,7 @@ void Session::commit_execution(uint64_t prefill_tokens, uint64_t decode_tokens)
     state->execution_failed = false;
 }
 
-Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids)
+Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids, const MultimodalPrefill* multimodal)
 {
     auto valid_state = validate_execution_state(*state);
     if (!valid_state)
@@ -213,6 +213,29 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids)
     auto valid_tokens = validate_token_ids(model->descriptor(), input_ids);
     if (!valid_tokens)
         return valid_tokens.error();
+
+    const uint32_t hidden_size = model->descriptor().hidden_size;
+    if (multimodal != nullptr)
+    {
+        for (const MultimodalEmbeddingSpan& span : multimodal->embedding_spans)
+        {
+            if (span.values.size() % hidden_size != 0)
+                return Error{ErrorCode::InvalidArgument, "multimodal embeddings do not match the hidden size"};
+            const size_t rows = span.values.size() / hidden_size;
+            if (rows != 0
+                && (span.row_begin >= input_ids.size()
+                    || rows > input_ids.size() - span.row_begin))
+            {
+                return Error{ErrorCode::InvalidArgument, "multimodal embedding rows are outside the prompt"};
+            }
+        }
+        if (!multimodal->mrope_positions.empty()
+            && multimodal->mrope_positions.size() != input_ids.size() * 3)
+        {
+            return Error{ErrorCode::InvalidArgument, "mRoPE positions do not cover the prompt"};
+        }
+        state->use_speculative_context = false;
+    }
 
     const CompiledModel& compiled = model_compiled(*model);
     state->planned_context = std::max<uint64_t>(state->planned_context, token_count + input_ids.size());
@@ -243,6 +266,36 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids)
             }
         }
         const std::span<const int32_t> chunk = input_ids.subspan(processed_tokens, chunk_size);
+        std::vector<EmbeddingOverride> overrides;
+        if (multimodal != nullptr)
+        {
+            const size_t chunk_begin = processed_tokens;
+            const size_t chunk_end = processed_tokens + chunk_size;
+            for (const MultimodalEmbeddingSpan& span : multimodal->embedding_spans)
+            {
+                const size_t span_rows = span.values.size() / hidden_size;
+                if (span_rows == 0)
+                    continue;
+                const size_t span_begin = span.row_begin;
+                const size_t span_end = span_begin + span_rows;
+                if (span_begin >= chunk_end || span_end <= chunk_begin)
+                    continue;
+                const size_t begin = std::max(span_begin, chunk_begin);
+                const size_t end = std::min(span_end, chunk_end);
+                EmbeddingOverride override;
+                override.row_begin = begin - chunk_begin;
+                override.modality = span.modality;
+                override.values = span.values.subspan((begin - span_begin) * hidden_size,
+                                                      (end - begin) * hidden_size);
+                overrides.push_back(override);
+            }
+        }
+        std::span<const int64_t> chunk_positions;
+        if (multimodal != nullptr && !multimodal->mrope_positions.empty())
+        {
+            chunk_positions = multimodal->mrope_positions.subspan(processed_tokens * 3,
+                                                                  chunk_size * 3);
+        }
         const LogitsOutput logits_output = processed_tokens + chunk_size == input_ids.size()
                                                ? LogitsOutput::Last
                                                : LogitsOutput::None;
@@ -251,7 +304,9 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids)
                                       updated_statistics,
                                       *state,
                                       token_count + processed_tokens,
-                                      logits_output);
+                                      logits_output,
+                                      overrides,
+                                      chunk_positions);
         if (!executed)
             return executed.error();
         auto speculative_context = update_speculative_context(compiled,
@@ -272,12 +327,20 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids)
         processed_tokens += chunk_size;
     }
 
+    if (multimodal != nullptr && !multimodal->mrope_positions.empty())
+    {
+        int64_t maximum = multimodal->mrope_positions[0];
+        for (const int64_t position : multimodal->mrope_positions)
+            maximum = std::max(maximum, position);
+        mrope_active = true;
+        mrope_next_position = maximum + 1;
+    }
     commit_execution(input_ids.size(), 0);
 
     return {};
 }
 
-Result<PrefillResult> Session::prefill(std::span<const int32_t> input_ids)
+Result<PrefillResult> Session::prefill(std::span<const int32_t> input_ids, const MultimodalPrefill* multimodal)
 {
     const std::lock_guard<std::mutex> lock(mutex);
     try
@@ -285,7 +348,7 @@ Result<PrefillResult> Session::prefill(std::span<const int32_t> input_ids)
         PrefillResult result;
         // Reserve the public result before execution arms the failure marker.
         result.logits.reserve(model->descriptor().vocabulary_size);
-        auto executed = prefill_unlocked(input_ids);
+        auto executed = prefill_unlocked(input_ids, multimodal);
         if (!executed)
             return executed.error();
         const std::span<const float> logits = state->logits.values();
@@ -320,8 +383,17 @@ Result<void> Session::decode_unlocked(int32_t input_id)
     state->execution_failed = true;
     stats_scratch = stats;
     SessionStatistics& updated_statistics = stats_scratch;
+    std::array<int64_t, 3> decode_position{};
+    std::span<const int64_t> decode_positions;
+    if (mrope_active)
+    {
+        decode_position = {mrope_next_position, mrope_next_position, mrope_next_position};
+        decode_positions = decode_position;
+    }
     auto executed = forward_model(compiled, input, updated_statistics, *state, token_count,
-                                  LogitsOutput::All);
+                                  LogitsOutput::All,
+                                  std::span<const EmbeddingOverride>{},
+                                  decode_positions);
     if (!executed)
         return executed.error();
     if (state->logits.rows() != 1
@@ -336,6 +408,8 @@ Result<void> Session::decode_unlocked(int32_t input_id)
         return speculative_context.error();
 
     commit_execution(0, 1);
+    if (mrope_active)
+        ++mrope_next_position;
 
     return {};
 }
@@ -376,6 +450,8 @@ Result<void> Session::reset()
         // session usable instead of half-cleared.
         std::unique_ptr<SessionState> next(new SessionState);
         token_count = 0;
+        mrope_active = false;
+        mrope_next_position = 0;
         stats = {};
         stats_scratch = {};
         if (!generation_active)
@@ -421,7 +497,7 @@ static bool contains_token(const std::vector<int32_t>& tokens, int32_t token)
     return std::find(tokens.begin(), tokens.end(), token) != tokens.end();
 }
 
-Result<GenerationResult> Session::generate(std::span<const int32_t> input_ids, const GenerationOptions& opt, TokenStreamCallback on_token, TokenTextDecoder decode_text)
+Result<GenerationResult> Session::generate(std::span<const int32_t> input_ids, const GenerationOptions& opt, TokenStreamCallback on_token, TokenTextDecoder decode_text, const MultimodalPrefill* multimodal)
 {
     std::unique_lock<std::mutex> lock(mutex);
     auto valid_state = validate_execution_state(*state);
@@ -448,7 +524,7 @@ Result<GenerationResult> Session::generate(std::span<const int32_t> input_ids, c
     try
     {
         begin_generation(input_ids.size());
-        auto ret = generate_unlocked(input_ids, opt, on_token, decode_text, lock);
+        auto ret = generate_unlocked(input_ids, opt, on_token, decode_text, lock, multimodal);
         finish_generation();
         return ret;
     }
@@ -494,7 +570,7 @@ Result<bool> Session::emit_token(StreamToken& token, const TokenStreamCallback& 
     return continue_generation;
 }
 
-Result<GenerationResult> Session::generate_unlocked(std::span<const int32_t> input_ids, const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock)
+Result<GenerationResult> Session::generate_unlocked(std::span<const int32_t> input_ids, const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock, const MultimodalPrefill* multimodal)
 {
     const CompiledModel& compiled = model_compiled(*model);
     const bool use_speculative = use_speculative_context
@@ -508,12 +584,12 @@ Result<GenerationResult> Session::generate_unlocked(std::span<const int32_t> inp
             ErrorCode::InvalidArgument,
             "cannot enable speculative context after non-speculative decoding"};
     }
-    state->use_speculative_context = use_speculative;
-    auto prefill_result = prefill_unlocked(input_ids);
+    state->use_speculative_context = use_speculative && multimodal == nullptr;
+    auto prefill_result = prefill_unlocked(input_ids, multimodal);
     if (!prefill_result)
         return prefill_result.error();
 
-    if (use_speculative)
+    if (use_speculative && multimodal == nullptr)
         return generate_speculative(opt, on_token, decode_text, lock);
 
     GenerationResult result;

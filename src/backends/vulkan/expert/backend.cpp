@@ -1,12 +1,14 @@
 #include "backends/vulkan/expert/backend.h"
 
 #include "backends/vulkan/core/context.h"
+#include "backends/vulkan/core/kv_alloc.h"
 #include "backends/vulkan/core/memory.h"
 #include "backends/vulkan/core/transfer.h"
 #include "backends/vulkan/expert/ffn_region.h"
 #include "backends/vulkan/linear/linear.h"
 #include "kernels/int4.h"
 #include "kernels/qnk.h"
+#include "storage/expertcache.h"
 #include "storage/expertresidency.h"
 
 #include <allocator.h>
@@ -160,10 +162,11 @@ static uint64_t exec_expert_bytes(const TensorData& gate_up, const TensorData* u
                                  && (activation == ExpertActivation::Silu || up_down)
                                  && context.device()->info.subgroup_size() == 32
                                  && (up_down || gate_up.shape[0] % 2 == 0)
-                                 && expected_down_in % 128 == 0
+                                 && gate_up.shape[1] % 4 == 0
+                                 && expected_down_in % 4 == 0
                                  && down.shape[1] == expected_down_in
-                                 && gate_up.bfloat16_values().size() == gate_up.element_count()
-                                 && down.bfloat16_values().size() == down.element_count();
+                                 && has_bf16_payload(gate_up)
+                                 && has_bf16_payload(down);
     const bool mxfp4_expert = !up && gate_up.dtype == DType::MxFp4 && down.dtype == DType::MxFp4
                               && (up_down || gate_up.shape[0] % 2 == 0)
                               && down.shape[1] == expected_down_in
@@ -244,6 +247,30 @@ static bool aggregate_host_routes(std::span<const ExpertRequest> requests,
 
 // --- VulkanExpertVictimCache -------------------------------------------------
 
+static uint64_t reclaim_pool(VkWeightAllocator* allocator, uint64_t target,
+                             bool (*evict_batch)(void*), void* user)
+{
+    if (!allocator)
+        return 0;
+
+    const uint64_t before = allocator->physical_bytes();
+    (void)allocator->reclaim_empty();
+
+    for (;;)
+    {
+        const uint64_t cur = allocator->physical_bytes();
+        const uint64_t freed = before > cur ? before - cur : 0;
+        if (target != 0 && freed >= target)
+            return freed;
+        if (!evict_batch(user))
+            break;
+        (void)allocator->reclaim_empty();
+    }
+
+    const uint64_t after = allocator->physical_bytes();
+    return before > after ? before - after : 0;
+}
+
 VulkanExpertVictimCache::VulkanExpertVictimCache(std::shared_ptr<VulkanContext> _context, uint64_t _cache_size,
                                                  uint64_t physical_limit_bytes)
     : context(std::move(_context)),
@@ -258,10 +285,22 @@ VulkanExpertVictimCache::VulkanExpertVictimCache(std::shared_ptr<VulkanContext> 
         upload_staging_allocator = context->device()->acquire_staging_allocator();
         for (DownloadSlot& slot : download_slots)
             slot.staging_allocator = context->device()->acquire_staging_allocator();
+        if (VkKvAllocator* kv = context->kv_allocator())
+        {
+            reclaim_id = kv->add_reclaimer([this](uint64_t target) {
+                return reclaim_vram(target);
+            });
+        }
         worker = std::thread(&VulkanExpertVictimCache::worker_loop, this);
     }
     catch (...)
     {
+        if (context && reclaim_id != 0)
+        {
+            if (VkKvAllocator* kv = context->kv_allocator())
+                kv->remove_reclaimer(reclaim_id);
+            reclaim_id = 0;
+        }
         if (upload_staging_allocator)
             context->device()->reclaim_staging_allocator(upload_staging_allocator);
         for (DownloadSlot& slot : download_slots)
@@ -275,6 +314,12 @@ VulkanExpertVictimCache::VulkanExpertVictimCache(std::shared_ptr<VulkanContext> 
 
 VulkanExpertVictimCache::~VulkanExpertVictimCache()
 {
+    if (context && reclaim_id != 0)
+    {
+        if (VkKvAllocator* kv = context->kv_allocator())
+            kv->remove_reclaimer(reclaim_id);
+        reclaim_id = 0;
+    }
     {
         const std::lock_guard<std::mutex> lock(mutex);
         stopping = true;
@@ -543,6 +588,39 @@ ExpertVictimCacheStatistics VulkanExpertVictimCache::statistics() const
 uint64_t VulkanExpertVictimCache::capacity() const noexcept
 {
     return cache_size;
+}
+
+uint64_t VulkanExpertVictimCache::reclaim_vram(uint64_t target)
+{
+    auto* allocator = static_cast<VkWeightAllocator*>(weight_allocator.get());
+    return reclaim_pool(allocator, target, [](void* user) -> bool {
+                            auto* self = static_cast<VulkanExpertVictimCache*>(user);
+                            std::array<std::shared_ptr<DeviceEntry>, 8> evicted;
+                            size_t count = 0;
+                            {
+                                const std::lock_guard<std::mutex> lock(self->mutex);
+                                if (self->stopping || self->entries.empty())
+                                    return false;
+
+                                for (; count < evicted.size(); ++count)
+                                {
+                                    auto victim = self->entries.end();
+                                    for (auto it = self->entries.begin(); it != self->entries.end(); ++it)
+                                    {
+                                        if (it->second.use_count() == 1
+                                            && (victim == self->entries.end() || it->second->used_at < victim->second->used_at))
+                                            victim = it;
+                                    }
+                                    if (victim == self->entries.end())
+                                        break;
+                                    self->resident_size -= victim->second->size;
+                                    victim->second->residency_token.reset();
+                                    evicted[count] = std::move(victim->second);
+                                    self->entries.erase(victim);
+                                    ++self->evictions;
+                                }
+                            }
+                            return count > 0; }, this);
 }
 
 bool VulkanExpertVictimCache::append_segment(uint64_t size, uint64_t alignment, uint64_t& cursor, uint64_t& offset)
@@ -814,6 +892,12 @@ VulkanExpertBackend::VulkanExpertBackend(uint64_t _cache_size,
                                                                       static_cast<size_t>(allocator_block_size),
                                                                       physical_limit);
         admission_staging_allocator = std::make_unique<VkStagingAllocator>(vulkan_context->device(), allocator_block_size);
+        if (VkKvAllocator* kv = vulkan_context->kv_allocator())
+        {
+            reclaim_id = kv->add_reclaimer([this](uint64_t target) {
+                return reclaim_vram(target);
+            });
+        }
     }
     try
     {
@@ -837,6 +921,12 @@ VulkanExpertBackend::~VulkanExpertBackend()
 
 void VulkanExpertBackend::stop_workers()
 {
+    if (vulkan_context && reclaim_id != 0)
+    {
+        if (VkKvAllocator* kv = vulkan_context->kv_allocator())
+            kv->remove_reclaimer(reclaim_id);
+        reclaim_id = 0;
+    }
     {
         const std::lock_guard<std::mutex> lock(mutex);
         stopping = true;
@@ -1064,9 +1154,11 @@ bool VulkanExpertBackend::prepare_admission(PendingAdmission admission,
             break;
 
         // Drop every temporary owner after the upload command is destroyed.
-        // Only physical-budget rejection permits an extra ARC eviction;
-        // malformed weights, pipeline and submission failures do not retry.
+        // Clear staging cache before retrying so transient staging buffers do
+        // not starve device memory or staging allocations.
         loaded.reset();
+        if (admission_staging_allocator)
+            admission_staging_allocator->clear();
         if (attempt >= maximum_physical_evictions || allocator->physical_limit_rejections() == rejections_before)
             break;
         try
@@ -1295,7 +1387,8 @@ size_t VulkanExpertBackend::prepare_demand_batch(std::span<const ExpertDemandReq
     if (!new_indices.empty())
     {
         auto* allocator = static_cast<VkWeightAllocator*>(expert_weight_allocator.get());
-        for (size_t attempt = 0;; ++attempt)
+        bool shrunk = false;
+        for (size_t attempt = 0;;)
         {
             const uint64_t rejections_before = allocator->physical_limit_rejections();
             upload_succeeded = true;
@@ -1321,25 +1414,59 @@ size_t VulkanExpertBackend::prepare_demand_batch(std::span<const ExpertDemandReq
             if (upload_succeeded)
                 break;
 
-            // The failed batch's command and temporary weights must be gone
-            // before reclaiming unpinned entries and creating a fresh batch.
+            // Drop failed command/staging buffers before evicting or shrinking.
             std::fill(loaded.begin(), loaded.end(), std::shared_ptr<Entry>());
-            if (attempt >= maximum_physical_evictions || allocator->physical_limit_rejections() == rejections_before)
+            if (admission_staging_allocator)
+                admission_staging_allocator->clear();
+
+            const bool limit_hit = allocator->physical_limit_rejections() != rejections_before;
+            if ((!limit_hit || attempt >= maximum_physical_evictions) && !shrunk)
+            {
+                shrunk = true;
+                if (new_indices.size() > 1)
+                {
+                    const std::lock_guard<std::mutex> lock(mutex);
+                    for (size_t index = 1; index < new_indices.size(); ++index)
+                    {
+                        const auto& dropped = candidates[new_indices[index]];
+                        pending_size -= dropped.size;
+                        pending_keys.erase(dropped.key);
+                        ++dropped_admissions;
+                        finish_admission_locked();
+                    }
+                    retired.swap(retired_entries);
+                    maximum_physical_evictions = entries.size();
+                    prefix = new_indices.front() + 1;
+                    new_indices.resize(1);
+                    loaded.resize(1);
+                }
+                retired.clear();
+                for (size_t index = new_indices.front() + 1; index < pins.size(); ++index)
+                    pins[index].reset();
+                attempt = 0;
+                continue;
+            }
+            if (!limit_hit || attempt >= maximum_physical_evictions)
                 break;
+
+            bool evicted = false;
             try
             {
                 const std::lock_guard<std::mutex> lock(mutex);
                 const auto& admission = candidates[new_indices.front()];
                 const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
-                if (stopping || !evict_one_locked(from_frequent, admission.residency_group, admission.size))
-                    break;
+                if (!stopping)
+                    evicted = evict_one_locked(from_frequent, admission.residency_group, admission.size);
                 retired.swap(retired_entries);
             }
             catch (...)
             {
-                break;
+                evicted = false;
             }
             retired.clear();
+            if (!evicted)
+                break;
+            ++attempt;
         }
     }
 
@@ -1921,6 +2048,36 @@ uint64_t VulkanExpertBackend::physical_limit_rejections() const
 {
     const auto* allocator = static_cast<const VkWeightAllocator*>(expert_weight_allocator.get());
     return allocator ? allocator->physical_limit_rejections() : 0;
+}
+
+uint64_t VulkanExpertBackend::reclaim_vram(uint64_t target)
+{
+    {
+        std::vector<std::shared_ptr<Entry>> released;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            released.swap(retired_entries);
+        }
+    }
+    auto* allocator = static_cast<VkWeightAllocator*>(expert_weight_allocator.get());
+    return reclaim_pool(allocator, target, [](void* user) -> bool {
+                            auto* self = static_cast<VulkanExpertBackend*>(user);
+                            std::vector<std::shared_ptr<Entry>> evicted;
+                            bool evicted_any = false;
+                            {
+                                const std::lock_guard<std::mutex> lock(self->mutex);
+                                if (self->stopping || self->entries.empty())
+                                    return false;
+
+                                for (size_t i = 0; i < 8; ++i)
+                                {
+                                    if (!self->evict_one_locked(false, std::numeric_limits<uint32_t>::max(), 0))
+                                        break;
+                                    evicted_any = true;
+                                }
+                                evicted.swap(self->retired_entries);
+                            }
+                            return evicted_any; }, this);
 }
 
 VulkanExpertBackend::Submission::Submission(std::shared_ptr<WorkItem> _work)

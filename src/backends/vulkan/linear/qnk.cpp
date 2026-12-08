@@ -118,7 +118,10 @@ bool create_qnk_swiglu_pipe(const std::shared_ptr<VulkanContext>& context,
                             const ncnn::Option& option,
                             std::shared_ptr<ncnn::Pipeline>& destination,
                             bool bf16_out,
-                            bool bf16_in)
+                            bool bf16_in,
+                            uint32_t act,
+                            bool has_limit,
+                            uint32_t packed_mode)
 {
     static const std::string variants[4] = {
         std::string(qnk_swiglu_shader, sizeof(qnk_swiglu_shader) - 1),
@@ -132,8 +135,15 @@ bool create_qnk_swiglu_pipe(const std::shared_ptr<VulkanContext>& context,
     const std::string& source = variants[(bf16_out ? 1u : 0u) | (bf16_in ? 2u : 0u)];
     if (source.empty())
         return false;
+    std::vector<ncnn::vk_specialization_type> specs(3);
+    specs[0].u32 = act;
+    specs[1].u32 = has_limit ? 1u : 0u;
+    specs[2].u32 = packed_mode;
+    const uint64_t pipe_var = static_cast<uint64_t>(act)
+                              | (has_limit ? 8ull : 0ull)
+                              | (static_cast<uint64_t>(packed_mode) << 4);
     return create_pipeline(context, source.c_str(), static_cast<int>(source.size()),
-                           option, 0, 0, 128, destination);
+                           option, 0, pipe_var, 128, destination, specs);
 }
 
 static bool qnk_has_metadata(const TensorData& matrix) noexcept
@@ -1279,17 +1289,19 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
         return dtype == DType::Int4 || is_qnk_dtype(dtype) || dtype == DType::MxFp4
                || dtype == DType::BFloat16 || dtype == DType::Float32;
     };
+    const bool up_down = activation == ExpertActivation::Relu2 && !up;
     if ((activation != ExpertActivation::Silu
          && activation != ExpertActivation::GptOssSwiGlu
-         && activation != ExpertActivation::DeepSeekSwiGlu)
+         && activation != ExpertActivation::DeepSeekSwiGlu
+         && !up_down)
         || !supported_dtype(gate_up.dtype)
         || !supported_dtype(down.dtype)
         || gate_up.shape.size() != 2
         || down.shape.size() != 2
         || gate_up.shape[0] == 0
-        || (!up && gate_up.shape[0] % 2 != 0)
+        || (!up && !up_down && gate_up.shape[0] % 2 != 0)
         || down.shape[0] == 0
-        || down.shape[1] != (up ? gate_up.shape[0] : gate_up.shape[0] / 2)
+        || down.shape[1] != ((up || up_down) ? gate_up.shape[0] : gate_up.shape[0] / 2)
         || down.shape[1] > static_cast<uint32_t>(std::numeric_limits<int>::max() / 128)
         || (up && (up->shape != gate_up.shape || !supported_dtype(up->dtype)))
         || activation_limit < 0.0f
@@ -1385,16 +1397,24 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
 
     implementation.vulkan_context = gate.vulkan_context;
     implementation.option = gate.option;
-    implementation.intermediate_columns = implementation.up ? gate.output_columns : gate.output_columns / 2;
+    implementation.intermediate_columns = (implementation.up || up_down) ? gate.output_columns : gate.output_columns / 2;
     implementation.output_columns = implementation.down->output_columns();
-    implementation.activation_limit = activation == ExpertActivation::Silu ? 0.0f : activation_limit;
+    implementation.activation_limit = (activation == ExpertActivation::Silu || up_down) ? 0.0f : activation_limit;
     implementation.activation = activation;
     implementation.interleave_gate_up_rows = fuse_gate_up ? false : gate_up.qnk_interleave_rows;
+    const uint32_t act_code = activation == ExpertActivation::GptOssSwiGlu ? 0u
+                              : activation == ExpertActivation::Relu2      ? 4u
+                                                                           : 1u;
+    const bool has_limit = implementation.activation_limit > 0.0f;
+    const uint32_t packed_mode = implementation.up
+                                     ? 2u
+                                     : (implementation.interleave_gate_up_rows ? 0u : 1u);
     {
         const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
         if (!create_qnk_swiglu_pipe(implementation.vulkan_context,
                                     implementation.option,
-                                    implementation.swiglu_pipe[0]))
+                                    implementation.swiglu_pipe[0],
+                                    false, false, act_code, has_limit, packed_mode))
         {
             return {};
         }
@@ -1404,14 +1424,13 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
             (void)create_qnk_swiglu_pipe(implementation.vulkan_context,
                                          implementation.option,
                                          implementation.swiglu_pipe[1],
-                                         true);
+                                         true, false, act_code, has_limit, packed_mode);
             if (implementation.gate_up->d->cm2_bf16_ok)
             {
                 (void)create_qnk_swiglu_pipe(implementation.vulkan_context,
                                              implementation.option,
                                              implementation.swiglu_pipe[2],
-                                             true,
-                                             true);
+                                             true, true, act_code, has_limit, packed_mode);
             }
         }
     }
@@ -1424,6 +1443,12 @@ bool QnkExpert_vulkan::prepare_router_gate(const TensorData& weight)
                                              d->vulkan_context->runtime(), d->vulkan_context->optimization_flags());
     if (!prepared)
         return false;
+    {
+        const std::lock_guard<std::mutex> lock(d->vulkan_context->command_mutex());
+        if (!create_qnk_swiglu_pipe(d->vulkan_context, d->option, d->router_gate_pipe,
+                                    false, false, 2u, false, 2u))
+            return false;
+    }
     d->router_gate = std::move(prepared);
     return true;
 }
@@ -1455,13 +1480,14 @@ uint32_t QnkExpert_vulkan::record_dispatches() const noexcept
 }
 
 static size_t qnk_expert_scratch_shapes(uint32_t intermediate_columns, uint32_t output_columns,
-                                        bool separate_up, bool router_gate, uint64_t columns[5]) noexcept
+                                        bool separate_up, bool router_gate, uint64_t columns[5],
+                                        bool up_down = false) noexcept
 {
     if (intermediate_columns == 0 || output_columns == 0)
         return 0;
     size_t count = 0;
-    columns[count++] = separate_up ? intermediate_columns
-                                   : saturating_multiply_u64(intermediate_columns, 2);
+    columns[count++] = (separate_up || up_down) ? intermediate_columns
+                                                : saturating_multiply_u64(intermediate_columns, 2);
     if (separate_up)
         columns[count++] = intermediate_columns;
     columns[count++] = intermediate_columns;
@@ -1523,7 +1549,8 @@ bool QnkExpert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output,
                                     implementation.output_columns,
                                     static_cast<bool>(implementation.up),
                                     static_cast<bool>(implementation.router_gate),
-                                    scratch_columns);
+                                    scratch_columns,
+                                    implementation.activation == ExpertActivation::Relu2);
 
     size_t scratch_index = 0;
     const auto create_scratch = [&](ncnn::VkMat& value, uint64_t columns, bool bf16 = false) {
@@ -1562,14 +1589,10 @@ bool QnkExpert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output,
     bindings[0] = gate_gpu;
     bindings[1] = intermediate_gpu;
     bindings[2] = implementation.up ? up_gpu : gate_gpu;
-    constants.resize(5);
+    constants.resize(3);
     constants[0].u32 = implementation.intermediate_columns;
     constants[1].u32 = rows;
-    constants[2].u32 = implementation.activation == ExpertActivation::GptOssSwiGlu ? 0u : 1u;
-    constants[3].f = implementation.activation_limit;
-    constants[4].u32 = implementation.up
-                           ? 2u
-                           : (implementation.interleave_gate_up_rows ? 0u : 1u);
+    constants[2].f = implementation.activation_limit;
 
     ncnn::VkMat dispatcher;
     dispatcher.w = static_cast<int>(use_bf16_inter ? (implementation.intermediate_columns >> 1u)
@@ -1599,15 +1622,16 @@ bool QnkExpert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output,
     if (implementation.router_gate)
     {
         implementation.router_gate->record(input, router_logits, command, 0, bindings, constants);
-        bindings = {unscaled_output, output, router_logits};
-        constants.resize(5);
+        bindings.resize(3);
+        bindings[0] = unscaled_output;
+        bindings[1] = output;
+        bindings[2] = router_logits;
+        constants.resize(3);
         constants[0].u32 = implementation.output_columns;
         constants[1].u32 = rows;
-        constants[2].u32 = 2;
-        constants[3].f = 0.f;
-        constants[4].u32 = 2;
+        constants[2].f = 0.f;
         dispatcher.w = static_cast<int>(implementation.output_columns);
-        command.record_pipeline(implementation.swiglu_pipe[0].get(), bindings, constants, dispatcher);
+        command.record_pipeline(implementation.router_gate_pipe.get(), bindings, constants, dispatcher);
     }
     return true;
 }

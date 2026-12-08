@@ -2,6 +2,7 @@
 #define NCNN_MOE_MODEL_H
 
 #include "ncnn/moe/modeldescriptor.h"
+#include "ncnn/moe/multimodal.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 
@@ -50,6 +51,16 @@ public:
     // Virtual visual tokens; count is zero when the model has no vision
     // vocabulary.
     [[nodiscard]] VisionTokens vision_tokens() const noexcept;
+    // Returns multimodal capability metadata.
+    [[nodiscard]] const MmInfo& mm_info() const noexcept;
+    // Encodes an uncompressed 24/32-bit BMP image.
+    [[nodiscard]] Result<VisOut> encode_bmp(std::span<const uint8_t> bmp) const;
+    // Encodes a sequence of uncompressed 24/32-bit BMP video frames.
+    [[nodiscard]] Result<VisOut> encode_bmp_frames(std::span<const std::span<const uint8_t>> bmps) const;
+    // Decodes discrete visual codes into a 24-bit BMP image buffer.
+    [[nodiscard]] Result<std::vector<uint8_t>> decode_bmp(std::span<const int32_t> codes, uint32_t h, uint32_t w) const;
+    // Encodes an uncompressed 16-bit PCM WAV audio clip.
+    [[nodiscard]] Result<AudOut> encode_wav(std::span<const uint8_t> wav) const;
 
 private:
     explicit Model(std::shared_ptr<const CompiledModel> _compiled);

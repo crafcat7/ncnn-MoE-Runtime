@@ -52,14 +52,27 @@ void record_vulkan_delta(SessionStatistics& stats,
                          const VulkanStatistics& before,
                          const VulkanStatistics& after);
 
+// Replaces the token-table embeddings of a contiguous input row range. Values
+// are row-major with hidden_size columns; the range is relative to input_ids.
+struct EmbeddingOverride
+{
+    size_t row_begin = 0;
+    uint32_t modality = 0;
+    std::span<const float> values;
+};
+
 // Execute the model into the session's reusable logits buffer.  Callers must
 // consume state.logits before another execution on the same session.
+// mrope_positions, when non-empty, holds three int64 positions (temporal,
+// height, width) per input row for multimodal RoPE; it requires CPU attention.
 [[nodiscard]] Result<void> forward_model(const CompiledModel& model,
                                          std::span<const int32_t> input_ids,
                                          SessionStatistics& statistics,
                                          SessionState& state,
                                          uint64_t position_offset,
-                                         LogitsOutput logits_output);
+                                         LogitsOutput logits_output,
+                                         std::span<const EmbeddingOverride> embedding_overrides = {},
+                                         std::span<const int64_t> mrope_positions = {});
 
 [[nodiscard]] Result<void> forward_decode_batch(const CompiledModel& model,
                                                 std::span<const DecodeBatchEntry> entries,

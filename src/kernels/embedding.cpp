@@ -5,6 +5,7 @@
 #include "ops_internal.h"
 #include "qnk.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -137,6 +138,19 @@ void forward_embedding(const TensorData& embedding, std::span<const int32_t> inp
             for (uint32_t column = 0; column < columns; ++column)
                 row[column] *= scale;
     }
+}
+
+void overwrite_embedding_rows(ActivationBuffer& output, size_t row_begin, std::span<const float> values)
+{
+    if (output.dtype() != DType::Float32)
+        throw std::runtime_error("embedding overrides require float32 activation storage");
+    const uint32_t columns = output.columns();
+    if (columns == 0 || values.size() % columns != 0)
+        throw std::runtime_error("embedding override values do not match the hidden size");
+    const size_t rows = values.size() / columns;
+    if (row_begin > output.rows() || rows > output.rows() - row_begin)
+        throw std::runtime_error("embedding override rows are out of range");
+    std::copy_n(values.data(), values.size(), output.row(row_begin));
 }
 
 } // namespace moe

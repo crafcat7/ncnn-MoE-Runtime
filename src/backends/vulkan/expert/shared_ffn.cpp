@@ -112,7 +112,7 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
         const auto& bf16_down = model.operators.at_weight(expert.down_weight).bfloat16;
         if (expert.activation == ExpertActivation::Relu2
             && bf16_up && bf16_down && bf16_up->context() == bf16_down->context()
-            && bf16_down->input_columns() != 0 && bf16_down->input_columns() % 128 == 0
+            && bf16_down->input_columns() != 0 && bf16_down->input_columns() % 4 == 0
             && static_cast<uint64_t>(bf16_up->output_columns())
                    == static_cast<uint64_t>(bf16_down->input_columns()) + (prepared.router_gate ? 1u : 0u))
         {
@@ -150,7 +150,7 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
         }
         else if ((expert.activation == ExpertActivation::Silu || expert.activation == ExpertActivation::DeepSeekSwiGlu)
                  && bf16_gate && bf16_down && bf16_gate->context() == bf16_down->context()
-                 && bf16_down->input_columns() != 0 && bf16_down->input_columns() % 128 == 0
+                 && bf16_down->input_columns() != 0 && bf16_down->input_columns() % 4 == 0
                  && static_cast<uint64_t>(bf16_gate->output_columns())
                         == static_cast<uint64_t>(bf16_down->input_columns()) * 2 + (prepared.router_gate ? 1u : 0u))
         {
@@ -197,7 +197,7 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
         const uint64_t expected_cols = ffn.layout == ExpertLayout::UpDown ? down_columns : down_columns * 2;
         if (ffn_layout_activation_supported(ffn.layout, ffn.activation)
             && bf16_gate && bf16_down && bf16_gate->context() == bf16_down->context()
-            && bf16_down->input_columns() != 0 && bf16_down->input_columns() % 128 == 0
+            && bf16_down->input_columns() != 0 && bf16_down->input_columns() % 4 == 0
             && static_cast<uint64_t>(bf16_gate->output_columns()) == expected_cols)
         {
             prepared.bfloat16 = bf16_gate;

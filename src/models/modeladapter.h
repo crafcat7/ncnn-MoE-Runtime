@@ -15,6 +15,7 @@ namespace moe {
 class SafetensorsArchive;
 struct ModelPackage;
 struct MoeModelDescriptor;
+struct AttentionDescriptor;
 
 // Recompute managed Expert storage capability from canonical tensors. Model
 // adapters describe layout and math; resource policy uses the mapped storage.
@@ -98,6 +99,15 @@ float optional_manifest_float(const std::string& json, const std::string& key, f
                                             uint32_t rows,
                                             uint32_t columns,
                                             uint32_t flags);
+
+[[nodiscard]] Result<void> parse_mrope_config(const std::string& rope_json,
+                                              uint32_t rotary_dimension,
+                                              AttentionDescriptor& attention,
+                                              const char* prefix);
+
+[[nodiscard]] Result<void> parse_qwen_vision_config(const std::string& root_json,
+                                                    MoeModelDescriptor& descriptor,
+                                                    const char* prefix);
 
 } // namespace moe
 } // namespace ncnn

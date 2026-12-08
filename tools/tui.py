@@ -14,12 +14,17 @@ from pathlib import Path
 from typing import Any
 
 from tools import APP_NAME, TAGLINE
+from tools.multimodal import (
+    bmp_to_png,
+    build_audio_part,
+    build_image_part,
+    build_video_part,
+    cleanup_paths,
+)
 from tools.vision_l24sq import (
     DEFAULT_IMAGE_SIZE,
     NEMOTRON_IMAGE_SYSTEM_PROMPT,
     RECOMMENDED_IMAGE_SIZES,
-    EncodedImage,
-    L24SQVisionTokenizer,
     VisionError,
     extract_image_blocks,
     image_generation_budget,
@@ -43,8 +48,8 @@ from tools.worker_client import (
 _LARGE_IMAGE_TOKENS = 8192
 _SUGGESTED_GPU_CACHE_MB = 2000
 _COMMANDS = (
-    "/gen", "/img", "/size", "/think", "/open", "/save", "/stats", "/reasoning",
-    "/context", "/compact", "/reset", "/new", "/sessions", "/clear", "/help", "/quit",
+    "/gen", "/img", "/video", "/audio", "/size", "/think", "/open", "/save", "/stats",
+    "/reasoning", "/context", "/compact", "/reset", "/new", "/sessions", "/clear", "/help", "/quit",
 )
 
 
@@ -163,18 +168,17 @@ class ConversationApp:
         settings: dict[str, Any], stream: bool = True, max_new_tokens: int = 0,
         temperature: float | None = None, top_k: int | None = None, top_p: float | None = None,
         min_p: float = 0.0, seed: int = 0, prefill_chunk_size: int = 0, context_tokens: int = 0,
-        metrics_interval_ms: int = 0, vision_device: str = "auto", keep_vision_loaded: bool = False,
-        default_size: tuple[int, int] = DEFAULT_IMAGE_SIZE, system_prompt: str = "",
-        record: dict[str, Any] | None = None, ephemeral: bool = False, title: str = "",
-        strict_image_grid: bool = False,
+        metrics_interval_ms: int = 0, default_size: tuple[int, int] = DEFAULT_IMAGE_SIZE,
+        system_prompt: str = "", record: dict[str, Any] | None = None,
+        ephemeral: bool = False, title: str = "", strict_image_grid: bool = False,
     ) -> None:
         self.profile, self.client, self.store, self.settings = profile, client, store, settings
         self.output_dir = (Path.cwd() / "outputs").resolve()
+        self.media_tmp_dir = self.output_dir / ".media_tmp"
         self.stream, self.max_new_tokens = stream, max_new_tokens
         self.temperature, self.top_k, self.top_p, self.min_p = temperature, top_k, top_p, min_p
         self.seed, self.prefill_chunk_size, self.context_tokens = seed, prefill_chunk_size, context_tokens
         self.metrics_interval_ms = metrics_interval_ms
-        self.vision_device, self.keep_vision_loaded = vision_device, keep_vision_loaded
         self.default_size, self.ephemeral = default_size, ephemeral
         self.strict_image_grid = strict_image_grid
 
@@ -183,11 +187,12 @@ class ConversationApp:
         self.panel_cls = panel_cls
         self.native_session_id = "main"
         self.messages: list[dict[str, Any]] = []
-        self.pending_images: list[EncodedImage] = []
+        self.pending_parts: list[dict[str, Any]] = []
+        self._pending_temps: list[Path] = []
+        self._session_temps: list[Path] = []
         self.last_reasoning = ""
         self.last_image: Any = None
         self.last_image_path: Path | None = None
-        self._vision: L24SQVisionTokenizer | None = None
 
         self.record = record or self._new_record(title or "New conversation")
         if record:
@@ -199,14 +204,17 @@ class ConversationApp:
 
         self.client.create_session(self.native_session_id, seed=self.seed, prefill_chunk_size=self.prefill_chunk_size)
         if record and self.messages:
-            try:
-                replay = self.client.compact(
-                    self.native_session_id, messages=self.messages,
-                    enable_thinking=self.profile.thinking, context_tokens=self.context_limit,
-                )
-                self._status(f"resumed {record.get('id')} ({len(self.messages)} msgs, {replay.get('seq', 0)} tokens)")
-            except (WorkerError, AdapterError) as error:
-                self._status(f"session replay skipped: {error}")
+            if any(isinstance(m.get("content"), list) for m in self.messages):
+                self._status("resumed session contains multimodal history; the next prompt rebuilds context")
+            else:
+                try:
+                    replay = self.client.compact(
+                        self.native_session_id, messages=self.messages,
+                        enable_thinking=self.profile.thinking, context_tokens=self.context_limit,
+                    )
+                    self._status(f"resumed {record.get('id')} ({len(self.messages)} msgs, {replay.get('seq', 0)} tokens)")
+                except (WorkerError, AdapterError) as error:
+                    self._status(f"session replay skipped: {error}")
 
     @property
     def context_limit(self) -> int | None:
@@ -218,14 +226,12 @@ class ConversationApp:
             "model_fingerprint": self.profile.model_fingerprint, "messages": self.messages,
         }
 
-    def _vision_tokenizer(self) -> L24SQVisionTokenizer:
-        if self._vision is None:
-            if self.profile.vision_tokenizer_dir is None:
-                raise VisionError("Nemotron-Labs-Image-Tokenizer directory not found alongside model")
-            self._vision = L24SQVisionTokenizer(
-                self.profile.vision_tokenizer_dir, device=self.vision_device, offload=not self.keep_vision_loaded
-            )
-        return self._vision
+    def close(self) -> None:
+        cleanup_paths(self._pending_temps)
+        cleanup_paths(self._session_temps)
+        self._pending_temps.clear()
+        self._session_temps.clear()
+        self.pending_parts.clear()
 
     def _status(self, message: str) -> None:
         if self.console is not None:
@@ -509,40 +515,77 @@ class ConversationApp:
         )
         if not blocks:
             return
-        vision_tokenizer = self._vision_tokenizer()
+        self.output_dir.mkdir(parents=True, exist_ok=True)
         for index, block in enumerate(blocks):
             if block.repaired:
                 self._status(f"image grid repaired: {block.repair_note}")
-            image = vision_tokenizer.decode_codes(block.codes, block.height, block.width)
             if output_path is not None:
                 destination = output_path if index == 0 else output_path.with_stem(f"{output_path.stem}_{index}")
             else:
-                self.output_dir.mkdir(parents=True, exist_ok=True)
                 suffix = f"_{index}" if index > 0 else ""
                 destination = self.output_dir / f"img_{time.strftime('%Y%m%d_%H%M%S')}{suffix}.png"
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            image.save(destination)
+            bmp_path = self.output_dir / f".decode_{time.time_ns()}_{index}.bmp"
+            try:
+                self.client.decode_image(block.codes, block.height, block.width, path=bmp_path)
+                image = bmp_to_png(bmp_path, destination)
+            finally:
+                bmp_path.unlink(missing_ok=True)
             self.last_image, self.last_image_path = image, destination
             print(f"[saved {block.width}x{block.height} image: {_file_link(destination)}]", file=sys.stderr, flush=True)
 
-    def attach_image(self, path_str: str) -> EncodedImage:
-        path = Path(path_str).expanduser().resolve()
-        self._status(f"encoding {path.name} with L24SQ-ViT...")
-        encoded = self._vision_tokenizer().encode_image(path)
-        self.pending_images.append(encoded)
-        self._status(f"attached {path.name} ({encoded.width}x{encoded.height}, {len(encoded.codes)} vis tokens)")
-        return encoded
+    def _attach(self, kind: str, path_str: str) -> dict[str, Any]:
+        mm = self.profile.multimodal
+        if kind == "image":
+            if not mm.supports_image_in and not (self.profile.vision.enabled and mm.vision_mode == "discrete"):
+                raise VisionError("this model does not support multimodal image input")
+            part, created = build_image_part(Path(path_str), self.media_tmp_dir)
+        elif kind == "video":
+            if not mm.supports_video_in:
+                raise VisionError("this model does not support video input")
+            part, created = build_video_part(Path(path_str), self.media_tmp_dir)
+        elif kind == "audio":
+            if not mm.supports_audio_in:
+                raise VisionError("this model does not support audio input")
+            part, created = build_audio_part(Path(path_str), self.media_tmp_dir)
+        else:
+            raise ValueError(f"unknown media kind: {kind}")
+        self.pending_parts.append(part)
+        self._pending_temps.extend(created)
+        self._status(f"attached {kind} {Path(path_str).name}")
+        return part
 
-    def send(self, user_text: str, *, images: list[Path] | None = None, output_path: Path | None = None) -> tuple[Completion, dict[str, Any]]:
+    def attach_image(self, path_str: str) -> dict[str, Any]:
+        return self._attach("image", path_str)
+
+    def attach_video(self, path_str: str) -> dict[str, Any]:
+        return self._attach("video", path_str)
+
+    def attach_audio(self, path_str: str) -> dict[str, Any]:
+        return self._attach("audio", path_str)
+
+    def send(
+        self,
+        user_text: str,
+        *,
+        images: list[Path] | None = None,
+        videos: list[Path] | None = None,
+        audios: list[Path] | None = None,
+        output_path: Path | None = None,
+    ) -> tuple[Completion, dict[str, Any]]:
         cleaned, inline_paths = _extract_inline_images(user_text)
         for path in [*(images or []), *inline_paths]:
             self.attach_image(str(path))
-        if self.pending_images:
-            parts: list[dict[str, Any]] = [image.to_message_part() for image in self.pending_images]
-            if cleaned:
-                parts.append({"type": "text", "text": cleaned})
+        for path in (videos or []):
+            self.attach_video(str(path))
+        for path in (audios or []):
+            self.attach_audio(str(path))
+        if self.pending_parts:
+            text_part = [{"type": "text", "text": cleaned}] if cleaned else []
+            parts = [*text_part, *self.pending_parts] if self.profile.multimodal.text_first else [*self.pending_parts, *text_part]
             self.messages.append({"role": "user", "content": parts})
-            self.pending_images.clear()
+            self.pending_parts.clear()
+            self._session_temps.extend(self._pending_temps)
+            self._pending_temps.clear()
         else:
             self.messages.append({"role": "user", "content": user_text})
 
@@ -596,9 +639,6 @@ class ConversationApp:
             )
         grid_h, grid_w = image_grid(width, height)
         grid_tokens = grid_h * grid_w
-        # Decode KV state grows with the grid, so very large images can exhaust the
-        # device heap while the KV ring doubles; a smaller Expert GPU cache leaves
-        # enough device memory for the long-context KV.
         if grid_tokens > _LARGE_IMAGE_TOKENS and not (self.settings or {}).get("gpu_cache_mb"):
             self._status(f"warning: {width}x{height} needs ~{grid_tokens} decode tokens; pass "
                          f"--gpu-cache-mb {_SUGGESTED_GPU_CACHE_MB} if generation fails with a Vulkan attention error")
@@ -648,6 +688,8 @@ class ConversationApp:
             "Commands:\n"
             "  /gen [WxH] <prompt>   Generate an image via L24SQ-ViT (e.g. /gen 1024x1024 A fox)\n"
             "  /img <path>           Attach an input image for next prompt (/img clear to drop)\n"
+            "  /video <path>         Attach a GIF, frame folder, or video (/video clear to drop)\n"
+            "  /audio <path>         Attach a WAV or audio clip (/audio clear to drop)\n"
             f"  /size WxH             Set default image size (presets: {', '.join(RECOMMENDED_IMAGE_SIZES)})\n"
             "  /think on|off         Toggle <think> reasoning channel\n"
             "  /open                 Open the last generated image\n"
@@ -671,14 +713,15 @@ class ConversationApp:
         width, height = size_override or self.default_size
         self.generate_image(prompt, width=width, height=height)
 
-    def _command_img(self, parts: list[str], rest: str) -> None:
+    def _command_attach(self, kind: str, parts: list[str], rest: str) -> None:
         if len(parts) < 2:
-            self._status(f"{len(self.pending_images)} image(s) attached; use /img <path> or /img clear")
+            count = sum(1 for item in self.pending_parts if item.get("type") == kind)
+            self._status(f"{count} {kind} attachment(s) queued; use /{kind} <path> or /{kind} clear")
         elif parts[1].lower() == "clear":
-            self.pending_images.clear()
-            self._status("cleared attached images")
+            self.pending_parts = [item for item in self.pending_parts if item.get("type") != kind]
+            self._status(f"cleared attached {kind} parts")
         else:
-            self.attach_image(rest.strip("\"'"))
+            self._attach(kind, rest.strip("\"'"))
 
     def _command_size(self, parts: list[str]) -> None:
         if len(parts) < 2:
@@ -725,8 +768,9 @@ class ConversationApp:
             print(self._help_text())
         elif cmd == "/gen":
             self._command_gen(parts, rest)
-        elif cmd == "/img":
-            self._command_img(parts, rest)
+        elif cmd in {"/img", "/video", "/audio"}:
+            kind = {"/img": "image", "/video": "video", "/audio": "audio"}[cmd]
+            self._command_attach(kind, parts, rest)
         elif cmd == "/size":
             self._command_size(parts)
         elif cmd == "/think":
@@ -742,7 +786,7 @@ class ConversationApp:
         elif cmd == "/reset":
             self.client.reset(self.native_session_id)
             self.messages = [msg for msg in self.messages if msg.get("role") == "system"]
-            self.pending_images.clear()
+            self.close()
             self._save_session()
             self._status("session reset")
         elif cmd == "/compact":
@@ -751,6 +795,7 @@ class ConversationApp:
             self._status(f"compacted ({event.get('seq', 0)} context tokens)")
         elif cmd == "/new":
             self._save_session()
+            self.close()
             self.native_session_id = f"main-{int(time.time() * 1000)}"
             self.client.create_session(self.native_session_id, seed=self.seed, prefill_chunk_size=self.prefill_chunk_size)
             self.messages = [msg for msg in self.messages if msg.get("role") == "system"][:1]

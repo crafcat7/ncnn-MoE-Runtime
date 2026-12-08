@@ -1,6 +1,7 @@
 #include "ncnn/moe/modeladapter.h"
 #include "ncnn/moe/modeldescriptor.h"
 #include "ncnn/moe/model.h"
+#include "ncnn/moe/multimodal.h"
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/runtime.h"
@@ -9,6 +10,7 @@
 #include "ncnn/moe/types.h"
 
 #include <iostream>
+#include <span>
 #include <type_traits>
 #include <utility>
 
@@ -25,6 +27,9 @@ static_assert(std::is_same_v<
 static_assert(std::is_same_v<decltype(std::declval<const Model&>().encode(std::string_view{})), Result<std::vector<int32_t>>>);
 static_assert(std::is_same_v<decltype(std::declval<const Model&>().decode(0, std::declval<std::string&>())), Result<std::string>>);
 static_assert(std::is_same_v<decltype(std::declval<const Model&>().stop_tokens()), const std::vector<int32_t>&>);
+static_assert(std::is_same_v<decltype(std::declval<const Model&>().mm_info()), const MmInfo&>);
+static_assert(std::is_same_v<decltype(std::declval<const Model&>().encode_bmp(std::declval<std::span<const uint8_t>>())), Result<VisOut>>);
+static_assert(std::is_same_v<decltype(std::declval<Session&>().prefill(std::declval<std::span<const int32_t>>())), Result<PrefillResult>>);
 
 static int test_public_api()
 {

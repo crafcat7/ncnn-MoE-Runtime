@@ -1,6 +1,7 @@
 #if defined(__aarch64__) || defined(_M_ARM64)
 
 #include "kernels/cpu/arm/arm_internal.h"
+#include "kernels/cpu/scalar/scalar_internal.h"
 
 #include <arm_neon.h>
 #include <cstring>
@@ -37,6 +38,26 @@ void neon_float_to_bfloat16_array(uint16_t* output,
         vst1_u16(output + index, vmovn_u32(high));
     }
     scalar_float_to_bfloat16_array(output + index, input + index, count - index);
+}
+
+Bf16Status neon_f32_to_bf16_checked(uint16_t* dst, const float* src, size_t n) noexcept
+{
+    const uint32x4_t bias = vdupq_n_u32(0x7fffu);
+    const uint32x4_t lsb = vdupq_n_u32(1);
+    const uint32x4_t abs_mask = vdupq_n_u32(0x7fffffffu);
+    const uint32x4_t max_bf16 = vdupq_n_u32(0x7f7f7fffu);
+    uint32x4_t bad = vdupq_n_u32(0);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4)
+    {
+        const uint32x4_t bits = vreinterpretq_u32_f32(vld1q_f32(src + i));
+        bad = vorrq_u32(bad, vcgtq_u32(vandq_u32(bits, abs_mask), max_bf16));
+        const uint32x4_t rnd = vaddq_u32(bias, vandq_u32(vshrq_n_u32(bits, 16), lsb));
+        vst1_u16(dst + i, vmovn_u32(vshrq_n_u32(vaddq_u32(bits, rnd), 16)));
+    }
+    if (vmaxvq_u32(bad) != 0)
+        return scalar_f32_to_bf16_checked(dst, src, i);
+    return scalar_f32_to_bf16_checked(dst + i, src + i, n - i);
 }
 
 float neon_bfloat16_dot(const uint16_t* weights, const float* input, uint32_t count) noexcept

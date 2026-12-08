@@ -6,6 +6,8 @@
 namespace ncnn {
 namespace moe {
 
+Bf16Status scalar_f32_to_bf16_checked(uint16_t* dst, const float* src, size_t n) noexcept;
+
 void scalar_mxfp4_q8_packed_gemm(const uint8_t* packed,
                                  uint32_t row_count,
                                  uint32_t block_count,

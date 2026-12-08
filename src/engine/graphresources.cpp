@@ -178,7 +178,11 @@ static ExpertBankWeights_vulkan bank_expert_weights(const CompiledModel& model, 
 
 static bool deferred_bank_weight(const TensorData* tensor)
 {
-    return tensor && tensor->dtype == DType::MxFp4
+    if (!tensor)
+        return false;
+    if (is_deferred_f32_bf16(*tensor))
+        return true;
+    return tensor->dtype == DType::MxFp4
            && (tensor->mxfp4_blocks.size() != tensor->element_count() / 2
                || tensor->mxfp4_scales.size() != tensor->element_count() / 32);
 }

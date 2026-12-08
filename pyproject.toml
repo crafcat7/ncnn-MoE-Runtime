@@ -12,7 +12,7 @@ dependencies = []
 [project.optional-dependencies]
 quantized = ["numpy", "gguf"]
 tui = ["rich", "prompt-toolkit"]
-vision = ["torch", "pillow", "numpy"]
+vision = ["pillow"]
 
 [project.scripts]
 ncnn-moe = "tools.ncnn_moe:main"

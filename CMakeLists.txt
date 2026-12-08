@@ -195,6 +195,10 @@ set(NCNN_MOE_SOURCES
     src/models/ggufmodel_qwen.cpp
     src/models/ggufmodel_qwen3.cpp
     src/models/tokenizer.cpp
+    # Multimodal
+    src/multimodal/vit.cpp
+    src/multimodal/audio.cpp
+    src/multimodal/mm.cpp
     # Storage
     src/storage/expertcache.cpp
     src/storage/expertresidency.cpp
@@ -598,6 +602,7 @@ if(TARGET ncnn)
         set(NCNN_MOE_WITH_VULKAN ON)
         set(NCNN_MOE_VULKAN_BACKEND_SOURCES
             src/backends/vulkan/core/context.cpp
+            src/backends/vulkan/core/kv_alloc.cpp
             src/backends/vulkan/core/memory.cpp
             src/backends/vulkan/core/tensor.cpp
             src/backends/vulkan/core/transfer.cpp
@@ -806,6 +811,7 @@ if(NCNN_MOE_BUILD_TESTS)
         tests/test_runtime_prefill_session.cpp
         tests/test_runtime_quant_cpu.cpp
         tests/test_runtime_qwen.cpp
+        tests/test_runtime_multimodal.cpp
         tests/test_runtime_storage_cache.cpp
     )
     target_link_libraries(ncnn_moe_tests PRIVATE ncnn::moe)
@@ -821,7 +827,7 @@ if(NCNN_MOE_BUILD_TESTS)
     foreach(NCNN_MOE_SUITE IN ITEMS
             cpu_kernels quant_cpu linear_vulkan storage_cache
             graph_adapter prefill_session continuation generation
-            deepseek qwen operators nemotronh)
+            deepseek qwen operators nemotronh multimodal)
         ncnn_moe_add_suite_test(${NCNN_MOE_SUITE})
     endforeach()
     if(UNIX)
@@ -854,6 +860,8 @@ if(NCNN_MOE_BUILD_TESTS)
     if(Python3_Interpreter_FOUND)
         add_test(NAME ncnn_moe_python_cli
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_worker_python.py)
+        add_test(NAME ncnn_moe_multimodal_preprocess
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_multimodal_preprocess.py)
     endif()
 
     # Model-driven JSONL harness; run manually against a tokenizer package.
@@ -940,6 +948,7 @@ install(FILES
     include/ncnn/moe/modeladapter.h
     include/ncnn/moe/modeldescriptor.h
     include/ncnn/moe/model.h
+    include/ncnn/moe/multimodal.h
     include/ncnn/moe/option.h
     include/ncnn/moe/result.h
     include/ncnn/moe/runtime.h

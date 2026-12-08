@@ -453,5 +453,73 @@ void test_nemotronh_tokenizer_and_vision_tokens()
     check(decoded == text);
 }
 
+void test_nemotronh_vulkan_experts_and_deferred_bf16()
+{
+    Runtime runtime;
+    const std::vector<int32_t> prompt = {1, 5, 12, 7};
+    ScopedTestDirectory bf16_dir("ncnn_moe_nemotronh_vk_bf16_");
+    build_synthetic_nemotronh_checkpoint(bf16_dir.path(), true);
+    ScopedTestDirectory fp32_dir("ncnn_moe_nemotronh_vk_fp32_");
+    build_synthetic_nemotronh_checkpoint(fp32_dir.path(), false);
+
+    auto run = [&](const std::filesystem::path& dir, const Option& opt, const char* tag) {
+        auto model = runtime.load_model(dir, opt);
+        if (!model)
+            throw std::runtime_error(std::string(tag) + " load failed: " + model.error().message);
+        auto session = runtime.create_session(model.value());
+        check(static_cast<bool>(session));
+        auto prefill = session.value()->prefill(prompt);
+        auto decode = session.value()->decode(9);
+        check(static_cast<bool>(prefill) && static_cast<bool>(decode));
+        return std::tuple{model.value(), session.value()->statistics(),
+                          std::move(prefill).value().logits, std::move(decode).value().logits};
+    };
+
+    auto check_logits = [](const std::vector<float>& got, const std::vector<float>& ref, float tol) {
+        check(got.size() == ref.size());
+        for (size_t i = 0; i < ref.size(); ++i)
+            check_near(got[i], ref[i], tol);
+    };
+
+    Option opt;
+    opt.hybrid_mode = HybridMode::CpuOnly;
+    opt.expert_memory_mode = ExpertMemoryMode::Eager;
+    auto [cpu_m, cpu_s, cpu_p, cpu_d] = run(bf16_dir.path(), opt, "cpu bf16 eager");
+
+    // Deferred F32-to-BF16 on-demand loading on CPU must match eager BF16.
+    opt.expert_memory_mode = ExpertMemoryMode::OnDemand;
+    auto [ond_m, ond_s, ond_p, ond_d] = run(bf16_dir.path(), opt, "cpu bf16 ondemand");
+    check(model_compiled(*ond_m).memory_plan.selected_mode == ExpertMemoryMode::OnDemand);
+    check(model_compiled(*ond_m).expert_cache != nullptr);
+    check_logits(ond_p, cpu_p, 1e-5f);
+    check_logits(ond_d, cpu_d, 1e-5f);
+
+    if (!has_flag(runtime.info().flags, RuntimeVulkan))
+        return;
+
+    auto verify_vk = [&](const std::filesystem::path& dir, ExpertMemoryMode mem_mode, uint64_t gpu_cache,
+                         const std::vector<float>& ref_p, const std::vector<float>& ref_d, float tol, const char* tag) {
+        Option vk;
+        vk.hybrid_mode = HybridMode::HybridExperts;
+        vk.expert_memory_mode = mem_mode;
+        vk.expert_gpu_cache_size = gpu_cache;
+        auto [m, st, p, d] = run(dir, vk, tag);
+        const CompiledModel& compiled = model_compiled(*m);
+        check(compiled.memory_plan.selected_mode == mem_mode);
+        check(compiled.expert_backend != nullptr && compiled.opt.expert_gpu_cache_size > 0);
+        check(st.expert_gpu_routes > 0 && st.expert_cpu_routes == 0 && st.expert_cpu_fallbacks == 0);
+        check_logits(p, ref_p, tol);
+        check_logits(d, ref_d, tol);
+    };
+
+    verify_vk(bf16_dir.path(), ExpertMemoryMode::Eager, 8 * 1024 * 1024, cpu_p, cpu_d, 5e-2f, "vk bf16 eager");
+    verify_vk(bf16_dir.path(), ExpertMemoryMode::OnDemand, 0, cpu_p, cpu_d, 5e-2f, "vk bf16 ondemand");
+
+    // FP32 Eager exercises QnkExpert_vulkan with Relu2 + UpDown.
+    opt.expert_memory_mode = ExpertMemoryMode::Eager;
+    auto [fp32_m, fp32_s, fp32_p, fp32_d] = run(fp32_dir.path(), opt, "cpu fp32 eager");
+    verify_vk(fp32_dir.path(), ExpertMemoryMode::Eager, 0, fp32_p, fp32_d, 1e-3f, "vk fp32 eager");
+}
+
 } // namespace moe
 } // namespace ncnn

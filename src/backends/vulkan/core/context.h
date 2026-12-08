@@ -67,6 +67,7 @@ inline constexpr uint64_t vulkan_weight_block_size = 64 * 1024;
 
 class ActivationBuffer;
 class VkGraphAllocator;
+class VkKvAllocator;
 class VkTransferPool;
 class VkComputeBatch;
 class VulkanContext;
@@ -223,7 +224,7 @@ public:
     { return blob_alloc; }
     [[nodiscard]] ncnn::VkAllocator* staging_allocator() const noexcept
     { return staging_alloc; }
-    [[nodiscard]] ncnn::VkAllocator* kv_allocator() const noexcept
+    [[nodiscard]] VkKvAllocator* kv_allocator() const noexcept
     { return kv_alloc.get(); }
     [[nodiscard]] uint64_t optimization_flags() const noexcept
     { return flags; }
@@ -302,7 +303,7 @@ private:
     std::unique_ptr<VkGraphAllocator> graph_allocator;
     ncnn::VkAllocator* staging_alloc = nullptr;
     // Growable device-local pool for long-lived KV rings and CM2 scratch.
-    std::unique_ptr<ncnn::VkBlobAllocator> kv_alloc;
+    std::unique_ptr<VkKvAllocator> kv_alloc;
     ncnn::VkMat cm2_scratch_buffer;
 
     std::mutex command_lock;

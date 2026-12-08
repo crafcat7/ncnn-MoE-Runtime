@@ -965,6 +965,7 @@ void test_quantized_attention_scratch_reuse()
             plan.head_dimension = 2;
             plan.value_head_dimension = 2;
             plan.rope_head_dimension = 2;
+            build_rope_plan(plan);
             plan.norm_epsilon = 1e-6f;
             std::vector<float> output_weights(input_columns * 2);
             for (size_t index = 0; index < output_weights.size(); ++index)
@@ -1140,6 +1141,7 @@ void test_attention_output_aliases()
     plan.head_dimension = 2;
     plan.value_head_dimension = 2;
     plan.rope_head_dimension = 2;
+    build_rope_plan(plan);
     const TensorHandle norm = add_float_tensor(weights, "alias_norm", {2}, {0.8f, 1.2f});
     plan.query_weight = add_float_tensor(weights, "alias_query", {2, 2}, {0.5f, -0.2f, 0.3f, 0.7f});
     plan.key_weight = add_float_tensor(weights, "alias_key", {2, 2}, {0.2f, 0.7f, -0.3f, 0.5f});
@@ -1260,6 +1262,7 @@ void test_attention_output_aliases()
     plan.head_dimension = width;
     plan.value_head_dimension = width;
     plan.rope_head_dimension = width;
+    build_rope_plan(plan);
     plan.query_weight = add_float_tensor(weights, "ring_query", {width, width}, identity);
     plan.key_weight = add_float_tensor(weights, "ring_key", {width, width}, identity);
     plan.value_weight = add_float_tensor(weights, "ring_value", {width, width}, identity);
@@ -1396,6 +1399,7 @@ void test_attention_output_aliases()
         batch_plan.value_weight = add_float_tensor(weights, prefix + "value", {cache_width, width}, identity);
         if (dimension == 80)
             batch_plan.sinks = add_float_tensor(weights, prefix + "sink", {4}, {0.125f, -0.0625f, 0.1875f, 0.03125f});
+        build_rope_plan(batch_plan);
         const uint64_t flags = g_test_optimization_flags
                                | OptimizationCpuBf16DirectAttention
                                | OptimizationCpuFlashAttention
@@ -1501,6 +1505,7 @@ void test_qsa_prefill_decode_continuation()
     plan.index_top_k = 1;
     plan.compression_ratio = 2;
     plan.flags = AttentionBlockQsa | AttentionBlockExternalResidual;
+    build_rope_plan(plan);
     const std::vector<float> identity = {
         1.0f,
         0.0f,

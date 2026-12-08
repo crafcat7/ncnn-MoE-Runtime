@@ -4,9 +4,12 @@
 #include "models/json.h"
 #include "models/safetensors.h"
 #include "models/tensornames.h"
+#include "multimodal/mm.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -454,6 +457,100 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
         }
     }
 
+    if (!package.root.empty())
+    {
+        std::error_code ec;
+        const std::filesystem::path ext_path = package.root / "unitron_extension_manifest.json";
+        if (std::filesystem::is_regular_file(ext_path, ec) && !ec)
+        {
+            std::ifstream ext_stream(ext_path, std::ios::binary);
+            if (ext_stream)
+            {
+                const std::string ext_text((std::istreambuf_iterator<char>(ext_stream)), std::istreambuf_iterator<char>());
+                const auto ranges = find_manifest_member(ext_text, "unitron_token_ranges");
+                const std::string_view range_root = ranges ? *ranges : std::string_view(ext_text);
+                if (const auto vis = find_manifest_member(range_root, "vision"))
+                {
+                    const auto start_id = json_integer(*vis, "start_id");
+                    const auto count = json_integer(*vis, "count");
+                    if (start_id && *start_id >= 0 && count && *count > 0)
+                    {
+                        MmCfg mm = descriptor.mm_cfg ? *descriptor.mm_cfg : MmCfg{};
+                        mm.in_mods |= MmModImage;
+                        mm.out_mods |= MmModImage;
+                        mm.vis_mode = VisMode::Discrete;
+                        mm.disc_start = static_cast<uint32_t>(*start_id);
+                        mm.disc_count = static_cast<uint32_t>(*count);
+                        descriptor.mm_info = mm.to_info();
+                        descriptor.mm_cfg = std::make_shared<MmCfg>(std::move(mm));
+                    }
+                }
+            }
+        }
+        const std::filesystem::path tok_cfg_path = package.root / "Nemotron-Labs-Image-Tokenizer" / "config.json";
+        if (std::filesystem::is_regular_file(tok_cfg_path, ec) && !ec)
+        {
+            std::ifstream cfg_stream(tok_cfg_path, std::ios::binary);
+            if (cfg_stream)
+            {
+                const std::string tok_cfg((std::istreambuf_iterator<char>(cfg_stream)), std::istreambuf_iterator<char>());
+                VitCfg v;
+                v.arch = VisArch::L24sq;
+                v.patch = static_cast<uint32_t>(json_integer(tok_cfg, "patch_size").value_or(16));
+                v.tp = 1;
+                v.merge = 1;
+                v.dim = static_cast<uint32_t>(json_integer(tok_cfg, "width").value_or(1024));
+                v.depth = static_cast<uint32_t>(json_integer(tok_cfg, "layers").value_or(24));
+                v.nh = static_cast<uint32_t>(json_integer(tok_cfg, "heads").value_or(16));
+                v.kv_nh = v.nh;
+                v.hd = v.nh != 0 ? v.dim / v.nh : 64;
+                const double mlp_ratio = json_number(tok_cfg, "mlp_ratio").value_or(4.0);
+                v.inter = ((static_cast<uint32_t>(static_cast<double>(v.dim) * mlp_ratio * 2.0 / 3.0) + 63u) / 64u) * 64u;
+                v.theta = optional_manifest_float(tok_cfg, "vit_rope_theta", 10000.0f);
+                v.eps = 1e-6f;
+                v.cb_sz = static_cast<uint32_t>(json_integer(tok_cfg, "n_embed").value_or(196560));
+                v.cb_dim = static_cast<uint32_t>(json_integer(tok_cfg, "embed_dim").value_or(24));
+                v.cb_l2 = json_boolean(tok_cfg, "l2_norm").value_or(true);
+                v.use_ffn = json_boolean(tok_cfg, "use_ffn_output").value_or(true);
+                v.zero_mean = json_boolean(tok_cfg, "zero_mean").value_or(true);
+                v.cmin = -1.0f;
+                v.cmax = 1.0f;
+                if (const auto clamp_member = find_manifest_member(tok_cfg, "clamp_range");
+                    clamp_member && clamp_member->size() >= 3 && clamp_member->front() == '[')
+                {
+                    // Simple two-element float array parse.
+                    const std::string_view arr = *clamp_member;
+                    const size_t comma = arr.find(',');
+                    if (comma != std::string_view::npos)
+                    {
+                        const std::string lo_str(arr.substr(1, comma - 1));
+                        const std::string hi_str(arr.substr(comma + 1, arr.size() - comma - 2));
+                        char* lo_end = nullptr;
+                        char* hi_end = nullptr;
+                        const float lo = std::strtof(lo_str.c_str(), &lo_end);
+                        const float hi = std::strtof(hi_str.c_str(), &hi_end);
+                        if (lo_end != lo_str.c_str() && hi_end != hi_str.c_str() && hi > lo)
+                        {
+                            v.cmin = lo;
+                            v.cmax = hi;
+                        }
+                    }
+                }
+                if (v.depth != 0 && v.dim != 0 && v.nh != 0
+                    && v.dim % v.nh == 0 && v.cb_sz != 0 && v.cb_dim != 0)
+                {
+                    MmCfg mm = descriptor.mm_cfg ? *descriptor.mm_cfg : MmCfg{};
+                    mm.in_mods |= MmModImage;
+                    mm.out_mods |= MmModImage;
+                    mm.vis_mode = VisMode::Discrete;
+                    mm.vit = v;
+                    descriptor.mm_info = mm.to_info();
+                    descriptor.mm_cfg = std::make_shared<MmCfg>(std::move(mm));
+                }
+            }
+        }
+    }
+
     return descriptor;
 }
 
@@ -650,13 +747,13 @@ Result<WeightMapping> NemotronHModelAdapter::map_weights(const ModelPackage& pac
                     status = add_tensor(weights, archive,
                                         exp_dst + "up.weight",
                                         exp_src + "up_proj.weight",
-                                        float_flags);
+                                        float_flags | mxfp4_flags);
                     if (!status)
                         return status.error();
                     status = add_tensor(weights, archive,
                                         exp_dst + "down.weight",
                                         exp_src + "down_proj.weight",
-                                        float_flags);
+                                        float_flags | mxfp4_flags);
                     if (!status)
                         return status.error();
                 }

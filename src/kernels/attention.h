@@ -113,7 +113,8 @@ struct AttentionBatchEntry
                                              AttentionScratch& scratch,
                                              const ActivationBuffer& hidden,
                                              ActivationBuffer& output,
-                                             uint64_t optimization_flags);
+                                             uint64_t optimization_flags,
+                                             std::span<const int64_t> rope_positions = {});
 
 [[nodiscard]] Result<void> append_attention_context(const WeightStore& weights,
                                                     const CompiledOperatorTable& operators,
@@ -124,6 +125,20 @@ struct AttentionBatchEntry
                                                     AttentionScratch& scratch,
                                                     const ActivationBuffer& hidden,
                                                     uint64_t optimization_flags);
+
+// Resolves the rotary coefficient tables of a compiled attention plan. Plans
+// must be initialized once before prefill or decode uses their rope fields.
+void build_rope_plan(AttentionBlockPlan& plan);
+
+// Multimodal RoPE coefficients for one token with separate temporal/height/
+// width positions. plan.mrope_section must sum to the active half dimension.
+void prepare_mrope_coefficients(uint32_t dimension,
+                                int64_t temporal_position,
+                                int64_t height_position,
+                                int64_t width_position,
+                                const AttentionBlockPlan& plan,
+                                float* cosine,
+                                float* sine) noexcept;
 
 } // namespace moe
 } // namespace ncnn

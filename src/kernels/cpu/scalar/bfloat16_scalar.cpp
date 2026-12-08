@@ -18,6 +18,25 @@ static void scalar_float_to_bfloat16_array(uint16_t* output,
     }
 }
 
+Bf16Status scalar_f32_to_bf16_checked(uint16_t* dst,
+                                      const float* src,
+                                      size_t n) noexcept
+{
+    for (size_t i = 0; i < n; ++i)
+    {
+        uint32_t bits = 0;
+        std::memcpy(&bits, src + i, sizeof(bits));
+        const uint32_t abs_bits = bits & 0x7fffffffu;
+        if (abs_bits >= 0x7f800000u)
+            return Bf16Status::NonFinite;
+        if (abs_bits > 0x7f7f7fffu)
+            return Bf16Status::Overflow;
+        const uint32_t rnd = 0x7fffu + ((bits >> 16) & 1u);
+        dst[i] = static_cast<uint16_t>((bits + rnd) >> 16);
+    }
+    return Bf16Status::Ok;
+}
+
 static float scalar_bfloat16_dot(const uint16_t* weights, const float* input, uint32_t count) noexcept
 {
     float sum = 0.0f;
@@ -100,6 +119,7 @@ void register_scalar_bfloat16_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexce
 {
     ops.bfloat16_dot = scalar_bfloat16_dot;
     ops.float_to_bfloat16_array = scalar_float_to_bfloat16_array;
+    ops.f32_to_bf16_checked = scalar_f32_to_bf16_checked;
     ops.bfloat16_pair_dot = scalar_bfloat16_pair_dot;
     ops.bfloat16_scaled_add = scalar_bfloat16_scaled_add;
     ops.pv_bf16 = scalar_pv_bf16;

@@ -24,6 +24,7 @@ class Model;
 class ExpertCache;
 class ExpertBackend;
 class Tokenizer;
+class MmEngine;
 class GatedResidualLayer_vulkan;
 class GpuSegment_vulkan;
 class ExpertBank_vulkan;
@@ -138,6 +139,7 @@ struct CompiledModel
     std::shared_ptr<ExpertCache> expert_cache;
     std::shared_ptr<ExpertBackend> expert_backend;
     std::shared_ptr<const Tokenizer> tokenizer;
+    std::shared_ptr<MmEngine> mm;
     VulkanRuntimePtr vulkan_runtime;
     EffectiveOption opt;
 };

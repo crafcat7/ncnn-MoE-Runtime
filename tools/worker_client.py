@@ -96,6 +96,53 @@ class VisionMeta:
 
 
 @dataclass(frozen=True)
+class MultimodalMeta:
+    """Compact multimodal capability metadata reported by the worker."""
+
+    enabled: bool = False
+    inputs: tuple[str, ...] = ()
+    outputs: tuple[str, ...] = ()
+    vision_mode: str = "none"
+    patch: int = 16
+    mel_bins: int = 128
+    uses_mrope: bool = False
+    text_first: bool = False
+
+    @property
+    def supports_image_in(self) -> bool:
+        return "image" in self.inputs
+
+    @property
+    def supports_video_in(self) -> bool:
+        return "video" in self.inputs
+
+    @property
+    def supports_audio_in(self) -> bool:
+        return "audio" in self.inputs
+
+    @property
+    def supports_image_out(self) -> bool:
+        return "image" in self.outputs
+
+    @classmethod
+    def from_ready(cls, ready: dict[str, Any]) -> "MultimodalMeta":
+        model_info = ready.get("model")
+        mm = model_info.get("multimodal") if isinstance(model_info, dict) else None
+        if not isinstance(mm, dict):
+            return cls()
+        return cls(
+            enabled=True,
+            inputs=tuple(str(item) for item in (mm.get("inputs") or ())),
+            outputs=tuple(str(item) for item in (mm.get("outputs") or ())),
+            vision_mode=str(mm.get("vision_mode", "none")),
+            patch=int(mm.get("patch", 16) or 16),
+            mel_bins=int(mm.get("mel_bins", 128) or 128),
+            uses_mrope=bool(mm.get("uses_mrope", False)),
+            text_first=bool(mm.get("text_first", False)),
+        )
+
+
+@dataclass(frozen=True)
 class Completion:
     reasoning: str
     answer: str
@@ -176,7 +223,7 @@ class ModelProfile:
         plain = self.name == "qwen3" and self.model_info.get("plain_chat") is True
         self.thinking = bool(thinking) and self.name != "phimoe" and not plain
         self.vision = VisionMeta.from_ready(self.ready)
-        self.vision_tokenizer_dir = self._detect_vision_tokenizer_dir()
+        self.multimodal = MultimodalMeta.from_ready(self.ready)
 
         stops = self.model_info.get("stop_tokens")
         if isinstance(stops, list) and all(_is_int(token) and token >= 0 for token in stops):
@@ -184,12 +231,6 @@ class ModelProfile:
         else:
             self.stop_tokens = []
         self.model_fingerprint = self._compute_fingerprint()
-
-    def _detect_vision_tokenizer_dir(self) -> Path | None:
-        candidate = self._asset_root / "Nemotron-Labs-Image-Tokenizer"
-        if candidate.is_dir() and (candidate / "config.json").is_file() and (candidate / "model.safetensors").is_file():
-            return candidate
-        return None
 
     def _read_generation_config(self) -> dict[str, Any]:
         path = self._asset_root / "generation_config.json"
@@ -230,10 +271,14 @@ class ModelProfile:
         return float(temperature), int(top_k), float(top_p)
 
     def vision_summary(self) -> str:
-        """One-line vision capability shared by the inspect output and the TUI."""
+        """One-line multimodal capability shared by the inspect output and the TUI."""
+        if self.multimodal.enabled:
+            inputs = ",".join(self.multimodal.inputs) or "text"
+            outputs = ",".join(self.multimodal.outputs) or "text"
+            return f"yes ({self.multimodal.vision_mode}; in={inputs}; out={outputs})"
         if not self.vision.enabled:
             return "no"
-        return "yes (l24sq_vit)" if self.vision_tokenizer_dir else "tokens only"
+        return "tokens only"
 
     def _compute_fingerprint(self) -> str:
         digest = hashlib.sha256()
@@ -468,6 +513,17 @@ class WorkerClient:
             if value is not None:
                 payload[key] = value
         return self.request(payload, expected="compacted")
+
+    def decode_image(self, codes: list[int] | tuple[int, ...], height: int, width: int,
+                     *, path: Path | str) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "decode_image",
+            "codes": [int(code) for code in codes],
+            "height": int(height),
+            "width": int(width),
+            "path": str(path),
+        }
+        return self.request(payload, expected="decoded_image")
 
     def stats(self, session_id: str, *, messages: list[dict[str, Any]] | None = None,
               enable_thinking: bool | None = None) -> dict[str, Any]:

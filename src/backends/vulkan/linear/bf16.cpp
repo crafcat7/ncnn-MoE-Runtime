@@ -148,13 +148,35 @@ static bool create_bfloat16_cooperative_projection_pipeline(const std::shared_pt
     return true;
 }
 
-static bool create_bfloat16_swiglu_down_pipeline(const std::shared_ptr<VulkanContext>& context,
-                                                 const ncnn::Option& option,
-                                                 std::shared_ptr<ncnn::Pipeline>& destination)
+static bool ensure_bf16_swiglu_down_pipe(const Bfloat16Linear_vulkan::Implementation& op,
+                                         ExpertActivation act,
+                                         bool has_limit,
+                                         bool router_gate)
 {
-    return create_bf16_pipeline(context, option, bfloat16_swiglu_down_shader,
-                                static_cast<int>(sizeof(bfloat16_swiglu_down_shader) - 1),
-                                32, destination);
+    const uint32_t act_code = act == ExpertActivation::GeluTanh ? 1u : (act == ExpertActivation::Relu2 ? 2u : 0u);
+    const uint32_t key = act_code | (has_limit ? 4u : 0u) | (router_gate ? 8u : 0u);
+    if (op.swiglu_down_pipeline && op.swiglu_down_key == key)
+        return true;
+
+    const uint64_t shader_var = (op.option.use_subgroup_ops ? 1u : 0u) * 3
+                                + activation_variant(op.option);
+    const uint64_t pipe_var = shader_var | (static_cast<uint64_t>(key) << 8);
+    ncnn::Option compile_opt = op.option;
+    compile_opt.use_fp16_packed = false;
+    compile_opt.use_fp16_arithmetic = false;
+    compile_opt.use_bf16_packed = false;
+    std::vector<ncnn::vk_specialization_type> specs(3);
+    specs[0].u32 = act_code;
+    specs[1].u32 = has_limit ? 1u : 0u;
+    specs[2].u32 = router_gate ? 1u : 0u;
+    if (!create_pipeline(op.vulkan_context, bfloat16_swiglu_down_shader,
+                         static_cast<int>(sizeof(bfloat16_swiglu_down_shader) - 1),
+                         compile_opt, shader_var, pipe_var, 32, op.swiglu_down_pipeline, specs, 32))
+    {
+        return false;
+    }
+    op.swiglu_down_key = key;
+    return true;
 }
 
 static bool supports_gemm_cm2_shape(const ncnn::GpuInfo& info, uint32_t wg,
@@ -237,25 +259,22 @@ static void record_swiglu_down(const ncnn::Pipeline* pipeline,
                                uint32_t intermediate_columns,
                                uint32_t fused_columns,
                                uint32_t rows,
-                               ExpertActivation activation,
                                float activation_limit,
-                               bool apply_router_gate,
                                ncnn::VkCompute& command,
                                std::vector<ncnn::VkMat>& bindings,
                                std::vector<ncnn::vk_constant_type>& constants)
 {
-    bindings = {fused, down.packed, down.bias, output};
-    constants.resize(7);
+    bindings.resize(4);
+    bindings[0] = fused;
+    bindings[1] = down.packed;
+    bindings[2] = down.bias;
+    bindings[3] = output;
+    constants.resize(5);
     constants[0].u32 = intermediate_columns;
     constants[1].u32 = fused_columns;
     constants[2].u32 = down.output_columns;
     constants[3].u32 = rows;
-    constants[4].u32 = apply_router_gate ? 1u : 0u;
-    constants[5].f = activation == ExpertActivation::DeepSeekSwiGlu ? activation_limit : 0.0f;
-    // Gated-down shader activation code: 0 = SiLU, 1 = GELU-tanh, 2 = ReLU^2.
-    constants[6].u32 = activation == ExpertActivation::GeluTanh ? 1u
-                       : activation == ExpertActivation::Relu2  ? 2u
-                                                                : 0u;
+    constants[4].f = activation_limit;
 
     ncnn::VkMat dispatcher;
     dispatcher.w = static_cast<int>(down.output_columns * 32);
@@ -1796,7 +1815,7 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
         || first.output_columns != expected_fused_columns
         || down.input_columns != intermediate_columns
         || intermediate_columns == 0
-        || intermediate_columns % 128 != 0
+        || intermediate_columns % 4 != 0
         || input.rows() == 0
         || input.rows() > static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
     {
@@ -1825,14 +1844,12 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), down.output_columns, false);
 
+    const float clamped_limit = activation == ExpertActivation::DeepSeekSwiGlu ? activation_limit : 0.0f;
+    const bool has_limit = clamped_limit > 0.0f;
+
     const std::lock_guard<std::mutex> lock(first.vulkan_context->command_mutex());
-    if (!first.swiglu_down_pipeline
-        && !create_bfloat16_swiglu_down_pipeline(first.vulkan_context,
-                                                 first.option,
-                                                 first.swiglu_down_pipeline))
-    {
+    if (!ensure_bf16_swiglu_down_pipe(first, activation, has_limit, apply_router_gate))
         return false;
-    }
 
     ncnn::VkCompute& command = *transfer_slot.command;
     if (transfer_slot.command_used && command.reset() != 0)
@@ -1874,8 +1891,7 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
     record_swiglu_down(first.swiglu_down_pipeline.get(), fused_gpu, down, output_gpu,
                        intermediate_columns, first.output_columns,
                        static_cast<uint32_t>(input.rows()),
-                       activation, activation_limit, apply_router_gate,
-                       command, bindings, constants);
+                       clamped_limit, command, bindings, constants);
 
     if ((!direct_host_output
          && !record_staging_download(output_gpu, input.rows(), down.output_columns,
@@ -1915,19 +1931,26 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
     const Implementation& first = *d;
     const Implementation& down = *down_operator.d;
     const bool up_down = activation == ExpertActivation::Relu2;
+    const float clamped_limit = activation == ExpertActivation::DeepSeekSwiGlu ? activation_limit : 0.0f;
+    const bool has_limit = clamped_limit > 0.0f;
+    const uint32_t qnk_act = activation == ExpertActivation::GeluTanh ? 3u : 1u;
+    const uint32_t qnk_mode = apply_router_gate ? 3u : 1u;
+    const uint32_t qnk_key = qnk_act | (has_limit ? 8u : 0u) | (qnk_mode << 4);
     // CM2 prefill fuses the gated epilogue, which UpDown does not have.
     const bool use_cm2_prefill = input.h >= 16
                                  && down.cm2_ok
                                  && !up_down
                                  && activation_variant(first.option) == 0
                                  && (!apply_router_gate || !down.has_nonzero_bias)
-                                 && (first.swiglu_pipe
+                                 && ((first.swiglu_pipe && first.swiglu_pipe_key == qnk_key)
                                      || create_qnk_swiglu_pipe(first.vulkan_context,
                                                                first.option,
                                                                first.swiglu_pipe,
-                                                               true));
+                                                               true, false,
+                                                               qnk_act, has_limit, qnk_mode));
     if (use_cm2_prefill)
     {
+        first.swiglu_pipe_key = qnk_key;
         workspace.reserve(workspace.size() + 3);
         ncnn::VkMat fused(static_cast<int>(first.output_columns), input.h,
                           sizeof(float), first.vulkan_context->blob_allocator());
@@ -1946,13 +1969,14 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
         (void)first.record_projection(input, fused, static_cast<uint32_t>(input.h),
                                       command, bindings, constants);
 
-        bindings = {fused, activated, fused};
-        constants.resize(5);
+        bindings.resize(3);
+        bindings[0] = fused;
+        bindings[1] = activated;
+        bindings[2] = fused;
+        constants.resize(3);
         constants[0].u32 = intermediate_columns;
         constants[1].u32 = static_cast<uint32_t>(input.h);
-        constants[2].u32 = activation == ExpertActivation::GeluTanh ? 3u : 1u;
-        constants[3].f = activation == ExpertActivation::DeepSeekSwiGlu ? activation_limit : 0.0f;
-        constants[4].u32 = apply_router_gate ? 3u : 1u;
+        constants[2].f = clamped_limit;
 
         ncnn::VkMat swiglu_dispatcher;
         swiglu_dispatcher.w = static_cast<int>(intermediate_columns >> 1);
@@ -1976,12 +2000,8 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
         return true;
     }
 
-    if (!first.swiglu_down_pipeline
-        && !create_bfloat16_swiglu_down_pipeline(first.vulkan_context, first.option,
-                                                 first.swiglu_down_pipeline))
-    {
+    if (!ensure_bf16_swiglu_down_pipe(first, activation, has_limit, apply_router_gate))
         return false;
-    }
 
     workspace.reserve(workspace.size() + 2);
     ncnn::VkMat fused(static_cast<int>(first.output_columns), input.h,
@@ -2000,8 +2020,7 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
     record_swiglu_down(first.swiglu_down_pipeline.get(), fused, down, result,
                        intermediate_columns, first.output_columns,
                        static_cast<uint32_t>(input.h),
-                       activation, activation_limit, apply_router_gate,
-                       command, bindings, constants);
+                       clamped_limit, command, bindings, constants);
 
     output = std::move(result);
     statistics.dispatches += 2;
@@ -2129,7 +2148,7 @@ Bfloat16Expert_vulkan::create_with_allocator(const TensorData& gate_up,
         || (!up_down && gate_up.shape[0] % 2 != 0)
         || down.shape[0] == 0
         || down.shape[1] != (up_down ? gate_up.shape[0] : gate_up.shape[0] / 2)
-        || down.shape[1] % 128 != 0
+        || down.shape[1] % 4 != 0
         || activation_limit < 0.0f)
     {
         return {};
@@ -2173,13 +2192,10 @@ Bfloat16Expert_vulkan::create_with_allocator(const TensorData& gate_up,
     implementation.activation_limit = activation_limit;
     implementation.activation = activation;
 
+    const bool has_limit = activation == ExpertActivation::DeepSeekSwiGlu && activation_limit > 0.0f;
     const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
-    if (!create_bfloat16_swiglu_down_pipeline(implementation.vulkan_context,
-                                              gate.option,
-                                              gate.swiglu_down_pipeline))
-    {
+    if (!ensure_bf16_swiglu_down_pipe(gate, activation, has_limit, false))
         return {};
-    }
     return result;
 }
 
@@ -2221,11 +2237,11 @@ bool Bfloat16Expert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output
 
     (void)gate.record_projection(input, fused, static_cast<uint32_t>(input.h),
                                  command, bindings, constants);
+    const float clamped_limit = expert.activation == ExpertActivation::DeepSeekSwiGlu ? expert.activation_limit : 0.0f;
     record_swiglu_down(gate.swiglu_down_pipeline.get(), fused, down, output,
                        expert.intermediate_columns, gate.output_columns,
                        static_cast<uint32_t>(input.h),
-                       expert.activation, expert.activation_limit, false,
-                       command, bindings, constants);
+                       clamped_limit, command, bindings, constants);
     return true;
 }
 
@@ -2340,11 +2356,11 @@ bool Bfloat16Expert_vulkan::forward_batch(std::span<const Bfloat16Expert_vulkan*
 
         (void)gate.record_projection(input_view, fused_gpu, static_cast<uint32_t>(rows),
                                      command, bindings, constants);
+        const float clamped_limit = expert.activation == ExpertActivation::DeepSeekSwiGlu ? expert.activation_limit : 0.0f;
         record_swiglu_down(gate.swiglu_down_pipeline.get(), fused_gpu, down, output_view,
                            expert.intermediate_columns, gate.output_columns,
                            static_cast<uint32_t>(rows),
-                           expert.activation, expert.activation_limit, false,
-                           command, bindings, constants);
+                           clamped_limit, command, bindings, constants);
         if (align_output_rows)
         {
             ncnn::VkMat destination = row_view(output_gpu, row_offset, rows);

@@ -932,10 +932,12 @@ uint64_t minimum_gpu_expert_reserve(const CompiledModel& compiled, uint32_t devi
             uint64_t largest = 0;
             for (const ExpertPlan& expert : layer.moe.experts)
             {
-                // The native cache reserve covers gated and fused layouts only.
-                if (expert.layout == ExpertLayout::UpDown || expert.down_weight == invalid_tensor_handle)
+                // The native cache reserve covers all executable Expert layouts.
+                if (expert.down_weight == invalid_tensor_handle)
                     continue;
                 const TensorHandle gate = ffn_gate_weight(expert);
+                if (gate == invalid_tensor_handle)
+                    continue;
                 const TensorHandle separate_up = ffn_up_weight(expert);
                 const TensorData* up = separate_up == invalid_tensor_handle
                                            ? nullptr
@@ -944,7 +946,7 @@ uint64_t minimum_gpu_expert_reserve(const CompiledModel& compiled, uint32_t devi
                 const uint64_t bytes = quant_expert_bytes(compiled.weights.at(gate), up,
                                                           compiled.weights.at(expert.down_weight), device_index, compiled.vulkan_runtime, compiled.opt.optimization_flags,
                                                           gate_bias == invalid_tensor_handle ? nullptr : &compiled.weights.at(gate_bias),
-                                                          expert.up_bias == invalid_tensor_handle ? nullptr : &compiled.weights.at(expert.up_bias),
+                                                          (!up || expert.up_bias == invalid_tensor_handle) ? nullptr : &compiled.weights.at(expert.up_bias),
                                                           expert.down_bias == invalid_tensor_handle ? nullptr : &compiled.weights.at(expert.down_bias),
                                                           expert.activation, expert.activation_limit);
                 largest = std::max(largest, bytes);
@@ -974,7 +976,7 @@ uint64_t expert_wave_workspace_size(const CompiledModel& model, uint32_t device)
             if (layer.vulkan_device_index != device)
                 continue;
             const auto inspect = [&](const ExpertPlan& expert, uint32_t top_k) {
-                if (expert.layout == ExpertLayout::UpDown || expert.down_weight == invalid_tensor_handle)
+                if (expert.down_weight == invalid_tensor_handle)
                     return;
                 const TensorData& down = model.weights.at(expert.down_weight);
                 if (down.shape.size() != 2)
@@ -993,7 +995,7 @@ uint64_t expert_wave_workspace_size(const CompiledModel& model, uint32_t device)
                 const TensorHandle gate_bias = ffn_gate_bias(expert);
                 if (quant_expert_bytes(input, up, down, device, model.vulkan_runtime, model.opt.optimization_flags,
                                        gate_bias == invalid_tensor_handle ? nullptr : &model.weights.at(gate_bias),
-                                       expert.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.up_bias),
+                                       (!up || expert.up_bias == invalid_tensor_handle) ? nullptr : &model.weights.at(expert.up_bias),
                                        expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias),
                                        expert.activation, expert.activation_limit)
                     == 0)
@@ -1278,7 +1280,7 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
         {
             const bool supported = ffn.activation == ExpertActivation::Relu2
                                    && up_weight.dtype == DType::BFloat16 && down_weight.dtype == DType::BFloat16
-                                   && up_weight.shape.size() == 2 && up_weight.shape[0] % 128 == 0
+                                   && up_weight.shape.size() == 2 && up_weight.shape[0] % 4 == 0
                                    && (!router_gate || model.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::BFloat16)
                                    && bf16_fused_storage_size(model,
                                                               {up, layer.moe.shared_expert_gate_weight},
@@ -1295,7 +1297,7 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
                                           || (gate_weight.dtype == DType::BFloat16 && up_weight.dtype == DType::BFloat16
                                               && (down_weight.dtype != DType::BFloat16
                                                   || (ffn.activation != ExpertActivation::Silu && ffn.activation != ExpertActivation::DeepSeekSwiGlu)
-                                                  || up_weight.shape.size() != 2 || up_weight.shape[0] % 128 != 0));
+                                                  || up_weight.shape.size() != 2 || up_weight.shape[0] % 4 != 0));
             const bool float8_chain = !router_gate && ffn.activation == ExpertActivation::DeepSeekSwiGlu
                                       && gate_weight.dtype == DType::Float8E4M3 && up_weight.dtype == DType::Float8E4M3
                                       && down_weight.dtype == DType::Float8E4M3;

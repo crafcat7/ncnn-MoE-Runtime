@@ -30,13 +30,15 @@ layout(binding = 2) readonly buffer up_blob
 #endif
 };
 
+layout(constant_id = 0) const uint ACTIVATION = 1u;
+layout(constant_id = 1) const uint HAS_LIMIT = 0u;
+layout(constant_id = 2) const uint PACKED_MODE = 0u;
+
 layout(push_constant) uniform parameter
 {
     uint intermediate_columns;
     uint token_count;
-    uint activation;
     float activation_limit;
-    uint packed_gate_up;
 }
 p;
 
@@ -73,28 +75,34 @@ float gelu_tanh(float x)
 
 float eval_gated(uint token, uint column)
 {
-    const bool separate = p.packed_gate_up == 2u;
-    const bool with_router = p.packed_gate_up == 3u;
+    if (ACTIVATION == 4u)
+    {
+        const uint base = token * p.intermediate_columns;
+        const float value = max(gate_at(base + column), 0.0);
+        return value * value;
+    }
+    const bool separate = PACKED_MODE == 2u;
+    const bool with_router = PACKED_MODE == 3u;
     const uint row_stride = separate ? p.intermediate_columns
                                      : (p.intermediate_columns * 2u + (with_router ? 1u : 0u));
     const uint base = token * row_stride;
-    const uint gate_index = p.packed_gate_up != 0u
+    const uint gate_index = PACKED_MODE != 0u
                                 ? base + column
                                 : base + column * 2u;
-    const uint up_index = p.packed_gate_up != 0u
+    const uint up_index = PACKED_MODE != 0u
                               ? base + p.intermediate_columns + column
                               : base + column * 2u + 1u;
     float gate = gate_at(gate_index);
     float up = separate ? up_at(base + column) : gate_at(up_index);
-    if (p.activation_limit > 0.0)
+    if (HAS_LIMIT != 0u)
     {
         gate = min(gate, p.activation_limit);
         up = clamp(up, -p.activation_limit, p.activation_limit);
     }
     float out_v;
-    if (p.activation == 0u)
+    if (ACTIVATION == 0u)
         out_v = (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0);
-    else if (p.activation == 3u)
+    else if (ACTIVATION == 3u)
         out_v = gelu_tanh(gate) * up;
     else
         out_v = (gate / (1.0 + exp(-gate))) * up;
@@ -133,7 +141,7 @@ void main()
         return;
 
     // Shared Expert router gate: the projection is one scalar per token.
-    if (p.activation == 2u)
+    if (ACTIVATION == 2u)
     {
         activated_data[token * p.intermediate_columns + column] = gate_up_data[token * p.intermediate_columns + column]
                                                                   / (1.0 + exp(-up_data[token]));

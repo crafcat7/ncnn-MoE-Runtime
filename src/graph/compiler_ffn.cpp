@@ -31,7 +31,11 @@ static uint64_t tensor_storage_size(const TensorData& tensor)
     size += static_cast<uint64_t>(tensor.input_column_indices.size()) * sizeof(uint32_t);
     size += tensor.mxfp4_blocks.size();
     size += tensor.mxfp4_scales.size();
-    if (tensor.mxfp4_file_storage)
+    if (is_deferred_f32_bf16(tensor))
+    {
+        size += tensor.element_count() * sizeof(uint16_t);
+    }
+    else if (tensor.mxfp4_file_storage)
     {
         size += tensor.mxfp4_file_storage->blocks_size;
         size += tensor.mxfp4_file_storage->scales_size;
@@ -306,6 +310,13 @@ Result<void> finalize_expert(WeightStore& weights,
         return Error{ErrorCode::InvalidModel,
                      "file-backed BF16 Expert weights must remain memory-mapped"};
     }
+    if (!use_file_backed_experts
+        && ((gate_up_weight && is_deferred_f32_bf16(*gate_up_weight))
+            || (down_weight && is_deferred_f32_bf16(*down_weight))))
+    {
+        return Error{ErrorCode::InvalidModel,
+                     "deferred F32-to-BF16 Expert weights require on-demand file-backed execution"};
+    }
 
     expert.weight_size = expert_weight_size(weights, expert);
     // Only fused and UpDown Experts keep one primary pre-down projection, so
@@ -405,6 +416,12 @@ Result<void> compile_moe_layer(CompiledModel& compiled, const std::string& layer
     if (layer_plan.layer_id < compiled.descriptor.hash_routing_layer_count)
     {
         ret = assign_required_tensor(compiled.weights, layer_name + "router.token_experts", {compiled.descriptor.vocabulary_size, moe.top_k}, DType::Int64, layer_plan.moe.token_experts);
+        if (!ret)
+            return ret.error();
+    }
+    if (compiled.weights.find_handle(layer_name + "router.selection_bias_vl") != invalid_tensor_handle)
+    {
+        ret = assign_required_tensor(compiled.weights, layer_name + "router.selection_bias_vl", {moe.expert_count}, DType::Float32, layer_plan.moe.router_selection_bias_vl);
         if (!ret)
             return ret.error();
     }

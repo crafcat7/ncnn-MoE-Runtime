@@ -3,6 +3,7 @@
 
 #include "tensornames.h"
 #include "modeladapter.h"
+#include "multimodal/mm.h"
 #include "safetensors.h"
 
 #include <optional>
@@ -395,9 +396,56 @@ Result<MoeModelDescriptor> DeepSeekV4ModelAdapter::parse_model(const ModelPackag
             if (!shared_dtype)
                 return shared_dtype.error();
             layer.moe.shared_expert_weight_dtype = shared_dtype.value();
+            if (archive->contains_tensor(source + "ffn.gate.bias_vl"))
+            {
+                MmCfg mm = descriptor.mm_cfg ? *descriptor.mm_cfg : MmCfg{};
+                mm.uses_vl_bias = true;
+                descriptor.mm_cfg = std::make_shared<MmCfg>(std::move(mm));
+            }
         }
         if (layer_id >= descriptor.hash_routing_layer_count)
             layer.moe.flags |= MoeDescriptorRouterBias;
+    }
+
+    if (const auto vis_member = find_manifest_member(json, "vision_config");
+        vis_member && *vis_member != "null" && !vis_member->empty() && vis_member->front() == '{')
+    {
+        const std::string vis_json(*vis_member);
+        VitCfg v;
+        v.arch = VisArch::DeepSeek;
+        const int64_t def_depth = json_integer(vis_json, "num_hidden_layers").value_or(32);
+        const int64_t def_hidden = json_integer(vis_json, "vision_dim").value_or(1024);
+        const int64_t def_heads = json_integer(vis_json, "num_attention_heads").value_or(16);
+        const int64_t def_merge = json_integer(vis_json, "spatial_merge_size").value_or(3);
+        v.depth = static_cast<uint32_t>(json_integer(vis_json, "depth").value_or(def_depth));
+        v.dim = static_cast<uint32_t>(json_integer(vis_json, "hidden_size").value_or(def_hidden));
+        v.nh = static_cast<uint32_t>(json_integer(vis_json, "num_heads").value_or(def_heads));
+        v.kv_nh = v.nh;
+        v.hd = v.nh != 0 ? v.dim / v.nh : 0;
+        v.inter = static_cast<uint32_t>(json_integer(vis_json, "intermediate_size").value_or(v.dim * 4));
+        v.patch = static_cast<uint32_t>(json_integer(vis_json, "patch_size").value_or(14));
+        v.tp = 1;
+        v.merge = static_cast<uint32_t>(json_integer(vis_json, "downsample_ratio").value_or(def_merge));
+        v.out_dim = descriptor.hidden_size;
+        v.eps = optional_manifest_float(vis_json, "rms_norm_eps",
+                                        optional_manifest_float(vis_json, "layer_norm_epsilon", 1e-6f));
+        v.theta = optional_manifest_float(vis_json, "rope_theta", 10000.0f);
+        if (v.depth != 0 && v.dim != 0 && v.nh != 0
+            && v.dim % v.nh == 0 && v.patch != 0 && v.merge != 0)
+        {
+            MmCfg mm = descriptor.mm_cfg ? *descriptor.mm_cfg : MmCfg{};
+            mm.in_mods |= MmModImage;
+            mm.vis_mode = VisMode::Continuous;
+            mm.vit = v;
+            mm.uses_vl_bias = true;
+            for (int i = 0; i < 3; ++i)
+            {
+                mm.mean[i] = 0.5f;
+                mm.std[i] = 0.5f;
+            }
+            descriptor.mm_info = mm.to_info();
+            descriptor.mm_cfg = std::make_shared<MmCfg>(std::move(mm));
+        }
     }
     return descriptor;
 }
@@ -577,6 +625,12 @@ Result<WeightMapping> DeepSeekV4ModelAdapter::map_weights(const ModelPackage& pa
         }
         if (!status)
             return status.error();
+        if (archive.contains_tensor(source + "ffn.gate.bias_vl"))
+        {
+            status = add_deepseek_float32(mapping, archive, target + "router.selection_bias_vl", source + "ffn.gate.bias_vl");
+            if (!status)
+                return status.error();
+        }
 
         const AttentionDescriptor& attention = descriptor.layers[layer_id].attention;
         if (attention.compression_ratio != 0)

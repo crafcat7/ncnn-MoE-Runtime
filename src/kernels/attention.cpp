@@ -33,42 +33,88 @@ namespace moe {
 static void apply_rope(float* vector, uint32_t dimension, uint64_t position, const AttentionBlockPlan& plan)
 {
     const uint32_t half_dimension = dimension / 2;
-    const uint32_t active_half_dimension = plan.rope_active != 0
-                                               ? plan.rope_active / 2
-                                               : half_dimension;
-    const float base = plan.rope_theta;
-    const float factor = plan.rope_scaling_factor;
-    float concentration = 1.0f;
-    float low = 0.0f;
-    float high = 0.0f;
-    if (factor > 1.0f)
-    {
-        concentration = 0.1f * std::log(factor) + 1.0f;
-        const float half = static_cast<float>(half_dimension);
-        low = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_beta * 2.0f * std::numbers::pi_v<float>)) / std::log(base);
-        high = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_alpha * 2.0f * std::numbers::pi_v<float>)) / std::log(base);
-    }
+    const uint32_t active_half_dimension = std::min(static_cast<uint32_t>(plan.rope_inv_freq.size()), half_dimension);
+    const float position_value = static_cast<float>(position);
 
     for (uint32_t index = 0; index < active_half_dimension; ++index)
     {
-        const float frequency = std::pow(base, static_cast<float>(2 * index) / static_cast<float>(dimension));
-        float inverse_frequency = 1.0f / frequency;
-        if (factor > 1.0f)
-        {
-            const float ramp = std::clamp((static_cast<float>(index) - low) / (high - low), 0.0f, 1.0f);
-            const float mask = 1.0f - ramp;
-            const float interpolation = 1.0f / (factor * frequency);
-            const float extrapolation = 1.0f / frequency;
-            inverse_frequency = interpolation * (1.0f - mask) + extrapolation * mask;
-        }
-
-        const float angle = static_cast<float>(position) * inverse_frequency;
-        const float cosine = std::cos(angle) * concentration;
-        const float sine = std::sin(angle) * concentration;
+        const float angle = position_value * plan.rope_inv_freq[index];
+        const float cosine = std::cos(angle) * plan.rope_conc[index];
+        const float sine = std::sin(angle) * plan.rope_conc[index];
         const float first = vector[index];
         const float second = vector[half_dimension + index];
         vector[index] = first * cosine - second * sine;
         vector[half_dimension + index] = second * cosine + first * sine;
+    }
+}
+
+// Resolves the rotary coefficient tables once per compiled plan. The decode
+// path then only evaluates cos/sin for the current position.
+void build_rope_plan(AttentionBlockPlan& plan)
+{
+    const uint32_t dimension = plan.rope_head_dimension != 0 ? plan.rope_head_dimension : plan.head_dimension;
+    const uint32_t half_dimension = dimension / 2;
+    const uint32_t active_half_dimension = plan.rope_active != 0
+                                               ? std::min(plan.rope_active / 2, half_dimension)
+                                               : half_dimension;
+    plan.rope_inv_freq.clear();
+    plan.rope_conc.clear();
+    plan.mrope_axis.clear();
+    if (dimension == 0 || active_half_dimension == 0 || has_flag(plan.flags, AttentionBlockNoRope))
+        return;
+
+    const float base = plan.rope_theta;
+    const float factor = plan.rope_scaling_factor;
+    const bool scaled = factor > 1.0f;
+    const float concentration = scaled ? 0.1f * std::log(factor) + 1.0f : 1.0f;
+    float low = 0.0f;
+    float high = 0.0f;
+    if (scaled)
+    {
+        const float half = static_cast<float>(half_dimension);
+        const float log_base = std::log(base);
+        low = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_beta * 2.0f * std::numbers::pi_v<float>)) / log_base;
+        high = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_alpha * 2.0f * std::numbers::pi_v<float>)) / log_base;
+    }
+    plan.rope_inv_freq.resize(active_half_dimension);
+    plan.rope_conc.resize(active_half_dimension);
+    for (uint32_t index = 0; index < active_half_dimension; ++index)
+    {
+        const float frequency = std::pow(base, static_cast<float>(2 * index) / static_cast<float>(dimension));
+        float inverse_frequency = 1.0f / frequency;
+        if (scaled)
+        {
+            const float ramp = std::clamp((static_cast<float>(index) - low) / (high - low), 0.0f, 1.0f);
+            const float mask = 1.0f - ramp;
+            inverse_frequency = (1.0f / (factor * frequency)) * (1.0f - mask) + inverse_frequency * mask;
+        }
+        plan.rope_inv_freq[index] = inverse_frequency;
+        plan.rope_conc[index] = concentration;
+    }
+    if (!has_flag(plan.flags, AttentionBlockMrope))
+        return;
+
+    plan.mrope_axis.resize(active_half_dimension);
+    const uint32_t temporal_section = plan.mrope_section[0];
+    const uint32_t height_section = plan.mrope_section[1];
+    const uint32_t width_section = plan.mrope_section[2];
+    for (uint32_t index = 0; index < active_half_dimension; ++index)
+    {
+        uint32_t axis = 0;
+        if (plan.mrope_interleaved != 0)
+        {
+            const uint32_t phase = index % 3;
+            const uint32_t slot = index / 3;
+            if (phase == 1 && slot < height_section)
+                axis = 1;
+            else if (phase == 2 && slot < width_section)
+                axis = 2;
+        }
+        else if (index >= temporal_section)
+        {
+            axis = index < temporal_section + height_section ? 1 : 2;
+        }
+        plan.mrope_axis[index] = static_cast<uint8_t>(axis);
     }
 }
 
@@ -79,37 +125,43 @@ static void prepare_rope_coefficients(uint32_t dimension,
                                       float* sine) noexcept
 {
     const uint32_t half_dimension = dimension / 2;
-    const uint32_t active_half_dimension = plan.rope_active != 0
-                                               ? plan.rope_active / 2
-                                               : half_dimension;
-    const float base = plan.rope_theta;
-    const float factor = plan.rope_scaling_factor;
-    float concentration = 1.0f;
-    float low = 0.0f;
-    float high = 0.0f;
-    if (factor > 1.0f)
-    {
-        concentration = 0.1f * std::log(factor) + 1.0f;
-        const float half = static_cast<float>(half_dimension);
-        low = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_beta * 2.0f * std::numbers::pi_v<float>)) / std::log(base);
-        high = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_alpha * 2.0f * std::numbers::pi_v<float>)) / std::log(base);
-    }
+    const uint32_t active_half_dimension = std::min(static_cast<uint32_t>(plan.rope_inv_freq.size()), half_dimension);
+    const float position_value = static_cast<float>(position);
     for (uint32_t index = 0; index < active_half_dimension; ++index)
     {
-        const float frequency = std::pow(base, static_cast<float>(2 * index) / static_cast<float>(dimension));
-        float inverse_frequency = 1.0f / frequency;
-        if (factor > 1.0f)
-        {
-            const float ramp = std::clamp((static_cast<float>(index) - low) / (high - low), 0.0f, 1.0f);
-            const float mask = 1.0f - ramp;
-            const float interpolation = 1.0f / (factor * frequency);
-            inverse_frequency = interpolation * (1.0f - mask) + inverse_frequency * mask;
-        }
-        const float angle = static_cast<float>(position) * inverse_frequency;
-        cosine[index] = std::cos(angle) * concentration;
-        sine[index] = std::sin(angle) * concentration;
+        const float angle = position_value * plan.rope_inv_freq[index];
+        cosine[index] = std::cos(angle) * plan.rope_conc[index];
+        sine[index] = std::sin(angle) * plan.rope_conc[index];
     }
     // Inactive rotary pairs pass through untouched.
+    for (uint32_t index = active_half_dimension; index < half_dimension; ++index)
+    {
+        cosine[index] = 1.0f;
+        sine[index] = 0.0f;
+    }
+}
+
+void prepare_mrope_coefficients(uint32_t dimension,
+                                int64_t temporal_position,
+                                int64_t height_position,
+                                int64_t width_position,
+                                const AttentionBlockPlan& plan,
+                                float* cosine,
+                                float* sine) noexcept
+{
+    const uint32_t half_dimension = dimension / 2;
+    const uint32_t active_half_dimension = std::min(static_cast<uint32_t>(plan.rope_inv_freq.size()), half_dimension);
+    for (uint32_t index = 0; index < active_half_dimension; ++index)
+    {
+        const int64_t position = plan.mrope_axis.empty()
+                                     ? temporal_position
+                                     : (plan.mrope_axis[index] == 0   ? temporal_position
+                                        : plan.mrope_axis[index] == 1 ? height_position
+                                                                      : width_position);
+        const float angle = static_cast<float>(position) * plan.rope_inv_freq[index];
+        cosine[index] = std::cos(angle) * plan.rope_conc[index];
+        sine[index] = std::sin(angle) * plan.rope_conc[index];
+    }
     for (uint32_t index = active_half_dimension; index < half_dimension; ++index)
     {
         cosine[index] = 1.0f;
@@ -769,7 +821,8 @@ Result<void> forward_attention(const WeightStore& weights,
                                AttentionScratch& scratch,
                                const ActivationBuffer& hidden,
                                ActivationBuffer& output,
-                               uint64_t optimization_flags)
+                               uint64_t optimization_flags,
+                               std::span<const int64_t> rope_positions)
 {
     if (cache.vulkan_attention_state_unknown)
     {
@@ -988,9 +1041,16 @@ Result<void> forward_attention(const WeightStore& weights,
         const uint32_t rope_dimension = plan.rope_head_dimension == 0 ? plan.head_dimension : plan.rope_head_dimension;
         const uint32_t rope_half_dimension = rope_dimension / 2;
         const size_t rope_rows = hidden.rows();
-        // Rebuild the cached per-token coefficients only when the row window or
-        // the rotary configuration changed; continuation steps reuse the table.
-        const bool rope_cache_hit = scratch.rope_cache_rows == rope_rows && scratch.rope_cache_half_dim == rope_half_dimension
+        if (!rope_positions.empty() && rope_positions.size() < rope_rows * 3)
+        {
+            return Error{ErrorCode::InvalidArgument,
+                         "mRoPE positions do not cover the attention rows"};
+        }
+        // Text positions depend only on the row window and the rotary config, so
+        // continuation steps reuse the coefficient cache. Multimodal positions
+        // are data-dependent and bypass it.
+        const bool rope_cache_hit = rope_positions.empty()
+                                    && scratch.rope_cache_rows == rope_rows && scratch.rope_cache_half_dim == rope_half_dimension
                                     && scratch.rope_cache_position == position_offset && scratch.rope_cache_theta == plan.rope_theta
                                     && scratch.rope_cache_factor == plan.rope_scaling_factor
                                     && scratch.rope_cache_ntk_alpha == plan.rope_ntk_alpha
@@ -1001,21 +1061,41 @@ Result<void> forward_attention(const WeightStore& weights,
         {
             scratch.rope_cosine_cache.resize(rope_rows * rope_half_dimension);
             scratch.rope_sine_cache.resize(rope_rows * rope_half_dimension);
-            for (size_t token_index = 0; token_index < rope_rows; ++token_index)
+            if (rope_positions.empty())
             {
-                prepare_rope_coefficients(rope_dimension, position_offset + token_index, plan,
-                                          scratch.rope_cosine_cache.data() + token_index * rope_half_dimension,
-                                          scratch.rope_sine_cache.data() + token_index * rope_half_dimension);
+                for (size_t token_index = 0; token_index < rope_rows; ++token_index)
+                {
+                    prepare_rope_coefficients(rope_dimension, position_offset + token_index, plan,
+                                              scratch.rope_cosine_cache.data() + token_index * rope_half_dimension,
+                                              scratch.rope_sine_cache.data() + token_index * rope_half_dimension);
+                }
+                scratch.rope_cache_rows = static_cast<uint32_t>(rope_rows);
+                scratch.rope_cache_half_dim = rope_half_dimension;
+                scratch.rope_cache_position = position_offset;
+                scratch.rope_cache_theta = plan.rope_theta;
+                scratch.rope_cache_factor = plan.rope_scaling_factor;
+                scratch.rope_cache_ntk_alpha = plan.rope_ntk_alpha;
+                scratch.rope_cache_ntk_beta = plan.rope_ntk_beta;
+                scratch.rope_cache_active = plan.rope_active;
+                scratch.rope_cache_context = plan.initial_context_length;
             }
-            scratch.rope_cache_rows = static_cast<uint32_t>(rope_rows);
-            scratch.rope_cache_half_dim = rope_half_dimension;
-            scratch.rope_cache_position = position_offset;
-            scratch.rope_cache_theta = plan.rope_theta;
-            scratch.rope_cache_factor = plan.rope_scaling_factor;
-            scratch.rope_cache_ntk_alpha = plan.rope_ntk_alpha;
-            scratch.rope_cache_ntk_beta = plan.rope_ntk_beta;
-            scratch.rope_cache_active = plan.rope_active;
-            scratch.rope_cache_context = plan.initial_context_length;
+            else
+            {
+                for (size_t token_index = 0; token_index < rope_rows; ++token_index)
+                {
+                    const size_t base = token_index * 3;
+                    prepare_mrope_coefficients(rope_dimension,
+                                               rope_positions[base],
+                                               rope_positions[base + 1],
+                                               rope_positions[base + 2],
+                                               plan,
+                                               scratch.rope_cosine_cache.data() + token_index * rope_half_dimension,
+                                               scratch.rope_sine_cache.data() + token_index * rope_half_dimension);
+                }
+                // Invalidate the text cache so a later text turn cannot reuse
+                // multimodal coefficients.
+                scratch.rope_cache_rows = 0;
+            }
         }
         const int rope_threads = rope_rows > 1 ? static_cast<int>(std::min<size_t>(rope_rows, static_cast<size_t>(cpu_linear_num_threads()))) : 1;
 #if defined(_OPENMP)

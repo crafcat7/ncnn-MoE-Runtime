@@ -229,6 +229,9 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
     full_attention.max_context_length = maximum_context.value();
     full_attention.rope_theta = rope_theta.value();
     full_attention.flags = AttentionDescriptorQueryKeyNorm | AttentionDescriptorOutputGate;
+    auto mrope_status = parse_mrope_config(*rope_json, rotary_dimension, full_attention, "Qwen3 MoE ");
+    if (!mrope_status)
+        return mrope_status.error();
 
     AttentionDescriptor linear_attention;
     linear_attention.kind = AttentionKind::GatedDeltaNet;
@@ -431,6 +434,9 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
             }
         }
     }
+    auto mm_status = parse_qwen_vision_config(manifest_json, descriptor, "Qwen3.5 ");
+    if (!mm_status)
+        return mm_status.error();
     return descriptor;
 }
 

@@ -44,6 +44,7 @@ void register_x86_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t ena
 
         ops.bfloat16_dot = avx2_bfloat16_dot;
         ops.float_to_bfloat16_array = avx2_float_to_bfloat16_array;
+        ops.f32_to_bf16_checked = avx2_f32_to_bf16_checked;
         ops.bfloat16_scaled_add = avx2_bfloat16_scaled_add;
 
         ops.float8_e4m3_block_dot = avx2_float8_e4m3_block_dot;
@@ -137,6 +138,7 @@ void register_x86_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t ena
     if ((enabled_isa & CpuIsaX86Avx512) != 0 && (enabled_isa & CpuIsaX86Avx512Bf16) != 0)
     {
         ops.float_to_bfloat16_array = avx512_float_to_bfloat16_array;
+        ops.f32_to_bf16_checked = avx512_f32_to_bf16_checked;
         ops.bfloat16_pair_dot = avx512_bfloat16_pair_dot;
         ops.bfloat16_float8_e4m3_block_dot = avx512_bfloat16_float8_e4m3_block_dot;
         ops.bfloat16_float8_e4m3_block_dot_rows = avx512_bfloat16_float8_e4m3_block_dot_rows;

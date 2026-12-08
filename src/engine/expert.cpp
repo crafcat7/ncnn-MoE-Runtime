@@ -1218,9 +1218,10 @@ bool support_vulkan_expert(const ExpertPlan& expert,
     if (!up && gate_up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16)
     {
         return (expert.activation == ExpertActivation::Silu || up_down)
-               && intermediate_columns % 128 == 0
-               && gate_up.bfloat16_values().size() == gate_up.element_count()
-               && down.bfloat16_values().size() == down.element_count();
+               && gate_up.shape[1] % 4 == 0
+               && intermediate_columns % 4 == 0
+               && has_bf16_payload(gate_up)
+               && has_bf16_payload(down);
     }
     const auto supported = [optimization_flags](const TensorData& weight) {
         if (weight.dtype == DType::BFloat16 || weight.dtype == DType::Float32)
@@ -1265,10 +1266,11 @@ static void admit_vulkan_expert(const CompiledModel& model,
                               ? vulkan_expert_gpu_admission_min_rows
                               : vulkan_expert_gpu_victim_min_rows))
         return;
+    const TensorHandle bias_handle = ffn_gate_bias(expert);
     ExpertDemandRequest demand;
     demand.key = expert.cache_key;
     demand.gate_up = lease.gate_up;
-    demand.gate_up_bias = expert.gate_up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.gate_up_bias);
+    demand.gate_up_bias = bias_handle == invalid_tensor_handle ? nullptr : &model.weights.at(bias_handle);
     demand.down = lease.down;
     demand.down_bias = expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias);
     demand.residency_group = residency_group;
@@ -1594,10 +1596,12 @@ try
                 can_admit = true;
             }
             else if (!up_weight && !gate_up_weight.mxfp4_file_storage && !down_weight.mxfp4_file_storage
-                     && (gate_up_weight.dtype == DType::Int4 || is_qnk_dtype(gate_up_weight.dtype)
+                     && (!model.expert_cache
+                         || gate_up_weight.dtype == DType::Int4 || is_qnk_dtype(gate_up_weight.dtype)
                          || down_weight.dtype == DType::Int4 || is_qnk_dtype(down_weight.dtype)))
             {
-                demand.gate_up_bias = expert.gate_up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.gate_up_bias);
+                const TensorHandle bias_handle = ffn_gate_bias(expert);
+                demand.gate_up_bias = bias_handle == invalid_tensor_handle ? nullptr : &model.weights.at(bias_handle);
                 can_admit = true;
             }
             if (can_admit)

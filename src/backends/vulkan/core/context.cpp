@@ -1,5 +1,6 @@
 #include "backends/vulkan/core/context.h"
 
+#include "backends/vulkan/core/kv_alloc.h"
 #include "backends/vulkan/core/memory.h"
 #include "backends/vulkan/core/transfer.h"
 #include "kernels/activationbuffer.h"
@@ -546,7 +547,7 @@ VulkanContext::VulkanContext(ncnn::VulkanDevice* device, VulkanRuntimePtr _runti
         weight_transfer_pool = std::make_unique<VkTransferPool>(device);
         graph_allocator = std::make_unique<VkGraphAllocator>(device);
         blob_alloc = graph_allocator.get();
-        kv_alloc = std::make_unique<ncnn::VkBlobAllocator>(device);
+        kv_alloc = std::make_unique<VkKvAllocator>(device);
         staging_alloc = device->acquire_staging_allocator();
 
         for (VkTransferSlot& slot : transfer_slots)
@@ -660,7 +661,9 @@ ncnn::VkMat VulkanContext::cm2_scratch(int w, int h, size_t elemsize)
 
 bool VulkanContext::reserve_graph_compute(uint64_t bytes)
 {
-    return graph_allocator->reserve(bytes);
+    if (graph_allocator->reserve(bytes))
+        return true;
+    return kv_alloc && kv_alloc->reclaim(bytes) > 0 && graph_allocator->reserve(bytes);
 }
 
 VulkanGraphArenaSize VulkanContext::graph_compute_physical_size() const

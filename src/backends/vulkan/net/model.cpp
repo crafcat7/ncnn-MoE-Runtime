@@ -217,6 +217,28 @@ void release_host_copies(CompiledModel& compiled)
     // FP8 Shared Experts keep their CPU fallback despite resident Vulkan projections.
     std::vector<TensorHandle> shared_fallback_handles;
     const auto retain_shared = [&](const CompiledLayerPlan& layer) {
+        if (has_flag(layer.attention.flags, AttentionBlockMrope))
+        {
+            const AttentionBlockPlan& attention = layer.attention;
+            const TensorHandle mrope_handles[] = {
+                attention.query_weight,
+                attention.key_weight,
+                attention.value_weight,
+                attention.output_weight,
+                attention.output_gate_weight,
+                attention.pre_attention_norm_weight,
+                attention.pre_attention_norm_bias,
+                attention.query_norm_weight,
+                attention.key_norm_weight,
+                attention.sinks,
+                attention.attn_post_norm,
+            };
+            for (TensorHandle handle : mrope_handles)
+            {
+                if (handle != invalid_tensor_handle)
+                    shared_fallback_handles.push_back(handle);
+            }
+        }
         if (!layer.moe.has_shared_expert)
             return;
         const ExpertPlan& shared = layer.moe.shared_expert;
@@ -248,15 +270,16 @@ void release_host_copies(CompiledModel& compiled)
 
     const auto release_fused_layer_handles = [&compiled](CompiledLayerPlan& layer) {
         AttentionBlockPlan& attention = layer.attention;
+        const bool keep_mrope_host = has_flag(attention.flags, AttentionBlockMrope);
         const bool qkv_fused = attention.fused_qkv_operator != invalid_compiled_operator_handle
                                || attention.fused_qkv_gate_bfloat16_operator != invalid_compiled_operator_handle;
-        if (qkv_fused)
+        if (qkv_fused && !keep_mrope_host)
         {
             release_dense(compiled, attention.query_weight);
             release_dense(compiled, attention.key_weight);
             release_dense(compiled, attention.value_weight);
         }
-        if (attention.fused_qkv_gate_bfloat16_operator != invalid_compiled_operator_handle)
+        if (attention.fused_qkv_gate_bfloat16_operator != invalid_compiled_operator_handle && !keep_mrope_host)
             release_dense(compiled, attention.output_gate_weight);
 
         if (attention.fused_delta_input_operator != invalid_compiled_operator_handle
@@ -280,7 +303,7 @@ void release_host_copies(CompiledModel& compiled)
                 release_dense(compiled, attention.pre_attention_norm_weight);
         }
 
-        if (attention.vulkan_attention_operator != invalid_compiled_operator_handle)
+        if (attention.vulkan_attention_operator != invalid_compiled_operator_handle && !keep_mrope_host)
         {
             release_dense(compiled, attention.pre_attention_norm_weight);
             release_dense(compiled, attention.sinks);
@@ -356,7 +379,7 @@ static bool updown_bf16_ffn(const ExpertPlan& ffn, const TensorData& up, const T
 {
     return ffn.activation == ExpertActivation::Relu2
            && up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16
-           && up.shape.size() == 2 && up.shape[0] % 128 == 0;
+           && up.shape.size() == 2 && up.shape[0] % 4 == 0;
 }
 
 static Result<void> prepare_ffn_operators(WeightStore& weights,
@@ -431,7 +454,7 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
             || ffn.activation == ExpertActivation::DeepSeekSwiGlu
             || ffn.activation == ExpertActivation::GeluTanh)
         && up.shape.size() == 2
-        && up.shape[0] % 128 == 0)
+        && up.shape[0] % 4 == 0)
     {
         auto fused = Bfloat16Linear_vulkan::create_fused({&gate, &up}, {nullptr, nullptr},
                                                          vulkan_device_index, vulkan_runtime, optimization_flags);
@@ -511,7 +534,7 @@ static Result<void> prepare_shared_ops(WeightStore& weights,
                                                 || (shared.activation != ExpertActivation::Silu
                                                     && shared.activation != ExpertActivation::DeepSeekSwiGlu)
                                                 || up.shape.size() != 2
-                                                || up.shape[0] % 128 != 0);
+                                                || up.shape[0] % 4 != 0);
     if (quantized(gate.dtype) || quantized(up.dtype) || quantized(down.dtype)
         || unsupported_bfloat16_chain)
     {
@@ -1478,7 +1501,7 @@ static bool ffn_kernel_ready(const CompiledModel& model, const CompiledLayerPlan
         return true;
     return (ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu
             || ffn.activation == ExpertActivation::GeluTanh)
-           && up.shape.size() == 2 && up.shape[0] % 128 == 0
+           && up.shape.size() == 2 && up.shape[0] % 4 == 0
            && bf16_fused_storage_size(model, {ffn.gate_weight, ffn.up_weight}, alignment, layer.vulkan_device_index) != 0
            && bf16_projection_supported(model, down, alignment, layer.vulkan_device_index);
 }

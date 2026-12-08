@@ -35,7 +35,8 @@ def send(event):
 mode = sys.argv[1].rsplit("__", 1)[-1]
 send({"e": "ready", "protocol": "ncnn-moe-v2" if mode == "badproto" else "ncnn-moe-v3", "model": {"model_type": "fake"}})
 for line in sys.stdin:
-    op = json.loads(line).get("op")
+    request = json.loads(line)
+    op = request.get("op")
     if op == "shutdown":
         send({"e": "shutdown"})
         break
@@ -45,6 +46,8 @@ for line in sys.stdin:
         send({"e": "session_created"})
     elif op == "compact":
         send({"e": "compacted", "seq": 3})
+    elif op == "decode_image":
+        send({"e": "decoded_image", "ok": True, "height": 16, "width": 16, "bytes": 768, "path": request.get("path", "")})
     elif op == "reset":
         send({"e": "reset"})
     elif op == "generate":
@@ -208,5 +211,43 @@ class VisionExtractionTests(unittest.TestCase):
         self.assertTrue(block.repaired)
         self.assertEqual((block.width, block.height), (64, 32))
         self.assertEqual(block.codes, tuple(range(8)))
+
+    def test_multimodal_meta_and_decode_image(self) -> None:
+        ready = {
+            "e": "ready",
+            "protocol": "ncnn-moe-v3",
+            "model": {
+                "model_type": "gemma4",
+                "multimodal": {
+                    "inputs": ["image", "video", "audio"],
+                    "outputs": [],
+                    "vision_mode": "continuous",
+                    "patch": 16,
+                    "mel_bins": 128,
+                    "uses_mrope": False,
+                    "text_first": True,
+                },
+            },
+        }
+        with temp_dir() as directory:
+            profile = ModelProfile(write_model(Path(directory), {"model_type": "gemma4"}), ready=ready)
+            self.assertTrue(profile.multimodal.enabled)
+            self.assertTrue(profile.multimodal.supports_image_in)
+            self.assertTrue(profile.multimodal.supports_audio_in)
+            self.assertFalse(profile.multimodal.supports_image_out)
+            self.assertTrue(profile.multimodal.text_first)
+            self.assertIn("continuous", profile.vision_summary())
+
+            client = start_client(Path(directory))
+            self.addCleanup(client.close)
+            out_bmp = Path(directory) / "out.bmp"
+            decoded = client.decode_image([0, 1], 16, 16, path=out_bmp)
+            self.assertEqual(decoded.get("bytes"), 768)
+            self.assertEqual(decoded.get("path"), str(out_bmp))
+
+            args = ncnn_moe.parse_arguments(["run", "--model", str(profile.model), "--prompt", "hi", "--audio", "a.wav"])
+            self.assertEqual(args.audio, ["a.wav"])
+
+
 if __name__ == "__main__":
     unittest.main()

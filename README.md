@@ -10,14 +10,14 @@ for prefill, decode, generation, batching, and speculative decoding.
 | Model | Package `model_type` | Notes |
 | --- | --- | --- |
 | GPT-OSS-20B / 120B | `gpt_oss` | Routed + shared Experts, native text interface |
-| DeepSeek-V4-Flash / DSpark | `deepseek_v4` | MLA/GatedDelta paths, DSpark decoding |
+| DeepSeek-V4-Flash / Vision / DSpark | `deepseek_v4` | MLA/GatedDelta paths, DSpark decoding, optional DeepSeekV4-ViT image input + `exp_probs_b_vl` routing |
 | Qwen3 dense | `qwen3` | Dense Transformer |
-| Qwen3.5 / Qwen3.6 | `qwen3_5`, `qwen3_5_moe` | Dense and MoE, optional MXFP4 Expert sidecar |
-| Qwen3.8-Flash-Next | `qwen4_exp` | MoE text backbone, optional MXFP4 Expert sidecar |
-| Gemma-4 26B-A4B | `gemma4`, `gemma4_text` | Parallel dense+MoE FFN, partial RoPE, optional MXFP4 Expert sidecar |
+| Qwen3.5 / Qwen3.6 | `qwen3_5`, `qwen3_5_moe` | Dense and MoE, native C++ Qwen-ViT image/video input, optional MXFP4 Expert sidecar |
+| Qwen3.8-Flash-Next | `qwen4_exp` | MoE backbone, native C++ Qwen-ViT image/video input, optional MXFP4 Expert sidecar |
+| Gemma-4 26B-A4B / Dense | `gemma4`, `gemma4_text` | Dense or parallel dense+MoE FFN, partial RoPE, native C++ Gemma4-ViT + USM Conformer audio |
 | Phi-mini-MoE-instruct | `phimoe` | CPU and Hybrid |
 | Ling-3.0-tiny | `bailing_hybrid` | Hybrid attention/FFN layout |
-| Nemotron-Labs-Image / NemotronH | `nemotron_h` | Mamba2 selective scan, NoPE attention, routed/shared UpDown Experts, vision-token image generation |
+| Nemotron-Labs-Image / NemotronH | `nemotron_h` | Mamba2 selective scan, NoPE attention, routed/shared UpDown Experts, native C++ L24SQ-ViT image I/O |
 
 Supported weight formats:
 
@@ -79,8 +79,30 @@ Common options:
 --io-threads N
 ```
 
-### Worker JSONL
+### Multimodal input and output
 
+All vision and audio encoders run in the native C++ engine (`src/multimodal/`) on CPU and Hybrid Vulkan backends (zero PyTorch dependency):
+
+```bash
+python tools/ncnn_moe.py run --model PATH/TO/QWEN3.5 --prompt "Describe it" --image cat.png
+python tools/ncnn_moe.py run --model PATH/TO/QWEN3.8 --prompt "Summarize clip" --video clip.gif
+python tools/ncnn_moe.py run --model PATH/TO/GEMMA4 --prompt "Transcribe this clip" --audio clip.wav
+python tools/ncnn_moe.py run --model PATH/TO/DEEPSEEK_V4 --prompt "Read the chart" --image chart.png
+python tools/ncnn_moe.py gen --model PATH/TO/NEMOTRON-H --prompt "A red fox" --size 1024x1024 -o fox.png
+```
+
+- **Qwen3.5 / Qwen3.6 / Qwen3.8** (`qwen3_5`, `qwen3_5_moe`, `qwen4_exp`): dynamic `vision_config` + `mrope_section`, multi-image and 3D temporal-tube video with interleaved mRoPE; supports Hybrid/Vulkan execution by retaining host weights for `AttentionBlockMrope` layers.
+- **Gemma-4** (`gemma4`, `gemma4_text`): dense or parallel MoE text backbone, Gemma4-ViT image and per-frame video input, plus native C++ USM Conformer (`audio_config`) log-mel WAV input; runs on both CPU and Vulkan/Hybrid.
+- **DeepSeek-V4-Vision** (`deepseek_v4`): DeepSeekV4-ViT + aligner projection with `exp_probs_b_vl` (`router.selection_bias_vl`) and automatic hash-routing bypass on vision tokens.
+- **Nemotron-Labs-Image** (`nemotron_h`): native C++ L24SQ-ViT encoder (`--image`) and decoder (`decode_image` worker op / `gen` command) without PyTorch.
+
+Known tradeoff: mRoPE models run the multimodal prefill through CPU attention
+(`AttentionBlockMrope` layers keep host copies of their attention weights);
+this is deliberate because the mRoPE positions are data-dependent. Chat turns
+that only add text reuse the committed KV prefix, so the image is not re-encoded
+or re-prefilled on every turn.
+
+### Worker JSONL
 ```bash
 build-ncnn/Release/ncnn_moe_worker.exe PATH/TO/MODEL
 ```

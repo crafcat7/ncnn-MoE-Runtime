@@ -5,6 +5,7 @@
 #include "kernels/qnk.h"
 #include "kernels/int4.h"
 #include "models/tensornames.h"
+#include "storage/expertcache.h"
 #include "backends/vulkan/net/model.h"
 
 #include <algorithm>
@@ -204,7 +205,8 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                                          | AttentionDescriptorDeltaGate
                                          | AttentionDescriptorValueNorm
                                          | AttentionDescriptorPostNorm
-                                         | AttentionDescriptorNoRope;
+                                         | AttentionDescriptorNoRope
+                                         | AttentionDescriptorMrope;
             if ((attention.flags & ~known_flags) != 0)
                 return Error{ErrorCode::InvalidModel, "model descriptor layer has unknown attention flags"};
 
@@ -219,7 +221,8 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                                 | AttentionDescriptorQsa
                                 | AttentionDescriptorValueNorm
                                 | AttentionDescriptorPostNorm
-                                | AttentionDescriptorNoRope;
+                                | AttentionDescriptorNoRope
+                                | AttentionDescriptorMrope;
             }
             else if (attention.kind == AttentionKind::GatedDeltaNet)
             {
@@ -299,7 +302,7 @@ static Result<TensorHandle> require_tensor(const WeightStore& weights, const std
     }
     else if (dtype == DType::BFloat16)
     {
-        if (tensor.bfloat16_values().size() != tensor.element_count())
+        if (!has_bf16_payload(tensor))
             return Error{ErrorCode::InvalidModel, "invalid bfloat16 data length for tensor: " + name};
         // A Hybrid model keeps the block-quantized payload behind the BF16
         // expansion so one-row CPU decode can read it without a second upload.

@@ -1,6 +1,7 @@
 #include "expertcache.h"
 #include "expertresidency.h"
 #include "graph/compiledoperator.h"
+#include "kernels/bfloat16.h"
 #include "kernels/int4.h"
 #include "kernels/mxfp4.h"
 #include "kernels/qnk.h"
@@ -1070,6 +1071,39 @@ static bool is_file_bf16(const TensorData& tensor) noexcept
            && tensor.bfloat16_values().size() == static_cast<size_t>(elements);
 }
 
+bool is_deferred_f32_bf16(const TensorData& tensor) noexcept
+{
+    if (tensor.dtype != DType::BFloat16 || tensor.shape.size() != 2
+        || !tensor.mxfp4_file_storage || tensor.mapped_data || tensor.mapped_size != 0
+        || !tensor.float32_data.empty() || !tensor.bfloat16_data.empty()
+        || !tensor.quantized_data.empty() || !tensor.mxfp4_blocks.empty()
+        || is_qnk_dtype(tensor.qnk_dtype))
+        return false;
+    const uint64_t elems = tensor.element_count();
+    if (elems == 0 || elems > std::numeric_limits<uint64_t>::max() / sizeof(float)
+        || elems > std::numeric_limits<size_t>::max())
+        return false;
+    const MxFp4FileStorage& file = *tensor.mxfp4_file_storage;
+    return file.layout == MxFp4FileLayout::Separate
+           && !file.interleave_rows
+           && !file.blocks_path.empty()
+           && file.blocks_size == elems * sizeof(float)
+           && file.blocks_offset <= std::numeric_limits<uint64_t>::max() - file.blocks_size
+           && file.scales_path.empty()
+           && file.secondary_blocks_path.empty();
+}
+
+bool has_bf16_payload(const TensorData& tensor) noexcept
+{
+    return tensor.bfloat16_values().size() == tensor.element_count()
+           || is_deferred_f32_bf16(tensor);
+}
+
+static bool is_bf16_file_source(const TensorData& tensor) noexcept
+{
+    return is_file_bf16(tensor) || is_deferred_f32_bf16(tensor);
+}
+
 static bool is_supported_file_backed_pair(const TensorData& gate_up,
                                           const TensorData& down) noexcept
 {
@@ -1081,9 +1115,8 @@ static bool is_supported_file_backed_pair(const TensorData& gate_up,
                           && is_qnk_dtype(down.dtype)
                           && gate_up.mxfp4_file_storage
                           && down.mxfp4_file_storage;
-    return mxfp4_pair || qnk_pair
-           || (is_file_bf16(gate_up)
-               && is_file_bf16(down));
+    const bool bf16_pair = is_bf16_file_source(gate_up) && is_bf16_file_source(down);
+    return mxfp4_pair || qnk_pair || bf16_pair;
 }
 
 static Result<uint64_t> gguf_mxfp4_stored_size(const TensorData& tensor)
@@ -1121,6 +1154,8 @@ Result<uint64_t> ExpertCache::stored_size(const TensorData& tensor)
 {
     if (is_file_bf16(tensor))
         return tensor.mapped_size;
+    if (is_deferred_f32_bf16(tensor))
+        return tensor.element_count() * sizeof(uint16_t);
     if (is_qnk_dtype(tensor.dtype))
     {
         if (!tensor.mxfp4_file_storage)
@@ -1256,6 +1291,30 @@ std::string ExpertCache::make_pair_key(const TensorData& gate_up, const TensorDa
                + "|"
                + std::to_string(reinterpret_cast<uintptr_t>(down.mapped_data.get()))
                + ":" + std::to_string(down.mapped_size);
+    }
+    if (is_deferred_f32_bf16(gate_up) || is_deferred_f32_bf16(down))
+    {
+        std::string key = "bf16f32:";
+        const auto append = [&key](const TensorData& tensor) {
+            if (is_deferred_f32_bf16(tensor))
+            {
+                const MxFp4FileStorage& file = *tensor.mxfp4_file_storage;
+                key += std::to_string(file.blocks_path.size()) + ":" + file.blocks_path + ":"
+                       + std::to_string(file.blocks_offset) + ":" + std::to_string(file.blocks_size) + "|";
+            }
+            else if (is_file_bf16(tensor))
+            {
+                key += std::to_string(reinterpret_cast<uintptr_t>(tensor.mapped_data.get()))
+                       + ":" + std::to_string(tensor.mapped_size) + "|";
+            }
+            else
+            {
+                key += "no-file|";
+            }
+        };
+        append(gate_up);
+        append(down);
+        return key;
     }
     if (is_qnk_dtype(gate_up.dtype) || is_qnk_dtype(down.dtype))
     {
@@ -1544,6 +1603,34 @@ Result<std::shared_ptr<TensorData>> ExpertCache::load_gguf_tensor(const TensorDa
 
 Result<std::shared_ptr<TensorData>> ExpertCache::load_tensor(const TensorData& source, uint64_t& mapped_range_count, uint64_t& mapped_size)
 {
+    if (is_deferred_f32_bf16(source))
+    {
+        const MxFp4FileStorage& file = *source.mxfp4_file_storage;
+        auto range = reader->load(file.blocks_path, file.blocks_offset, file.blocks_size, io_mode);
+        if (!range)
+            return range.error();
+        if (range.value().mapped)
+        {
+            ++mapped_range_count;
+            mapped_size += file.blocks_size;
+        }
+        if (range.value().data.size() != file.blocks_size)
+            return Error{ErrorCode::InvalidModel, "unexpected deferred F32 byte count"};
+        const uint8_t* raw_ptr = range.value().data.data();
+        const size_t count = static_cast<size_t>(source.element_count());
+        auto loaded = std::make_shared<TensorData>();
+        loaded->dtype = DType::BFloat16;
+        loaded->shape = source.shape;
+        loaded->bfloat16_data.resize(count);
+        // Runs inside ExpertCache worker threads; avoid nested OpenMP contention.
+        const Bf16Status st = f32_bytes_to_bf16_checked(loaded->bfloat16_data.data(),
+                                                        raw_ptr, count, false);
+        if (st == Bf16Status::NonFinite)
+            return Error{ErrorCode::InvalidModel, "non-finite floating-point expert tensor"};
+        if (st == Bf16Status::Overflow)
+            return Error{ErrorCode::InvalidModel, "floating-point expert tensor overflows BF16"};
+        return loaded;
+    }
     if (is_file_bf16(source))
     {
         auto loaded = std::make_shared<TensorData>();
@@ -1846,8 +1933,7 @@ Result<ExpertVictimPair> ExpertCache::load_interleaved_pair(const TensorData& ga
 
 Result<ExpertVictimPair> ExpertCache::load_pair(const TensorData& gate_up, const TensorData& down, uint64_t& mapped_range_count, uint64_t& mapped_size)
 {
-    if (is_file_bf16(gate_up)
-        && is_file_bf16(down))
+    if (is_bf16_file_source(gate_up) && is_bf16_file_source(down))
     {
         auto loaded_gate = load_tensor(gate_up, mapped_range_count, mapped_size);
         if (!loaded_gate)
@@ -1994,8 +2080,8 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(std::spa
         return std::vector<ExpertVictimPair>();
     for (const std::shared_ptr<Entry>& entry : batch)
     {
-        if (is_file_bf16(entry->gate_up_source)
-            || is_file_bf16(entry->down_source)
+        if (is_bf16_file_source(entry->gate_up_source)
+            || is_bf16_file_source(entry->down_source)
             || is_qnk_dtype(entry->gate_up_source.dtype)
             || is_qnk_dtype(entry->down_source.dtype))
         {
