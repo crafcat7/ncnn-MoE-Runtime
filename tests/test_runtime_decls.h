@@ -83,6 +83,7 @@ void test_backend_capabilities_and_hybrid_execution();
 void test_mamba2_prefill_decode_and_reference();
 void test_nemotronh_hybrid_compile_and_execute();
 void test_nemotronh_tokenizer_and_vision_tokens();
+void test_nemotronh_vulkan_experts_and_deferred_bf16();
 void test_attn_split_range();
 void test_flag_defaults();
 void test_cpu_task_worker();

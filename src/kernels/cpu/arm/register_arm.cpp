@@ -29,6 +29,7 @@ void register_arm_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t ena
 
     ops.bfloat16_dot = neon_bfloat16_dot;
     ops.float_to_bfloat16_array = neon_float_to_bfloat16_array;
+    ops.f32_to_bf16_checked = neon_f32_to_bf16_checked;
     ops.bfloat16_scaled_add = neon_bfloat16_scaled_add;
 
     ops.mxfp4_dot = neon_mxfp4_dot;
@@ -74,6 +75,7 @@ void register_arm_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t ena
     if ((enabled_isa & CpuIsaArmBf16) != 0)
     {
         ops.float_to_bfloat16_array = neon_bf16_f32_to_bf16;
+        ops.f32_to_bf16_checked = neon_bf16_f32_to_bf16_checked;
         caps.active_isa_flags |= CpuIsaArmBf16;
         caps.arch_name = "arm-neon-bf16";
     }

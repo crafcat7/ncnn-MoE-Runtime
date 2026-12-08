@@ -130,6 +130,7 @@ static const TestCase k_test_cases[] = {
     {"nemotronh", "mamba2_prefill_decode_and_reference", test_mamba2_prefill_decode_and_reference},
     {"nemotronh", "hybrid_compile_and_execute", test_nemotronh_hybrid_compile_and_execute},
     {"nemotronh", "tokenizer_and_vision_tokens", test_nemotronh_tokenizer_and_vision_tokens},
+    {"nemotronh", "vulkan_experts_and_deferred_bf16", test_nemotronh_vulkan_experts_and_deferred_bf16},
 
     {"multimodal", "bmp_and_wav", test_mm_bmp_and_wav},
     {"multimodal", "adapters", test_mm_adapters},

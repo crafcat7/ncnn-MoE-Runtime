@@ -5,6 +5,7 @@
 #include "kernels/qnk.h"
 #include "kernels/int4.h"
 #include "models/tensornames.h"
+#include "storage/expertcache.h"
 #include "backends/vulkan/net/model.h"
 
 #include <algorithm>
@@ -301,7 +302,7 @@ static Result<TensorHandle> require_tensor(const WeightStore& weights, const std
     }
     else if (dtype == DType::BFloat16)
     {
-        if (tensor.bfloat16_values().size() != tensor.element_count())
+        if (!has_bf16_payload(tensor))
             return Error{ErrorCode::InvalidModel, "invalid bfloat16 data length for tensor: " + name};
         // A Hybrid model keeps the block-quantized payload behind the BF16
         // expansion so one-row CPU decode can read it without a second upload.

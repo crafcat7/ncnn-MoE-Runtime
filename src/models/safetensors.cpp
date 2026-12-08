@@ -1168,6 +1168,20 @@ Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint
         {
             return Error{ErrorCode::InvalidModel, "invalid floating-point byte count: " + name};
         }
+        if (info->dtype == "F32" && quant_method.empty() && !gguf_source
+            && has_flag(flags, SafetensorLoadConvertFloat32ToBFloat16)
+            && has_flag(flags, SafetensorLoadDeferMxfp4Data)
+            && tensor.shape.size() == 2 && tensor.element_count() != 0)
+        {
+            auto storage = std::make_shared<MxFp4FileStorage>();
+            storage->layout = MxFp4FileLayout::Separate;
+            storage->blocks_path = info->path.string();
+            storage->blocks_offset = info->offset;
+            storage->blocks_size = info->size;
+            tensor.dtype = DType::BFloat16;
+            tensor.mxfp4_file_storage = std::move(storage);
+            return tensor;
+        }
         auto mapped = MappedFileRange::open(info->path, info->offset, info->size);
         std::vector<uint8_t> owned_bytes;
         const uint8_t* raw_ptr = nullptr;
@@ -1185,15 +1199,28 @@ Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint
         }
         tensor.dtype = DType::BFloat16;
         tensor.bfloat16_data.resize(static_cast<size_t>(tensor.element_count()));
-        for (size_t index = 0; index < tensor.bfloat16_data.size(); ++index)
+        const size_t count = tensor.bfloat16_data.size();
+        if (info->dtype == "F32")
         {
-            const float value = read_safetensor_float(raw_ptr, index, info->dtype);
-            if (!std::isfinite(value))
+            const Bf16Status st = f32_bytes_to_bf16_checked(tensor.bfloat16_data.data(),
+                                                            raw_ptr, count, true);
+            if (st == Bf16Status::NonFinite)
                 return Error{ErrorCode::InvalidModel, "non-finite floating-point tensor: " + name};
-            const uint16_t rounded = float_to_bfloat16(value);
-            if ((rounded & 0x7f80u) == 0x7f80u)
+            if (st == Bf16Status::Overflow)
                 return Error{ErrorCode::InvalidModel, "floating-point tensor overflows BF16: " + name};
-            tensor.bfloat16_data[index] = rounded;
+        }
+        else
+        {
+            for (size_t index = 0; index < count; ++index)
+            {
+                const float value = read_safetensor_float(raw_ptr, index, info->dtype);
+                if (!std::isfinite(value))
+                    return Error{ErrorCode::InvalidModel, "non-finite floating-point tensor: " + name};
+                const uint16_t rounded = float_to_bfloat16(value);
+                if ((rounded & 0x7f80u) == 0x7f80u)
+                    return Error{ErrorCode::InvalidModel, "floating-point tensor overflows BF16: " + name};
+                tensor.bfloat16_data[index] = rounded;
+            }
         }
     }
     else if (info->dtype == "BF16")

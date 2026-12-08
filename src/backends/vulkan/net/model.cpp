@@ -379,7 +379,7 @@ static bool updown_bf16_ffn(const ExpertPlan& ffn, const TensorData& up, const T
 {
     return ffn.activation == ExpertActivation::Relu2
            && up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16
-           && up.shape.size() == 2 && up.shape[0] % 128 == 0;
+           && up.shape.size() == 2 && up.shape[0] % 4 == 0;
 }
 
 static Result<void> prepare_ffn_operators(WeightStore& weights,
@@ -454,7 +454,7 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
             || ffn.activation == ExpertActivation::DeepSeekSwiGlu
             || ffn.activation == ExpertActivation::GeluTanh)
         && up.shape.size() == 2
-        && up.shape[0] % 128 == 0)
+        && up.shape[0] % 4 == 0)
     {
         auto fused = Bfloat16Linear_vulkan::create_fused({&gate, &up}, {nullptr, nullptr},
                                                          vulkan_device_index, vulkan_runtime, optimization_flags);
@@ -534,7 +534,7 @@ static Result<void> prepare_shared_ops(WeightStore& weights,
                                                 || (shared.activation != ExpertActivation::Silu
                                                     && shared.activation != ExpertActivation::DeepSeekSwiGlu)
                                                 || up.shape.size() != 2
-                                                || up.shape[0] % 128 != 0);
+                                                || up.shape[0] % 4 != 0);
     if (quantized(gate.dtype) || quantized(up.dtype) || quantized(down.dtype)
         || unsupported_bfloat16_chain)
     {
@@ -1501,7 +1501,7 @@ static bool ffn_kernel_ready(const CompiledModel& model, const CompiledLayerPlan
         return true;
     return (ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu
             || ffn.activation == ExpertActivation::GeluTanh)
-           && up.shape.size() == 2 && up.shape[0] % 128 == 0
+           && up.shape.size() == 2 && up.shape[0] % 4 == 0
            && bf16_fused_storage_size(model, {ffn.gate_weight, ffn.up_weight}, alignment, layer.vulkan_device_index) != 0
            && bf16_projection_supported(model, down, alignment, layer.vulkan_device_index);
 }

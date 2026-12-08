@@ -2,6 +2,7 @@
 #define NCNN_MOE_KERNELS_CPU_OPS_H
 
 // Macro operators live in cpu_macro_ops.h and cpu/ncnn/ncnn_macro.h.
+#include "kernels/bfloat16.h"
 #include "kernels/cpu/cpu_macro_ops.h"
 #include "kernels/cpu/cpu_caps.h"
 #include "ncnn/moe/types.h"
@@ -198,6 +199,9 @@ struct CpuMicroOps
     // BFloat16 kernels
     float (*bfloat16_dot)(const uint16_t* weights, const float* input, uint32_t count) noexcept = nullptr;
     void (*float_to_bfloat16_array)(uint16_t* output, const float* input, uint32_t count) noexcept = nullptr;
+    Bf16Status (*f32_to_bf16_checked)(uint16_t* dst,
+                                      const float* src,
+                                      size_t n) noexcept = nullptr;
     float (*bfloat16_pair_dot)(const uint16_t* left, const uint16_t* right, uint32_t count) noexcept = nullptr;
     void (*bfloat16_scaled_add)(float* output, const uint16_t* input, float scale, uint32_t count) noexcept = nullptr;
     void (*pv_bf16)(float* output,

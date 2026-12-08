@@ -1,6 +1,7 @@
 #include "backends/vulkan/layer/attention_vulkan.h"
 
 #include "backends/vulkan/core/context.h"
+#include "backends/vulkan/core/kv_alloc.h"
 #include "backends/vulkan/layer/attentiondecode_vulkan.h"
 #include "backends/vulkan/layer/layernorm_vulkan.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
@@ -1287,7 +1288,13 @@ static bool create_attention_ring_storage(AttentionCache_vulkan& cache, uint32_t
     const int rows = static_cast<int>(capacity * (double_write ? 2 : 1));
     cache.key.create(static_cast<int>(width), rows, static_cast<int>(channels), element_size, 1, allocator);
     cache.value.create(static_cast<int>(width), rows, static_cast<int>(channels), element_size, 1, allocator);
-    return !cache.key.empty() && !cache.value.empty();
+    if (cache.key.empty() || cache.value.empty())
+    {
+        cache.key.release();
+        cache.value.release();
+        return false;
+    }
+    return true;
 }
 
 static ncnn::VkMat attention_ring_view(const ncnn::VkMat& storage, uint64_t first_slot, uint64_t rows)
@@ -1841,12 +1848,15 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
             const uint32_t group_size = config.head_count / config.kv_head_count;
             if (group_size >= 4 && group_size <= 16)
             {
-                std::vector<ncnn::vk_specialization_type> specializations(4);
+                std::vector<ncnn::vk_specialization_type> specializations(5);
                 specializations[0].u32 = config.head_dimension;
                 specializations[1].u32 = 16;
                 specializations[2].u32 = 16;
                 specializations[3].u32 = 16;
-                const uint64_t pipe_variant = kv_variant | (static_cast<uint64_t>(config.head_dimension) << 8);
+                specializations[4].u32 = group_size == 16 ? 1u : 0u;
+                const uint64_t pipe_variant = kv_variant
+                                              | (static_cast<uint64_t>(config.head_dimension) << 8)
+                                              | (static_cast<uint64_t>(group_size == 16 ? 1u : 0u) << 24);
                 if (!create_pipeline(implementation.vulkan_context, attention_gqa_subgroup_shader,
                                      static_cast<int>(sizeof(attention_gqa_subgroup_shader) - 1),
                                      implementation.kv_option, kv_variant, pipe_variant, 128,
@@ -2224,6 +2234,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
                                       ncnn::VkCompute& command, AttentionWork_vulkan& work,
                                       bool add_residual) const
 {
+    const Implementation& implementation = *d;
     auto& ticket = *work.d;
     ticket.cache = &cache;
     ticket.original = cache.vulkan_attention_cache;
@@ -2231,7 +2242,6 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     ticket.previous_start = cache.token_count == 0 ? position_offset : cache.start_position;
     ticket.rows = static_cast<size_t>(input.h);
     const size_t token_count = ticket.rows;
-    const Implementation& implementation = *d;
     const AttentionConfig_vulkan& config = implementation.config;
     const size_t activation_element_size = act_element_size(implementation.kv_option);
     const bool low_precision_kv = activation_variant(implementation.kv_option) != 0;
@@ -2377,16 +2387,25 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     next_cache = allocate_ring ? std::make_shared<AttentionCache_vulkan>() : cache.vulkan_attention_cache;
     if (allocate_ring)
     {
-        if (config.sliding_window != 0)
+        const bool sliding = config.sliding_window != 0;
+        if (sliding)
             ring_capacity = next_attention_ring_capacity(has_device_cache ? ring_capacity : 0, actual_token_count);
         else
             ring_capacity = kv_capacity(false, std::max<uint64_t>(actual_token_count, cache.reserved_tokens));
         // Long-lived KV rings use device-local storage so decode does not stream over BAR.
+        ncnn::VkAllocator* kv_alloc = implementation.vulkan_context->kv_allocator();
         if (!create_attention_ring_storage(*next_cache, config.head_dimension, config.kv_head_count,
-                                           ring_capacity, activation_element_size,
-                                           config.sliding_window != 0,
-                                           implementation.vulkan_context->kv_allocator()))
-            return false;
+                                           ring_capacity, activation_element_size, sliding, kv_alloc))
+        {
+            if (sliding || ring_capacity <= actual_token_count
+                || !create_attention_ring_storage(*next_cache, config.head_dimension,
+                                                  config.kv_head_count, actual_token_count,
+                                                  activation_element_size, false, kv_alloc))
+            {
+                return false;
+            }
+            ring_capacity = actual_token_count;
+        }
         if (cache.token_count != 0)
         {
             const ncnn::VkMat previous_key = promote_host_cache
@@ -2756,6 +2775,8 @@ bool Attention_vulkan::forward(uint64_t position_offset, LayerCache& cache,
 {
     const auto& implementation = *d;
     const auto& context = implementation.vulkan_context;
+    if (input.rows() == 0 || input.columns() == 0)
+        return false;
     VkTransferLease lease = context->acquire_transfer_slot();
     VkTransferSlot& slot = lease.slot();
     if (!fill_staging_upload(input, slot.upload, slot.staging_allocator)

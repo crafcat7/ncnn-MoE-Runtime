@@ -1,6 +1,7 @@
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 
 #include "kernels/cpu/x86/x86_internal.h"
+#include "kernels/cpu/scalar/scalar_internal.h"
 
 #include <cstring>
 #include <immintrin.h>
@@ -93,6 +94,31 @@ void avx2_float_to_bfloat16_array(uint16_t* output,
         const uint32_t rounding = 0x7fffu + ((bits >> 16) & 1u);
         output[index] = static_cast<uint16_t>((bits + rounding) >> 16);
     }
+}
+
+Bf16Status avx2_f32_to_bf16_checked(uint16_t* dst, const float* src, size_t n) noexcept
+{
+    const __m256i bias = _mm256_set1_epi32(0x7fff);
+    const __m256i lsb = _mm256_set1_epi32(1);
+    const __m256i abs_mask = _mm256_set1_epi32(0x7fffffff);
+    const __m256i max_bf16 = _mm256_set1_epi32(0x7f7f7fff);
+    const __m128i shuf = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13,
+                                       -128, -128, -128, -128, -128, -128, -128, -128);
+    __m256i bad = _mm256_setzero_si256();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+    {
+        const __m256i bits = _mm256_castps_si256(_mm256_loadu_ps(src + i));
+        bad = _mm256_or_si256(bad, _mm256_cmpgt_epi32(_mm256_and_si256(bits, abs_mask), max_bf16));
+        const __m256i rnd = _mm256_add_epi32(bias, _mm256_and_si256(_mm256_srli_epi32(bits, 16), lsb));
+        const __m256i hi = _mm256_srli_epi32(_mm256_add_epi32(bits, rnd), 16);
+        const __m128i lo = _mm_shuffle_epi8(_mm256_castsi256_si128(hi), shuf);
+        const __m128i up = _mm_shuffle_epi8(_mm256_extracti128_si256(hi, 1), shuf);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_unpacklo_epi64(lo, up));
+    }
+    if (_mm256_testz_si256(bad, bad) == 0)
+        return scalar_f32_to_bf16_checked(dst, src, i);
+    return scalar_f32_to_bf16_checked(dst + i, src + i, n - i);
 }
 
 void avx2_bfloat16_scaled_add(float* output, const uint16_t* input, float scale, uint32_t count) noexcept

@@ -42,6 +42,7 @@ public:
     // Graph-arena hooks: retain free blocks, toggle physical growth, and drop obsolete blocks.
     void set_graph_mode(bool allow_growth);
     void trim_free_blocks(uint64_t min_keep_bytes);
+    uint64_t reclaim_empty();
 
 private:
     struct Allocation;
@@ -59,9 +60,12 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         size_t capacity = 0;
         VkDeviceSize memory_size = 0;
+        bool small = false;
         std::list<Range> free;
         std::list<Range> used;
     };
+
+    uint64_t reclaim_empty_locked(const Block* keep = nullptr);
 
     struct Allocation : ncnn::VkBufferMemory
     {
@@ -82,9 +86,10 @@ private:
     mutable std::mutex mutex;
     std::vector<std::unique_ptr<Block>> blocks;
 
-    // Intrusive freelist bounded by peak_live_allocations in graph mode.
+    // Intrusive freelist bounded by peak_live_allocations (or 4096 outside graph mode).
     Allocation* spare_allocations = nullptr;
     std::list<Range> spare_ranges;
+    size_t spare_alloc_count = 0;
     size_t live_allocations = 0;
     size_t peak_live_allocations = 0;
 };

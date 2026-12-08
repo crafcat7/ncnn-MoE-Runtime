@@ -602,6 +602,7 @@ if(TARGET ncnn)
         set(NCNN_MOE_WITH_VULKAN ON)
         set(NCNN_MOE_VULKAN_BACKEND_SOURCES
             src/backends/vulkan/core/context.cpp
+            src/backends/vulkan/core/kv_alloc.cpp
             src/backends/vulkan/core/memory.cpp
             src/backends/vulkan/core/tensor.cpp
             src/backends/vulkan/core/transfer.cpp

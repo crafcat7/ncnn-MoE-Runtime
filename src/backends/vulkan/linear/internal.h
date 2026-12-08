@@ -102,7 +102,10 @@ struct Cm2Gemm
                                           const ncnn::Option& option,
                                           std::shared_ptr<ncnn::Pipeline>& destination,
                                           bool bf16_out = false,
-                                          bool bf16_in = false);
+                                          bool bf16_in = false,
+                                          uint32_t act = 1u,
+                                          bool has_limit = false,
+                                          uint32_t packed_mode = 0u);
 
 [[nodiscard]] bool create_coop_gemm(const std::shared_ptr<VulkanContext>& context,
                                     const ncnn::Option& base,
@@ -146,6 +149,8 @@ public:
     std::shared_ptr<ncnn::Pipeline> row_rms_scale_pipeline;
     mutable std::shared_ptr<ncnn::Pipeline> swiglu_down_pipeline;
     mutable std::shared_ptr<ncnn::Pipeline> swiglu_pipe;
+    mutable uint32_t swiglu_down_key = UINT32_MAX;
+    mutable uint32_t swiglu_pipe_key = UINT32_MAX;
     std::shared_ptr<ncnn::Pipeline> rms_norm_projection_pipeline;
     ncnn::VkMat packed;
     ncnn::VkMat bias;
@@ -307,6 +312,7 @@ public:
     std::shared_ptr<QnkLinear_vulkan> down;
     std::shared_ptr<QnkLinear_vulkan> router_gate;
     std::shared_ptr<ncnn::Pipeline> swiglu_pipe[3]; // 0: f32, 1: bf16_out, 2: bf16_io
+    std::shared_ptr<ncnn::Pipeline> router_gate_pipe;
     ncnn::Option option;
     uint32_t intermediate_columns = 0;
     uint32_t output_columns = 0;

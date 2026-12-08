@@ -5,11 +5,7 @@
 #include "ncnn/moe/runtime.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cmath>
-#include <cstdlib>
-#include <memory>
-#include <string>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -24,62 +20,6 @@ struct CpuDispatchState
     CpuMacroOps macro_ops;
     CpuBackendCaps caps;
 };
-
-static std::string read_env_var(const char* name) noexcept
-{
-#if defined(_MSC_VER)
-    char* raw = nullptr;
-    size_t len = 0;
-    if (_dupenv_s(&raw, &len, name) != 0 || !raw)
-        return {};
-    std::unique_ptr<char, decltype(&std::free)> holder(raw, &std::free);
-    return std::string(raw);
-#else
-    const char* raw = std::getenv(name);
-    return raw ? std::string(raw) : std::string();
-#endif
-}
-
-static uint64_t resolve_enabled_isa(uint64_t detected, const std::string& mode) noexcept
-{
-    if (mode.empty() || mode == "auto")
-        return detected;
-    if (mode == "scalar" || mode == "none")
-        return 0;
-    if (mode == "avx2")
-        return detected & CpuIsaX86Avx2Fma;
-    if (mode == "avx512")
-        return detected & (CpuIsaX86Avx2Fma | CpuIsaX86Avx512 | CpuIsaX86Avx512Vnni | CpuIsaX86Avx512Bf16);
-    constexpr uint64_t kArmFp16 = CpuIsaArmNeon | CpuIsaArmFp16;
-    constexpr uint64_t kArmDot = kArmFp16 | CpuIsaArmDotProd;
-    constexpr uint64_t kArmBf16 = kArmDot | CpuIsaArmBf16;
-    constexpr uint64_t kArmI8mm = kArmBf16 | CpuIsaArmI8mm;
-    constexpr uint64_t kArmSve2 = kArmI8mm | CpuIsaArmSve | CpuIsaArmSve2;
-    if (mode == "neon")
-        return detected & CpuIsaArmNeon;
-    if (mode == "neon-fp16" || mode == "fp16")
-        return detected & kArmFp16;
-    if (mode == "dotprod" || mode == "neon-dotprod")
-        return detected & kArmDot;
-    if (mode == "bf16" || mode == "neon-bf16")
-        return detected & kArmBf16;
-    if (mode == "i8mm" || mode == "neon-i8mm")
-        return detected & kArmI8mm;
-    if (mode == "sve2" || mode == "arm-sve2")
-        return detected & kArmSve2;
-    return detected;
-}
-
-static bool ncnn_macro_enabled(const std::string& isa_mode) noexcept
-{
-    const std::string provider = read_env_var("NCNN_MOE_CPU_PROVIDER");
-    if (provider == "ncnn" || provider == "1")
-        return true;
-    if (provider == "native" || provider == "0")
-        return false;
-    // Non-auto ISA overrides default to native unless NCNN_MOE_CPU_PROVIDER=ncnn.
-    return isa_mode.empty() || isa_mode == "auto";
-}
 
 static int row_team_size(size_t rows) noexcept
 {
@@ -196,28 +136,23 @@ static const CpuDispatchState& cpu_dispatch_state() noexcept
 {
     static const CpuDispatchState state = []() {
         CpuDispatchState init;
-        const std::string isa_mode = read_env_var("NCNN_MOE_CPU_ISA");
         const uint64_t detected = cpu_isa_flags();
-        const uint64_t enabled_isa = resolve_enabled_isa(detected, isa_mode);
-        const bool macro_enabled = ncnn_macro_enabled(isa_mode);
         init.caps.detected_isa_flags = detected;
         init.caps.ncnn_arch = ncnn_cpu_arch_name();
         init.caps.ncnn_version = ncnn_version_string();
-        init.caps.ncnn_macro_active = macro_enabled;
+        init.caps.ncnn_macro_active = true;
 
         register_scalar_micro_ops(init.ops, init.caps);
-        register_x86_micro_ops(init.ops, init.caps, enabled_isa);
-        register_arm_micro_ops(init.ops, init.caps, enabled_isa);
-        if (macro_enabled)
-            register_ncnn_micro_ops(init.ops, enabled_isa);
+        register_x86_micro_ops(init.ops, init.caps, detected);
+        register_arm_micro_ops(init.ops, init.caps, detected);
+        register_ncnn_micro_ops(init.ops, detected);
 
         // Register scalar baselines, layer ncnn base ops, then override with
         // faster native SIMD whole-op paths where benchmarks favor native.
         register_scalar_macro_ops(init.macro_ops);
-        if (macro_enabled)
-            register_ncnn_macro_ops(init.macro_ops);
-        register_x86_macro_ops(init.macro_ops, enabled_isa);
-        register_arm_macro_ops(init.macro_ops, enabled_isa);
+        register_ncnn_macro_ops(init.macro_ops);
+        register_x86_macro_ops(init.macro_ops, detected);
+        register_arm_macro_ops(init.macro_ops, detected);
 
         return init;
     }();

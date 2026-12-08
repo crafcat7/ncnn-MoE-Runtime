@@ -8,6 +8,7 @@
 #include "kernels/qnk.h"
 #include "kernels/int4.h"
 #include "models/modeladapter.h"
+#include "storage/expertcache.h"
 
 #include <algorithm>
 #include <charconv>
@@ -1136,7 +1137,15 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
         if (mapped_ple_embedding_shard(name, tensor, descriptor) && tensor.mapped_size <= bytes)
             bytes -= tensor.mapped_size;
         uint64_t file_size = 0;
-        if (tensor.mxfp4_file_storage)
+        if (is_deferred_f32_bf16(tensor))
+        {
+            file_size = tensor.element_count() * sizeof(uint16_t);
+            auto total = checked_add(bytes, file_size, "mapped Expert storage");
+            if (!total)
+                return total.error();
+            bytes = total.value();
+        }
+        else if (tensor.mxfp4_file_storage)
         {
             const auto& storage = *tensor.mxfp4_file_storage;
             auto stored = checked_add(storage.blocks_size, storage.secondary_blocks_size, "mapped Expert blocks");
@@ -1165,9 +1174,10 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
             if (!total)
                 return total.error();
             expert_size.total = total.value();
+            const bool deferred_bf16 = is_deferred_f32_bf16(tensor);
             const bool mapped_bfloat16 = name.ends_with(".weight")
                                          && tensor.dtype == DType::BFloat16 && tensor.mapped_data;
-            if (tensor.dtype == DType::MxFp4 || is_qnk_dtype(tensor.dtype) || mapped_bfloat16)
+            if (tensor.dtype == DType::MxFp4 || is_qnk_dtype(tensor.dtype) || mapped_bfloat16 || deferred_bf16)
             {
                 if (tensor.input_column_indices.size()
                     > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t))
@@ -1191,7 +1201,7 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
                     return Error{ErrorCode::InvalidModel, "Expert metadata exceeds its storage"};
                 const uint64_t raw_size = mapped_bfloat16
                                               ? tensor.mapped_size
-                                              : (tensor.mxfp4_file_storage ? file_size : bytes - metadata);
+                                              : (deferred_bf16 || tensor.mxfp4_file_storage ? file_size : bytes - metadata);
                 if (raw_size > bytes - metadata)
                     return Error{ErrorCode::InvalidModel, "Expert pageable storage exceeds its byte count"};
                 auto owned = checked_add(expert_fixed_size, bytes - metadata - raw_size,

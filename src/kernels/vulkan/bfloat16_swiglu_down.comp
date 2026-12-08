@@ -22,16 +22,17 @@ layout(binding = 3) writeonly buffer output_blob
     sfp output_data[];
 };
 
+layout(constant_id = 0) const uint ACTIVATION = 0u;
+layout(constant_id = 1) const uint HAS_LIMIT = 0u;
+layout(constant_id = 2) const uint APPLY_ROUTER_GATE = 0u;
+
 layout(push_constant) uniform parameter
 {
     uint intermediate_columns;
     uint fused_columns;
     uint output_columns;
     uint token_count;
-    uint apply_router_gate;
     float activation_limit;
-    // Gated FFN activation: 0 = SiLU, 1 = GELU-tanh, 2 = ReLU^2 (UpDown).
-    uint activation;
 }
 p;
 
@@ -64,14 +65,50 @@ float relu2(float value)
 
 float gated_product(float gate, float up)
 {
-    if (p.activation_limit > 0.0)
+    if (HAS_LIMIT != 0u)
     {
         gate = min(gate, p.activation_limit);
         up = clamp(up, -p.activation_limit, p.activation_limit);
     }
-    if (p.activation == 1u)
+    if (ACTIVATION == 1u)
         return gelu_tanh(gate) * up;
     return gate * sigmoid(gate) * up;
+}
+
+float eval_quad(uint input_row, uint up_row, uint weight_row, uint col)
+{
+    const uint w0 = packed_words[(weight_row + col) >> 1];
+    const uint w1 = packed_words[(weight_row + col + 2) >> 1];
+    const float g0 = buffer_ld1(input_data, input_row + col);
+    const float g1 = buffer_ld1(input_data, input_row + col + 1);
+    const float g2 = buffer_ld1(input_data, input_row + col + 2);
+    const float g3 = buffer_ld1(input_data, input_row + col + 3);
+    float v0;
+    float v1;
+    float v2;
+    float v3;
+    if (ACTIVATION == 2u)
+    {
+        v0 = relu2(g0);
+        v1 = relu2(g1);
+        v2 = relu2(g2);
+        v3 = relu2(g3);
+    }
+    else
+    {
+        const float u0 = buffer_ld1(input_data, up_row + col);
+        const float u1 = buffer_ld1(input_data, up_row + col + 1);
+        const float u2 = buffer_ld1(input_data, up_row + col + 2);
+        const float u3 = buffer_ld1(input_data, up_row + col + 3);
+        v0 = gated_product(g0, u0);
+        v1 = gated_product(g1, u1);
+        v2 = gated_product(g2, u2);
+        v3 = gated_product(g3, u3);
+    }
+    return decode_bfloat16(w0 & 65535) * v0
+           + decode_bfloat16(w0 >> 16) * v1
+           + decode_bfloat16(w1 & 65535) * v2
+           + decode_bfloat16(w1 >> 16) * v3;
 }
 
 #if !(ncnn_subgroup_basic && ncnn_subgroup_arithmetic)
@@ -84,60 +121,31 @@ void main()
     const uint token = gl_WorkGroupID.y;
     const uint lane = gl_LocalInvocationID.x;
     const bool valid = output_column < p.output_columns && token < p.token_count;
-    const bool is_relu2 = p.activation == 2u;
-    // The router gate follows the fused projection; UpDown keeps a single row.
-    const uint gate_offset = token * p.fused_columns
-                             + (is_relu2 ? p.intermediate_columns : p.intermediate_columns * 2u);
     float sum = 0.0;
     if (valid)
     {
         const uint input_row = token * p.fused_columns;
         const uint up_row = input_row + p.intermediate_columns;
         const uint weight_row = output_column * p.intermediate_columns;
-        for (uint block = 0; block < p.intermediate_columns / 128; ++block)
-        {
-            const uint column = block * 128 + lane * 4;
-            const uint first = packed_words[(weight_row + column) >> 1];
-            const uint second = packed_words[(weight_row + column + 2) >> 1];
-            const float first_gate = buffer_ld1(input_data, input_row + column);
-            const float second_gate = buffer_ld1(input_data, input_row + column + 2);
-            const float third_gate = buffer_ld1(input_data, input_row + column + 1);
-            const float fourth_gate = buffer_ld1(input_data, input_row + column + 3);
-            float first_value;
-            float second_value;
-            float third_value;
-            float fourth_value;
-            if (is_relu2)
-            {
-                first_value = relu2(first_gate);
-                second_value = relu2(second_gate);
-                third_value = relu2(third_gate);
-                fourth_value = relu2(fourth_gate);
-            }
-            else
-            {
-                const float first_up = buffer_ld1(input_data, up_row + column);
-                const float second_up = buffer_ld1(input_data, up_row + column + 2);
-                const float third_up = buffer_ld1(input_data, up_row + column + 1);
-                const float fourth_up = buffer_ld1(input_data, up_row + column + 3);
-                first_value = gated_product(first_gate, first_up);
-                second_value = gated_product(second_gate, second_up);
-                third_value = gated_product(third_gate, third_up);
-                fourth_value = gated_product(fourth_gate, fourth_up);
-            }
-            sum += decode_bfloat16(first & 65535) * first_value;
-            sum += decode_bfloat16(first >> 16) * third_value;
-            sum += decode_bfloat16(second & 65535) * second_value;
-            sum += decode_bfloat16(second >> 16) * fourth_value;
-        }
+        const uint full_blocks = p.intermediate_columns / 128u;
+        for (uint block = 0; block < full_blocks; ++block)
+            sum += eval_quad(input_row, up_row, weight_row, block * 128u + lane * 4u);
+        const uint tail = full_blocks * 128u + lane * 4u;
+        if (tail < p.intermediate_columns)
+            sum += eval_quad(input_row, up_row, weight_row, tail);
     }
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
     const float reduced_sum = subgroupAdd(sum);
     if (valid && lane == 0)
     {
         float result = reduced_sum + buffer_ld1(bias_data, output_column);
-        if (p.apply_router_gate != 0)
+        if (APPLY_ROUTER_GATE != 0u)
+        {
+            // The router gate follows the fused projection; UpDown keeps a single row.
+            const uint gate_offset = token * p.fused_columns
+                                     + (ACTIVATION == 2u ? p.intermediate_columns : p.intermediate_columns * 2u);
             result *= sigmoid(buffer_ld1(input_data, gate_offset));
+        }
         buffer_st1(output_data, token * p.output_columns + output_column, result);
     }
 #else
@@ -152,8 +160,13 @@ void main()
     if (valid && lane == 0)
     {
         float result = partial_sum[0] + buffer_ld1(bias_data, output_column);
-        if (p.apply_router_gate != 0)
+        if (APPLY_ROUTER_GATE != 0u)
+        {
+            // The router gate follows the fused projection; UpDown keeps a single row.
+            const uint gate_offset = token * p.fused_columns
+                                     + (ACTIVATION == 2u ? p.intermediate_columns : p.intermediate_columns * 2u);
             result *= sigmoid(buffer_ld1(input_data, gate_offset));
+        }
         buffer_st1(output_data, token * p.output_columns + output_column, result);
     }
 #endif

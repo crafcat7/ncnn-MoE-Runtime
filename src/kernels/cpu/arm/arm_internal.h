@@ -10,10 +10,12 @@ namespace moe {
 
 // BFloat16
 void neon_float_to_bfloat16_array(uint16_t* output, const float* input, uint32_t count) noexcept;
+Bf16Status neon_f32_to_bf16_checked(uint16_t* dst, const float* src, size_t n) noexcept;
 float neon_bfloat16_dot(const uint16_t* weights, const float* input, uint32_t count) noexcept;
 void neon_bfloat16_scaled_add(float* output, const uint16_t* input, float scale, uint32_t count) noexcept;
 #if defined(NCNN_MOE_ARM_BF16_KERNEL)
 void neon_bf16_f32_to_bf16(uint16_t* dst, const float* src, uint32_t n) noexcept;
+Bf16Status neon_bf16_f32_to_bf16_checked(uint16_t* dst, const float* src, size_t n) noexcept;
 #endif
 
 // MXFP4

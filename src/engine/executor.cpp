@@ -3162,12 +3162,13 @@ static void admit_predict(const CompiledModel& model,
         }
 
         const ExpertPlan& expert = layer.moe.experts[expert_id];
-        if (expert.gate_up_weight == invalid_tensor_handle
+        const TensorHandle primary_weight = ffn_cache_primary_weight(expert);
+        if (primary_weight == invalid_tensor_handle
             || expert.down_weight == invalid_tensor_handle)
         {
             continue;
         }
-        const TensorData& gate_up = model.weights.at(expert.gate_up_weight);
+        const TensorData& gate_up = model.weights.at(primary_weight);
         const TensorData& down = model.weights.at(expert.down_weight);
         if (!gate_up.mxfp4_file_storage
             || !down.mxfp4_file_storage
@@ -3191,12 +3192,13 @@ static void admit_predict(const CompiledModel& model,
         if (token_count >= vulkan_expert_gpu_admission_min_rows
             || uses_vulkan(model.opt.hybrid_mode))
         {
+            const TensorHandle bias_handle = ffn_gate_bias(expert);
             ExpertDemandRequest demand;
             demand.key = expert.cache_key;
             demand.gate_up = std::move(lease.gate_up);
-            demand.gate_up_bias = expert.gate_up_bias == invalid_tensor_handle
+            demand.gate_up_bias = bias_handle == invalid_tensor_handle
                                       ? nullptr
-                                      : &model.weights.at(expert.gate_up_bias);
+                                      : &model.weights.at(bias_handle);
             demand.down = std::move(lease.down);
             demand.down_bias = expert.down_bias == invalid_tensor_handle
                                    ? nullptr

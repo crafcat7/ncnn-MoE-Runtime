@@ -747,13 +747,13 @@ Result<WeightMapping> NemotronHModelAdapter::map_weights(const ModelPackage& pac
                     status = add_tensor(weights, archive,
                                         exp_dst + "up.weight",
                                         exp_src + "up_proj.weight",
-                                        float_flags);
+                                        float_flags | mxfp4_flags);
                     if (!status)
                         return status.error();
                     status = add_tensor(weights, archive,
                                         exp_dst + "down.weight",
                                         exp_src + "down_proj.weight",
-                                        float_flags);
+                                        float_flags | mxfp4_flags);
                     if (!status)
                         return status.error();
                 }

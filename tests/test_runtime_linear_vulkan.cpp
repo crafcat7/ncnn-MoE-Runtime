@@ -1,6 +1,10 @@
 #include "test_runtime_decls.h"
 #include "test_runtime_support.h"
 
+#include "backends/vulkan/core/kv_alloc.h"
+#include "backends/vulkan/core/memory.h"
+#include "backends/vulkan/layer/attention_vulkan.h"
+
 namespace ncnn {
 namespace moe {
 
@@ -1545,6 +1549,219 @@ void test_ncnn_vulkan_bfloat16_operator()
         check(copy_staging_to_cpu_batches(staging, self_inputs, self_outputs, 4));
         check(self_first_input.rows() == 1);
         check(std::memcmp(self_first_input.bytes().data(), staged_values.data(), 4 * sizeof(uint16_t)) == 0);
+
+        {
+            const auto ctx = VulkanContext::acquire(device_index, vulkan_runtime, g_test_optimization_flags);
+            check(static_cast<bool>(ctx));
+            constexpr size_t mat_bytes = 9977856u;
+            constexpr size_t b0_bytes = 7424u;
+            constexpr size_t b1_bytes = 10752u;
+            constexpr uint64_t limit = 4u * (2u * mat_bytes + b0_bytes + b1_bytes) + 16u * 1024u * 1024u;
+            VkWeightAllocator alloc(ctx->device(), 64u * 1024u * 1024u, limit);
+
+            struct Slot
+            {
+                ncnn::VkBufferMemory* g = nullptr;
+                ncnn::VkBufferMemory* gb = nullptr;
+                ncnn::VkBufferMemory* d = nullptr;
+                ncnn::VkBufferMemory* db = nullptr;
+            };
+            std::array<Slot, 4> slots{};
+            auto free_slot = [&](Slot& s) {
+                alloc.fastFree(s.gb);
+                alloc.fastFree(s.db);
+                alloc.fastFree(s.g);
+                alloc.fastFree(s.d);
+                s = {};
+            };
+            auto alloc_slot = [&](Slot& s) {
+                s.gb = alloc.fastMalloc(b0_bytes);
+                s.db = alloc.fastMalloc(b1_bytes);
+                s.g = alloc.fastMalloc(mat_bytes);
+                s.d = alloc.fastMalloc(mat_bytes);
+                check(s.gb && s.db && s.g && s.d);
+            };
+            for (Slot& s : slots)
+                alloc_slot(s);
+            for (size_t round = 0; round < 8; ++round)
+            {
+                free_slot(slots[round % 4]);
+                free_slot(slots[(round + 2) % 4]);
+                alloc_slot(slots[round % 4]);
+                alloc_slot(slots[(round + 2) % 4]);
+                check(alloc.physical_limit_rejections() == 0 && alloc.physical_bytes() <= limit);
+            }
+            for (Slot& s : slots)
+                free_slot(s);
+            alloc.clear();
+        }
+
+        {
+            constexpr uint32_t hidden = 256;
+            constexpr uint32_t inter = 192;
+            TensorData tmpl_gu;
+            tmpl_gu.dtype = DType::BFloat16;
+            tmpl_gu.shape = {inter, hidden};
+            tmpl_gu.bfloat16_data.assign(tmpl_gu.element_count(), float_to_bfloat16(0.01f));
+            TensorData tmpl_dn;
+            tmpl_dn.dtype = DType::BFloat16;
+            tmpl_dn.shape = {hidden, inter};
+            tmpl_dn.bfloat16_data.assign(tmpl_dn.element_count(), float_to_bfloat16(0.01f));
+
+            const uint64_t pair_bytes = quant_expert_bytes(tmpl_gu, nullptr, tmpl_dn, device_index, vulkan_runtime,
+                                                           g_test_optimization_flags, nullptr, nullptr, nullptr,
+                                                           ExpertActivation::Relu2, 0.0f);
+            check(pair_bytes > 0);
+            const auto churn = create_vulkan_expert_backend(pair_bytes * 3, device_index, nullptr,
+                                                            vulkan_runtime, g_test_optimization_flags);
+            check(static_cast<bool>(churn));
+
+            constexpr size_t nexp = 6;
+            std::vector<std::shared_ptr<const TensorData>> gus(nexp), dns(nexp);
+            std::vector<std::string> keys(nexp);
+            for (size_t e = 0; e < nexp; ++e)
+            {
+                auto gu = std::make_shared<TensorData>();
+                gu->dtype = DType::BFloat16;
+                gu->shape = {inter, hidden};
+                gu->bfloat16_data.resize(gu->element_count());
+                for (size_t i = 0; i < gu->bfloat16_data.size(); ++i)
+                    gu->bfloat16_data[i] = float_to_bfloat16(static_cast<float>(static_cast<int>((i * 13 + e * 7) % 19) - 9) * 0.03125f);
+                auto dn = std::make_shared<TensorData>();
+                dn->dtype = DType::BFloat16;
+                dn->shape = {hidden, inter};
+                dn->bfloat16_data.resize(dn->element_count());
+                for (size_t i = 0; i < dn->bfloat16_data.size(); ++i)
+                    dn->bfloat16_data[i] = float_to_bfloat16(static_cast<float>(static_cast<int>((i * 11 + e * 5) % 17) - 8) * 0.03125f);
+                gus[e] = std::move(gu);
+                dns[e] = std::move(dn);
+                keys[e] = "bf16-updown-" + std::to_string(e);
+            }
+
+            ActivationBuffer xin(2, hidden);
+            for (size_t r = 0; r < 2; ++r)
+                for (uint32_t c = 0; c < hidden; ++c)
+                    xin.row(r)[c] = static_cast<float>(static_cast<int>((r * 23 + c * 3) % 21) - 10) * 0.0625f;
+
+            for (size_t round = 0; round < 2; ++round)
+            {
+                for (size_t cursor = 0; cursor < nexp;)
+                {
+                    std::vector<ExpertDemandRequest> demands;
+                    for (size_t i = cursor; i < nexp; ++i)
+                        demands.push_back({keys[i], gus[i], nullptr, dns[i], nullptr, static_cast<uint32_t>(round), 0.0f, ExpertActivation::Relu2});
+                    std::vector<std::shared_ptr<const void>> pins(demands.size());
+                    const size_t got = churn->prepare_demand_batch(demands, pins);
+                    check(got > 0);
+                    std::vector<ActivationBuffer> outs(got);
+                    std::vector<ExpertRequest> reqs;
+                    for (size_t i = 0; i < got; ++i)
+                        reqs.push_back({keys[cursor + i], &xin, &outs[i]});
+                    const auto st = submit_backend_batch(*churn, reqs);
+                    check(st.size() == got);
+                    for (size_t i = 0; i < got; ++i)
+                    {
+                        check(st[i] == ExpertStatus::Executed);
+                        ActivationBuffer act = forward_linear(*gus[cursor + i], xin, g_test_optimization_flags);
+                        for (size_t r = 0; r < act.rows(); ++r)
+                            for (uint32_t c = 0; c < act.columns(); ++c)
+                            {
+                                const float v = act.row(r)[c] > 0.0f ? act.row(r)[c] : 0.0f;
+                                act.row(r)[c] = v * v;
+                            }
+                        const ActivationBuffer exp = forward_linear(*dns[cursor + i], act, g_test_optimization_flags);
+                        for (size_t r = 0; r < exp.rows(); ++r)
+                            for (uint32_t c = 0; c < exp.columns(); ++c)
+                                check_near(outs[i].row(r)[c], exp.row(r)[c], 5e-3f);
+                    }
+                    cursor += got;
+                }
+            }
+            const ExpertBackendStatistics est = churn->statistics();
+            check(est.execution_failures == 0 && est.dropped_admissions == 0);
+
+            const auto ctx = VulkanContext::acquire(device_index, vulkan_runtime, g_test_optimization_flags);
+            const auto* vk_be = static_cast<const VulkanExpertBackend*>(churn.get());
+            const uint64_t before = vk_be->physical_bytes();
+            check(before > 0 && ctx->kv_allocator()->reclaim(pair_bytes) > 0 && vk_be->physical_bytes() < before);
+            (void)ctx->kv_allocator()->reclaim(0);
+            check(vk_be->physical_bytes() == 0);
+        }
+
+        {
+            constexpr uint32_t hidden = 512, heads = 32, kv_heads = 2, hdim = 128;
+            constexpr uint32_t q_cols = heads * hdim, kv_cols = kv_heads * hdim;
+            TensorData norm_w;
+            norm_w.dtype = DType::Float32;
+            norm_w.shape = {hidden};
+            norm_w.float32_data.assign(hidden, 1.0f);
+
+            TensorData qkv_w;
+            qkv_w.dtype = DType::BFloat16;
+            qkv_w.shape = {q_cols + 2 * kv_cols, hidden};
+            qkv_w.bfloat16_data.resize(qkv_w.element_count());
+            for (size_t i = 0; i < qkv_w.bfloat16_data.size(); ++i)
+                qkv_w.bfloat16_data[i] = float_to_bfloat16(static_cast<float>(static_cast<int>((i * 7) % 31) - 15) * 0.004f);
+            for (uint32_t r = 0; r < q_cols + kv_cols; ++r)
+                qkv_w.bfloat16_data[static_cast<size_t>(r) * hidden] = float_to_bfloat16(0.25f);
+
+            TensorData out_w;
+            out_w.dtype = DType::BFloat16;
+            out_w.shape = {hidden, q_cols};
+            out_w.bfloat16_data.resize(out_w.element_count());
+            for (size_t i = 0; i < out_w.bfloat16_data.size(); ++i)
+                out_w.bfloat16_data[i] = float_to_bfloat16(static_cast<float>(static_cast<int>((i * 11) % 29) - 14) * 0.004f);
+
+            auto qkv_vk = Bfloat16Linear_vulkan::create(qkv_w, nullptr, device_index, vulkan_runtime, g_test_optimization_flags);
+            auto out_vk = Bfloat16Linear_vulkan::create(out_w, nullptr, device_index, vulkan_runtime, g_test_optimization_flags);
+            AttentionConfig_vulkan cfg;
+            cfg.hidden_size = hidden;
+            cfg.head_count = heads;
+            cfg.kv_head_count = kv_heads;
+            cfg.head_dimension = hdim;
+            cfg.attn_scale = 1.0f / std::sqrt(static_cast<float>(hdim));
+            cfg.activation_dtype = cfg.kv_cache_dtype = cfg.kv_dtype = DType::BFloat16;
+            cfg.flags = AttentionNoRope;
+            cfg.optimization_flags = g_test_optimization_flags;
+
+            auto attn = Attention_vulkan::create(norm_w, nullptr, qkv_vk, out_vk, cfg);
+            check(static_cast<bool>(attn) && attn->context()->reserve_graph_compute(64ull * 1024 * 1024));
+
+            auto make_in = [&](size_t rows, uint64_t seed, bool spike) {
+                ActivationBuffer b(rows, hidden);
+                for (size_t r = 0; r < rows; ++r)
+                {
+                    b.row(r)[0] = spike ? 1.0f : 0.0f;
+                    if (!spike)
+                        for (uint32_t c = 1; c < hidden; ++c)
+                            b.row(r)[c] = static_cast<float>(static_cast<int>((seed + r * 17 + c * 5) % 41) - 20) * 0.025f;
+                }
+                return b;
+            };
+
+            LayerCache cache;
+            cache.dtype = DType::BFloat16;
+            cache.columns = kv_cols;
+            const VulkanStatistics st0 = get_vulkan_statistics(vulkan_runtime);
+            ActivationBuffer out;
+            check(attn->forward(0, cache, make_in(32, 0, false), out));
+
+            // Advance past 4480 tokens so subgroup split_tokens=32 exercises multi-tile online softmax.
+            uint64_t pos = cache.token_count;
+            while (pos < 4480)
+            {
+                const size_t step = static_cast<size_t>(std::min<uint64_t>(256, 4480 - pos));
+                check(attn->forward(pos, cache, make_in(step, pos, false), out));
+                pos += step;
+            }
+            for (uint64_t i = 0; i < 40; ++i, ++pos)
+            {
+                check(attn->forward(pos, cache, make_in(1, pos, (pos % 32u) >= 16u && (pos % 32u) < 20u), out));
+                check(std::all_of(out.values().begin(), out.values().end(), [](float v) { return std::isfinite(v); }));
+            }
+            check(get_vulkan_statistics(vulkan_runtime).kv_ring_resizes > st0.kv_ring_resizes);
+            check(attn->materialize_device_cache(cache) && cache.token_count == pos);
+        }
     }
 #endif
 #else

@@ -6,6 +6,7 @@
 #include "multimodal/mm.h"
 #include "ncnn/moe/modeladapter.h"
 #include "safetensors.h"
+#include "storage/expertcache.h"
 #include "storage/mappedfile.h"
 #include "tensornames.h"
 
@@ -60,7 +61,8 @@ static bool managed_expert_storage(const WeightMapping& weights, const std::stri
         if (gate_up->shape.size() != 2 || gate_up->shape[0] % 2 != 0
             || gate_up->shape[1] != down->shape[0] || gate_up->shape[0] / 2 != down->shape[1])
             return false;
-        if (mapped_bfloat16_expert(*gate_up) && mapped_bfloat16_expert(*down))
+        if ((mapped_bfloat16_expert(*gate_up) || is_deferred_f32_bf16(*gate_up))
+            && (mapped_bfloat16_expert(*down) || is_deferred_f32_bf16(*down)))
             return true;
         const bool matching_encoding = (gate_up->dtype == DType::MxFp4 && down->dtype == DType::MxFp4)
                                        || (is_qnk_dtype(gate_up->dtype) && is_qnk_dtype(down->dtype));
@@ -76,7 +78,8 @@ static bool managed_expert_storage(const WeightMapping& weights, const std::stri
     {
         if (up->shape.size() != 2 || up->shape[1] != down->shape[0] || up->shape[0] != down->shape[1])
             return false;
-        if (mapped_bfloat16_expert(*up) && mapped_bfloat16_expert(*down))
+        if ((mapped_bfloat16_expert(*up) || is_deferred_f32_bf16(*up))
+            && (mapped_bfloat16_expert(*down) || is_deferred_f32_bf16(*down)))
             return true;
         return up->dtype == DType::MxFp4 && down->dtype == DType::MxFp4
                && deferred_quantized_expert(*up) && deferred_quantized_expert(*down);

@@ -8,6 +8,13 @@
 namespace ncnn {
 namespace moe {
 
+enum class Bf16Status : uint8_t
+{
+    Ok = 0,
+    NonFinite = 1,
+    Overflow = 2
+};
+
 [[nodiscard]] inline float bfloat16_to_float(uint16_t value) noexcept
 {
     return std::bit_cast<float>(static_cast<uint32_t>(value) << 16);
@@ -29,6 +36,13 @@ namespace moe {
 void float_to_bfloat16_array(uint16_t* output,
                              const float* input,
                              uint32_t count) noexcept;
+[[nodiscard]] Bf16Status f32_to_bf16_checked(uint16_t* dst,
+                                             const float* src,
+                                             size_t n) noexcept;
+[[nodiscard]] Bf16Status f32_bytes_to_bf16_checked(uint16_t* dst,
+                                                   const uint8_t* src,
+                                                   size_t n,
+                                                   bool parallel = true) noexcept;
 
 // BF16-by-BF16 dot product. AVX512-BF16 implementations use dpbf16 when available.
 [[nodiscard]] float bfloat16_pair_dot(const uint16_t* left,

@@ -1696,6 +1696,53 @@ static void test_f32_to_bf16(uint32_t n)
         check(dst[i] == float_to_bfloat16(src[i]));
 }
 
+static void test_f32_to_bf16_checked()
+{
+    static const uint32_t k_edge_bits[] = {0x3f333333u, 0x3f808000u, 0x3f818000u, 0x00000000u, 0x7f7f7fffu, 0xff7f7fffu};
+    for (size_t n : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{16}, size_t{33}})
+    {
+        std::vector<float> src(n);
+        std::vector<uint16_t> dst(n);
+        for (size_t i = 0; i < n; ++i)
+            src[i] = i < std::size(k_edge_bits) ? f32_from_bits(k_edge_bits[i]) : static_cast<float>(static_cast<int>(i) - 10) * 0.25f;
+        check(f32_to_bf16_checked(dst.data(), src.data(), n) == Bf16Status::Ok);
+        for (size_t i = 0; i < n; ++i)
+            check(dst[i] == float_to_bfloat16(src[i]));
+    }
+
+    for (uint32_t bits : {0x7f7f8000u, 0xff7fffffu})
+    {
+        std::vector<float> src(23, 1.5f);
+        std::vector<uint16_t> dst(23, 0);
+        src[5] = f32_from_bits(bits);
+        check(f32_to_bf16_checked(dst.data(), src.data(), src.size()) == Bf16Status::Overflow);
+    }
+    for (uint32_t bits : {0x7f800000u, 0x7fc00000u})
+    {
+        std::vector<float> src(23, -2.25f);
+        std::vector<uint16_t> dst(23, 0);
+        src[21] = f32_from_bits(bits);
+        check(f32_to_bf16_checked(dst.data(), src.data(), src.size()) == Bf16Status::NonFinite);
+    }
+
+    // Exercise unaligned byte reads and parallel chunked OpenMP path.
+    std::vector<float> src(70000);
+    for (size_t i = 0; i < src.size(); ++i)
+        src[i] = static_cast<float>(static_cast<int>(i % 31) - 15) * 0.25f;
+    std::vector<uint8_t> raw(1057 * sizeof(float) + 2, 0);
+    std::memcpy(raw.data() + 1, src.data(), 1057 * sizeof(float));
+    std::vector<uint16_t> dst(src.size(), 0);
+    check(f32_bytes_to_bf16_checked(dst.data(), raw.data() + 1, 1057, false) == Bf16Status::Ok);
+    check(dst[1056] == float_to_bfloat16(src[1056]));
+    check(f32_bytes_to_bf16_checked(dst.data(), reinterpret_cast<const uint8_t*>(src.data()), src.size(), true) == Bf16Status::Ok);
+    check(dst[16384] == float_to_bfloat16(src[16384]));
+
+    src[68123] = f32_from_bits(0x7f7f8000u);
+    check(f32_bytes_to_bf16_checked(dst.data(), reinterpret_cast<const uint8_t*>(src.data()), src.size(), true) == Bf16Status::Overflow);
+    src[68123] = f32_from_bits(0x7fc00000u);
+    check(f32_bytes_to_bf16_checked(dst.data(), reinterpret_cast<const uint8_t*>(src.data()), src.size(), true) == Bf16Status::NonFinite);
+}
+
 void test_bfloat16_vector_kernels()
 {
     std::array<uint16_t, 129> weights = {};
@@ -1793,6 +1840,7 @@ void test_bfloat16_vector_kernels()
 
     for (uint32_t n : {0u, 3u, 4u, 15u, 16u, 19u, 67u})
         test_f32_to_bf16(n);
+    test_f32_to_bf16_checked();
 }
 
 void test_activation_buffer_reset()

@@ -24,6 +24,7 @@ layout(constant_id = 0) const uint HEAD_DIM = 64;
 layout(constant_id = 1) const uint TM = 16;
 layout(constant_id = 2) const uint TN = 16;
 layout(constant_id = 3) const uint TK = 16;
+layout(constant_id = 4) const uint ROWS_FULL = 0u;
 
 #define KTILES (HEAD_DIM / TK)
 #define NTILES (HEAD_DIM / TN)
@@ -80,11 +81,6 @@ float element_exp(const in uint row, const uint column_unused, const in float va
     return exp(value);
 }
 
-float broadcast_row(const in float a, const in float b)
-{
-    return a;
-}
-
 float mask_padding(const in uint row, const in uint column,
                    const in float value, const in float replacement,
                    const in uint rows, const in uint columns)
@@ -122,7 +118,6 @@ float store_statistic(const in uint row, const in uint column,
 
 void main()
 {
-    const uint lane = gl_SubgroupInvocationID;
     const uint task = gl_WorkGroupID.x * 4u + gl_SubgroupID;
     const uint task_count = p.key_value_head_count * p.split_count;
     if (task >= task_count)
@@ -175,58 +170,55 @@ void main()
     SCORE_MATRIX row_max = SCORE_MATRIX(negative_max);
     SCORE_MATRIX row_sum = SCORE_MATRIX(0.0);
 
-    // The softmax base is fixed from the first key block of the split instead of
-    // being re-maximised every block: later blocks may exceed it, but the shift
-    // is common to the whole row and the final division removes it, so the
-    // result is identical up to the (large) dynamic range of FP32. This removes
-    // two row reductions and the accumulator rescale from every later block,
-    // which dominate the decode scan now that it is only a few blocks long.
-    bool have_base = false;
-    for (uint token = split_begin; token < split_end; token += TN)
-    {
-        SCORE_MATRIX scores = SCORE_MATRIX(0.0);
-        for (uint kt = 0; kt < KTILES; ++kt)
-        {
-            coopmat<bfloat16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> kmat;
-            coopMatLoadTensorNV(kmat, key_data, (kv * p.key_cstep) / 2,
-                                sliceTensorLayoutNV(kv_layout, int(token), int(TN), int(kt * TK), int(TK)),
-                                transpose);
-            scores = coopMatMulAdd(qmat[kt], kmat, scores);
-        }
-        scores *= p.scale;
-
-        const uint columns = min(TN, split_end - token);
-        if (rows != TM || columns != TN)
-            coopMatPerElementNV(scores, scores, mask_padding, negative_max, rows, columns);
-
-        SCORE_MATRIX probabilities;
-        if (!have_base)
-        {
-            have_base = true;
-            coopMatReduceNV(row_max, scores, gl_CooperativeMatrixReduceRowNV, reduce_max);
-            coopMatPerElementNV(probabilities, scores - row_max, element_exp);
-        }
-        else
-        {
-            coopMatPerElementNV(probabilities, scores - row_max, element_exp);
-        }
-        if (rows != TM || columns != TN)
-            coopMatPerElementNV(probabilities, probabilities, mask_padding, 0.0, rows, columns);
-
-        SCORE_MATRIX tile_sum;
-        coopMatReduceNV(tile_sum, probabilities, gl_CooperativeMatrixReduceRowNV, reduce_sum);
-        row_sum = row_sum + tile_sum;
-
-        coopmat<bfloat16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseA> probability_bf16 = coopmat<bfloat16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseA>(probabilities);
-
-        for (uint nt = 0; nt < NTILES; ++nt)
-        {
-            coopmat<bfloat16_t, gl_ScopeSubgroup, TN, TN, gl_MatrixUseB> vmat;
-            coopMatLoadTensorNV(vmat, value_data, (kv * p.value_cstep) / 2,
-                                sliceTensorLayoutNV(kv_layout, int(token), int(TN), int(nt * TN), int(TN)));
-            numerator[nt] = coopMatMulAdd(probability_bf16, vmat, numerator[nt]);
-        }
+#define STEP_TILE(TOK, MASK_COLS)                                                                                                                                    \
+    {                                                                                                                                                                \
+        SCORE_MATRIX scores = SCORE_MATRIX(0.0);                                                                                                                     \
+        for (uint kt = 0; kt < KTILES; ++kt)                                                                                                                         \
+        {                                                                                                                                                            \
+            coopmat<bfloat16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> kmat;                                                                                       \
+            coopMatLoadTensorNV(kmat, key_data, (kv * p.key_cstep) / 2,                                                                                              \
+                                sliceTensorLayoutNV(kv_layout, int(TOK), int(TN), int(kt * TK), int(TK)),                                                            \
+                                transpose);                                                                                                                          \
+            scores = coopMatMulAdd(qmat[kt], kmat, scores);                                                                                                          \
+        }                                                                                                                                                            \
+        scores *= p.scale;                                                                                                                                           \
+                                                                                                                                                                     \
+        const uint columns = (MASK_COLS) != 0u ? (split_end - (TOK)) : TN;                                                                                           \
+        if (ROWS_FULL == 0u || (MASK_COLS) != 0u)                                                                                                                    \
+            coopMatPerElementNV(scores, scores, mask_padding, negative_max, rows, columns);                                                                          \
+                                                                                                                                                                     \
+        SCORE_MATRIX tile_max;                                                                                                                                       \
+        coopMatReduceNV(tile_max, scores, gl_CooperativeMatrixReduceRowNV, reduce_max);                                                                              \
+        const SCORE_MATRIX old_max = row_max;                                                                                                                        \
+        coopMatPerElementNV(row_max, tile_max, element_max, old_max);                                                                                                \
+        SCORE_MATRIX probabilities;                                                                                                                                  \
+        SCORE_MATRIX rescale;                                                                                                                                        \
+        coopMatPerElementNV(probabilities, scores - row_max, element_exp);                                                                                           \
+        coopMatPerElementNV(rescale, old_max - row_max, element_exp);                                                                                                \
+        if (ROWS_FULL == 0u || (MASK_COLS) != 0u)                                                                                                                    \
+            coopMatPerElementNV(probabilities, probabilities, mask_padding, 0.0, rows, columns);                                                                     \
+        SCORE_MATRIX tile_sum;                                                                                                                                       \
+        coopMatReduceNV(tile_sum, probabilities, gl_CooperativeMatrixReduceRowNV, reduce_sum);                                                                       \
+        row_sum = rescale * row_sum + tile_sum;                                                                                                                      \
+                                                                                                                                                                     \
+        coopmat<bfloat16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseA> probability_bf16 = coopmat<bfloat16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseA>(probabilities); \
+        for (uint nt = 0; nt < NTILES; ++nt)                                                                                                                         \
+        {                                                                                                                                                            \
+            coopmat<bfloat16_t, gl_ScopeSubgroup, TN, TN, gl_MatrixUseB> vmat;                                                                                       \
+            coopMatLoadTensorNV(vmat, value_data, (kv * p.value_cstep) / 2,                                                                                          \
+                                sliceTensorLayoutNV(kv_layout, int(TOK), int(TN), int(nt * TN), int(TN)));                                                           \
+            numerator[nt] = coopMatMulAdd(probability_bf16, vmat, numerator[nt] * rescale);                                                                          \
+        }                                                                                                                                                            \
     }
+
+    // Unified branchless online softmax: on tile 0, old_max = negative_max
+    // makes exp(old_max - row_max) evaluate to 0 with zero numerator[nt].
+    const uint full_end = split_begin + ((split_end - split_begin) / TN) * TN;
+    for (uint token = split_begin; token < full_end; token += TN)
+        STEP_TILE(token, 0u);
+    if (full_end < split_end)
+        STEP_TILE(full_end, 1u);
+#undef STEP_TILE
 
     // Store the per-split online-softmax state. The merge pass combines them.
     for (uint nt = 0; nt < NTILES; ++nt)

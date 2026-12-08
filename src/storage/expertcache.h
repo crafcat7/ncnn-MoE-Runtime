@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <deque>
 #include <list>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -26,6 +25,9 @@ namespace moe {
 
 struct CompiledOperator;
 class ExpertResidencyCoordinator;
+
+[[nodiscard]] bool is_deferred_f32_bf16(const TensorData& tensor) noexcept;
+[[nodiscard]] bool has_bf16_payload(const TensorData& tensor) noexcept;
 
 struct ExpertCacheLease
 {

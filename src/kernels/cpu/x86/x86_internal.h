@@ -13,10 +13,12 @@ namespace moe {
 // BFloat16
 float avx2_bfloat16_dot(const uint16_t* weights, const float* input, uint32_t count) noexcept;
 void avx2_float_to_bfloat16_array(uint16_t* output, const float* input, uint32_t count) noexcept;
+Bf16Status avx2_f32_to_bf16_checked(uint16_t* dst, const float* src, size_t n) noexcept;
 void avx2_bfloat16_scaled_add(float* output, const uint16_t* input, float scale, uint32_t count) noexcept;
 
 float avx512_bfloat16_dot(const uint16_t* weights, const float* input, uint32_t count) noexcept;
 void avx512_float_to_bfloat16_array(uint16_t* output, const float* input, uint32_t count) noexcept;
+Bf16Status avx512_f32_to_bf16_checked(uint16_t* dst, const float* src, size_t n) noexcept;
 float avx512_bfloat16_pair_dot(const uint16_t* left, const uint16_t* right, uint32_t count) noexcept;
 void avx512_bfloat16_scaled_add(float* output, const uint16_t* input, float scale, uint32_t count) noexcept;
 void avx512_pv_bf16(float* output,
