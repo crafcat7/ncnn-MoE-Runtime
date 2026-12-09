@@ -6,20 +6,77 @@
 #include "graph/router.h"
 #include "graph/compiledmodel.h"
 #include "kernels/attention.h"
+#include "kernels/gatedresidual.h"
 #include "kernels/hyperconnection.h"
 #include "kernels/latentattention.h"
 #include "kernels/ops.h"
+#include "kernels/vector.h"
 #include "storage/expertcache.h"
+#include "backends/vulkan/core/tensor.h"
+#include "backends/vulkan/layer/moecombine_vulkan.h"
+#include "backends/vulkan/net/residual_layer.h"
 #include "backends/vulkan/vulkan.h"
 #include "ncnn/moe/session.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <utility>
 
 namespace ncnn {
 namespace moe {
+
+struct ScopedMtpResidualWorkspace
+{
+    GatedResidualWorkspace_vulkan& workspace;
+    explicit ScopedMtpResidualWorkspace(GatedResidualWorkspace_vulkan& value) : workspace(value)
+    { workspace.reset(); }
+    ~ScopedMtpResidualWorkspace()
+    { workspace.reset(); }
+};
+
+static uint32_t mtp_columns(const CompiledModel& model) noexcept
+{
+    if (model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
+        return model.descriptor.hidden_size * model.descriptor.hyper_connection_multiplier;
+    return model.descriptor.hidden_size;
+}
+
+static void grouped_rms_norm(const ActivationBuffer& input,
+                             const TensorData& weight,
+                             uint32_t group_size,
+                             uint32_t groups,
+                             float epsilon,
+                             float weight_offset,
+                             ActivationBuffer& output)
+{
+    output.reset(input.rows() * groups, group_size, false);
+    const bool bf16 = weight.dtype == DType::BFloat16;
+    const std::span<const uint16_t> bf16_w = bf16 ? weight.bfloat16_values() : std::span<const uint16_t>{};
+    const std::span<const float> f32_w = bf16 ? std::span<const float>{} : weight.float32_values();
+    for (size_t row = 0; row < input.rows(); ++row)
+    {
+        for (uint32_t group = 0; group < groups; ++group)
+        {
+            const size_t offset = static_cast<size_t>(group) * group_size;
+            const float* src = input.row(row) + offset;
+            float* dst = output.row(row * groups + group);
+            if (bf16)
+            {
+                bfloat16_rms_norm(dst, src, bf16_w.data() + offset, epsilon, weight_offset, group_size);
+                continue;
+            }
+            float sum_sq = 0.0f;
+            for (uint32_t col = 0; col < group_size; ++col)
+                sum_sq += src[col] * src[col];
+            const float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(group_size) + epsilon);
+            for (uint32_t col = 0; col < group_size; ++col)
+                dst[col] = src[col] * inv_rms * (f32_w[offset + col] + weight_offset);
+        }
+    }
+}
 
 static ExecutionBackend shared_lm_head_backend(const CompiledModel& model)
 {
@@ -49,17 +106,6 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
                                               AttentionScratch& attention_scratch)
 {
     const Net& graph = model.speculative.net;
-    if (plan_index >= graph.layer_plans.size()
-        || execution.attention >= graph.layers.size()
-        || execution.router >= graph.layers.size()
-        || execution.expert_dispatch >= graph.layers.size()
-        || execution.expert_group >= graph.layers.size()
-        || execution.combine >= graph.layers.size())
-    {
-        return Error{
-            ErrorCode::InternalError,
-            "speculative execution graph has an incomplete layer binding"};
-    }
     const CompiledLayerPlan& layer = graph.layer_plans[plan_index];
     const Layer& attention_node = graph.layers[execution.attention];
     const Layer& expert_group_node = graph.layers[execution.expert_group];
@@ -69,10 +115,25 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
 
     // Target and draft layers execute sequentially with the same FFN workspace.
     layer_state.reset();
+    const bool gated_residual = model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual;
     const uint32_t multiplier = model.descriptor.hyper_connection_multiplier;
     HyperConnectionMix& attention_mix = hyper_connection_scratch.transient_mix;
     const ActivationBuffer* attention_input = &hidden;
-    if (multiplier > 1)
+    if (gated_residual)
+    {
+        auto mixed = gr_pre(hidden,
+                            model.weights,
+                            model.operators,
+                            layer.attention_gated_residual,
+                            model.descriptor,
+                            attention_mix,
+                            hyper_connection_scratch,
+                            model.opt.optimization_flags);
+        if (!mixed)
+            return mixed.error();
+        attention_input = &attention_mix.reduced;
+    }
+    else if (multiplier > 1)
     {
         auto mixed = hc_pre(hidden,
                             model.weights.at(layer.hyper_connection.attention_function),
@@ -103,7 +164,16 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
                                            model.opt.optimization_flags);
         if (!attention)
             return attention.error();
-        hidden.swap(attention_scratch.output);
+        if (gated_residual)
+        {
+            auto connected = gr_post(attention_scratch.output, hidden, attention_mix, multiplier, hidden);
+            if (!connected)
+                return connected.error();
+        }
+        else
+        {
+            hidden.swap(attention_scratch.output);
+        }
     }
     else
     {
@@ -137,7 +207,36 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
     }
 
     const MoeBlockPlan& moe = layer.moe;
-    if (multiplier > 1)
+    if (gated_residual)
+    {
+        auto mixed = gr_pre(hidden,
+                            model.weights,
+                            model.operators,
+                            layer.ffn_gated_residual,
+                            model.descriptor,
+                            layer_state.ffn_hyper_mix,
+                            hyper_connection_scratch,
+                            model.opt.optimization_flags);
+        if (!mixed)
+            return mixed.error();
+        if (moe.pre_ffn_norm_weight != invalid_tensor_handle)
+        {
+            forward_rms_norm(layer_state.ffn_hyper_mix.reduced, model.weights.at(moe.pre_ffn_norm_weight), model.descriptor.norm_epsilon, layer_state.normalized, model.descriptor.norm_weight_offset);
+        }
+        else
+        {
+            layer_state.normalized.reset(layer_state.ffn_hyper_mix.reduced.rows(),
+                                         layer_state.ffn_hyper_mix.reduced.columns(),
+                                         false);
+            for (size_t row = 0; row < layer_state.ffn_hyper_mix.reduced.rows(); ++row)
+            {
+                std::copy_n(layer_state.ffn_hyper_mix.reduced.row(row),
+                            layer_state.ffn_hyper_mix.reduced.columns(),
+                            layer_state.normalized.row(row));
+            }
+        }
+    }
+    else if (multiplier > 1)
     {
         auto mixed = hc_pre(hidden,
                             model.weights.at(layer.hyper_connection.ffn_function),
@@ -164,15 +263,7 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
                    model.opt.optimization_flags,
                    model.operators.find_weight(moe.router_weight));
     ExpertDispatchOptions dispatch_options;
-    dispatch_options.expert_count = static_cast<uint32_t>(moe.experts.size());
-    dispatch_options.top_k = moe.top_k;
-    dispatch_options.score_function = moe.score_function;
-    dispatch_options.normalization = moe.normalization;
-    dispatch_options.routed_scaling_factor = moe.routed_scaling_factor;
-    if (moe.router_selection_bias != invalid_tensor_handle)
-    {
-        dispatch_options.selection_bias = model.weights.at(moe.router_selection_bias).float32_values();
-    }
+    init_route_options(model, moe, dispatch_options);
     auto dispatched = forward_router(layer_state.router_logits.values(),
                                      static_cast<uint32_t>(layer_state.router_logits.rows()),
                                      dispatch_options,
@@ -181,8 +272,6 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
         return dispatched.error();
     prepare_experts(moe, layer_state, &statistics);
     const auto execute_shared = [&]() -> Result<void> {
-        if (execution.shared_expert_group >= graph.layers.size())
-            return Error{ErrorCode::InternalError, "speculative execution graph has no shared Expert binding"};
         const bool require_gpu = graph.layers[execution.shared_expert_group].backend == ExecutionBackend::Vulkan
                                  && uses_vulkan(model.opt.hybrid_mode);
         return forward_shared_expert(model, moe, layer_state.normalized, layer_state.shared_expert_output,
@@ -191,8 +280,6 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
 
     if (has_flag(graph.layers[execution.expert_dispatch].flags, LayerRequestExperts))
     {
-        if (!moe.has_shared_expert || execution.shared_expert_group >= graph.layers.size())
-            return Error{ErrorCode::InternalError, "speculative execution graph has no shared Expert binding"};
         auto requested = request_experts(model,
                                          moe,
                                          layer_state,
@@ -246,7 +333,17 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
     }
     if (moe.has_shared_expert)
         add_batch_inplace(moe_output, layer_state.shared_expert_output);
-    if (multiplier > 1)
+    if (gated_residual)
+    {
+        auto connected = gr_post(moe_output,
+                                 hidden,
+                                 layer_state.ffn_hyper_mix,
+                                 multiplier,
+                                 hidden);
+        if (!connected)
+            return connected.error();
+    }
+    else if (multiplier > 1)
     {
         auto connected = hc_post(moe_output,
                                  hidden,
@@ -264,20 +361,13 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
     return {};
 }
 
-static Result<ActivationBuffer> forward_mtp_input(const CompiledModel& model,
-                                                  std::span<const int32_t> input_ids,
-                                                  const ActivationBuffer& target_hidden,
-                                                  AttentionScratch& scratch)
+static void forward_mtp_input(const CompiledModel& model,
+                              std::span<const int32_t> input_ids,
+                              const ActivationBuffer& target_hidden,
+                              AttentionScratch& scratch,
+                              ActivationBuffer& output)
 {
-    if (input_ids.empty()
-        || input_ids.size() != target_hidden.rows()
-        || target_hidden.columns() != model.descriptor.hidden_size)
-    {
-        return Error{
-            ErrorCode::InvalidArgument,
-            "invalid Qwen MTP input batch"};
-    }
-
+    const uint32_t expected_columns = mtp_columns(model);
     ActivationBuffer& emb = scratch.normalized;
     forward_embedding(model.weights.at(model.token_embedding),
                       input_ids,
@@ -287,6 +377,46 @@ static Result<ActivationBuffer> forward_mtp_input(const CompiledModel& model,
                      model.descriptor.norm_epsilon,
                      emb,
                      model.descriptor.norm_weight_offset);
+    if (model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
+    {
+        const uint32_t hidden_size = model.descriptor.hidden_size;
+        const uint32_t multiplier = model.descriptor.hyper_connection_multiplier;
+        ActivationBuffer& e_proj = scratch.projected;
+        forward_linear(model.weights.at(model.speculative.mtp_fc_embedding_weight),
+                       emb,
+                       e_proj,
+                       model.opt.optimization_flags,
+                       model.operators.find_weight(model.speculative.mtp_fc_embedding_weight));
+        ActivationBuffer& h_norm_rows = scratch.query;
+        grouped_rms_norm(target_hidden,
+                         model.weights.at(model.speculative.mtp_hidden_norm_weight),
+                         hidden_size,
+                         multiplier,
+                         model.descriptor.norm_epsilon,
+                         model.descriptor.norm_weight_offset,
+                         h_norm_rows);
+        ActivationBuffer& h_proj = scratch.gate;
+        forward_linear(model.weights.at(model.speculative.mtp_fc_hidden_weight),
+                       h_norm_rows,
+                       h_proj,
+                       model.opt.optimization_flags,
+                       model.operators.find_weight(model.speculative.mtp_fc_hidden_weight));
+        output.reset(target_hidden.rows(), expected_columns, false);
+        for (size_t row = 0; row < target_hidden.rows(); ++row)
+        {
+            const float* e_row = e_proj.row(row);
+            float* dst = output.row(row);
+            for (uint32_t stream = 0; stream < multiplier; ++stream)
+            {
+                const float* h_row = h_proj.row(row * multiplier + stream);
+                float* dst_stream = dst + static_cast<size_t>(stream) * hidden_size;
+                for (uint32_t col = 0; col < hidden_size; ++col)
+                    dst_stream[col] = e_row[col] + h_row[col];
+            }
+        }
+        return;
+    }
+
     ActivationBuffer& norm = scratch.query;
     forward_rms_norm(target_hidden,
                      model.weights.at(model.speculative.mtp_hidden_norm_weight),
@@ -306,37 +436,27 @@ static Result<ActivationBuffer> forward_mtp_input(const CompiledModel& model,
                     model.descriptor.hidden_size,
                     packed.row(row) + model.descriptor.hidden_size);
     }
-    return forward_linear(model.weights.at(model.speculative.mtp_input_projection_weight),
-                          packed,
-                          model.opt.optimization_flags,
-                          model.operators.find_weight(model.speculative.mtp_input_projection_weight));
+    forward_linear(model.weights.at(model.speculative.mtp_input_projection_weight),
+                   packed,
+                   output,
+                   model.opt.optimization_flags,
+                   model.operators.find_weight(model.speculative.mtp_input_projection_weight));
+    return;
 }
 
-static Result<ActivationBuffer> forward_mtp(const CompiledModel& model,
-                                            const SpeculativeModelPlan::LayerNodes& execution,
-                                            std::span<const int32_t> input_ids, const ActivationBuffer& target_hidden,
-                                            uint64_t position_offset, SessionStatistics& statistics,
-                                            SessionState& state)
+static Result<void> forward_mtp(const CompiledModel& model,
+                                const SpeculativeModelPlan::LayerNodes& execution,
+                                std::span<const int32_t> input_ids, const ActivationBuffer& target_hidden,
+                                uint64_t position_offset, SessionStatistics& statistics,
+                                SessionState& state, ActivationBuffer& output)
 {
-    if (state.speculative_layers.size() != 1)
-    {
-        return Error{
-            ErrorCode::InvalidArgument,
-            "invalid Qwen MTP execution state"};
-    }
-    auto prepared = forward_mtp_input(model,
-                                      input_ids,
-                                      target_hidden,
-                                      state.attention_scratch);
-    if (!prepared)
-        return prepared.error();
-    ActivationBuffer hidden = std::move(prepared).value();
+    forward_mtp_input(model, input_ids, target_hidden, state.attention_scratch, output);
     auto executed = forward_speculative_layer(model,
                                               execution,
                                               0,
                                               position_offset,
                                               state.speculative_layers.front(),
-                                              hidden,
+                                              output,
                                               statistics,
                                               state.execution_state,
                                               state.expert_scratch,
@@ -345,12 +465,15 @@ static Result<ActivationBuffer> forward_mtp(const CompiledModel& model,
     state.execution_state.reset();
     if (!executed)
         return executed.error();
-    forward_rms_norm(hidden,
-                     model.weights.at(model.speculative.final_norm_weight),
-                     model.descriptor.norm_epsilon,
-                     hidden,
-                     model.descriptor.norm_weight_offset);
-    return hidden;
+    if (model.speculative.final_norm_weight != invalid_tensor_handle)
+    {
+        forward_rms_norm(output,
+                         model.weights.at(model.speculative.final_norm_weight),
+                         model.descriptor.norm_epsilon,
+                         output,
+                         model.descriptor.norm_weight_offset);
+    }
+    return {};
 }
 
 static Result<void> append_mtp_context(const CompiledModel& model,
@@ -361,33 +484,63 @@ static Result<void> append_mtp_context(const CompiledModel& model,
 {
     const std::vector<SpeculativeModelPlan::LayerNodes>& layer_nodes = model.speculative.layer_nodes;
     const Net& graph = model.speculative.net;
+    // The compiled binding is mutable test/runtime state; keep the guard so a
+    // torn-down graph fails as an execution error instead of reading garbage.
     if (layer_nodes.size() != graph.layer_plans.size())
     {
         return Error{
             ErrorCode::InternalError,
             "speculative execution graph has an incomplete layer binding"};
     }
-    if (layer_nodes.size() != 1
-        || state.speculative_layers.size() != 1)
-    {
-        return Error{
-            ErrorCode::InvalidArgument,
-            "invalid Qwen MTP context state"};
-    }
-    auto prepared = forward_mtp_input(model,
-                                      input_ids,
-                                      target_hidden,
-                                      state.attention_scratch);
-    if (!prepared)
-        return prepared.error();
+    ActivationBuffer& prepared = state.mtp_draft_input;
+    forward_mtp_input(model, input_ids, target_hidden, state.attention_scratch, prepared);
     const SpeculativeModelPlan::LayerNodes& execution = layer_nodes.front();
-    if (execution.attention >= graph.layers.size())
-    {
-        return Error{
-            ErrorCode::InternalError,
-            "speculative execution graph has an incomplete layer binding"};
-    }
     const CompiledLayerPlan& layer = graph.layer_plans.front();
+    if (model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
+    {
+        if (model.gated_residual_chain)
+        {
+            const auto& fused = model.operators.at_weight(layer.attention.output_weight).gated_residual_layer;
+            const ScopedMtpResidualWorkspace workspace_scope(state.gated_residual_layer);
+            ExpertDispatchOptions dummy_options;
+            ExpertDispatchPlan dummy_routes;
+            std::string device_error;
+            if (!fused->forward(prepared,
+                                input_ids,
+                                position_offset,
+                                state.speculative_layers.front(),
+                                dummy_options,
+                                dummy_routes,
+                                state.gated_residual_layer,
+                                device_error,
+                                {},
+                                false,
+                                true))
+            {
+                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan context append failed: " + device_error};
+            }
+            return {};
+        }
+        auto mixed = gr_pre(prepared,
+                            model.weights,
+                            model.operators,
+                            layer.attention_gated_residual,
+                            model.descriptor,
+                            state.hyper_connection_scratch.transient_mix,
+                            state.hyper_connection_scratch,
+                            model.opt.optimization_flags);
+        if (!mixed)
+            return mixed.error();
+        return append_attention_context(model.weights,
+                                        model.operators,
+                                        layer.attention,
+                                        graph.layers[execution.attention].backend,
+                                        position_offset,
+                                        state.speculative_layers.front(),
+                                        state.attention_scratch,
+                                        state.hyper_connection_scratch.transient_mix.reduced,
+                                        model.opt.optimization_flags);
+    }
     auto appended = append_attention_context(model.weights,
                                              model.operators,
                                              layer.attention,
@@ -395,7 +548,7 @@ static Result<void> append_mtp_context(const CompiledModel& model,
                                              position_offset,
                                              state.speculative_layers.front(),
                                              state.attention_scratch,
-                                             prepared.value(),
+                                             prepared,
                                              model.opt.optimization_flags);
     return appended;
 }
@@ -403,25 +556,12 @@ static Result<void> append_mtp_context(const CompiledModel& model,
 static Result<void> update_mtp_context(const CompiledModel& model,
                                        SessionState& state)
 {
+    const uint32_t expected_columns = mtp_columns(model);
     const ActivationBuffer& target_hidden = state.speculative_main_hidden;
-    if (target_hidden.rows() == 0
-        || target_hidden.columns() != model.descriptor.hidden_size)
-    {
-        return Error{
-            ErrorCode::InternalError,
-            "target execution did not capture Qwen final hidden states"};
-    }
-
     const bool direct_alignment = !state.speculative_direct_alignment_ids.empty();
     const std::vector<int32_t>& input_ids = direct_alignment
                                                 ? state.speculative_direct_alignment_ids
                                                 : state.speculative_input_ids;
-    if (input_ids.size() != target_hidden.rows())
-    {
-        return Error{
-            ErrorCode::InternalError,
-            "Qwen MTP alignment IDs do not match target hidden states"};
-    }
     if (direct_alignment
         && state.mtp_pending_target_hidden.rows() != 0)
     {
@@ -433,8 +573,7 @@ static Result<void> update_mtp_context(const CompiledModel& model,
     const bool has_pending = state.mtp_pending_target_hidden.rows() != 0;
     if (has_pending
         && (state.mtp_pending_target_hidden.rows() != 1
-            || state.mtp_pending_target_hidden.columns()
-                   != model.descriptor.hidden_size
+            || state.mtp_pending_target_hidden.columns() != expected_columns
             || state.mtp_pending_target_position + 1
                    != state.speculative_main_hidden_position))
     {
@@ -448,9 +587,10 @@ static Result<void> update_mtp_context(const CompiledModel& model,
                                     : (has_pending ? 1 : 0) + target_hidden.rows() - 1;
     if (aligned_rows != 0)
     {
-        ActivationBuffer aligned_hidden(aligned_rows,
-                                        model.descriptor.hidden_size);
-        std::vector<int32_t> aligned_ids;
+        ActivationBuffer& aligned_hidden = state.mtp_aligned_hidden;
+        aligned_hidden.reset(aligned_rows, expected_columns, false);
+        std::vector<int32_t>& aligned_ids = state.mtp_aligned_ids;
+        aligned_ids.clear();
         aligned_ids.reserve(aligned_rows);
         size_t output_row = 0;
         uint64_t aligned_position = state.speculative_main_hidden_position;
@@ -458,7 +598,7 @@ static Result<void> update_mtp_context(const CompiledModel& model,
         {
             aligned_position = state.mtp_pending_target_position;
             std::copy_n(state.mtp_pending_target_hidden.row(0),
-                        model.descriptor.hidden_size,
+                        expected_columns,
                         aligned_hidden.row(output_row++));
             aligned_ids.push_back(input_ids.front());
         }
@@ -467,7 +607,7 @@ static Result<void> update_mtp_context(const CompiledModel& model,
              ++row)
         {
             std::copy_n(target_hidden.row(row),
-                        model.descriptor.hidden_size,
+                        expected_columns,
                         aligned_hidden.row(output_row++));
             aligned_ids.push_back(input_ids[row + (direct_alignment ? 0 : 1)]);
         }
@@ -481,10 +621,10 @@ static Result<void> update_mtp_context(const CompiledModel& model,
     }
 
     state.mtp_pending_target_hidden.reset(1,
-                                          model.descriptor.hidden_size,
+                                          expected_columns,
                                           false);
     std::copy_n(target_hidden.row(target_hidden.rows() - 1),
-                model.descriptor.hidden_size,
+                expected_columns,
                 state.mtp_pending_target_hidden.row(0));
     state.mtp_pending_target_position = state.speculative_main_hidden_position
                                         + target_hidden.rows() - 1;
@@ -591,13 +731,13 @@ static Result<void> propose_mtp(const CompiledModel& model,
             ErrorCode::InvalidArgument,
             "Qwen MTP proposal requires a token sampler"};
     }
+    const uint32_t expected_columns = mtp_columns(model);
     if (input_id < 0
         || static_cast<uint32_t>(input_id)
                >= model.descriptor.vocabulary_size
         || state.speculative_layers.size() != 1
         || state.mtp_pending_target_hidden.rows() != 1
-        || state.mtp_pending_target_hidden.columns()
-               != model.descriptor.hidden_size
+        || state.mtp_pending_target_hidden.columns() != expected_columns
         || position_offset == 0
         || state.mtp_pending_target_position + 1
                != position_offset)
@@ -611,17 +751,13 @@ static Result<void> propose_mtp(const CompiledModel& model,
     if (model.vulkan_runtime)
         vulkan_before = get_vulkan_statistics(model.vulkan_runtime);
     const std::vector<SpeculativeModelPlan::LayerNodes>& layer_nodes = model.speculative.layer_nodes;
+    // The compiled binding is mutable test/runtime state; keep the guard so a
+    // torn-down graph fails as an execution error instead of reading garbage.
     if (layer_nodes.size() != model.speculative.net.layer_plans.size())
     {
         return Error{
             ErrorCode::InternalError,
             "speculative execution graph has an incomplete layer binding"};
-    }
-    if (layer_nodes.size() != 1)
-    {
-        return Error{
-            ErrorCode::InvalidArgument,
-            "invalid Qwen MTP execution state"};
     }
     const SpeculativeModelPlan::LayerNodes& execution = layer_nodes.front();
 
@@ -629,26 +765,123 @@ static Result<void> propose_mtp(const CompiledModel& model,
     proposal.logits.resize(model.speculative.block_size);
     proposal.confidence_logits.reserve(model.speculative.block_size);
     proposal.committed_context_rows = 1;
-    ActivationBuffer previous_hidden;
     const CompiledOperator* lm_head_operator = model.operators.find_weight(model.lm_head_weight);
     const ExecutionBackend lm_head_backend = shared_lm_head_backend(model);
+    const bool gpu_chain = model.gated_residual_chain
+                           && model.speculative.gated_residual_device_head != nullptr;
     int32_t previous_token = input_id;
+    const ActivationBuffer* input_hidden = &state.mtp_pending_target_hidden;
+    ActivationBuffer* output_hidden = &state.mtp_draft_input;
+    ActivationBuffer* spare_hidden = &state.mtp_prev_hidden;
     for (uint32_t row = 0;
          row < model.speculative.block_size;
          ++row)
     {
-        const ActivationBuffer& input_hidden = row == 0
-                                                   ? state.mtp_pending_target_hidden
-                                                   : previous_hidden;
         const std::span<const int32_t> token(&previous_token,
                                              1);
-        auto mtp_hidden = forward_mtp(model, execution,
-                                      token, input_hidden,
-                                      state.mtp_pending_target_position + row, statistics, state);
-        if (!mtp_hidden)
-            return mtp_hidden.error();
+        if (gpu_chain)
+        {
+            const Net& graph = model.speculative.net;
+            const CompiledLayerPlan& layer = graph.layer_plans.front();
+            const Layer& expert_group_node = graph.layers[execution.expert_group];
+            forward_mtp_input(model, token, *input_hidden, state.attention_scratch, *output_hidden);
+            const auto& fused = model.operators.at_weight(layer.attention.output_weight).gated_residual_layer;
+            const ScopedMtpResidualWorkspace workspace_scope(state.gated_residual_layer);
+            LayerState& layer_state = state.execution_state;
+            layer_state.reset();
+            ExpertDispatchOptions options;
+            init_route_options(model, layer.moe, options);
+            const bool hybrid_experts = model.opt.hybrid_mode == HybridMode::HybridExperts;
+            std::string device_error;
+            if (!fused->forward(*output_hidden, token, state.mtp_pending_target_position + row,
+                                state.speculative_layers.front(), options, layer_state.dispatch_plan,
+                                state.gated_residual_layer, device_error, {}, hybrid_experts))
+            {
+                layer_state.reset();
+                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan forward failed: " + device_error};
+            }
+            if (hybrid_experts && state.gated_residual_layer.host_input().rows() == token.size())
+            {
+                const ActivationBuffer& downloaded = state.gated_residual_layer.host_input();
+                layer_state.normalized.reset(downloaded.rows(), downloaded.columns(), false);
+                std::memcpy(layer_state.normalized.row(0), downloaded.row(0), downloaded.bytes().size());
+            }
+            else
+            {
+                layer_state.normalized.reset(token.size(), model.descriptor.hidden_size, false);
+            }
+            layer_state.normalized_device = state.gated_residual_layer.device_input();
+            layer_state.shared_expert_device_output = state.gated_residual_layer.device_shared();
+            layer_state.require_device_execution = !hybrid_experts;
+            prepare_experts(layer.moe, layer_state, &statistics);
+            const ExecutionBackend expert_backend = expert_group_node.backend;
+            const bool cpu_prefetch = has_flag(expert_group_node.flags, LayerCpuPrefetch);
+            auto executed = forward_moe(model, layer.moe, layer_state, &statistics,
+                                        state.expert_scratch, layer.layer_id, expert_backend, cpu_prefetch);
+            if (!executed)
+            {
+                layer_state.reset();
+                return executed.error();
+            }
+            std::vector<MoeCombineInput_vulkan>& inputs = state.expert_scratch.combine_inputs;
+            if (!collect_combine_inputs(layer_state, inputs))
+            {
+                layer_state.reset();
+                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan Expert output is missing"};
+            }
+            if ((layer.moe.has_shared_expert && !layer_state.shared_expert_device_output)
+                || !GatedResidualLayer_vulkan::defer_combine(inputs, token.size(), model.descriptor.hidden_size,
+                                                             layer_state.shared_expert_device_output, state.gated_residual_layer))
+            {
+                inputs.clear();
+                layer_state.reset();
+                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan Expert combine failed"};
+            }
+            inputs.clear();
+            layer_state.reset();
+            ActivationBuffer* next_hidden = row + 1 < model.speculative.block_size ? output_hidden : nullptr;
+            if (!GatedResidualLayer_vulkan::finish(model,
+                                                   true,
+                                                   false,
+                                                   proposal.logits[row],
+                                                   state.gated_residual_layer,
+                                                   next_hidden,
+                                                   model.speculative.gated_residual_device_head.get()))
+            {
+                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan LM head execution failed"};
+            }
+            auto sampled = sampler(proposal.logits[row].values());
+            if (!sampled)
+                return sampled.error();
+            previous_token = sampled.value();
+            proposal.token_ids.push_back(previous_token);
+            proposal.confidence_logits.push_back(std::numeric_limits<float>::infinity());
+            input_hidden = output_hidden;
+            std::swap(output_hidden, spare_hidden);
+            continue;
+        }
+        auto mtp_status = forward_mtp(model, execution,
+                                      token, *input_hidden,
+                                      state.mtp_pending_target_position + row, statistics, state, *output_hidden);
+        if (!mtp_status)
+            return mtp_status.error();
+        const ActivationBuffer* lm_input = output_hidden;
+        if (model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
+        {
+            auto reduced = gr_head(*output_hidden,
+                                   model.weights,
+                                   model.operators,
+                                   model.speculative.gated_residual_head,
+                                   model.descriptor,
+                                   state.expert_scratch.staged_output,
+                                   state.hyper_connection_scratch,
+                                   model.opt.optimization_flags);
+            if (!reduced)
+                return reduced.error();
+            lm_input = &state.expert_scratch.staged_output;
+        }
         forward_linear(model.weights.at(model.lm_head_weight),
-                       mtp_hidden.value(),
+                       *lm_input,
                        proposal.logits[row],
                        model.opt.optimization_flags,
                        lm_head_operator,
@@ -659,7 +892,8 @@ static Result<void> propose_mtp(const CompiledModel& model,
         previous_token = sampled.value();
         proposal.token_ids.push_back(previous_token);
         proposal.confidence_logits.push_back(std::numeric_limits<float>::infinity());
-        previous_hidden = std::move(mtp_hidden).value();
+        input_hidden = output_hidden;
+        std::swap(output_hidden, spare_hidden);
     }
     state.mtp_pending_target_hidden.clear();
 

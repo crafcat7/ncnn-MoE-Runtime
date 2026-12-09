@@ -355,7 +355,8 @@ static Result<const GgufModelEntry*> gguf_model_entry(const GgufArchive& archive
         {"qwen3", gguf_qwen3_manifest, gguf_qwen3_tensors},
         {"qwen35", gguf_qwen_manifest, gguf_qwen_tensors},
         {"qwen35moe", gguf_qwen_manifest, gguf_qwen_tensors},
-        {"qwen4exp", gguf_qwen_manifest, gguf_qwen_tensors}};
+        {"qwen4exp", gguf_qwen_manifest, gguf_qwen_tensors},
+        {"qwen4moe", gguf_qwen_manifest, gguf_qwen_tensors}};
     const auto* architecture = archive.find_metadata("general.architecture");
     if (!architecture || !architecture->string())
         return Error{ErrorCode::InvalidModel, "GGUF model architecture is missing"};

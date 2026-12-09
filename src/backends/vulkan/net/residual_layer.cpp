@@ -2,6 +2,7 @@
 
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/tensor.h"
+#include "backends/vulkan/expert/shared_ffn.h"
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
 #include "backends/vulkan/layer/gatedresidual_vulkan.h"
 #include "backends/vulkan/layer/moecombine_vulkan.h"
@@ -33,9 +34,84 @@ class PleState_vulkan::Implementation
 {
 public:
     std::shared_ptr<VulkanContext> context;
+    ncnn::Option opt;
     ncnn::VkMat convolution;
     uint32_t slot = 0;
     bool valid = true;
+    bool tx_active = false;
+    bool tx_initial_recorded = false;
+    uint32_t tx_initial_slot = 0;
+    size_t tx_expected_rows = 0;
+    size_t tx_recorded_rows = 0;
+    ncnn::VkMat tx_initial;
+    std::vector<ncnn::VkMat> tx_rows;
+    std::vector<uint32_t> tx_slots;
+
+    bool allocate_snapshot_storage(ncnn::VkMat& target, int width, size_t elemsize) noexcept
+    {
+        if (!context || !context->blob_allocator() || width <= 0)
+            return false;
+        target.create(width, elemsize, context->blob_allocator());
+        return !target.empty();
+    }
+
+    bool begin_transaction_locked(size_t expected_rows, bool capture_initial) noexcept
+    {
+        if (!valid || !context || tx_active)
+            return false;
+        tx_initial_recorded = false;
+        tx_initial_slot = slot;
+        tx_expected_rows = expected_rows;
+        tx_recorded_rows = 0;
+        tx_initial.release();
+        tx_rows.clear();
+        tx_slots.clear();
+        if (capture_initial && expected_rows > 0 && !convolution.empty())
+        {
+            if (!allocate_snapshot_storage(tx_initial, convolution.w, convolution.elemsize))
+                return false;
+            ncnn::VkCompute cmd(context->device());
+            rearm_read(convolution);
+            cmd.record_clone(convolution, tx_initial, opt);
+            if (submit_wait(cmd, context->device()) != 0)
+            {
+                tx_initial.release();
+                return false;
+            }
+            tx_initial_recorded = true;
+        }
+        try
+        {
+            const size_t snapshot_count = expected_rows > 1 ? expected_rows - 1 : 0;
+            tx_rows.resize(snapshot_count);
+            tx_slots.resize(snapshot_count, 0);
+        }
+        catch (...)
+        {
+            tx_initial.release();
+            tx_rows.clear();
+            tx_slots.clear();
+            return false;
+        }
+        tx_active = true;
+        return true;
+    }
+
+    bool record_row_locked(ncnn::VkCompute& cmd, size_t row_count, uint32_t next_slot) noexcept
+    {
+        if (!tx_active || row_count == 0)
+            return true;
+        const size_t target_index = tx_recorded_rows + row_count - 1;
+        if (row_count == 1 && target_index < tx_rows.size())
+        {
+            if (convolution.empty() || !allocate_snapshot_storage(tx_rows[target_index], convolution.w, convolution.elemsize))
+                return false;
+            rearm_read(convolution);
+            cmd.record_clone(convolution, tx_rows[target_index], opt);
+            tx_slots[target_index] = next_slot;
+        }
+        return true;
+    }
 };
 
 PleState_vulkan::PleState_vulkan()
@@ -49,18 +125,93 @@ PleState_vulkan::~PleState_vulkan()
     {
         const std::lock_guard<std::mutex> lock(d->context->command_mutex());
         d->convolution.release();
+        d->tx_initial.release();
+        d->tx_rows.clear();
     }
 }
 
 uint64_t PleState_vulkan::allocated_bytes() const noexcept
 {
-    return d->convolution.empty() ? 0 : d->convolution.total() * d->convolution.elemsize;
+    uint64_t bytes = d->convolution.empty() ? 0 : d->convolution.total() * d->convolution.elemsize;
+    if (!d->tx_initial.empty())
+        bytes += d->tx_initial.total() * d->tx_initial.elemsize;
+    for (const ncnn::VkMat& snapshot : d->tx_rows)
+    {
+        if (!snapshot.empty())
+            bytes += snapshot.total() * snapshot.elemsize;
+    }
+    return bytes;
+}
+
+bool PleState_vulkan::begin_transaction(size_t expected_rows) noexcept
+{
+    if (!d->context)
+        return false;
+    const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+    return d->begin_transaction_locked(expected_rows, true);
+}
+
+bool PleState_vulkan::prepare_transaction_finish(size_t committed_rows, size_t recorded_rows) noexcept
+{
+    if (!d->context || !d->tx_active
+        || recorded_rows != d->tx_recorded_rows
+        || committed_rows > recorded_rows
+        || !d->valid)
+    {
+        return false;
+    }
+    if (committed_rows == recorded_rows)
+        return true;
+    if (committed_rows == 0)
+    {
+        if (!d->tx_initial_recorded)
+        {
+            d->slot = d->tx_initial_slot;
+            return true;
+        }
+        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        ncnn::VkCompute cmd(d->context->device());
+        rearm_read(d->tx_initial);
+        cmd.record_clone(d->tx_initial, d->convolution, d->opt);
+        if (submit_wait(cmd, d->context->device()) != 0)
+            return false;
+        d->slot = d->tx_initial_slot;
+        return true;
+    }
+    const size_t snapshot_index = committed_rows - 1;
+    if (snapshot_index >= d->tx_rows.size() || d->tx_rows[snapshot_index].empty())
+        return false;
+    const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+    ncnn::VkCompute cmd(d->context->device());
+    rearm_read(d->tx_rows[snapshot_index]);
+    cmd.record_clone(d->tx_rows[snapshot_index], d->convolution, d->opt);
+    if (submit_wait(cmd, d->context->device()) != 0)
+        return false;
+    d->slot = d->tx_slots[snapshot_index];
+    return true;
+}
+
+void PleState_vulkan::complete_transaction() noexcept
+{
+    if (d->context)
+    {
+        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        d->tx_initial.release();
+        d->tx_rows.clear();
+    }
+    d->tx_slots.clear();
+    d->tx_active = false;
+    d->tx_initial_recorded = false;
+    d->tx_expected_rows = 0;
+    d->tx_recorded_rows = 0;
 }
 
 class GatedResidualWorkspace_vulkan::Implementation
 {
 public:
     std::shared_ptr<const DeviceTensor_vulkan> normalized;
+    std::shared_ptr<const DeviceTensor_vulkan> shared;
+    ActivationBuffer normalized_host;
     ActivationBuffer selected;
 
     std::shared_ptr<VulkanContext> context;
@@ -98,6 +249,8 @@ public:
     {
         pending_dispatches = 0;
         normalized.reset();
+        shared.reset();
+        normalized_host.clear();
         pending.reset();
         residual.release();
         injection.release();
@@ -147,6 +300,16 @@ const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan:
     return d->normalized;
 }
 
+const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan::device_shared() const noexcept
+{
+    return d->shared;
+}
+
+const ActivationBuffer& GatedResidualWorkspace_vulkan::host_input() const noexcept
+{
+    return d->normalized_host;
+}
+
 class GatedResidualLayer_vulkan::Implementation
 {
 public:
@@ -163,6 +326,7 @@ public:
     std::shared_ptr<GatedDeltaNet_vulkan> delta;
     std::shared_ptr<QsaAttention_vulkan> qsa;
     std::shared_ptr<Router_vulkan> router;
+    std::shared_ptr<SharedFfn_vulkan> shared_ffn;
     std::shared_ptr<MoeCombine_vulkan> combiner;
     std::shared_ptr<QnkLinear_vulkan> ple_key;
     std::shared_ptr<QnkLinear_vulkan> ple_value;
@@ -225,6 +389,8 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
     impl.combiner = MoeCombine_vulkan::create(impl.context);
     if (!impl.router || !impl.combiner)
         return {};
+    if (layer.moe.has_shared_expert)
+        impl.shared_ffn = SharedFfn_vulkan::create(model, layer.moe);
 
     if (impl.ple.enabled())
     {
@@ -256,11 +422,13 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
     return result;
 }
 
-std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_head(const CompiledModel& model)
+std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_head(const CompiledModel& model,
+                                                                                  const GatedResidualPlan* head)
 {
+    const GatedResidualPlan& head_plan = head ? *head : model.gated_residual_head;
     auto result = std::shared_ptr<GatedResidualLayer_vulkan>(new GatedResidualLayer_vulkan);
     auto& impl = *result->d;
-    impl.attention_hyper = GatedResidual_vulkan::create(model.weights, model.gated_residual_head,
+    impl.attention_hyper = GatedResidual_vulkan::create(model.weights, head_plan,
                                                         model.descriptor, model.opt.vulkan_device_index,
                                                         model.vulkan_runtime, model.opt.optimization_flags);
     if (!impl.attention_hyper)
@@ -299,6 +467,7 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_hea
 
 static bool ple_rows(const WeightStore& weights,
                      const PleBlockPlan& plan,
+                     std::span<const uint64_t> shard_ends,
                      std::span<const int32_t> tokens,
                      const LayerCache& cache,
                      ActivationBuffer& packed,
@@ -367,63 +536,56 @@ static bool ple_rows(const WeightStore& weights,
                 int64_t remainder = std::bit_cast<int64_t>(mixed) % sizes[head];
                 if (remainder < 0)
                     remainder += sizes[head];
-                uint64_t index = static_cast<uint64_t>(remainder + offsets[head]);
-                bool found = false;
-                for (auto handle : plan.embedding_shards)
+                const uint64_t global_index = static_cast<uint64_t>(remainder + offsets[head]);
+                const auto shard_it = std::upper_bound(shard_ends.begin(), shard_ends.end(), global_index);
+                if (shard_it == shard_ends.end())
+                    return false;
+                const size_t shard_index = static_cast<size_t>(std::distance(shard_ends.begin(), shard_it));
+                const uint64_t shard_base = shard_index == 0 ? 0 : shard_ends[shard_index - 1];
+                const uint64_t index = global_index - shard_base;
+                const auto& table = weights.at(plan.embedding_shards[shard_index]);
+                if (table.dtype != first.dtype || table.shape[1] != dimension)
+                    return false;
+                if (table.dtype == DType::MxFp4)
                 {
-                    const auto& table = weights.at(handle);
-                    if (index >= table.shape[0])
+                    const size_t blocks = dimension / 32;
+                    const size_t offset = static_cast<size_t>(index) * blocks;
+                    auto destination = packed.mutable_row_bytes(row * heads + head);
+                    if (offset > table.mxfp4_scales.size() || blocks > table.mxfp4_scales.size() - offset
+                        || offset * 16 > table.mxfp4_blocks.size() || blocks * 16 > table.mxfp4_blocks.size() - offset * 16
+                        || !pack_gguf_mxfp4(std::span<const uint8_t>(table.mxfp4_blocks.data() + offset * 16, blocks * 16),
+                                            std::span<const uint8_t>(table.mxfp4_scales.data() + offset, blocks),
+                                            {reinterpret_cast<uint8_t*>(destination.data()), bytes}))
                     {
-                        index -= table.shape[0];
-                        continue;
-                    }
-                    if (table.dtype != first.dtype || table.shape[1] != dimension)
                         return false;
-                    if (table.dtype == DType::MxFp4)
+                    }
+                }
+                else
+                {
+                    const uint8_t* source = nullptr;
+                    size_t source_size = 0;
+                    if (table.dtype == DType::BFloat16)
                     {
-                        const size_t blocks = dimension / 32;
-                        const size_t offset = static_cast<size_t>(index) * blocks;
-                        auto destination = packed.mutable_row_bytes(row * heads + head);
-                        if (offset > table.mxfp4_scales.size() || blocks > table.mxfp4_scales.size() - offset
-                            || offset * 16 > table.mxfp4_blocks.size() || blocks * 16 > table.mxfp4_blocks.size() - offset * 16
-                            || !pack_gguf_mxfp4(std::span<const uint8_t>(table.mxfp4_blocks.data() + offset * 16, blocks * 16),
-                                                std::span<const uint8_t>(table.mxfp4_scales.data() + offset, blocks),
-                                                {reinterpret_cast<uint8_t*>(destination.data()), bytes}))
-                        {
-                            return false;
-                        }
+                        const auto view = table.bfloat16_values();
+                        source = reinterpret_cast<const uint8_t*>(view.data());
+                        source_size = view.size_bytes();
+                    }
+                    else if (table.dtype == DType::Float32)
+                    {
+                        const auto view = table.float32_values();
+                        source = reinterpret_cast<const uint8_t*>(view.data());
+                        source_size = view.size_bytes();
                     }
                     else
                     {
-                        const uint8_t* source = nullptr;
-                        size_t source_size = 0;
-                        if (table.dtype == DType::BFloat16)
-                        {
-                            const auto view = table.bfloat16_values();
-                            source = reinterpret_cast<const uint8_t*>(view.data());
-                            source_size = view.size_bytes();
-                        }
-                        else if (table.dtype == DType::Float32)
-                        {
-                            const auto view = table.float32_values();
-                            source = reinterpret_cast<const uint8_t*>(view.data());
-                            source_size = view.size_bytes();
-                        }
-                        else
-                        {
-                            const auto view = table.qnk_values();
-                            source = view.data();
-                            source_size = view.size();
-                        }
-                        if (!source || index * bytes > source_size || bytes > source_size - index * bytes)
-                            return false;
-                        std::memcpy(packed.mutable_row_bytes(row * heads + head).data(), source + index * bytes, bytes);
+                        const auto view = table.qnk_values();
+                        source = view.data();
+                        source_size = view.size();
                     }
-                    found = true;
-                    break;
+                    if (!source || index * bytes > source_size || bytes > source_size - index * bytes)
+                        return false;
+                    std::memcpy(packed.mutable_row_bytes(row * heads + head).data(), source + index * bytes, bytes);
                 }
-                if (!found)
-                    return false;
             }
         }
     }
@@ -450,7 +612,10 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                                         const ExpertDispatchOptions& options,
                                         ExpertDispatchPlan& routes,
                                         GatedResidualWorkspace_vulkan& workspace,
-                                        std::string& error) const
+                                        std::string& error,
+                                        std::span<const int64_t> mrope_positions,
+                                        bool download_normalized,
+                                        bool attn_only) const
 {
     error.clear();
     const auto fail = [&](const char* stage) { error = stage; return false; };
@@ -464,7 +629,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     auto& history = previous.history;
     if (impl.ple.enabled()
         && ((!cache.ple_device_state && !cache.ple_convolution_state.empty())
-            || !ple_rows(*impl.weights, impl.ple, tokens, cache, packed, encoding, stride, history)))
+            || !ple_rows(*impl.weights, impl.ple, impl.ple.shard_ends, tokens, cache, packed, encoding, stride, history)))
     {
         return fail("PLE row selection or incompatible prefix");
     }
@@ -537,9 +702,15 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
         {
             ple_state = std::make_shared<PleState_vulkan>();
             ple_state->d->context = impl.context;
+            ple_state->d->opt = impl.opt;
             ncnn::Mat zero(static_cast<int>(std::max(1u, length) * expanded), sizeof(float));
             zero.fill(0.0f);
             cmd.record_upload(zero, ple_state->d->convolution, impl.opt);
+        }
+        if (cache.transaction.active && !ple_state->d->tx_active
+            && !ple_state->d->begin_transaction_locked(cache.transaction.expected_rows, false))
+        {
+            return fail("PLE transaction setup");
         }
         if (!fill_staging_upload(packed, packed_staging, slot.staging_allocator)
             || !record_mapped_upload(packed_staging, packed_gpu, cmd, impl.opt)
@@ -585,22 +756,20 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
         residual_record(impl.pipeline.get(), 6, impl.hidden, impl.copies, input.h, expanded, 0, 0,
                         {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query}, cmd,
                         impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, ple_state->d->slot);
+        if (input.h > 1 && length != 0)
+        {
+            residual_record(impl.pipeline.get(), 8, impl.hidden, impl.copies, input.h, expanded, 0, 0,
+                            {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query}, cmd,
+                            impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, ple_state->d->slot);
+        }
         next_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + tokens.size()) % length);
+        if (cache.transaction.active
+            && !ple_state->d->record_row_locked(cmd, tokens.size(), next_slot))
+        {
+            return fail("PLE transaction snapshot");
+        }
         buffers.insert(buffers.end(), {input, key_normalized, query_normalized});
         input = ple_query;
-    }
-
-    if (impl.qsa && has_previous)
-    {
-        // Keep the combined residual on the device while crossing an explicit
-        // compute-to-transfer-to-compute dependency boundary before QSA.
-        // Retain both allocations through this command's fence wait.
-        ncnn::VkMat independent_input;
-        cmd.record_clone(input, independent_input, impl.opt);
-        if (independent_input.empty())
-            return fail("QSA device input copy");
-        buffers.push_back(input);
-        input = std::move(independent_input);
     }
 
     if (!impl.attention_hyper->record_pre(input, attention_input, attention_inject, cmd, buffers))
@@ -611,9 +780,30 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
         if (!impl.delta->record_forward(attention_input, cache, tokens.size(), attention_output, cmd, delta_work))
             return fail("Gated DeltaNet recording");
     }
-    else if (!impl.qsa->record_forward(attention_input, cache, position, attention_output, cmd, qsa_work))
+    else if (!impl.qsa->record_forward(attention_input, cache, position, attention_output, cmd, qsa_work, mrope_positions))
     {
         return fail("QSA recording");
+    }
+
+    // MTP draft context appends only record Attention and commit its cache
+    // before the FFN half of the chain.
+    if (attn_only)
+    {
+        if (submit_wait(cmd, impl.context->device()) != 0)
+        {
+            if (impl.delta)
+                delta_work.mark_submit_failed();
+            cache.vulkan_attention_state_unknown = true;
+            return fail("Vulkan command submission");
+        }
+        if (impl.delta ? !delta_work.commit() : !qsa_work.commit())
+            return fail("attention cache commit");
+        previous.clear();
+        auto& counters = impl.context->runtime_state();
+        ++counters.compute_submissions;
+        counters.batch_uploads += uploads;
+        counters.dispatches += previous_dispatches + 1;
+        return true;
     }
 
     if (!impl.attention_hyper->record_post(attention_output, input, attention_inject, residual, cmd)
@@ -621,6 +811,25 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
         || !impl.router->record(normalized, options, router_work, cmd))
     {
         return fail("attention post, FFN pre or GPU router");
+    }
+
+    ncnn::VkMat shared_output;
+    FfnRecordStatistics_vulkan shared_stats;
+    if (impl.shared_ffn
+        && !impl.shared_ffn->record(normalized, shared_output, cmd, buffers, shared_stats))
+    {
+        return fail("shared FFN recording");
+    }
+
+    ncnn::VkMat normalized_staging;
+    if (download_normalized)
+    {
+        if (!prepare_staging_batch(normalized_staging, tokens.size(), impl.hidden, slot.staging_allocator)
+            || !record_staging_download(normalized, tokens.size(), impl.hidden,
+                                        normalized_staging, cmd, impl.context->device(), impl.opt))
+        {
+            return fail("normalized activation staging");
+        }
     }
 
     const uint32_t selected_columns = Router_vulkan::selected_columns(options.top_k);
@@ -663,6 +872,14 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     if (!copy_staging_to_cpu_batch(slot.download, previous.selected))
         return fail("route metadata download");
 
+    ActivationBuffer downloaded_normalized;
+    if (download_normalized)
+    {
+        downloaded_normalized.reset(tokens.size(), impl.hidden, false);
+        if (!copy_staging_to_cpu_batch(normalized_staging, downloaded_normalized))
+            return fail("normalized activation download");
+    }
+
     auto decoded = Router_vulkan::decode_selected(previous.selected, options, routes);
     if (!decoded)
     {
@@ -672,6 +889,13 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
 
     if (!device_input->assign_completed(normalized, impl.context))
         return fail("normalized device publication");
+    std::shared_ptr<DeviceTensor_vulkan> device_shared;
+    if (impl.shared_ffn)
+    {
+        device_shared = std::make_shared<DeviceTensor_vulkan>();
+        if (!device_shared->assign_completed(shared_output, impl.context))
+            return fail("shared FFN device publication");
+    }
     if (impl.delta ? !delta_work.commit() : !qsa_work.commit())
         return fail("attention cache commit");
 
@@ -682,6 +906,12 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
         cache.ple_token_history.swap(history);
         cache.ple_first_slot = next_slot;
         cache.device_allocated_size += ple_state->allocated_bytes() - old_ple_bytes;
+        if (cache.transaction.active)
+        {
+            ple_state->d->tx_recorded_rows += tokens.size();
+            for (size_t row = 0; row < tokens.size(); ++row)
+                record_ple_cache_row(cache);
+        }
     }
 
     // The fence completed; clear recorded buffers before publishing the next workspace state.
@@ -690,6 +920,8 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     previous.post = impl.ffn_hyper;
     previous.combiner = impl.combiner;
     previous.normalized = std::move(device_input);
+    previous.shared = std::move(device_shared);
+    previous.normalized_host = std::move(downloaded_normalized);
     previous.residual = std::move(residual);
     previous.injection = std::move(ffn_inject);
     publication.committed = true;
@@ -697,8 +929,9 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     auto& counters = impl.context->runtime_state();
     ++counters.compute_submissions;
     counters.batch_uploads += uploads;
-    ++counters.batch_downloads;
-    counters.dispatches += previous_dispatches + (impl.ple.enabled() ? 25 : 17);
+    counters.batch_downloads += download_normalized ? 2 : 1;
+    counters.dispatches += previous_dispatches + (impl.ple.enabled() ? 25 : 17) + shared_stats.dispatches;
+    counters.int4_dispatches += shared_stats.int4_dispatches;
     return true;
 }
 
@@ -713,7 +946,9 @@ bool GatedResidualLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vu
 
     for (const auto& input : inputs)
     {
-        if (!input.device || input.device->empty())
+        const bool has_device = input.device && !input.device->empty();
+        const bool has_host = input.host && input.host->rows() != 0;
+        if (!has_device && !has_host)
             return false;
     }
 
@@ -732,14 +967,18 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel& model,
                                        bool produce_logits,
                                        bool last_only,
                                        ActivationBuffer& logits,
-                                       GatedResidualWorkspace_vulkan& workspace)
+                                       GatedResidualWorkspace_vulkan& workspace,
+                                       ActivationBuffer* pre_head_hidden,
+                                       const GatedResidualLayer_vulkan* head_layer)
 {
-    if (!workspace.active() || !model.gated_residual_device_head)
+    if (!head_layer)
+        head_layer = model.gated_residual_device_head.get();
+    if (!workspace.active())
         return false;
-    if (!produce_logits)
+    if (!produce_logits && !pre_head_hidden)
         return true;
 
-    auto& head = *model.gated_residual_device_head->d;
+    auto& head = *head_layer->d;
     if (head.context != workspace.d->context)
         return false;
 
@@ -760,46 +999,72 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel& model,
     ncnn::VkMat unused_injection;
     ncnn::VkMat normalized;
     ncnn::VkMat output;
+    ncnn::VkMat pre_head_staging;
     uint64_t uploads = 0;
     if (!workspace.d->record_hidden(hidden, cmd, buffers, uploads))
         return false;
     buffers.push_back(hidden);
-    if (last_only)
-        hidden = row_view(hidden, static_cast<size_t>(hidden.h - 1), 1);
-    if (!head.attention_hyper->record_pre(hidden, reduced, unused_injection, cmd, buffers))
+    const size_t pre_head_rows = static_cast<size_t>(hidden.h);
+    const size_t pre_head_columns = static_cast<size_t>(hidden.w);
+    if (pre_head_hidden)
+    {
+        if (!prepare_staging_batch(pre_head_staging, pre_head_rows, pre_head_columns, slot.staging_allocator)
+            || !record_staging_download(hidden, pre_head_rows, pre_head_columns, pre_head_staging,
+                                        cmd, head.context->device(), head.opt))
+        {
+            return false;
+        }
+    }
+    if (produce_logits)
+    {
+        if (last_only)
+            hidden = row_view(hidden, static_cast<size_t>(hidden.h - 1), 1);
+        if (!head.attention_hyper->record_pre(hidden, reduced, unused_injection, cmd, buffers))
+            return false;
+
+        if (head.final_norm)
+        {
+            if (!head.final_norm->record(reduced, normalized, cmd))
+                return false;
+        }
+        else
+        {
+            normalized = reduced;
+        }
+
+        if (!head.lm_head->record_forward(normalized, output, cmd))
+            return false;
+
+        if (!prepare_staging_batch(slot.download, output.h, output.w, slot.staging_allocator)
+            || !record_staging_download(output, output.h, output.w, slot.download, cmd, head.context->device(), head.opt))
+        {
+            return false;
+        }
+    }
+
+    if (submit_wait(cmd, head.context->device()) != 0)
         return false;
 
-    if (head.final_norm)
+    if (pre_head_hidden)
     {
-        if (!head.final_norm->record(reduced, normalized, cmd))
+        pre_head_hidden->reset(pre_head_rows, pre_head_columns, false);
+        if (!copy_staging_to_cpu_batch(pre_head_staging, *pre_head_hidden))
             return false;
     }
-    else
+    if (produce_logits)
     {
-        normalized = reduced;
+        logits.reset(output.h, output.w, false);
+        if (!copy_staging_to_cpu_batch(slot.download, logits))
+            return false;
     }
-
-    if (!head.lm_head->record_forward(normalized, output, cmd))
-        return false;
-
-    if (!prepare_staging_batch(slot.download, output.h, output.w, slot.staging_allocator)
-        || !record_staging_download(output, output.h, output.w, slot.download, cmd, head.context->device(), head.opt)
-        || submit_wait(cmd, head.context->device()) != 0)
-    {
-        return false;
-    }
-
-    logits.reset(output.h, output.w, false);
-    if (!copy_staging_to_cpu_batch(slot.download, logits))
-        return false;
 
     auto& counters = head.context->runtime_state();
     ++counters.compute_submissions;
     counters.batch_uploads += uploads;
-    ++counters.batch_downloads;
-    counters.dispatches += workspace.d->pending_dispatches + 1 + 6 + (head.final_norm ? 1 : 0);
+    counters.batch_downloads += (pre_head_hidden ? 1 : 0) + (produce_logits ? 1 : 0);
+    counters.dispatches += workspace.d->pending_dispatches + (produce_logits ? (1 + 6 + (head.final_norm ? 1 : 0)) : 0);
 
-    // Logits have been copied out after the command fence.
+    // Logits and pre-head hidden states have been copied out after the command fence.
     buffers.clear();
     return true;
 }

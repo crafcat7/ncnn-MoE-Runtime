@@ -964,7 +964,7 @@ Result<void> ModelLoader::configure_expert_cache()
     model.expert_cache = std::make_shared<ExpertCache>(plan.expert_cache_size,
                                                        num_io_threads,
                                                        std::move(victim_cache).value(),
-                                                       opt.expert_io_mode,
+                                                       model.opt.expert_io_mode,
                                                        cache_flags,
                                                        static_cast<uint32_t>(group_count),
                                                        has_flag(model.opt.optimization_flags, OptimizationCpuPackedWeights));
@@ -1333,9 +1333,41 @@ void ModelLoader::finalize_auto_hybrid_mode(bool partial_banks) noexcept
     const bool needs_expert_backend = model.descriptor.expert_count != 0
                                       || std::any_of(model.net.layer_plans.begin(), model.net.layer_plans.end(),
                                                      [](const CompiledLayerPlan& lp) { return lp.dense_ffn.use_gpu_cache; });
+    bool oversized_bf16 = false;
+    if (model.gpu_expert_banks.empty() && model.expert_backend != nullptr
+        && model.descriptor.expert_count != 0 && model.opt.expert_gpu_cache_size != 0)
+    {
+        uint64_t total_routed_bytes = 0;
+        bool has_bfloat16 = false;
+        bool all_bfloat16 = true;
+        for (const CompiledLayerPlan& layer : model.net.layer_plans)
+        {
+            for (const ExpertPlan& expert : layer.moe.experts)
+            {
+                const TensorHandle gate = ffn_gate_weight(expert);
+                if (gate == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
+                    continue;
+                if (model.weights.at(gate).dtype == DType::BFloat16
+                    && model.weights.at(expert.down_weight).dtype == DType::BFloat16)
+                {
+                    has_bfloat16 = true;
+                }
+                else
+                {
+                    all_bfloat16 = false;
+                }
+                if (total_routed_bytes > std::numeric_limits<uint64_t>::max() - expert.weight_size)
+                    total_routed_bytes = std::numeric_limits<uint64_t>::max();
+                else
+                    total_routed_bytes += expert.weight_size;
+            }
+        }
+        oversized_bf16 = has_bfloat16 && all_bfloat16
+                         && total_routed_bytes > model.opt.expert_gpu_cache_size;
+    }
     const bool gpu_experts_ready = !needs_expert_backend || model.expert_backend != nullptr || (!model.gpu_expert_banks.empty() && !partial_banks);
     const bool gpu_experts_allowed = (model.opt.flags & OptionDisableGpuExpertExecution) == 0;
-    if (all_compute_vulkan && gpu_experts_allowed && gpu_experts_ready)
+    if (all_compute_vulkan && gpu_experts_allowed && gpu_experts_ready && !oversized_bf16)
     {
         model.opt.hybrid_mode = HybridMode::GpuOnly;
         Net* mutable_graphs[2] = {&model.net, &model.speculative.net};

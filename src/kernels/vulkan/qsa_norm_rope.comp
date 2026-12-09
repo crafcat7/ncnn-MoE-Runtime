@@ -1,5 +1,10 @@
 #version 450
 
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
 layout(binding = 0) readonly buffer input_blob
 { float input_data[]; };
 layout(binding = 1) readonly buffer norm_blob
@@ -8,21 +13,46 @@ layout(binding = 2) readonly buffer frequency_blob
 { float frequency_data[]; };
 layout(binding = 3) writeonly buffer output_blob
 { float output_data[]; };
+layout(binding = 4) readonly buffer mrope_blob
+{ int mrope_pos[]; };
 layout(push_constant) uniform parameter
 {
     uint rows;
     uint heads;
     uint dimension;
     uint input_columns;
+    uint input_offset;
     uint rope_dimension;
     uint position;
     float epsilon;
     float weight_offset;
     float concentration;
+    uint mrope_enabled;
+    uint mrope_interleaved;
+    uint mrope_section0;
+    uint mrope_section1;
+    uint mrope_section2;
 }
 p;
 
 shared float partial[32];
+
+uint mrope_axis_for_pair(uint pair)
+{
+    if (p.mrope_interleaved != 0u)
+    {
+        const uint phase = pair % 3u;
+        const uint slot = pair / 3u;
+        if (phase == 1u && slot < p.mrope_section1)
+            return 1u;
+        if (phase == 2u && slot < p.mrope_section2)
+            return 2u;
+        return 0u;
+    }
+    if (pair >= p.mrope_section0)
+        return pair < (p.mrope_section0 + p.mrope_section1) ? 1u : 2u;
+    return 0u;
+}
 
 void main()
 {
@@ -32,35 +62,49 @@ void main()
         return;
     const uint row = unit / p.heads;
     const uint head = unit % p.heads;
-    const uint source = row * p.input_columns + head * p.dimension;
+    const uint source = row * p.input_columns + p.input_offset + head * p.dimension;
     const uint target = unit * p.dimension;
     float sum = 0.0;
     for (uint c = lane; lane < 32u && c < p.dimension; c += 32u)
         sum += input_data[source + c] * input_data[source + c];
-    if (lane < 32u)
-        partial[lane] = sum;
-    barrier();
-    for (uint stride = 16u; stride != 0u; stride >>= 1u)
+    float total_sq = 0.0;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    if (gl_SubgroupSize >= 32u)
     {
-        if (lane < stride)
-            partial[lane] += partial[lane + stride];
+        total_sq = subgroupAdd(sum);
+    }
+    else
+#endif
+    {
+        if (lane < 32u)
+            partial[lane] = sum;
         barrier();
-    }
-    const float scale = inversesqrt(partial[0] / float(p.dimension) + p.epsilon);
-    const uint half_rope = p.rope_dimension / 2u;
-    for (uint c = lane; lane < 32u && c < p.dimension; c += 32u)
-    {
-        float value = input_data[source + c] * scale * (norm_data[c] + p.weight_offset);
-        if (c < p.rope_dimension)
+        for (uint stride = 16u; stride != 0u; stride >>= 1u)
         {
-            const uint pair = c % half_rope;
-            const float angle = float(p.position + row) * frequency_data[pair];
-            const float cosine = cos(angle) * p.concentration;
-            const float sine = sin(angle) * p.concentration;
-            const float first = input_data[source + pair] * scale * (norm_data[pair] + p.weight_offset);
-            const float second = input_data[source + half_rope + pair] * scale * (norm_data[half_rope + pair] + p.weight_offset);
-            value = c < half_rope ? first * cosine - second * sine : first * sine + second * cosine;
+            if (lane < stride)
+                partial[lane] += partial[lane + stride];
+            barrier();
         }
-        output_data[target + c] = value;
+        total_sq = partial[0];
     }
+    const float scale = inversesqrt(total_sq / float(p.dimension) + p.epsilon);
+    const uint half_rope = p.rope_dimension / 2u;
+    for (uint pair = lane; lane < 32u && pair < half_rope; pair += 32u)
+    {
+        float pos_value = float(p.position + row);
+        if (p.mrope_enabled != 0u)
+        {
+            const uint axis = mrope_axis_for_pair(pair);
+            pos_value = float(mrope_pos[row * 3u + axis]);
+        }
+        const float angle = pos_value * frequency_data[pair];
+        const float cosine = cos(angle) * p.concentration;
+        const float sine = sin(angle) * p.concentration;
+        const float first = input_data[source + pair] * scale * (norm_data[pair] + p.weight_offset);
+        const float second = input_data[source + half_rope + pair] * scale * (norm_data[half_rope + pair] + p.weight_offset);
+        output_data[target + pair] = first * cosine - second * sine;
+        output_data[target + half_rope + pair] = first * sine + second * cosine;
+    }
+    for (uint c = p.rope_dimension + lane; lane < 32u && c < p.dimension; c += 32u)
+        output_data[target + c] = input_data[source + c] * scale * (norm_data[c] + p.weight_offset);
 }

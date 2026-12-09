@@ -17,6 +17,10 @@ struct SessionStatistics;
 struct VulkanStatistics;
 struct CompiledModel;
 struct BatchWorkspace;
+struct LayerState;
+struct MoeBlockPlan;
+struct ExpertDispatchOptions;
+struct MoeCombineInput_vulkan;
 class SessionState;
 
 // Select LM Head outputs without skipping state updates for any input token.
@@ -51,6 +55,13 @@ using SpeculativeSampler = std::function<Result<int32_t>(std::span<const float> 
 void record_vulkan_delta(SessionStatistics& stats,
                          const VulkanStatistics& before,
                          const VulkanStatistics& after);
+
+// Fills the router options shared by graph, prediction, and speculative dispatch.
+void init_route_options(const CompiledModel& model, const MoeBlockPlan& moe, ExpertDispatchOptions& options);
+
+// Collects committed routed-Expert outputs for the Vulkan combine stage.
+// Returns false when a routed Expert published neither host nor device output.
+[[nodiscard]] bool collect_combine_inputs(LayerState& layer_state, std::vector<MoeCombineInput_vulkan>& inputs);
 
 // Replaces the token-table embeddings of a contiguous input row range. Values
 // are row-major with hidden_size columns; the range is relative to input_ids.

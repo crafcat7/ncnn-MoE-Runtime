@@ -15,14 +15,37 @@
 namespace ncnn {
 namespace moe {
 
-static constexpr const char* mxfp4_artifact_name = "ncnn-moe-qwen3.8-mxfp4.safetensors";
-
-static std::string mxfp4_expert_prefix(uint32_t layer_id)
+static bool is_qwen4_model_type(std::string_view model_type) noexcept
 {
-    return "__ncnn_moe_qwen3_8_mxfp4__.layers." + std::to_string(layer_id) + ".experts.";
+    return model_type == "qwen4_exp" || model_type == "qwen4_moe";
+}
+
+struct Qwen4Artifact
+{
+    const char* name;
+    const char* prefix;
+};
+
+// MXFP4 sidecar name and Expert tensor prefix for the Qwen4-Exp and Qwen4-MoE layouts.
+static Qwen4Artifact qwen4_artifact(std::string_view model_type) noexcept
+{
+    if (model_type == "qwen4_moe")
+        return {"ncnn-moe-qwen4-mxfp4.safetensors", "__ncnn_moe_qwen4_mxfp4__"};
+    return {"ncnn-moe-qwen3.8-mxfp4.safetensors", "__ncnn_moe_qwen3_8_mxfp4__"};
+}
+
+static std::string mxfp4_expert_prefix(std::string_view model_type, uint32_t layer_id)
+{
+    return std::string(qwen4_artifact(model_type).prefix) + ".layers." + std::to_string(layer_id) + ".experts.";
+}
+
+static std::string mxfp4_mtp_expert_prefix(std::string_view model_type, uint32_t layer_id)
+{
+    return std::string(qwen4_artifact(model_type).prefix) + ".mtp.layers." + std::to_string(layer_id) + ".experts.";
 }
 
 static Result<void> validate_mxfp4_artifact(const ModelPackage& package,
+                                            std::string_view model_type,
                                             uint32_t layer_count,
                                             uint32_t mtp_layer_count,
                                             uint32_t expert_count,
@@ -31,13 +54,15 @@ static Result<void> validate_mxfp4_artifact(const ModelPackage& package,
 {
     if (hidden_size % 32 != 0 || intermediate_size % 32 != 0)
         return Error{ErrorCode::InvalidModel, "Qwen4 Exp MXFP4 artifact dimensions must be divisible by 32"};
-    auto opened = SafetensorsArchive::open_file(package.root / mxfp4_artifact_name);
+    const Qwen4Artifact artifact = qwen4_artifact(model_type);
+    auto opened = SafetensorsArchive::open_file(package.root / artifact.name);
     if (!opened)
         return opened.error();
     SafetensorsArchive archive = std::move(opened).value();
+    const std::string identity = std::string(artifact.prefix) + ".identity.v1.";
     auto status = validate_artifact_id(archive,
                                        package,
-                                       "__ncnn_moe_qwen3_8_mxfp4__.identity.v1.",
+                                       identity.c_str(),
                                        layer_count,
                                        mtp_layer_count,
                                        expert_count,
@@ -51,13 +76,27 @@ static Result<void> validate_mxfp4_artifact(const ModelPackage& package,
     for (uint32_t layer_id = 0; layer_id < layer_count; ++layer_id)
     {
         status = validate_artifact_bank(archive,
-                                        mxfp4_expert_prefix(layer_id),
+                                        mxfp4_expert_prefix(model_type, layer_id),
                                         expert_count,
                                         hidden_size,
                                         intermediate_size,
                                         "Qwen4 Exp MXFP4 artifact");
         if (!status)
             return status.error();
+    }
+    if (model_type == "qwen4_moe")
+    {
+        for (uint32_t layer_id = 0; layer_id < mtp_layer_count; ++layer_id)
+        {
+            status = validate_artifact_bank(archive,
+                                            mxfp4_mtp_expert_prefix(model_type, layer_id),
+                                            expert_count,
+                                            hidden_size,
+                                            intermediate_size,
+                                            "Qwen4 Exp MXFP4 artifact");
+            if (!status)
+                return status.error();
+        }
     }
     return {};
 }
@@ -133,12 +172,12 @@ static Result<void> add_gated_residual(WeightMapping& mapping, const Safetensors
 
 bool Qwen4ExpModelAdapter::can_load(const ModelManifest& manifest) const
 {
-    return manifest.model_type == "qwen4_exp";
+    return is_qwen4_model_type(manifest.model_type);
 }
 
 Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage& package) const
 {
-    if (package.manifest.model_type != "qwen4_exp")
+    if (!is_qwen4_model_type(package.manifest.model_type))
         return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp model_type: " + package.manifest.model_type};
 
     auto text_config = read_manifest_object(package.manifest.raw_json, "text_config", "Qwen4 Exp ");
@@ -367,13 +406,46 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
             return parsed_mtp_layer_count.error();
         mtp_layer_count = parsed_mtp_layer_count.value();
     }
-    auto artifact_status = package.weights_path.empty() ? optional_artifact_exists(package.root / mxfp4_artifact_name, "Qwen4 Exp MXFP4 artifact") : Result<bool>(false);
+    if (find_manifest_member(json, "mtp"))
+    {
+        auto mtp_config = read_manifest_object(json, "mtp", "Qwen4 Exp ");
+        if (!mtp_config)
+            return mtp_config.error();
+        if (find_manifest_member(mtp_config.value(), "num_hidden_layers"))
+        {
+            auto mtp_layers = read_manifest_uint32(mtp_config.value(), "num_hidden_layers", "Qwen4 Exp ");
+            if (!mtp_layers)
+                return mtp_layers.error();
+            if (mtp_layer_count == 0)
+                mtp_layer_count = mtp_layers.value();
+            else if (mtp_layer_count != mtp_layers.value())
+                return Error{ErrorCode::InvalidModel, "inconsistent Qwen4 Exp MTP layer counts"};
+        }
+        if (mtp_layer_count > 1)
+            return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp MTP layer count"};
+        if (find_manifest_member(mtp_config.value(), "layer_types"))
+        {
+            auto mtp_types = read_manifest_string_array(mtp_config.value(), "layer_types", "Qwen4 Exp ");
+            if (!mtp_types)
+                return mtp_types.error();
+            if (mtp_types.value().size() != mtp_layer_count)
+                return Error{ErrorCode::InvalidModel, "invalid Qwen4 Exp MTP layer_types count"};
+            if (mtp_layer_count == 1 && mtp_types.value().front() != "full_attention")
+                return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp MTP layer type: " + mtp_types.value().front()};
+        }
+    }
+    else if (mtp_layer_count > 1)
+    {
+        return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp MTP layer count"};
+    }
+    auto artifact_status = package.weights_path.empty() ? optional_artifact_exists(package.root / qwen4_artifact(package.manifest.model_type).name, "Qwen4 Exp MXFP4 artifact") : Result<bool>(false);
     if (!artifact_status)
         return artifact_status.error();
     const bool artifact_exists = artifact_status.value();
     if (artifact_exists)
     {
         auto artifact_status = validate_mxfp4_artifact(package,
+                                                       package.manifest.model_type,
                                                        layer_count.value(),
                                                        mtp_layer_count,
                                                        expert_count.value(),
@@ -386,7 +458,8 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
     std::vector<DType> expert_weight_dtypes(layer_count.value(), moe.expert_weight_dtype);
     std::vector<DType> shared_expert_weight_dtypes(layer_count.value(), moe.shared_expert_weight_dtype);
     std::vector<ExpertLayout> expert_layouts(layer_count.value(), moe.layout);
-    if (!artifact_exists && !package.root.empty())
+    bool has_mtp_weights = false;
+    if (!package.root.empty())
     {
         std::error_code archive_error;
         if (std::filesystem::is_directory(package.root, archive_error) && !archive_error)
@@ -395,83 +468,88 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
             if (opened)
             {
                 const SafetensorsArchive& archive = opened.value();
-                for (uint32_t layer_id = 0; layer_id < layer_count.value(); ++layer_id)
+                if (mtp_layer_count == 1)
+                    has_mtp_weights = archive.contains_tensor("mtp.layers.0.self_attn.q_proj.weight");
+                if (!artifact_exists)
                 {
-                    const std::string shared = "model.language_model.layers." + std::to_string(layer_id) + ".mlp.shared_expert.";
-                    for (const char* projection : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"})
+                    for (uint32_t layer_id = 0; layer_id < layer_count.value(); ++layer_id)
                     {
-                        const std::string name = shared + projection;
-                        if (!archive.contains_tensor(name))
-                            continue;
-                        auto dtype = archive.tensor_dtype(name);
-                        if (!dtype)
-                            return dtype.error();
-                        if (std::string_view(projection) == "gate_proj.weight")
-                            shared_expert_weight_dtypes[layer_id] = dtype.value();
-                    }
-                    const std::string source = "model.language_model.layers." + std::to_string(layer_id) + ".mlp.experts.";
-                    const char* projections[] = {"gate_proj.weight", "up_proj.weight", "down_proj.weight"};
-                    bool separate_experts = false;
-                    for (uint32_t expert_id = 0; expert_id < expert_count.value(); ++expert_id)
-                    {
-                        for (const char* projection : projections)
+                        const std::string shared = "model.language_model.layers." + std::to_string(layer_id) + ".mlp.shared_expert.";
+                        for (const char* projection : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"})
                         {
-                            const std::string name = source + std::to_string(expert_id) + "." + projection;
-                            if (archive.contains_tensor(name) || archive.find(name + ".__int4_shape")
-                                || archive.find(name + ".__int4_scales") || archive.find(name + ".__int4_zeros")
-                                || archive.find(name + ".__int4_g_idx") || archive.find(name + ".__qnk_shape"))
-                            {
-                                separate_experts = true;
-                            }
+                            const std::string name = shared + projection;
+                            if (!archive.contains_tensor(name))
+                                continue;
+                            auto dtype = archive.tensor_dtype(name);
+                            if (!dtype)
+                                return dtype.error();
+                            if (std::string_view(projection) == "gate_proj.weight")
+                                shared_expert_weight_dtypes[layer_id] = dtype.value();
                         }
-                    }
-                    if (separate_experts)
-                    {
-                        bool first_projection = true;
-                        auto first_dtype = archive.tensor_dtype(source + "0.gate_proj.weight");
-                        if (!first_dtype)
-                            return first_dtype.error();
-                        const bool native_mxfp4 = first_dtype.value() == DType::MxFp4;
+                        const std::string source = "model.language_model.layers." + std::to_string(layer_id) + ".mlp.experts.";
+                        const char* projections[] = {"gate_proj.weight", "up_proj.weight", "down_proj.weight"};
+                        bool separate_experts = false;
                         for (uint32_t expert_id = 0; expert_id < expert_count.value(); ++expert_id)
                         {
                             for (const char* projection : projections)
                             {
                                 const std::string name = source + std::to_string(expert_id) + "." + projection;
-                                auto dtype = archive.tensor_dtype(name);
-                                if (!dtype)
-                                    return dtype.error();
-                                if ((dtype.value() == DType::MxFp4) != native_mxfp4)
-                                    return Error{ErrorCode::UnsupportedModel, "inconsistent Qwen4 native MXFP4 Expert encodings: " + name};
-                                if (dtype.value() != DType::Float32 && dtype.value() != DType::BFloat16
-                                    && dtype.value() != DType::Float8E4M3
-                                    && dtype.value() != DType::MxFp4
-                                    && dtype.value() != DType::Int4 && !is_qnk_dtype(dtype.value()))
+                                if (archive.contains_tensor(name) || archive.find(name + ".__int4_shape")
+                                    || archive.find(name + ".__int4_scales") || archive.find(name + ".__int4_zeros")
+                                    || archive.find(name + ".__int4_g_idx") || archive.find(name + ".__qnk_shape"))
                                 {
-                                    return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp separate Expert dtype: " + name};
+                                    separate_experts = true;
                                 }
-                                if (first_projection || dtype.value() == DType::Int4)
-                                    expert_weight_dtypes[layer_id] = dtype.value();
-                                first_projection = false;
                             }
                         }
-                        expert_layouts[layer_id] = native_mxfp4 ? ExpertLayout::InterleavedGateUpDown : ExpertLayout::GateUpDown;
-                        continue;
+                        if (separate_experts)
+                        {
+                            bool first_projection = true;
+                            auto first_dtype = archive.tensor_dtype(source + "0.gate_proj.weight");
+                            if (!first_dtype)
+                                return first_dtype.error();
+                            const bool native_mxfp4 = first_dtype.value() == DType::MxFp4;
+                            for (uint32_t expert_id = 0; expert_id < expert_count.value(); ++expert_id)
+                            {
+                                for (const char* projection : projections)
+                                {
+                                    const std::string name = source + std::to_string(expert_id) + "." + projection;
+                                    auto dtype = archive.tensor_dtype(name);
+                                    if (!dtype)
+                                        return dtype.error();
+                                    if ((dtype.value() == DType::MxFp4) != native_mxfp4)
+                                        return Error{ErrorCode::UnsupportedModel, "inconsistent Qwen4 native MXFP4 Expert encodings: " + name};
+                                    if (dtype.value() != DType::Float32 && dtype.value() != DType::BFloat16
+                                        && dtype.value() != DType::Float8E4M3
+                                        && dtype.value() != DType::MxFp4
+                                        && dtype.value() != DType::Int4 && !is_qnk_dtype(dtype.value()))
+                                    {
+                                        return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp separate Expert dtype: " + name};
+                                    }
+                                    if (first_projection || dtype.value() == DType::Int4)
+                                        expert_weight_dtypes[layer_id] = dtype.value();
+                                    first_projection = false;
+                                }
+                            }
+                            expert_layouts[layer_id] = native_mxfp4 ? ExpertLayout::InterleavedGateUpDown : ExpertLayout::GateUpDown;
+                            continue;
+                        }
+                        const SafetensorInfo* gate_up = archive.find(source + "gate_up_proj");
+                        const SafetensorInfo* down = archive.find(source + "down_proj");
+                        if ((!gate_up || gate_up->dtype != "U8") && (!down || down->dtype != "U8"))
+                            continue;
+                        const auto gate_up_dtype = archive.find_qnk_expert_dtype(source + "gate_up_proj",
+                                                                                 expert_count.value(),
+                                                                                 intermediate_size.value() * 2,
+                                                                                 hidden_size.value());
+                        const auto down_dtype = archive.find_qnk_expert_dtype(source + "down_proj",
+                                                                              expert_count.value(),
+                                                                              hidden_size.value(),
+                                                                              intermediate_size.value());
+                        if (!gate_up_dtype || !down_dtype || gate_up_dtype != down_dtype)
+                            return Error{ErrorCode::InvalidModel, "invalid Qwen4 Exp Qn_K Expert banks: " + source};
+                        expert_weight_dtypes[layer_id] = *gate_up_dtype;
                     }
-                    const SafetensorInfo* gate_up = archive.find(source + "gate_up_proj");
-                    const SafetensorInfo* down = archive.find(source + "down_proj");
-                    if ((!gate_up || gate_up->dtype != "U8") && (!down || down->dtype != "U8"))
-                        continue;
-                    const auto gate_up_dtype = archive.find_qnk_expert_dtype(source + "gate_up_proj",
-                                                                             expert_count.value(),
-                                                                             intermediate_size.value() * 2,
-                                                                             hidden_size.value());
-                    const auto down_dtype = archive.find_qnk_expert_dtype(source + "down_proj",
-                                                                          expert_count.value(),
-                                                                          hidden_size.value(),
-                                                                          intermediate_size.value());
-                    if (!gate_up_dtype || !down_dtype || gate_up_dtype != down_dtype)
-                        return Error{ErrorCode::InvalidModel, "invalid Qwen4 Exp Qn_K Expert banks: " + source};
-                    expert_weight_dtypes[layer_id] = *gate_up_dtype;
                 }
             }
         }
@@ -480,7 +558,7 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
     moe.flags = MoeDescriptorSharedExpertGate;
 
     MoeModelDescriptor descriptor;
-    descriptor.model_type = "qwen4_exp";
+    descriptor.model_type = package.manifest.model_type;
     descriptor.vocabulary_size = vocabulary_size.value();
     descriptor.hidden_size = hidden_size.value();
     descriptor.intermediate_size = intermediate_size.value();
@@ -525,12 +603,18 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
     auto mm_status = parse_qwen_vision_config(package.manifest.raw_json, descriptor, "Qwen4 Exp ");
     if (!mm_status)
         return mm_status.error();
+    if (mtp_layer_count == 1 && has_mtp_weights)
+    {
+        descriptor.speculative_kind = SpeculativeModelKind::Mtp;
+        descriptor.speculative_layer_count = 1;
+        descriptor.speculative_block_size = 2;
+    }
     return descriptor;
 }
 
 Result<WeightMapping> Qwen4ExpModelAdapter::map_weights(const ModelPackage& package, const MoeModelDescriptor& descriptor) const
 {
-    if (descriptor.model_type != "qwen4_exp")
+    if (!is_qwen4_model_type(descriptor.model_type))
         return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp model_type: " + descriptor.model_type};
     auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
     if (!opened)
@@ -567,7 +651,7 @@ Result<WeightMapping> Qwen4ExpModelAdapter::map_weights(const ModelPackage& pack
         if (!status)
             return status.error();
         const MoeDescriptor& moe = descriptor.layers[layer_id].moe;
-        const std::string artifact_experts = mxfp4_expert_prefix(layer_id);
+        const std::string artifact_experts = mxfp4_expert_prefix(descriptor.model_type, layer_id);
         if (moe.layout == ExpertLayout::GateUpDown)
         {
             const std::pair<const char*, const char*> projections[] = {
@@ -734,6 +818,115 @@ Result<WeightMapping> Qwen4ExpModelAdapter::map_weights(const ModelPackage& pack
                                 ple_source + "ple_embedding.ngram_embedding.shard_" + std::to_string(shard) + ".weight");
             if (!status)
                 return status.error();
+        }
+    }
+    if (descriptor.speculative_kind == SpeculativeModelKind::Mtp
+        && descriptor.speculative_layer_count == 1)
+    {
+        const std::pair<const char*, const char*> mtp_common[] = {
+            {"speculative.mtp.embedding_norm.weight", "mtp.pre_fc_norm_embedding.weight"},
+            {"speculative.mtp.hidden_norm.weight", "mtp.pre_fc_norm_hidden.weight"},
+            {"speculative.mtp.fc_embedding.weight", "mtp.fc_embedding.weight"},
+            {"speculative.mtp.fc_hidden.weight", "mtp.fc_hidden.weight"},
+        };
+        for (const auto& item : mtp_common)
+        {
+            status = add_tensor(mapping, archive, item.first, item.second);
+            if (!status)
+                return status.error();
+        }
+        status = add_gated_residual(mapping, archive, "mtp.hyper_connection_mixer.", "speculative.gated_residual.head.", false);
+        if (!status)
+            return status.error();
+        const std::string mtp_source = "mtp.layers.0.";
+        const std::string mtp_target = speculative_layer_prefix(0);
+        status = add_gated_residual(mapping, archive, mtp_source + "attn_hyper_connection.", mtp_target + "gated_residual.attention.", true);
+        if (!status)
+            return status.error();
+        status = add_gated_residual(mapping, archive, mtp_source + "mlp_hyper_connection.", mtp_target + "gated_residual.ffn.", true);
+        if (!status)
+            return status.error();
+        status = add_tensor(mapping, archive, mtp_target + "router.weight", mtp_source + "mlp.gate.weight");
+        if (!status)
+            return status.error();
+        status = add_qwen_shared_expert(mapping, archive, mtp_source, mtp_target);
+        if (!status)
+            return status.error();
+        const AttentionDescriptor* full_attention = nullptr;
+        for (const LayerDescriptor& candidate : descriptor.layers)
+        {
+            if (candidate.attention.kind == AttentionKind::Standard
+                && has_flag(candidate.attention.flags, AttentionDescriptorQsa))
+            {
+                full_attention = &candidate.attention;
+            }
+        }
+        if (!full_attention)
+            return Error{ErrorCode::InvalidModel, "Qwen4 Exp MTP requires a full QSA attention template"};
+        status = add_qwen_attention(mapping, archive, mtp_source, mtp_target,
+                                    full_attention->head_count, full_attention->head_dimension,
+                                    descriptor.hidden_size, "Qwen4 Exp MTP");
+        if (!status)
+            return status.error();
+        const std::pair<const char*, const char*> mtp_qsa_tensors[] = {
+            {"attention.qsa.query_key.weight", "self_attn.indexer.index_qk_proj.weight"},
+            {"attention.qsa.query_norm.weight", "self_attn.indexer.q_layernorm.weight"},
+            {"attention.qsa.key_norm.weight", "self_attn.indexer.k_layernorm.weight"},
+        };
+        for (const auto& item : mtp_qsa_tensors)
+        {
+            status = add_tensor(mapping, archive, mtp_target + item.first, mtp_source + item.second);
+            if (!status)
+                return status.error();
+        }
+        const MoeDescriptor& mtp_moe = descriptor.layers.back().moe;
+        const std::string artifact_mtp_experts = mxfp4_mtp_expert_prefix(descriptor.model_type, 0);
+        if (mtp_moe.expert_weight_dtype == DType::MxFp4
+            && descriptor.model_type == "qwen4_moe")
+        {
+            for (uint32_t expert_id = 0; expert_id < mtp_moe.expert_count; ++expert_id)
+            {
+                const std::string expert = speculative_expert_prefix(0, expert_id);
+                status = add_mxfp4_expert(mapping,
+                                          archive,
+                                          expert + "gate_up.weight",
+                                          artifact_mtp_experts + "gate_up.blocks",
+                                          artifact_mtp_experts + "gate_up.scales",
+                                          expert_id,
+                                          mtp_moe.intermediate_size * 2,
+                                          descriptor.hidden_size,
+                                          expert_load_flags);
+                if (!status)
+                    return status.error();
+                status = add_mxfp4_expert(mapping,
+                                          archive,
+                                          expert + "down.weight",
+                                          artifact_mtp_experts + "down.blocks",
+                                          artifact_mtp_experts + "down.scales",
+                                          expert_id,
+                                          descriptor.hidden_size,
+                                          mtp_moe.intermediate_size,
+                                          expert_load_flags);
+                if (!status)
+                    return status.error();
+            }
+        }
+        else if (mtp_moe.expert_weight_dtype == DType::BFloat16)
+        {
+            status = add_bfloat16_expert_bank(mapping, archive, mtp_target, "gate_up.weight",
+                                              mtp_source + "mlp.experts.gate_up_proj", mtp_moe.expert_count,
+                                              {mtp_moe.intermediate_size * 2, descriptor.hidden_size});
+            if (!status)
+                return status.error();
+            status = add_bfloat16_expert_bank(mapping, archive, mtp_target, "down.weight",
+                                              mtp_source + "mlp.experts.down_proj", mtp_moe.expert_count,
+                                              {descriptor.hidden_size, mtp_moe.intermediate_size});
+            if (!status)
+                return status.error();
+        }
+        else
+        {
+            return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp MTP Expert weight encoding"};
         }
     }
     return mapping;

@@ -676,14 +676,22 @@ struct WorkerMultimodalPrompt
     std::vector<WorkerMediaIdentity> media;
 };
 
+// Converts a UTF-8 protocol path to a filesystem path. Protocol strings are
+// UTF-8 while native file APIs use the active Windows code page.
+static std::filesystem::path native_path(std::string_view utf8)
+{
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
+
 // Stable per-file identity used by the encode cache and the prefix guard.
 static std::string file_media_key(const std::string& path)
 {
     std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
+    const std::filesystem::path native = native_path(path);
+    const auto size = std::filesystem::file_size(native, error);
     if (error)
         return {};
-    const auto time = std::filesystem::last_write_time(path, error);
+    const auto time = std::filesystem::last_write_time(native, error);
     if (error)
         return {};
     return path + "|" + std::to_string(static_cast<uint64_t>(size))
@@ -692,7 +700,7 @@ static std::string file_media_key(const std::string& path)
 
 static std::vector<uint8_t> read_bytes_file(const std::string& path, const char* kind)
 {
-    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    std::ifstream stream(native_path(path), std::ios::binary | std::ios::ate);
     if (!stream)
         throw std::invalid_argument(std::string("cannot open the ") + kind + " file");
     const std::streamoff size = stream.tellg();
@@ -942,9 +950,23 @@ private:
         emit(result.finish());
     }
 
+    // Encodes one chat request; reasoning controls apply to Qwen4 tokenizers and
+    // are ignored by other families.
+    [[nodiscard]] std::vector<int32_t> encode_messages(std::string_view request,
+                                                       std::string_view messages_json,
+                                                       WorkerMultimodalPrompt* multimodal) const
+    {
+        const std::string reasoning_effort = json_string(request, "reasoning_effort").value_or("");
+        const bool enable_thinking = request_bool(request, "enable_thinking", reasoning_effort != "off");
+        return encode_worker_messages(messages_json, enable_thinking, multimodal, reasoning_effort,
+                                      request_bool(request, "preserve_thinking", true));
+    }
+
     [[nodiscard]] std::vector<int32_t> encode_worker_messages(std::string_view messages_json,
                                                               bool enable_thinking,
-                                                              WorkerMultimodalPrompt* multimodal) const
+                                                              WorkerMultimodalPrompt* multimodal,
+                                                              std::string_view reasoning_effort = {},
+                                                              bool preserve_thinking = true) const
     {
         if (!native_text_supported)
             throw std::invalid_argument("native message input is not supported for this model");
@@ -1196,10 +1218,10 @@ private:
                     if (mm.aud_tok < 0)
                         throw std::invalid_argument("model audio token ID is not configured");
 
-                    const std::string start_text = pick_special_token(mm.aud_start, {"<|audio>"});
-                    const std::string end_text = pick_special_token(mm.aud_end, {"<audio|>"});
+                    const std::string start_text = pick_special_token(mm.aud_start, {"<|audio_start|>", "<|audio>"});
+                    const std::string end_text = pick_special_token(mm.aud_end, {"<|audio_end|>", "<audio|>"});
                     const std::string pad_text = (start_text.empty() || end_text.empty())
-                                                     ? pick_special_token(mm.aud_tok, {"<|audio|>"})
+                                                     ? pick_special_token(mm.aud_tok, {"<|audio_pad|>", "<|audio|>"})
                                                      : std::string();
                     if ((start_text.empty() || end_text.empty()) && pad_text.empty())
                         throw std::invalid_argument("cannot resolve audio delimiter token text");
@@ -1239,7 +1261,10 @@ private:
         }
         normalized.push_back(']');
 
-        auto encoded = model->encode(any_structured ? std::string_view(normalized) : messages_json, enable_thinking);
+        auto encoded = model->encode(any_structured ? std::string_view(normalized) : messages_json,
+                                     enable_thinking,
+                                     reasoning_effort,
+                                     preserve_thinking);
         if (!encoded)
         {
             if (encoded.error().code == ErrorCode::InvalidArgument)
@@ -1787,7 +1812,7 @@ private:
         if (messages)
         {
             WorkerMultimodalPrompt compact_mm;
-            replay_tokens = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true), &compact_mm);
+            replay_tokens = encode_messages(request, *messages, &compact_mm);
             if (compact_mm.active)
                 throw std::invalid_argument("compact supports text-only message replay");
             if (replay_tokens.empty())
@@ -1847,7 +1872,7 @@ private:
         const auto messages = find_manifest_member(request, "messages");
         std::vector<int32_t> prompt_tokens;
         if (messages)
-            prompt_tokens = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true), nullptr);
+            prompt_tokens = encode_messages(request, *messages, nullptr);
         const SessionMetrics metrics = worker_session.session->metrics();
         JsonObject result = event_json("stats", {});
         result.add_string("session_id", *session_id);
@@ -2041,7 +2066,7 @@ private:
         WorkerMultimodalPrompt multimodal;
         if (messages)
         {
-            full_prompt = encode_worker_messages(*messages, request_bool(request, "enable_thinking", true), &multimodal);
+            full_prompt = encode_messages(request, *messages, &multimodal);
             if (full_prompt.empty())
                 throw std::invalid_argument("chat template did not produce prompt tokens");
             if (multimodal.active)
@@ -2116,7 +2141,7 @@ private:
             return;
         }
         const std::vector<uint8_t>& bmp = decoded.value();
-        std::ofstream out(*out_path, std::ios::binary | std::ios::trunc);
+        std::ofstream out(native_path(*out_path), std::ios::binary | std::ios::trunc);
         if (!out)
             throw std::runtime_error("cannot open decode_image output file: " + *out_path);
         out.write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));

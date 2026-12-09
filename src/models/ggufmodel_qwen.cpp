@@ -73,10 +73,12 @@ static Result<QwenGgufConfig> qwen_gguf_config(const GgufArchive& archive)
         return Error{ErrorCode::InvalidModel, "GGUF architecture is missing"};
     QwenGgufConfig config;
     config.architecture = *architecture->string();
-    if (config.architecture != "qwen35" && config.architecture != "qwen35moe" && config.architecture != "qwen4exp")
+    if (config.architecture != "qwen35" && config.architecture != "qwen35moe"
+        && config.architecture != "qwen4exp" && config.architecture != "qwen4moe")
         return Error{ErrorCode::UnsupportedModel, "unsupported Qwen GGUF architecture: " + config.architecture};
     config.model_type = config.architecture == "qwen35"      ? "qwen3_5"
                         : config.architecture == "qwen35moe" ? "qwen3_5_moe"
+                        : config.architecture == "qwen4moe"  ? "qwen4_moe"
                                                              : "qwen4_exp";
     const std::string prefix = config.architecture + ".";
     if (const auto* type = archive.find_metadata(prefix + "rope.scaling.type"))
@@ -258,7 +260,7 @@ Result<std::string> gguf_qwen_manifest(const GgufArchive& archive)
         layers += recurrent ? "\"linear_attention\"" : "\"full_attention\"";
     }
     text.add_raw("layer_types", layers + ']');
-    if (config.architecture == "qwen4exp")
+    if (config.architecture == "qwen4exp" || config.architecture == "qwen4moe")
     {
         const std::pair<const char*, const char*> extra_fields[] = {
             {"hyper_connection.count", "hc_count"},
@@ -413,7 +415,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
     if (!parsed)
         return parsed.error();
     const QwenGgufConfig& config = parsed.value();
-    const bool extended = config.architecture == "qwen4exp";
+    const bool extended = config.architecture == "qwen4exp" || config.architecture == "qwen4moe";
     std::unordered_map<std::string, SafetensorInfo> result;
     std::unordered_set<std::string> consumed;
     const auto add = [&](const std::string& name, SafetensorInfo info) -> Result<void> {
@@ -572,7 +574,10 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
     }
     if (extended)
     {
-        auto ple_layers = qwen_gguf_integers(archive, "qwen4exp.ple.layers");
+        const std::string ple_prefix = archive.find_metadata(config.architecture + ".ple.layers")
+                                           ? (config.architecture + ".ple.")
+                                           : std::string("qwen4exp.ple.");
+        auto ple_layers = qwen_gguf_integers(archive, ple_prefix + "layers");
         const auto* table = archive.find("per_layer_token_embd.weight");
         if (!ple_layers || ple_layers.value().size() != 1 || ple_layers.value()[0] < 0
             || ple_layers.value()[0] >= config.layers || !table || table->shape.size() != 2)
@@ -582,7 +587,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
                                              std::pair{"head_offsets", "ngram_heads_offsets"},
                                              std::pair{"head_vocab_sizes", "ngram_heads_vocab_sizes"}})
         {
-            auto values = qwen_gguf_integers(archive, std::string("qwen4exp.ple.") + source);
+            auto values = qwen_gguf_integers(archive, ple_prefix + source);
             if (!values)
                 return values.error();
             auto transform = std::make_shared<GgufTensorTransform>();

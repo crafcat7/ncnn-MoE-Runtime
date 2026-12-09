@@ -40,7 +40,11 @@ public:
     // Invalid UTF-8 is rejected; callers handle console or locale conversion.
     // Tokenizer assets are loaded once with the model. An empty stop list
     // means native text handling is unavailable; token-ID execution still works.
-    [[nodiscard]] Result<std::vector<int32_t>> encode(std::string_view messages, bool enable_thinking = true) const;
+    // reasoning_effort applies to Qwen4-family chat encodings only.
+    [[nodiscard]] Result<std::vector<int32_t>> encode(std::string_view messages,
+                                                      bool enable_thinking = true,
+                                                      std::string_view reasoning_effort = {},
+                                                      bool preserve_thinking = true) const;
     // Encode plain text with the model tokenizer, without chat framing.
     [[nodiscard]] Result<std::vector<int32_t>> encode_text(std::string_view text) const;
     // Each text stream owns its pending UTF-8 bytes. Pass -1 and final=true

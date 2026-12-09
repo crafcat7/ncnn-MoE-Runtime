@@ -24,7 +24,10 @@ def _require_pillow() -> tuple[Any, Any, Any]:
 
 def _unique_path(out_dir: Path, stem: str, suffix: str) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in stem) or "media"
+    # Keep staged names ASCII so native worker file APIs never depend on the
+    # host code page; non-ASCII source names still work through Pillow.
+    safe = "".join(ch if ch.isascii() and (ch.isalnum() or ch in "-_") else "_" for ch in stem)
+    safe = safe.strip("_")[:48] or "media"
     return out_dir / f"{safe}_{time.time_ns()}{suffix}"
 
 

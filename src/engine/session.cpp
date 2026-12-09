@@ -820,8 +820,11 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
 
                 if (logits.size() < draft_count)
                     logits.resize(draft_count);
+                const uint32_t mtp_hidden_columns = compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual
+                                                        ? compiled.descriptor.hidden_size * compiled.descriptor.hyper_connection_multiplier
+                                                        : compiled.descriptor.hidden_size;
                 ActivationBuffer hidden(verify_input_ids.size(),
-                                        compiled.descriptor.hidden_size);
+                                        mtp_hidden_columns);
                 for (size_t index = 0;
                      index < verify_input_ids.size();
                      ++index)
@@ -838,14 +841,15 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
                         return executed.error();
                     if (state->logits.rows() != 1
                         || state->logits.columns() != compiled.descriptor.vocabulary_size
-                        || state->speculative_main_hidden.rows() != 1)
+                        || state->speculative_main_hidden.rows() != 1
+                        || state->speculative_main_hidden.columns() != mtp_hidden_columns)
                     {
                         return Error{
                             ErrorCode::InternalError,
                             "sequential MTP verification produced invalid rows"};
                     }
                     std::copy_n(state->speculative_main_hidden.row(0),
-                                compiled.descriptor.hidden_size,
+                                mtp_hidden_columns,
                                 hidden.row(index));
                     // Keep the last row in the Session and retain earlier rows without copying.
                     if (index < draft_count)

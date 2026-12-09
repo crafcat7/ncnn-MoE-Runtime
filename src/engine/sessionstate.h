@@ -219,6 +219,11 @@ public:
     ActivationBuffer lm_head_input;
     ActivationBuffer speculative_main_hidden;
     ActivationBuffer mtp_pending_target_hidden;
+    // Reused MTP draft scratch so speculative steps do not allocate per token.
+    ActivationBuffer mtp_draft_input;
+    ActivationBuffer mtp_prev_hidden;
+    ActivationBuffer mtp_aligned_hidden;
+    std::vector<int32_t> mtp_aligned_ids;
     std::vector<int32_t> speculative_input_ids;
     std::vector<int32_t> speculative_direct_alignment_ids;
     uint64_t speculative_main_hidden_position = 0;

@@ -26,7 +26,10 @@ public:
     bool load(const std::string& model_directory, size_t vocabulary_size = 0);
 
     std::vector<int32_t> encode(std::string_view text) const;
-    std::vector<int32_t> encode_chat(std::string_view messages_json, bool enable_thinking) const;
+    std::vector<int32_t> encode_chat(std::string_view messages_json,
+                                     bool enable_thinking,
+                                     std::string_view reasoning_effort = {},
+                                     bool preserve_thinking = true) const;
     std::string decode(int32_t id, std::string& pending, bool final = false) const;
     const std::vector<int32_t>& stop_tokens() const noexcept
     {
@@ -51,7 +54,8 @@ private:
     enum : uint8_t
     {
         Present = 1,
-        Special = 2
+        Special = 2,
+        Visible = 4
     };
 
     struct Entry
@@ -75,6 +79,10 @@ private:
         bool terminal = false;
     };
 
+    // Appends one added-token spelling to the matcher trie. Returns false when
+    // the node budget is exceeded or the spelling already maps to another id.
+    static bool add_added_token(std::vector<AddedTokenNode>& trie, std::string_view content, uint32_t id);
+
     enum class Family : uint8_t
     {
         None,
@@ -83,13 +91,15 @@ private:
         Qwen3,
         Qwen36,
         Qwen38,
+        Qwen4,
         Phi,
         Gemma4,
         Ling,
         NemotronH
     };
 
-    bool load_impl(const std::string& model_directory, size_t vocabulary_size);
+    bool load_impl(const std::string& model_directory, const std::string& asset_directory, size_t vocabulary_size);
+    bool load_qwen4(const std::string& model_directory, size_t vocabulary_size);
     bool load_phi(std::string_view tokenizer, std::string_view config, std::string_view model_config,
                   size_t vocabulary_size);
     bool load_gemma4(std::string_view tokenizer, std::string_view config, std::string_view model_config,
@@ -114,6 +124,7 @@ private:
     std::unordered_map<uint32_t, uint32_t> char_ids;
     Family family = Family::None;
     bool ignore_merges = false;
+    bool tiktoken_bpe = false;
     bool merge_leading_system_messages = false;
     bool plain = false;
     // Gemma4 12B/26B/31B open the model turn with an empty thought channel when

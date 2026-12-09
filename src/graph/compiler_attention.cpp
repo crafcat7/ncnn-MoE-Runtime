@@ -123,6 +123,7 @@ Result<void> compile_ple_plan(CompiledModel& compiled,
             return Error{ErrorCode::InvalidModel, "PLE embedding row count overflows"};
         embedding_rows += tensor.shape[0];
         plan.embedding_shards.push_back(handle);
+        plan.shard_ends.push_back(embedding_rows);
     }
     if (embedding_rows != descriptor.embedding_row_count)
         return Error{ErrorCode::InvalidModel, "PLE embedding shard rows do not match the model configuration"};

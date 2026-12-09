@@ -158,7 +158,9 @@ static Result<NemotronHConfig> parse_config(const std::string& json)
         // config writers spell Infinity as a bare token, a quoted string, or a
         // wrapper object.
         {
-            const std::optional<std::string_view> limit = find_manifest_member(json, "time_step_limit");
+            // Pass a view so the result cannot outlive an owning overload's
+            // temporary string.
+            const std::optional<std::string_view> limit = find_manifest_member(std::string_view(json), "time_step_limit");
             if (limit && !limit->empty() && limit->front() == '[')
             {
                 const std::string_view text = *limit;

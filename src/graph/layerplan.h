@@ -274,6 +274,8 @@ struct PleBlockPlan
     TensorHandle head_vocabulary_sizes = invalid_tensor_handle;
     TensorHandle head_offsets = invalid_tensor_handle;
     std::vector<TensorHandle> embedding_shards;
+    // Cumulative shard row counts; computed once by the compiler for row lookup.
+    std::vector<uint64_t> shard_ends;
     uint32_t embedding_dimension = 0;
     uint32_t convolution_kernel_size = 0;
     uint32_t ngram_size = 0;

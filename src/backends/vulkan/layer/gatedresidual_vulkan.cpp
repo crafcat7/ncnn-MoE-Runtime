@@ -28,10 +28,11 @@ std::shared_ptr<ncnn::Pipeline> residual_pipeline(const std::shared_ptr<VulkanCo
 void residual_record(const ncnn::Pipeline* pipeline, uint32_t mode, uint32_t hidden, uint32_t copies,
                      uint32_t rows, uint32_t columns, float epsilon, float offset,
                      std::initializer_list<ncnn::VkMat> values, ncnn::VkCompute& cmd,
-                     uint32_t kernel, uint32_t ngram, uint32_t length, uint32_t slot)
+                     uint32_t kernel, uint32_t ngram, uint32_t length, uint32_t slot,
+                     uint32_t input_columns, uint32_t input_offset)
 {
     static thread_local std::vector<ncnn::VkMat> bindings(6);
-    static thread_local std::vector<ncnn::vk_constant_type> constants(11);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(13);
     try
     {
         bindings.assign(values.begin(), values.end());
@@ -46,10 +47,12 @@ void residual_record(const ncnn::Pipeline* pipeline, uint32_t mode, uint32_t hid
         constants[8].u32 = slot;
         constants[9].f = epsilon;
         constants[10].f = offset;
+        constants[11].u32 = input_columns;
+        constants[12].u32 = input_offset;
 
         ncnn::VkMat dispatch;
         dispatch.w = static_cast<int>((mode == 0 || mode == 5) ? copies * 128 : columns);
-        dispatch.h = static_cast<int>(mode == 6 ? 1 : rows);
+        dispatch.h = static_cast<int>((mode == 6 && rows == 1) ? 1 : (mode == 8 && length != 0 ? std::min(rows, length) : rows));
         dispatch.c = 1;
         cmd.record_pipeline(pipeline, bindings, constants, dispatch);
     }
@@ -83,6 +86,7 @@ class GatedResidual_vulkan::Implementation
 public:
     std::shared_ptr<VulkanContext> context;
     ncnn::Option opt;
+    std::shared_ptr<QnkLinear_vulkan> fused_down_inject;
     std::shared_ptr<QnkLinear_vulkan> down;
     std::shared_ptr<QnkLinear_vulkan> up;
     std::shared_ptr<QnkLinear_vulkan> inject;
@@ -90,6 +94,7 @@ public:
     ncnn::VkMat norm;
     uint32_t hidden = 0;
     uint32_t copies = 0;
+    uint32_t down_columns = 0;
     float epsilon = 0.0f;
     float offset = 0.0f;
 };
@@ -117,20 +122,33 @@ std::shared_ptr<GatedResidual_vulkan> GatedResidual_vulkan::create(const WeightS
 {
     auto result = std::shared_ptr<GatedResidual_vulkan>(new GatedResidual_vulkan);
     auto& impl = *result->d;
-    impl.down = QnkLinear_vulkan::create(weights.at(plan.mix_down_weight), nullptr, device, runtime, flags);
-    impl.up = QnkLinear_vulkan::create(weights.at(plan.mix_up_weight), nullptr, device, runtime, flags);
-    if (!impl.down || !impl.up)
-        return {};
-
+    const TensorData& down_weight = weights.at(plan.mix_down_weight);
+    impl.down_columns = down_weight.shape.empty() ? 0 : down_weight.shape[0];
     if (plan.inject_weight != invalid_tensor_handle)
     {
-        impl.inject = QnkLinear_vulkan::create(weights.at(plan.inject_weight), nullptr, device, runtime, flags);
-        if (!impl.inject)
-            return {};
+        const TensorData* matrices[] = {&down_weight, &weights.at(plan.inject_weight)};
+        const TensorData* biases[] = {nullptr, nullptr};
+        impl.fused_down_inject = QnkLinear_vulkan::create_fused(matrices, biases, device, runtime, flags);
     }
+    if (!impl.fused_down_inject)
+    {
+        impl.down = QnkLinear_vulkan::create(down_weight, nullptr, device, runtime, flags);
+        if (!impl.down)
+            return {};
+        if (plan.inject_weight != invalid_tensor_handle)
+        {
+            impl.inject = QnkLinear_vulkan::create(weights.at(plan.inject_weight), nullptr, device, runtime, flags);
+            if (!impl.inject)
+                return {};
+        }
+    }
+    impl.up = QnkLinear_vulkan::create(weights.at(plan.mix_up_weight), nullptr, device, runtime, flags);
+    if (!impl.up)
+        return {};
 
-    impl.context = impl.down->context();
-    impl.opt = impl.down->option();
+    const auto& primary = impl.fused_down_inject ? impl.fused_down_inject : impl.down;
+    impl.context = primary->context();
+    impl.opt = primary->option();
     impl.hidden = descriptor.hidden_size;
     impl.copies = descriptor.hyper_connection_multiplier;
     impl.epsilon = descriptor.norm_epsilon;
@@ -173,25 +191,41 @@ bool GatedResidual_vulkan::record_pre(const ncnn::VkMat& input, ncnn::VkMat& red
     residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, input.w,
                     impl.epsilon, impl.offset, {input, impl.norm, input, input, input, normalized}, cmd);
 
-    if (!impl.down->record_forward(normalized, projected, cmd)
-        || !residual_allocate(activated, projected.w, input.h, impl.context))
-        return false;
-    residual_record(impl.pipeline.get(), 1, impl.hidden, impl.copies, input.h, projected.w,
-                    0, 0, {projected, projected, projected, projected, projected, activated}, cmd);
+    if (impl.fused_down_inject)
+    {
+        if (!impl.fused_down_inject->record_forward(normalized, projected, cmd)
+            || !residual_allocate(activated, impl.down_columns, input.h, impl.context)
+            || !residual_allocate(injection, impl.copies, input.h, impl.context))
+            return false;
+        const uint32_t fused_columns = static_cast<uint32_t>(projected.w);
+        residual_record(impl.pipeline.get(), 1, impl.hidden, impl.copies, input.h, impl.down_columns,
+                        0, 0, {projected, projected, projected, projected, projected, activated}, cmd,
+                        0, 0, 0, 0, fused_columns, 0);
+        residual_record(impl.pipeline.get(), 2, impl.hidden, impl.copies, input.h, impl.copies,
+                        0, 0, {projected, projected, projected, projected, projected, injection}, cmd,
+                        0, 0, 0, 0, fused_columns, impl.down_columns);
+    }
+    else
+    {
+        if (!impl.down->record_forward(normalized, projected, cmd)
+            || !residual_allocate(activated, projected.w, input.h, impl.context))
+            return false;
+        residual_record(impl.pipeline.get(), 1, impl.hidden, impl.copies, input.h, projected.w,
+                        0, 0, {projected, projected, projected, projected, projected, activated}, cmd);
+        if (impl.inject)
+        {
+            if (!impl.inject->record_forward(normalized, raw_inject, cmd)
+                || !residual_allocate(injection, impl.copies, input.h, impl.context))
+                return false;
+            residual_record(impl.pipeline.get(), 2, impl.hidden, impl.copies, input.h, impl.copies,
+                            0, 0, {raw_inject, raw_inject, raw_inject, raw_inject, raw_inject, injection}, cmd);
+        }
+    }
 
     if (!impl.up->record_forward(activated, mixed, cmd))
         return false;
     residual_record(impl.pipeline.get(), 3, impl.hidden, impl.copies, input.h, impl.hidden,
                     0, 0, {normalized, mixed, mixed, mixed, mixed, reduced}, cmd);
-
-    if (impl.inject)
-    {
-        if (!impl.inject->record_forward(normalized, raw_inject, cmd)
-            || !residual_allocate(injection, impl.copies, input.h, impl.context))
-            return false;
-        residual_record(impl.pipeline.get(), 2, impl.hidden, impl.copies, input.h, impl.copies,
-                        0, 0, {raw_inject, raw_inject, raw_inject, raw_inject, raw_inject, injection}, cmd);
-    }
 
     for (const auto& val : {normalized, projected, activated, mixed, raw_inject})
     {

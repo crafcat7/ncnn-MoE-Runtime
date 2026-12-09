@@ -30,6 +30,7 @@ MODEL_NAMES = {
     "deepseek_v4": "deepseek-v4", "deepseek-v4": "deepseek-v4",
     "deepseek_v4_flash": "deepseek-v4", "deepseek4": "deepseek-v4",
     "qwen4_exp": "qwen3.8", "qwen4_exp_text": "qwen3.8", "qwen4exp": "qwen3.8",
+    "qwen4_moe": "qwen4", "qwen4_moe_text": "qwen4", "qwen4moe": "qwen4", "qwen4": "qwen4",
     "qwen3": "qwen3",
     "qwen3_5_moe": "qwen3.6", "qwen3_6": "qwen3.6", "qwen3.6": "qwen3.6",
     "qwen3_5": "qwen3.6", "qwen35": "qwen3.6", "qwen35moe": "qwen3.6",
@@ -45,6 +46,13 @@ RUNTIME_SETTINGS = (
     "expert_memory",
     "io_threads",
 )
+
+
+def _set_optional(payload: dict[str, Any], values: tuple[tuple[str, Any], ...]) -> None:
+    """Copy non-empty optional request fields into the payload."""
+    for key, value in values:
+        if value not in (None, [], ""):
+            payload[key] = value
 
 
 class AdapterError(RuntimeError):
@@ -198,7 +206,8 @@ def _split_thinking(text: str, thinking: bool) -> Completion:
 class ModelProfile:
     """Lightweight model descriptor and channel formatter; tokenization stays in C++."""
 
-    def __init__(self, model: Path, *, thinking: bool = True, ready: dict[str, Any] | None = None) -> None:
+    def __init__(self, model: Path, *, thinking: bool = True, reasoning_effort: str | None = None,
+                 preserve_thinking: bool = True, ready: dict[str, Any] | None = None) -> None:
         self.model = Path(model).resolve()
         self._asset_root = model_asset_root(self.model)
         self._config_path = self._asset_root / "config.json"
@@ -221,7 +230,9 @@ class ModelProfile:
             raise AdapterError(f"unsupported model_type: {self.model_type or '<missing>'}")
         self.name = name
         plain = self.name == "qwen3" and self.model_info.get("plain_chat") is True
-        self.thinking = bool(thinking) and self.name != "phimoe" and not plain
+        self.thinking = bool(thinking) and reasoning_effort != "off" and self.name != "phimoe" and not plain
+        self.reasoning_effort = reasoning_effort if self.name == "qwen4" else None
+        self.preserve_thinking = bool(preserve_thinking)
         self.vision = VisionMeta.from_ready(self.ready)
         self.multimodal = MultimodalMeta.from_ready(self.ready)
 
@@ -448,7 +459,8 @@ class WorkerClient:
 
     def generate(
         self, session_id: str, *, messages: list[dict[str, Any]], assistant_prefix: str | None = None,
-        enable_thinking: bool | None = None, context_tokens: int | None = None, request_id: str = "generate",
+        enable_thinking: bool | None = None, reasoning_effort: str | None = None,
+        preserve_thinking: bool | None = None, context_tokens: int | None = None, request_id: str = "generate",
         max_new_tokens: int = 0, temperature: float = 0.0, top_k: int = 0, top_p: float = 1.0,
         min_p: float = 0.0, extra_stop_tokens: list[int | str] | None = None,
         metrics_interval_ms: int = 0, on_event: EventCallback | None = None,
@@ -458,12 +470,11 @@ class WorkerClient:
             "max_new_tokens": max_new_tokens, "temperature": temperature, "top_k": top_k,
             "top_p": top_p, "min_p": min_p, "metrics_interval_ms": metrics_interval_ms,
         }
-        for key, value in (
+        _set_optional(payload, (
             ("assistant_prefix", assistant_prefix), ("enable_thinking", enable_thinking),
+            ("reasoning_effort", reasoning_effort), ("preserve_thinking", preserve_thinking),
             ("context_tokens", context_tokens), ("extra_stop_tokens", extra_stop_tokens),
-        ):
-            if value not in (None, [], ""):
-                payload[key] = value
+        ))
 
         self._send(payload)
         tokens: list[int] = []
@@ -507,11 +518,11 @@ class WorkerClient:
         return self.request({"op": "reset", "session_id": session_id}, expected="reset")
 
     def compact(self, session_id: str, *, messages: list[dict[str, Any]],
-                enable_thinking: bool | None = None, context_tokens: int | None = None) -> dict[str, Any]:
+                enable_thinking: bool | None = None, reasoning_effort: str | None = None,
+                preserve_thinking: bool | None = None, context_tokens: int | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"op": "compact", "session_id": session_id, "messages": messages}
-        for key, value in (("enable_thinking", enable_thinking), ("context_tokens", context_tokens)):
-            if value is not None:
-                payload[key] = value
+        _set_optional(payload, (("enable_thinking", enable_thinking), ("reasoning_effort", reasoning_effort),
+                                ("preserve_thinking", preserve_thinking), ("context_tokens", context_tokens)))
         return self.request(payload, expected="compacted")
 
     def decode_image(self, codes: list[int] | tuple[int, ...], height: int, width: int,
@@ -526,12 +537,13 @@ class WorkerClient:
         return self.request(payload, expected="decoded_image")
 
     def stats(self, session_id: str, *, messages: list[dict[str, Any]] | None = None,
-              enable_thinking: bool | None = None) -> dict[str, Any]:
+              enable_thinking: bool | None = None, reasoning_effort: str | None = None,
+              preserve_thinking: bool | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"op": "stats", "session_id": session_id}
         if messages is not None:
             payload["messages"] = messages
-            if enable_thinking is not None:
-                payload["enable_thinking"] = enable_thinking
+            _set_optional(payload, (("enable_thinking", enable_thinking), ("reasoning_effort", reasoning_effort),
+                                    ("preserve_thinking", preserve_thinking)))
         return self.request(payload, expected="stats")
 
     def close(self) -> None:

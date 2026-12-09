@@ -33,10 +33,10 @@ from tools.safetensors_header import DTYPES, scan_safetensors
 
 
 AWQ_REVERSE_ORDER = np.asarray([0, 4, 1, 5, 2, 6, 3, 7])
-ASSETS = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json",
+ASSETS = ("tokenizer.json", "tiktoken.model", "tokenizer_config.json", "tokenizer.model", "vocab.json",
           "merges.txt", "special_tokens_map.json", "added_tokens.json",
           "generation_config.json", "chat_template.jinja", "preprocessor_config.json")
-QWEN_TYPES = {"qwen3_5", "qwen3_5_moe", "qwen4_exp"}
+QWEN_TYPES = {"qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe"}
 MODEL_TYPES = QWEN_TYPES | {"qwen3", "gpt_oss", "deepseek_v4"}
 
 
@@ -323,7 +323,7 @@ def gguf_tensor_name(name: str, wrapped: bool, family: str = "qwen3_5") -> str:
         raise ValueError(f"unsupported DeepSeek GGUF tensor: {name}")
     global_names = {"token_embd.weight": prefix + "embed_tokens.weight",
                     "output_norm.weight": prefix + "norm.weight", "output.weight": "lm_head.weight"}
-    if family == "qwen4_exp":
+    if family in {"qwen4_exp", "qwen4_moe"}:
         for role, source in (("norm", "hc_norm"), ("down", "input_mix_weight_down"), ("up", "input_mix_weight_up")):
             global_names[f"output_hc_{role}.weight"] = prefix + "hyper_connection_mixer." + source + ".weight"
     if name in global_names:
@@ -354,7 +354,7 @@ def gguf_tensor_name(name: str, wrapped: bool, family: str = "qwen3_5") -> str:
                         "ffn_gate_inp.weight": "mlp.router.weight"})
         for role in ("q", "k", "v", "output"):
             mapping[f"attn_{role}.bias"] = "self_attn." + ("o" if role == "output" else role) + "_proj.bias"
-    if family == "qwen4_exp":
+    if family in {"qwen4_exp", "qwen4_moe"}:
         for gg_role, hf_role in (("attn", "attn"), ("ffn", "mlp")):
             for role, source in (("norm", "hc_norm"), ("down", "input_mix_weight_down"),
                                  ("up", "input_mix_weight_up"), ("inject", "block_inject_weight")):
@@ -467,7 +467,7 @@ def validate_gguf_metadata(reader: Any, architecture: str, config: dict[str, Any
     }
     if architecture == "qwen35" or architecture == "qwen3":
         expected["feed_forward_length"] = text.get("intermediate_size")
-    elif architecture in {"qwen35moe", "qwen4exp"}:
+    elif architecture in {"qwen35moe", "qwen4exp", "qwen4moe"}:
         expected.update({"expert_feed_forward_length": text.get("moe_intermediate_size"),
                          "expert_shared_feed_forward_length": text.get("shared_expert_intermediate_size"),
                          "expert_count": text.get("num_experts"), "expert_used_count": text.get("num_experts_per_tok")})
@@ -480,7 +480,7 @@ def validate_gguf_metadata(reader: Any, architecture: str, config: dict[str, Any
                          "expert_count": text.get("n_routed_experts"), "expert_used_count": text.get("num_experts_per_tok"),
                          "attention.q_lora_rank": text.get("q_lora_rank"), "attention.output_group_count": text.get("o_groups"),
                          "attention.output_lora_rank": text.get("o_lora_rank"), "hyper_connection.count": text.get("hc_mult")})
-    if architecture == "qwen4exp":
+    if architecture in {"qwen4exp", "qwen4moe"}:
         expected.update({"hyper_connection.count": text.get("hc_count"), "hyper_connection.low_rank": text.get("hc_lowrank"),
                          "attention.indexer.head_count": text.get("indexer_n_heads"),
                          "attention.indexer.key_length": text.get("indexer_head_dim"),
@@ -688,7 +688,8 @@ def gguf_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[str, st
         raise ValueError("GGUF import requires the official llama.cpp Python package: pip install gguf") from error
     text = text_config(config)
     family = config.get("model_type")
-    expected_architecture = {"qwen3": "qwen3", "qwen3_5": "qwen35", "qwen3_5_moe": "qwen35moe", "qwen4_exp": "qwen4exp",
+    expected_architecture = {"qwen3": "qwen3", "qwen3_5": "qwen35", "qwen3_5_moe": "qwen35moe",
+                             "qwen4_exp": "qwen4exp", "qwen4_moe": "qwen4moe",
                              "gpt_oss": "gpt-oss", "deepseek_v4": "deepseek4"}.get(family)
     if expected_architecture is None:
         raise ValueError(f"unsupported canonical model_type: {family!r}")
@@ -725,7 +726,7 @@ def gguf_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[str, st
     target_layers = source_layers - source_mtp_layers
     skipped_mtp = 0
     consumed: set[str] = set()
-    if family == "qwen4_exp":
+    if family in {"qwen4_exp", "qwen4_moe"}:
         # llama.cpp moves these I64 tensors into metadata to avoid FP32
         # rounding. Restore their exact integer values before writing shards.
         ple_layers = text.get("ple_layer_ids", [])
@@ -735,11 +736,11 @@ def gguf_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[str, st
             if (not isinstance(ple_layers, list) or len(ple_layers) != 1
                     or type(ple_layers[0]) is not int or not 1 <= ple_layers[0] <= target_layers
                     or type(parts) is not int or parts <= 0):
-                raise ValueError("Qwen4Exp PLE requires one canonical layer and positive split_ngram_parts")
+                raise ValueError("Qwen4 PLE requires one canonical layer and positive split_ngram_parts")
             prefix = ("model.language_model." if wrapped else "model.") + f"layers.{ple_layers[0] - 1}.ple.ple_embedding."
             for key, source_name in (("layer_multipliers", "layer_multipliers"), ("head_offsets", "ngram_heads_offsets"),
                                      ("head_vocab_sizes", "ngram_heads_vocab_sizes")):
-                field = reader.get_field("qwen4exp.ple." + key)
+                field = reader.get_field(f"{architecture}.ple.{key}") or reader.get_field("qwen4exp.ple." + key)
                 values = field.contents() if field is not None else None
                 if not isinstance(values, list) or not values or any(type(value) is not int for value in values):
                     raise ValueError(f"Qwen4Exp PLE requires exact integer metadata: {key}")
@@ -781,7 +782,7 @@ def gguf_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[str, st
             skipped_mtp += 1
             continue
         indexer = re.fullmatch(r"blk\.(\d+)\.indexer\.(q|k)_proj\.weight", tensor.name)
-        if indexer and family == "qwen4_exp":
+        if indexer and family in {"qwen4_exp", "qwen4_moe"}:
             qname, kname = f"blk.{indexer[1]}.indexer.q_proj.weight", f"blk.{indexer[1]}.indexer.k_proj.weight"
             query, key = by_name.get(qname), by_name.get(kname)
             if query is None or key is None:
@@ -1094,8 +1095,10 @@ def import_package(source: Path, output: Path, config_directory: Path | None = N
     if model_type in QWEN_TYPES and not isinstance(config.get("text_config"), dict):
         raise ValueError("import requires the canonical wrapped Qwen config with text_config")
     validate_quantization(config)
-    if not (assets / "tokenizer.json").is_file():
-        raise ValueError("canonical tokenizer.json is required")
+    if (not (assets / "tokenizer.json").is_file()
+            and not ((assets / "tiktoken.model").is_file() and (assets / "tokenizer_config.json").is_file())
+            and not (assets / "tokenizer-compat" / "tokenizer.json").is_file()):
+        raise ValueError("canonical tokenizer assets (tokenizer.json or tiktoken.model) are required")
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=output.name + ".import-", dir=output.parent))
     try:
@@ -1108,6 +1111,8 @@ def import_package(source: Path, output: Path, config_directory: Path | None = N
         for name in ASSETS:
             if (assets / name).is_file():
                 shutil.copyfile(assets / name, temporary / name)
+        if (assets / "tokenizer-compat").is_dir():
+            shutil.copytree(assets / "tokenizer-compat", temporary / "tokenizer-compat")
         (temporary / "config.json").write_text(
             json.dumps(normalized_config(config, source.suffix.lower() == ".gguf"), indent=2) + "\n")
         os.rename(temporary, output)

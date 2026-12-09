@@ -1,7 +1,12 @@
 #version 450
 
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
 layout(binding = 0) readonly buffer raw_blob
-{ float raw_data[]; };
+{ uint raw_data[]; };
 layout(binding = 1) readonly buffer norm_blob
 { float norm_data[]; };
 layout(binding = 2) readonly buffer frequency_blob
@@ -19,6 +24,7 @@ layout(push_constant) uniform parameter
     float epsilon;
     float weight_offset;
     float concentration;
+    uint bfloat16_cache;
 }
 p;
 
@@ -31,6 +37,16 @@ float round_bf16(float value)
     return uintBitsToFloat((bits + 0x7fffu + ((bits >> 16u) & 1u)) & 0xffff0000u);
 }
 
+float load_raw(uint token, uint c, bool packed_bf16)
+{
+    if (packed_bf16)
+    {
+        const uint word = raw_data[token * (p.dimension / 2u) + (c >> 1u)];
+        return uintBitsToFloat(((word >> ((c & 1u) * 16u)) & 0xffffu) << 16u);
+    }
+    return uintBitsToFloat(raw_data[token * p.dimension + c]);
+}
+
 void main()
 {
     const uint lane = gl_LocalInvocationID.x;
@@ -38,40 +54,50 @@ void main()
     const uint block = p.first_block + unit;
     if (unit >= p.blocks)
         return;
+    const bool packed_bf16 = p.bfloat16_cache != 0u && (p.dimension & 1u) == 0u;
     float sum = 0.0;
     for (uint c = lane; lane < 32u && c < p.dimension; c += 32u)
     {
         float value = 0.0;
         for (uint token = 0u; token < p.ratio; ++token)
-            value += raw_data[(block * p.ratio + token) * p.dimension + c];
+            value += load_raw(block * p.ratio + token, c, packed_bf16);
         value = round_bf16(value / float(p.ratio));
         pooled[c] = value;
         sum += value * value;
     }
-    if (lane < 32u)
-        partial[lane] = sum;
-    barrier();
-    for (uint stride = 16u; stride != 0u; stride >>= 1u)
+    float total_sq = 0.0;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    if (gl_SubgroupSize >= 32u)
     {
-        if (lane < stride)
-            partial[lane] += partial[lane + stride];
+        total_sq = subgroupAdd(sum);
         barrier();
     }
-    const float scale = inversesqrt(partial[0] / float(p.dimension) + p.epsilon);
-    const uint half_rope = p.rope_dimension / 2u;
-    for (uint c = lane; lane < 32u && c < p.dimension; c += 32u)
+    else
+#endif
     {
-        float value = pooled[c] * scale * (norm_data[c] + p.weight_offset);
-        if (c < p.rope_dimension)
+        if (lane < 32u)
+            partial[lane] = sum;
+        barrier();
+        for (uint stride = 16u; stride != 0u; stride >>= 1u)
         {
-            const uint pair = c % half_rope;
-            const float angle = float(p.start_position + block * p.ratio) * frequency_data[pair];
-            const float first = pooled[pair] * scale * (norm_data[pair] + p.weight_offset);
-            const float second = pooled[half_rope + pair] * scale * (norm_data[half_rope + pair] + p.weight_offset);
-            value = (c < half_rope ? first * cos(angle) - second * sin(angle)
-                                   : first * sin(angle) + second * cos(angle))
-                    * p.concentration;
+            if (lane < stride)
+                partial[lane] += partial[lane + stride];
+            barrier();
         }
-        output_data[block * p.dimension + c] = value;
+        total_sq = partial[0];
     }
+    const float scale = inversesqrt(total_sq / float(p.dimension) + p.epsilon);
+    const uint half_rope = p.rope_dimension / 2u;
+    for (uint pair = lane; lane < 32u && pair < half_rope; pair += 32u)
+    {
+        const float angle = float(p.start_position + block * p.ratio) * frequency_data[pair];
+        const float cosine = cos(angle) * p.concentration;
+        const float sine = sin(angle) * p.concentration;
+        const float first = pooled[pair] * scale * (norm_data[pair] + p.weight_offset);
+        const float second = pooled[half_rope + pair] * scale * (norm_data[half_rope + pair] + p.weight_offset);
+        output_data[block * p.dimension + pair] = first * cosine - second * sine;
+        output_data[block * p.dimension + half_rope + pair] = first * sine + second * cosine;
+    }
+    for (uint c = p.rope_dimension + lane; lane < 32u && c < p.dimension; c += 32u)
+        output_data[block * p.dimension + c] = pooled[c] * scale * (norm_data[c] + p.weight_offset);
 }

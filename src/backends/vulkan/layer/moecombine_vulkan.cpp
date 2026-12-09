@@ -142,97 +142,60 @@ bool MoeCombine_vulkan::record_inputs(std::span<const MoeCombineInput_vulkan> in
                                       std::vector<ncnn::VkMat>& temporaries, uint64_t& uploads) const
 {
     const auto& context = d->context;
-    const auto& pipeline = d->pipeline;
     const auto& opt = d->opt;
     const bool has_shared_device = shared_device && !shared_device->empty();
     const bool has_shared_host = shared_host && shared_host->rows() != 0;
-
-    combined.create(static_cast<int>(columns), static_cast<int>(rows), sizeof(float), context->blob_allocator());
-    if (combined.empty())
+    if (inputs.empty() && !has_shared_device && !has_shared_host)
         return false;
 
-    temporaries.reserve(temporaries.size() + inputs.size() * 4 + 2);
-    std::vector<ncnn::vk_constant_type> constants(5);
-    std::vector<ncnn::VkMat> bindings(3);
-    const std::vector<unsigned char> readonly_bindings = {1, 1, 0};
-    constants[0].u32 = columns;
-    constants[1].u32 = static_cast<uint32_t>(rows);
-
-    bool initialize = true;
-    auto record = [&](const ncnn::VkMat& source, const ncnn::VkMat& routes, uint32_t count, bool shared) {
-        constants[2].u32 = count;
-        constants[3].u32 = static_cast<uint32_t>(shared);
-        constants[4].u32 = static_cast<uint32_t>(initialize);
-        bindings[0] = source;
-        bindings[1] = routes;
-        bindings[2] = combined;
-        ncnn::VkMat dispatcher;
-        dispatcher.w = static_cast<int>(columns);
-        dispatcher.h = static_cast<int>(std::min(rows, size_t(65535)));
-        dispatcher.c = static_cast<int>((rows + 65534) / 65535);
-        cmd.record_pipeline_readonly(pipeline.get(), bindings, readonly_bindings, constants, dispatcher);
-        initialize = false;
-    };
-
+    temporaries.reserve(temporaries.size() + inputs.size() * 2 + 2);
+    std::vector<ncnn::VkMat> uploaded_inputs;
+    uploaded_inputs.reserve(inputs.size());
     for (const auto& input : inputs)
     {
-        ncnn::VkMat source;
         if (input.device && !input.device->empty())
         {
             input.device->prepare_read();
-            source = *input.device->value();
+            uploaded_inputs.push_back(*input.device->value());
         }
         else
         {
+            if (!input.host)
+                return false;
             auto& staging = temporaries.emplace_back();
+            ncnn::VkMat source;
             if (!fill_staging_upload(*input.host, staging, context->staging_allocator())
                 || !record_mapped_upload(staging, source, cmd, opt))
                 return false;
             temporaries.push_back(source);
+            uploaded_inputs.push_back(std::move(source));
             ++uploads;
         }
-
-        auto& staging = temporaries.emplace_back();
-        const uint32_t route_value_count = static_cast<uint32_t>(input.routes.size() * 2);
-        staging.create(static_cast<int>(route_value_count), sizeof(uint32_t), context->staging_allocator());
-        if (staging.empty() || !staging.mapped_ptr())
-            return false;
-
-        auto* route_data = static_cast<uint32_t*>(staging.mapped_ptr());
-        for (size_t route_index = 0; route_index < input.routes.size(); ++route_index)
-        {
-            route_data[route_index * 2] = input.routes[route_index].token_index;
-            route_data[route_index * 2 + 1] = std::bit_cast<uint32_t>(input.routes[route_index].weight);
-        }
-
-        ncnn::VkMat routes;
-        if (!record_mapped_upload(staging, routes, cmd, opt))
-            return false;
-        temporaries.push_back(routes);
-        record(source, routes, static_cast<uint32_t>(input.routes.size()), false);
     }
 
-    if (has_shared_device || has_shared_host)
+    std::vector<MoeCombineDeviceInput_vulkan> device_views;
+    device_views.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i)
+        device_views.push_back({&uploaded_inputs[i], inputs[i].routes});
+
+    ncnn::VkMat shared_mat;
+    if (has_shared_device)
     {
-        ncnn::VkMat source;
-        if (has_shared_device)
-        {
-            shared_device->prepare_read();
-            source = *shared_device->value();
-        }
-        else
-        {
-            auto& staging = temporaries.emplace_back();
-            if (!fill_staging_upload(*shared_host, staging, context->staging_allocator())
-                || !record_mapped_upload(staging, source, cmd, opt))
-                return false;
-            temporaries.push_back(source);
-            ++uploads;
-        }
-        record(source, source, 0, true);
+        shared_device->prepare_read();
+        shared_mat = *shared_device->value();
+    }
+    else if (has_shared_host)
+    {
+        auto& staging = temporaries.emplace_back();
+        if (!fill_staging_upload(*shared_host, staging, context->staging_allocator())
+            || !record_mapped_upload(staging, shared_mat, cmd, opt))
+            return false;
+        temporaries.push_back(shared_mat);
+        ++uploads;
     }
 
-    return !initialize;
+    return record_device_inputs(device_views, rows, columns, combined, cmd, temporaries,
+                                (has_shared_device || has_shared_host) ? &shared_mat : nullptr, nullptr);
 }
 
 bool MoeCombine_vulkan::record(const MoeCombinePending_vulkan& pending, ncnn::VkMat& output,
@@ -262,7 +225,7 @@ bool MoeCombine_vulkan::record_device_inputs(std::span<const MoeCombineDeviceInp
     if (output.empty())
         return false;
 
-    const bool single_row = rows == 1 && !shared && d->single_row_pipeline
+    const bool single_row = rows == 1 && !inputs.empty() && d->single_row_pipeline
                             && std::all_of(inputs.begin(), inputs.end(), [](const auto& input) {
                                    return input.routes.size() == 1 && input.routes.front().token_index == 0;
                                });
@@ -290,6 +253,18 @@ bool MoeCombine_vulkan::record_device_inputs(std::span<const MoeCombineDeviceInp
             constants[1].u32 = static_cast<uint32_t>(count);
             constants[2].u32 = static_cast<uint32_t>(first == 0);
             command.record_pipeline_readonly(d->single_row_pipeline.get(), bindings, {1, 1, 1, 1, 0}, constants, dispatcher);
+            ++dispatches;
+        }
+
+        if (shared)
+        {
+            std::vector<ncnn::vk_constant_type> shared_constants(5);
+            shared_constants[0].u32 = columns;
+            shared_constants[1].u32 = 1;
+            shared_constants[2].u32 = 0;
+            shared_constants[3].u32 = 1;
+            shared_constants[4].u32 = 0;
+            command.record_pipeline_readonly(d->pipeline.get(), {*shared, *shared, output}, {1, 1, 0}, shared_constants, dispatcher);
             ++dispatches;
         }
 

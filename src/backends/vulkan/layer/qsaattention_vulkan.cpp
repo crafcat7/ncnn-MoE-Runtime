@@ -1,10 +1,12 @@
 #include "backends/vulkan/layer/qsaattention_vulkan.h"
 
 #include "backends/vulkan/core/context.h"
+#include "backends/vulkan/core/kv_alloc.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/linear/qnk.h"
 #include "kernels/statecache.h"
 #include "kernels/vulkan/qsa_attention.comp.hex.h"
+#include "kernels/vulkan/qsa_attention_merge.comp.hex.h"
 #include "kernels/vulkan/qsa_cache_write.comp.hex.h"
 #include "kernels/vulkan/qsa_copy.comp.hex.h"
 #include "kernels/vulkan/qsa_norm_rope.comp.hex.h"
@@ -19,6 +21,7 @@
 #include <limits>
 #include <mutex>
 #include <numbers>
+#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -44,6 +47,7 @@ public:
     AttentionBlockPlan plan;
     uint32_t hidden = 0;
     float concentration = 1.0f;
+    std::shared_ptr<QnkLinear_vulkan> fused_qkvgi;
     std::shared_ptr<QnkLinear_vulkan> query;
     std::shared_ptr<QnkLinear_vulkan> key;
     std::shared_ptr<QnkLinear_vulkan> value;
@@ -56,17 +60,20 @@ public:
     ncnn::VkMat index_query_norm;
     ncnn::VkMat index_key_norm;
     ncnn::VkMat frequency;
+    ncnn::VkMat dummy_i32;
     std::shared_ptr<ncnn::Pipeline> norm_rope_pipeline;
     std::shared_ptr<ncnn::Pipeline> cache_write_pipeline;
     std::shared_ptr<ncnn::Pipeline> pool_pipeline;
     std::shared_ptr<ncnn::Pipeline> scores_pipeline;
     std::shared_ptr<ncnn::Pipeline> select_pipeline;
     std::shared_ptr<ncnn::Pipeline> attention_pipeline;
+    std::shared_ptr<ncnn::Pipeline> merge_pipeline;
     std::shared_ptr<ncnn::Pipeline> copy_pipeline;
     // Reused by record_forward under context->command_mutex().
     mutable std::vector<ncnn::VkMat> bindings;
     mutable std::vector<unsigned char> readonly;
     mutable std::vector<ncnn::vk_constant_type> constants;
+    mutable std::vector<int32_t> mrope_i32;
 };
 
 QsaAttention_vulkan::QsaAttention_vulkan()
@@ -91,12 +98,21 @@ uint64_t QsaCache_vulkan::allocated_bytes() const noexcept
            + static_cast<uint64_t>(pooled_keys.total()) * pooled_keys.elemsize;
 }
 
+void QsaCache_vulkan::rollback(uint32_t target_tokens) noexcept
+{
+#if NCNN_MOE_WITH_VULKAN
+    if (target_tokens < token_count)
+        token_count = target_tokens;
+#else
+    (void)target_tokens;
+#endif
+}
+
 bool QsaAttentionWork_vulkan::commit()
 {
     if (d->committed || !d->cache || !d->next
         || d->cache->qsa_device_state != d->original
-        || d->cache->token_count != d->previous_tokens
-        || d->cache->transaction.active)
+        || d->cache->token_count != d->previous_tokens)
         return false;
 
     LayerCache& cache = *d->cache;
@@ -110,6 +126,7 @@ bool QsaAttentionWork_vulkan::commit()
     cache.first_slot = 0;
     cache.columns = d->next->columns;
     cache.dtype = d->next->dtype;
+    record_standard_cache_transaction_rows(cache, d->next->token_count - d->previous_tokens);
     // The device is authoritative; there is no duplicate CPU prefix.
     cache.keys.clear();
     cache.values.clear();
@@ -130,9 +147,12 @@ bool QsaAttentionWork_vulkan::commit()
     return true;
 }
 
-static bool qsa_matrix(ncnn::VkMat& target, uint32_t columns, uint32_t rows, VulkanContext& context)
+static bool qsa_matrix(ncnn::VkMat& target, uint32_t columns, uint32_t rows, VulkanContext& context, bool kv = false)
 {
-    target.create(static_cast<int>(columns), static_cast<int>(rows), sizeof(float), context.blob_allocator());
+    ncnn::VkAllocator* allocator = kv && context.kv_allocator()
+                                       ? static_cast<ncnn::VkAllocator*>(context.kv_allocator())
+                                       : context.blob_allocator();
+    target.create(static_cast<int>(columns), static_cast<int>(rows), sizeof(float), allocator);
     return !target.empty();
 }
 
@@ -143,6 +163,8 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
                                                                  uint64_t optimization_flags)
 {
     const uint32_t rope_dimension = plan.rope_head_dimension == 0 ? plan.head_dimension : plan.rope_head_dimension;
+    const uint32_t index_rope_dimension = plan.rope_head_dimension == 0 ? plan.index_head_dimension : plan.rope_head_dimension;
+    const uint32_t frequency_half = std::max(rope_dimension, index_rope_dimension) / 2;
     const uint32_t hidden = weights.at(plan.query_weight).shape[1];
 
     // Declare the owner before locking: on failure its pipeline deleters must
@@ -156,19 +178,43 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
         return QnkLinear_vulkan::create(weights.at(weight), bias < weights.size() ? &weights.at(bias) : nullptr,
                                         device_index, runtime, optimization_flags);
     };
-    impl.query = projection(plan.query_weight, plan.query_bias);
-    impl.key = projection(plan.key_weight, plan.key_bias);
-    impl.value = projection(plan.value_weight, plan.value_bias);
-    impl.index = projection(plan.qsa_query_key_weight, invalid_tensor_handle);
+    const bool has_gate = has_flag(plan.flags, AttentionBlockOutputGate);
+    std::vector<const TensorData*> fuse_matrices = {
+        &weights.at(plan.query_weight),
+        &weights.at(plan.key_weight),
+        &weights.at(plan.value_weight),
+        &weights.at(plan.qsa_query_key_weight),
+    };
+    std::vector<const TensorData*> fuse_biases = {
+        plan.query_bias < weights.size() ? &weights.at(plan.query_bias) : nullptr,
+        plan.key_bias < weights.size() ? &weights.at(plan.key_bias) : nullptr,
+        plan.value_bias < weights.size() ? &weights.at(plan.value_bias) : nullptr,
+        nullptr,
+    };
+    if (has_gate)
+    {
+        fuse_matrices.push_back(&weights.at(plan.output_gate_weight));
+        fuse_biases.push_back(nullptr);
+    }
+    impl.fused_qkvgi = QnkLinear_vulkan::create_fused(fuse_matrices, fuse_biases,
+                                                      device_index, runtime, optimization_flags);
+    if (!impl.fused_qkvgi)
+    {
+        impl.query = projection(plan.query_weight, plan.query_bias);
+        impl.key = projection(plan.key_weight, plan.key_bias);
+        impl.value = projection(plan.value_weight, plan.value_bias);
+        impl.index = projection(plan.qsa_query_key_weight, invalid_tensor_handle);
+        if (has_gate)
+            impl.gate = projection(plan.output_gate_weight, invalid_tensor_handle);
+    }
     impl.output = projection(plan.output_weight, plan.output_bias);
-    if (has_flag(plan.flags, AttentionBlockOutputGate))
-        impl.gate = projection(plan.output_gate_weight, invalid_tensor_handle);
-    if (!impl.query || !impl.key || !impl.value || !impl.index || !impl.output
-        || (has_flag(plan.flags, AttentionBlockOutputGate) && !impl.gate))
+    if (!impl.output
+        || (!impl.fused_qkvgi
+            && (!impl.query || !impl.key || !impl.value || !impl.index || (has_gate && !impl.gate))))
         return {};
 
-    impl.context = impl.query->context();
-    impl.opt = impl.query->option();
+    impl.context = impl.output->context();
+    impl.opt = impl.output->option();
 
     if (plan.pre_attention_norm_weight != invalid_tensor_handle)
     {
@@ -178,20 +224,24 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
             return {};
     }
 
-    std::array<ncnn::Mat, 5> upload;
+    std::array<ncnn::Mat, 6> upload;
     if (!prepare_float_upload(weights.at(plan.query_norm_weight), upload[0])
         || !prepare_float_upload(weights.at(plan.key_norm_weight), upload[1])
         || !prepare_float_upload(weights.at(plan.qsa_query_norm_weight), upload[2])
         || !prepare_float_upload(weights.at(plan.qsa_key_norm_weight), upload[3]))
         return {};
 
-    upload[4].create(static_cast<int>(rope_dimension / 2), sizeof(float));
-    if (upload[4].empty())
+    upload[4].create(static_cast<int>(frequency_half), sizeof(float));
+    upload[5].create(3, sizeof(int32_t));
+    if (upload[4].empty() || upload[5].empty())
         return {};
+    upload[5].fill<int32_t>(0);
 
     float* frequencies = upload[4];
+    std::fill_n(frequencies, frequency_half, 0.0f);
     const float factor = plan.rope_scaling_factor;
-    const float half = static_cast<float>(rope_dimension / 2);
+    const uint32_t rope_half = rope_dimension / 2;
+    const float half = static_cast<float>(rope_half);
     float low = 0.0f;
     float high = 0.0f;
     if (factor > 1.0f)
@@ -205,7 +255,7 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
             return {};
     }
 
-    for (uint32_t index = 0; index < rope_dimension / 2; ++index)
+    for (uint32_t index = 0; index < rope_half; ++index)
     {
         const float frequency = std::pow(plan.rope_theta, static_cast<float>(2 * index) / static_cast<float>(rope_dimension));
         float inverse = 1.0f / frequency;
@@ -230,6 +280,8 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
                             impl.opt, 0, 0, 32, impl.select_pipeline)
         || !create_pipeline(impl.context, qsa_attention_shader, static_cast<int>(sizeof(qsa_attention_shader) - 1),
                             impl.opt, 0, 0, 32, impl.attention_pipeline)
+        || !create_pipeline(impl.context, qsa_attention_merge_shader, static_cast<int>(sizeof(qsa_attention_merge_shader) - 1),
+                            impl.opt, 0, 0, 32, impl.merge_pipeline)
         || !create_pipeline(impl.context, qsa_copy_shader, static_cast<int>(sizeof(qsa_copy_shader) - 1),
                             impl.opt, 0, 0, 32, impl.copy_pipeline))
         return {};
@@ -241,9 +293,9 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
     upload_opt.staging_vkallocator = &staging;
 
     ncnn::VkTransfer command(impl.context->device());
-    std::array<ncnn::VkMat*, 5> destination = {&impl.query_norm, &impl.key_norm,
+    std::array<ncnn::VkMat*, 6> destination = {&impl.query_norm, &impl.key_norm,
                                                &impl.index_query_norm, &impl.index_key_norm,
-                                               &impl.frequency};
+                                               &impl.frequency, &impl.dummy_i32};
     for (size_t index = 0; index < upload.size(); ++index)
         command.record_upload(upload[index], *destination[index], upload_opt);
     if (command.submit_and_wait() != 0
@@ -255,7 +307,7 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
 
     impl.bindings.reserve(7);
     impl.readonly.reserve(7);
-    impl.constants.reserve(10);
+    impl.constants.reserve(16);
     return result;
 }
 
@@ -291,8 +343,13 @@ uint64_t QsaAttention_vulkan::initial_state_bytes() const noexcept
     constexpr uint64_t capacity = 16;
     const uint64_t columns = static_cast<uint64_t>(d->plan.kv_head_count) * d->plan.head_dimension;
     const uint64_t element_size = d->plan.kv_cache_dtype == DType::BFloat16 ? sizeof(uint16_t) : sizeof(float);
+    const uint64_t index_raw_element = (d->plan.kv_cache_dtype == DType::BFloat16
+                                        && (d->plan.index_head_dimension & 1u) == 0)
+                                           ? sizeof(uint16_t)
+                                           : sizeof(float);
     return capacity * columns * element_size * 2
-           + (capacity + std::max<uint64_t>(1, capacity / d->plan.compression_ratio))
+           + capacity * d->plan.index_head_dimension * index_raw_element
+           + std::max<uint64_t>(1, capacity / d->plan.compression_ratio)
                  * d->plan.index_head_dimension * sizeof(float);
 }
 
@@ -311,7 +368,8 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
                                          uint64_t position_offset,
                                          ncnn::VkMat& output,
                                          ncnn::VkCompute& command,
-                                         QsaAttentionWork_vulkan& work) const
+                                         QsaAttentionWork_vulkan& work,
+                                         std::span<const int64_t> mrope_positions) const
 {
     const auto& impl = *d;
     const auto& plan = impl.plan;
@@ -320,9 +378,18 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     const uint32_t total = previous + rows;
     const uint32_t columns = plan.kv_head_count * plan.head_dimension;
     const uint32_t query_columns = plan.head_count * plan.head_dimension;
-    const uint32_t index_columns = (plan.index_head_count + 1) * plan.index_head_dimension;
-    const uint32_t cache_columns = plan.kv_cache_dtype == DType::BFloat16 ? columns / 2 : columns;
+    const uint32_t index_query_columns = plan.index_head_count * plan.index_head_dimension;
+    const uint32_t index_columns = index_query_columns + plan.index_head_dimension;
+    const bool packed_kv = plan.kv_cache_dtype == DType::BFloat16 && (columns & 1u) == 0;
+    const bool packed_index = plan.kv_cache_dtype == DType::BFloat16 && (plan.index_head_dimension & 1u) == 0;
+    const uint32_t cache_columns = packed_kv ? columns / 2 : columns;
+    const uint32_t index_raw_columns = packed_index ? plan.index_head_dimension / 2 : plan.index_head_dimension;
     const uint32_t rope_dimension = plan.rope_head_dimension == 0 ? plan.head_dimension : plan.rope_head_dimension;
+    const uint32_t index_rope_dimension = plan.rope_head_dimension == 0 ? plan.index_head_dimension : plan.rope_head_dimension;
+
+    const bool use_mrope = has_flag(plan.flags, AttentionBlockMrope) && !mrope_positions.empty();
+    if (use_mrope && mrope_positions.size() != static_cast<size_t>(rows) * 3)
+        return false;
 
     auto original = cache.qsa_device_state;
     // Allocate persistent destinations and nonprojection scratch first. Once
@@ -344,15 +411,24 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
         while (capacity < total)
             capacity *= 2;
         next->capacity = static_cast<uint32_t>(capacity);
-        if (!qsa_matrix(next->keys, cache_columns, next->capacity, *impl.context)
-            || !qsa_matrix(next->values, cache_columns, next->capacity, *impl.context)
-            || !qsa_matrix(next->index_raw, plan.index_head_dimension, next->capacity, *impl.context)
-            || !qsa_matrix(next->pooled_keys, plan.index_head_dimension, std::max(1u, next->capacity / plan.compression_ratio), *impl.context))
+        if (!qsa_matrix(next->keys, cache_columns, next->capacity, *impl.context, true)
+            || !qsa_matrix(next->values, cache_columns, next->capacity, *impl.context, true)
+            || !qsa_matrix(next->index_raw, index_raw_columns, next->capacity, *impl.context, true)
+            || !qsa_matrix(next->pooled_keys, plan.index_head_dimension, std::max(1u, next->capacity / plan.compression_ratio), *impl.context, true))
             return false;
     }
 
     const uint32_t blocks = total / plan.compression_ratio;
+    const bool need_selection = blocks > plan.index_top_k;
+    const uint32_t attended_tokens = need_selection
+                                         ? (plan.index_top_k * plan.compression_ratio + (total - blocks * plan.compression_ratio))
+                                         : total;
+    uint32_t split_count = 1;
+    if (rows == 1 && plan.head_dimension <= 256 && attended_tokens >= 256)
+        split_count = attended_tokens >= 1024 ? 16u : 8u;
+
     ncnn::VkMat normalized = input;
+    ncnn::VkMat qkvgi;
     ncnn::VkMat query;
     ncnn::VkMat key;
     ncnn::VkMat value;
@@ -363,14 +439,42 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     ncnn::VkMat rotated_index;
     ncnn::VkMat scores;
     ncnn::VkMat cutoff;
+    ncnn::VkMat selected_blocks;
+    ncnn::VkMat partial_out;
+    ncnn::VkMat partial_lse;
     ncnn::VkMat attended;
+    ncnn::VkMat mrope_staging;
+    ncnn::VkMat mrope_gpu;
     if (!qsa_matrix(rotated_query, query_columns, rows, *impl.context)
         || !qsa_matrix(rotated_key, columns, rows, *impl.context)
-        || !qsa_matrix(rotated_index, plan.index_head_count * plan.index_head_dimension, rows, *impl.context)
-        || !qsa_matrix(scores, std::max(1u, blocks), rows, *impl.context)
-        || !qsa_matrix(cutoff, 2, rows, *impl.context)
+        || !qsa_matrix(rotated_index, index_query_columns, rows, *impl.context)
         || !qsa_matrix(attended, query_columns, rows, *impl.context))
         return false;
+    if (need_selection
+        && (!qsa_matrix(scores, std::max(1u, blocks), rows, *impl.context)
+            || !qsa_matrix(cutoff, 2, rows, *impl.context)
+            || !qsa_matrix(selected_blocks, plan.index_top_k, rows, *impl.context)))
+        return false;
+    if (!need_selection && !qsa_matrix(selected_blocks, 1, 1, *impl.context))
+        return false;
+    if (split_count > 1
+        && (!qsa_matrix(partial_out, plan.head_dimension, split_count * plan.head_count, *impl.context)
+            || !qsa_matrix(partial_lse, 2, split_count * plan.head_count, *impl.context)))
+        return false;
+    if (split_count == 1 && !qsa_matrix(partial_lse, 1, 1, *impl.context))
+        return false;
+
+    if (use_mrope)
+    {
+        std::vector<int32_t>& pos_i32 = impl.mrope_i32;
+        pos_i32.resize(mrope_positions.size());
+        for (size_t i = 0; i < mrope_positions.size(); ++i)
+            pos_i32[i] = static_cast<int32_t>(mrope_positions[i]);
+        if (!fill_staging_values(pos_i32.data(), pos_i32.size(), sizeof(int32_t),
+                                 mrope_staging, impl.context->staging_allocator())
+            || !record_mapped_upload(mrope_staging, mrope_gpu, command, impl.opt))
+            return false;
+    }
 
     // The recorder owns all referenced allocations until the caller's wait.
     auto& ticket = *work.d;
@@ -432,56 +536,105 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
         };
         copy(original->keys, next->keys, previous * cache_columns);
         copy(original->values, next->values, previous * cache_columns);
-        copy(original->index_raw, next->index_raw, previous * plan.index_head_dimension);
+        copy(original->index_raw, next->index_raw, previous * index_raw_columns);
         copy(original->pooled_keys, next->pooled_keys, (previous / plan.compression_ratio) * plan.index_head_dimension);
     }
 
-    if ((impl.norm && !impl.norm->record(input, normalized, command))
-        || !impl.query->record_forward(normalized, query, command)
-        || !impl.key->record_forward(normalized, key, command)
-        || !impl.value->record_forward(normalized, value, command)
-        || !impl.index->record_forward(normalized, index, command)
-        || (impl.gate && !impl.gate->record_forward(normalized, gate, command)))
+    if (impl.norm && !impl.norm->record(input, normalized, command))
         return false;
+    if (impl.norm)
+        ++ticket.dispatches;
 
-    ticket.dispatches += 4 + (impl.norm ? 1 : 0) + (impl.gate ? 1 : 0);
-    if (!impl.gate)
-        gate = query;
+    const bool has_gate = has_flag(plan.flags, AttentionBlockOutputGate);
+    uint32_t q_columns = query_columns;
+    uint32_t q_offset = 0;
+    uint32_t k_columns = columns;
+    uint32_t k_offset = 0;
+    uint32_t v_columns = columns;
+    uint32_t v_offset = 0;
+    uint32_t i_columns = index_columns;
+    uint32_t i_offset = 0;
+    uint32_t g_columns = query_columns;
+    uint32_t g_offset = 0;
+    if (impl.fused_qkvgi)
+    {
+        if (!impl.fused_qkvgi->record_forward(normalized, qkvgi, command))
+            return false;
+        ++ticket.dispatches;
+        const uint32_t proj_columns = query_columns + columns * 2 + index_columns + (has_gate ? query_columns : 0);
+        q_columns = proj_columns;
+        q_offset = 0;
+        k_columns = proj_columns;
+        k_offset = query_columns;
+        v_columns = proj_columns;
+        v_offset = query_columns + columns;
+        i_columns = proj_columns;
+        i_offset = query_columns + columns * 2;
+        g_columns = proj_columns;
+        g_offset = i_offset + index_columns;
+        query = qkvgi;
+        key = qkvgi;
+        value = qkvgi;
+        index = qkvgi;
+        gate = qkvgi;
+    }
+    else
+    {
+        if (!impl.query->record_forward(normalized, query, command)
+            || !impl.key->record_forward(normalized, key, command)
+            || !impl.value->record_forward(normalized, value, command)
+            || !impl.index->record_forward(normalized, index, command)
+            || (impl.gate && !impl.gate->record_forward(normalized, gate, command)))
+            return false;
+        ticket.dispatches += 4 + (impl.gate ? 1 : 0);
+        if (!impl.gate)
+            gate = query;
+    }
 
     rearm_read(impl.query_norm);
     rearm_read(impl.key_norm);
     rearm_read(impl.index_query_norm);
     rearm_read(impl.index_key_norm);
     rearm_read(impl.frequency);
+    rearm_read(impl.dummy_i32);
 
     const auto rotate = [&](const ncnn::VkMat& source, const ncnn::VkMat& norm,
-                            const ncnn::VkMat& target, uint32_t heads, uint32_t dimension, uint32_t source_columns) {
-        auto& push = uints({rows, heads, dimension, source_columns, rope_dimension, static_cast<uint32_t>(position_offset), 0, 0, 0});
-        push[6].f = plan.norm_epsilon;
-        push[7].f = plan.norm_weight_offset;
-        push[8].f = impl.concentration;
-        record(impl.norm_rope_pipeline, {source, norm, impl.frequency, target}, {1, 1, 1, 0}, push, rows * heads);
+                            const ncnn::VkMat& target, uint32_t heads, uint32_t dimension,
+                            uint32_t source_columns, uint32_t source_offset, uint32_t active_rope_dim,
+                            bool allow_mrope) {
+        const bool mrope_on = allow_mrope && use_mrope;
+        auto& push = uints({rows, heads, dimension, source_columns, source_offset, active_rope_dim,
+                            static_cast<uint32_t>(position_offset), 0, 0, 0,
+                            mrope_on ? 1u : 0u, plan.mrope_interleaved,
+                            plan.mrope_section[0], plan.mrope_section[1], plan.mrope_section[2]});
+        push[7].f = plan.norm_epsilon;
+        push[8].f = plan.norm_weight_offset;
+        push[9].f = impl.concentration;
+        record(impl.norm_rope_pipeline,
+               {source, norm, impl.frequency, target, mrope_on ? mrope_gpu : impl.dummy_i32},
+               {1, 1, 1, 0, 1}, push, rows * heads);
         ++ticket.dispatches;
     };
 
-    rotate(query, impl.query_norm, rotated_query, plan.head_count, plan.head_dimension, query_columns);
-    rotate(key, impl.key_norm, rotated_key, plan.kv_head_count, plan.head_dimension, columns);
-    rotate(index, impl.index_query_norm, rotated_index, plan.index_head_count, plan.index_head_dimension, index_columns);
+    rotate(query, impl.query_norm, rotated_query, plan.head_count, plan.head_dimension, q_columns, q_offset, rope_dimension, true);
+    rotate(key, impl.key_norm, rotated_key, plan.kv_head_count, plan.head_dimension, k_columns, k_offset, rope_dimension, true);
+    rotate(index, impl.index_query_norm, rotated_index, plan.index_head_count, plan.index_head_dimension, i_columns, i_offset, index_rope_dimension, false);
 
     record(impl.cache_write_pipeline, {rotated_key, value, index, next->keys, next->values, next->index_raw},
            {1, 1, 1, 0, 0, 0},
-           uints({rows, columns, index_columns, plan.index_head_dimension,
-                  plan.index_head_count * plan.index_head_dimension, previous,
+           uints({rows, columns, v_columns, v_offset, i_columns, plan.index_head_dimension,
+                  i_offset + index_query_columns, previous,
                   plan.kv_cache_dtype == DType::BFloat16 ? 1u : 0u,
                   impl.cache_write_pipeline->local_size_x()}),
-           (std::max(rows * cache_columns, rows * plan.index_head_dimension) + 31) / 32);
+           (std::max(rows * cache_columns, rows * index_raw_columns) + 31) / 32);
     ++ticket.dispatches;
 
     const uint32_t first_block = previous / plan.compression_ratio;
     if (blocks > first_block)
     {
         auto& push = uints({first_block, blocks - first_block, plan.index_head_dimension, plan.compression_ratio,
-                            rope_dimension, static_cast<uint32_t>(next->start_position), 0, 0, 0});
+                            index_rope_dimension, static_cast<uint32_t>(next->start_position), 0, 0, 0,
+                            plan.kv_cache_dtype == DType::BFloat16 ? 1u : 0u});
         push[6].f = plan.norm_epsilon;
         push[7].f = plan.norm_weight_offset;
         push[8].f = impl.concentration;
@@ -490,28 +643,44 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
         ++ticket.dispatches;
     }
 
-    if (blocks != 0)
+    if (need_selection)
     {
         record(impl.scores_pipeline, {rotated_index, next->pooled_keys, scores}, {1, 1, 0},
                uints({rows, blocks, plan.index_head_count, plan.index_head_dimension}), blocks, rows);
-        ++ticket.dispatches;
+        record(impl.select_pipeline, {scores, cutoff, selected_blocks}, {1, 0, 0},
+               uints({rows, blocks, previous, plan.compression_ratio, plan.index_top_k}), rows);
+        ticket.dispatches += 2;
     }
 
-    record(impl.select_pipeline, {scores, cutoff}, {1, 0},
-           uints({rows, blocks, previous, plan.compression_ratio, plan.index_top_k}), rows);
-    record(impl.attention_pipeline, {rotated_query, next->keys, next->values, cutoff, scores, gate, attended},
-           {1, 1, 1, 1, 1, 1, 0},
+    const ncnn::VkMat& attention_output_target = split_count > 1 ? partial_out : attended;
+    record(impl.attention_pipeline,
+           {rotated_query, next->keys, next->values, selected_blocks, gate, attention_output_target, partial_lse},
+           {1, 1, 1, 1, 1, 0, 0},
            uints({rows, plan.head_count, plan.kv_head_count, plan.head_dimension, previous, plan.compression_ratio,
-                  blocks, plan.index_top_k, plan.kv_cache_dtype == DType::BFloat16 ? 1u : 0u, impl.gate ? 1u : 0u}),
-           plan.head_count, rows);
-    ticket.dispatches += 2;
+                  blocks, plan.index_top_k, plan.kv_cache_dtype == DType::BFloat16 ? 1u : 0u,
+                  has_gate ? 1u : 0u, g_columns, g_offset, split_count}),
+           plan.head_count, split_count > 1 ? split_count : rows);
+    ++ticket.dispatches;
+
+    if (split_count > 1)
+    {
+        record(impl.merge_pipeline, {partial_out, partial_lse, gate, attended}, {1, 1, 1, 0},
+               uints({plan.head_count, plan.head_dimension, split_count, has_gate ? 1u : 0u, g_offset}),
+               plan.head_count, 1);
+        ++ticket.dispatches;
+    }
 
     if (!impl.output->record_forward(attended, output, command))
         return false;
     ++ticket.dispatches;
 
-    storage.insert(storage.end(), {input, normalized, query, key, value, index, gate, rotated_query, rotated_key,
-                                   rotated_index, scores, cutoff, attended, output});
+    for (const auto& mat : {input, normalized, qkvgi, query, key, value, index, gate, rotated_query, rotated_key,
+                            rotated_index, scores, cutoff, selected_blocks, partial_out, partial_lse, attended,
+                            mrope_staging, mrope_gpu, output})
+    {
+        if (!mat.empty())
+            storage.push_back(mat);
+    }
     return true;
 }
 

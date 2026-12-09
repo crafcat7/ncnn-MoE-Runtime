@@ -120,8 +120,13 @@ static uint64_t attention_session_state_size(const CompiledModel& compiled,
             const uint64_t kv = saturating_multiply_u64(saturating_multiply_u64(capacity, key),
                                                         attention.kv_cache_dtype == DType::BFloat16 ? sizeof(uint16_t) * 2 : sizeof(float) * 2);
             const uint64_t blocks = std::max<uint64_t>(1, capacity / std::max(1u, attention.compression_ratio));
-            const uint64_t index = saturating_multiply_u64(saturating_multiply_u64(capacity + blocks, attention.index_head_dimension), sizeof(float));
-            return saturating_add_u64(kv, index);
+            const uint64_t index_raw_elem = (attention.kv_cache_dtype == DType::BFloat16
+                                             && (attention.index_head_dimension & 1u) == 0)
+                                                ? sizeof(uint16_t)
+                                                : sizeof(float);
+            const uint64_t index_raw = saturating_multiply_u64(saturating_multiply_u64(capacity, attention.index_head_dimension), index_raw_elem);
+            const uint64_t index_pool = saturating_multiply_u64(saturating_multiply_u64(blocks, attention.index_head_dimension), sizeof(float));
+            return saturating_add_u64(kv, saturating_add_u64(index_raw, index_pool));
         }
         // The planner sizes contiguous K/V from context_tokens and the runtime
         // allocates it once from the staging arena. Reserving the same bytes as
@@ -800,10 +805,9 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
     uint64_t peak_layer_elements = 0;
     uint64_t persistent_states = 0;
     uint64_t peak_initial_state = 0;
-    for (const CompiledLayerPlan& layer : compiled.net.layer_plans)
-    {
+    const auto accumulate_layer = [&](const CompiledLayerPlan& layer) {
         if (layer.vulkan_device_index != device_index)
-            continue;
+            return;
         const auto& attention = layer.attention;
         // Both GatedResidual pre calls retain normalized/mixed/projected/
         // activated buffers until submission completes: 4E + 4R + 2H + 4M.
@@ -826,10 +830,12 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
         {
             const uint64_t key = saturating_multiply_u64(attention.kv_head_count, attention.head_dimension);
             const uint64_t value = saturating_multiply_u64(attention.head_count, attention.value_head_dimension);
+            const uint64_t gate = attention.delta_gate_channels != 0 ? attention.delta_gate_channels : value;
             elements = saturating_add_u64(elements,
                                           saturating_add_u64(saturating_multiply_u64(key, 2),
-                                                             saturating_add_u64(saturating_multiply_u64(value, 3),
-                                                                                saturating_add_u64(saturating_multiply_u64(attention.head_count, 2), hidden))));
+                                                             saturating_add_u64(saturating_multiply_u64(value, 2),
+                                                                                saturating_add_u64(gate,
+                                                                                                   saturating_add_u64(saturating_multiply_u64(attention.head_count, 2), hidden)))));
             // Both recurrent mixers keep [value | 2 * key] convolution rows.
             const uint64_t convolution = saturating_multiply_u64(mamba2_plan_size(attention).conv, attention.convolution_kernel_size);
             const uint64_t recurrent = saturating_multiply_u64(saturating_multiply_u64(attention.head_count, attention.head_dimension),
@@ -854,9 +860,15 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
                                                                                 saturating_add_u64(saturating_multiply_u64(index, 2), saturating_add_u64(hidden, blocks + 2)))));
             const uint64_t kv_element_size = attention.kv_cache_dtype == DType::BFloat16 ? sizeof(uint16_t) : sizeof(float);
             const uint64_t kv = saturating_multiply_u64(saturating_multiply_u64(capacity, key), kv_element_size * 2);
-            const uint64_t index_state = saturating_multiply_u64(saturating_multiply_u64(capacity + std::max<uint64_t>(1, blocks),
-                                                                                         attention.index_head_dimension),
-                                                                 sizeof(float));
+            const uint64_t index_raw_elem = (attention.kv_cache_dtype == DType::BFloat16
+                                             && (attention.index_head_dimension & 1u) == 0)
+                                                ? sizeof(uint16_t)
+                                                : sizeof(float);
+            const uint64_t index_raw = saturating_multiply_u64(saturating_multiply_u64(capacity, attention.index_head_dimension), index_raw_elem);
+            const uint64_t index_pool = saturating_multiply_u64(saturating_multiply_u64(std::max<uint64_t>(1, blocks),
+                                                                                        attention.index_head_dimension),
+                                                                sizeof(float));
+            const uint64_t index_state = saturating_add_u64(index_raw, index_pool);
             uint64_t state = saturating_add_u64(kv, index_state);
             if (attention.vulkan_attention_operator != invalid_compiled_operator_handle)
             {
@@ -881,6 +893,13 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
                                                    saturating_multiply_u64(saturating_multiply_u64(history, expanded), sizeof(float)));
         }
         peak_layer_elements = std::max(peak_layer_elements, elements);
+    };
+    for (const CompiledLayerPlan& layer : compiled.net.layer_plans)
+        accumulate_layer(layer);
+    if (compiled.speculative.kind == SpeculativeModelKind::Mtp)
+    {
+        for (const CompiledLayerPlan& layer : compiled.speculative.net.layer_plans)
+            accumulate_layer(layer);
     }
     uint64_t workspace = saturating_multiply_u64(saturating_multiply_u64(peak_layer_elements, rows), sizeof(float));
     if (device_index == compiled.opt.vulkan_device_index)

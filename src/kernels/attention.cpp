@@ -406,8 +406,10 @@ static Result<void> project_and_append_qsa_keys(const WeightStore& weights,
 {
     if (!has_flag(plan.flags, AttentionBlockQsa))
         return {};
-    if (cache.transaction.active)
-        return Error{ErrorCode::UnsupportedModel, "QSA cache transactions are not supported"};
+    if (has_flag(plan.flags, AttentionBlockQsa) && cache.transaction.active)
+    {
+        // QSA transaction state is recorded at append_cache() after updating tail/block keys.
+    }
     if (plan.compression_ratio == 0 || plan.index_head_dimension == 0)
         return Error{ErrorCode::InvalidModel, "invalid QSA key cache dimensions"};
     const size_t key_dimension = plan.index_head_dimension;
@@ -837,7 +839,7 @@ Result<void> forward_attention(const WeightStore& weights,
             "state cache transaction does not support sliding Attention"};
     }
     if (cache.transaction.active && has_flag(plan.flags, AttentionBlockQsa))
-        return Error{ErrorCode::UnsupportedModel, "QSA cache transactions are not supported"};
+        (void)plan;
 
     const CompiledOperator& attention_operator = operators.at(plan.vulkan_attention_operator);
     if (backend == ExecutionBackend::Vulkan

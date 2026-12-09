@@ -59,13 +59,16 @@ const std::vector<uint32_t>& Model::vulkan_device_indices() const noexcept
     return compiled->opt.vulkan_device_indices;
 }
 
-Result<std::vector<int32_t>> Model::encode(std::string_view messages, bool enable_thinking) const
+Result<std::vector<int32_t>> Model::encode(std::string_view messages,
+                                           bool enable_thinking,
+                                           std::string_view reasoning_effort,
+                                           bool preserve_thinking) const
 {
     if (!compiled->tokenizer)
         return Error{ErrorCode::UnsupportedModel, "native text requires supported tokenizer assets in the model directory"};
     try
     {
-        return compiled->tokenizer->encode_chat(messages, enable_thinking);
+        return compiled->tokenizer->encode_chat(messages, enable_thinking, reasoning_effort, preserve_thinking);
     }
     catch (const std::invalid_argument& error)
     {
