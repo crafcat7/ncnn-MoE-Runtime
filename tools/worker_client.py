@@ -48,6 +48,13 @@ RUNTIME_SETTINGS = (
 )
 
 
+def _set_optional(payload: dict[str, Any], values: tuple[tuple[str, Any], ...]) -> None:
+    """Copy non-empty optional request fields into the payload."""
+    for key, value in values:
+        if value not in (None, [], ""):
+            payload[key] = value
+
+
 class AdapterError(RuntimeError):
     """The model directory or tokenizer metadata is unsupported or invalid."""
 
@@ -463,13 +470,11 @@ class WorkerClient:
             "max_new_tokens": max_new_tokens, "temperature": temperature, "top_k": top_k,
             "top_p": top_p, "min_p": min_p, "metrics_interval_ms": metrics_interval_ms,
         }
-        for key, value in (
+        _set_optional(payload, (
             ("assistant_prefix", assistant_prefix), ("enable_thinking", enable_thinking),
             ("reasoning_effort", reasoning_effort), ("preserve_thinking", preserve_thinking),
             ("context_tokens", context_tokens), ("extra_stop_tokens", extra_stop_tokens),
-        ):
-            if value not in (None, [], ""):
-                payload[key] = value
+        ))
 
         self._send(payload)
         tokens: list[int] = []
@@ -516,10 +521,8 @@ class WorkerClient:
                 enable_thinking: bool | None = None, reasoning_effort: str | None = None,
                 preserve_thinking: bool | None = None, context_tokens: int | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"op": "compact", "session_id": session_id, "messages": messages}
-        for key, value in (("enable_thinking", enable_thinking), ("reasoning_effort", reasoning_effort),
-                           ("preserve_thinking", preserve_thinking), ("context_tokens", context_tokens)):
-            if value is not None:
-                payload[key] = value
+        _set_optional(payload, (("enable_thinking", enable_thinking), ("reasoning_effort", reasoning_effort),
+                                ("preserve_thinking", preserve_thinking), ("context_tokens", context_tokens)))
         return self.request(payload, expected="compacted")
 
     def decode_image(self, codes: list[int] | tuple[int, ...], height: int, width: int,
@@ -539,12 +542,8 @@ class WorkerClient:
         payload: dict[str, Any] = {"op": "stats", "session_id": session_id}
         if messages is not None:
             payload["messages"] = messages
-            if enable_thinking is not None:
-                payload["enable_thinking"] = enable_thinking
-            if reasoning_effort is not None:
-                payload["reasoning_effort"] = reasoning_effort
-            if preserve_thinking is not None:
-                payload["preserve_thinking"] = preserve_thinking
+            _set_optional(payload, (("enable_thinking", enable_thinking), ("reasoning_effort", reasoning_effort),
+                                    ("preserve_thinking", preserve_thinking)))
         return self.request(payload, expected="stats")
 
     def close(self) -> None:

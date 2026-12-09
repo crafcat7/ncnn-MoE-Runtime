@@ -32,6 +32,7 @@ from tools.worker_client import (
 )
 
 _DEFAULT_SIZE_SPEC = f"{DEFAULT_IMAGE_SIZE[0]}x{DEFAULT_IMAGE_SIZE[1]}"
+REASONING_EFFORTS = ("xhigh", "high", "low", "off")
 
 
 def configure_standard_streams() -> None:
@@ -45,6 +46,11 @@ def configure_standard_streams() -> None:
 def _add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("model_pos", nargs="?", help="Model directory or GGUF file")
     parser.add_argument("--model", dest="model_opt", help="Model directory or GGUF file")
+
+
+def _add_reasoning_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, help="Reasoning effort (Qwen4)")
+    parser.add_argument("--no-preserve-thinking", action="store_true", help="Drop older turn reasoning history")
 
 
 def _add_worker_args(parser: argparse.ArgumentParser) -> None:
@@ -96,8 +102,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     run_p.add_argument("-o", "--output", help="Output path if the response generates an image")
     run_p.add_argument("--system", default="", help="System prompt")
     run_p.add_argument("--no-thinking", action="store_true")
-    run_p.add_argument("--reasoning-effort", choices=("xhigh", "high", "low", "off"), help="Reasoning effort (Qwen4)")
-    run_p.add_argument("--no-preserve-thinking", action="store_true", help="Drop older turn reasoning history")
+    _add_reasoning_args(run_p)
     _add_worker_args(run_p)
     _add_gen_args(run_p)
 
@@ -120,8 +125,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     chat_p.add_argument("--video", action="append", default=[], help="Initial video attachment (repeatable)")
     chat_p.add_argument("--audio", action="append", default=[], help="Initial WAV audio attachment (repeatable)")
     chat_p.add_argument("--no-thinking", action="store_true")
-    chat_p.add_argument("--reasoning-effort", choices=("xhigh", "high", "low", "off"), help="Reasoning effort (Qwen4)")
-    chat_p.add_argument("--no-preserve-thinking", action="store_true", help="Drop older turn reasoning history")
+    _add_reasoning_args(chat_p)
     chat_p.add_argument("--ephemeral", action="store_true")
     _add_worker_args(chat_p)
     _add_gen_args(chat_p)
