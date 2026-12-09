@@ -877,13 +877,7 @@ static Result<void> propose_mtp(const CompiledModel& model,
             LayerState& layer_state = state.execution_state;
             layer_state.reset();
             ExpertDispatchOptions options;
-            options.expert_count = static_cast<uint32_t>(layer.moe.experts.size());
-            options.top_k = layer.moe.top_k;
-            options.score_function = layer.moe.score_function;
-            options.normalization = layer.moe.normalization;
-            options.routed_scaling_factor = layer.moe.routed_scaling_factor;
-            if (layer.moe.router_selection_bias != invalid_tensor_handle)
-                options.selection_bias = model.weights.at(layer.moe.router_selection_bias).float32_values();
+            init_route_options(model, layer.moe, options);
             const bool hybrid_experts = model.opt.hybrid_mode == HybridMode::HybridExperts;
             std::string device_error;
             if (!fused->forward(*output_hidden, token, state.mtp_pending_target_position + row,
@@ -917,24 +911,10 @@ static Result<void> propose_mtp(const CompiledModel& model,
                 return executed.error();
             }
             std::vector<MoeCombineInput_vulkan>& inputs = state.expert_scratch.combine_inputs;
-            inputs.clear();
-            inputs.reserve(layer_state.active_experts().size());
-            for (const auto& active : layer_state.active_experts())
+            if (!collect_combine_inputs(layer_state, inputs))
             {
-                if (active.device_output && !active.device_output->empty())
-                {
-                    inputs.push_back({nullptr, active.device_output, active.batch.routes});
-                }
-                else if (active.output.rows() != 0)
-                {
-                    inputs.push_back({&active.output, nullptr, active.batch.routes});
-                }
-                else
-                {
-                    inputs.clear();
-                    layer_state.reset();
-                    return Error{ErrorCode::InternalError, "speculative gated residual Vulkan Expert output is missing"};
-                }
+                layer_state.reset();
+                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan Expert output is missing"};
             }
             if ((layer.moe.has_shared_expert && !layer_state.shared_expert_device_output)
                 || !GatedResidualLayer_vulkan::defer_combine(inputs, token.size(), model.descriptor.hidden_size,

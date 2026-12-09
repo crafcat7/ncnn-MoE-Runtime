@@ -434,6 +434,37 @@ static void run_shared_overlap(void* raw)
     return {};
 }
 
+void init_route_options(const CompiledModel& model, const MoeBlockPlan& moe, ExpertDispatchOptions& options)
+{
+    options.expert_count = static_cast<uint32_t>(moe.experts.size());
+    options.top_k = moe.top_k;
+    options.score_function = moe.score_function;
+    options.normalization = moe.normalization;
+    options.routed_scaling_factor = moe.routed_scaling_factor;
+    options.jitter = moe.jitter;
+    if (moe.router_selection_bias != invalid_tensor_handle)
+        options.selection_bias = model.weights.at(moe.router_selection_bias).float32_values();
+}
+
+bool collect_combine_inputs(LayerState& layer_state, std::vector<MoeCombineInput_vulkan>& inputs)
+{
+    inputs.clear();
+    inputs.reserve(layer_state.active_experts().size());
+    for (const ExpertState& active : layer_state.active_experts())
+    {
+        if (active.device_output && !active.device_output->empty())
+            inputs.push_back({nullptr, active.device_output, active.batch.routes});
+        else if (active.output.rows() != 0)
+            inputs.push_back({&active.output, nullptr, active.batch.routes});
+        else
+        {
+            inputs.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
 static ExpertDispatchOptions route_opt(const CompiledModel& model,
                                        const MoeBlockPlan& moe,
                                        std::span<const int32_t> input_ids,
@@ -441,16 +472,9 @@ static ExpertDispatchOptions route_opt(const CompiledModel& model,
                                        std::span<const uint8_t> token_is_vision = {})
 {
     ExpertDispatchOptions options;
-    options.expert_count = static_cast<uint32_t>(moe.experts.size());
-    options.top_k = moe.top_k;
+    init_route_options(model, moe, options);
     options.group_count = moe.router_group_count;
     options.top_k_groups = moe.router_top_k_groups;
-    options.score_function = moe.score_function;
-    options.normalization = moe.normalization;
-    options.routed_scaling_factor = moe.routed_scaling_factor;
-    options.jitter = moe.jitter;
-    if (moe.router_selection_bias != invalid_tensor_handle)
-        options.selection_bias = model.weights.at(moe.router_selection_bias).float32_values();
     if (moe.router_selection_bias_vl != invalid_tensor_handle)
         options.vision_selection_bias = model.weights.at(moe.router_selection_bias_vl).float32_values();
     if (!token_is_vision.empty())
@@ -1509,22 +1533,8 @@ Result<void> forward_model(const CompiledModel& model,
         if (gpu_chain)
         {
             auto& inputs = state.expert_scratch.combine_inputs;
-            inputs.clear();
-            for (const auto& active : layer_state.active_experts())
-            {
-                if (active.device_output && !active.device_output->empty())
-                {
-                    inputs.push_back({nullptr, active.device_output, active.batch.routes});
-                }
-                else if (active.output.rows() != 0)
-                {
-                    inputs.push_back({&active.output, nullptr, active.batch.routes});
-                }
-                else
-                {
-                    return Error{ErrorCode::InternalError, "continuous gated residual Vulkan Expert output is not resident"};
-                }
-            }
+            if (!collect_combine_inputs(layer_state, inputs))
+                return Error{ErrorCode::InternalError, "continuous gated residual Vulkan Expert output is not resident"};
             if ((moe.has_shared_expert && !layer_state.shared_expert_device_output)
                 || !GatedResidualLayer_vulkan::defer_combine(inputs, input_ids.size(), model.descriptor.hidden_size,
                                                              layer_state.shared_expert_device_output, state.gated_residual_layer))
@@ -3080,16 +3090,7 @@ static Result<RouterPredictionOutcome> run_predict(const CompiledModel& model,
     }
 
     ExpertDispatchOptions options;
-    options.expert_count = static_cast<uint32_t>(next_layer.moe.experts.size());
-    options.top_k = next_layer.moe.top_k;
-    options.score_function = next_layer.moe.score_function;
-    options.normalization = next_layer.moe.normalization;
-    options.routed_scaling_factor = next_layer.moe.routed_scaling_factor;
-    options.jitter = next_layer.moe.jitter;
-    if (next_layer.moe.router_selection_bias != invalid_tensor_handle)
-    {
-        options.selection_bias = model.weights.at(next_layer.moe.router_selection_bias).float32_values();
-    }
+    init_route_options(model, next_layer.moe, options);
     ExpertDispatchPlan predicted_plan;
     auto dispatched = forward_router(predicted_logits.values(),
                                      1,
