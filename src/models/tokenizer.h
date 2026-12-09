@@ -79,6 +79,10 @@ private:
         bool terminal = false;
     };
 
+    // Appends one added-token spelling to the matcher trie. Returns false when
+    // the node budget is exceeded or the spelling already maps to another id.
+    static bool add_added_token(std::vector<AddedTokenNode>& trie, std::string_view content, uint32_t id);
+
     enum class Family : uint8_t
     {
         None,

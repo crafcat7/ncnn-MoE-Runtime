@@ -1487,6 +1487,38 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
     return true;
 }
 
+bool Tokenizer::add_added_token(std::vector<AddedTokenNode>& trie, std::string_view content, uint32_t id)
+{
+    uint32_t node = 0;
+    for (const char character : content)
+    {
+        const uint8_t byte = static_cast<uint8_t>(static_cast<unsigned char>(character));
+        auto& edges = trie[node].edges;
+        const auto edge = std::lower_bound(edges.begin(), edges.end(), byte,
+                                           [](const auto& item, uint8_t value) { return item.first < value; });
+        if (edge != edges.end() && edge->first == byte)
+        {
+            node = edge->second;
+            continue;
+        }
+        if (trie.size() >= std::numeric_limits<uint32_t>::max())
+            return false;
+        const uint32_t child = static_cast<uint32_t>(trie.size());
+        trie.emplace_back();
+        auto& parent_edges = trie[node].edges;
+        const auto insert_at = std::lower_bound(parent_edges.begin(), parent_edges.end(), byte,
+                                                [](const auto& item, uint8_t value) { return item.first < value; });
+        parent_edges.insert(insert_at, {byte, child});
+        node = child;
+    }
+    AddedTokenNode& terminal = trie[node];
+    if (terminal.terminal && terminal.token_id != id)
+        return false;
+    terminal.token_id = id;
+    terminal.terminal = true;
+    return true;
+}
+
 bool Tokenizer::load_impl(const std::string& model_directory, const std::string& asset_directory, size_t vocabulary_size)
 {
     static const std::string qwen3_regex = R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
@@ -2685,33 +2717,8 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     std::vector<AddedTokenNode> new_added_token_trie(1);
     for (const AddedToken& token : new_added_tokens)
     {
-        uint32_t node_index = 0;
-        for (const char character : token.content)
-        {
-            const uint8_t byte = static_cast<uint8_t>(static_cast<unsigned char>(character));
-            const auto& edges = new_added_token_trie[node_index].edges;
-            auto edge = std::lower_bound(edges.begin(), edges.end(), byte,
-                                         [](const auto& item, uint8_t value) { return item.first < value; });
-            if (edge == edges.end() || edge->first != byte)
-            {
-                if (new_added_token_trie.size() >= std::numeric_limits<uint32_t>::max())
-                    throw std::runtime_error("added-token matcher exceeds supported size");
-                const uint32_t child = static_cast<uint32_t>(new_added_token_trie.size());
-                new_added_token_trie.emplace_back();
-                auto& parent_edges = new_added_token_trie[node_index].edges;
-                const auto insert_at = std::lower_bound(parent_edges.begin(), parent_edges.end(), byte,
-                                                        [](const auto& item, uint8_t value) { return item.first < value; });
-                parent_edges.insert(insert_at, {byte, child});
-                node_index = child;
-            }
-            else
-                node_index = edge->second;
-        }
-        AddedTokenNode& terminal = new_added_token_trie[node_index];
-        if (terminal.terminal && terminal.token_id != token.id)
+        if (!add_added_token(new_added_token_trie, token.content, token.id))
             return false;
-        terminal.token_id = token.id;
-        terminal.terminal = true;
     }
 
     index.swap(new_index);
@@ -2919,33 +2926,8 @@ bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary
     std::vector<AddedTokenNode> new_added_token_trie(1);
     for (const Qwen4AddedToken& token : new_added_tokens)
     {
-        uint32_t node_index = 0;
-        for (const char character : token.content)
-        {
-            const uint8_t byte = static_cast<uint8_t>(static_cast<unsigned char>(character));
-            auto& edges = new_added_token_trie[node_index].edges;
-            auto edge = std::lower_bound(edges.begin(), edges.end(), byte,
-                                         [](const auto& item, uint8_t value) { return item.first < value; });
-            if (edge == edges.end() || edge->first != byte)
-            {
-                if (new_added_token_trie.size() >= std::numeric_limits<uint32_t>::max())
-                    return false;
-                const uint32_t child = static_cast<uint32_t>(new_added_token_trie.size());
-                new_added_token_trie.emplace_back();
-                auto& parent_edges = new_added_token_trie[node_index].edges;
-                const auto insert_at = std::lower_bound(parent_edges.begin(), parent_edges.end(), byte,
-                                                        [](const auto& item, uint8_t value) { return item.first < value; });
-                parent_edges.insert(insert_at, {byte, child});
-                node_index = child;
-            }
-            else
-                node_index = edge->second;
-        }
-        AddedTokenNode& terminal = new_added_token_trie[node_index];
-        if (terminal.terminal && terminal.token_id != token.id)
+        if (!add_added_token(new_added_token_trie, token.content, token.id))
             return false;
-        terminal.token_id = token.id;
-        terminal.terminal = true;
     }
 
     std::vector<int32_t> new_stops;
@@ -3322,33 +3304,8 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
             if (!set_entry(id, content, special))
                 return false;
             rstrip[id] = strip ? 1 : 0;
-            uint32_t node_index = 0;
-            for (const char character : content)
-            {
-                const uint8_t byte = static_cast<uint8_t>(static_cast<unsigned char>(character));
-                auto& edges = added_token_trie[node_index].edges;
-                auto edge = std::lower_bound(edges.begin(), edges.end(), byte,
-                                             [](const auto& item, uint8_t value) { return item.first < value; });
-                if (edge == edges.end() || edge->first != byte)
-                {
-                    if (added_token_trie.size() >= std::numeric_limits<uint32_t>::max())
-                        return false;
-                    const uint32_t child = static_cast<uint32_t>(added_token_trie.size());
-                    added_token_trie.emplace_back();
-                    auto& parent_edges = added_token_trie[node_index].edges;
-                    const auto insert_at = std::lower_bound(parent_edges.begin(), parent_edges.end(), byte,
-                                                            [](const auto& item, uint8_t value) { return item.first < value; });
-                    parent_edges.insert(insert_at, {byte, child});
-                    node_index = child;
-                }
-                else
-                    node_index = edge->second;
-            }
-            AddedTokenNode& terminal = added_token_trie[node_index];
-            if (terminal.terminal && terminal.token_id != id)
+            if (!add_added_token(added_token_trie, content, id))
                 return false;
-            terminal.token_id = id;
-            terminal.terminal = true;
             return true;
         };
 
