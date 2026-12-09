@@ -676,14 +676,22 @@ struct WorkerMultimodalPrompt
     std::vector<WorkerMediaIdentity> media;
 };
 
+// Converts a UTF-8 protocol path to a filesystem path. Protocol strings are
+// UTF-8 while native file APIs use the active Windows code page.
+static std::filesystem::path native_path(std::string_view utf8)
+{
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
+
 // Stable per-file identity used by the encode cache and the prefix guard.
 static std::string file_media_key(const std::string& path)
 {
     std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
+    const std::filesystem::path native = native_path(path);
+    const auto size = std::filesystem::file_size(native, error);
     if (error)
         return {};
-    const auto time = std::filesystem::last_write_time(path, error);
+    const auto time = std::filesystem::last_write_time(native, error);
     if (error)
         return {};
     return path + "|" + std::to_string(static_cast<uint64_t>(size))
@@ -692,7 +700,7 @@ static std::string file_media_key(const std::string& path)
 
 static std::vector<uint8_t> read_bytes_file(const std::string& path, const char* kind)
 {
-    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    std::ifstream stream(native_path(path), std::ios::binary | std::ios::ate);
     if (!stream)
         throw std::invalid_argument(std::string("cannot open the ") + kind + " file");
     const std::streamoff size = stream.tellg();
@@ -2133,7 +2141,7 @@ private:
             return;
         }
         const std::vector<uint8_t>& bmp = decoded.value();
-        std::ofstream out(*out_path, std::ios::binary | std::ios::trunc);
+        std::ofstream out(native_path(*out_path), std::ios::binary | std::ios::trunc);
         if (!out)
             throw std::runtime_error("cannot open decode_image output file: " + *out_path);
         out.write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));
