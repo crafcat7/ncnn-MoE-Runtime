@@ -93,6 +93,8 @@ void main()
     const uint query_base = (row * p.heads + head) * p.dimension;
     const float inv_sqrt_dim = inversesqrt(float(p.dimension));
 
+    // Every lane walks the same item, so the sparse token mapping below stays
+    // workgroup-uniform and does not diverge.
     for (uint item = item_begin; item < item_end; ++item)
     {
         const uint token = sparse

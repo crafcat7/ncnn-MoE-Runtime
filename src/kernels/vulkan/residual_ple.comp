@@ -52,6 +52,8 @@ void main()
     uint column = gl_GlobalInvocationID.x;
     uint row = gl_GlobalInvocationID.y;
     uint expanded = p.hidden * p.copies;
+    // p.mode is a push-constant uniform: the mode branches below are uniform
+    // across every workgroup and never diverge.
     if (p.mode == 0u || p.mode == 5u)
     {
         uint group = gl_WorkGroupID.x;

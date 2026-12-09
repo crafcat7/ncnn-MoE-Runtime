@@ -37,20 +37,20 @@ struct ScopedMtpResidualWorkspace
     { workspace.reset(); }
 };
 
-static uint32_t mtp_hidden_columns(const CompiledModel& model) noexcept
+static uint32_t mtp_columns(const CompiledModel& model) noexcept
 {
     if (model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
         return model.descriptor.hidden_size * model.descriptor.hyper_connection_multiplier;
     return model.descriptor.hidden_size;
 }
 
-static void grouped_rms_norm_rows(const ActivationBuffer& input,
-                                  const TensorData& weight,
-                                  uint32_t group_size,
-                                  uint32_t groups,
-                                  float epsilon,
-                                  float weight_offset,
-                                  ActivationBuffer& output)
+static void grouped_rms_norm(const ActivationBuffer& input,
+                             const TensorData& weight,
+                             uint32_t group_size,
+                             uint32_t groups,
+                             float epsilon,
+                             float weight_offset,
+                             ActivationBuffer& output)
 {
     output.reset(input.rows() * groups, group_size, false);
     const bool bf16 = weight.dtype == DType::BFloat16;
@@ -390,7 +390,7 @@ static Result<void> forward_mtp_input(const CompiledModel& model,
                                       AttentionScratch& scratch,
                                       ActivationBuffer& output)
 {
-    const uint32_t expected_columns = mtp_hidden_columns(model);
+    const uint32_t expected_columns = mtp_columns(model);
     if (input_ids.empty()
         || input_ids.size() != target_hidden.rows()
         || target_hidden.columns() != expected_columns)
@@ -420,13 +420,13 @@ static Result<void> forward_mtp_input(const CompiledModel& model,
                        model.opt.optimization_flags,
                        model.operators.find_weight(model.speculative.mtp_fc_embedding_weight));
         ActivationBuffer& h_norm_rows = scratch.query;
-        grouped_rms_norm_rows(target_hidden,
-                              model.weights.at(model.speculative.mtp_hidden_norm_weight),
-                              hidden_size,
-                              multiplier,
-                              model.descriptor.norm_epsilon,
-                              model.descriptor.norm_weight_offset,
-                              h_norm_rows);
+        grouped_rms_norm(target_hidden,
+                         model.weights.at(model.speculative.mtp_hidden_norm_weight),
+                         hidden_size,
+                         multiplier,
+                         model.descriptor.norm_epsilon,
+                         model.descriptor.norm_weight_offset,
+                         h_norm_rows);
         ActivationBuffer& h_proj = scratch.gate;
         forward_linear(model.weights.at(model.speculative.mtp_fc_hidden_weight),
                        h_norm_rows,
@@ -619,7 +619,7 @@ static Result<void> append_mtp_context(const CompiledModel& model,
 static Result<void> update_mtp_context(const CompiledModel& model,
                                        SessionState& state)
 {
-    const uint32_t expected_columns = mtp_hidden_columns(model);
+    const uint32_t expected_columns = mtp_columns(model);
     const ActivationBuffer& target_hidden = state.speculative_main_hidden;
     if (target_hidden.rows() == 0
         || target_hidden.columns() != expected_columns)
@@ -808,7 +808,7 @@ static Result<void> propose_mtp(const CompiledModel& model,
             ErrorCode::InvalidArgument,
             "Qwen MTP proposal requires a token sampler"};
     }
-    const uint32_t expected_columns = mtp_hidden_columns(model);
+    const uint32_t expected_columns = mtp_columns(model);
     if (input_id < 0
         || static_cast<uint32_t>(input_id)
                >= model.descriptor.vocabulary_size

@@ -615,7 +615,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                                         std::string& error,
                                         std::span<const int64_t> mrope_positions,
                                         bool download_normalized,
-                                        bool attention_only) const
+                                        bool attn_only) const
 {
     error.clear();
     const auto fail = [&](const char* stage) { error = stage; return false; };
@@ -787,7 +787,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
 
     // MTP draft context appends only record Attention and commit its cache
     // before the FFN half of the chain.
-    if (attention_only)
+    if (attn_only)
     {
         if (submit_wait(cmd, impl.context->device()) != 0)
         {
