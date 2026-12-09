@@ -42,33 +42,12 @@ struct LatentCacheUndo
     LatentVectorUndo index_compressor_pending_scores;
     LatentVectorUndo index_compressor_previous_values;
     LatentVectorUndo index_compressor_previous_scores;
-
-    [[nodiscard]] uint64_t allocated_bytes() const noexcept
-    {
-        return static_cast<uint64_t>(latent_window.values.capacity()
-                                     + compressor_pending_values.values.capacity()
-                                     + compressor_pending_scores.values.capacity()
-                                     + compressor_previous_values.values.capacity()
-                                     + compressor_previous_scores.values.capacity()
-                                     + index_compressor_pending_values.values.capacity()
-                                     + index_compressor_pending_scores.values.capacity()
-                                     + index_compressor_previous_values.values.capacity()
-                                     + index_compressor_previous_scores.values.capacity())
-               * sizeof(float);
-    }
 };
 
 struct RecurrentSnapshot
 {
     std::vector<float> recurrent_convolution;
     std::vector<float> recurrent_state;
-
-    [[nodiscard]] uint64_t allocated_bytes() const noexcept
-    {
-        return static_cast<uint64_t>(recurrent_convolution.capacity()
-                                     + recurrent_state.capacity())
-               * sizeof(float);
-    }
 };
 
 struct QsaSnapshot
@@ -76,11 +55,6 @@ struct QsaSnapshot
     size_t block_keys_size = 0;
     std::vector<uint16_t> index_key_tail;
     bool valid = false;
-
-    [[nodiscard]] uint64_t allocated_bytes() const noexcept
-    {
-        return static_cast<uint64_t>(index_key_tail.capacity()) * sizeof(uint16_t);
-    }
 };
 
 struct PleSnapshot
@@ -89,12 +63,6 @@ struct PleSnapshot
     std::vector<float> convolution_state;
     uint32_t first_slot = 0;
     bool valid = false;
-
-    [[nodiscard]] uint64_t allocated_bytes() const noexcept
-    {
-        return static_cast<uint64_t>(token_history.capacity()) * sizeof(int32_t)
-               + static_cast<uint64_t>(convolution_state.capacity()) * sizeof(float);
-    }
 };
 
 // Session transactions record reversible KV, DeltaNet, QSA, PLE, and latent state.
@@ -120,25 +88,44 @@ struct LayerCacheTransaction
 
     [[nodiscard]] uint64_t allocated_bytes() const noexcept
     {
-        uint64_t bytes = initial.allocated_bytes()
-                         + initial_qsa.allocated_bytes()
-                         + initial_ple.allocated_bytes()
-                         + static_cast<uint64_t>(rows.capacity())
-                               * sizeof(RecurrentSnapshot)
-                         + static_cast<uint64_t>(qsa_rows.capacity())
-                               * sizeof(QsaSnapshot)
-                         + static_cast<uint64_t>(ple_rows.capacity())
-                               * sizeof(PleSnapshot);
+        const auto snapshot_bytes = [](const RecurrentSnapshot& snapshot) {
+            return static_cast<uint64_t>(snapshot.recurrent_convolution.capacity()
+                                         + snapshot.recurrent_state.capacity())
+                   * sizeof(float);
+        };
+        const auto qsa_bytes = [](const QsaSnapshot& snapshot) {
+            return static_cast<uint64_t>(snapshot.index_key_tail.capacity()) * sizeof(uint16_t);
+        };
+        const auto ple_bytes = [](const PleSnapshot& snapshot) {
+            return static_cast<uint64_t>(snapshot.token_history.capacity()) * sizeof(int32_t)
+                   + static_cast<uint64_t>(snapshot.convolution_state.capacity()) * sizeof(float);
+        };
+        const auto undo_bytes = [](const LatentCacheUndo& undo) {
+            return static_cast<uint64_t>(undo.latent_window.values.capacity()
+                                         + undo.compressor_pending_values.values.capacity()
+                                         + undo.compressor_pending_scores.values.capacity()
+                                         + undo.compressor_previous_values.values.capacity()
+                                         + undo.compressor_previous_scores.values.capacity()
+                                         + undo.index_compressor_pending_values.values.capacity()
+                                         + undo.index_compressor_pending_scores.values.capacity()
+                                         + undo.index_compressor_previous_values.values.capacity()
+                                         + undo.index_compressor_previous_scores.values.capacity())
+                   * sizeof(float);
+        };
+
+        uint64_t bytes = snapshot_bytes(initial) + qsa_bytes(initial_qsa) + ple_bytes(initial_ple)
+                         + static_cast<uint64_t>(rows.capacity()) * sizeof(RecurrentSnapshot)
+                         + static_cast<uint64_t>(qsa_rows.capacity()) * sizeof(QsaSnapshot)
+                         + static_cast<uint64_t>(ple_rows.capacity()) * sizeof(PleSnapshot);
         for (const RecurrentSnapshot& row : rows)
-            bytes += row.allocated_bytes();
+            bytes += snapshot_bytes(row);
         for (const QsaSnapshot& row : qsa_rows)
-            bytes += row.allocated_bytes();
+            bytes += qsa_bytes(row);
         for (const PleSnapshot& row : ple_rows)
-            bytes += row.allocated_bytes();
-        bytes += static_cast<uint64_t>(latent_undo.capacity())
-                 * sizeof(LatentCacheUndo);
+            bytes += ple_bytes(row);
+        bytes += static_cast<uint64_t>(latent_undo.capacity()) * sizeof(LatentCacheUndo);
         for (const LatentCacheUndo& undo : latent_undo)
-            bytes += undo.allocated_bytes();
+            bytes += undo_bytes(undo);
         return bytes;
     }
 };
