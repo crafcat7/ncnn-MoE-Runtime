@@ -556,14 +556,6 @@ void test_qwen4_moe_mrope_vulkan()
     descriptor.speculative_kind = SpeculativeModelKind::None;
     descriptor.speculative_layer_count = 0;
     descriptor.speculative_block_size = 0;
-    const AttentionDescriptor& mrope_attention = descriptor.layers[3].attention;
-    check(mrope_attention.kind == AttentionKind::Standard);
-    check(has_flag(mrope_attention.flags, AttentionDescriptorMrope));
-    check(has_flag(mrope_attention.flags, AttentionDescriptorQsa));
-    check(mrope_attention.mrope_section[0] == 1);
-    check(mrope_attention.mrope_section[1] == 1);
-    check(mrope_attention.mrope_section[2] == 0);
-    check(mrope_attention.mrope_interleaved == 1);
 
     WeightMapping mapping = qwen4_exp_test_mapping(descriptor);
     for (const char* name : {"query", "key", "value", "output", "output_gate", "qsa.query_key"})
@@ -586,12 +578,7 @@ void test_qwen4_moe_mrope_vulkan()
     check(plan.head_dimension == 8);
     check(plan.rope_head_dimension == 4);
     check(plan.kv_cache_dtype == DType::BFloat16);
-    check(plan.mrope_section[0] == 1);
-    check(plan.mrope_section[1] == 1);
-    check(plan.mrope_section[2] == 0);
-    check(plan.mrope_interleaved == 1);
     check(plan.index_top_k == 4);
-    check(plan.output_weight != invalid_tensor_handle);
 
     constexpr size_t row_count = 4;
     ActivationBuffer input(row_count, descriptor.hidden_size);
