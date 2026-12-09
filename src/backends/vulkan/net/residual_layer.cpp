@@ -973,7 +973,7 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel& model,
 {
     if (!head_layer)
         head_layer = model.gated_residual_device_head.get();
-    if (!head_layer || !workspace.active())
+    if (!workspace.active())
         return false;
     if (!produce_logits && !pre_head_hidden)
         return true;

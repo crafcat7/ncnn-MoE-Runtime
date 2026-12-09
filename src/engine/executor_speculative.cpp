@@ -106,17 +106,6 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
                                               AttentionScratch& attention_scratch)
 {
     const Net& graph = model.speculative.net;
-    if (plan_index >= graph.layer_plans.size()
-        || execution.attention >= graph.layers.size()
-        || execution.router >= graph.layers.size()
-        || execution.expert_dispatch >= graph.layers.size()
-        || execution.expert_group >= graph.layers.size()
-        || execution.combine >= graph.layers.size())
-    {
-        return Error{
-            ErrorCode::InternalError,
-            "speculative execution graph has an incomplete layer binding"};
-    }
     const CompiledLayerPlan& layer = graph.layer_plans[plan_index];
     const Layer& attention_node = graph.layers[execution.attention];
     const Layer& expert_group_node = graph.layers[execution.expert_group];
@@ -274,15 +263,7 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
                    model.opt.optimization_flags,
                    model.operators.find_weight(moe.router_weight));
     ExpertDispatchOptions dispatch_options;
-    dispatch_options.expert_count = static_cast<uint32_t>(moe.experts.size());
-    dispatch_options.top_k = moe.top_k;
-    dispatch_options.score_function = moe.score_function;
-    dispatch_options.normalization = moe.normalization;
-    dispatch_options.routed_scaling_factor = moe.routed_scaling_factor;
-    if (moe.router_selection_bias != invalid_tensor_handle)
-    {
-        dispatch_options.selection_bias = model.weights.at(moe.router_selection_bias).float32_values();
-    }
+    init_route_options(model, moe, dispatch_options);
     auto dispatched = forward_router(layer_state.router_logits.values(),
                                      static_cast<uint32_t>(layer_state.router_logits.rows()),
                                      dispatch_options,
@@ -291,8 +272,6 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
         return dispatched.error();
     prepare_experts(moe, layer_state, &statistics);
     const auto execute_shared = [&]() -> Result<void> {
-        if (execution.shared_expert_group >= graph.layers.size())
-            return Error{ErrorCode::InternalError, "speculative execution graph has no shared Expert binding"};
         const bool require_gpu = graph.layers[execution.shared_expert_group].backend == ExecutionBackend::Vulkan
                                  && uses_vulkan(model.opt.hybrid_mode);
         return forward_shared_expert(model, moe, layer_state.normalized, layer_state.shared_expert_output,
@@ -301,8 +280,6 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
 
     if (has_flag(graph.layers[execution.expert_dispatch].flags, LayerRequestExperts))
     {
-        if (!moe.has_shared_expert || execution.shared_expert_group >= graph.layers.size())
-            return Error{ErrorCode::InternalError, "speculative execution graph has no shared Expert binding"};
         auto requested = request_experts(model,
                                          moe,
                                          layer_state,
@@ -384,22 +361,13 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
     return {};
 }
 
-static Result<void> forward_mtp_input(const CompiledModel& model,
-                                      std::span<const int32_t> input_ids,
-                                      const ActivationBuffer& target_hidden,
-                                      AttentionScratch& scratch,
-                                      ActivationBuffer& output)
+static void forward_mtp_input(const CompiledModel& model,
+                              std::span<const int32_t> input_ids,
+                              const ActivationBuffer& target_hidden,
+                              AttentionScratch& scratch,
+                              ActivationBuffer& output)
 {
     const uint32_t expected_columns = mtp_columns(model);
-    if (input_ids.empty()
-        || input_ids.size() != target_hidden.rows()
-        || target_hidden.columns() != expected_columns)
-    {
-        return Error{
-            ErrorCode::InvalidArgument,
-            "invalid Qwen MTP input batch"};
-    }
-
     ActivationBuffer& emb = scratch.normalized;
     forward_embedding(model.weights.at(model.token_embedding),
                       input_ids,
@@ -446,7 +414,7 @@ static Result<void> forward_mtp_input(const CompiledModel& model,
                     dst_stream[col] = e_row[col] + h_row[col];
             }
         }
-        return {};
+        return;
     }
 
     ActivationBuffer& norm = scratch.query;
@@ -473,7 +441,7 @@ static Result<void> forward_mtp_input(const CompiledModel& model,
                    output,
                    model.opt.optimization_flags,
                    model.operators.find_weight(model.speculative.mtp_input_projection_weight));
-    return {};
+    return;
 }
 
 static Result<void> forward_mtp(const CompiledModel& model,
@@ -482,19 +450,7 @@ static Result<void> forward_mtp(const CompiledModel& model,
                                 uint64_t position_offset, SessionStatistics& statistics,
                                 SessionState& state, ActivationBuffer& output)
 {
-    if (state.speculative_layers.size() != 1)
-    {
-        return Error{
-            ErrorCode::InvalidArgument,
-            "invalid Qwen MTP execution state"};
-    }
-    auto prepared = forward_mtp_input(model,
-                                      input_ids,
-                                      target_hidden,
-                                      state.attention_scratch,
-                                      output);
-    if (!prepared)
-        return prepared.error();
+    forward_mtp_input(model, input_ids, target_hidden, state.attention_scratch, output);
     auto executed = forward_speculative_layer(model,
                                               execution,
                                               0,
@@ -528,42 +484,23 @@ static Result<void> append_mtp_context(const CompiledModel& model,
 {
     const std::vector<SpeculativeModelPlan::LayerNodes>& layer_nodes = model.speculative.layer_nodes;
     const Net& graph = model.speculative.net;
+    // The compiled binding is mutable test/runtime state; keep the guard so a
+    // torn-down graph fails as an execution error instead of reading garbage.
     if (layer_nodes.size() != graph.layer_plans.size())
     {
         return Error{
             ErrorCode::InternalError,
             "speculative execution graph has an incomplete layer binding"};
     }
-    if (layer_nodes.size() != 1
-        || state.speculative_layers.size() != 1)
-    {
-        return Error{
-            ErrorCode::InvalidArgument,
-            "invalid Qwen MTP context state"};
-    }
     ActivationBuffer& prepared = state.mtp_draft_input;
-    auto prepared_status = forward_mtp_input(model,
-                                             input_ids,
-                                             target_hidden,
-                                             state.attention_scratch,
-                                             prepared);
-    if (!prepared_status)
-        return prepared_status.error();
+    forward_mtp_input(model, input_ids, target_hidden, state.attention_scratch, prepared);
     const SpeculativeModelPlan::LayerNodes& execution = layer_nodes.front();
-    if (execution.attention >= graph.layers.size())
-    {
-        return Error{
-            ErrorCode::InternalError,
-            "speculative execution graph has an incomplete layer binding"};
-    }
     const CompiledLayerPlan& layer = graph.layer_plans.front();
     if (model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
     {
         if (model.gated_residual_chain)
         {
             const auto& fused = model.operators.at_weight(layer.attention.output_weight).gated_residual_layer;
-            if (!fused)
-                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan layer is missing"};
             const ScopedMtpResidualWorkspace workspace_scope(state.gated_residual_layer);
             ExpertDispatchOptions dummy_options;
             ExpertDispatchPlan dummy_routes;
@@ -621,24 +558,10 @@ static Result<void> update_mtp_context(const CompiledModel& model,
 {
     const uint32_t expected_columns = mtp_columns(model);
     const ActivationBuffer& target_hidden = state.speculative_main_hidden;
-    if (target_hidden.rows() == 0
-        || target_hidden.columns() != expected_columns)
-    {
-        return Error{
-            ErrorCode::InternalError,
-            "target execution did not capture Qwen final hidden states"};
-    }
-
     const bool direct_alignment = !state.speculative_direct_alignment_ids.empty();
     const std::vector<int32_t>& input_ids = direct_alignment
                                                 ? state.speculative_direct_alignment_ids
                                                 : state.speculative_input_ids;
-    if (input_ids.size() != target_hidden.rows())
-    {
-        return Error{
-            ErrorCode::InternalError,
-            "Qwen MTP alignment IDs do not match target hidden states"};
-    }
     if (direct_alignment
         && state.mtp_pending_target_hidden.rows() != 0)
     {
@@ -828,17 +751,13 @@ static Result<void> propose_mtp(const CompiledModel& model,
     if (model.vulkan_runtime)
         vulkan_before = get_vulkan_statistics(model.vulkan_runtime);
     const std::vector<SpeculativeModelPlan::LayerNodes>& layer_nodes = model.speculative.layer_nodes;
+    // The compiled binding is mutable test/runtime state; keep the guard so a
+    // torn-down graph fails as an execution error instead of reading garbage.
     if (layer_nodes.size() != model.speculative.net.layer_plans.size())
     {
         return Error{
             ErrorCode::InternalError,
             "speculative execution graph has an incomplete layer binding"};
-    }
-    if (layer_nodes.size() != 1)
-    {
-        return Error{
-            ErrorCode::InvalidArgument,
-            "invalid Qwen MTP execution state"};
     }
     const SpeculativeModelPlan::LayerNodes& execution = layer_nodes.front();
 
@@ -863,16 +782,10 @@ static Result<void> propose_mtp(const CompiledModel& model,
         if (gpu_chain)
         {
             const Net& graph = model.speculative.net;
-            if (execution.expert_group >= graph.layers.size())
-                return Error{ErrorCode::InternalError, "speculative execution graph has an incomplete layer binding"};
             const CompiledLayerPlan& layer = graph.layer_plans.front();
             const Layer& expert_group_node = graph.layers[execution.expert_group];
-            auto prepared_status = forward_mtp_input(model, token, *input_hidden, state.attention_scratch, *output_hidden);
-            if (!prepared_status)
-                return prepared_status.error();
+            forward_mtp_input(model, token, *input_hidden, state.attention_scratch, *output_hidden);
             const auto& fused = model.operators.at_weight(layer.attention.output_weight).gated_residual_layer;
-            if (!fused)
-                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan layer is missing"};
             const ScopedMtpResidualWorkspace workspace_scope(state.gated_residual_layer);
             LayerState& layer_state = state.execution_state;
             layer_state.reset();

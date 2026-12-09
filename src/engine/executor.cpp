@@ -1146,10 +1146,9 @@ Result<void> forward_model(const CompiledModel& model,
             auto options = route_opt(model, moe, input_ids, state.expert_scratch.explicit_expert_ids);
             const bool hybrid_experts = model.opt.hybrid_mode == HybridMode::HybridExperts;
             std::string device_error;
-            if (!fused
-                || !fused->forward(hidden, input_ids, position_offset, state.layers[layer.layer_id], options,
-                                   layer_state.dispatch_plan, state.gated_residual_layer, device_error,
-                                   mrope_positions, hybrid_experts))
+            if (!fused->forward(hidden, input_ids, position_offset, state.layers[layer.layer_id], options,
+                                layer_state.dispatch_plan, state.gated_residual_layer, device_error,
+                                mrope_positions, hybrid_experts))
                 return Error{ErrorCode::InternalError, "continuous gated residual Vulkan layer " + std::to_string(layer.layer_id) + " execution failed: " + device_error};
             if (hybrid_experts && state.gated_residual_layer.host_input().rows() == input_ids.size())
             {
