@@ -384,10 +384,11 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
     return {};
 }
 
-static Result<ActivationBuffer> forward_mtp_input(const CompiledModel& model,
-                                                  std::span<const int32_t> input_ids,
-                                                  const ActivationBuffer& target_hidden,
-                                                  AttentionScratch& scratch)
+static Result<void> forward_mtp_input(const CompiledModel& model,
+                                      std::span<const int32_t> input_ids,
+                                      const ActivationBuffer& target_hidden,
+                                      AttentionScratch& scratch,
+                                      ActivationBuffer& output)
 {
     const uint32_t expected_columns = mtp_hidden_columns(model);
     if (input_ids.empty()
@@ -432,11 +433,11 @@ static Result<ActivationBuffer> forward_mtp_input(const CompiledModel& model,
                        h_proj,
                        model.opt.optimization_flags,
                        model.operators.find_weight(model.speculative.mtp_fc_hidden_weight));
-        ActivationBuffer combined(target_hidden.rows(), expected_columns);
+        output.reset(target_hidden.rows(), expected_columns, false);
         for (size_t row = 0; row < target_hidden.rows(); ++row)
         {
             const float* e_row = e_proj.row(row);
-            float* dst = combined.row(row);
+            float* dst = output.row(row);
             for (uint32_t stream = 0; stream < multiplier; ++stream)
             {
                 const float* h_row = h_proj.row(row * multiplier + stream);
@@ -445,7 +446,7 @@ static Result<ActivationBuffer> forward_mtp_input(const CompiledModel& model,
                     dst_stream[col] = e_row[col] + h_row[col];
             }
         }
-        return combined;
+        return {};
     }
 
     ActivationBuffer& norm = scratch.query;
@@ -467,17 +468,19 @@ static Result<ActivationBuffer> forward_mtp_input(const CompiledModel& model,
                     model.descriptor.hidden_size,
                     packed.row(row) + model.descriptor.hidden_size);
     }
-    return forward_linear(model.weights.at(model.speculative.mtp_input_projection_weight),
-                          packed,
-                          model.opt.optimization_flags,
-                          model.operators.find_weight(model.speculative.mtp_input_projection_weight));
+    forward_linear(model.weights.at(model.speculative.mtp_input_projection_weight),
+                   packed,
+                   output,
+                   model.opt.optimization_flags,
+                   model.operators.find_weight(model.speculative.mtp_input_projection_weight));
+    return {};
 }
 
-static Result<ActivationBuffer> forward_mtp(const CompiledModel& model,
-                                            const SpeculativeModelPlan::LayerNodes& execution,
-                                            std::span<const int32_t> input_ids, const ActivationBuffer& target_hidden,
-                                            uint64_t position_offset, SessionStatistics& statistics,
-                                            SessionState& state)
+static Result<void> forward_mtp(const CompiledModel& model,
+                                const SpeculativeModelPlan::LayerNodes& execution,
+                                std::span<const int32_t> input_ids, const ActivationBuffer& target_hidden,
+                                uint64_t position_offset, SessionStatistics& statistics,
+                                SessionState& state, ActivationBuffer& output)
 {
     if (state.speculative_layers.size() != 1)
     {
@@ -488,16 +491,16 @@ static Result<ActivationBuffer> forward_mtp(const CompiledModel& model,
     auto prepared = forward_mtp_input(model,
                                       input_ids,
                                       target_hidden,
-                                      state.attention_scratch);
+                                      state.attention_scratch,
+                                      output);
     if (!prepared)
         return prepared.error();
-    ActivationBuffer hidden = std::move(prepared).value();
     auto executed = forward_speculative_layer(model,
                                               execution,
                                               0,
                                               position_offset,
                                               state.speculative_layers.front(),
-                                              hidden,
+                                              output,
                                               statistics,
                                               state.execution_state,
                                               state.expert_scratch,
@@ -508,13 +511,13 @@ static Result<ActivationBuffer> forward_mtp(const CompiledModel& model,
         return executed.error();
     if (model.speculative.final_norm_weight != invalid_tensor_handle)
     {
-        forward_rms_norm(hidden,
+        forward_rms_norm(output,
                          model.weights.at(model.speculative.final_norm_weight),
                          model.descriptor.norm_epsilon,
-                         hidden,
+                         output,
                          model.descriptor.norm_weight_offset);
     }
-    return hidden;
+    return {};
 }
 
 static Result<void> append_mtp_context(const CompiledModel& model,
@@ -538,12 +541,14 @@ static Result<void> append_mtp_context(const CompiledModel& model,
             ErrorCode::InvalidArgument,
             "invalid Qwen MTP context state"};
     }
-    auto prepared = forward_mtp_input(model,
-                                      input_ids,
-                                      target_hidden,
-                                      state.attention_scratch);
-    if (!prepared)
-        return prepared.error();
+    ActivationBuffer& prepared = state.mtp_draft_input;
+    auto prepared_status = forward_mtp_input(model,
+                                             input_ids,
+                                             target_hidden,
+                                             state.attention_scratch,
+                                             prepared);
+    if (!prepared_status)
+        return prepared_status.error();
     const SpeculativeModelPlan::LayerNodes& execution = layer_nodes.front();
     if (execution.attention >= graph.layers.size())
     {
@@ -563,7 +568,7 @@ static Result<void> append_mtp_context(const CompiledModel& model,
             ExpertDispatchOptions dummy_options;
             ExpertDispatchPlan dummy_routes;
             std::string device_error;
-            if (!fused->forward(prepared.value(),
+            if (!fused->forward(prepared,
                                 input_ids,
                                 position_offset,
                                 state.speculative_layers.front(),
@@ -579,7 +584,7 @@ static Result<void> append_mtp_context(const CompiledModel& model,
             }
             return {};
         }
-        auto mixed = gr_pre(prepared.value(),
+        auto mixed = gr_pre(prepared,
                             model.weights,
                             model.operators,
                             layer.attention_gated_residual,
@@ -606,7 +611,7 @@ static Result<void> append_mtp_context(const CompiledModel& model,
                                              position_offset,
                                              state.speculative_layers.front(),
                                              state.attention_scratch,
-                                             prepared.value(),
+                                             prepared,
                                              model.opt.optimization_flags);
     return appended;
 }
@@ -659,9 +664,10 @@ static Result<void> update_mtp_context(const CompiledModel& model,
                                     : (has_pending ? 1 : 0) + target_hidden.rows() - 1;
     if (aligned_rows != 0)
     {
-        ActivationBuffer aligned_hidden(aligned_rows,
-                                        expected_columns);
-        std::vector<int32_t> aligned_ids;
+        ActivationBuffer& aligned_hidden = state.mtp_aligned_hidden;
+        aligned_hidden.reset(aligned_rows, expected_columns, false);
+        std::vector<int32_t>& aligned_ids = state.mtp_aligned_ids;
+        aligned_ids.clear();
         aligned_ids.reserve(aligned_rows);
         size_t output_row = 0;
         uint64_t aligned_position = state.speculative_main_hidden_position;
@@ -840,19 +846,18 @@ static Result<void> propose_mtp(const CompiledModel& model,
     proposal.logits.resize(model.speculative.block_size);
     proposal.confidence_logits.reserve(model.speculative.block_size);
     proposal.committed_context_rows = 1;
-    ActivationBuffer previous_hidden;
     const CompiledOperator* lm_head_operator = model.operators.find_weight(model.lm_head_weight);
     const ExecutionBackend lm_head_backend = shared_lm_head_backend(model);
     const bool gpu_chain = model.gated_residual_chain
                            && model.speculative.gated_residual_device_head != nullptr;
     int32_t previous_token = input_id;
+    const ActivationBuffer* input_hidden = &state.mtp_pending_target_hidden;
+    ActivationBuffer* output_hidden = &state.mtp_draft_input;
+    ActivationBuffer* spare_hidden = &state.mtp_prev_hidden;
     for (uint32_t row = 0;
          row < model.speculative.block_size;
          ++row)
     {
-        const ActivationBuffer& input_hidden = row == 0
-                                                   ? state.mtp_pending_target_hidden
-                                                   : previous_hidden;
         const std::span<const int32_t> token(&previous_token,
                                              1);
         if (gpu_chain)
@@ -862,9 +867,9 @@ static Result<void> propose_mtp(const CompiledModel& model,
                 return Error{ErrorCode::InternalError, "speculative execution graph has an incomplete layer binding"};
             const CompiledLayerPlan& layer = graph.layer_plans.front();
             const Layer& expert_group_node = graph.layers[execution.expert_group];
-            auto prepared = forward_mtp_input(model, token, input_hidden, state.attention_scratch);
-            if (!prepared)
-                return prepared.error();
+            auto prepared_status = forward_mtp_input(model, token, *input_hidden, state.attention_scratch, *output_hidden);
+            if (!prepared_status)
+                return prepared_status.error();
             const auto& fused = model.operators.at_weight(layer.attention.output_weight).gated_residual_layer;
             if (!fused)
                 return Error{ErrorCode::InternalError, "speculative gated residual Vulkan layer is missing"};
@@ -881,7 +886,7 @@ static Result<void> propose_mtp(const CompiledModel& model,
                 options.selection_bias = model.weights.at(layer.moe.router_selection_bias).float32_values();
             const bool hybrid_experts = model.opt.hybrid_mode == HybridMode::HybridExperts;
             std::string device_error;
-            if (!fused->forward(prepared.value(), token, state.mtp_pending_target_position + row,
+            if (!fused->forward(*output_hidden, token, state.mtp_pending_target_position + row,
                                 state.speculative_layers.front(), options, layer_state.dispatch_plan,
                                 state.gated_residual_layer, device_error, {}, hybrid_experts))
             {
@@ -941,7 +946,7 @@ static Result<void> propose_mtp(const CompiledModel& model,
             }
             inputs.clear();
             layer_state.reset();
-            ActivationBuffer* next_hidden = row + 1 < model.speculative.block_size ? &previous_hidden : nullptr;
+            ActivationBuffer* next_hidden = row + 1 < model.speculative.block_size ? output_hidden : nullptr;
             if (!GatedResidualLayer_vulkan::finish(model,
                                                    true,
                                                    false,
@@ -958,17 +963,19 @@ static Result<void> propose_mtp(const CompiledModel& model,
             previous_token = sampled.value();
             proposal.token_ids.push_back(previous_token);
             proposal.confidence_logits.push_back(std::numeric_limits<float>::infinity());
+            input_hidden = output_hidden;
+            std::swap(output_hidden, spare_hidden);
             continue;
         }
-        auto mtp_hidden = forward_mtp(model, execution,
-                                      token, input_hidden,
-                                      state.mtp_pending_target_position + row, statistics, state);
-        if (!mtp_hidden)
-            return mtp_hidden.error();
-        const ActivationBuffer* lm_input = &mtp_hidden.value();
+        auto mtp_status = forward_mtp(model, execution,
+                                      token, *input_hidden,
+                                      state.mtp_pending_target_position + row, statistics, state, *output_hidden);
+        if (!mtp_status)
+            return mtp_status.error();
+        const ActivationBuffer* lm_input = output_hidden;
         if (model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
         {
-            auto reduced = gr_head(mtp_hidden.value(),
+            auto reduced = gr_head(*output_hidden,
                                    model.weights,
                                    model.operators,
                                    model.speculative.gated_residual_head,
@@ -992,7 +999,8 @@ static Result<void> propose_mtp(const CompiledModel& model,
         previous_token = sampled.value();
         proposal.token_ids.push_back(previous_token);
         proposal.confidence_logits.push_back(std::numeric_limits<float>::infinity());
-        previous_hidden = std::move(mtp_hidden).value();
+        input_hidden = output_hidden;
+        std::swap(output_hidden, spare_hidden);
     }
     state.mtp_pending_target_hidden.clear();
 
