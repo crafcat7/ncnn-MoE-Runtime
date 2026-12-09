@@ -693,17 +693,6 @@ static ModelPackage qwen3_5_moe_package()
     return package;
 }
 
-static uint64_t qwen_test_fnv1a64(const std::string& bytes)
-{
-    uint64_t hash = UINT64_C(14695981039346656037);
-    for (unsigned char value : bytes)
-    {
-        hash ^= value;
-        hash *= UINT64_C(1099511628211);
-    }
-    return hash;
-}
-
 static void write_qwen_mxfp4_test_artifact(ModelPackage& package,
                                            const std::filesystem::path& root)
 {
@@ -740,73 +729,29 @@ static void write_qwen_mxfp4_test_artifact(ModelPackage& package,
              << intermediate_size << '.'
              << std::hex << std::setfill('0')
              << std::setw(16)
-             << qwen_test_fnv1a64(package.manifest.raw_json)
+             << test_fnv1a64(package.manifest.raw_json)
              << '.'
              << std::setw(16)
-             << qwen_test_fnv1a64(index_json);
+             << test_fnv1a64(index_json);
 
-    std::ostringstream header;
-    header << R"({"__metadata__":{"format":"ncnn-moe-qwen3.6-mxfp4-v3"})";
-    uint64_t data_offset = 0;
-    const auto add_tensor = [&](const std::string& name, const std::vector<uint32_t>& shape) {
-        uint64_t byte_count = 1;
-        header << ",\"" << name << "\":{\"dtype\":\"U8\",\"shape\":[";
-        for (size_t index = 0; index < shape.size(); ++index)
-        {
-            if (index != 0)
-                header << ',';
-            header << shape[index];
-            byte_count *= shape[index];
-        }
-        header << "],\"data_offsets\":["
-               << data_offset << ','
-               << data_offset + byte_count << "]}";
-        data_offset += byte_count;
+    std::vector<std::pair<std::string, std::vector<uint32_t>>> tensors;
+    tensors.emplace_back(identity.str(), std::vector<uint32_t>{0});
+    const auto add_bank = [&](const std::string& prefix) {
+        tensors.emplace_back(prefix + "gate_up.blocks",
+                             std::vector<uint32_t>{expert_count, intermediate_size * 2, hidden_size / 32, 16});
+        tensors.emplace_back(prefix + "gate_up.scales",
+                             std::vector<uint32_t>{expert_count, intermediate_size * 2, hidden_size / 32});
+        tensors.emplace_back(prefix + "down.blocks",
+                             std::vector<uint32_t>{expert_count, hidden_size, intermediate_size / 32, 16});
+        tensors.emplace_back(prefix + "down.scales",
+                             std::vector<uint32_t>{expert_count, hidden_size, intermediate_size / 32});
     };
-    add_tensor(identity.str(), {0});
     for (uint32_t layer_id = 0; layer_id < layer_count; ++layer_id)
-    {
-        const std::string prefix = "__ncnn_moe_qwen3_6_mxfp4__.layers."
-                                   + std::to_string(layer_id)
-                                   + ".experts.";
-        add_tensor(prefix + "gate_up.blocks",
-                   {expert_count, intermediate_size * 2, hidden_size / 32, 16});
-        add_tensor(prefix + "gate_up.scales",
-                   {expert_count, intermediate_size * 2, hidden_size / 32});
-        add_tensor(prefix + "down.blocks",
-                   {expert_count, hidden_size, intermediate_size / 32, 16});
-        add_tensor(prefix + "down.scales",
-                   {expert_count, hidden_size, intermediate_size / 32});
-    }
-    const std::string mtp_prefix = "__ncnn_moe_qwen3_6_mxfp4__.mtp.layers.0.experts.";
-    add_tensor(mtp_prefix + "gate_up.blocks",
-               {expert_count, intermediate_size * 2, hidden_size / 32, 16});
-    add_tensor(mtp_prefix + "gate_up.scales",
-               {expert_count, intermediate_size * 2, hidden_size / 32});
-    add_tensor(mtp_prefix + "down.blocks",
-               {expert_count, hidden_size, intermediate_size / 32, 16});
-    add_tensor(mtp_prefix + "down.scales",
-               {expert_count, hidden_size, intermediate_size / 32});
-    header << '}';
-    std::string encoded_header = header.str();
-    encoded_header.append((8 - encoded_header.size() % 8) % 8,
-                          ' ');
-    std::ofstream artifact(root / "ncnn-moe-qwen3.6-mxfp4.safetensors",
-                           std::ios::binary);
-    const uint64_t header_bytes = encoded_header.size();
-    artifact.write(reinterpret_cast<const char*>(&header_bytes),
-                   sizeof(header_bytes));
-    artifact.write(encoded_header.data(),
-                   static_cast<std::streamsize>(encoded_header.size()));
-    std::array<char, 4096> zeros = {};
-    for (uint64_t written = 0; written < data_offset;)
-    {
-        const uint64_t count = std::min<uint64_t>(zeros.size(),
-                                                  data_offset - written);
-        artifact.write(zeros.data(),
-                       static_cast<std::streamsize>(count));
-        written += count;
-    }
+        add_bank("__ncnn_moe_qwen3_6_mxfp4__.layers." + std::to_string(layer_id) + ".experts.");
+    add_bank("__ncnn_moe_qwen3_6_mxfp4__.mtp.layers.0.experts.");
+    write_test_safetensors(root / "ncnn-moe-qwen3.6-mxfp4.safetensors",
+                           R"({"format":"ncnn-moe-qwen3.6-mxfp4-v3"})",
+                           tensors);
 }
 
 void test_qwen3_5_moe_descriptors()
@@ -1146,66 +1091,28 @@ static void write_qwen4_mxfp4_test_artifact(ModelPackage& package,
              << intermediate_size << '.'
              << std::hex << std::setfill('0')
              << std::setw(16)
-             << qwen_test_fnv1a64(package.manifest.raw_json)
+             << test_fnv1a64(package.manifest.raw_json)
              << '.'
              << std::setw(16)
-             << qwen_test_fnv1a64(index_json);
+             << test_fnv1a64(index_json);
 
-    std::ostringstream header;
-    header << R"({"__metadata__":{"format":"ncnn-moe-qwen3.8-mxfp4-v1"})";
-    uint64_t data_offset = 0;
-    const auto add_tensor = [&](const std::string& name, const std::vector<uint32_t>& shape) {
-        uint64_t byte_count = 1;
-        header << ",\"" << name << "\":{\"dtype\":\"U8\",\"shape\":[";
-        for (size_t index = 0; index < shape.size(); ++index)
-        {
-            if (index != 0)
-                header << ',';
-            header << shape[index];
-            byte_count *= shape[index];
-        }
-        header << "],\"data_offsets\":["
-               << data_offset << ','
-               << data_offset + byte_count << "]}";
-        data_offset += byte_count;
-    };
-    add_tensor(identity.str(), {0});
+    std::vector<std::pair<std::string, std::vector<uint32_t>>> tensors;
+    tensors.emplace_back(identity.str(), std::vector<uint32_t>{0});
     const auto add_bank = [&](const std::string& prefix) {
-        add_tensor(prefix + "gate_up.blocks",
-                   {expert_count, intermediate_size * 2, hidden_size / 32, 16});
-        add_tensor(prefix + "gate_up.scales",
-                   {expert_count, intermediate_size * 2, hidden_size / 32});
-        add_tensor(prefix + "down.blocks",
-                   {expert_count, hidden_size, intermediate_size / 32, 16});
-        add_tensor(prefix + "down.scales",
-                   {expert_count, hidden_size, intermediate_size / 32});
+        tensors.emplace_back(prefix + "gate_up.blocks",
+                             std::vector<uint32_t>{expert_count, intermediate_size * 2, hidden_size / 32, 16});
+        tensors.emplace_back(prefix + "gate_up.scales",
+                             std::vector<uint32_t>{expert_count, intermediate_size * 2, hidden_size / 32});
+        tensors.emplace_back(prefix + "down.blocks",
+                             std::vector<uint32_t>{expert_count, hidden_size, intermediate_size / 32, 16});
+        tensors.emplace_back(prefix + "down.scales",
+                             std::vector<uint32_t>{expert_count, hidden_size, intermediate_size / 32});
     };
     for (uint32_t layer_id = 0; layer_id < layer_count; ++layer_id)
-    {
-        add_bank("__ncnn_moe_qwen3_8_mxfp4__.layers."
-                 + std::to_string(layer_id)
-                 + ".experts.");
-    }
-    header << '}';
-    std::string encoded_header = header.str();
-    encoded_header.append((8 - encoded_header.size() % 8) % 8,
-                          ' ');
-    std::ofstream artifact(root / "ncnn-moe-qwen3.8-mxfp4.safetensors",
-                           std::ios::binary);
-    const uint64_t header_bytes = encoded_header.size();
-    artifact.write(reinterpret_cast<const char*>(&header_bytes),
-                   sizeof(header_bytes));
-    artifact.write(encoded_header.data(),
-                   static_cast<std::streamsize>(encoded_header.size()));
-    std::array<char, 4096> zeros = {};
-    for (uint64_t written = 0; written < data_offset;)
-    {
-        const uint64_t count = std::min<uint64_t>(zeros.size(),
-                                                  data_offset - written);
-        artifact.write(zeros.data(),
-                       static_cast<std::streamsize>(count));
-        written += count;
-    }
+        add_bank("__ncnn_moe_qwen3_8_mxfp4__.layers." + std::to_string(layer_id) + ".experts.");
+    write_test_safetensors(root / "ncnn-moe-qwen3.8-mxfp4.safetensors",
+                           R"({"format":"ncnn-moe-qwen3.8-mxfp4-v1"})",
+                           tensors);
 }
 
 ModelPackage qwen4_exp_package()

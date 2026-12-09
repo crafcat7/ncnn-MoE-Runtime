@@ -51,56 +51,6 @@ static ModelPackage qwen4_package()
     return package;
 }
 
-static uint64_t fnv1a64(const std::string& text)
-{
-    uint64_t hash = UINT64_C(14695981039346656037);
-    for (unsigned char value : text)
-    {
-        hash ^= value;
-        hash *= UINT64_C(1099511628211);
-    }
-    return hash;
-}
-
-// Writes a safetensors file whose tensors are all zero-filled U8 buffers. Only
-// names, dtypes, shapes and a valid header are needed: the adapter and the
-// artifact validator inspect those fields, never the payload contents.
-static void write_safetensors(const std::filesystem::path& path,
-                              const std::vector<std::pair<std::string, std::vector<uint32_t>>>& tensors)
-{
-    std::ostringstream header;
-    header << R"({"__metadata__":{"format":"ncnn-moe-qwen4-moe-test-v1"})";
-    uint64_t data_offset = 0;
-    for (const auto& tensor : tensors)
-    {
-        uint64_t byte_count = 1;
-        header << ",\"" << tensor.first << "\":{\"dtype\":\"U8\",\"shape\":[";
-        for (size_t index = 0; index < tensor.second.size(); ++index)
-        {
-            if (index != 0)
-                header << ',';
-            header << tensor.second[index];
-            byte_count *= tensor.second[index];
-        }
-        header << "],\"data_offsets\":[" << data_offset << ',' << data_offset + byte_count << "]}";
-        data_offset += byte_count;
-    }
-    header << '}';
-    std::string encoded_header = header.str();
-    encoded_header.append((8 - encoded_header.size() % 8) % 8, ' ');
-    std::ofstream artifact(path, std::ios::binary);
-    const uint64_t header_bytes = encoded_header.size();
-    artifact.write(reinterpret_cast<const char*>(&header_bytes), sizeof(header_bytes));
-    artifact.write(encoded_header.data(), static_cast<std::streamsize>(encoded_header.size()));
-    std::array<char, 4096> zeros = {};
-    for (uint64_t written = 0; written < data_offset;)
-    {
-        const uint64_t count = std::min<uint64_t>(zeros.size(), data_offset - written);
-        artifact.write(zeros.data(), static_cast<std::streamsize>(count));
-        written += count;
-    }
-}
-
 // Writes the checkpoint manifest plus a synthetic `ncnn-moe-qwen4-mxfp4`
 // sidecar. Qwen4-MoE validates one MXFP4 bank per text layer and one bank per
 // MTP layer, and the artifact identity binds the exact manifest and index
@@ -125,16 +75,17 @@ static void write_artifact(ModelPackage& package,
         std::ofstream index(root / "model.safetensors.index.json", std::ios::binary);
         index << index_json;
     }
-    write_safetensors(root / "model.safetensors",
-                      {{"mtp.layers.0.self_attn.q_proj.weight", {1}}});
+    write_test_safetensors(root / "model.safetensors",
+                           R"({"format":"ncnn-moe-qwen4-moe-test-v1"})",
+                           {{"mtp.layers.0.self_attn.q_proj.weight", {1}}});
 
     std::ostringstream identity;
     identity << artifact_namespace << ".identity.v1."
              << layer_count << '.' << mtp_layer_count << '.'
              << expert_count << '.' << hidden_size << '.' << intermediate_size << '.'
              << std::hex << std::setfill('0') << std::setw(16)
-             << fnv1a64(package.manifest.raw_json) << '.'
-             << std::setw(16) << fnv1a64(index_json);
+             << test_fnv1a64(package.manifest.raw_json) << '.'
+             << std::setw(16) << test_fnv1a64(index_json);
 
     std::vector<std::pair<std::string, std::vector<uint32_t>>> tensors;
     tensors.emplace_back(identity.str(), std::vector<uint32_t>{0});
@@ -159,7 +110,8 @@ static void write_artifact(ModelPackage& package,
             add_bank(std::string(artifact_namespace) + ".mtp.layers." + std::to_string(layer_id) + ".experts.");
         }
     }
-    write_safetensors(root / "ncnn-moe-qwen4-mxfp4.safetensors", tensors);
+    write_test_safetensors(root / "ncnn-moe-qwen4-mxfp4.safetensors",
+                           R"({"format":"ncnn-moe-qwen4-moe-test-v1"})", tensors);
 }
 
 static void add_bf16(WeightMapping& mapping,

@@ -120,6 +120,57 @@ static void check_near(float actual,
     }
 }
 
+// Writes a Safetensors file with zero-filled U8 payloads. Adapters and
+// artifact validators only inspect tensor names, dtypes, shapes and a valid
+// header, never the payload contents.
+static void write_test_safetensors(const std::filesystem::path& path,
+                                   std::string_view metadata_json,
+                                   const std::vector<std::pair<std::string, std::vector<uint32_t>>>& tensors)
+{
+    std::ostringstream header;
+    header << "{\"__metadata__\":" << metadata_json;
+    uint64_t data_offset = 0;
+    for (const auto& tensor : tensors)
+    {
+        uint64_t byte_count = 1;
+        header << ",\"" << tensor.first << "\":{\"dtype\":\"U8\",\"shape\":[";
+        for (size_t index = 0; index < tensor.second.size(); ++index)
+        {
+            if (index != 0)
+                header << ',';
+            header << tensor.second[index];
+            byte_count *= tensor.second[index];
+        }
+        header << "],\"data_offsets\":[" << data_offset << ',' << data_offset + byte_count << "]}";
+        data_offset += byte_count;
+    }
+    header << '}';
+    std::string encoded = header.str();
+    encoded.append((8 - encoded.size() % 8) % 8, ' ');
+    std::ofstream artifact(path, std::ios::binary);
+    const uint64_t header_bytes = encoded.size();
+    artifact.write(reinterpret_cast<const char*>(&header_bytes), sizeof(header_bytes));
+    artifact.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+    std::array<char, 4096> zeros = {};
+    for (uint64_t written = 0; written < data_offset;)
+    {
+        const uint64_t count = std::min<uint64_t>(zeros.size(), data_offset - written);
+        artifact.write(zeros.data(), static_cast<std::streamsize>(count));
+        written += count;
+    }
+}
+
+static uint64_t test_fnv1a64(std::string_view text)
+{
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (unsigned char value : text)
+    {
+        hash ^= value;
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
 static std::vector<ExpertStatus> submit_backend_batch(ExpertBackend& backend,
                                                       std::span<const ExpertRequest> requests)
 {
