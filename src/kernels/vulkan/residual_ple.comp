@@ -1,5 +1,10 @@
 #version 450
 
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly buffer a_blob
 { float a[]; };
@@ -26,6 +31,8 @@ layout(push_constant) uniform parameter
     uint first_slot;
     float epsilon;
     float weight_offset;
+    uint input_columns;
+    uint input_offset;
 }
 p;
 
@@ -53,19 +60,35 @@ void main()
         float sum = 0.0;
         for (uint i = lane; i < p.hidden; i += 128u)
             sum += p.mode == 0u ? a[offset + i] * a[offset + i] : a[offset + i] * b[offset + i];
-        partial[lane] = sum;
-        barrier();
-        for (uint width = 64u; width > 0u; width >>= 1u)
+        float total_sum = 0.0;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+        if (gl_SubgroupSize >= 32u)
         {
-            if (lane < width) partial[lane] += partial[lane + width];
+            float subgroup_sum = subgroupAdd(sum);
+            if (gl_SubgroupInvocationID == 0u)
+                partial[gl_SubgroupID] = subgroup_sum;
             barrier();
+            for (uint s = 0u; s < gl_NumSubgroups; ++s)
+                total_sum += partial[s];
+        }
+        else
+#endif
+        {
+            partial[lane] = sum;
+            barrier();
+            for (uint width = 64u; width > 0u; width >>= 1u)
+            {
+                if (lane < width) partial[lane] += partial[lane + width];
+                barrier();
+            }
+            total_sum = partial[0];
         }
         float scale;
         if (p.mode == 0u)
-            scale = inversesqrt(partial[0] / float(p.hidden) + p.epsilon);
+            scale = inversesqrt(total_sum / float(p.hidden) + p.epsilon);
         else
         {
-            float score = partial[0] * inversesqrt(float(p.hidden));
+            float score = total_sum * inversesqrt(float(p.hidden));
             score = sign(score) * sqrt(max(abs(score), 1e-6));
             scale = sigmoid(score);
         }
@@ -77,10 +100,10 @@ void main()
     }
     if (p.mode == 6u)
     {
-        if (column >= expanded) return;
-        uint slot = p.first_slot;
-        for (uint token = 0u; token < p.rows; ++token)
+        if (column >= expanded || row >= p.rows) return;
+        if (p.rows == 1u)
         {
+            uint slot = p.first_slot;
             float convolution = 0.0;
             uint tap = slot;
             for (uint kernel = 0u; kernel + 1u < p.kernel_size; ++kernel)
@@ -89,16 +112,41 @@ void main()
                 tap += p.ngram_size;
                 if (tap >= p.state_length) tap -= p.state_length;
             }
-            float current = a[token * expanded + column];
+            float current = a[column];
             convolution += current * c[column * p.kernel_size + p.kernel_size - 1u];
-            output_data[token * expanded + column] = d[token * expanded + column]
-                                                     + b[token * expanded + column] + convolution * sigmoid(convolution);
+            output_data[column] = d[column] + b[column] + convolution * sigmoid(convolution);
             if (p.state_length != 0u)
-            {
                 state[slot * expanded + column] = current;
-                slot = (slot + 1u) % p.state_length;
-            }
+            return;
         }
+        float convolution = 0.0;
+        for (uint kernel = 0u; kernel + 1u < p.kernel_size; ++kernel)
+        {
+            uint steps_ago = (p.kernel_size - 1u - kernel) * p.ngram_size;
+            float sample_val = 0.0;
+            if (row >= steps_ago)
+                sample_val = a[(row - steps_ago) * expanded + column];
+            else if (p.state_length != 0u)
+            {
+                uint tap = (p.first_slot + row + p.state_length - steps_ago) % p.state_length;
+                sample_val = state[tap * expanded + column];
+            }
+            convolution += sample_val * c[column * p.kernel_size + kernel];
+        }
+        float current = a[row * expanded + column];
+        convolution += current * c[column * p.kernel_size + p.kernel_size - 1u];
+        output_data[row * expanded + column] = d[row * expanded + column]
+                                               + b[row * expanded + column] + convolution * sigmoid(convolution);
+        return;
+    }
+    if (p.mode == 8u)
+    {
+        if (column >= expanded || p.state_length == 0u) return;
+        uint count = min(p.rows, p.state_length);
+        if (row >= count) return;
+        uint src_token = p.rows - count + row;
+        uint dst_slot = (p.first_slot + src_token) % p.state_length;
+        state[dst_slot * expanded + column] = a[src_token * expanded + column];
         return;
     }
     if (row >= p.rows || column >= p.columns) return;
@@ -183,11 +231,15 @@ void main()
     }
     else if (p.mode == 1u)
     {
-        float value = a[index] / float(p.copies);
+        uint in_cols = p.input_columns != 0u ? p.input_columns : p.columns;
+        float value = a[row * in_cols + p.input_offset + column] / float(p.copies);
         output_data[index] = value * sigmoid(value);
     }
     else if (p.mode == 2u)
-        output_data[index] = 2.0 * sigmoid(a[index] / float(p.copies));
+    {
+        uint in_cols = p.input_columns != 0u ? p.input_columns : p.columns;
+        output_data[index] = 2.0 * sigmoid(a[row * in_cols + p.input_offset + column] / float(p.copies));
+    }
     else if (p.mode == 3u)
     {
         float value = 0.0;

@@ -70,14 +70,19 @@ int cpu_linear_team_size(uint64_t operation_count, DType dtype) noexcept
         return 1;
     uint64_t min_ops = dtype == DType::Float8E4M3 ? 1024u * 1024u : 2u * 1024u * 1024u;
     uint64_t full_ops = 8u * 1024u * 1024u;
-#if defined(_OPENMP)
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dtype == DType::BFloat16)
+    {
+        min_ops = 128u * 1024u;
+        full_ops = 512u * 1024u;
+    }
+#endif
     // Small low-precision teams pay off only with the short execution wait policy.
     if ((dtype == DType::BFloat16 || is_qnk_dtype(dtype)) && ncnn_kmp_blocktime() == 1)
     {
         min_ops = 64u * 1024u;
         full_ops = 512u * 1024u;
     }
-#endif
     if (operation_count < min_ops)
         return 1;
     const int num_threads = static_cast<int>(cpu_linear_num_threads());

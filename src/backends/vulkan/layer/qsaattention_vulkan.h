@@ -14,6 +14,7 @@ class Option;
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -43,6 +44,7 @@ public:
     DType dtype = DType::Float32;
 #endif
     [[nodiscard]] uint64_t allocated_bytes() const noexcept;
+    void rollback(uint32_t target_tokens) noexcept;
 };
 
 class QsaAttentionWork_vulkan
@@ -90,7 +92,8 @@ public:
                                       uint64_t position_offset,
                                       ncnn::VkMat& output,
                                       ncnn::VkCompute& command,
-                                      QsaAttentionWork_vulkan& work) const;
+                                      QsaAttentionWork_vulkan& work,
+                                      std::span<const int64_t> mrope_positions = {}) const;
 #endif
 
 private:

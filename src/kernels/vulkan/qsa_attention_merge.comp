@@ -1,0 +1,62 @@
+#version 450
+
+layout(binding = 0) readonly buffer partial_out_blob
+{ float partial_out[]; };
+layout(binding = 1) readonly buffer partial_lse_blob
+{ float partial_lse[]; };
+layout(binding = 2) readonly buffer gate_blob
+{ float gate_data[]; };
+layout(binding = 3) writeonly buffer output_blob
+{ float output_data[]; };
+layout(push_constant) uniform parameter
+{
+    uint heads;
+    uint dimension;
+    uint split_count;
+    uint output_gate;
+    uint gate_offset;
+}
+p;
+
+void main()
+{
+    const uint head = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    const uint lane = gl_LocalInvocationID.x;
+    if (head >= p.heads)
+        return;
+
+    float global_max = -3.402823466e38;
+    for (uint s = 0u; s < p.split_count; ++s)
+    {
+        const uint lse_idx = (s * p.heads + head) * 2u;
+        if (partial_lse[lse_idx + 1u] > 0.0)
+            global_max = max(global_max, partial_lse[lse_idx]);
+    }
+
+    float acc[8];
+    for (uint i = 0u; i < 8u; ++i)
+        acc[i] = 0.0;
+    float total_denom = 0.0;
+
+    for (uint s = 0u; s < p.split_count; ++s)
+    {
+        const uint lse_idx = (s * p.heads + head) * 2u;
+        const float s_denom = partial_lse[lse_idx + 1u];
+        if (s_denom <= 0.0)
+            continue;
+        const float scale = exp(partial_lse[lse_idx] - global_max);
+        total_denom += s_denom * scale;
+        const uint src_base = (s * p.heads + head) * p.dimension;
+        for (uint i = 0u, c = lane; lane < 32u && c < p.dimension; ++i, c += 32u)
+            acc[i] += partial_out[src_base + c] * scale;
+    }
+
+    const uint out_base = head * p.dimension;
+    for (uint i = 0u, c = lane; lane < 32u && c < p.dimension; ++i, c += 32u)
+    {
+        float value = total_denom > 0.0 ? acc[i] / total_denom : 0.0;
+        if (p.output_gate != 0u)
+            value *= 1.0 / (1.0 + exp(-gate_data[p.gate_offset + out_base + c]));
+        output_data[out_base + c] = value;
+    }
+}

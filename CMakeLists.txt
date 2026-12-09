@@ -704,6 +704,7 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/qsa_scores.comp
         src/kernels/vulkan/qsa_select.comp
         src/kernels/vulkan/qsa_attention.comp
+        src/kernels/vulkan/qsa_attention_merge.comp
         src/kernels/vulkan/qsa_copy.comp
         src/kernels/vulkan/activation_rms_norm.comp
         src/kernels/vulkan/hyper_connection_project.comp
@@ -811,6 +812,7 @@ if(NCNN_MOE_BUILD_TESTS)
         tests/test_runtime_prefill_session.cpp
         tests/test_runtime_quant_cpu.cpp
         tests/test_runtime_qwen.cpp
+        tests/test_qwen4_moe.cpp
         tests/test_runtime_multimodal.cpp
         tests/test_runtime_storage_cache.cpp
     )

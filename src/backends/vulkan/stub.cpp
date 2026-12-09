@@ -1070,6 +1070,10 @@ uint64_t QsaCache_vulkan::allocated_bytes() const noexcept
     return 0;
 }
 
+void QsaCache_vulkan::rollback(uint32_t) noexcept
+{
+}
+
 class QsaAttentionWork_vulkan::Implementation
 {
 };
@@ -1633,6 +1637,20 @@ uint64_t PleState_vulkan::allocated_bytes() const noexcept
     return 0;
 }
 
+bool PleState_vulkan::begin_transaction(size_t) noexcept
+{
+    return false;
+}
+
+bool PleState_vulkan::prepare_transaction_finish(size_t, size_t) noexcept
+{
+    return false;
+}
+
+void PleState_vulkan::complete_transaction() noexcept
+{
+}
+
 class GatedResidualWorkspace_vulkan::Implementation
 {
 };
@@ -1659,6 +1677,18 @@ const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan:
     return empty_tensor;
 }
 
+const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan::device_shared() const noexcept
+{
+    static const std::shared_ptr<const DeviceTensor_vulkan> empty_tensor;
+    return empty_tensor;
+}
+
+const ActivationBuffer& GatedResidualWorkspace_vulkan::host_input() const noexcept
+{
+    static const ActivationBuffer empty_buffer;
+    return empty_buffer;
+}
+
 class GatedResidualLayer_vulkan::Implementation
 {
 };
@@ -1676,14 +1706,16 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
     return {};
 }
 
-std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_head(const CompiledModel&)
+std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_head(const CompiledModel&,
+                                                                                  const GatedResidualPlan*)
 {
     return {};
 }
 
 bool GatedResidualLayer_vulkan::forward(const ActivationBuffer&, std::span<const int32_t>, uint64_t, LayerCache&,
                                         const ExpertDispatchOptions&, ExpertDispatchPlan&,
-                                        GatedResidualWorkspace_vulkan&, std::string&) const
+                                        GatedResidualWorkspace_vulkan&, std::string&,
+                                        std::span<const int64_t>, bool, bool) const
 {
     return false;
 }
@@ -1696,7 +1728,8 @@ bool GatedResidualLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vu
 }
 
 bool GatedResidualLayer_vulkan::finish(const CompiledModel&, bool, bool, ActivationBuffer&,
-                                       GatedResidualWorkspace_vulkan&)
+                                       GatedResidualWorkspace_vulkan&, ActivationBuffer*,
+                                       const GatedResidualLayer_vulkan*)
 {
     return false;
 }

@@ -27,6 +27,9 @@ public:
     ~PleState_vulkan();
 
     [[nodiscard]] uint64_t allocated_bytes() const noexcept;
+    [[nodiscard]] bool begin_transaction(size_t expected_rows) noexcept;
+    [[nodiscard]] bool prepare_transaction_finish(size_t committed_rows, size_t recorded_rows) noexcept;
+    void complete_transaction() noexcept;
 
 private:
     friend class GatedResidualLayer_vulkan;
@@ -44,6 +47,8 @@ public:
     void reset();
     [[nodiscard]] bool active() const noexcept;
     [[nodiscard]] const std::shared_ptr<const DeviceTensor_vulkan>& device_input() const noexcept;
+    [[nodiscard]] const std::shared_ptr<const DeviceTensor_vulkan>& device_shared() const noexcept;
+    [[nodiscard]] const ActivationBuffer& host_input() const noexcept;
 
 private:
     friend class GatedResidualLayer_vulkan;
@@ -59,7 +64,8 @@ public:
 
     [[nodiscard]] static std::shared_ptr<GatedResidualLayer_vulkan> create(const CompiledModel& model,
                                                                            const CompiledLayerPlan& layer);
-    [[nodiscard]] static std::shared_ptr<GatedResidualLayer_vulkan> create_head(const CompiledModel& model);
+    [[nodiscard]] static std::shared_ptr<GatedResidualLayer_vulkan> create_head(const CompiledModel& model,
+                                                                                const struct GatedResidualPlan* head = nullptr);
 
     [[nodiscard]] bool forward(const ActivationBuffer& initial_hidden,
                                std::span<const int32_t> tokens,
@@ -68,7 +74,10 @@ public:
                                const ExpertDispatchOptions& options,
                                ExpertDispatchPlan& routes,
                                GatedResidualWorkspace_vulkan& workspace,
-                               std::string& error) const;
+                               std::string& error,
+                               std::span<const int64_t> mrope_positions = {},
+                               bool download_normalized = false,
+                               bool attention_only = false) const;
 
     [[nodiscard]] static bool defer_combine(std::span<const MoeCombineInput_vulkan> inputs,
                                             size_t rows,
@@ -80,7 +89,9 @@ public:
                                      bool produce_logits,
                                      bool last_only,
                                      ActivationBuffer& logits,
-                                     GatedResidualWorkspace_vulkan& workspace);
+                                     GatedResidualWorkspace_vulkan& workspace,
+                                     ActivationBuffer* pre_head_hidden = nullptr,
+                                     const GatedResidualLayer_vulkan* head = nullptr);
 
 private:
     class Implementation;

@@ -37,6 +37,12 @@ FAMILIES = {
         "mtp": False, "interleave_gate_up": True,
         "expert_source": "model.language_model.layers.{layer}.mlp.experts.",
     },
+    "qwen4_moe": {
+        "label": "Qwen4", "name": "ncnn-moe-qwen4-mxfp4.safetensors", "prefix": "__ncnn_moe_qwen4_mxfp4__",
+        "format": "ncnn-moe-qwen4-mxfp4-v1", "identity": "v1", "scope": "main-and-mtp-routed-experts",
+        "mtp": True, "interleave_gate_up": True,
+        "expert_source": "model.language_model.layers.{layer}.mlp.experts.",
+    },
     "gemma4": {
         "label": "Gemma-4 26B-A4B", "name": "ncnn-moe-gemma4-26b-a4b-mxfp4.safetensors",
         "prefix": "__ncnn_moe_gemma4_mxfp4__", "format": "ncnn-moe-gemma4-mxfp4-v1", "identity": "v1",
@@ -75,7 +81,7 @@ def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Compile the routed Experts from an official BF16 checkpoint "
-            "(Qwen3.6/Qwen3.8/Gemma-4/Nemotron-H) into an optional OCP MXFP4 "
+            "(Qwen3.6/Qwen3.8/Qwen4/Gemma-4/Nemotron-H) into an optional OCP MXFP4 "
             "Safetensors sidecar."
         )
     )

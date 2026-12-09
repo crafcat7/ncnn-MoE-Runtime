@@ -59,19 +59,18 @@ static int64_t floor_remainder(int64_t value, int64_t divisor) noexcept
 
 static Result<void> embedding_row(const WeightStore& weights,
                                   const PleBlockPlan& plan,
+                                  std::span<const uint64_t> shard_ends,
                                   uint64_t global_row,
                                   float* destination)
 {
-    uint64_t row = global_row;
-    for (TensorHandle handle : plan.embedding_shards)
+    const auto shard_it = std::upper_bound(shard_ends.begin(), shard_ends.end(), global_row);
+    if (shard_it != shard_ends.end())
     {
-        const TensorData& shard = weights.at(handle);
-        if (row < shard.shape[0])
-        {
-            forward_embedding_row(shard, static_cast<uint32_t>(row), destination);
-            return {};
-        }
-        row -= shard.shape[0];
+        const size_t shard_index = static_cast<size_t>(std::distance(shard_ends.begin(), shard_it));
+        const uint64_t shard_base = shard_index == 0 ? 0 : shard_ends[shard_index - 1];
+        const TensorData& shard = weights.at(plan.embedding_shards[shard_index]);
+        forward_embedding_row(shard, static_cast<uint32_t>(global_row - shard_base), destination);
+        return {};
     }
     return Error{ErrorCode::InvalidModel, "PLE hash index exceeds embedding shards"};
 }
@@ -115,6 +114,8 @@ Result<void> forward_ple(const WeightStore& weights,
     const uint32_t context_length = plan.ngram_size - 1;
     if (cache.ple_token_history.size() > context_length)
         return Error{ErrorCode::InternalError, "invalid PLE token history"};
+    if (plan.shard_ends.size() != plan.embedding_shards.size())
+        return Error{ErrorCode::InvalidModel, "invalid PLE embedding shard offsets"};
     ActivationBuffer& embeddings = scratch.normalized;
     embeddings.reset(input_ids.size(), plan.embedding_dimension, false);
     for (size_t row_index = 0; row_index < input_ids.size(); ++row_index)
@@ -144,22 +145,26 @@ Result<void> forward_ple(const WeightStore& weights,
                     return Error{ErrorCode::InvalidModel, "invalid PLE head vocabulary metadata"};
                 const uint64_t index = static_cast<uint64_t>(floor_remainder(mixed, vocabulary_size) + offset);
                 float* destination = embeddings.row(row_index) + static_cast<size_t>(head) * head_dimension;
-                auto source = embedding_row(weights, plan, index, destination);
+                auto source = embedding_row(weights, plan, plan.shard_ends, index, destination);
                 if (!source)
                     return source.error();
             }
         }
     }
     std::vector<int32_t>& history = cache.ple_token_history;
-    if (input_ids.size() >= context_length)
-        history.assign(input_ids.end() - context_length, input_ids.end());
-    else
+    const bool step_history_per_row = cache.transaction.active && input_ids.size() > 1;
+    if (!step_history_per_row)
     {
-        history.insert(history.begin(), context_length - history.size(), static_cast<int32_t>(plan.eos_token_id));
-        if (!input_ids.empty())
+        if (input_ids.size() >= context_length)
+            history.assign(input_ids.end() - context_length, input_ids.end());
+        else
         {
-            std::move(history.begin() + input_ids.size(), history.end(), history.begin());
-            std::copy(input_ids.begin(), input_ids.end(), history.end() - input_ids.size());
+            history.insert(history.begin(), context_length - history.size(), static_cast<int32_t>(plan.eos_token_id));
+            if (!input_ids.empty())
+            {
+                std::move(history.begin() + input_ids.size(), history.end(), history.begin());
+                std::copy(input_ids.begin(), input_ids.end(), history.end() - input_ids.size());
+            }
         }
     }
 
@@ -266,8 +271,15 @@ Result<void> forward_ple(const WeightStore& weights,
             if (first_slot == state_length)
                 first_slot = 0;
         }
+        cache.ple_first_slot = first_slot;
+        if (step_history_per_row)
+        {
+            history.insert(history.begin(), context_length - history.size(), static_cast<int32_t>(plan.eos_token_id));
+            std::move(history.begin() + 1, history.end(), history.begin());
+            history.back() = input_ids[row_index];
+        }
+        record_ple_cache_row(cache);
     }
-    cache.ple_first_slot = first_slot;
     return {};
 }
 

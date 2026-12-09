@@ -1,19 +1,24 @@
 #version 450
 
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
 layout(binding = 0) readonly buffer query_blob
 { float query_data[]; };
 layout(binding = 1) readonly buffer key_blob
 { uint key_data[]; };
 layout(binding = 2) readonly buffer value_blob
 { uint value_data[]; };
-layout(binding = 3) readonly buffer cutoff_blob
-{ uint cutoff_data[]; };
-layout(binding = 4) readonly buffer score_blob
-{ float score_data[]; };
-layout(binding = 5) readonly buffer gate_blob
+layout(binding = 3) readonly buffer selected_blob
+{ uint selected_blocks[]; };
+layout(binding = 4) readonly buffer gate_blob
 { float gate_data[]; };
-layout(binding = 6) writeonly buffer output_blob
+layout(binding = 5) writeonly buffer output_blob
 { float output_data[]; };
+layout(binding = 6) writeonly buffer lse_blob
+{ float lse_data[]; };
 layout(push_constant) uniform parameter
 {
     uint rows;
@@ -26,14 +31,13 @@ layout(push_constant) uniform parameter
     uint top_k;
     uint bfloat16_cache;
     uint output_gate;
+    uint gate_columns;
+    uint gate_offset;
+    uint split_count;
 }
 p;
 
 shared float partial[32];
-shared float maximum_score;
-shared float denominator;
-shared float previous_scale;
-shared float current_scale;
 
 float load_key(uint index)
 {
@@ -52,64 +56,106 @@ float load_value(uint index)
 void main()
 {
     const uint unit = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
-    const uint head = unit % p.heads;
-    const uint row = unit / p.heads;
+    const uint splits = max(1u, p.split_count);
+    uint row = 0u;
+    uint head = 0u;
+    uint split = 0u;
+    if (splits > 1u)
+    {
+        head = unit % p.heads;
+        split = unit / p.heads;
+        if (head >= p.heads || split >= splits)
+            return;
+    }
+    else
+    {
+        head = unit % p.heads;
+        row = unit / p.heads;
+        if (head >= p.heads || row >= p.rows)
+            return;
+    }
     const uint lane = gl_LocalInvocationID.x;
-    if (head >= p.heads || row >= p.rows)
-        return;
     float accumulated[8];
     for (uint i = 0u; i < 8u; ++i)
         accumulated[i] = 0.0;
-    if (lane == 0u)
-    {
-        maximum_score = -3.402823466e38;
-        denominator = 0.0;
-    }
-    barrier();
+    float max_score = -3.402823466e38;
+    float denom = 0.0;
     const uint visible = p.previous_tokens + row + 1u;
     const uint complete = visible / p.ratio;
+    const bool sparse = complete > p.top_k;
+    const uint selected_tokens = sparse ? p.top_k * p.ratio : complete * p.ratio;
+    const uint tail_tokens = visible - complete * p.ratio;
+    const uint total_items = selected_tokens + tail_tokens;
+    const uint chunk = (total_items + splits - 1u) / splits;
+    const uint item_begin = min(total_items, split * chunk);
+    const uint item_end = min(total_items, item_begin + chunk);
     const uint kv_head = head / (p.heads / p.kv_heads);
     const uint query_base = (row * p.heads + head) * p.dimension;
-    for (uint token = 0u; token < visible; ++token)
+    const float inv_sqrt_dim = inversesqrt(float(p.dimension));
+
+    for (uint item = item_begin; item < item_end; ++item)
     {
-        const uint block = token / p.ratio;
-        if (block < complete && complete > p.top_k)
-        {
-            const uint score_bits = floatBitsToUint(score_data[row * p.blocks + block]);
-            const uint threshold = cutoff_data[row * 2u];
-            if (score_bits < threshold || (score_bits == threshold && block > cutoff_data[row * 2u + 1u]))
-                continue;
-        }
+        const uint token = sparse
+                               ? (item < selected_tokens
+                                      ? selected_blocks[row * p.top_k + (item / p.ratio)] * p.ratio + (item % p.ratio)
+                                      : complete * p.ratio + (item - selected_tokens))
+                               : item;
         const uint key_base = (token * p.kv_heads + kv_head) * p.dimension;
         float dot = 0.0;
         for (uint c = lane; lane < 32u && c < p.dimension; c += 32u)
             dot += query_data[query_base + c] * load_key(key_base + c);
-        if (lane < 32u)
-            partial[lane] = dot;
-        barrier();
-        for (uint stride = 16u; stride != 0u; stride >>= 1u)
+        float total_dot = 0.0;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+        if (gl_SubgroupSize >= 32u)
         {
-            if (lane < stride)
-                partial[lane] += partial[lane + stride];
+            total_dot = subgroupAdd(dot);
+        }
+        else
+#endif
+        {
+            if (lane < 32u)
+                partial[lane] = dot;
+            barrier();
+            for (uint stride = 16u; stride != 0u; stride >>= 1u)
+            {
+                if (lane < stride)
+                    partial[lane] += partial[lane + stride];
+                barrier();
+            }
+            total_dot = partial[0];
             barrier();
         }
+        const float score = total_dot * inv_sqrt_dim;
+        const float next_max = max(max_score, score);
+        const float prev_scale = exp(max_score - next_max);
+        const float curr_scale = exp(score - next_max);
+        denom = denom * prev_scale + curr_scale;
+        max_score = next_max;
+        for (uint i = 0u, c = lane; lane < 32u && c < p.dimension; ++i, c += 32u)
+            accumulated[i] = accumulated[i] * prev_scale + load_value(key_base + c) * curr_scale;
+    }
+
+    if (splits > 1u)
+    {
+        const uint out_base = (split * p.heads + head) * p.dimension;
+        for (uint i = 0u, c = lane; lane < 32u && c < p.dimension; ++i, c += 32u)
+            output_data[out_base + c] = accumulated[i];
         if (lane == 0u)
         {
-            const float score = partial[0] / sqrt(float(p.dimension));
-            const float next_maximum = max(maximum_score, score);
-            previous_scale = exp(maximum_score - next_maximum);
-            current_scale = exp(score - next_maximum);
-            denominator = denominator * previous_scale + current_scale;
-            maximum_score = next_maximum;
+            const uint lse_base = (split * p.heads + head) * 2u;
+            lse_data[lse_base] = max_score;
+            lse_data[lse_base + 1u] = denom;
         }
-        barrier();
-        for (uint c = lane; lane < 32u && c < p.dimension; c += 32u)
-            accumulated[c / 32u] = accumulated[c / 32u] * previous_scale + load_value(key_base + c) * current_scale;
-        barrier();
     }
-    for (uint c = lane; lane < 32u && c < p.dimension; c += 32u)
+    else
     {
-        const float gate = p.output_gate != 0u ? 1.0 / (1.0 + exp(-gate_data[query_base + c])) : 1.0;
-        output_data[query_base + c] = accumulated[c / 32u] / denominator * gate;
+        const uint gate_base = row * p.gate_columns + p.gate_offset + head * p.dimension;
+        for (uint i = 0u, c = lane; lane < 32u && c < p.dimension; ++i, c += 32u)
+        {
+            float value = denom > 0.0 ? accumulated[i] / denom : 0.0;
+            if (p.output_gate != 0u)
+                value *= 1.0 / (1.0 + exp(-gate_data[gate_base + c]));
+            output_data[query_base + c] = value;
+        }
     }
 }

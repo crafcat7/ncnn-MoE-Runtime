@@ -643,6 +643,7 @@ void test_ple_prefill_decode_continuation()
                                                          3.0f, 4.0f,
                                                          5.0f, 6.0f,
                                                          7.0f, 8.0f}));
+    plan.shard_ends.push_back(4);
     const auto add_float8 = [&weights](const char* name,
                                        std::vector<uint32_t> shape,
                                        std::vector<float> values) {
@@ -831,6 +832,7 @@ void test_ple_prefill_decode_continuation()
                                                                   71.0f, 72.0f,
                                                                   81.0f, 82.0f,
                                                                   91.0f, 92.0f}));
+        hash_plan.shard_ends.push_back(10);
         hash_plan.key_weight = add_bfloat16_tensor(hash_weights,
                                                    "ple_hash_regression_key",
                                                    {4, 4},
@@ -1842,10 +1844,14 @@ void test_qsa_prefill_decode_continuation()
                                               context_scratch.qsa_query,
                                               reset_position, reset_position, 1));
 
-    LayerCache transaction_cache;
+    // QSA/PLE state cache transactions are supported for MTP speculative
+    // decoding: a speculative row snapshots the CPU QSA tail so a rejected
+    // proposal can be rolled back.
+    std::vector<LayerCache> transaction_caches(1);
+    LayerCache& transaction_cache = transaction_caches.front();
     transaction_cache.columns = plan.kv_head_count * plan.head_dimension;
     transaction_cache.dtype = plan.kv_cache_dtype;
-    transaction_cache.transaction.active = true;
+    check(static_cast<bool>(begin_state_cache_transaction(transaction_caches, 2)));
     AttentionScratch transaction_scratch;
     ActivationBuffer transaction_output;
     auto transaction_status = forward_attention(weights,
@@ -1858,10 +1864,17 @@ void test_qsa_prefill_decode_continuation()
                                                 reset_input,
                                                 transaction_output,
                                                 0);
-    check(!transaction_status);
-    check(transaction_status.error().code == ErrorCode::UnsupportedModel);
+    check(static_cast<bool>(transaction_status));
+    check(transaction_cache.transaction.recorded_rows == 1);
+    check(transaction_cache.transaction.qsa_rows.size() == 1
+          && transaction_cache.transaction.qsa_rows[0].valid);
+    const size_t speculative_block_keys = transaction_cache.qsa_block_keys.size();
+    const size_t speculative_tail = transaction_cache.qsa_index_key_tail.size();
+    check(speculative_block_keys != 0 || speculative_tail != 0);
+    check(static_cast<bool>(finish_state_cache_transaction(transaction_caches, 0)));
     check(transaction_cache.qsa_block_keys.empty());
     check(transaction_cache.qsa_index_key_tail.empty());
+    check(!transaction_cache.transaction.active);
 
     AttentionBlockPlan float_plan = plan;
     float_plan.kv_cache_dtype = DType::Float32;

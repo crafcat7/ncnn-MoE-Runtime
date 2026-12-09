@@ -106,6 +106,8 @@ static const TestCase k_test_cases[] = {
     {"qwen", "qwen4_exp_descriptors", test_qwen4_exp_descriptors},
     {"qwen", "qwen4_exp_compile_and_execute", test_qwen4_exp_compile_and_execute},
     {"qwen", "qwen4_exp_vulkan_projections", test_qwen4_exp_vulkan_projections},
+    {"qwen", "qwen4_moe_hybrid_mxfp4_and_mtp", test_qwen4_moe_hybrid_mxfp4_and_mtp},
+    {"qwen", "qwen4_moe_mrope_vulkan", test_qwen4_moe_mrope_vulkan},
 
     {"continuation", "gated_delta_vulkan_budget_admission", test_gated_delta_vulkan_budget_admission},
     {"continuation", "gated_residual_kernels", test_gated_residual_kernels},

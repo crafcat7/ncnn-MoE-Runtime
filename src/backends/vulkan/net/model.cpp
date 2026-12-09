@@ -1424,6 +1424,14 @@ static Result<void> prepare_gated_residual_pipeline(CompiledModel& compiled)
         if (layer.vulkan_device_index != compiled.opt.vulkan_device_index)
             return Error{ErrorCode::UnsupportedModel, "gated residual device execution requires all layers and the output head on one Vulkan device"};
     }
+    if (compiled.speculative.kind == SpeculativeModelKind::Mtp)
+    {
+        for (const auto& layer : compiled.speculative.net.layer_plans)
+        {
+            if (layer.vulkan_device_index != compiled.opt.vulkan_device_index)
+                return Error{ErrorCode::UnsupportedModel, "gated residual device execution requires speculative layers on the main Vulkan device"};
+        }
+    }
     auto head = QnkLinear_vulkan::create(compiled.weights.at(compiled.lm_head_weight), nullptr,
                                          compiled.opt.vulkan_device_index, compiled.vulkan_runtime,
                                          compiled.opt.optimization_flags);
@@ -1433,45 +1441,70 @@ static Result<void> prepare_gated_residual_pipeline(CompiledModel& compiled)
     compiled.gated_residual_device_head = GatedResidualLayer_vulkan::create_head(compiled);
     if (!compiled.gated_residual_device_head)
         return Error{ErrorCode::InternalError, "failed to create the required Vulkan LM head for gated residual execution"};
-    for (CompiledLayerPlan& layer : compiled.net.layer_plans)
+    const auto prepare_layers = [&](std::vector<CompiledLayerPlan>& plans) -> Result<void> {
+        for (CompiledLayerPlan& layer : plans)
+        {
+            auto& attention = layer.attention;
+            if (attention.kind == AttentionKind::GatedDeltaNet)
+            {
+                prepare_gdn_ops(compiled, layer);
+                if (!support_vulkan_attention(compiled.operators, attention))
+                    return Error{ErrorCode::InternalError, "failed to create required Vulkan Gated DeltaNet at layer " + std::to_string(layer.layer_id)};
+            }
+            else if (attention.kind == AttentionKind::Standard)
+            {
+                auto qsa = QsaAttention_vulkan::create(compiled.weights, attention, layer.vulkan_device_index,
+                                                       compiled.vulkan_runtime, compiled.opt.optimization_flags);
+                if (!qsa)
+                    return Error{ErrorCode::UnsupportedModel, "failed to create required Vulkan QSA at layer " + std::to_string(layer.layer_id)};
+                const auto handle = compiled.operators.allocate();
+                compiled.operators.at_mutable(handle).qsa_attention = std::move(qsa);
+                attention.vulkan_attention_operator = handle;
+            }
+            else
+                return Error{ErrorCode::UnsupportedModel, "gated residual device execution requires Gated DeltaNet or QSA attention"};
+            if (layer.moe.has_shared_expert)
+            {
+                auto prepared_shared = prepare_shared_ops(compiled.weights, compiled.operators, layer.moe,
+                                                          layer.vulkan_device_index, compiled.vulkan_runtime,
+                                                          compiled.opt.optimization_flags);
+                if (!prepared_shared)
+                    return prepared_shared.error();
+                if (!support_vulkan_shared_experts(compiled.operators, layer.moe))
+                {
+                    auto& plan = layer.moe.shared_expert;
+                    auto shared = QnkExpert_vulkan::create_separate(compiled.weights.at(plan.gate_weight), nullptr,
+                                                                    compiled.weights.at(plan.up_weight), nullptr,
+                                                                    compiled.weights.at(plan.down_weight), nullptr,
+                                                                    plan.activation_limit, layer.vulkan_device_index, plan.activation,
+                                                                    compiled.vulkan_runtime, compiled.opt.optimization_flags);
+                    if (!shared || (layer.moe.shared_expert_gate_weight != invalid_tensor_handle && !shared->prepare_router_gate(compiled.weights.at(layer.moe.shared_expert_gate_weight))))
+                        return Error{ErrorCode::InternalError, "failed to create required Vulkan shared Expert for gated residual layer " + std::to_string(layer.layer_id)};
+                    const auto handle = compiled.operators.allocate();
+                    compiled.operators.at_mutable(handle).qnk_expert = std::move(shared);
+                    plan.vulkan_operator = handle;
+                }
+            }
+            auto operation = GatedResidualLayer_vulkan::create(compiled, layer);
+            if (!operation)
+                return Error{ErrorCode::InternalError, "failed to create required Vulkan gated residual layer " + std::to_string(layer.layer_id)};
+            compiled.operators.at_weight_mutable(attention.output_weight).gated_residual_layer = std::move(operation);
+        }
+        return {};
+    };
+    auto main_status = prepare_layers(compiled.net.layer_plans);
+    if (!main_status)
+        return main_status.error();
+    if (compiled.speculative.kind == SpeculativeModelKind::Mtp
+        && !compiled.speculative.net.layer_plans.empty())
     {
-        auto& attention = layer.attention;
-        if (attention.kind == AttentionKind::GatedDeltaNet)
-        {
-            prepare_gdn_ops(compiled, layer);
-            if (!support_vulkan_attention(compiled.operators, attention))
-                return Error{ErrorCode::InternalError, "failed to create required Vulkan Gated DeltaNet at layer " + std::to_string(layer.layer_id)};
-        }
-        else if (attention.kind == AttentionKind::Standard)
-        {
-            auto qsa = QsaAttention_vulkan::create(compiled.weights, attention, layer.vulkan_device_index,
-                                                   compiled.vulkan_runtime, compiled.opt.optimization_flags);
-            if (!qsa)
-                return Error{ErrorCode::UnsupportedModel, "failed to create required Vulkan QSA at layer " + std::to_string(layer.layer_id)};
-            const auto handle = compiled.operators.allocate();
-            compiled.operators.at_mutable(handle).qsa_attention = std::move(qsa);
-            attention.vulkan_attention_operator = handle;
-        }
-        else
-            return Error{ErrorCode::UnsupportedModel, "gated residual device execution requires Gated DeltaNet or QSA attention"};
-        if (layer.moe.has_shared_expert)
-        {
-            auto& plan = layer.moe.shared_expert;
-            auto shared = QnkExpert_vulkan::create_separate(compiled.weights.at(plan.gate_weight), nullptr,
-                                                            compiled.weights.at(plan.up_weight), nullptr,
-                                                            compiled.weights.at(plan.down_weight), nullptr,
-                                                            plan.activation_limit, layer.vulkan_device_index, plan.activation,
-                                                            compiled.vulkan_runtime, compiled.opt.optimization_flags);
-            if (!shared || (layer.moe.shared_expert_gate_weight != invalid_tensor_handle && !shared->prepare_router_gate(compiled.weights.at(layer.moe.shared_expert_gate_weight))))
-                return Error{ErrorCode::InternalError, "failed to create required Vulkan shared Expert for gated residual layer " + std::to_string(layer.layer_id)};
-            const auto handle = compiled.operators.allocate();
-            compiled.operators.at_mutable(handle).qnk_expert = std::move(shared);
-            plan.vulkan_operator = handle;
-        }
-        auto operation = GatedResidualLayer_vulkan::create(compiled, layer);
-        if (!operation)
-            return Error{ErrorCode::InternalError, "failed to create required Vulkan gated residual layer " + std::to_string(layer.layer_id)};
-        compiled.operators.at_weight_mutable(attention.output_weight).gated_residual_layer = std::move(operation);
+        auto mtp_status = prepare_layers(compiled.speculative.net.layer_plans);
+        if (!mtp_status)
+            return mtp_status.error();
+        compiled.speculative.gated_residual_device_head = GatedResidualLayer_vulkan::create_head(compiled,
+                                                                                                 &compiled.speculative.gated_residual_head);
+        if (!compiled.speculative.gated_residual_device_head)
+            return Error{ErrorCode::InternalError, "failed to create the required Vulkan MTP LM head for gated residual execution"};
     }
     compiled.gated_residual_chain = true;
     return {};
@@ -1518,13 +1551,18 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
         const uint64_t alignment = gpu_buffer_alignment(compiled, device);
         GpuResourceRequest request;
         request.persistent_size = projection_storage(compiled, compiled.lm_head_weight, alignment, device, compiled.lm_head_bias);
+        const std::initializer_list<TensorHandle> head_constants = {
+            compiled.gated_residual_head.norm_weight, compiled.gated_residual_head.mix_down_weight,
+            compiled.gated_residual_head.mix_up_weight, compiled.gated_residual_head.inject_weight,
+            compiled.final_norm_weight, compiled.final_norm_bias};
+        request.persistent_size = saturating_add_u64(request.persistent_size,
+                                                     constant_storage(compiled, head_constants, alignment));
         // This semantic chain owns more state than independent operators. The
         // shape estimate is retained; admission uses the common device ledger.
         const GpuResourceRequest execution = gated_residual_resources(compiled, device);
         request.session_state_size = execution.session_state_size;
         request.workspace_size = execution.workspace_size;
-        for (const CompiledLayerPlan& layer : compiled.net.layer_plans)
-        {
+        const auto add_layer_persistent = [&](const CompiledLayerPlan& layer) -> Result<void> {
             auto attention_result = attention_resource_request(compiled, layer);
             if (!attention_result)
                 return attention_result.error();
@@ -1535,25 +1573,74 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                                             layer.attention.value_weight, layer.attention.output_weight,
                                             layer.attention.output_gate_weight, layer.attention.qsa_query_key_weight})
                     attention.persistent_size = saturating_add_u64(attention.persistent_size, projection_storage(compiled, weight, alignment, device));
+                const std::initializer_list<TensorHandle> qsa_constants = {
+                    layer.attention.pre_attention_norm_weight, layer.attention.query_norm_weight,
+                    layer.attention.key_norm_weight, layer.attention.qsa_query_norm_weight,
+                    layer.attention.qsa_key_norm_weight};
+                attention.persistent_size = saturating_add_u64(attention.persistent_size,
+                                                               constant_storage(compiled, qsa_constants, alignment));
             }
             request.persistent_size = saturating_add_u64(request.persistent_size, attention.persistent_size);
             if (layer.moe.has_shared_expert)
                 request.persistent_size = saturating_add_u64(request.persistent_size, ffn_resource_request(compiled, layer, true).persistent_size);
             request.persistent_size = saturating_add_u64(request.persistent_size, projection_storage(compiled, layer.moe.router_weight, alignment, device));
+            const std::initializer_list<TensorHandle> gr_handles = {
+                layer.attention_gated_residual.norm_weight, layer.attention_gated_residual.mix_down_weight,
+                layer.attention_gated_residual.mix_up_weight, layer.attention_gated_residual.inject_weight,
+                layer.ffn_gated_residual.norm_weight, layer.ffn_gated_residual.mix_down_weight,
+                layer.ffn_gated_residual.mix_up_weight, layer.ffn_gated_residual.inject_weight,
+                layer.moe.router_bias, layer.moe.router_selection_bias};
             request.persistent_size = saturating_add_u64(request.persistent_size,
-                                                         constant_storage(compiled, {layer.attention_gated_residual.norm_weight, layer.attention_gated_residual.mix_down_weight, layer.attention_gated_residual.mix_up_weight, layer.attention_gated_residual.inject_weight, layer.ffn_gated_residual.norm_weight, layer.ffn_gated_residual.mix_down_weight, layer.ffn_gated_residual.mix_up_weight, layer.ffn_gated_residual.inject_weight}, alignment));
+                                                         constant_storage(compiled, gr_handles, alignment));
+            if (layer.ple.enabled())
+            {
+                const std::initializer_list<TensorHandle> ple_handles = {
+                    layer.ple.key_norm_weight, layer.ple.query_norm_weight,
+                    layer.ple.convolution_norm_weight, layer.ple.convolution_weight};
+                const uint64_t ple_projections = saturating_add_u64(projection_storage(compiled, layer.ple.key_weight, alignment, device),
+                                                                    projection_storage(compiled, layer.ple.value_weight, alignment, device));
+                request.persistent_size = saturating_add_u64(request.persistent_size,
+                                                             saturating_add_u64(ple_projections,
+                                                                                constant_storage(compiled, ple_handles, alignment)));
+            }
+            return {};
+        };
+        for (const CompiledLayerPlan& layer : compiled.net.layer_plans)
+        {
+            auto layer_status = add_layer_persistent(layer);
+            if (!layer_status)
+                return layer_status.error();
+        }
+        if (compiled.speculative.kind == SpeculativeModelKind::Mtp)
+        {
+            const std::initializer_list<TensorHandle> mtp_head_constants = {
+                compiled.speculative.gated_residual_head.norm_weight,
+                compiled.speculative.gated_residual_head.mix_down_weight,
+                compiled.speculative.gated_residual_head.mix_up_weight,
+                compiled.speculative.gated_residual_head.inject_weight};
+            request.persistent_size = saturating_add_u64(request.persistent_size,
+                                                         constant_storage(compiled, mtp_head_constants, alignment));
+            for (const CompiledLayerPlan& layer : compiled.speculative.net.layer_plans)
+            {
+                auto layer_status = add_layer_persistent(layer);
+                if (!layer_status)
+                    return layer_status.error();
+            }
         }
         if (!resources.can_admit(device, request))
             return Error{ErrorCode::InvalidArgument, "gated residual Vulkan persistent weights and minimum working set exceed the GPU heap budget on device " + std::to_string(device)};
         const auto previous_operators = compiled.operators;
         const auto previous_layers = compiled.net.layer_plans;
+        const auto previous_speculative_layers = compiled.speculative.net.layer_plans;
         auto prepared = prepare_gated_residual_pipeline(compiled);
         if (!prepared || !resources.allocation_fits(device, request))
         {
             compiled.gated_residual_device_head.reset();
+            compiled.speculative.gated_residual_device_head.reset();
             compiled.gated_residual_chain = false;
             compiled.operators = previous_operators;
             compiled.net.layer_plans = previous_layers;
+            compiled.speculative.net.layer_plans = previous_speculative_layers;
             if (!prepared)
                 return prepared.error();
             return Error{ErrorCode::InvalidArgument, "gated residual Vulkan persistent weights and minimum working set exceed the GPU heap budget on device " + std::to_string(device)};

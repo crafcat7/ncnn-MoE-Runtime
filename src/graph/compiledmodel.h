@@ -71,9 +71,13 @@ struct SpeculativeModelPlan
     TensorHandle mtp_embedding_norm_weight = invalid_tensor_handle;
     TensorHandle mtp_hidden_norm_weight = invalid_tensor_handle;
     TensorHandle mtp_input_projection_weight = invalid_tensor_handle;
+    TensorHandle mtp_fc_embedding_weight = invalid_tensor_handle;
+    TensorHandle mtp_fc_hidden_weight = invalid_tensor_handle;
     TensorHandle main_projection_weight = invalid_tensor_handle;
     TensorHandle main_norm_weight = invalid_tensor_handle;
     TensorHandle final_norm_weight = invalid_tensor_handle;
+    GatedResidualPlan gated_residual_head;
+    std::shared_ptr<GatedResidualLayer_vulkan> gated_residual_device_head;
     TensorHandle hyper_head_function = invalid_tensor_handle;
     TensorHandle hyper_head_base = invalid_tensor_handle;
     TensorHandle hyper_head_scale = invalid_tensor_handle;

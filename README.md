@@ -14,6 +14,7 @@ for prefill, decode, generation, batching, and speculative decoding.
 | Qwen3 dense | `qwen3` | Dense Transformer |
 | Qwen3.5 / Qwen3.6 | `qwen3_5`, `qwen3_5_moe` | Dense and MoE, native C++ Qwen-ViT image/video input, optional MXFP4 Expert sidecar |
 | Qwen3.8-Flash-Next | `qwen4_exp` | MoE backbone, native C++ Qwen-ViT image/video input, optional MXFP4 Expert sidecar |
+| Qwen4-35B-A3B | `qwen4_moe` | Gated-Residual hybrid MoE with QSA indexer + PLE, native Qwen4 tiktoken tokenizer/chat encoding, continuous image/video with Vulkan mRoPE, one gated-residual MTP draft layer, optional MXFP4 main+MTP Expert sidecar |
 | Gemma-4 26B-A4B / Dense | `gemma4`, `gemma4_text` | Dense or parallel dense+MoE FFN, partial RoPE, native C++ Gemma4-ViT + USM Conformer audio |
 | Phi-mini-MoE-instruct | `phimoe` | CPU and Hybrid |
 | Ling-3.0-tiny | `bailing_hybrid` | Hybrid attention/FFN layout |
@@ -31,7 +32,7 @@ Optional package tools:
 
 ```text
 tools/import_quantized.py          AWQ/GPTQ/GGUF -> native Safetensors
-tools/compile_expert_artifact.py   Routed BF16 Experts -> MXFP4 sidecar (Qwen3.6/Qwen3.8/Gemma-4/Nemotron-H)
+tools/compile_expert_artifact.py   Routed BF16 Experts -> MXFP4 sidecar (Qwen3.6/Qwen3.8/Qwen4/Gemma-4/Nemotron-H)
 tools/align_safetensors.py         Rewrite Safetensors shards with aligned payload offsets
 tools/ncnn_moe.py                  Unified CLI/TUI entry point (run/chat/gen/inspect/sessions)
 ```
@@ -92,15 +93,16 @@ python tools/ncnn_moe.py gen --model PATH/TO/NEMOTRON-H --prompt "A red fox" --s
 ```
 
 - **Qwen3.5 / Qwen3.6 / Qwen3.8** (`qwen3_5`, `qwen3_5_moe`, `qwen4_exp`): dynamic `vision_config` + `mrope_section`, multi-image and 3D temporal-tube video with interleaved mRoPE; supports Hybrid/Vulkan execution by retaining host weights for `AttentionBlockMrope` layers.
+- **Qwen4-35B-A3B** (`qwen4_moe`): Gated-Residual + QSA + PLE hybrid backbone, continuous image/video input with interleaved mRoPE applied inside the Vulkan QSA/norm-rope kernels so multimodal prefill stays on the GPU, native Qwen4 tiktoken tokenizer and chat encoding (`--reasoning-effort`), and a single gated-residual MTP draft layer. `python tools/compile_expert_artifact.py PATH/TO/QWEN4` writes the optional MXFP4 main+MTP Expert sidecar (about 17 GiB instead of 64 GiB BF16), which directly raises the GPU Expert-cache hit rate on a 16 GiB card.
 - **Gemma-4** (`gemma4`, `gemma4_text`): dense or parallel MoE text backbone, Gemma4-ViT image and per-frame video input, plus native C++ USM Conformer (`audio_config`) log-mel WAV input; runs on both CPU and Vulkan/Hybrid.
 - **DeepSeek-V4-Vision** (`deepseek_v4`): DeepSeekV4-ViT + aligner projection with `exp_probs_b_vl` (`router.selection_bias_vl`) and automatic hash-routing bypass on vision tokens.
 - **Nemotron-Labs-Image** (`nemotron_h`): native C++ L24SQ-ViT encoder (`--image`) and decoder (`decode_image` worker op / `gen` command) without PyTorch.
 
-Known tradeoff: mRoPE models run the multimodal prefill through CPU attention
-(`AttentionBlockMrope` layers keep host copies of their attention weights);
-this is deliberate because the mRoPE positions are data-dependent. Chat turns
-that only add text reuse the committed KV prefix, so the image is not re-encoded
-or re-prefilled on every turn.
+Known tradeoff: Qwen3.5/3.6/3.8 mRoPE models run the multimodal prefill through
+CPU attention (`AttentionBlockMrope` layers keep host copies of their attention
+weights); Qwen4 (`qwen4_moe`) instead evaluates mRoPE inside the Vulkan
+QSA/norm-rope kernels. Chat turns that only add text reuse the committed KV
+prefix, so the image is not re-encoded or re-prefilled on every turn.
 
 ### Worker JSONL
 ```bash
@@ -213,6 +215,12 @@ interpreter is available at configure time.
 - Shared Expert overlap and device-resident routed aggregation where supported.
 - Native Vulkan paths for standard Attention, latent Attention, GatedDeltaNet,
   dense projections, and supported Experts.
+- Qwen4-style Gated-Residual Vulkan chain: fused QKV+gate+indexer projection,
+  subgroup-reduced QSA with compact selected-block tables, split-K decode, BF16
+  index cache, and fused `down`+`inject` GatedResidual projections.
+- Hybrid Gated-Residual Expert execution can keep hot Experts Vulkan-resident
+  while cold BF16 Experts run zero-copy from mmap on the AVX-512-BF16 CPU and are
+  merged by `GatedResidualLayer_vulkan`.
 - CPU SIMD dispatch for AVX2, AVX-512, BF16, VNNI, Arm NEON, and SVE/SVE2, with
   workload-aware OpenMP scheduling.
 - Direct quantized execution for FP8, MXFP4, Qn_K, INT4/INT8, and GGUF-native

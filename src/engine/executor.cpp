@@ -257,7 +257,7 @@ static Result<void> fwd_shared(const CompiledModel& model,
                                                    bool retain_device_output,
                                                    ExecutionBackend backend)
 {
-    if (layer.gpu_segment)
+    if (layer.gpu_segment || layer.shared_expert_device_output)
         return {};
     if (!moe.has_shared_expert)
         return Error{ErrorCode::InternalError, "Shared Expert graph node has no shared Expert plan"};
@@ -789,15 +789,19 @@ Result<void> forward_model(const CompiledModel& model,
                 vision_token_mask[row] = 1;
         }
     }
-    const bool bypass_gpu_segments = !mrope_positions.empty() || !vision_token_mask.empty();
+    const bool bypass_gpu_segments = (!mrope_positions.empty() || !vision_token_mask.empty())
+                                     && !model.gated_residual_chain;
     const bool gpu_chain = model.gated_residual_chain && !bypass_gpu_segments;
     const bool needs_mtp_final_hidden = use_speculative_context
                                         && model.speculative.kind == SpeculativeModelKind::Mtp;
     ActivationBuffer& hidden = state.hidden;
     if (use_speculative_context)
     {
+        const uint32_t mtp_columns = model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual
+                                         ? model.descriptor.hidden_size * model.descriptor.hyper_connection_multiplier
+                                         : model.descriptor.hidden_size;
         const uint32_t speculative_hidden_columns = model.speculative.kind == SpeculativeModelKind::Mtp
-                                                        ? model.descriptor.hidden_size
+                                                        ? mtp_columns
                                                         : model.descriptor.hidden_size
                                                               * static_cast<uint32_t>(model.speculative.target_layer_ids.size());
         state.speculative_main_hidden.reset(input_ids.size(),
@@ -828,8 +832,8 @@ Result<void> forward_model(const CompiledModel& model,
     const ScopedGatedResidualWorkspace gated_residual_scope(state.gated_residual_layer);
     const ScopedGpuSegmentWorkspace gpu_workspace_scope(state.gpu_segment);
     bool resident_head_finished = false;
-    if (gpu_chain && (use_speculative_context || has_flag(model.opt.flags, OptionRouterPrediction)))
-        return Error{ErrorCode::InvalidArgument, "continuous gated residual Vulkan execution does not support speculative cache transactions or router prediction"};
+    if (gpu_chain && ((use_speculative_context && model.speculative.kind != SpeculativeModelKind::Mtp) || has_flag(model.opt.flags, OptionRouterPrediction)))
+        return Error{ErrorCode::InvalidArgument, "continuous gated residual Vulkan execution does not support non-MTP speculative cache transactions or router prediction"};
     bool router_fused = false;
     bool head_deferred = false;
     const bool use_layer_fusion = !use_speculative_context
@@ -950,8 +954,10 @@ Result<void> forward_model(const CompiledModel& model,
         }
         if (gpu_chain)
         {
+            ActivationBuffer* pre_head_hidden = needs_mtp_final_hidden ? &state.speculative_main_hidden : nullptr;
             if (!GatedResidualLayer_vulkan::finish(model, logits_output != LogitsOutput::None,
-                                                   logits_output == LogitsOutput::Last, state.logits, state.gated_residual_layer))
+                                                   logits_output == LogitsOutput::Last, state.logits,
+                                                   state.gated_residual_layer, pre_head_hidden))
                 return Error{ErrorCode::InternalError, "continuous gated residual Vulkan LM head execution failed"};
             logits_done = logits_output != LogitsOutput::None;
             return {};
@@ -988,6 +994,15 @@ Result<void> forward_model(const CompiledModel& model,
             if (!LatentLayer_vulkan::materialize_hidden(layer_workspace, hidden))
                 return Error{ErrorCode::InternalError, "cannot materialize final latent hidden state"};
         }
+        if (needs_mtp_final_hidden && model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
+        {
+            for (size_t row = 0; row < hidden.rows(); ++row)
+            {
+                std::copy_n(hidden.row(row),
+                            hidden.columns(),
+                            state.speculative_main_hidden.row(row));
+            }
+        }
         if (model.descriptor.hyper_connection_kind != HyperConnectionKind::None)
         {
             auto head = hyper_head(model, weights, hidden, state.hyper_connection_scratch,
@@ -1002,7 +1017,7 @@ Result<void> forward_model(const CompiledModel& model,
                      state.expert_scratch.staged_output);
             hidden.swap(state.expert_scratch.staged_output);
         }
-        if (needs_mtp_final_hidden)
+        if (needs_mtp_final_hidden && model.descriptor.hyper_connection_kind != HyperConnectionKind::GatedResidual)
         {
             for (size_t row = 0; row < hidden.rows(); ++row)
             {
@@ -1105,12 +1120,26 @@ Result<void> forward_model(const CompiledModel& model,
         {
             const auto& fused = model.operators.at_weight(layer.attention.output_weight).gated_residual_layer;
             auto options = route_opt(model, moe, input_ids, state.expert_scratch.explicit_expert_ids);
+            const bool hybrid_experts = model.opt.hybrid_mode == HybridMode::HybridExperts;
             std::string device_error;
-            if (!fused || !fused->forward(hidden, input_ids, position_offset, state.layers[layer.layer_id], options, layer_state.dispatch_plan, state.gated_residual_layer, device_error))
+            if (!fused
+                || !fused->forward(hidden, input_ids, position_offset, state.layers[layer.layer_id], options,
+                                   layer_state.dispatch_plan, state.gated_residual_layer, device_error,
+                                   mrope_positions, hybrid_experts))
                 return Error{ErrorCode::InternalError, "continuous gated residual Vulkan layer " + std::to_string(layer.layer_id) + " execution failed: " + device_error};
-            layer_state.normalized.reset(input_ids.size(), model.descriptor.hidden_size, false);
+            if (hybrid_experts && state.gated_residual_layer.host_input().rows() == input_ids.size())
+            {
+                const ActivationBuffer& downloaded = state.gated_residual_layer.host_input();
+                layer_state.normalized.reset(downloaded.rows(), downloaded.columns(), false);
+                std::memcpy(layer_state.normalized.row(0), downloaded.row(0), downloaded.bytes().size());
+            }
+            else
+            {
+                layer_state.normalized.reset(input_ids.size(), model.descriptor.hidden_size, false);
+            }
             layer_state.normalized_device = state.gated_residual_layer.device_input();
-            layer_state.require_device_execution = true;
+            layer_state.shared_expert_device_output = state.gated_residual_layer.device_shared();
+            layer_state.require_device_execution = !hybrid_experts;
             router_fused = true;
             return {};
         }
@@ -1429,7 +1458,8 @@ Result<void> forward_model(const CompiledModel& model,
         }
         // Both host-normalized and resident inputs are independent of
         // routed weight supply; capability, rather than MLA, selects GPU work.
-        const bool overlap = !layer_state.gpu_segment && moe.has_shared_expert
+        const bool overlap = !layer_state.gpu_segment && !layer_state.shared_expert_device_output
+                             && moe.has_shared_expert
                              && node->backend == ExecutionBackend::Vulkan
                              && has_flag(model.opt.optimization_flags, OptimizationVulkanSharedExpertOverlap)
                              && support_vulkan_shared_experts(model.operators, moe);
@@ -1482,9 +1512,18 @@ Result<void> forward_model(const CompiledModel& model,
             inputs.clear();
             for (const auto& active : layer_state.active_experts())
             {
-                if (!active.device_output)
+                if (active.device_output && !active.device_output->empty())
+                {
+                    inputs.push_back({nullptr, active.device_output, active.batch.routes});
+                }
+                else if (active.output.rows() != 0)
+                {
+                    inputs.push_back({&active.output, nullptr, active.batch.routes});
+                }
+                else
+                {
                     return Error{ErrorCode::InternalError, "continuous gated residual Vulkan Expert output is not resident"};
-                inputs.push_back({nullptr, active.device_output, active.batch.routes});
+                }
             }
             if ((moe.has_shared_expert && !layer_state.shared_expert_device_output)
                 || !GatedResidualLayer_vulkan::defer_combine(inputs, input_ids.size(), model.descriptor.hidden_size,

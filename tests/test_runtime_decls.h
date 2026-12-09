@@ -64,6 +64,8 @@ void test_model_neutral_expert_storage();
 void test_qwen4_exp_descriptors();
 void test_qwen4_exp_compile_and_execute();
 void test_qwen4_exp_vulkan_projections();
+void test_qwen4_moe_hybrid_mxfp4_and_mtp();
+void test_qwen4_moe_mrope_vulkan();
 void test_gated_delta_vulkan_budget_admission();
 void test_gated_residual_kernels();
 void test_ple_prefill_decode_continuation();

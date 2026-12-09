@@ -477,10 +477,13 @@ static Result<void> build_speculative_graph(CompiledModel& compiled,
     Net& graph = compiled.speculative.net;
     graph.layers.clear();
     graph.blobs.clear();
+    const uint32_t stream_width = compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual
+                                      ? compiled.descriptor.hidden_size * compiled.descriptor.hyper_connection_multiplier
+                                      : compiled.descriptor.hidden_size;
     BlobId hidden = add_blob(graph,
                              "speculative.input.hidden",
                              compiled.descriptor.activation_dtype,
-                             {0, compiled.descriptor.hidden_size});
+                             {0, stream_width});
     const LayerId token_embedding = add_node(graph,
                                              LayerKind::TokenEmbedding,
                                              ExecutionBackend::Cpu,
@@ -526,7 +529,7 @@ static Result<void> build_speculative_graph(CompiledModel& compiled,
             const BlobId attention_output = add_blob(graph,
                                                      prefix + "attention.hidden",
                                                      compiled.descriptor.activation_dtype,
-                                                     {0, compiled.descriptor.hidden_size});
+                                                     {0, stream_width});
             add_node(graph,
                      LayerKind::Attention,
                      backend,

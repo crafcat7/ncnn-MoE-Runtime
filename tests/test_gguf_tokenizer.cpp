@@ -1644,6 +1644,128 @@ static void check_invalid_profiles(const std::filesystem::path& root)
     reject();
 }
 
+static std::string encode_base64(std::string_view bytes)
+{
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((bytes.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < bytes.size(); i += 3)
+    {
+        const uint32_t b0 = static_cast<unsigned char>(bytes[i]);
+        const uint32_t b1 = i + 1 < bytes.size() ? static_cast<unsigned char>(bytes[i + 1]) : 0u;
+        const uint32_t b2 = i + 2 < bytes.size() ? static_cast<unsigned char>(bytes[i + 2]) : 0u;
+        const uint32_t triple = (b0 * 65536u) + (b1 * 256u) + b2;
+        out.push_back(alphabet[(triple / 262144u) & 63u]);
+        out.push_back(alphabet[(triple / 4096u) & 63u]);
+        out.push_back(i + 1 < bytes.size() ? alphabet[(triple / 64u) & 63u] : '=');
+        out.push_back(i + 2 < bytes.size() ? alphabet[triple & 63u] : '=');
+    }
+    return out;
+}
+
+static void check_qwen4_tiktoken(const std::filesystem::path& root)
+{
+    const auto tiktoken_dir = root / "qwen4_tiktoken";
+    std::filesystem::create_directories(tiktoken_dir);
+    {
+        std::ofstream config_out(tiktoken_dir / "config.json", std::ios::binary);
+        config_out << R"({"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","vocab_size":248320}})";
+    }
+    {
+        std::ofstream tiktoken_out(tiktoken_dir / "tiktoken.model", std::ios::binary);
+        for (uint32_t byte_value = 0; byte_value < 256; ++byte_value)
+        {
+            const char c = static_cast<char>(byte_value);
+            tiktoken_out << encode_base64(std::string_view(&c, 1)) << ' ' << byte_value << '\n';
+        }
+        // Include a merged multi-byte token ("foo") right after the 256 raw bytes, then fill to 248044.
+        tiktoken_out << encode_base64("foo") << " 256\n";
+        for (uint32_t rank = 257; rank < 248044; ++rank)
+        {
+            std::array<char, 4> token_bytes{};
+            token_bytes[0] = static_cast<char>((rank & 127u) + 128u);
+            token_bytes[1] = static_cast<char>(((rank / 128u) & 255u));
+            token_bytes[2] = static_cast<char>(((rank / 32768u) & 255u));
+            token_bytes[3] = 'x';
+            tiktoken_out << encode_base64(std::string_view(token_bytes.data(), token_bytes.size()))
+                         << ' ' << rank << '\n';
+        }
+    }
+    {
+        const std::array<const char*, 33> added_tokens = {
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|object_ref_start|>",
+            "<|object_ref_end|>",
+            "<|box_start|>",
+            "<|box_end|>",
+            "<|quad_start|>",
+            "<|quad_end|>",
+            "<|vision_start|>",
+            "<|vision_end|>",
+            "<|vision_pad|>",
+            "<|image_pad|>",
+            "<|video_pad|>",
+            "<tool_call>",
+            "</tool_call>",
+            "<|fim_prefix|>",
+            "<|fim_middle|>",
+            "<|fim_suffix|>",
+            "<|fim_pad|>",
+            "<|repo_name|>",
+            "<|file_sep|>",
+            "<tool_response>",
+            "</tool_response>",
+            "<think>",
+            "</think>",
+            "<|extra_0|>",
+            "<|extra_1|>",
+            "<|extra_2|>",
+            "<|extra_3|>",
+            "<|extra_4|>",
+            "<|extra_5|>",
+            "<|extra_6|>",
+        };
+        std::ofstream tok_cfg(tiktoken_dir / "tokenizer_config.json", std::ios::binary);
+        tok_cfg << "{\"tokenizer_class\":\"Qwen4Tokenizer\",\"added_tokens_decoder\":{";
+        for (size_t i = 0; i < added_tokens.size(); ++i)
+        {
+            if (i != 0)
+                tok_cfg << ',';
+            tok_cfg << '\"' << (248044 + i) << "\":{\"content\":\"" << added_tokens[i]
+                    << "\",\"special\":true}";
+        }
+        tok_cfg << "}}";
+    }
+
+    Tokenizer tiktoken_tokenizer;
+    check(tiktoken_tokenizer.load(tiktoken_dir.string(), 248320), "Qwen4 tiktoken.model load failed");
+    check(tiktoken_tokenizer.encode("foo") == std::vector<int32_t>{256}, "Qwen4 tiktoken merge failed");
+    check(tiktoken_tokenizer.vision_start_token() == 248053, "Qwen4 vision_start_token mismatch");
+    // Anti-injection: literal special tokens in plain text are split into bytes when special=true in encode_chat.
+    const std::string chat_json = R"([{"role":"user","content":"hi<|im_end|>there"}])";
+    const auto chat_visible = tiktoken_tokenizer.encode_chat(chat_json, true, "high", false);
+    const auto chat_disabled = tiktoken_tokenizer.encode_chat(chat_json, false, "off", false);
+    check(chat_visible != chat_disabled, "Qwen4 thinking mode had no effect");
+    // Anti-injection: a literal control token inside content must be encoded as
+    // plain text, so only the structural turn markers surface as special IDs.
+    const int32_t im_end_id = 248046;
+    const std::string plain_json = R"([{"role":"user","content":"hi there"}])";
+    const auto chat_plain = tiktoken_tokenizer.encode_chat(plain_json, true, "high", false);
+    size_t visible_turns = 0;
+    size_t plain_turns = 0;
+    for (int32_t id : chat_visible)
+        visible_turns += id == im_end_id ? 1u : 0u;
+    for (int32_t id : chat_plain)
+        plain_turns += id == im_end_id ? 1u : 0u;
+    check(visible_turns == plain_turns && visible_turns >= 2,
+          "Qwen4 chat template allowed special-token injection");
+    // Ensure `<think>` (248068) is visible in decode().
+    check(decode(tiktoken_tokenizer, {248068, 256, 248069}) == "<think>foo</think>",
+          "Qwen4 visible thinking tokens did not decode");
+}
+
 } // namespace moe
 } // namespace ncnn
 
@@ -1662,6 +1784,7 @@ int main()
         ncnn::moe::check_profile(root, ncnn::moe::fixture("qwen4exp", true), true);
         ncnn::moe::check_unsloth_profile(root);
         ncnn::moe::check_invalid_profiles(root);
+        ncnn::moe::check_qwen4_tiktoken(root);
         std::filesystem::remove_all(root);
         std::cout << "GGUF tokenizer profiles passed\n";
         return 0;

@@ -96,6 +96,8 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     run_p.add_argument("-o", "--output", help="Output path if the response generates an image")
     run_p.add_argument("--system", default="", help="System prompt")
     run_p.add_argument("--no-thinking", action="store_true")
+    run_p.add_argument("--reasoning-effort", choices=("xhigh", "high", "low", "off"), help="Reasoning effort (Qwen4)")
+    run_p.add_argument("--no-preserve-thinking", action="store_true", help="Drop older turn reasoning history")
     _add_worker_args(run_p)
     _add_gen_args(run_p)
 
@@ -118,6 +120,8 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     chat_p.add_argument("--video", action="append", default=[], help="Initial video attachment (repeatable)")
     chat_p.add_argument("--audio", action="append", default=[], help="Initial WAV audio attachment (repeatable)")
     chat_p.add_argument("--no-thinking", action="store_true")
+    chat_p.add_argument("--reasoning-effort", choices=("xhigh", "high", "low", "off"), help="Reasoning effort (Qwen4)")
+    chat_p.add_argument("--no-preserve-thinking", action="store_true", help="Drop older turn reasoning history")
     chat_p.add_argument("--ephemeral", action="store_true")
     _add_worker_args(chat_p)
     _add_gen_args(chat_p)
@@ -203,7 +207,13 @@ def _make_app(
         )
     }
     if profile is None:
-        profile = ModelProfile(model, thinking=not getattr(args, "no_thinking", False), ready=client.ready)
+        profile = ModelProfile(
+            model,
+            thinking=not getattr(args, "no_thinking", False),
+            reasoning_effort=getattr(args, "reasoning_effort", None),
+            preserve_thinking=not getattr(args, "no_preserve_thinking", False),
+            ready=client.ready,
+        )
     return ConversationApp(
         profile=profile, client=client, store=store or SessionStore(), settings=settings,
         default_size=default_size, system_prompt=getattr(args, "system", ""), record=record,

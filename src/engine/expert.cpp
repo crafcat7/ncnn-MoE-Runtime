@@ -194,32 +194,66 @@ static void forward_expert(const CompiledModel& model,
                                      && has_flag(optimization_flags, OptimizationCpuFastSilu)
                                      && (expert.activation == ExpertActivation::Silu
                                          || expert.activation == ExpertActivation::DeepSeekSwiGlu);
-            // Sequential: in-place compaction reuses row 0 storage.
-            for (size_t token_index = 0; token_index < rows; ++token_index)
+#if defined(_OPENMP)
+            if (rows >= 8 && omp_in_parallel() == 0 && cpu_linear_num_threads() > 1)
             {
-                const float* source = activated.row(token_index);
-                float* destination = activated.row(0) + token_index * intermediate_size;
-                if (vector_silu)
+                workspace.gate.reset(rows, intermediate_size, false);
+                const int threads = static_cast<int>(std::min<size_t>(rows, cpu_linear_num_threads()));
+#pragma omp parallel for schedule(static) num_threads(threads)
+                for (int64_t token_index = 0; token_index < static_cast<int64_t>(rows); ++token_index)
                 {
-                    // FastSilu's stable negative-gate form and this vector
-                    // form are algebraically equal but round differently.
-                    float_silu_mul(destination,
-                                   source,
-                                   source + intermediate_size,
-                                   1.0f,
-                                   0.0f,
-                                   intermediate_size);
-                    continue;
+                    const float* source = activated.row(static_cast<size_t>(token_index));
+                    float* destination = workspace.gate.row(static_cast<size_t>(token_index));
+                    if (vector_silu)
+                    {
+                        float_silu_mul(destination,
+                                       source,
+                                       source + intermediate_size,
+                                       1.0f,
+                                       0.0f,
+                                       intermediate_size);
+                        continue;
+                    }
+                    for (uint32_t column = 0; column < intermediate_size; ++column)
+                    {
+                        const float gate = source[column];
+                        const float up = source[intermediate_size + column];
+                        destination[column] = gated_product(gate, up, expert.activation,
+                                                            expert.activation_limit, optimization_flags);
+                    }
                 }
-                for (uint32_t column = 0; column < intermediate_size; ++column)
-                {
-                    const float gate = source[column];
-                    const float up = source[intermediate_size + column];
-                    destination[column] = gated_product(gate, up, expert.activation,
-                                                        expert.activation_limit, optimization_flags);
-                }
+                activated.swap(workspace.gate);
             }
-            activated.reset(rows, intermediate_size, false);
+            else
+#endif
+            {
+                // Sequential: in-place compaction reuses row 0 storage.
+                for (size_t token_index = 0; token_index < rows; ++token_index)
+                {
+                    const float* source = activated.row(token_index);
+                    float* destination = activated.row(0) + token_index * intermediate_size;
+                    if (vector_silu)
+                    {
+                        // FastSilu's stable negative-gate form and this vector
+                        // form are algebraically equal but round differently.
+                        float_silu_mul(destination,
+                                       source,
+                                       source + intermediate_size,
+                                       1.0f,
+                                       0.0f,
+                                       intermediate_size);
+                        continue;
+                    }
+                    for (uint32_t column = 0; column < intermediate_size; ++column)
+                    {
+                        const float gate = source[column];
+                        const float up = source[intermediate_size + column];
+                        destination[column] = gated_product(gate, up, expert.activation,
+                                                            expert.activation_limit, optimization_flags);
+                    }
+                }
+                activated.reset(rows, intermediate_size, false);
+            }
         }
         else
         {
@@ -844,7 +878,7 @@ static void forward_experts(const CompiledModel& model,
 
     const bool direct_input = layer_state.normalized.rows() == 1
                               && layer_state.normalized.dtype() == DType::Float32
-                              && !layer_state.normalized_device
+                              && (!layer_state.normalized_device || !layer_state.require_device_execution)
                               && std::all_of(active_indices.begin(), active_indices.end(), [&](size_t active_index) {
                                      const auto& routes = layer_state.active_experts()[active_index].batch.routes;
                                      return routes.size() == 1 && routes.front().token_index == 0;
@@ -976,7 +1010,7 @@ static void forward_experts(const CompiledModel& model,
         parallelize_experts = !parallelize_matrices;
     }
 #endif
-#if defined(_OPENMP) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_OPENMP) && (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64))
     if (parallelize_matrices && active_indices.size() >= 2 && !prefetch
         && layer_state.normalized.rows() == 1
         && layer_state.normalized.dtype() == DType::Float32)
@@ -1415,13 +1449,29 @@ try
         overlap_started = true;
         overlap.run(overlap.context);
     };
+    const bool cpu_miss = model.opt.hybrid_mode == HybridMode::HybridExperts
+                          && model.gated_residual_chain
+                          && !layer_state.require_device_execution
+                          && backend == ExecutionBackend::Vulkan
+                          && model.expert_backend != nullptr
+                          && layer_state.normalized.rows() > 0
+                          && layer_state.normalized.rows() <= 4
+                          && !moe.experts.empty()
+                          && ffn_gate_weight(moe.experts.front()) != invalid_tensor_handle
+                          && moe.experts.front().down_weight != invalid_tensor_handle
+                          && model.weights.at(ffn_gate_weight(moe.experts.front())).dtype == DType::BFloat16
+                          && model.weights.at(moe.experts.front().down_weight).dtype == DType::BFloat16
+                          && has_bf16_payload(model.weights.at(ffn_gate_weight(moe.experts.front())))
+                          && has_bf16_payload(model.weights.at(moe.experts.front().down_weight));
     const bool require_gpu_execution = model.opt.hybrid_mode == HybridMode::GpuOnly
-                                       || (backend == ExecutionBackend::Vulkan
+                                       || (!cpu_miss
+                                           && backend == ExecutionBackend::Vulkan
                                            && uses_vulkan(model.opt.hybrid_mode));
     const auto gpu_error = [&](const char* reason) {
         return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", reason)};
     };
-    const bool gpu_priority = backend == ExecutionBackend::Vulkan
+    const bool gpu_priority = !cpu_miss
+                              && backend == ExecutionBackend::Vulkan
                               && uses_vulkan(model.opt.hybrid_mode)
                               && !has_flag(model.opt.flags, OptionDisableGpuExpertExecution);
     const size_t active_expert_count = layer_state.active_experts().size();
@@ -1598,7 +1648,9 @@ try
             else if (!up_weight && !gate_up_weight.mxfp4_file_storage && !down_weight.mxfp4_file_storage
                      && (!model.expert_cache
                          || gate_up_weight.dtype == DType::Int4 || is_qnk_dtype(gate_up_weight.dtype)
-                         || down_weight.dtype == DType::Int4 || is_qnk_dtype(down_weight.dtype)))
+                         || down_weight.dtype == DType::Int4 || is_qnk_dtype(down_weight.dtype)
+                         || (gate_up_weight.dtype == DType::BFloat16 && down_weight.dtype == DType::BFloat16
+                             && has_bf16_payload(gate_up_weight) && has_bf16_payload(down_weight))))
             {
                 const TensorHandle bias_handle = ffn_gate_bias(expert);
                 demand.gate_up_bias = bias_handle == invalid_tensor_handle ? nullptr : &model.weights.at(bias_handle);
@@ -1960,7 +2012,12 @@ try
         if (std::find(prestaged_indices.begin(), prestaged_indices.end(), active_index) != prestaged_indices.end())
             continue;
         const TensorHandle primary_weight = ffn_cache_primary_weight(expert);
-        if (!model.expert_cache || primary_weight == invalid_tensor_handle || expert.cache_key.empty())
+        if (!model.expert_cache || primary_weight == invalid_tensor_handle || expert.cache_key.empty()
+            || (cpu_miss
+                && model.weights.at(primary_weight).dtype == DType::BFloat16
+                && model.weights.at(expert.down_weight).dtype == DType::BFloat16
+                && has_bf16_payload(model.weights.at(primary_weight))
+                && has_bf16_payload(model.weights.at(expert.down_weight))))
         {
             uncached.push_back(active_index);
             continue;

@@ -210,7 +210,10 @@ class ConversationApp:
                 try:
                     replay = self.client.compact(
                         self.native_session_id, messages=self.messages,
-                        enable_thinking=self.profile.thinking, context_tokens=self.context_limit,
+                        enable_thinking=self.profile.thinking,
+                        reasoning_effort=self.profile.reasoning_effort,
+                        preserve_thinking=self.profile.preserve_thinking,
+                        context_tokens=self.context_limit,
                     )
                     self._status(f"resumed {record.get('id')} ({len(self.messages)} msgs, {replay.get('seq', 0)} tokens)")
                 except (WorkerError, AdapterError) as error:
@@ -596,6 +599,7 @@ class ConversationApp:
         temperature, top_k, top_p = self._sampling_params()
         done, tokens = self.client.generate(
             self.native_session_id, messages=self.messages, enable_thinking=self.profile.thinking,
+            reasoning_effort=self.profile.reasoning_effort, preserve_thinking=self.profile.preserve_thinking,
             context_tokens=self.context_limit, max_new_tokens=self.max_new_tokens,
             temperature=temperature, top_k=top_k, top_p=top_p, min_p=self.min_p,
             metrics_interval_ms=self.metrics_interval_ms, on_event=lambda event: self._on_event(event, state),
@@ -791,7 +795,10 @@ class ConversationApp:
             self._status("session reset")
         elif cmd == "/compact":
             event = self.client.compact(self.native_session_id, messages=self.messages,
-                                        enable_thinking=self.profile.thinking, context_tokens=self.context_limit)
+                                        enable_thinking=self.profile.thinking,
+                                        reasoning_effort=self.profile.reasoning_effort,
+                                        preserve_thinking=self.profile.preserve_thinking,
+                                        context_tokens=self.context_limit)
             self._status(f"compacted ({event.get('seq', 0)} context tokens)")
         elif cmd == "/new":
             self._save_session()
@@ -808,7 +815,9 @@ class ConversationApp:
             os.system("cls" if os.name == "nt" else "clear")
         elif cmd == "/context":
             stats = self.client.stats(self.native_session_id, messages=self.messages or None,
-                                      enable_thinking=self.profile.thinking)
+                                      enable_thinking=self.profile.thinking,
+                                      reasoning_effort=self.profile.reasoning_effort,
+                                      preserve_thinking=self.profile.preserve_thinking)
             self._status(f"messages={len(self.messages)} seq={stats.get('seq', 0)} limit={self.context_limit or 'auto'}")
         else:
             self._status(f"unknown command: {cmd}; type /help")

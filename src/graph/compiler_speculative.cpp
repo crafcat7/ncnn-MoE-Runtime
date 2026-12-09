@@ -13,10 +13,13 @@ namespace moe {
 static Result<void> compile_mtp_speculative_model(CompiledModel& compiled,
                                                   bool use_file_backed_experts)
 {
+    const bool gated_residual = compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual;
+    const uint32_t multiplier = compiled.descriptor.hyper_connection_multiplier;
     if (compiled.descriptor.speculative_layer_count != 1
         || compiled.descriptor.speculative_block_size == 0
         || !compiled.descriptor.speculative_target_layer_ids.empty()
-        || compiled.descriptor.hyper_connection_multiplier != 1
+        || (!gated_residual && multiplier != 1)
+        || (gated_residual && multiplier <= 1)
         || compiled.net.layer_plans.empty()
         || compiled.net.layer_plans.back().attention.kind != AttentionKind::Standard
         || compiled.net.layer_plans.back().attention.sliding_window != 0)
@@ -24,10 +27,26 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled,
         return Error{ErrorCode::InvalidModel, "invalid Qwen MTP speculative model configuration"};
     }
 
+    size_t base_layer_index = compiled.net.layer_plans.size();
+    for (size_t index = compiled.net.layer_plans.size(); index > 0; --index)
+    {
+        const CompiledLayerPlan& candidate = compiled.net.layer_plans[index - 1];
+        if (candidate.attention.kind == AttentionKind::Standard
+            && candidate.attention.sliding_window == 0
+            && (!gated_residual || has_flag(candidate.attention.flags, AttentionBlockQsa)))
+        {
+            base_layer_index = index - 1;
+            break;
+        }
+    }
+    if (base_layer_index >= compiled.net.layer_plans.size())
+        return Error{ErrorCode::InvalidModel, "invalid Qwen MTP speculative attention configuration"};
+
     SpeculativeModelPlan& speculative = compiled.speculative;
     speculative.kind = SpeculativeModelKind::Mtp;
     speculative.block_size = compiled.descriptor.speculative_block_size;
     const uint32_t hidden_size = compiled.descriptor.hidden_size;
+    const uint32_t hidden_norm_columns = gated_residual ? hidden_size * multiplier : hidden_size;
     Result<void> status = assign_required_tensor(compiled.weights,
                                                  "speculative.mtp.embedding_norm.weight",
                                                  {hidden_size},
@@ -37,30 +56,63 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled,
         return status.error();
     status = assign_required_tensor(compiled.weights,
                                     "speculative.mtp.hidden_norm.weight",
-                                    {hidden_size},
+                                    {hidden_norm_columns},
                                     compiled.descriptor.activation_dtype,
                                     speculative.mtp_hidden_norm_weight);
     if (!status)
         return status.error();
-    status = assign_required_tensor(compiled.weights,
-                                    "speculative.mtp.input_projection.weight",
-                                    {hidden_size, hidden_size * 2},
+    if (gated_residual)
+    {
+        status = bind_linear_tensor(compiled.weights,
+                                    "speculative.mtp.fc_embedding.weight",
+                                    {hidden_size, hidden_size},
                                     compiled.descriptor.activation_dtype,
-                                    speculative.mtp_input_projection_weight);
-    if (!status)
-        return status.error();
-    status = assign_required_tensor(compiled.weights,
-                                    "speculative.final_norm.weight",
-                                    {hidden_size},
+                                    speculative.mtp_fc_embedding_weight);
+        if (!status)
+            return status.error();
+        status = bind_linear_tensor(compiled.weights,
+                                    "speculative.mtp.fc_hidden.weight",
+                                    {hidden_size, hidden_size},
                                     compiled.descriptor.activation_dtype,
-                                    speculative.final_norm_weight);
-    if (!status)
-        return status.error();
+                                    speculative.mtp_fc_hidden_weight);
+        if (!status)
+            return status.error();
+        status = compile_gated_residual_plan(compiled.weights,
+                                             "speculative.gated_residual.head.",
+                                             compiled.descriptor,
+                                             false,
+                                             speculative.gated_residual_head);
+        if (!status)
+            return status.error();
+    }
+    else
+    {
+        status = assign_required_tensor(compiled.weights,
+                                        "speculative.mtp.input_projection.weight",
+                                        {hidden_size, hidden_size * 2},
+                                        compiled.descriptor.activation_dtype,
+                                        speculative.mtp_input_projection_weight);
+        if (!status)
+            return status.error();
+    }
+    if (compiled.descriptor.final_norm != NormType::None)
+    {
+        status = assign_required_tensor(compiled.weights,
+                                        "speculative.final_norm.weight",
+                                        {hidden_size},
+                                        compiled.descriptor.activation_dtype,
+                                        speculative.final_norm_weight);
+        if (!status)
+            return status.error();
+    }
     const std::string layer_name = speculative_layer_prefix(0);
-    CompiledLayerPlan& layer_plan = speculative.net.layer_plans.emplace_back(compiled.net.layer_plans.back());
+    CompiledLayerPlan& layer_plan = speculative.net.layer_plans.emplace_back(compiled.net.layer_plans[base_layer_index]);
     layer_plan.layer_id = static_cast<uint32_t>(compiled.descriptor.layers.size());
     layer_plan.vulkan_device_index = compiled.opt.vulkan_device_index;
     layer_plan.hyper_connection = {};
+    layer_plan.attention_gated_residual = {};
+    layer_plan.ffn_gated_residual = {};
+    layer_plan.ple = {};
     AttentionBlockPlan& attention = layer_plan.attention;
     attention.vulkan_attention_operator = invalid_compiled_operator_handle;
     attention.fused_qkv_operator = invalid_compiled_operator_handle;
@@ -70,82 +122,115 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled,
     attention.value_bias = invalid_tensor_handle;
     attention.output_bias = invalid_tensor_handle;
 
-    status = assign_required_tensor(compiled.weights,
-                                    layer_name + "pre_attention_norm.weight",
-                                    {hidden_size},
-                                    compiled.descriptor.activation_dtype,
-                                    attention.pre_attention_norm_weight);
-    if (!status)
-        return status.error();
-    status = bind_linear_tensor(compiled.weights,
-                                layer_name + "attention.query.weight",
-                                {attention.head_count * attention.head_dimension, hidden_size},
-                                compiled.descriptor.activation_dtype,
-                                attention.query_weight);
-    if (!status)
-        return status.error();
-    status = bind_linear_tensor(compiled.weights,
-                                layer_name + "attention.key.weight",
-                                {attention.kv_head_count * attention.head_dimension, hidden_size},
-                                compiled.descriptor.activation_dtype,
-                                attention.key_weight);
-    if (!status)
-        return status.error();
-    status = bind_linear_tensor(compiled.weights,
-                                layer_name + "attention.value.weight",
-                                {attention.kv_head_count * attention.head_dimension, hidden_size},
-                                compiled.descriptor.activation_dtype,
-                                attention.value_weight);
-    if (!status)
-        return status.error();
-    status = bind_linear_tensor(compiled.weights,
-                                layer_name + "attention.output.weight",
-                                {hidden_size, attention.head_count * attention.head_dimension},
-                                compiled.descriptor.activation_dtype,
-                                attention.output_weight);
-    if (!status)
-        return status.error();
-    if (has_flag(attention.flags, AttentionBlockQueryKeyNorm))
+    if (gated_residual)
     {
-        status = assign_required_tensor(compiled.weights,
-                                        layer_name + "attention.query_norm.weight",
-                                        {attention.head_dimension},
-                                        compiled.descriptor.activation_dtype,
-                                        attention.query_norm_weight);
+        status = compile_gated_residual_plan(compiled.weights,
+                                             layer_name + "gated_residual.attention.",
+                                             compiled.descriptor,
+                                             true,
+                                             layer_plan.attention_gated_residual);
         if (!status)
             return status.error();
-        status = assign_required_tensor(compiled.weights,
-                                        layer_name + "attention.key_norm.weight",
-                                        {attention.head_dimension},
-                                        compiled.descriptor.activation_dtype,
-                                        attention.key_norm_weight);
+        status = compile_gated_residual_plan(compiled.weights,
+                                             layer_name + "gated_residual.ffn.",
+                                             compiled.descriptor,
+                                             true,
+                                             layer_plan.ffn_gated_residual);
+        if (!status)
+            return status.error();
+        LayerDescriptor draft_layer = compiled.descriptor.layers[base_layer_index];
+        draft_layer.ple = {};
+        attention = {};
+        attention.norm_epsilon = compiled.descriptor.norm_epsilon;
+        attention.kv_cache_dtype = compiled.descriptor.kv_cache_dtype;
+        status = compile_standard_attention(compiled.weights, layer_name, compiled.descriptor, draft_layer, attention);
         if (!status)
             return status.error();
     }
-    if (has_flag(attention.flags, AttentionBlockOutputGate))
+    else
     {
+        status = assign_required_tensor(compiled.weights,
+                                        layer_name + "pre_attention_norm.weight",
+                                        {hidden_size},
+                                        compiled.descriptor.activation_dtype,
+                                        attention.pre_attention_norm_weight);
+        if (!status)
+            return status.error();
         status = bind_linear_tensor(compiled.weights,
-                                    layer_name + "attention.output_gate.weight",
+                                    layer_name + "attention.query.weight",
                                     {attention.head_count * attention.head_dimension, hidden_size},
                                     compiled.descriptor.activation_dtype,
-                                    attention.output_gate_weight);
+                                    attention.query_weight);
         if (!status)
             return status.error();
+        status = bind_linear_tensor(compiled.weights,
+                                    layer_name + "attention.key.weight",
+                                    {attention.kv_head_count * attention.head_dimension, hidden_size},
+                                    compiled.descriptor.activation_dtype,
+                                    attention.key_weight);
+        if (!status)
+            return status.error();
+        status = bind_linear_tensor(compiled.weights,
+                                    layer_name + "attention.value.weight",
+                                    {attention.kv_head_count * attention.head_dimension, hidden_size},
+                                    compiled.descriptor.activation_dtype,
+                                    attention.value_weight);
+        if (!status)
+            return status.error();
+        status = bind_linear_tensor(compiled.weights,
+                                    layer_name + "attention.output.weight",
+                                    {hidden_size, attention.head_count * attention.head_dimension},
+                                    compiled.descriptor.activation_dtype,
+                                    attention.output_weight);
+        if (!status)
+            return status.error();
+        if (has_flag(attention.flags, AttentionBlockQueryKeyNorm))
+        {
+            status = assign_required_tensor(compiled.weights,
+                                            layer_name + "attention.query_norm.weight",
+                                            {attention.head_dimension},
+                                            compiled.descriptor.activation_dtype,
+                                            attention.query_norm_weight);
+            if (!status)
+                return status.error();
+            status = assign_required_tensor(compiled.weights,
+                                            layer_name + "attention.key_norm.weight",
+                                            {attention.head_dimension},
+                                            compiled.descriptor.activation_dtype,
+                                            attention.key_norm_weight);
+            if (!status)
+                return status.error();
+        }
+        if (has_flag(attention.flags, AttentionBlockOutputGate))
+        {
+            status = bind_linear_tensor(compiled.weights,
+                                        layer_name + "attention.output_gate.weight",
+                                        {attention.head_count * attention.head_dimension, hidden_size},
+                                        compiled.descriptor.activation_dtype,
+                                        attention.output_gate_weight);
+            if (!status)
+                return status.error();
+        }
     }
-    const MoeDescriptor& moe = compiled.descriptor.layers.back().moe;
+    const MoeDescriptor& moe = compiled.descriptor.layers[base_layer_index].moe;
     MoeBlockPlan& compiled_moe = layer_plan.moe;
+    compiled_moe.pre_ffn_norm_weight = invalid_tensor_handle;
+    compiled_moe.pre_ffn_norm_bias = invalid_tensor_handle;
     compiled_moe.router_bias = invalid_tensor_handle;
     compiled_moe.router_selection_bias = invalid_tensor_handle;
     compiled_moe.token_experts = invalid_tensor_handle;
     compiled_moe.experts.clear();
     compiled_moe.shared_expert = {};
-    status = assign_required_tensor(compiled.weights,
-                                    layer_name + "pre_ffn_norm.weight",
-                                    {hidden_size},
-                                    compiled.descriptor.activation_dtype,
-                                    compiled_moe.pre_ffn_norm_weight);
-    if (!status)
-        return status.error();
+    if (!gated_residual)
+    {
+        status = assign_required_tensor(compiled.weights,
+                                        layer_name + "pre_ffn_norm.weight",
+                                        {hidden_size},
+                                        compiled.descriptor.activation_dtype,
+                                        compiled_moe.pre_ffn_norm_weight);
+        if (!status)
+            return status.error();
+    }
     status = bind_linear_tensor(compiled.weights,
                                 layer_name + "router.weight",
                                 {moe.expert_count, hidden_size},

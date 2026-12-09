@@ -11,11 +11,13 @@ layout(binding = 3) writeonly buffer key_cache_blob
 layout(binding = 4) writeonly buffer value_cache_blob
 { uint value_cache[]; };
 layout(binding = 5) writeonly buffer index_cache_blob
-{ float index_cache[]; };
+{ uint index_cache[]; };
 layout(push_constant) uniform parameter
 {
     uint rows;
     uint columns;
+    uint value_columns;
+    uint value_offset;
     uint index_columns;
     uint index_dimension;
     uint index_offset;
@@ -34,25 +36,33 @@ uint bf16(float v)
 void main()
 {
     const uint item = gl_GlobalInvocationID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x * p.local_size;
-    const uint units = p.bfloat16_cache != 0u ? p.columns / 2u : p.columns;
+    const bool packed_kv = p.bfloat16_cache != 0u && (p.columns & 1u) == 0u;
+    const uint units = packed_kv ? p.columns / 2u : p.columns;
     if (item < p.rows * units)
     {
         const uint row = item / units;
         const uint column = item % units;
         const uint target = (p.previous_tokens + row) * units + column;
-        const uint source = row * p.columns + column * (p.bfloat16_cache != 0u ? 2u : 1u);
-        key_cache[target] = p.bfloat16_cache != 0u
-                                ? bf16(key_data[source]) | (bf16(key_data[source + 1u]) << 16u)
-                                : floatBitsToUint(key_data[source]);
-        value_cache[target] = p.bfloat16_cache != 0u
-                                  ? bf16(value_data[source]) | (bf16(value_data[source + 1u]) << 16u)
-                                  : floatBitsToUint(value_data[source]);
+        const uint col_offset = column * (packed_kv ? 2u : 1u);
+        const uint key_src = row * p.columns + col_offset;
+        const uint value_src = row * p.value_columns + p.value_offset + col_offset;
+        key_cache[target] = packed_kv
+                                ? bf16(key_data[key_src]) | (bf16(key_data[key_src + 1u]) << 16u)
+                                : floatBitsToUint(key_data[key_src]);
+        value_cache[target] = packed_kv
+                                  ? bf16(value_data[value_src]) | (bf16(value_data[value_src + 1u]) << 16u)
+                                  : floatBitsToUint(value_data[value_src]);
     }
-    if (item < p.rows * p.index_dimension)
+    const bool packed_index = p.bfloat16_cache != 0u && (p.index_dimension & 1u) == 0u;
+    const uint index_units = packed_index ? p.index_dimension / 2u : p.index_dimension;
+    if (item < p.rows * index_units)
     {
-        const uint row = item / p.index_dimension;
-        const uint column = item % p.index_dimension;
-        index_cache[(p.previous_tokens + row) * p.index_dimension + column]
-            = uintBitsToFloat(bf16(index_data[row * p.index_columns + p.index_offset + column]) << 16u);
+        const uint row = item / index_units;
+        const uint column = item % index_units;
+        const uint target = (p.previous_tokens + row) * index_units + column;
+        const uint src = row * p.index_columns + p.index_offset + column * (packed_index ? 2u : 1u);
+        index_cache[target] = packed_index
+                                  ? bf16(index_data[src]) | (bf16(index_data[src + 1u]) << 16u)
+                                  : (bf16(index_data[src]) << 16u);
     }
 }
