@@ -5,6 +5,7 @@
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/linear/bf16.h"
 #include "backends/vulkan/linear/internal.h"
+#include "kernels/bfloat16.h"
 #include "kernels/ops.h"
 #include "kernels/vulkan/bfloat16_cooperative_projection.comp.hex.h"
 #include "kernels/vulkan/bfloat16_gemm_cm2.comp.hex.h"
@@ -27,6 +28,7 @@
 #include <pipeline.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -151,10 +153,14 @@ static bool create_bfloat16_cooperative_projection_pipeline(const std::shared_pt
 static bool ensure_bf16_swiglu_down_pipe(const Bfloat16Linear_vulkan::Implementation& op,
                                          ExpertActivation act,
                                          bool has_limit,
-                                         bool router_gate)
+                                         bool router_gate,
+                                         bool interleaved = false)
 {
-    const uint32_t act_code = act == ExpertActivation::GeluTanh ? 1u : (act == ExpertActivation::Relu2 ? 2u : 0u);
-    const uint32_t key = act_code | (has_limit ? 4u : 0u) | (router_gate ? 8u : 0u);
+    const uint32_t act_code = act == ExpertActivation::GeluTanh       ? 1u
+                              : act == ExpertActivation::Relu2        ? 2u
+                              : act == ExpertActivation::GptOssSwiGlu ? 3u
+                                                                      : 0u;
+    const uint32_t key = act_code | (has_limit ? 4u : 0u) | (router_gate ? 8u : 0u) | (interleaved ? 16u : 0u);
     if (op.swiglu_down_pipeline && op.swiglu_down_key == key)
         return true;
 
@@ -165,10 +171,11 @@ static bool ensure_bf16_swiglu_down_pipe(const Bfloat16Linear_vulkan::Implementa
     compile_opt.use_fp16_packed = false;
     compile_opt.use_fp16_arithmetic = false;
     compile_opt.use_bf16_packed = false;
-    std::vector<ncnn::vk_specialization_type> specs(3);
+    std::vector<ncnn::vk_specialization_type> specs(4);
     specs[0].u32 = act_code;
     specs[1].u32 = has_limit ? 1u : 0u;
     specs[2].u32 = router_gate ? 1u : 0u;
+    specs[3].u32 = interleaved ? 1u : 0u;
     if (!create_pipeline(op.vulkan_context, bfloat16_swiglu_down_shader,
                          static_cast<int>(sizeof(bfloat16_swiglu_down_shader) - 1),
                          compile_opt, shader_var, pipe_var, 32, op.swiglu_down_pipeline, specs, 32))
@@ -249,6 +256,102 @@ static bool prepare_bfloat16_upload(std::span<const uint16_t> source,
         const uint32_t high = first + 1 < source.size() ? source[first + 1] : 0;
         words[index] = low | high << 16;
     }
+    return true;
+}
+
+// Expands one INT8 matrix with per-row scales into the same uint32 word-pair
+// layout the BF16 projection kernels consume. Rows stay contiguous, so the
+// caller can append further matrices for a fused projection.
+static bool prepare_int8_bfloat16_rows(const TensorData& matrix, uint32_t row_offset,
+                                       uint32_t input_columns, uint32_t* words)
+{
+    const std::span<const int8_t> values = matrix.int8_values();
+    const std::span<const float> scales = matrix.quantization_scales;
+    const uint32_t rows = matrix.shape[0];
+    if (values.size() != matrix.element_count() || scales.size() != rows)
+        return false;
+
+    const size_t words_per_row = input_columns / 2;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t row_index = 0; row_index < static_cast<int64_t>(rows); ++row_index)
+    {
+        const size_t row = static_cast<size_t>(row_index);
+        const int8_t* source = values.data() + row * input_columns;
+        uint32_t* destination = words + (static_cast<size_t>(row_offset) + row) * words_per_row;
+        const float scale = scales[row];
+        for (size_t word = 0; word < words_per_row; ++word)
+        {
+            const uint32_t low = float_to_bfloat16(static_cast<float>(source[word * 2]) * scale);
+            const uint32_t high = float_to_bfloat16(static_cast<float>(source[word * 2 + 1]) * scale);
+            destination[word] = low | high << 16;
+        }
+    }
+    return true;
+}
+
+static bool prepare_int8_bfloat16_upload(const TensorData& matrix, ncnn::Mat& destination)
+{
+    uint32_t input_columns = 0;
+    uint32_t output_columns = 0;
+    if (!Bfloat16Linear_vulkan::int8_compatible(matrix, input_columns, output_columns))
+        return false;
+
+    const size_t element_count = static_cast<size_t>(output_columns) * input_columns;
+    const size_t word_count = element_count / 2;
+    if (word_count > static_cast<size_t>(std::numeric_limits<int>::max()))
+        return false;
+    destination.create(static_cast<int>(word_count), sizeof(uint32_t));
+    if (destination.empty())
+        return false;
+
+    return prepare_int8_bfloat16_rows(matrix, 0, input_columns,
+                                      static_cast<uint32_t*>(destination.data));
+}
+
+static bool prepare_int8_fused_bfloat16_upload(const std::vector<const TensorData*>& matrices,
+                                               ncnn::Mat& destination,
+                                               uint32_t& fused_columns,
+                                               uint32_t& fused_rows)
+{
+    if (matrices.empty())
+        return false;
+
+    uint32_t columns = 0;
+    uint64_t rows = 0;
+    for (const TensorData* matrix : matrices)
+    {
+        uint32_t input_columns = 0;
+        uint32_t output_columns = 0;
+        if (!matrix || !Bfloat16Linear_vulkan::int8_compatible(*matrix, input_columns, output_columns))
+            return false;
+        if (columns == 0)
+            columns = input_columns;
+        else if (columns != input_columns)
+            return false;
+        rows += output_columns;
+    }
+    if (rows == 0 || rows > std::numeric_limits<uint32_t>::max())
+        return false;
+
+    const uint64_t word_count = rows * columns / 2;
+    if (word_count > static_cast<uint64_t>(std::numeric_limits<int>::max()))
+        return false;
+    destination.create(static_cast<int>(word_count), sizeof(uint32_t));
+    if (destination.empty())
+        return false;
+
+    uint32_t* words = static_cast<uint32_t*>(destination.data);
+    uint32_t row_offset = 0;
+    for (const TensorData* matrix : matrices)
+    {
+        if (!prepare_int8_bfloat16_rows(*matrix, row_offset, columns, words))
+            return false;
+        row_offset += matrix->shape[0];
+    }
+    fused_columns = columns;
+    fused_rows = static_cast<uint32_t>(rows);
     return true;
 }
 
@@ -719,17 +822,17 @@ Bfloat16Linear_vulkan::Bfloat16Linear_vulkan()
 
 Bfloat16Linear_vulkan::~Bfloat16Linear_vulkan() = default;
 
-uint64_t Bfloat16Linear_vulkan::storage_bytes(const TensorData& matrix, uint64_t alignment) noexcept
+uint64_t Bfloat16Linear_vulkan::shape_storage_bytes(uint32_t output_columns, uint32_t input_columns,
+                                                    uint64_t alignment) noexcept
 {
-    if (matrix.dtype != DType::BFloat16 || matrix.shape.size() != 2
-        || matrix.shape[0] == 0 || matrix.shape[1] == 0 || matrix.shape[1] % 4 != 0
-        || matrix.shape[0] > static_cast<uint32_t>(std::numeric_limits<int>::max() / 32)
-        || matrix.shape[1] > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+    if (output_columns == 0 || input_columns == 0 || input_columns % 4 != 0
+        || output_columns > static_cast<uint32_t>(std::numeric_limits<int>::max() / 32)
+        || input_columns > static_cast<uint32_t>(std::numeric_limits<int>::max()))
     {
         return 0;
     }
 
-    const uint64_t elements = static_cast<uint64_t>(matrix.shape[0]) * matrix.shape[1];
+    const uint64_t elements = static_cast<uint64_t>(output_columns) * input_columns;
     if (elements > static_cast<uint64_t>(std::numeric_limits<int>::max()) * 2
         || elements > std::numeric_limits<size_t>::max() / sizeof(uint16_t))
     {
@@ -745,8 +848,8 @@ uint64_t Bfloat16Linear_vulkan::storage_bytes(const TensorData& matrix, uint64_t
     const uint64_t block_size = vulkan_weight_block_size + block_padding;
     const uint64_t segments[] = {
         elements * sizeof(uint16_t),
-        static_cast<uint64_t>(matrix.shape[0]) * sizeof(float),
-        static_cast<uint64_t>(matrix.shape[1]) * sizeof(float),
+        static_cast<uint64_t>(output_columns) * sizeof(float),
+        static_cast<uint64_t>(input_columns) * sizeof(float),
     };
     uint64_t total = 0;
     for (uint64_t bytes : segments)
@@ -762,6 +865,60 @@ uint64_t Bfloat16Linear_vulkan::storage_bytes(const TensorData& matrix, uint64_t
     return total;
 }
 
+uint64_t Bfloat16Linear_vulkan::storage_bytes(const TensorData& matrix, uint64_t alignment) noexcept
+{
+    if (matrix.dtype != DType::BFloat16 || matrix.shape.size() != 2)
+        return 0;
+    return shape_storage_bytes(matrix.shape[0], matrix.shape[1], alignment);
+}
+
+bool Bfloat16Linear_vulkan::int8_compatible(const TensorData& matrix,
+                                            uint32_t& input_columns,
+                                            uint32_t& output_columns) noexcept
+{
+    if (matrix.dtype != DType::Int8 || matrix.shape.size() != 2)
+        return false;
+
+    output_columns = matrix.shape[0];
+    input_columns = matrix.shape[1];
+    if (output_columns == 0 || input_columns == 0 || input_columns % 4 != 0
+        || output_columns > static_cast<uint32_t>(std::numeric_limits<int>::max() / 32)
+        || input_columns > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+    {
+        return false;
+    }
+    const uint64_t elements = static_cast<uint64_t>(output_columns) * input_columns;
+    if (elements > static_cast<uint64_t>(std::numeric_limits<int>::max()) * 2
+        || elements > std::numeric_limits<size_t>::max() / sizeof(uint16_t))
+    {
+        return false;
+    }
+    // The CPU INT8 reference keeps one dequantization scale per output row.
+    // A stored input-column permutation has no BF16 gather in this operator, so
+    // those tensors must stay on the CPU path.
+    if (!matrix.input_column_indices.empty()
+        || matrix.int8_values().size() != matrix.element_count()
+        || matrix.quantization_scales.size() != output_columns)
+    {
+        return false;
+    }
+    for (float scale : matrix.quantization_scales)
+    {
+        if (!std::isfinite(scale) || scale <= 0.0f)
+            return false;
+    }
+    return true;
+}
+
+uint64_t Bfloat16Linear_vulkan::int8_storage_bytes(const TensorData& matrix, uint64_t alignment) noexcept
+{
+    uint32_t input_columns = 0;
+    uint32_t output_columns = 0;
+    if (!int8_compatible(matrix, input_columns, output_columns))
+        return 0;
+    return shape_storage_bytes(output_columns, input_columns, alignment);
+}
+
 std::shared_ptr<Bfloat16Linear_vulkan>
 Bfloat16Linear_vulkan::create(const TensorData& matrix,
                               const TensorData* bias,
@@ -774,31 +931,30 @@ Bfloat16Linear_vulkan::create(const TensorData& matrix,
 }
 
 std::shared_ptr<Bfloat16Linear_vulkan>
-Bfloat16Linear_vulkan::create_with_allocator(const TensorData& matrix,
-                                             const TensorData* bias,
-                                             uint32_t vulkan_device_index,
-                                             ncnn::VkAllocator* weight_allocator,
-                                             const VulkanRuntimePtr& vulkan_runtime,
-                                             uint64_t optimization_flags,
-                                             VkWeightBatch* upload_batch)
+Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
+                                          uint32_t output_columns,
+                                          ncnn::Mat& packed,
+                                          const TensorData* bias,
+                                          std::span<const uint16_t> cooperative_weights,
+                                          uint32_t vulkan_device_index,
+                                          ncnn::VkAllocator* weight_allocator,
+                                          const VulkanRuntimePtr& vulkan_runtime,
+                                          uint64_t optimization_flags,
+                                          VkWeightBatch* upload_batch,
+                                          uint64_t device_storage_bytes)
 {
-    if (matrix.dtype != DType::BFloat16 || matrix.shape.size() != 2
-        || matrix.shape[0] == 0 || matrix.shape[1] == 0 || matrix.shape[1] % 4 != 0
-        || matrix.shape[0] > static_cast<uint32_t>(std::numeric_limits<int>::max() / 32)
-        || matrix.shape[1] > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+    if (input_columns == 0 || output_columns == 0 || packed.empty()
+        || device_storage_bytes == 0
+        || (!cooperative_weights.empty()
+            && cooperative_weights.size() != static_cast<size_t>(input_columns) * output_columns)
+        || (bias && (bias->shape.size() != 1 || bias->shape[0] != output_columns || (bias->dtype != DType::Float32 && bias->dtype != DType::BFloat16))))
     {
         return {};
     }
 
-    const uint32_t output_columns = matrix.shape[0];
-    const uint32_t input_columns = matrix.shape[1];
-    const std::span<const uint16_t> weights = matrix.bfloat16_values();
-    if (weights.size() != matrix.element_count())
+    ncnn::Mat biases(static_cast<int>(output_columns), sizeof(float));
+    if (biases.empty())
         return {};
-    if (bias && (bias->shape.size() != 1 || bias->shape[0] != output_columns || (bias->dtype != DType::Float32 && bias->dtype != DType::BFloat16)))
-    {
-        return {};
-    }
 
     std::shared_ptr<Bfloat16Linear_vulkan> result(new Bfloat16Linear_vulkan);
     if (upload_batch)
@@ -816,11 +972,8 @@ Bfloat16Linear_vulkan::create_with_allocator(const TensorData& matrix,
         return {};
 
     ncnn::VulkanDevice* device = implementation.vulkan_context->device();
-    if (device->info.subgroup_size() != 32
-        || storage_bytes(matrix, device->info.buffer_offset_alignment()) == 0)
-    {
+    if (device->info.subgroup_size() != 32)
         return {};
-    }
 
     implementation.option = make_vk_opt(*implementation.vulkan_context);
     implementation.option.vulkan_device_index = device->info.device_index();
@@ -836,11 +989,6 @@ Bfloat16Linear_vulkan::create_with_allocator(const TensorData& matrix,
     }
     if (!upload_batch)
         implementation.weight_staging_allocator.reset(new ncnn::VkWeightStagingAllocator(device));
-
-    ncnn::Mat packed;
-    ncnn::Mat biases(static_cast<int>(output_columns), sizeof(float));
-    if (!prepare_bfloat16_upload(weights, packed) || biases.empty())
-        return {};
 
     float* bias_values = static_cast<float*>(biases.data);
     if (!bias)
@@ -956,17 +1104,160 @@ Bfloat16Linear_vulkan::create_with_allocator(const TensorData& matrix,
     if (!uploaded)
         return {};
 
-    if (!cm2_ready)
+    if (!cm2_ready && !cooperative_weights.empty())
     {
         // Pipeline creation and the weight upload both submit through the shared
         // context; the QNK path takes this same lock.
         const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
         (void)create_coop_gemm(implementation.vulkan_context, implementation.option,
-                               input_columns, output_columns, weights,
+                               input_columns, output_columns, cooperative_weights,
                                std::span<const float>(bias_values, static_cast<size_t>(output_columns)),
                                implementation.coop_gemm, implementation.coop_opt);
     }
     return result;
+}
+
+std::shared_ptr<Bfloat16Linear_vulkan>
+Bfloat16Linear_vulkan::create_int8(const TensorData& matrix,
+                                   const TensorData* bias,
+                                   uint32_t vulkan_device_index,
+                                   const VulkanRuntimePtr& vulkan_runtime,
+                                   uint64_t optimization_flags)
+{
+    uint32_t input_columns = 0;
+    uint32_t output_columns = 0;
+    if (!int8_compatible(matrix, input_columns, output_columns))
+        return {};
+
+    ncnn::Mat packed;
+    if (!prepare_int8_bfloat16_upload(matrix, packed))
+        return {};
+
+    const std::shared_ptr<VulkanContext> context = VulkanContext::acquire(vulkan_device_index,
+                                                                          vulkan_runtime,
+                                                                          optimization_flags);
+    if (!context)
+        return {};
+    const uint64_t device_storage = int8_storage_bytes(matrix,
+                                                       context->device()->info.buffer_offset_alignment());
+    if (device_storage == 0)
+        return {};
+
+    return create_from_packed(input_columns, output_columns, packed, bias, {},
+                              vulkan_device_index, nullptr, vulkan_runtime,
+                              optimization_flags, nullptr, device_storage);
+}
+
+std::shared_ptr<Bfloat16Linear_vulkan>
+Bfloat16Linear_vulkan::create_fused_int8(const std::vector<const TensorData*>& matrices,
+                                         const std::vector<const TensorData*>& biases,
+                                         uint32_t vulkan_device_index,
+                                         const VulkanRuntimePtr& vulkan_runtime,
+                                         uint64_t optimization_flags)
+{
+    if (matrices.empty() || matrices.size() != biases.size())
+        return {};
+
+    ncnn::Mat packed;
+    uint32_t input_columns = 0;
+    uint32_t output_columns = 0;
+    if (!prepare_int8_fused_bfloat16_upload(matrices, packed, input_columns, output_columns))
+        return {};
+
+    const bool has_bias = biases.front() != nullptr;
+    TensorData fused_bias;
+    fused_bias.dtype = DType::Float32;
+    fused_bias.shape = {output_columns};
+    if (has_bias)
+        fused_bias.float32_data.reserve(output_columns);
+    for (size_t index = 0; index < matrices.size(); ++index)
+    {
+        const TensorData& matrix = *matrices[index];
+        if (!biases[index])
+        {
+            if (has_bias)
+                return {};
+            continue;
+        }
+        if (!has_bias)
+            return {};
+        const TensorData& bias = *biases[index];
+        if (bias.shape.size() != 1 || bias.shape[0] != matrix.shape[0]
+            || (bias.dtype != DType::Float32 && bias.dtype != DType::BFloat16))
+        {
+            return {};
+        }
+        if (bias.dtype == DType::Float32)
+        {
+            const std::span<const float> values = bias.float32_values();
+            if (values.size() != bias.shape[0])
+                return {};
+            fused_bias.float32_data.insert(fused_bias.float32_data.end(), values.begin(), values.end());
+        }
+        else
+        {
+            const std::span<const uint16_t> values = bias.bfloat16_values();
+            if (values.size() != bias.shape[0])
+                return {};
+            for (uint16_t value : values)
+                fused_bias.float32_data.push_back(bfloat16_to_float(value));
+        }
+    }
+
+    const std::shared_ptr<VulkanContext> context = VulkanContext::acquire(vulkan_device_index,
+                                                                          vulkan_runtime,
+                                                                          optimization_flags);
+    if (!context)
+        return {};
+    const uint64_t device_storage = shape_storage_bytes(output_columns, input_columns,
+                                                        context->device()->info.buffer_offset_alignment());
+    if (device_storage == 0)
+        return {};
+
+    return create_from_packed(input_columns, output_columns, packed,
+                              has_bias ? &fused_bias : nullptr, {},
+                              vulkan_device_index, nullptr, vulkan_runtime,
+                              optimization_flags, nullptr, device_storage);
+}
+
+std::shared_ptr<Bfloat16Linear_vulkan>
+Bfloat16Linear_vulkan::create_with_allocator(const TensorData& matrix,
+                                             const TensorData* bias,
+                                             uint32_t vulkan_device_index,
+                                             ncnn::VkAllocator* weight_allocator,
+                                             const VulkanRuntimePtr& vulkan_runtime,
+                                             uint64_t optimization_flags,
+                                             VkWeightBatch* upload_batch)
+{
+    if (matrix.dtype != DType::BFloat16 || matrix.shape.size() != 2)
+        return {};
+
+    const uint32_t input_columns = matrix.shape[1];
+    const uint32_t output_columns = matrix.shape[0];
+    const std::span<const uint16_t> weights = matrix.bfloat16_values();
+    if (weights.size() != matrix.element_count()
+        || (bias && (bias->shape.size() != 1 || bias->shape[0] != output_columns || (bias->dtype != DType::Float32 && bias->dtype != DType::BFloat16))))
+    {
+        return {};
+    }
+
+    ncnn::Mat packed;
+    if (!prepare_bfloat16_upload(weights, packed))
+        return {};
+
+    const std::shared_ptr<VulkanContext> context = VulkanContext::acquire(vulkan_device_index,
+                                                                          vulkan_runtime,
+                                                                          optimization_flags);
+    if (!context)
+        return {};
+    const uint64_t device_storage = shape_storage_bytes(output_columns, input_columns,
+                                                        context->device()->info.buffer_offset_alignment());
+    if (device_storage == 0)
+        return {};
+
+    return create_from_packed(input_columns, output_columns, packed, bias, weights,
+                              vulkan_device_index, weight_allocator, vulkan_runtime,
+                              optimization_flags, upload_batch, device_storage);
 }
 
 std::shared_ptr<Bfloat16Linear_vulkan>
@@ -1603,11 +1894,6 @@ bool Bfloat16Linear_vulkan::forward_rms_norm_chain(const ActivationBuffer& input
         return false;
     }
 
-    const uint64_t dispatch_width = ((static_cast<uint64_t>(implementation.output_columns)
-                                      + implementation.rms_norm_output_subgroups - 1)
-                                     / implementation.rms_norm_output_subgroups)
-                                    * implementation.rms_norm_output_subgroups * 32;
-
     VulkanRuntimeState& runtime_state = implementation.vulkan_context->runtime_state();
     VkTransferLease transfer_lease = implementation.vulkan_context->acquire_transfer_slot();
     VkTransferSlot& transfer_slot = transfer_lease.slot();
@@ -1809,7 +2095,7 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
     const uint64_t expected_fused_columns = static_cast<uint64_t>(intermediate_columns) * (up_down ? 1u : 2u)
                                             + (apply_router_gate ? 1u : 0u);
     if ((!up_down && activation != ExpertActivation::Silu && activation != ExpertActivation::DeepSeekSwiGlu
-         && activation != ExpertActivation::GeluTanh)
+         && activation != ExpertActivation::GeluTanh && activation != ExpertActivation::GptOssSwiGlu)
         || first.vulkan_context.get() != down.vulkan_context.get()
         || activation_variant(first.option) != activation_variant(down.option)
         || first.output_columns != expected_fused_columns
@@ -1844,11 +2130,14 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), down.output_columns, false);
 
-    const float clamped_limit = activation == ExpertActivation::DeepSeekSwiGlu ? activation_limit : 0.0f;
+    const float clamped_limit = (activation == ExpertActivation::DeepSeekSwiGlu
+                                 || activation == ExpertActivation::GptOssSwiGlu)
+                                    ? activation_limit
+                                    : 0.0f;
     const bool has_limit = clamped_limit > 0.0f;
 
     const std::lock_guard<std::mutex> lock(first.vulkan_context->command_mutex());
-    if (!ensure_bf16_swiglu_down_pipe(first, activation, has_limit, apply_router_gate))
+    if (!ensure_bf16_swiglu_down_pipe(first, activation, has_limit, apply_router_gate, first.swiglu_interleaved))
         return false;
 
     ncnn::VkCompute& command = *transfer_slot.command;
@@ -1931,9 +2220,14 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
     const Implementation& first = *d;
     const Implementation& down = *down_operator.d;
     const bool up_down = activation == ExpertActivation::Relu2;
-    const float clamped_limit = activation == ExpertActivation::DeepSeekSwiGlu ? activation_limit : 0.0f;
+    const float clamped_limit = (activation == ExpertActivation::DeepSeekSwiGlu
+                                 || activation == ExpertActivation::GptOssSwiGlu)
+                                    ? activation_limit
+                                    : 0.0f;
     const bool has_limit = clamped_limit > 0.0f;
-    const uint32_t qnk_act = activation == ExpertActivation::GeluTanh ? 3u : 1u;
+    const uint32_t qnk_act = activation == ExpertActivation::GptOssSwiGlu ? 0u
+                             : activation == ExpertActivation::GeluTanh   ? 3u
+                                                                          : 1u;
     const uint32_t qnk_mode = apply_router_gate ? 3u : 1u;
     const uint32_t qnk_key = qnk_act | (has_limit ? 8u : 0u) | (qnk_mode << 4);
     // CM2 prefill fuses the gated epilogue, which UpDown does not have.
@@ -2112,22 +2406,6 @@ uint32_t Bfloat16Expert_vulkan::output_columns() const noexcept
 }
 
 std::shared_ptr<Bfloat16Expert_vulkan>
-Bfloat16Expert_vulkan::create(const TensorData& gate_up,
-                              const TensorData* gate_up_bias,
-                              const TensorData& down,
-                              const TensorData* down_bias,
-                              float activation_limit,
-                              uint32_t vulkan_device_index,
-                              ExpertActivation activation,
-                              const VulkanRuntimePtr& vulkan_runtime,
-                              uint64_t optimization_flags)
-{
-    return create_with_allocator(gate_up, gate_up_bias, down, down_bias, activation_limit,
-                                 vulkan_device_index, nullptr, activation,
-                                 vulkan_runtime, optimization_flags);
-}
-
-std::shared_ptr<Bfloat16Expert_vulkan>
 Bfloat16Expert_vulkan::create_with_allocator(const TensorData& gate_up,
                                              const TensorData* gate_up_bias,
                                              const TensorData& down,
@@ -2138,10 +2416,16 @@ Bfloat16Expert_vulkan::create_with_allocator(const TensorData& gate_up,
                                              ExpertActivation activation,
                                              const VulkanRuntimePtr& vulkan_runtime,
                                              uint64_t optimization_flags,
-                                             VkWeightBatch* upload_batch)
+                                             VkWeightBatch* upload_batch,
+                                             bool interleaved_gate_up_rows)
 {
     const bool up_down = activation == ExpertActivation::Relu2;
-    if ((activation != ExpertActivation::Silu && !up_down)
+    const bool gated_activation = activation == ExpertActivation::Silu
+                                  || activation == ExpertActivation::DeepSeekSwiGlu
+                                  || activation == ExpertActivation::GeluTanh
+                                  || activation == ExpertActivation::GptOssSwiGlu;
+    if ((!gated_activation && !up_down)
+        || (up_down && interleaved_gate_up_rows)
         || gate_up.dtype != DType::BFloat16 || down.dtype != DType::BFloat16
         || gate_up.shape.size() != 2 || down.shape.size() != 2
         || gate_up.shape[0] == 0
@@ -2191,10 +2475,15 @@ Bfloat16Expert_vulkan::create_with_allocator(const TensorData& gate_up,
     implementation.output_columns = down_projection.output_columns;
     implementation.activation_limit = activation_limit;
     implementation.activation = activation;
+    // The routed Expert chain owns the fused gate/up epilogue layout; the
+    // generic Bfloat16Linear chain keeps the packed assumption.
+    implementation.gate_up->d->swiglu_interleaved = interleaved_gate_up_rows;
 
-    const bool has_limit = activation == ExpertActivation::DeepSeekSwiGlu && activation_limit > 0.0f;
+    const bool has_limit = (activation == ExpertActivation::DeepSeekSwiGlu
+                            || activation == ExpertActivation::GptOssSwiGlu)
+                           && activation_limit > 0.0f;
     const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
-    if (!ensure_bf16_swiglu_down_pipe(gate, activation, has_limit, false))
+    if (!ensure_bf16_swiglu_down_pipe(gate, activation, has_limit, false, interleaved_gate_up_rows))
         return {};
     return result;
 }
@@ -2237,7 +2526,10 @@ bool Bfloat16Expert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output
 
     (void)gate.record_projection(input, fused, static_cast<uint32_t>(input.h),
                                  command, bindings, constants);
-    const float clamped_limit = expert.activation == ExpertActivation::DeepSeekSwiGlu ? expert.activation_limit : 0.0f;
+    const float clamped_limit = (expert.activation == ExpertActivation::DeepSeekSwiGlu
+                                 || expert.activation == ExpertActivation::GptOssSwiGlu)
+                                    ? expert.activation_limit
+                                    : 0.0f;
     record_swiglu_down(gate.swiglu_down_pipeline.get(), fused, down, output,
                        expert.intermediate_columns, gate.output_columns,
                        static_cast<uint32_t>(input.h),
@@ -2356,7 +2648,10 @@ bool Bfloat16Expert_vulkan::forward_batch(std::span<const Bfloat16Expert_vulkan*
 
         (void)gate.record_projection(input_view, fused_gpu, static_cast<uint32_t>(rows),
                                      command, bindings, constants);
-        const float clamped_limit = expert.activation == ExpertActivation::DeepSeekSwiGlu ? expert.activation_limit : 0.0f;
+        const float clamped_limit = (expert.activation == ExpertActivation::DeepSeekSwiGlu
+                                     || expert.activation == ExpertActivation::GptOssSwiGlu)
+                                        ? expert.activation_limit
+                                        : 0.0f;
         record_swiglu_down(gate.swiglu_down_pipeline.get(), fused_gpu, down, output_view,
                            expert.intermediate_columns, gate.output_columns,
                            static_cast<uint32_t>(rows),

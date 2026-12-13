@@ -147,17 +147,6 @@ public:
 #endif
 
 private:
-#if NCNN_MOE_WITH_VULKAN
-    [[nodiscard]] static std::shared_ptr<VulkanContext> projection_context(const CompiledOperator& op) noexcept;
-    [[nodiscard]] static const ncnn::Option* projection_option(const CompiledOperator& op) noexcept;
-    [[nodiscard]] static uint32_t projection_input_columns(const CompiledOperator& op) noexcept;
-    [[nodiscard]] static uint32_t projection_output_columns(const CompiledOperator& op) noexcept;
-    [[nodiscard]] bool record_projection(const CompiledOperator& op,
-                                         const ncnn::VkMat& input,
-                                         ncnn::VkMat& output,
-                                         ncnn::VkCompute& cmd,
-                                         std::vector<ncnn::VkMat>& storage) const;
-#endif
     class Implementation;
     LatentAttention_vulkan();
     std::unique_ptr<Implementation> d;

@@ -151,6 +151,9 @@ public:
     mutable std::shared_ptr<ncnn::Pipeline> swiglu_pipe;
     mutable uint32_t swiglu_down_key = UINT32_MAX;
     mutable uint32_t swiglu_pipe_key = UINT32_MAX;
+    // Fused gated Experts may store gate/up rows interleaved (GPT-OSS/DeepSeek)
+    // or in packed blocks (Gemma-4). Only the routed-Expert chain consults it.
+    bool swiglu_interleaved = false;
     std::shared_ptr<ncnn::Pipeline> rms_norm_projection_pipeline;
     ncnn::VkMat packed;
     ncnn::VkMat bias;
@@ -181,6 +184,20 @@ public:
                                    const ncnn::VkMat& row_scale,
                                    const ncnn::VkMat& column_scale,
                                    ncnn::VkCompute& command) const;
+};
+
+class Float8Expert_vulkan::Implementation
+{
+public:
+    std::shared_ptr<VulkanContext> vulkan_context;
+    std::shared_ptr<Float8Linear_vulkan> gate;
+    std::shared_ptr<Float8Linear_vulkan> up;
+    std::shared_ptr<Float8Linear_vulkan> down;
+    ncnn::Option option;
+    uint32_t input_columns = 0;
+    uint32_t output_columns = 0;
+    float activation_limit = 0.0f;
+    ExpertActivation activation = ExpertActivation::Silu;
 };
 
 class Bfloat16Expert_vulkan::Implementation
@@ -273,6 +290,7 @@ public:
     std::unique_ptr<ncnn::VkWeightStagingAllocator> weight_staging_allocator;
     std::shared_ptr<ncnn::Pipeline> pipeline;
     std::shared_ptr<ncnn::Pipeline> prefill_pipeline;
+    std::shared_ptr<ncnn::Pipeline> prefill_pipeline_8;
     std::shared_ptr<ncnn::Pipeline> decode_q8_pipeline;
     std::shared_ptr<ncnn::Pipeline> decode_bf16_pipeline;
     TileGemm tile_gemm[2];
@@ -281,6 +299,9 @@ public:
     bool cm2_ok = false;
     bool cm2_bf16_ok = false;
     bool has_nonzero_bias = false;
+    // Output columns per subgroup: 0 = one, 1 = two, 2 = four. Wider levels
+    // share each activation load across the columns.
+    uint32_t output_level = 0;
     std::shared_ptr<ncnn::Layer> coop_gemm;
     ncnn::Option coop_opt = {};
     ncnn::VkMat storage;

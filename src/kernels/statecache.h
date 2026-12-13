@@ -83,6 +83,11 @@ struct LayerCacheTransaction
     size_t ple_done = 0;
     bool active = false;
     bool had_ple_device = false;
+    // Batch verification window (MTP): the target rows run as one batched
+    // forward while the recurrent mixer leaves its state untouched, and the
+    // committed prefix is replayed later.  Only the logical counters and the
+    // PLE snapshots participate in the transaction in this mode.
+    bool window = false;
     std::vector<LatentCacheUndo> latent_undo;
     bool latent_active = false;
 
@@ -245,8 +250,11 @@ struct LayerCache
     }
 };
 
+// Recurrent mixer window support: true while the verification window holds the
+// batch rows without advancing the live conv/recurrent state.
 [[nodiscard]] Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
-                                                         size_t expected_rows);
+                                                         size_t expected_rows,
+                                                         bool window = false);
 
 // Resizes the recurrent mixer state to the planned geometry, resetting it when
 // the shape changes.
@@ -260,6 +268,20 @@ void record_standard_cache_transaction_rows(LayerCache& cache,
 void record_recurrent_cache_row(LayerCache& cache);
 
 void record_ple_cache_row(LayerCache& cache);
+
+// Verification window PLE row: records the host token history and the device
+// slot after one window row so a partial commit can restore the PLE history to
+// the accepted prefix.  `first_slot` is the ring slot after the row's write.
+void record_ple_window_row(LayerCache& cache,
+                           std::span<const int32_t> history_after_row,
+                           uint32_t first_slot);
+
+// Verification window commit: `committed_rows` accepted rows out of the window.
+// The caller first replays the committed prefix through the recurrent mixer, then
+// publishes the logical cache counters here.  finish_state_cache_transaction
+// with committed_rows == 0 remains the abort path.
+[[nodiscard]] Result<void> finish_state_cache_window_transaction(std::span<LayerCache> caches,
+                                                                 size_t committed_rows);
 
 [[nodiscard]] Result<void> finish_state_cache_transaction(std::span<LayerCache> caches,
                                                           size_t committed_rows);

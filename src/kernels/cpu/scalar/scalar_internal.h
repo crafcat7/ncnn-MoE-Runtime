@@ -25,7 +25,6 @@ void register_scalar_float8_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept
 void register_scalar_mxfp4_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept;
 void register_scalar_mxfp4_macro_ops(CpuMacroOps& ops) noexcept;
 void register_scalar_qnk_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept;
-void register_scalar_qnk_macro_ops(CpuMacroOps& ops) noexcept;
 
 } // namespace moe
 } // namespace ncnn

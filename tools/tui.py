@@ -140,6 +140,11 @@ def format_summary_bar(done: dict[str, Any], context_limit: int | None, reused: 
         parts.append(f"Ctx {done['seq']:,}/{f'{context_limit:,}' if context_limit else 'auto'}")
     if isinstance(cache.get("hit_rate"), (int, float)):
         parts.append(f"Cache {float(cache['hit_rate']) * 100:.0f}%")
+    speculative = done.get("speculative") if isinstance(done.get("speculative"), dict) else {}
+    draft_tokens = speculative.get("draft_tokens")
+    accepted_tokens = speculative.get("accepted_tokens")
+    if isinstance(draft_tokens, int) and draft_tokens > 0 and isinstance(accepted_tokens, int):
+        parts.append(f"Spec {accepted_tokens}/{draft_tokens} ({accepted_tokens * 100 // draft_tokens}%)")
     if reused:
         parts.append("Prefix reused")
     return " · ".join(parts) if parts else "Done"
@@ -171,6 +176,7 @@ class ConversationApp:
         metrics_interval_ms: int = 0, default_size: tuple[int, int] = DEFAULT_IMAGE_SIZE,
         system_prompt: str = "", record: dict[str, Any] | None = None,
         ephemeral: bool = False, title: str = "", strict_image_grid: bool = False,
+        enable_speculative: bool | None = None,
     ) -> None:
         self.profile, self.client, self.store, self.settings = profile, client, store, settings
         self.output_dir = (Path.cwd() / "outputs").resolve()
@@ -178,6 +184,7 @@ class ConversationApp:
         self.stream, self.max_new_tokens = stream, max_new_tokens
         self.temperature, self.top_k, self.top_p, self.min_p = temperature, top_k, top_p, min_p
         self.seed, self.prefill_chunk_size, self.context_tokens = seed, prefill_chunk_size, context_tokens
+        self.enable_speculative = enable_speculative
         self.metrics_interval_ms = metrics_interval_ms
         self.default_size, self.ephemeral = default_size, ephemeral
         self.strict_image_grid = strict_image_grid
@@ -606,6 +613,7 @@ class ConversationApp:
             self.native_session_id, messages=self.messages, **self._reasoning_args(context_tokens=self.context_limit),
             max_new_tokens=self.max_new_tokens,
             temperature=temperature, top_k=top_k, top_p=top_p, min_p=self.min_p,
+            enable_speculative=self.enable_speculative,
             metrics_interval_ms=self.metrics_interval_ms, on_event=lambda event: self._on_event(event, state),
         )
         self._clear_progress_line(state)

@@ -212,18 +212,6 @@ static void apply_rope(float* values, uint32_t dimension, uint64_t position, con
     }
 }
 
-static bool latent_rope_on(uint64_t optimization_flags) noexcept
-{
-    return has_flag(optimization_flags,
-                    OptimizationCpuLatentPreparedRope);
-}
-
-static bool latent_softmax_vecline(uint64_t optimization_flags) noexcept
-{
-    return has_flag(optimization_flags,
-                    OptimizationCpuLatentOnlineSoftmax);
-}
-
 static bool latent_softmax_vec(uint64_t optimization_flags) noexcept
 {
     return has_flag(optimization_flags,
@@ -712,11 +700,14 @@ static Result<void> forward_output(const WeightStore& weights,
         return Error{ErrorCode::InternalError, "Vulkan latent attention output projection chain failed"};
     }
     ActivationBuffer& output_rank = scratch.projected;
-    const bool device_projected = backend == ExecutionBackend::Vulkan && output_a_operator.qnk
-                                  && output_a_operator.qnk->forward(attention_output, output_rank);
-    if (backend == ExecutionBackend::Vulkan && output_a_operator.qnk && !device_projected)
+    const bool fp8_output = output_a_operator.float8 != nullptr;
+    const bool device_projected = backend == ExecutionBackend::Vulkan
+                                  && !fp8_output
+                                  && output_a_operator.dense
+                                  && output_a_operator.dense->forward(attention_output, output_rank);
+    if (backend == ExecutionBackend::Vulkan && !fp8_output && output_a_operator.dense && !device_projected)
         return Error{ErrorCode::InternalError, "Vulkan latent attention output projection failed"};
-    if (!device_projected && backend == ExecutionBackend::Vulkan && output_a_operator.float8)
+    if (!device_projected && backend == ExecutionBackend::Vulkan && fp8_output)
     {
         forward_linear(output_a, attention_output, output_rank, optimization_flags,
                        operators.find_weight(plan.output_a_weight), backend,
@@ -1347,9 +1338,9 @@ Result<void> forward_latent_batch(const WeightStore& weights,
         && has_flag(optimization_flags,
                     OptimizationVulkanCommandGraph)
         && query_rank_not_required
-        && query_a_operator.linear
-        && query_b_operator.linear
-        && key_value_operator.linear)
+        && query_a_operator.command_graph_linear
+        && query_b_operator.command_graph_linear
+        && key_value_operator.command_graph_linear)
     {
         if (!normalized_ready)
         {
@@ -1358,20 +1349,20 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                              plan.norm_epsilon, normalized, 0.0f);
             normalized_ready = true;
         }
-        auto graph = CommandGraph_vulkan::create(*query_a_operator.linear);
+        auto graph = CommandGraph_vulkan::create(*query_a_operator.command_graph_linear);
         DeviceTensor_vulkan normalized_device;
         DeviceTensor_vulkan query_rank_device;
         DeviceTensor_vulkan query_device;
         DeviceTensor_vulkan key_value_device;
         chained_query = graph
                         && graph->upload(normalized, normalized_device)
-                        && graph->linear(*query_a_operator.linear,
+                        && graph->linear(*query_a_operator.command_graph_linear,
                                          normalized_device,
                                          query_rank_device)
-                        && graph->linear(*query_b_operator.linear,
+                        && graph->linear(*query_b_operator.command_graph_linear,
                                          query_rank_device,
                                          query_device)
-                        && graph->linear(*key_value_operator.linear,
+                        && graph->linear(*key_value_operator.command_graph_linear,
                                          normalized_device,
                                          key_value_device)
                         && graph->download(query_device, query)
@@ -1435,7 +1426,6 @@ Result<void> forward_latent_batch(const WeightStore& weights,
 
     const std::span<const float> sinks = weights.at(plan.sinks).float32_values();
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(plan.head_dimension));
-    const bool use_online_latent_softmax = latent_softmax_vecline(optimization_flags);
     const bool use_vector_latent_softmax = latent_softmax_vec(optimization_flags);
 
     std::vector<LatentAttentionRowContext>& row_contexts = scratch.latent_row_contexts;
@@ -1455,27 +1445,16 @@ Result<void> forward_latent_batch(const WeightStore& weights,
             record_latent_cache_transaction_row(cache, plan, position);
             cache.latent_token_count = position + 1;
             float* key = key_value.row(row_index);
-            if (use_vulkan_core || latent_rope_on(optimization_flags))
-            {
-                prepare_rope_coefficients(plan.rope_head_dimension,
-                                          position,
-                                          plan,
-                                          cache.latent_rope_cosines,
-                                          cache.latent_rope_sines);
-                apply_prepared_rope(key + plan.head_dimension - plan.rope_head_dimension,
-                                    plan.rope_head_dimension,
-                                    cache.latent_rope_cosines,
-                                    cache.latent_rope_sines,
-                                    false);
-            }
-            else
-            {
-                apply_rope(key + plan.head_dimension - plan.rope_head_dimension,
-                           plan.rope_head_dimension,
-                           position,
-                           plan,
-                           false);
-            }
+            prepare_rope_coefficients(plan.rope_head_dimension,
+                                      position,
+                                      plan,
+                                      cache.latent_rope_cosines,
+                                      cache.latent_rope_sines);
+            apply_prepared_rope(key + plan.head_dimension - plan.rope_head_dimension,
+                                plan.rope_head_dimension,
+                                cache.latent_rope_cosines,
+                                cache.latent_rope_sines,
+                                false);
             quantize_float8_e4m3_inplace(key, plan.head_dimension - plan.rope_head_dimension, 64, true, optimization_flags);
             std::copy_n(key, plan.head_dimension, cache.latent_window.data() + static_cast<size_t>(position % plan.sliding_window) * plan.head_dimension);
 
@@ -1551,7 +1530,7 @@ Result<void> forward_latent_batch(const WeightStore& weights,
             const uint32_t candidate_count = context.window_count + selected_count;
             const bool vector_softmax_for_row = use_vector_latent_softmax
                                                 && candidate_count >= vector_latent_softmax_min_candidates;
-            if (use_online_latent_softmax && !vector_softmax_for_row)
+            if (!vector_softmax_for_row)
             {
                 cache.latent_attention_logits.clear();
                 context.logits = {};
@@ -1571,29 +1550,17 @@ Result<void> forward_latent_batch(const WeightStore& weights,
         const uint32_t selected_count = context.selected_compressed_indices ? static_cast<uint32_t>(context.compressed_indices.size()) : context.compressed_count;
         const uint32_t candidate_count = context.window_count + selected_count;
         float* query_head = query.row(row_index) + static_cast<size_t>(head) * plan.head_dimension;
-        if (latent_rope_on(optimization_flags))
-        {
-            norm_rope(query_head,
-                      plan.head_dimension,
-                      plan.rope_head_dimension,
-                      plan.norm_epsilon,
-                      cache.latent_rope_cosines,
-                      cache.latent_rope_sines);
-        }
-        else
-        {
-            float_rms_scale_inplace(query_head, plan.norm_epsilon, plan.head_dimension);
-            apply_rope(query_head + plan.head_dimension - plan.rope_head_dimension,
-                       plan.rope_head_dimension,
-                       position,
-                       plan,
-                       false);
-        }
+        norm_rope(query_head,
+                  plan.head_dimension,
+                  plan.rope_head_dimension,
+                  plan.norm_epsilon,
+                  cache.latent_rope_cosines,
+                  cache.latent_rope_sines);
         float* output_head = attention_output.row(row_index)
                              + static_cast<size_t>(head) * plan.head_dimension;
         const bool use_vector_softmax = use_vector_latent_softmax
                                         && candidate_count >= vector_latent_softmax_min_candidates;
-        if (use_online_latent_softmax && !use_vector_softmax)
+        if (!use_vector_softmax)
         {
             // The latent attention value is the same vector used as its key.
             // Online softmax therefore avoids materializing logits and a
@@ -1638,24 +1605,12 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                                  plan.head_dimension);
             }
             float_scale_inplace(output_head, 1.0f / denominator, plan.head_dimension);
-            if (latent_rope_on(optimization_flags))
-            {
-                apply_prepared_rope(output_head + plan.head_dimension
-                                        - plan.rope_head_dimension,
-                                    plan.rope_head_dimension,
-                                    cache.latent_rope_cosines,
-                                    cache.latent_rope_sines,
-                                    true);
-            }
-            else
-            {
-                apply_rope(output_head + plan.head_dimension
-                               - plan.rope_head_dimension,
-                           plan.rope_head_dimension,
-                           position,
-                           plan,
-                           true);
-            }
+            apply_prepared_rope(output_head + plan.head_dimension
+                                    - plan.rope_head_dimension,
+                                plan.rope_head_dimension,
+                                cache.latent_rope_cosines,
+                                cache.latent_rope_sines,
+                                true);
             return;
         }
         float* logits = context.logits.data()
@@ -1708,22 +1663,11 @@ Result<void> forward_latent_batch(const WeightStore& weights,
             const float probability = logits[candidate] / denominator;
             float_scaled_add(output_head, candidate_key, probability, plan.head_dimension);
         }
-        if (latent_rope_on(optimization_flags))
-        {
-            apply_prepared_rope(output_head + plan.head_dimension - plan.rope_head_dimension,
-                                plan.rope_head_dimension,
-                                cache.latent_rope_cosines,
-                                cache.latent_rope_sines,
-                                true);
-        }
-        else
-        {
-            apply_rope(output_head + plan.head_dimension - plan.rope_head_dimension,
-                       plan.rope_head_dimension,
-                       position,
-                       plan,
-                       true);
-        }
+        apply_prepared_rope(output_head + plan.head_dimension - plan.rope_head_dimension,
+                            plan.rope_head_dimension,
+                            cache.latent_rope_cosines,
+                            cache.latent_rope_sines,
+                            true);
     };
 
     if (!independent_caches)

@@ -12,6 +12,18 @@ public:
     ~Bfloat16Linear_vulkan();
 
     [[nodiscard]] static uint64_t storage_bytes(const TensorData& matrix, uint64_t alignment = 256) noexcept;
+    // Device BF16 byte estimate for an unallocated INT8 expansion of the given
+    // shape, so memory planning can select the operator before it exists.
+    [[nodiscard]] static uint64_t shape_storage_bytes(uint32_t output_columns,
+                                                      uint32_t input_columns,
+                                                      uint64_t alignment) noexcept;
+    // Validates one INT8 weight matrix with one scale per output row and
+    // reports the logical projection shape.
+    [[nodiscard]] static bool int8_compatible(const TensorData& matrix,
+                                              uint32_t& input_columns,
+                                              uint32_t& output_columns) noexcept;
+    // Device BF16 byte estimate for a validated INT8 matrix.
+    [[nodiscard]] static uint64_t int8_storage_bytes(const TensorData& matrix, uint64_t alignment = 256) noexcept;
     [[nodiscard]] static std::shared_ptr<Bfloat16Linear_vulkan> create(const TensorData& matrix,
                                                                        const TensorData* bias,
                                                                        uint32_t vulkan_device_index,
@@ -22,6 +34,20 @@ public:
                                                                              uint32_t vulkan_device_index,
                                                                              const VulkanRuntimePtr& vulkan_runtime,
                                                                              uint64_t optimization_flags);
+    // INT8 dense weights are dequantized into BF16 device storage so the dense
+    // Vulkan path reuses the BF16 projection kernels while the CPU keeps the
+    // original quantized payload. Scales are per output row, matching the
+    // forward_linear() INT8 convention.
+    [[nodiscard]] static std::shared_ptr<Bfloat16Linear_vulkan> create_int8(const TensorData& matrix,
+                                                                            const TensorData* bias,
+                                                                            uint32_t vulkan_device_index,
+                                                                            const VulkanRuntimePtr& vulkan_runtime,
+                                                                            uint64_t optimization_flags);
+    [[nodiscard]] static std::shared_ptr<Bfloat16Linear_vulkan> create_fused_int8(const std::vector<const TensorData*>& matrices,
+                                                                                  const std::vector<const TensorData*>& biases,
+                                                                                  uint32_t vulkan_device_index,
+                                                                                  const VulkanRuntimePtr& vulkan_runtime,
+                                                                                  uint64_t optimization_flags);
     [[nodiscard]] static std::vector<uint64_t> swiglu_scratch_elements(uint32_t intermediate_columns,
                                                                        bool router_gate, uint64_t rows);
 
@@ -95,6 +121,20 @@ private:
     friend class GpuSegment_vulkan;
     friend class GpuSegmentContinuation_vulkan;
 
+    // Shared construction path: BF16 word-pair packed weights, an optional
+    // host copy for the cooperative Gemm, and FP32 bias.
+    [[nodiscard]] static std::shared_ptr<Bfloat16Linear_vulkan> create_from_packed(uint32_t input_columns,
+                                                                                   uint32_t output_columns,
+                                                                                   ncnn::Mat& packed,
+                                                                                   const TensorData* bias,
+                                                                                   std::span<const uint16_t> cooperative_weights,
+                                                                                   uint32_t vulkan_device_index,
+                                                                                   ncnn::VkAllocator* weight_allocator,
+                                                                                   const VulkanRuntimePtr& vulkan_runtime,
+                                                                                   uint64_t optimization_flags,
+                                                                                   VkWeightBatch* upload_batch,
+                                                                                   uint64_t device_storage_bytes);
+
 #if NCNN_MOE_WITH_VULKAN
     [[nodiscard]] bool use_cm2() const noexcept;
     [[nodiscard]] bool record_swiglu_chain(const ncnn::VkMat& input,
@@ -129,15 +169,6 @@ class Bfloat16Expert_vulkan
 public:
     ~Bfloat16Expert_vulkan();
 
-    [[nodiscard]] static std::shared_ptr<Bfloat16Expert_vulkan> create(const TensorData& gate_up,
-                                                                       const TensorData* gate_up_bias,
-                                                                       const TensorData& down,
-                                                                       const TensorData* down_bias,
-                                                                       float activation_limit,
-                                                                       uint32_t vulkan_device_index,
-                                                                       ExpertActivation activation,
-                                                                       const VulkanRuntimePtr& vulkan_runtime,
-                                                                       uint64_t optimization_flags);
     [[nodiscard]] static std::vector<uint64_t> scratch_elements(uint32_t gate_output_columns, uint64_t rows);
     [[nodiscard]] bool forward(const ActivationBuffer& input, ActivationBuffer& output) const;
 
@@ -154,7 +185,8 @@ private:
                                                                                       ExpertActivation activation,
                                                                                       const VulkanRuntimePtr& vulkan_runtime,
                                                                                       uint64_t optimization_flags,
-                                                                                      VkWeightBatch* upload_batch = nullptr);
+                                                                                      VkWeightBatch* upload_batch = nullptr,
+                                                                                      bool interleaved_gate_up_rows = false);
     [[nodiscard]] static bool forward_batch(std::span<const Bfloat16Expert_vulkan*> experts,
                                             std::span<const ActivationBuffer*> inputs,
                                             std::span<ActivationBuffer*> outputs);

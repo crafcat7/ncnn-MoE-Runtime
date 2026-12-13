@@ -1119,6 +1119,11 @@ static bool is_supported_file_backed_pair(const TensorData& gate_up,
     return mxfp4_pair || qnk_pair || bf16_pair;
 }
 
+bool ExpertCache::is_file_backed_pair(const TensorData& gate_up, const TensorData& down) noexcept
+{
+    return is_supported_file_backed_pair(gate_up, down);
+}
+
 static Result<uint64_t> gguf_mxfp4_stored_size(const TensorData& tensor)
 {
     const MxFp4FileStorage& file = *tensor.mxfp4_file_storage;
@@ -3277,6 +3282,35 @@ Result<ExpertCacheLease> ExpertCache::acquire_pair(const TensorData& gate_up,
     lease.gate_up_operator = &entry->gate_up_operator;
     lease.down_operator = &entry->down_operator;
     return lease;
+}
+
+Result<size_t> ExpertCache::wait_acquire_host_pairs(std::span<const ExpertCachePairRequest> requests,
+                                                    std::span<ExpertCacheLease> leases,
+                                                    size_t target_ready_count)
+{
+    if (requests.size() != leases.size())
+    {
+        return Error{
+            ErrorCode::InvalidArgument,
+            "host Expert payload request and lease counts differ"};
+    }
+    if (requests.empty())
+        return Error{
+            ErrorCode::InvalidArgument,
+            "host Expert payload acquisition requires at least one pair"};
+    if (target_ready_count == 0)
+    {
+        return Error{
+            ErrorCode::InvalidArgument,
+            "host Expert payload ready target must be positive"};
+    }
+    // Short prefixes are expected while a full cache is coalescing reads; the
+    // caller computes the ready prefix and retries. Capacity that never frees is
+    // reported as zero progress instead of blocking a whole layer wave.
+    auto acquired = wait_acquire_ready_pairs(requests, leases, true, target_ready_count, true, false);
+    if (!acquired)
+        return acquired;
+    return acquired.value();
 }
 
 Result<bool> ExpertCache::try_acquire_ready_pairs(std::span<const ExpertCachePairRequest> requests,

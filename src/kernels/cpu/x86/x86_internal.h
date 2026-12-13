@@ -253,18 +253,13 @@ void avx512_mxfp4_matmul_row_pairs(const uint8_t* packed,
 
 // QnK
 void avx2_qnk_deq32(DType dtype, const uint8_t* block, float* output) noexcept;
+bool avx2_qnk_dequantize_block_256(DType dtype, const uint8_t* block, float* output) noexcept;
 float avx2_qnk_dot_block(DType dtype, const uint8_t* block, const float* input) noexcept;
 float avx2_qnk_dot_row(DType dtype,
                        const uint8_t* weights,
                        size_t block_stride,
                        uint32_t block_count,
                        const float* input) noexcept;
-void avx2_qnk_gemm(const QnKPack& weights,
-                   const float* input,
-                   size_t input_stride,
-                   size_t token_count,
-                   float* output,
-                   size_t output_stride) noexcept;
 void avx2_qnk_q8k_quantize(const float* source, uint8_t* output, uint32_t columns) noexcept;
 void avx2_qnk_q8_quant(const float* source,
                        int8_t* values,
@@ -278,15 +273,55 @@ float avx2_qnk_q8_row(DType dtype,
                       const int8_t* input,
                       const float* input_scales,
                       const int32_t* input_sums) noexcept;
-
+// Token-batched (up to four Q8_0 rows) 32-value-family row kernel. The scale
+// and sum arrays are [token_count][block_count] row-major.
+void avx2_qnk_q8_row_multi(DType dtype,
+                           const uint8_t* weights,
+                           size_t block_stride,
+                           uint32_t block_count,
+                           const int8_t* const* input_rows,
+                           const float* input_scales,
+                           const int32_t* input_sums,
+                           size_t token_count,
+                           float* output,
+                           size_t output_stride) noexcept;
+// Q8_K activation dot for native 256-value K-quant weights.
+float avx2_qnk_q8k_row(DType dtype,
+                       const uint8_t* weights,
+                       size_t block_stride,
+                       uint32_t block_count,
+                       const uint8_t* q8_blocks) noexcept;
 float avx512_qnk_dot_block(DType dtype, const uint8_t* block, const float* input) noexcept;
-void avx512_qnk_gemm(const QnKPack& weights,
-                     const float* input,
-                     size_t input_stride,
-                     size_t token_count,
-                     float* output,
-                     size_t output_stride) noexcept;
+bool avx512_qnk_dequantize_block_256(DType dtype, const uint8_t* block, float* output) noexcept;
 void avx512_qnk_q8k_quantize(const float* source, uint8_t* output, uint32_t columns) noexcept;
+// VNNI counterpart; falls back to the AVX2 kernel for unknown dtypes.
+float avx512_qnk_q8k_row(DType dtype,
+                         const uint8_t* weights,
+                         size_t block_stride,
+                         uint32_t block_count,
+                         const uint8_t* q8_blocks) noexcept;
+// Token-batched (up to four Q8_K rows) row kernel for AVX-512 VNNI.
+void avx512_qnk_q8k_row_multi(DType dtype,
+                              const uint8_t* weights,
+                              size_t block_stride,
+                              uint32_t block_count,
+                              const uint8_t* const* q8_rows,
+                              size_t q8_block_stride,
+                              size_t token_count,
+                              float* output,
+                              size_t output_stride) noexcept;
+
+// x8-repacked K-quant prefill tile (16 rows x up to four Q8_Kx4 rows).
+void avx512_qnk_repack_tile16x4(DType dtype,
+                                const uint8_t* weights,
+                                size_t block_stride,
+                                size_t tile_stride,
+                                uint32_t block_count,
+                                const uint8_t* q8k_x4,
+                                uint32_t valid_tokens,
+                                uint32_t valid_rows,
+                                float* output,
+                                size_t output_stride) noexcept;
 
 #endif
 

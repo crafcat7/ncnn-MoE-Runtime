@@ -321,12 +321,12 @@ static void test_native_awq_on_demand_preflight()
         const char* error_message;
     };
     const std::array<PackedPreflightCase, 3> packed_cases = {{
-        {DType::Q4_0, true, "dense Qn_K FFNs require CpuPackedWeightMode::Disabled; CPU packed weights are supported for routed Experts only"},
+        {DType::Q4_0, true, "dense Qn_K FFNs require OptimizationCpuPackedWeights to be clear; CPU packed weights are supported for routed Experts only"},
         {DType::BFloat16, false, "CPU packed weights are unavailable for this model or CPU"},
-        {DType::Q4_0, false, "native imported weights require CpuPackedWeightMode::Disabled"},
+        {DType::Q4_0, false, "native imported weights require OptimizationCpuPackedWeights to be clear"},
     }};
     Option packed_option;
-    packed_option.cpu_packed_weight_mode = CpuPackedWeightMode::Enabled;
+    packed_option.optimization_flags |= OptimizationCpuPackedWeights;
     for (const PackedPreflightCase& test_case : packed_cases)
     {
         uint32_t map_calls = 0;

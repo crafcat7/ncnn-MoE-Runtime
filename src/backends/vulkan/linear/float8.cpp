@@ -1,5 +1,6 @@
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/tensor.h"
+#include "backends/vulkan/core/transfer.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/linear/bf16.h"
 #include "backends/vulkan/linear/float8.h"
@@ -477,12 +478,84 @@ Float8Linear_vulkan::Float8Linear_vulkan()
 
 Float8Linear_vulkan::~Float8Linear_vulkan() = default;
 
+uint64_t Float8Linear_vulkan::storage_bytes(uint32_t output_columns, uint32_t input_columns,
+                                            uint32_t scale_row_size, uint64_t alignment) noexcept
+{
+    if (output_columns == 0 || input_columns == 0 || input_columns % 128 != 0 || scale_row_size == 0)
+        return 0;
+    const uint64_t block_count = input_columns / 128;
+    const uint64_t output_block_count = output_columns / scale_row_size + (output_columns % scale_row_size != 0);
+    if (output_columns > std::numeric_limits<uint64_t>::max() / input_columns)
+        return 0;
+    const uint64_t elements = static_cast<uint64_t>(output_columns) * input_columns;
+    if (elements > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+        return 0;
+    const size_t aligned_weights = align_float8_upload(static_cast<size_t>(elements));
+    if (aligned_weights == 0)
+        return 0;
+    alignment = std::max<uint64_t>(4, alignment);
+    const uint64_t segments[] = {
+        static_cast<uint64_t>(aligned_weights),
+        output_block_count * block_count * sizeof(float),
+        static_cast<uint64_t>(output_columns) * sizeof(float),
+    };
+    uint64_t total = 0;
+    for (uint64_t bytes : segments)
+    {
+        const uint64_t padding = bytes % alignment == 0 ? 0 : alignment - bytes % alignment;
+        if (bytes > std::numeric_limits<uint64_t>::max() - padding)
+            return 0;
+        const uint64_t allocation = bytes + padding;
+        if (total > std::numeric_limits<uint64_t>::max() - allocation)
+            return 0;
+        total += allocation;
+    }
+    return total;
+}
+
+uint64_t Float8Linear_vulkan::storage_bytes(const TensorData& matrix, uint64_t alignment) noexcept
+{
+    if (matrix.dtype != DType::Float8E4M3 || matrix.shape.size() != 2
+        || matrix.shape[0] == 0 || matrix.shape[1] == 0 || matrix.shape[1] % 128 != 0
+        || matrix.float8_scale_row_size == 0)
+    {
+        return 0;
+    }
+    const uint64_t output_columns = matrix.shape[0];
+    const uint64_t input_columns = matrix.shape[1];
+    const uint64_t block_count = input_columns / 128;
+    const uint64_t output_block_count = output_columns / matrix.float8_scale_row_size
+                                        + (output_columns % matrix.float8_scale_row_size != 0);
+    if (output_columns > std::numeric_limits<uint64_t>::max() / input_columns)
+        return 0;
+    const uint64_t elements = output_columns * input_columns;
+    if (matrix.float8_values().size() != elements
+        || matrix.quantization_scales.size() != output_block_count * block_count)
+    {
+        return 0;
+    }
+    return storage_bytes(matrix.shape[0], matrix.shape[1], matrix.float8_scale_row_size, alignment);
+}
+
 std::shared_ptr<Float8Linear_vulkan> Float8Linear_vulkan::create(const TensorData& matrix,
                                                                  const TensorData* bias,
                                                                  uint32_t input_group_count,
                                                                  uint32_t vulkan_device_index,
                                                                  const VulkanRuntimePtr& vulkan_runtime,
                                                                  uint64_t optimization_flags)
+{
+    return create_with_allocator(matrix, bias, input_group_count, vulkan_device_index, nullptr,
+                                 vulkan_runtime, optimization_flags);
+}
+
+std::shared_ptr<Float8Linear_vulkan> Float8Linear_vulkan::create_with_allocator(const TensorData& matrix,
+                                                                                const TensorData* bias,
+                                                                                uint32_t input_group_count,
+                                                                                uint32_t vulkan_device_index,
+                                                                                ncnn::VkAllocator* weight_allocator,
+                                                                                const VulkanRuntimePtr& vulkan_runtime,
+                                                                                uint64_t optimization_flags,
+                                                                                VkWeightBatch* upload_batch)
 {
     if (matrix.dtype != DType::Float8E4M3 || matrix.shape.size() != 2
         || matrix.shape[0] == 0 || matrix.shape[1] == 0 || matrix.shape[1] % 128 != 0
@@ -508,6 +581,8 @@ std::shared_ptr<Float8Linear_vulkan> Float8Linear_vulkan::create(const TensorDat
         return {};
 
     std::shared_ptr<Float8Linear_vulkan> result(new Float8Linear_vulkan);
+    if (upload_batch)
+        upload_batch->retain_owner(result);
     Implementation& implementation = *result->d;
     implementation.matrix_input_columns = input_columns;
     implementation.logical_input_columns = static_cast<uint32_t>(logical_input_columns);
@@ -585,10 +660,33 @@ std::shared_ptr<Float8Linear_vulkan> Float8Linear_vulkan::create(const TensorDat
         return {};
     }
 
-    implementation.weight_staging_allocator.reset(new ncnn::VkWeightStagingAllocator(device));
+    if (!upload_batch)
+        implementation.weight_staging_allocator.reset(new ncnn::VkWeightStagingAllocator(device));
     ncnn::Option upload_option = implementation.option;
     upload_option.staging_vkallocator = implementation.weight_staging_allocator.get();
+    if (weight_allocator)
+    {
+        upload_option.blob_vkallocator = weight_allocator;
+        upload_option.workspace_vkallocator = weight_allocator;
+    }
+    auto* independent_allocator = dynamic_cast<VkWeightAllocator*>(weight_allocator);
     bool uploaded = false;
+    if (upload_batch)
+    {
+        uploaded = weight_allocator && independent_allocator
+                   && upload_batch->record(packed, implementation.packed, upload_option, weight_allocator)
+                   && upload_batch->record(scales, implementation.scales, upload_option, weight_allocator)
+                   && upload_batch->record(biases, implementation.bias, upload_option, weight_allocator);
+    }
+    else if (independent_allocator)
+    {
+        VkWeightTransfer command(implementation.vulkan_context, implementation.weight_staging_allocator.get());
+        uploaded = command.record(packed, implementation.packed, independent_allocator)
+                   && command.record(scales, implementation.scales, independent_allocator)
+                   && command.record(biases, implementation.bias, independent_allocator)
+                   && command.submit_and_wait();
+    }
+    else
     {
         const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
         ncnn::VkTransfer command(device);
@@ -600,7 +698,8 @@ std::shared_ptr<Float8Linear_vulkan> Float8Linear_vulkan::create(const TensorDat
                    && !implementation.bias.empty()
                    && command.submit_and_wait() == 0;
     }
-    implementation.weight_staging_allocator.reset();
+    if (implementation.weight_staging_allocator)
+        implementation.weight_staging_allocator.reset();
     if (!uploaded)
         return {};
     return result;
@@ -1549,6 +1648,110 @@ bool Float8Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
     return true;
 }
 
+bool Float8Linear_vulkan::record_swiglu_chain_router_gate(const ncnn::VkMat& input,
+                                                          const Float8Linear_vulkan& up_operator,
+                                                          const Float8Linear_vulkan& down_operator,
+                                                          const Float8Linear_vulkan& router_gate,
+                                                          ExpertActivation activation,
+                                                          float activation_limit,
+                                                          const ncnn::Pipeline& router_scale_pipeline,
+                                                          ncnn::VkMat& output,
+                                                          ncnn::VkCompute& command,
+                                                          std::vector<ncnn::VkMat>& workspace,
+                                                          FfnRecordStatistics_vulkan& statistics) const
+{
+    (void)activation;
+    const Implementation& gate = *d;
+    const Implementation& up = *up_operator.d;
+    const Implementation& down = *down_operator.d;
+    const Implementation& router = *router_gate.d;
+    if (gate.vulkan_context != up.vulkan_context
+        || gate.vulkan_context != down.vulkan_context
+        || gate.vulkan_context != router.vulkan_context)
+    {
+        return false;
+    }
+    if (up.output_columns != gate.output_columns || down.logical_input_columns != gate.output_columns
+        || down.output_columns == 0 || router.output_columns != 1
+        || router.logical_input_columns != gate.logical_input_columns)
+    {
+        return false;
+    }
+    if (!output.empty()
+        && (output.w != static_cast<int>(down.output_columns) || output.h != input.h))
+    {
+        return false;
+    }
+    const uint64_t rows = input.h > 0 ? static_cast<uint64_t>(input.h) : 0;
+    uint64_t scratch_columns[3]{};
+    if (fp8_swiglu_shapes(gate.logical_input_columns, gate.output_columns, rows, true, scratch_columns) != 3)
+        return false;
+
+    workspace.reserve(workspace.size() + 6);
+    ncnn::VkMat gate_gpu;
+    if (!record_forward(input, gate_gpu, command, workspace))
+        return false;
+
+    const ncnn::VkMat quantized = workspace.back();
+    workspace.push_back(gate_gpu);
+
+    ncnn::VkMat up_gpu;
+    up_gpu.create(static_cast<int>(scratch_columns[2]),
+                  input.h,
+                  sizeof(float),
+                  gate.vulkan_context->blob_allocator());
+    ncnn::VkMat unscaled;
+    unscaled.create(static_cast<int>(down.output_columns),
+                    input.h,
+                    sizeof(float),
+                    gate.vulkan_context->blob_allocator());
+    ncnn::VkMat router_logits(1, input.h, sizeof(float), gate.vulkan_context->blob_allocator());
+    if (up_gpu.empty() || unscaled.empty() || router_logits.empty())
+        return false;
+    workspace.push_back(up_gpu);
+    workspace.push_back(unscaled);
+    workspace.push_back(router_logits);
+
+    if (output.empty())
+    {
+        output.create(static_cast<int>(down.output_columns), input.h, sizeof(float),
+                      gate.vulkan_context->blob_allocator());
+        if (output.empty())
+            return false;
+    }
+
+    const uint32_t row_count = static_cast<uint32_t>(rows);
+    up.record_projection(quantized, up_gpu, row_count, command);
+    router.record_projection(quantized, router_logits, row_count, command);
+    record_float8_swiglu_quantize(gate.swiglu_quantize_pipeline.get(),
+                                  gate_gpu,
+                                  up_gpu,
+                                  gate.output_columns,
+                                  row_count,
+                                  activation_limit,
+                                  command);
+    down.record_projection(gate_gpu, unscaled, row_count, command);
+
+    // Shared Expert router gate: output = down_output * sigmoid(router_logit).
+    static thread_local std::vector<ncnn::VkMat> bindings(3);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(3);
+    bindings = {unscaled, output, router_logits};
+    constants.resize(3);
+    constants[0].u32 = down.output_columns;
+    constants[1].u32 = row_count;
+    constants[2].f = 0.0f;
+    ncnn::VkMat dispatcher;
+    dispatcher.w = static_cast<int>(down.output_columns);
+    dispatcher.h = static_cast<int>(row_count);
+    dispatcher.c = 1;
+    command.record_pipeline(&router_scale_pipeline, bindings, constants, dispatcher);
+    bindings.clear();
+
+    statistics.dispatches += 9; // Quantize, gate, up, gated quantize, down, router, scale.
+    ++statistics.shared_expert_swiglu_fusions;
+    return true;
+}
+
 bool Float8Linear_vulkan::forward_swiglu_chain_device(const DeviceTensor_vulkan& input,
                                                       const Float8Linear_vulkan& up_operator,
                                                       const Float8Linear_vulkan& down_operator,
@@ -1619,6 +1822,266 @@ bool Float8Linear_vulkan::forward_swiglu_chain_device(const DeviceTensor_vulkan&
     state.shared_expert_swiglu_fusions += statistics.shared_expert_swiglu_fusions;
     ++state.compute_submissions;
     reset_guard.active = false;
+    return true;
+}
+
+// --- Float8Expert_vulkan -----------------------------------------------------
+
+Float8Expert_vulkan::Float8Expert_vulkan()
+    : d(new Implementation)
+{
+}
+
+Float8Expert_vulkan::~Float8Expert_vulkan() = default;
+
+uint32_t Float8Expert_vulkan::output_columns() const noexcept
+{
+    return d->output_columns;
+}
+
+std::shared_ptr<Float8Expert_vulkan>
+Float8Expert_vulkan::create(const TensorData& gate,
+                            const TensorData& up,
+                            const TensorData& down,
+                            float activation_limit,
+                            uint32_t vulkan_device_index,
+                            ExpertActivation activation,
+                            const VulkanRuntimePtr& vulkan_runtime,
+                            uint64_t optimization_flags)
+{
+    return create_with_allocator(gate, up, down, activation_limit, vulkan_device_index, nullptr,
+                                 activation, vulkan_runtime, optimization_flags);
+}
+
+std::shared_ptr<Float8Expert_vulkan>
+Float8Expert_vulkan::create_with_allocator(const TensorData& gate,
+                                           const TensorData& up,
+                                           const TensorData& down,
+                                           float activation_limit,
+                                           uint32_t vulkan_device_index,
+                                           ncnn::VkAllocator* weight_allocator,
+                                           ExpertActivation activation,
+                                           const VulkanRuntimePtr& vulkan_runtime,
+                                           uint64_t optimization_flags,
+                                           VkWeightBatch* upload_batch)
+{
+    // The shared swiglu-quantize micro shader implements the Silu epilogue;
+    // DeepSeekSwiGlu is the same activation with an optional clamp.
+    if (activation != ExpertActivation::Silu && activation != ExpertActivation::DeepSeekSwiGlu)
+        return {};
+    if (gate.dtype != DType::Float8E4M3 || up.dtype != DType::Float8E4M3
+        || down.dtype != DType::Float8E4M3
+        || gate.shape.size() != 2 || up.shape != gate.shape || down.shape.size() != 2
+        || gate.shape[0] == 0 || gate.shape[1] == 0
+        || gate.shape[0] != down.shape[1] || down.shape[0] == 0
+        || gate.shape[0] % 128 != 0 || gate.shape[1] % 128 != 0
+        || !std::isfinite(activation_limit) || activation_limit < 0.0f)
+    {
+        return {};
+    }
+
+    std::shared_ptr<Float8Expert_vulkan> result(new Float8Expert_vulkan);
+    Implementation& implementation = *result->d;
+    implementation.gate = Float8Linear_vulkan::create_with_allocator(gate, nullptr, 1, vulkan_device_index,
+                                                                     weight_allocator, vulkan_runtime,
+                                                                     optimization_flags, upload_batch);
+    implementation.up = Float8Linear_vulkan::create_with_allocator(up, nullptr, 1, vulkan_device_index,
+                                                                   weight_allocator, vulkan_runtime,
+                                                                   optimization_flags, upload_batch);
+    implementation.down = Float8Linear_vulkan::create_with_allocator(down, nullptr, 1, vulkan_device_index,
+                                                                     weight_allocator, vulkan_runtime,
+                                                                     optimization_flags, upload_batch);
+    if (!implementation.gate || !implementation.up || !implementation.down)
+        return {};
+
+    const Float8Linear_vulkan::Implementation& gate_impl = *implementation.gate->d;
+    const Float8Linear_vulkan::Implementation& up_impl = *implementation.up->d;
+    const Float8Linear_vulkan::Implementation& down_impl = *implementation.down->d;
+    if (gate_impl.vulkan_context != up_impl.vulkan_context
+        || gate_impl.vulkan_context != down_impl.vulkan_context
+        || gate_impl.logical_input_columns != up_impl.logical_input_columns
+        || gate_impl.output_columns != up_impl.output_columns
+        || gate_impl.output_columns != down_impl.logical_input_columns
+        || down_impl.output_columns == 0)
+    {
+        return {};
+    }
+    implementation.vulkan_context = gate_impl.vulkan_context;
+    implementation.option = gate_impl.option;
+    implementation.input_columns = gate_impl.logical_input_columns;
+    implementation.output_columns = down_impl.output_columns;
+    implementation.activation = activation;
+    implementation.activation_limit = activation_limit;
+    return result;
+}
+
+bool Float8Expert_vulkan::forward(const ActivationBuffer& input, ActivationBuffer& output) const
+{
+    const float limit = d->activation == ExpertActivation::DeepSeekSwiGlu ? d->activation_limit : 0.0f;
+    return d->gate->forward_swiglu_chain(input, *d->up, *d->down, d->activation, limit, output);
+}
+
+bool Float8Expert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output,
+                                 ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace) const
+{
+    FfnRecordStatistics_vulkan statistics;
+    const float limit = d->activation == ExpertActivation::DeepSeekSwiGlu ? d->activation_limit : 0.0f;
+    return d->gate->record_swiglu_chain(input, *d->up, *d->down, d->activation, limit,
+                                        output, command, workspace, statistics);
+}
+
+bool Float8Expert_vulkan::forward_batch(std::span<const Float8Expert_vulkan*> experts,
+                                        std::span<const ActivationBuffer*> inputs,
+                                        std::span<ActivationBuffer*> outputs)
+{
+    if (experts.empty() || experts.size() != inputs.size() || experts.size() != outputs.size())
+        return false;
+
+    const Float8Expert_vulkan::Implementation& first = *experts.front()->d;
+    const Float8Linear_vulkan::Implementation& first_gate = *first.gate->d;
+    const Float8Linear_vulkan::Implementation& first_down = *first.down->d;
+    const uint32_t input_columns = first_gate.logical_input_columns;
+    const uint32_t output_columns = first_down.output_columns;
+
+    size_t total_rows = 0;
+    bool shared_input = true;
+    for (size_t index = 0; index < experts.size(); ++index)
+    {
+        const ActivationBuffer* input = inputs[index];
+        if (!input || !outputs[index] || input->dtype() != DType::Float32
+            || input->columns() != input_columns || input->rows() == 0
+            || total_rows > std::numeric_limits<size_t>::max() - input->rows())
+        {
+            return false;
+        }
+        total_rows += input->rows();
+        shared_input = shared_input && input == inputs.front();
+    }
+
+    const size_t upload_rows = shared_input ? inputs.front()->rows() : total_rows;
+    VulkanRuntimeState& runtime_state = first.vulkan_context->runtime_state();
+    VkTransferLease transfer_lease = first.vulkan_context->acquire_transfer_slot();
+    VkTransferSlot& transfer_slot = transfer_lease.slot();
+    if (!prepare_staging_batch(transfer_slot.upload, upload_rows, input_columns,
+                               transfer_slot.staging_allocator, sizeof(float))
+        || !prepare_staging_batch(transfer_slot.download, total_rows, output_columns,
+                                  transfer_slot.staging_allocator))
+    {
+        return false;
+    }
+
+    ncnn::Mat mapped_input = transfer_slot.upload.mapped();
+    if (mapped_input.empty())
+        return false;
+    auto* mapped_input_data = static_cast<std::byte*>(mapped_input.data);
+    size_t row_offset = 0;
+    for (const ActivationBuffer* input : inputs)
+    {
+        const size_t input_size = input->rows() * static_cast<size_t>(input_columns) * sizeof(float);
+        std::memcpy(mapped_input_data + row_offset * static_cast<size_t>(input_columns) * sizeof(float),
+                    input->bytes().data(),
+                    input_size);
+        if (shared_input)
+            break;
+        row_offset += input->rows();
+    }
+    (void)bind_host_in(transfer_slot.upload);
+
+    std::unique_lock<std::mutex> lock(first.vulkan_context->command_mutex());
+    ncnn::VkCompute& command = *transfer_slot.command;
+    if (transfer_slot.command_used && command.reset() != 0)
+        return false;
+    transfer_slot.command_used = true;
+
+    ncnn::VkMat input_gpu;
+    if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
+                                  first.vulkan_context->device(), first_gate.option, DType::Float32))
+    {
+        return false;
+    }
+
+    ncnn::VkMat output_gpu(static_cast<int>(output_columns),
+                           static_cast<int>(total_rows),
+                           sizeof(float),
+                           first.vulkan_context->blob_allocator());
+    if (output_gpu.empty())
+        return false;
+
+    const size_t descriptor_alignment = std::max<size_t>(4, first.vulkan_context->device()->info.buffer_offset_alignment());
+    const bool align_output_rows = experts.size() > 1
+                                   && (static_cast<size_t>(output_columns) * sizeof(float)) % descriptor_alignment != 0;
+    std::vector<ncnn::VkMat> aligned_inputs;
+    std::vector<ncnn::VkMat> aligned_outputs(align_output_rows ? experts.size() : 0);
+    std::vector<ncnn::VkMat> workspace;
+    workspace.reserve(experts.size() * 4);
+
+    row_offset = 0;
+    for (size_t index = 0; index < experts.size(); ++index)
+    {
+        const Float8Expert_vulkan::Implementation& expert = *experts[index]->d;
+        const Float8Linear_vulkan::Implementation& gate = *expert.gate->d;
+        const Float8Linear_vulkan::Implementation& down = *expert.down->d;
+        const size_t rows = inputs[index]->rows();
+
+        ncnn::VkMat input_view = aligned_row_view(input_gpu, shared_input ? 0 : row_offset, rows,
+                                                  command, first_gate.option,
+                                                  first.vulkan_context, aligned_inputs, experts.size());
+        ncnn::VkMat output_view = row_view(output_gpu, row_offset, rows);
+        if (input_view.empty() || output_view.empty())
+            return false;
+        if (align_output_rows)
+        {
+            aligned_outputs[index].create(output_view.w, output_view.h, output_view.elemsize,
+                                          first.vulkan_context->blob_allocator());
+            output_view = aligned_outputs[index];
+            if (output_view.empty())
+                return false;
+        }
+
+        ncnn::VkMat gate_gpu;
+        ncnn::VkMat up_gpu(static_cast<int>(expert.up->d->output_columns), static_cast<int>(rows), sizeof(float),
+                           first.vulkan_context->blob_allocator());
+        if (up_gpu.empty() || !expert.gate->record_forward(input_view, gate_gpu, command, workspace))
+            return false;
+        const ncnn::VkMat quantized = workspace.back();
+        expert.up->d->record_projection(quantized, up_gpu, static_cast<uint32_t>(rows), command);
+        const float limit = expert.activation == ExpertActivation::DeepSeekSwiGlu ? expert.activation_limit : 0.0f;
+        record_float8_swiglu_quantize(gate.swiglu_quantize_pipeline.get(),
+                                      gate_gpu,
+                                      up_gpu,
+                                      gate.output_columns,
+                                      static_cast<uint32_t>(rows),
+                                      limit,
+                                      command);
+        down.record_projection(gate_gpu, output_view, static_cast<uint32_t>(rows), command);
+        workspace.push_back(gate_gpu);
+        workspace.push_back(up_gpu);
+
+        if (align_output_rows)
+        {
+            ncnn::VkMat destination = row_view(output_gpu, row_offset, rows);
+            if (!record_row_copy(output_view, destination, command, first_gate.option))
+                return false;
+        }
+        row_offset += rows;
+    }
+
+    if (!record_staging_download(output_gpu, total_rows, output_columns,
+                                 transfer_slot.download, command,
+                                 first.vulkan_context->device(),
+                                 first_down.option, DType::Float32)
+        || submit_wait(command, first.vulkan_context->device()) != 0
+        || !copy_staging_to_cpu_batches(transfer_slot.download, inputs, outputs, output_columns))
+    {
+        return false;
+    }
+
+    lock.unlock();
+    runtime_state.dispatches += static_cast<uint64_t>(experts.size()) * 5;
+    runtime_state.shared_expert_swiglu_fusions += static_cast<uint64_t>(experts.size());
+    ++runtime_state.compute_submissions;
+    ++runtime_state.batch_uploads;
+    ++runtime_state.batch_downloads;
     return true;
 }
 

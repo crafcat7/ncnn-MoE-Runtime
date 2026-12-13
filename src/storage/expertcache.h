@@ -127,6 +127,16 @@ public:
                                                         uint32_t residency_group = std::numeric_limits<uint32_t>::max(),
                                                         std::string_view prepared_key = {},
                                                         ExpertVictimExecutionMetadata victim_execution = {});
+    // Host-CPU payload acquisition for expert_host_layers placement. Enqueues
+    // every request (a capacity-bounded prefix) and waits for at least
+    // target_ready_count ready pairs. Ready pairs beyond the target are
+    // returned too, which is how a host compute wave coalesces its first-ready
+    // set. Pairs page into host memory in their native block encoding through
+    // the same file-backed read path and ARC policy as device staging, but they
+    // never enter a device cache and no upload/victim execution is scheduled.
+    [[nodiscard]] Result<size_t> wait_acquire_host_pairs(std::span<const ExpertCachePairRequest> requests,
+                                                         std::span<ExpertCacheLease> leases,
+                                                         size_t target_ready_count = 1);
     // Acquires a ready group under one cache lock.
     [[nodiscard]] Result<bool> try_acquire_ready_pairs(std::span<const ExpertCachePairRequest> requests, std::span<ExpertCacheLease> leases);
     // Enqueues a capacity-bounded prefix and acquires all ready pairs. The
@@ -139,6 +149,9 @@ public:
     // when capacity is unavailable while still waiting for admitted reads.
     [[nodiscard]] Result<size_t> wait_acquire_ready_pairs(std::span<const ExpertCachePairRequest> requests, std::span<ExpertCacheLease> leases, bool wait_for_any = true, size_t target_ready_count = 1, bool wait_for_ready = true, bool wait_for_capacity = true);
     [[nodiscard]] bool is_ready(const TensorData& gate_up, const TensorData& down, std::string_view prepared_key = {}) const;
+    // True when both matrices carry a deferred file-backed payload the cache can
+    // page; resident or upload-only Expert pairs must bypass cache admission.
+    [[nodiscard]] static bool is_file_backed_pair(const TensorData& gate_up, const TensorData& down) noexcept;
     [[nodiscard]] static std::string make_pair_key(const TensorData& gate_up, const TensorData& down);
     void resolve_predictions(uint32_t residency_group, std::span<const std::string_view> demanded_keys);
     void wait_for_background_work();

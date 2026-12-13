@@ -65,12 +65,53 @@ void prepare_experts(const MoeBlockPlan& moe,
                                            uint32_t residency_group);
 
 // Direct overlap callback: runs at most once, after a demand ticket begins and
-// before its wait. Callers retain the normal graph-node fallback if it never runs.
+// before its wait. Callers retain the normal graph-node fallback if it never
+// runs. Host-placed Expert groups run it on the HostOverlapLane below so it
+// overlaps the routed CPU wave; the other paths run it inline.
 struct MoEOverlap
 {
     void* context = nullptr;
     void (*run)(void*) = nullptr;
 };
+
+// Reusable background lane for host-layer overlap work. While the calling
+// thread runs the routed CPU Expert wave, a caller-supplied callback (the
+// layer's GPU Shared Expert, or any device work that only depends on the
+// router/attention output) runs on the owning execution thread's persistent
+// worker instead of blocking in front of the CPU wave. The worker is
+// thread-local, created on first use and reused across layers and tokens, so no
+// thread is created per token. wait() must be called before the layer
+// publishes its Combine inputs: the callback writes caller-owned overlap state
+// (the SharedOverlap result), and the layer publishes host Expert outputs right
+// after. When the worker is busy or cannot be started the callback runs inline
+// and the original serialized semantics are kept.
+class HostOverlapLane
+{
+public:
+    HostOverlapLane();
+    ~HostOverlapLane();
+
+    HostOverlapLane(const HostOverlapLane&) = delete;
+    HostOverlapLane& operator=(const HostOverlapLane&) = delete;
+
+    // Queue `overlap` on the worker. Returns true when running asynchronously,
+    // false when there is no work or the callback ran inline.
+    [[nodiscard]] bool start(MoEOverlap overlap);
+    void wait();
+
+private:
+    class Executor;
+    Executor* executor = nullptr;
+    bool queued = false;
+};
+
+// True when the routed Expert group of `moe` must execute from host payloads on
+// the CPU (expert_host_layers placement) instead of the device Expert cache.
+// Placement covers the first `expert_host_layers` main-graph layers in hybrid
+// mode; speculative (MTP draft) Expert groups are never host-placed.
+[[nodiscard]] bool is_host_expert_layer(const CompiledModel& model,
+                                        const MoeBlockPlan& moe,
+                                        uint32_t residency_group) noexcept;
 
 [[nodiscard]] Result<void> forward_moe(const CompiledModel& model,
                                        const MoeBlockPlan& moe,

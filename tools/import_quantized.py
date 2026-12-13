@@ -2,10 +2,9 @@
 """Import quantized checkpoints into native runtime Safetensors packages.
 
 AWQ/GPTQ retain their integer codes, scales, zero points and group indices using
-the upstream packing conventions of AutoAWQ and AutoGPTQ. GGUF decoding uses
-llama.cpp's optional gguf package; the Qwen inverse transforms and family
-mappings follow its official converters, pinned for review at e467e5b5e5ba:
-https://github.com/ggml-org/llama.cpp/tree/e467e5b5e5ba43071d6151b3d881deb9300d000e/conversion
+the upstream packing conventions of AutoAWQ and AutoGPTQ. GGUF decoding uses the
+optional gguf package; the Qwen inverse transforms and family mappings follow the
+official GGUF converters.
 """
 
 from __future__ import annotations
@@ -513,6 +512,13 @@ GGUF_NATIVE_FORMATS = {
     "Q4_0": (258, 32, 18), "Q4_1": (259, 32, 20), "Q5_0": (262, 32, 22),
     "Q5_1": (263, 32, 24), "Q8_0": (264, 32, 34), "IQ4_NL": (276, 32, 18),
     "IQ4_XS": (279, 256, 136), "NVFP4": (296, 64, 36),
+    # IQ1/IQ2/IQ3 and ternary/legacy 128/64-value families. The tag
+    # is 256 + GGML type, matching src/models/safetensors.cpp.
+    "IQ2_XXS": (272, 256, 66), "IQ2_XS": (273, 256, 74),
+    "IQ3_XXS": (274, 256, 98), "IQ1_S": (275, 256, 50),
+    "IQ3_S": (277, 256, 110), "IQ2_S": (278, 256, 82),
+    "IQ1_M": (285, 256, 56), "TQ1_0": (290, 256, 54),
+    "TQ2_0": (291, 256, 66), "Q1_0": (297, 128, 18), "Q2_0": (298, 64, 18),
 }
 
 
@@ -685,7 +691,7 @@ def gguf_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[str, st
     try:
         import gguf
     except ImportError as error:
-        raise ValueError("GGUF import requires the official llama.cpp Python package: pip install gguf") from error
+        raise ValueError("GGUF import requires the official gguf Python package: pip install gguf") from error
     text = text_config(config)
     family = config.get("model_type")
     expected_architecture = {"qwen3": "qwen3", "qwen3_5": "qwen35", "qwen3_5_moe": "qwen35moe",
@@ -727,7 +733,7 @@ def gguf_weights(source: Path, config: dict[str, Any]) -> Iterator[tuple[str, st
     skipped_mtp = 0
     consumed: set[str] = set()
     if family in {"qwen4_exp", "qwen4_moe"}:
-        # llama.cpp moves these I64 tensors into metadata to avoid FP32
+        # The exporter moves these I64 tensors into metadata to avoid FP32
         # rounding. Restore their exact integer values before writing shards.
         ple_layers = text.get("ple_layer_ids", [])
         table = by_name.get("per_layer_token_embd.weight")

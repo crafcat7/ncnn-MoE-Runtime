@@ -22,9 +22,14 @@ layout(binding = 3) writeonly buffer output_blob
     sfp output_data[];
 };
 
+// 0 = SiLU (DeepSeek reuses it with HAS_LIMIT), 1 = GELU-tanh, 2 = ungated
+// ReLU^2 (UpDown layout), 3 = GPT-OSS SwiGLU.
 layout(constant_id = 0) const uint ACTIVATION = 0u;
 layout(constant_id = 1) const uint HAS_LIMIT = 0u;
 layout(constant_id = 2) const uint APPLY_ROUTER_GATE = 0u;
+// Gated experts store either packed [gate block, up block] rows or interleaved
+// [gate, up, gate, up, ...] rows (GPT-OSS/DeepSeek fused gate_up).
+layout(constant_id = 3) const uint INTERLEAVED = 0u;
 
 layout(push_constant) uniform parameter
 {
@@ -72,17 +77,29 @@ float gated_product(float gate, float up)
     }
     if (ACTIVATION == 1u)
         return gelu_tanh(gate) * up;
+    if (ACTIVATION == 3u)
+        return (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0);
     return gate * sigmoid(gate) * up;
+}
+
+uint gate_element(uint input_row, uint up_row, uint col)
+{
+    return INTERLEAVED != 0u ? input_row + col * 2u : input_row + col;
+}
+
+uint up_element(uint input_row, uint up_row, uint col)
+{
+    return INTERLEAVED != 0u ? input_row + col * 2u + 1u : up_row + col;
 }
 
 float eval_quad(uint input_row, uint up_row, uint weight_row, uint col)
 {
     const uint w0 = packed_words[(weight_row + col) >> 1];
     const uint w1 = packed_words[(weight_row + col + 2) >> 1];
-    const float g0 = buffer_ld1(input_data, input_row + col);
-    const float g1 = buffer_ld1(input_data, input_row + col + 1);
-    const float g2 = buffer_ld1(input_data, input_row + col + 2);
-    const float g3 = buffer_ld1(input_data, input_row + col + 3);
+    const float g0 = buffer_ld1(input_data, gate_element(input_row, up_row, col));
+    const float g1 = buffer_ld1(input_data, gate_element(input_row, up_row, col + 1));
+    const float g2 = buffer_ld1(input_data, gate_element(input_row, up_row, col + 2));
+    const float g3 = buffer_ld1(input_data, gate_element(input_row, up_row, col + 3));
     float v0;
     float v1;
     float v2;
@@ -96,10 +113,10 @@ float eval_quad(uint input_row, uint up_row, uint weight_row, uint col)
     }
     else
     {
-        const float u0 = buffer_ld1(input_data, up_row + col);
-        const float u1 = buffer_ld1(input_data, up_row + col + 1);
-        const float u2 = buffer_ld1(input_data, up_row + col + 2);
-        const float u3 = buffer_ld1(input_data, up_row + col + 3);
+        const float u0 = buffer_ld1(input_data, up_element(input_row, up_row, col));
+        const float u1 = buffer_ld1(input_data, up_element(input_row, up_row, col + 1));
+        const float u2 = buffer_ld1(input_data, up_element(input_row, up_row, col + 2));
+        const float u3 = buffer_ld1(input_data, up_element(input_row, up_row, col + 3));
         v0 = gated_product(g0, u0);
         v1 = gated_product(g1, u1);
         v2 = gated_product(g2, u2);

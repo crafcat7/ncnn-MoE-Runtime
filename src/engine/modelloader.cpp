@@ -201,16 +201,17 @@ Result<void> ModelLoader::validate_option()
     {
         return Error{ErrorCode::InvalidArgument, "GPU-only mode cannot disable Vulkan expert execution"};
     }
-    if (opt.cpu_packed_weight_mode != CpuPackedWeightMode::Disabled
-        && opt.cpu_packed_weight_mode != CpuPackedWeightMode::Enabled)
-        return Error{ErrorCode::InvalidArgument, "invalid CpuPackedWeightMode"};
+    if (opt.hybrid_mode == HybridMode::GpuOnly && opt.expert_host_layers != 0)
+    {
+        return Error{ErrorCode::InvalidArgument,
+                     "expert_host_layers places routed Experts on the host, which GPU-only mode cannot express; "
+                     "use the hybrid or CPU backend"};
+    }
     if (opt.expert_io_mode != ExpertIoMode::Auto
         && opt.expert_io_mode != ExpertIoMode::Mmap
         && opt.expert_io_mode != ExpertIoMode::Direct
         && opt.expert_io_mode != ExpertIoMode::Buffered)
         return Error{ErrorCode::InvalidArgument, "invalid ExpertIoMode"};
-    if (opt.expert_gpu_victim_reuse_probe_interval == 0 || opt.expert_gpu_victim_reuse_probe_interval > 1024)
-        return Error{ErrorCode::InvalidArgument, "Expert GPU victim reuse-probe interval must be between 1 and 1024"};
     if (opt.num_concurrent_sessions == 0 || opt.num_concurrent_sessions > 1024)
         return Error{ErrorCode::InvalidArgument, "num_concurrent_sessions must be between 1 and 1024"};
     if (opt.expert_memory_mode != ExpertMemoryMode::Auto
@@ -361,7 +362,9 @@ Result<void> ModelLoader::load_package(const std::filesystem::path& model_path)
 
 Result<void> ModelLoader::plan_memory()
 {
-    const bool reserve_cpu_packed_weights = opt.cpu_packed_weight_mode == CpuPackedWeightMode::Enabled;
+    if (opt.expert_host_layers > descriptor.layers.size())
+        return Error{ErrorCode::InvalidArgument, "expert_host_layers exceeds the model layer count"};
+    const bool reserve_cpu_packed_weights = has_flag(opt.optimization_flags, OptimizationCpuPackedWeights);
     // ModelLoader sets weights_path only for GGUF, which always takes the native-weight path.
     bool use_native_weights = !package.weights_path.empty();
     if (!use_native_weights)
@@ -394,7 +397,7 @@ Result<void> ModelLoader::plan_memory()
     {
         return Error{
             ErrorCode::UnsupportedModel,
-            "dense Qn_K FFNs require CpuPackedWeightMode::Disabled; CPU packed weights are supported for routed Experts only"};
+            "dense Qn_K FFNs require OptimizationCpuPackedWeights to be clear; CPU packed weights are supported for routed Experts only"};
     }
     if (reserve_cpu_packed_weights && !support_cpu_packed_weights(descriptor, opt))
     {
@@ -403,7 +406,7 @@ Result<void> ModelLoader::plan_memory()
             "CPU packed weights are unavailable for this model or CPU"};
     }
     if (use_native_weights && reserve_cpu_packed_weights)
-        return Error{ErrorCode::UnsupportedModel, "native imported weights require CpuPackedWeightMode::Disabled"};
+        return Error{ErrorCode::UnsupportedModel, "native imported weights require OptimizationCpuPackedWeights to be clear"};
 
     // Every adapter supplies the same canonical storage inventory before any
     // resource decision. Deferred ranges avoid loading the Expert working set.
@@ -415,64 +418,23 @@ Result<void> ModelLoader::plan_memory()
         return mapped.error();
     native_weights = std::move(mapped).value();
     normalize_expert_storage(descriptor, *native_weights);
-    // Hybrid Vulkan expands dense Qn_K projections to BF16 for the prefill tile
-    // GEMM and retains the block payload for the one-row decode projections.
-    // The token embedding stays block-quantized: its lookup runs on the host and
-    // would only pay twice the bytes. A tied lm_head shares that mapping and is
-    // converted through its own entry, so it still reaches the BF16 GEMM.
-    if (uses_vulkan(opt.hybrid_mode) && has_flag(info.flags, RuntimeVulkan))
-    {
-        for (auto& item : *native_weights)
-        {
-            TensorData& tensor = item.second;
-            if (!is_qnk_dtype(tensor.dtype) || tensor.shape.size() != 2)
-                continue;
-            if (item.first.find(".experts.") != std::string::npos
-                || item.first.find("token_embedding.") != std::string::npos)
-                continue;
-            // A stored input-column permutation is applied by the QnK shader;
-            // Bfloat16Linear_vulkan has no gather, so converting would silently
-            // drop the permutation. Keep such tensors block-quantized.
-            if (!tensor.input_column_indices.empty())
-                continue;
-            const uint32_t rows = tensor.shape[0];
-            const uint32_t columns = tensor.shape[1];
-            const uint32_t block_elements = qnk_block_size(tensor.dtype);
-            const size_t block_bytes = qnk_block_bytes(tensor.dtype);
-            if (rows == 0 || columns == 0 || block_elements == 0 || block_bytes == 0
-                || columns % block_elements != 0)
-                continue;
-            const uint32_t block_count = columns / block_elements;
-            const std::span<const uint8_t> raw = tensor.qnk_values();
-            if (raw.size() < static_cast<size_t>(rows) * block_count * block_bytes)
-                continue;
-            std::vector<uint16_t> converted_values(static_cast<size_t>(rows) * columns);
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
-#endif
-            for (int64_t row_index = 0; row_index < static_cast<int64_t>(rows); ++row_index)
-            {
-                const size_t row = static_cast<size_t>(row_index);
-                std::array<float, qnk_block_elements> decoded{};
-                for (uint32_t block = 0; block < block_count; ++block)
-                {
-                    const uint8_t* encoded = raw.data()
-                                             + (row * block_count + block) * block_bytes;
-                    qnk_dequantize_block(tensor.dtype, encoded, decoded.data());
-                    float_to_bfloat16_array(converted_values.data()
-                                                + row * columns
-                                                + static_cast<size_t>(block) * block_elements,
-                                            decoded.data(),
-                                            block_elements);
-                }
-            }
-            // Keep the block-quantized payload for the decode-only QnK
-            // projections; the BF16 copy serves the multi-row prefill GEMM.
-            tensor.qnk_dtype = tensor.dtype;
-            tensor.dtype = DType::BFloat16;
-            tensor.bfloat16_data = std::move(converted_values);
-        }
-    }
+    // Dense projections keep their checkpoint encoding on the device. Every
+    // dense Vulkan path prepares
+    // its native block payload directly: QnkLinear_vulkan (including the fused
+    // QKVGI and QnkExpert chains) runs multi-row prefill through its 4-row Qn_K
+    // tile pipeline and one-row decode through the block-quantized stream, and
+    // the gated-residual macro chain, shared Experts, hyper-connections and the
+    // LM head all create their operator from the stored dtype. Expanding these
+    // matrices to BF16 at load time therefore bought a BF16/cooperative-matrix
+    // prefill epilogue at the cost of duplicating every dense weight in host
+    // RAM at load time and in the persistent GPU budget. Dropping the expansion
+    // keeps the device persistent size at the checkpoint's real block size,
+    // which is what `--gpu-cache-mb` is budgeted against: on the 40-layer
+    // 256-Expert Q4_K_XL Qwen4 model the dense persistent estimate drops by
+    // ~2 GiB, so a larger GPU Expert cache no longer trips the gated-residual
+    // persistent-weight admission check. A stored input-column permutation is
+    // no longer a reason to skip conversion because nothing is converted; the
+    // Qn_K shader keeps applying it during the GEMM.
     native_quantized_experts = std::any_of(native_weights->begin(), native_weights->end(), [](const auto& item) {
         return item.first.find(".experts.") != std::string::npos
                && (item.second.dtype == DType::Int4 || is_qnk_dtype(item.second.dtype));
@@ -493,9 +455,32 @@ Result<void> ModelLoader::plan_memory()
         return planned.error();
     plan = std::move(planned).value();
 
-    opt.optimization_flags &= ~OptimizationCpuPackedWeights;
-    if (reserve_cpu_packed_weights)
-        opt.optimization_flags |= OptimizationCpuPackedWeights;
+    // Static host/GPU Expert placement. Host
+    // layers keep pageable file-backed Experts, so they are not part of the
+    // device cache working set: both the explicit cache budget and the resident
+    // admission only cover the remaining layers.
+    if (plan.expert_host_layers != 0 && plan.expert_gpu_layers == 0)
+    {
+        // Every routed Expert lives on the host: a device cache would reserve
+        // heap that no layer can fill.
+        opt.expert_gpu_cache_size = 0;
+        opt.expert_gpu_victim_cache_size = 0;
+    }
+    else if (plan.estimated_gpu_expert_size != 0 && plan.expert_pair_size != 0)
+    {
+        // A device cache can never hold more than the GPU-side Expert payload.
+        // Clamp an oversized explicit request instead of reserving device budget
+        // the placement cannot consume; this is what lets `--gpu-cache-mb` pair
+        // with a partially host-placed model. The per-layer admission still
+        // rejects caches which are too small for one active Expert set.
+        const uint64_t capacity = plan.estimated_gpu_expert_size / plan.expert_pair_size
+                                  * plan.expert_pair_size;
+        if (opt.expert_gpu_victim_cache_size > capacity)
+            opt.expert_gpu_victim_cache_size = capacity;
+        const uint64_t remaining = capacity - std::min(capacity, opt.expert_gpu_victim_cache_size);
+        if (opt.expert_gpu_cache_size > remaining)
+            opt.expert_gpu_cache_size = remaining;
+    }
 
     const bool use_file_backed_experts = plan.selected_mode == ExpertMemoryMode::OnDemand;
     const bool use_file_backed_mxfp4 = use_file_backed_experts
@@ -592,6 +577,7 @@ Result<void> ModelLoader::plan_memory()
     use_auto_gpu_cache = use_vulkan_compute
                          && !has_flag(opt.flags, OptionDisableGpuExpertExecution)
                          && support_gpu_cache
+                         && plan.expert_gpu_layers != 0
                          && requested_gpu_cache_size == 0;
     if (requested_gpu_cache_size == 0)
         return {};
@@ -626,6 +612,9 @@ Result<void> ModelLoader::compile_model()
     // any host/device Expert cache is constructed.
     model.opt.flags = opt.flags;
     model.opt.expert_io_mode = opt.expert_io_mode;
+    // Published before execution so the Expert dispatch can route the first
+    // layers to the host-CPU lane without a per-layer graph marker.
+    model.opt.expert_host_layers = opt.expert_host_layers;
     const bool use_vulkan_compute = uses_vulkan(opt.hybrid_mode);
     auto weights = native_weights ? Result<WeightMapping>(std::move(*native_weights)) : adapter->map_weights(package, descriptor);
     native_weights.reset();
@@ -767,6 +756,17 @@ Result<void> ModelLoader::resolve_gpu_cache_sizes(std::vector<uint64_t>& gpu_cac
                                           });
         if (valid)
         {
+            // A device cache can only ever hold the GPU-side Expert payload.
+            // Host-placed layers are excluded from plan.estimated_gpu_expert_size,
+            // so an automatic size derived from free heap must not reserve (or
+            // report) capacity that no layer can fill.
+            if (plan.estimated_gpu_expert_size != 0)
+            {
+                const uint64_t entry = std::max<uint64_t>(1, plan.expert_pair_size);
+                const uint64_t capacity = plan.estimated_gpu_expert_size / entry * entry;
+                for (uint64_t& size : sizes)
+                    size = std::min(size, capacity);
+            }
             model.opt.expert_gpu_cache_size = sum_sizes(sizes);
             gpu_cache_sizes = std::move(sizes);
         }
@@ -836,11 +836,6 @@ Result<std::shared_ptr<ExpertVictimCache>> ModelLoader::create_expert_victim_cac
     std::shared_ptr<ExpertVictimCache> victim_cache = create_sharded_victim_cache(victim_caches);
     if (!victim_cache)
         return Error{ErrorCode::UnsupportedModel, "cannot create the sharded Expert GPU victim cache"};
-    if (opt.expert_gpu_victim_reuse_probe_interval > 1)
-    {
-        victim_cache = create_reuse_victim_cache(std::move(victim_cache),
-                                                 opt.expert_gpu_victim_reuse_probe_interval);
-    }
 
     return victim_cache;
 }
@@ -899,9 +894,12 @@ Result<void> ModelLoader::create_expert_backend(const std::vector<uint64_t>& gpu
 Result<void> ModelLoader::configure_expert_cache()
 {
     model.opt.expert_io_mode = opt.expert_io_mode;
+    // Host-placed Expert layers are dispatched in Expert execution, not by a
+    // graph-node backend, so this must survive even when no device cache is
+    // constructed below.
+    model.opt.expert_host_layers = opt.expert_host_layers;
     model.opt.expert_gpu_cache_size = opt.expert_gpu_cache_size;
     model.opt.expert_gpu_victim_cache_size = opt.expert_gpu_victim_cache_size;
-    model.opt.expert_gpu_victim_reuse_probe_interval = opt.expert_gpu_victim_reuse_probe_interval;
     model.opt.flags = opt.flags;
     if (model.memory_plan.selected_mode != ExpertMemoryMode::OnDemand)
         return {};
@@ -1003,9 +1001,13 @@ Result<void> ModelLoader::configure_resident()
         else
             total += size;
     };
-    const auto inspect_graph = [&](const Net& graph) {
+    const auto inspect_graph = [&](const Net& graph, bool apply_host_layers) {
         for (const CompiledLayerPlan& layer : graph.layer_plans)
         {
+            // Host-placed Experts stay pageable and never enter the device
+            // cache budget or its active-set sizing.
+            if (apply_host_layers && layer.layer_id < opt.expert_host_layers)
+                continue;
             const auto found = std::find(device_indices.begin(), device_indices.end(), layer.vulkan_device_index);
             const size_t device = found == device_indices.end() ? 0 : static_cast<size_t>(found - device_indices.begin());
             uint64_t layer_total = 0;
@@ -1035,7 +1037,8 @@ Result<void> ModelLoader::configure_resident()
                 const TensorHandle gate_bias = ffn_gate_bias(expert);
                 const auto quantized = [&](const TensorData& matrix) {
                     return matrix.dtype == DType::Int4 || matrix.dtype == DType::MxFp4 || is_qnk_dtype(matrix.dtype)
-                           || matrix.dtype == DType::BFloat16 || matrix.dtype == DType::Float32;
+                           || matrix.dtype == DType::BFloat16 || matrix.dtype == DType::Float32
+                           || matrix.dtype == DType::Float8E4M3;
                 };
                 if (expert.use_gpu_cache
                     || ((quantized(gate_up) || quantized(down) || (up && quantized(*up)))
@@ -1065,8 +1068,8 @@ Result<void> ModelLoader::configure_resident()
             max_pair_sizes[device] = std::max(max_pair_sizes[device], layer_maximum);
         }
     };
-    inspect_graph(model.net);
-    inspect_graph(model.speculative.net);
+    inspect_graph(model.net, true);
+    inspect_graph(model.speculative.net, false);
     if (invalid_storage_size)
         return Error{ErrorCode::InvalidArgument, "resident quantized Expert GPU storage size is invalid or overflows"};
 
@@ -1198,7 +1201,19 @@ Result<void> ModelLoader::load(const std::filesystem::path& model_path)
     if (!ret)
         return ret.error();
 
-    ret = prepare_model_expert_banks(model, default_prefill_rows, opt.expert_gpu_cache_size);
+    if (opt.expert_host_layers != 0)
+    {
+        // Host-placed Experts are dispatched by Expert execution, not by a
+        // rescheduled graph node, so the full-resident Expert bank chain (which
+        // requires every ExpertGroup node to be device-resident) must stay off.
+        // Prepare only the shared graph resource domain and leave every device
+        // Expert on the streaming cache path.
+        ret = prepare_graph(model, default_prefill_rows);
+    }
+    else
+    {
+        ret = prepare_model_expert_banks(model, default_prefill_rows, opt.expert_gpu_cache_size);
+    }
     if (!ret)
         return ret.error();
 
@@ -1224,7 +1239,11 @@ Result<void> ModelLoader::load(const std::filesystem::path& model_path)
         if (!ret)
             return ret.error();
     }
+    // A fully host-placed model has no device Expert payload left to back with
+    // a cache; Expert dispatch handles those layers from host storage.
+    const bool all_experts_host_placed = opt.expert_host_layers != 0 && plan.expert_gpu_layers == 0;
     if (!model.expert_backend && (model.gpu_expert_banks.empty() || partial_banks)
+        && !all_experts_host_placed
         && std::any_of(model.net.layers.begin(), model.net.layers.end(), [](const Layer& node) {
                return node.kind == LayerKind::ExpertGroup && node.backend == ExecutionBackend::Vulkan;
            }))
@@ -1238,7 +1257,15 @@ Result<void> ModelLoader::load(const std::filesystem::path& model_path)
             return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires a Vulkan expert backend"};
     }
     if (model.gated_residual_chain && !model.expert_backend && model.gpu_expert_banks.empty())
-        return Error{ErrorCode::UnsupportedModel, "continuous gated residual Vulkan execution requires an executable GPU Expert cache within the remaining memory budget"};
+    {
+        // Hybrid execution can combine host Expert outputs on the GPU, so a
+        // checkpoint whose Expert encoding has no Vulkan kernel yet (for
+        // example blockwise FP8) still runs: Expert waves fall back to the CPU
+        // and the resident gated-residual chain uploads their results. Only
+        // GPU-only mode requires the Experts themselves to stay on the device.
+        if (model.opt.hybrid_mode != HybridMode::HybridExperts)
+            return Error{ErrorCode::UnsupportedModel, "continuous gated residual Vulkan execution requires an executable GPU Expert cache within the remaining memory budget"};
+    }
 
     finalize_auto_hybrid_mode(partial_banks);
 
@@ -1327,6 +1354,14 @@ void ModelLoader::finalize_auto_hybrid_mode(bool partial_banks) noexcept
         model.opt.hybrid_mode = HybridMode::CpuOnly;
         model.opt.vulkan_device_indices.clear();
         model.opt.vulkan_device_index = automatic_vulkan_device_index;
+        return;
+    }
+    if (model.opt.expert_host_layers != 0)
+    {
+        // Static host placement is a mixed-execution policy. An automatic
+        // upgrade to GPU-only would make every Expert device-resident again and
+        // silently drop the requested placement.
+        model.opt.hybrid_mode = HybridMode::HybridExperts;
         return;
     }
 

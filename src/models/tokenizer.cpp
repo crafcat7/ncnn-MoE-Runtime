@@ -1142,7 +1142,24 @@ bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size)
     {
         const std::filesystem::path path(model_directory);
         bool ok = false;
-        if (std::filesystem::is_regular_file(path))
+        bool gguf_source = std::filesystem::is_regular_file(path);
+        if (!gguf_source && std::filesystem::is_directory(path))
+        {
+            // A multi-shard GGUF package is addressed by its directory; the
+            // archive resolves the standard -00001-of-000NN filenames.
+            std::error_code iterate_error;
+            for (std::filesystem::directory_iterator entry(path, iterate_error), end;
+                 !iterate_error && entry != end; ++entry)
+            {
+                if (entry->is_regular_file(iterate_error)
+                    && entry->path().extension() == ".gguf")
+                {
+                    gguf_source = true;
+                    break;
+                }
+            }
+        }
+        if (gguf_source)
             ok = loaded.load_gguf_impl(model_directory, vocabulary_size);
         else if (std::filesystem::is_regular_file(path / "tokenizer.json"))
             ok = loaded.load_impl(model_directory, model_directory, vocabulary_size);
@@ -1220,8 +1237,9 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
     }
     else if ((*architecture == "qwen35" || *architecture == "qwen35moe"
               || *architecture == "qwen4exp" || *architecture == "qwen4moe")
-             && *pre == "qwen35")
+             && (*pre == "qwen35" || *pre == "qwen4"))
     {
+        const bool qwen4_pre = *pre == "qwen4";
         base_vocabulary = 248044;
         total_vocabulary = 248320;
         if (integer_value("tokenizer.ggml.eos_token_id") != 248046
@@ -1231,9 +1249,10 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
         const auto* chat = string_value("tokenizer.chat_template");
         if (!chat)
             return false;
-        if (*architecture == "qwen4moe"
-            && chat->find("Reasoning effort is set to ") != std::string::npos
-            && chat->find("<|im_start|>assistant\\n<think>") != std::string::npos)
+        if ((*architecture == "qwen4moe"
+             && chat->find("Reasoning effort is set to ") != std::string::npos
+             && chat->find("<|im_start|>assistant\\n<think>") != std::string::npos)
+            || (qwen4_pre && chat->find("reasoning_effort") != std::string::npos))
             new_family = Family::Qwen4;
         else if (*chat == std::string_view(qwen38_template, sizeof(qwen38_template) - 1))
             new_family = Family::Qwen38;
@@ -1242,7 +1261,7 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
             new_family = Family::Qwen38;
             new_merge_leading_system_messages = true;
         }
-        else if (*architecture != "qwen4exp" && *architecture != "qwen4moe")
+        else if (!qwen4_pre && *architecture != "qwen4exp" && *architecture != "qwen4moe")
         {
             if (*chat == std::string_view(qwen36_template, sizeof(qwen36_template) - 1)
                 || (*architecture == "qwen35" && is_qwen35_chat(*chat)))
@@ -1440,23 +1459,30 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
             return false;
         byte_ids[byte] = static_cast<int32_t>(found->second);
     }
-    merges.reserve(merge_list->size());
-    for (size_t rank = 0; rank < merge_list->size(); ++rank)
+    // A tiktoken vocabulary merges by piece rank, so its exported "merges"
+    // list is advisory rather than a BPE tree; validating it as pair merges
+    // would reject the file. The rank map built above is the encoder input.
+    const bool tiktoken_profile = *pre == "qwen4";
+    if (!tiktoken_profile)
     {
-        const auto* text = (*merge_list)[rank].string();
-        if (!text || rank >= std::numeric_limits<uint32_t>::max())
-            return false;
-        const size_t separator = text->find(' ');
-        if (separator == std::string::npos || separator == 0 || separator + 1 == text->size())
-            return false;
-        const auto left = vocab.find(text->substr(0, separator));
-        const auto right = vocab.find(text->substr(separator + 1));
-        const auto merged = vocab.find(text->substr(0, separator) + text->substr(separator + 1));
-        if (left == vocab.end() || right == vocab.end() || merged == vocab.end()
-            || left->second >= base_vocabulary || right->second >= base_vocabulary || merged->second >= base_vocabulary
-            || (deepseek && (left->second < 3 || right->second < 3 || merged->second < 3))
-            || !merges.emplace(merge_key(left->second, right->second), Merge{static_cast<uint32_t>(rank), merged->second}).second)
-            return false;
+        merges.reserve(merge_list->size());
+        for (size_t rank = 0; rank < merge_list->size(); ++rank)
+        {
+            const auto* text = (*merge_list)[rank].string();
+            if (!text || rank >= std::numeric_limits<uint32_t>::max())
+                return false;
+            const size_t separator = text->find(' ');
+            if (separator == std::string::npos || separator == 0 || separator + 1 == text->size())
+                return false;
+            const auto left = vocab.find(text->substr(0, separator));
+            const auto right = vocab.find(text->substr(separator + 1));
+            const auto merged = vocab.find(text->substr(0, separator) + text->substr(separator + 1));
+            if (left == vocab.end() || right == vocab.end() || merged == vocab.end()
+                || left->second >= base_vocabulary || right->second >= base_vocabulary || merged->second >= base_vocabulary
+                || (deepseek && (left->second < 3 || right->second < 3 || merged->second < 3))
+                || !merges.emplace(merge_key(left->second, right->second), Merge{static_cast<uint32_t>(rank), merged->second}).second)
+                return false;
+        }
     }
     if (gpt)
     {
@@ -1477,7 +1503,9 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
         stops = qwen ? std::vector<int32_t>{248046, 248044} : std::vector<int32_t>{1};
     family = new_family;
     ignore_merges = gpt || new_family == Family::Qwen4;
-    tiktoken_bpe = false;
+    // The qwen4 GGUF profile is a tiktoken vocabulary: rank order, not merge
+    // rank pairs, drives piece merging.
+    tiktoken_bpe = *pre == "qwen4";
     vision_prefix.clear();
     vision_suffix.clear();
     vision_start_id = 0;

@@ -120,10 +120,13 @@ void forward_embedding(const TensorData& embedding, std::span<const int32_t> inp
         for (uint32_t column = 0; column < embedding.shape[1]; ++column)
             output.row(0)[column] *= scale;
     const uint32_t columns = embedding.shape[1];
-    // Only the plain float/bf16 tables are guaranteed not to raise from a row
-    // decode; quantized tables keep the serial loop so a corrupt row reports a
+    // Only the plain float/bf16 tables and the native QnK block decoders are
+    // guaranteed not to raise from a row decode; the first row has already
+    // validated the layout, so the remaining QnK rows only index valid blocks.
+    // Other quantized tables keep the serial loop so a corrupt row reports a
     // normal error instead of terminating inside the parallel region.
-    const bool parallel_safe = embedding.dtype == DType::Float32 || embedding.dtype == DType::BFloat16;
+    const bool parallel_safe = embedding.dtype == DType::Float32 || embedding.dtype == DType::BFloat16
+                               || is_qnk_dtype(embedding.dtype);
     const int threads = (parallel_safe && rows > 1)
                             ? static_cast<int>(std::min<size_t>(rows, static_cast<size_t>(cpu_linear_num_threads())))
                             : 1;

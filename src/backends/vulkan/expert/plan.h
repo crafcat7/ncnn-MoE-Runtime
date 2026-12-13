@@ -16,6 +16,11 @@ struct ExpertBankPlan_vulkan
     ExpertLayout layout = ExpertLayout::InterleavedGateUpDown;
     ExpertActivation activation = ExpertActivation::Silu;
     float activation_limit = 0.0f;
+    // FP8 blockwise scale rows: each group of scale_row_size output rows shares
+    // one FP32 scale per 128 input columns. Zero for other formats.
+    uint32_t scale_row_size = 0;
+    // INT4 affine group width in input columns; scales/zeros are per output row.
+    uint32_t group_size = 0;
     uint32_t expert_count = 0;
     uint32_t input_columns = 0;
     uint32_t intermediate_columns = 0;

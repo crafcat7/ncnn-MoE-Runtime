@@ -831,7 +831,6 @@ void register_scalar_macro_ops(CpuMacroOps& ops) noexcept
     ops.layer_norm = native_layer_norm;
     ops.softmax = native_softmax;
     register_scalar_mxfp4_macro_ops(ops);
-    register_scalar_qnk_macro_ops(ops);
 }
 
 } // namespace moe

@@ -240,6 +240,17 @@ private:
         case DType::Q5_0:
         case DType::IQ4XS:
         case DType::NvFp4:
+        case DType::IQ2XXS:
+        case DType::IQ2XS:
+        case DType::IQ2S:
+        case DType::IQ3XXS:
+        case DType::IQ3S:
+        case DType::IQ1S:
+        case DType::IQ1M:
+        case DType::TQ1_0:
+        case DType::TQ2_0:
+        case DType::Q1_0:
+        case DType::Q2_0:
         case DType::Int4:
             return 0;
         }

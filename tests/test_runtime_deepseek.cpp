@@ -1265,7 +1265,7 @@ void test_deepseek_router_and_hyper_connection_kernels()
                                                 g_test_optimization_flags);
         check(static_cast<bool>(pair_linear));
         CompiledOperator pair_operator;
-        pair_operator.linear = pair_linear;
+        pair_operator.command_graph_linear = pair_linear;
         check(!forward_linear({&bfloat16_pair_first, &bfloat16_pair_second},
                               bfloat16_pair_input,
                               {&untouched_pair_output, &bfloat16_pair_second_output},

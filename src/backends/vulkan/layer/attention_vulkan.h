@@ -2,6 +2,7 @@
 #define NCNN_MOE_ATTENTION_VULKAN_H
 
 #include "kernels/activationbuffer.h"
+#include "backends/vulkan/linear/dense_projection.h"
 #include "graph/compiledoperator.h"
 
 #include "ncnn/moe/types.h"
@@ -194,14 +195,14 @@ public:
                                                                          const TensorData* key_norm_weight,
                                                                          const TensorData* sinks,
                                                                          // Q, K, V, output projection, and optional output gate.
-                                                                         const std::array<CompiledOperator, 5>& projections,
+                                                                         const std::array<DenseProjection, 5>& projections,
                                                                          const AttentionConfig_vulkan& config,
                                                                          std::shared_ptr<QnkLinear_vulkan> fused_native_qkv = {},
                                                                          const TensorData* norm_bias = nullptr,
                                                                          const TensorData* attn_post_norm = nullptr,
                                                                          // One-row decode may keep the block-quantized payload and
                                                                          // stream it instead of the BF16 expansion.
-                                                                         const std::array<CompiledOperator, 5>* projections_q8 = nullptr,
+                                                                         const std::array<DenseProjection, 5>* projections_q8 = nullptr,
                                                                          std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8 = {});
     // One upload, one submission, and one download per Attention block.
     [[nodiscard]] bool forward(uint64_t position_offset, LayerCache& cache, const ActivationBuffer& input, ActivationBuffer& output) const;
@@ -279,12 +280,12 @@ private:
                                                                        std::shared_ptr<Linear> output_projection,
                                                                        std::shared_ptr<Bfloat16Linear_vulkan> fused_qkv_gate,
                                                                        std::shared_ptr<Bfloat16Linear_vulkan> output_projection_bfloat16,
-                                                                       std::array<CompiledOperator, 5> native_projections,
+                                                                       std::array<DenseProjection, 5> native_projections,
                                                                        const AttentionConfig_vulkan& config,
                                                                        std::shared_ptr<QnkLinear_vulkan> fused_native_qkv = {},
                                                                        const TensorData* norm_bias = nullptr,
                                                                        const TensorData* attn_post_norm = nullptr,
-                                                                       const std::array<CompiledOperator, 5>* projections_q8 = nullptr,
+                                                                       const std::array<DenseProjection, 5>* projections_q8 = nullptr,
                                                                        std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8 = {});
     std::unique_ptr<Implementation> d;
 };

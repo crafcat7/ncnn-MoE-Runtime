@@ -949,6 +949,23 @@ static Result<uint64_t> packed_expert_pair_size(const MoeModelDescriptor& descri
     return checked_add(gate_up.value(), down.value(), "packed expert pair");
 }
 
+// Canonical Expert tensor names carry their main-layer index as
+// "layers.<n>.". Speculative/MTP payloads use the "mtp." prefix and always
+// stay on the device side, so they report an out-of-range index.
+static uint32_t expert_tensor_layer_index(std::string_view name) noexcept
+{
+    constexpr std::string_view prefix = "layers.";
+    if (!name.starts_with(prefix))
+        return std::numeric_limits<uint32_t>::max();
+    const std::string_view digits = name.substr(prefix.size());
+    uint32_t layer_index = 0;
+    const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), layer_index);
+    if (parsed.ec != std::errc{} || parsed.ptr == digits.data()
+        || parsed.ptr == digits.data() + digits.size() || *parsed.ptr != '.')
+        return std::numeric_limits<uint32_t>::max();
+    return layer_index;
+}
+
 static bool mapped_ple_embedding_shard(const std::string& name, const TensorData& tensor,
                                        const MoeModelDescriptor& descriptor) noexcept
 {
@@ -1110,6 +1127,7 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
                                         ModelMemoryPlan& plan, uint64_t& expert_fixed_size,
                                         uint64_t& max_cache_pair_size)
 {
+    const uint32_t expert_host_layers = plan.expert_host_layers;
     struct MappedExpertSize
     {
         uint64_t total = 0;
@@ -1174,6 +1192,22 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
             if (!total)
                 return total.error();
             expert_size.total = total.value();
+            // Host-placed Experts stay pageable mmap payload and never enter the
+            // GPU Expert cache working set that the device budget must cover.
+            if (expert_tensor_layer_index(name) < expert_host_layers)
+            {
+                auto host_total = checked_add(plan.estimated_host_expert_size, bytes, "host Expert weights");
+                if (!host_total)
+                    return host_total.error();
+                plan.estimated_host_expert_size = host_total.value();
+            }
+            else
+            {
+                auto gpu_total = checked_add(plan.estimated_gpu_expert_size, bytes, "GPU Expert weights");
+                if (!gpu_total)
+                    return gpu_total.error();
+                plan.estimated_gpu_expert_size = gpu_total.value();
+            }
             const bool deferred_bf16 = is_deferred_f32_bf16(tensor);
             const bool mapped_bfloat16 = name.ends_with(".weight")
                                          && tensor.dtype == DType::BFloat16 && tensor.mapped_data;
@@ -1294,6 +1328,23 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
     plan.requested_mode = opt.expert_memory_mode;
     plan.physical_memory_size = physical_memory_size;
     plan.available_memory_size = available_memory_size;
+    // Static host/GPU Expert placement. Only main layers below the threshold
+    // leave the device cache working set; speculative/MTP Experts stay on the
+    // device side because that graph has its own residency group identity.
+    plan.expert_host_layers = std::min<uint32_t>(opt.expert_host_layers,
+                                                 static_cast<uint32_t>(descriptor.layers.size()));
+    for (size_t layer_index = plan.expert_host_layers; layer_index < descriptor.layers.size(); ++layer_index)
+    {
+        if (descriptor.layers[layer_index].moe.expert_count != 0)
+            ++plan.expert_gpu_layers;
+    }
+    if (descriptor.speculative_layer_count != 0 && !descriptor.layers.empty()
+        && descriptor.layers.back().moe.expert_count != 0)
+    {
+        // The MTP draft block reuses the last layer geometry but is not a main
+        // layer, so expert_host_layers never moves its Experts off the device.
+        plan.expert_gpu_layers += descriptor.speculative_layer_count;
+    }
     if (opt.host_memory_budget != 0)
     {
         if (physical_memory_size != 0 && opt.host_memory_budget > physical_memory_size)
@@ -1326,7 +1377,7 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
     if (weights)
     {
         if (reserve_cpu_packed_weights)
-            return Error{ErrorCode::UnsupportedModel, "native imported weights require CpuPackedWeightMode::Disabled"};
+            return Error{ErrorCode::UnsupportedModel, "native imported weights require OptimizationCpuPackedWeights to be clear"};
         auto sizes = mapped_weight_sizes(*weights, descriptor, plan,
                                          expert_fixed_size,
                                          max_cache_pair_size);
@@ -1357,7 +1408,8 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
     });
     const MoeDescriptor& moe = first_moe->moe;
     const auto add_expert_layers = [&](const MoeDescriptor& layer_moe,
-                                       uint64_t layer_count) -> Result<void> {
+                                       uint64_t layer_count,
+                                       bool host_placement) -> Result<void> {
         auto pair_size = expert_pair_size(descriptor, layer_moe);
         if (!pair_size)
             return pair_size.error();
@@ -1391,6 +1443,12 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
         if (!total_expert_size)
             return total_expert_size.error();
         plan.estimated_expert_size = total_expert_size.value();
+        auto& placement_size = host_placement ? plan.estimated_host_expert_size
+                                              : plan.estimated_gpu_expert_size;
+        auto placed_expert_size = checked_add(placement_size, expert_size.value(), "placed expert weights");
+        if (!placed_expert_size)
+            return placed_expert_size.error();
+        placement_size = placed_expert_size.value();
 
         auto packed_expert_size = checked_multiply(packed_pair_size, pair_count.value(),
                                                    "packed expert weights");
@@ -1406,11 +1464,13 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
     };
     if (!weights)
     {
-        for (const LayerDescriptor& layer : descriptor.layers)
+        for (size_t layer_index = 0; layer_index < descriptor.layers.size(); ++layer_index)
         {
+            const LayerDescriptor& layer = descriptor.layers[layer_index];
             if (layer.moe.expert_count == 0)
                 continue;
-            auto status = add_expert_layers(layer.moe, 1);
+            const bool host_placement = layer_index < plan.expert_host_layers;
+            auto status = add_expert_layers(layer.moe, 1, host_placement);
             if (!status)
                 return status.error();
         }
@@ -1419,7 +1479,7 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
             // MTP and D-Spark bind speculative gate/up weights as one 2I x H matrix.
             MoeDescriptor speculative_moe = descriptor.layers.back().moe;
             speculative_moe.layout = ExpertLayout::PackedGateUpDown;
-            auto status = add_expert_layers(speculative_moe, descriptor.speculative_layer_count);
+            auto status = add_expert_layers(speculative_moe, descriptor.speculative_layer_count, false);
             if (!status)
                 return status.error();
         }
@@ -1579,8 +1639,17 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
     if (eager_capacity < plan.minimum_active_expert_size)
     {
         if (plan.estimated_dense_size >= plan.host_memory_budget)
-            return Error{ErrorCode::InvalidArgument, "host memory budget cannot hold the resident dense weights"};
-        return Error{ErrorCode::InvalidArgument, "host memory budget cannot hold one layer's active Expert set"};
+        {
+            return Error{ErrorCode::InvalidArgument,
+                         "host memory budget cannot hold the resident dense weights (dense "
+                             + std::to_string(plan.estimated_dense_size) + " bytes, budget "
+                             + std::to_string(plan.host_memory_budget) + " bytes)"};
+        }
+        return Error{ErrorCode::InvalidArgument,
+                     "host memory budget cannot hold one layer's active Expert set (dense "
+                         + std::to_string(plan.estimated_dense_size) + " bytes, budget "
+                         + std::to_string(plan.host_memory_budget) + " bytes, active Experts "
+                         + std::to_string(plan.minimum_active_expert_size) + " bytes)"};
     }
 
     const uint64_t automatic_target = physical_memory_size == 0 ? 2 * gibibyte : eager_capacity;

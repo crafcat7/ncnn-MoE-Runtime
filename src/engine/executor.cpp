@@ -20,6 +20,7 @@
 #include "backends/vulkan/net/latent_layer.h"
 #include "backends/vulkan/layer/moecombine_vulkan.h"
 #include "backends/vulkan/expert/ffn_region.h"
+#include "backends/vulkan/expert/host_offload.h"
 #include "backends/vulkan/net/layer_head.h"
 #include "backends/vulkan/net/residual_layer.h"
 #include "backends/vulkan/net/segment.h"
@@ -1145,12 +1146,16 @@ Result<void> forward_model(const CompiledModel& model,
             const auto& fused = model.operators.at_weight(layer.attention.output_weight).gated_residual_layer;
             auto options = route_opt(model, moe, input_ids, state.expert_scratch.explicit_expert_ids);
             const bool hybrid_experts = model.opt.hybrid_mode == HybridMode::HybridExperts;
+            const bool host_layer = is_host_expert_layer(model, moe, layer.layer_id);
+            const bool skip_download = hybrid_experts && host_layer
+                                       && host_expert_gpu_offload_eligible(model, moe, input_ids.size(), layer.layer_id);
+            const bool download_normalized = hybrid_experts && !skip_download;
             std::string device_error;
             if (!fused->forward(hidden, input_ids, position_offset, state.layers[layer.layer_id], options,
                                 layer_state.dispatch_plan, state.gated_residual_layer, device_error,
-                                mrope_positions, hybrid_experts))
+                                mrope_positions, download_normalized))
                 return Error{ErrorCode::InternalError, "continuous gated residual Vulkan layer " + std::to_string(layer.layer_id) + " execution failed: " + device_error};
-            if (hybrid_experts && state.gated_residual_layer.host_input().rows() == input_ids.size())
+            if (download_normalized && state.gated_residual_layer.host_input().rows() == input_ids.size())
             {
                 const ActivationBuffer& downloaded = state.gated_residual_layer.host_input();
                 layer_state.normalized.reset(downloaded.rows(), downloaded.columns(), false);
@@ -1158,7 +1163,7 @@ Result<void> forward_model(const CompiledModel& model,
             }
             else
             {
-                layer_state.normalized.reset(input_ids.size(), model.descriptor.hidden_size, false);
+                layer_state.normalized.clear();
             }
             layer_state.normalized_device = state.gated_residual_layer.device_input();
             layer_state.shared_expert_device_output = state.gated_residual_layer.device_shared();
@@ -1481,9 +1486,16 @@ Result<void> forward_model(const CompiledModel& model,
         }
         // Both host-normalized and resident inputs are independent of
         // routed weight supply; capability, rather than MLA, selects GPU work.
+        // A host-placed layer whose Shared Expert is a separate device node runs
+        // it on the host-overlap lane concurrently with the routed CPU wave
+        // (forward_moe joins the lane before Combine). Continuous gated-residual
+        // chains already record the Shared Expert inside this layer's device
+        // command, so shared_expert_device_output is set and the lane stays off.
+        const bool host_layer = is_host_expert_layer(model, moe, layer.layer_id);
         const bool overlap = !layer_state.gpu_segment && !layer_state.shared_expert_device_output
                              && moe.has_shared_expert
-                             && node->backend == ExecutionBackend::Vulkan
+                             && (node->backend == ExecutionBackend::Vulkan
+                                 || (host_layer && uses_vulkan(model.opt.hybrid_mode)))
                              && has_flag(model.opt.optimization_flags, OptimizationVulkanSharedExpertOverlap)
                              && support_vulkan_shared_experts(model.operators, moe);
         SharedOverlap shared{&model, &moe, &layer_state, router_fused, ExecutionBackend::Vulkan};
@@ -1531,6 +1543,26 @@ Result<void> forward_model(const CompiledModel& model,
             return Error{ErrorCode::InternalError, "Combine executed before Shared Expert group"};
         if (gpu_chain)
         {
+            if (layer_state.combined_device && !layer_state.combined_device->empty())
+            {
+                const size_t rows = input_ids.size();
+                auto& id_routes = state.expert_scratch.identity_routes;
+                id_routes.resize(rows);
+                for (size_t r = 0; r < rows; ++r)
+                    id_routes[r] = {static_cast<uint32_t>(r), 0u, 1.0f};
+                const MoeCombineInput_vulkan combined_input = {nullptr, layer_state.combined_device, id_routes};
+                if ((moe.has_shared_expert && !layer_state.shared_expert_device_output)
+                    || !GatedResidualLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan>(&combined_input, 1),
+                                                                 rows, model.descriptor.hidden_size,
+                                                                 layer_state.shared_expert_device_output,
+                                                                 state.gated_residual_layer))
+                {
+                    return Error{ErrorCode::InternalError, "continuous gated residual Vulkan Expert combine failed"};
+                }
+                router_fused = false;
+                layer_state.reset();
+                return {};
+            }
             auto& inputs = state.expert_scratch.combine_inputs;
             if (!collect_combine_inputs(layer_state, inputs))
                 return Error{ErrorCode::InternalError, "continuous gated residual Vulkan Expert output is not resident"};
@@ -2499,8 +2531,14 @@ Result<void> forward_decode_batch(const CompiledModel& model,
     };
     const auto fwd_staged_experts = [&](const Layer* node, const CompiledLayerPlan& layer, const MoeBlockPlan& moe) -> Result<void> {
         LayerState& combined = workspace.staged_state;
-        auto resident = open_region(model, combined, node->backend);
-        if (!resident) return resident.error();
+        // Host-placed layers compute from host payloads, so they never open a
+        // resident device FFN region or continue a device Expert chain.
+        const bool host_layer = is_host_expert_layer(model, moe, layer.layer_id);
+        if (!host_layer)
+        {
+            auto resident = open_region(model, combined, node->backend);
+            if (!resident) return resident.error();
+        }
         if (combined.gpu_segment && combined.region)
         {
             if (pending_continuation)
@@ -2546,7 +2584,8 @@ Result<void> forward_decode_batch(const CompiledModel& model,
             }
         }
         const bool overlap = !combined.gpu_segment && moe.has_shared_expert
-                             && node->backend == ExecutionBackend::Vulkan
+                             && (node->backend == ExecutionBackend::Vulkan
+                                 || (host_layer && uses_vulkan(model.opt.hybrid_mode)))
                              && has_flag(model.opt.optimization_flags, OptimizationVulkanSharedExpertOverlap)
                              && support_vulkan_shared_experts(model.operators, moe);
         SharedOverlap shared{&model, &moe, &combined, router_fused, ExecutionBackend::Vulkan};
@@ -2580,8 +2619,8 @@ Result<void> forward_decode_batch(const CompiledModel& model,
                     || !has_flag(model.opt.flags, OptionRankAdaptivePrefetch))
                     continue;
                 SessionStatistics& route_statistics = *entries[route.token_index].statistics;
-                ++route_statistics.expert_route_rank_demands[route.rank];
-                route_statistics.expert_route_rank_demand_queue_time_microseconds[route.rank] += active.cache_wait_us;
+                ++route_statistics.routing.expert_route_rank_demands[route.rank];
+                route_statistics.routing.expert_route_rank_demand_queue_time_microseconds[route.rank] += active.cache_wait_us;
             }
         }
 
@@ -2590,7 +2629,7 @@ Result<void> forward_decode_batch(const CompiledModel& model,
             const ExpertState& active = combined.active_experts()[index];
             const bool published = index < batch_scratch.backend_status.size()
                                    && batch_scratch.backend_status[index] == ExpertStatus::Executed;
-            if (!published && node->backend == ExecutionBackend::Vulkan
+            if (!published && !host_layer && node->backend == ExecutionBackend::Vulkan
                 && uses_vulkan(model.opt.hybrid_mode))
             {
                 return Error{ErrorCode::InternalError, "Vulkan Expert route was not published (layer "
@@ -2608,7 +2647,7 @@ Result<void> forward_decode_batch(const CompiledModel& model,
                 {
                     touched[route.token_index] = 1;
                     ++statistics.expert_batches;
-                    if (!published)
+                    if (!host_layer && !published)
                     {
                         ++statistics.expert_cpu_batches;
                         statistics.expert_cpu_fallbacks += node->backend == ExecutionBackend::Vulkan ? 1 : 0;
@@ -2616,7 +2655,7 @@ Result<void> forward_decode_batch(const CompiledModel& model,
                 }
                 if (published)
                     ++statistics.expert_gpu_routes;
-                else
+                else if (!host_layer)
                     ++statistics.expert_cpu_routes;
             }
         }
@@ -2932,8 +2971,8 @@ static void adapt_prefetch(LayerCache& cache,
     if (cache.router_prefetch_width > 1)
     {
         const uint32_t marginal_rank = cache.router_prefetch_width - 1;
-        const uint64_t predictions = statistics.expert_route_rank_predictions[marginal_rank];
-        const uint64_t matches = statistics.expert_route_rank_matches[marginal_rank];
+        const uint64_t predictions = statistics.routing.expert_route_rank_predictions[marginal_rank];
+        const uint64_t matches = statistics.routing.expert_route_rank_matches[marginal_rank];
         if (predictions >= 8 && matches * 3 < predictions)
         {
             --cache.router_prefetch_width;
@@ -2946,11 +2985,11 @@ static void adapt_prefetch(LayerCache& cache,
     if (cache.router_prefetch_width < cache.router_target_top_k)
     {
         const uint32_t widest_prefetched_rank = cache.router_prefetch_width - 1;
-        const uint64_t predictions = statistics.expert_route_rank_predictions[widest_prefetched_rank];
-        const uint64_t matches = statistics.expert_route_rank_matches[widest_prefetched_rank];
+        const uint64_t predictions = statistics.routing.expert_route_rank_predictions[widest_prefetched_rank];
+        const uint64_t matches = statistics.routing.expert_route_rank_matches[widest_prefetched_rank];
         const uint32_t next_rank = cache.router_prefetch_width;
-        const uint64_t demands = statistics.expert_route_rank_demands[next_rank];
-        const uint64_t queued_microseconds = statistics.expert_route_rank_demand_queue_time_microseconds[next_rank];
+        const uint64_t demands = statistics.routing.expert_route_rank_demands[next_rank];
+        const uint64_t queued_microseconds = statistics.routing.expert_route_rank_demand_queue_time_microseconds[next_rank];
         if (predictions >= 8
             && matches * 2 >= predictions
             && demands >= 8
@@ -3002,7 +3041,7 @@ static void resolve_routes(const CompiledModel& model,
         if (std::find(actual_experts.begin(), actual_experts.end(), predicted)
             != actual_experts.end())
         {
-            ++statistics.expert_route_rank_matches[rank];
+            ++statistics.routing.expert_route_rank_matches[rank];
         }
     }
 
@@ -3163,7 +3202,7 @@ static Result<void> apply_predict(uint32_t target_layer_id,
     {
         if (outcome.predicted_expert_ids[rank] == invalid_expert)
             continue;
-        ++statistics.expert_route_rank_predictions[rank];
+        ++statistics.routing.expert_route_rank_predictions[rank];
     }
     state.layers[target_layer_id].predicted_expert_ids = std::move(outcome.predicted_expert_ids);
     return {};
@@ -3176,7 +3215,11 @@ static void admit_predict(const CompiledModel& model,
 {
     if (!model.expert_cache
         || !model.expert_backend
-        || layer.layer_id >= state.layers.size())
+        || layer.layer_id >= state.layers.size()
+        // Host-placed layers compute from host payloads; admitting their
+        // predicted Experts to the device cache would upload every route the
+        // placement just removed from the device working set.
+        || is_host_expert_layer(model, layer.moe, layer.layer_id))
     {
         return;
     }

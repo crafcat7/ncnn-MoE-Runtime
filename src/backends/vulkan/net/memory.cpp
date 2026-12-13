@@ -297,6 +297,23 @@ bool bf16_projection_supported(const CompiledModel& compiled,
     return bytes <= context->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange;
 }
 
+// INT8 dense matrices execute as an owned BF16 device expansion, so their
+// single-binding payload needs the same 32-wide subgroup and storage-buffer
+// range limits as native BF16 weights.
+[[nodiscard]] static bool int8_projection_supported(const CompiledModel& compiled,
+                                                    const TensorData& matrix,
+                                                    uint64_t alignment,
+                                                    uint32_t device_index)
+{
+    if (Bfloat16Linear_vulkan::int8_storage_bytes(matrix, alignment) == 0)
+        return false;
+    auto context = VulkanContext::acquire(device_index, compiled.vulkan_runtime, compiled.opt.optimization_flags);
+    if (!context || context->device()->info.subgroup_size() != 32)
+        return false;
+    const uint64_t bytes = (matrix.element_count() + 1) / 2 * sizeof(uint32_t);
+    return bytes <= context->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange;
+}
+
 uint64_t bf16_fused_storage_size(const CompiledModel& compiled,
                                  std::initializer_list<TensorHandle> handles,
                                  uint64_t alignment,
@@ -345,10 +362,7 @@ uint64_t constant_storage(const CompiledModel& model, std::initializer_list<Tens
 
 bool uses_vulkan_dense_operator(const CompiledOperator& executable) noexcept
 {
-    return executable.bfloat16
-           || executable.qnk
-           || executable.float8
-           || static_cast<bool>(executable.linear);
+    return executable.has_dense();
 }
 
 bool attention_vulkan_supported(const CompiledOperatorTable& operators,
@@ -426,25 +440,53 @@ bool attn_bf16_fusion(const CompiledModel& compiled,
         return false;
     uint64_t rows = 0;
     uint32_t columns = 0;
+    // INT8 dense projections execute through BF16-expanded device copies, so
+    // they share the fused recording contract with native BF16 weights.
+    bool int8_projection = false;
+    bool has_projection = false;
     for (TensorHandle handle : {attention.query_weight, attention.key_weight, attention.value_weight,
                                 output_gate ? attention.output_gate_weight : invalid_tensor_handle})
     {
         if (handle == invalid_tensor_handle)
             continue;
         const TensorData& matrix = compiled.weights.at(handle);
-        if (matrix.dtype != DType::BFloat16 || matrix.shape.size() != 2
+        if (matrix.shape.size() != 2
+            || (matrix.dtype != DType::BFloat16 && matrix.dtype != DType::Int8)
             || (columns != 0 && columns != matrix.shape[1]))
             return false;
+        if (has_projection && int8_projection != (matrix.dtype == DType::Int8))
+            return false;
+        int8_projection = matrix.dtype == DType::Int8;
+        has_projection = true;
         columns = matrix.shape[1];
         rows += matrix.shape[0];
     }
-    if (rows == 0 || rows > std::numeric_limits<uint32_t>::max())
+    if (rows == 0 || rows > std::numeric_limits<uint32_t>::max() || columns == 0)
         return false;
+    const TensorData& output_weight = compiled.weights.at(attention.output_weight);
+    if (output_weight.shape.size() != 2 || output_weight.shape[1] != columns)
+        return false;
+
+    if (int8_projection)
+    {
+        auto context = VulkanContext::acquire(device_index, compiled.vulkan_runtime, compiled.opt.optimization_flags);
+        if (!context || context->device()->info.subgroup_size() != 32)
+            return false;
+        // The real device copy is allocated at the buffer-offset alignment, not
+        // at the coarse alignment callers use for capability probes.
+        const uint64_t device_alignment = std::max<uint64_t>(4, context->device()->info.buffer_offset_alignment());
+        if (!int8_projection_supported(compiled, output_weight, device_alignment, device_index))
+            return false;
+        const uint64_t fused_bytes = static_cast<uint64_t>(rows) * columns / 2 * sizeof(uint32_t);
+        return Bfloat16Linear_vulkan::shape_storage_bytes(static_cast<uint32_t>(rows), columns, device_alignment) != 0
+               && fused_bytes <= context->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange;
+    }
+
     TensorData fused;
     fused.dtype = DType::BFloat16;
     fused.shape = {static_cast<uint32_t>(rows), columns};
     return bf16_projection_supported(compiled, fused, alignment, device_index)
-           && bf16_projection_supported(compiled, compiled.weights.at(attention.output_weight), alignment, device_index);
+           && bf16_projection_supported(compiled, output_weight, alignment, device_index);
 }
 
 bool attn_needs_native(const CompiledModel& compiled,
@@ -466,7 +508,9 @@ bool attn_needs_native(const CompiledModel& compiled,
         attention.output_gate_weight,
     };
     bool has_native_quantized_projection = false;
-    bool all_bfloat16 = true;
+    bool all_compact = true;
+    DType compact_dtype = DType::Float32;
+    bool has_compact_projection = false;
     for (TensorHandle handle : projection_handles)
     {
         if (handle == invalid_tensor_handle)
@@ -477,7 +521,16 @@ bool attn_needs_native(const CompiledModel& compiled,
                                           || dtype == DType::Float8E4M3
                                           || dtype == DType::MxFp4
                                           || is_qnk_dtype(dtype);
-        all_bfloat16 = all_bfloat16 && dtype == DType::BFloat16;
+        if (dtype != DType::BFloat16 && dtype != DType::Int8)
+        {
+            all_compact = false;
+            continue;
+        }
+        // The fused compact path records one operator family, so mixed BF16 and
+        // INT8 projections are not a candidate.
+        all_compact = all_compact && (!has_compact_projection || compact_dtype == dtype);
+        compact_dtype = dtype;
+        has_compact_projection = true;
     }
 
     const bool has_query_key_norm = has_flag(attention.flags, AttentionBlockQueryKeyNorm);
@@ -485,7 +538,9 @@ bool attn_needs_native(const CompiledModel& compiled,
     // Preserve the established fused BF16 implementation for the paired
     // QK-norm/output-gate form; the native QnK operator covers independent
     // flags and partial RoPE for quantized, BF16, and FP32 projections.
-    const bool legacy_bfloat16_qk_gate = has_query_key_norm && has_output_gate && all_bfloat16
+    // INT8 projections join the fused compact implementation through their
+    // BF16-expanded device copies.
+    const bool legacy_bfloat16_qk_gate = has_query_key_norm && has_output_gate && all_compact
                                          && attn_bf16_fusion(compiled, attention, 4, device_index);
     const bool generalized_semantics = ((has_query_key_norm || has_output_gate)
                                         && !legacy_bfloat16_qk_gate)
@@ -572,6 +627,16 @@ uint64_t dense_weight_size(const CompiledModel& compiled,
                            uint32_t device_index,
                            bool has_bias) noexcept
 {
+    if (matrix.dtype == DType::Int8)
+    {
+        // The device copy is an owned BF16 expansion of the host INT8 payload.
+        // Report 0 when the single expanded binding cannot be created, so the
+        // planner keeps the layer on the CPU instead of admitting an impossible
+        // device product.
+        if (!int8_projection_supported(compiled, matrix, alignment, device_index))
+            return 0;
+        return Bfloat16Linear_vulkan::int8_storage_bytes(matrix, alignment);
+    }
     if (matrix.dtype == DType::Int4 || matrix.dtype == DType::MxFp4 || is_qnk_dtype(matrix.dtype))
     {
         if (is_qnk_dtype(matrix.dtype) && !has_flag(compiled.opt.optimization_flags, OptimizationVulkanQnK))
@@ -826,6 +891,13 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
         const uint64_t router = saturating_add_u64(saturating_multiply_u64(layer.moe.experts.size(), 3),
                                                    saturating_add_u64(saturating_multiply_u64(layer.moe.top_k, 3), 1));
         elements = saturating_add_u64(elements, saturating_add_u64(expert_intermediate, router));
+        // Every FP8 projection retains one quantized activation copy sized to
+        // its input columns until the recording completes.
+        const auto add_float8_scratch = [&](TensorHandle weight) {
+            if (weight == invalid_tensor_handle || compiled.weights.at(weight).dtype != DType::Float8E4M3)
+                return;
+            elements = saturating_add_u64(elements, proj_columns(compiled, weight));
+        };
         if (attention.kind == AttentionKind::GatedDeltaNet || attention.kind == AttentionKind::Mamba2)
         {
             const uint64_t key = saturating_multiply_u64(attention.kv_head_count, attention.head_dimension);
@@ -836,6 +908,12 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
                                                              saturating_add_u64(saturating_multiply_u64(value, 2),
                                                                                 saturating_add_u64(gate,
                                                                                                    saturating_add_u64(saturating_multiply_u64(attention.head_count, 2), hidden)))));
+            // FP8 DeltaNet projections keep one quantized activation copy per
+            // recording; each is sized to that projection's input columns.
+            for (TensorHandle weight : {attention.delta_qkv_weight, attention.delta_z_weight,
+                                        attention.delta_beta_weight, attention.delta_alpha_weight,
+                                        attention.output_weight})
+                add_float8_scratch(weight);
             // Both recurrent mixers keep [value | 2 * key] convolution rows.
             const uint64_t convolution = saturating_multiply_u64(mamba2_plan_size(attention).conv, attention.convolution_kernel_size);
             const uint64_t recurrent = saturating_multiply_u64(saturating_multiply_u64(attention.head_count, attention.head_dimension),
@@ -880,6 +958,10 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
             // alive together through the fence. Reserve two default chunks,
             // rather than the model's maximum context length.
             persistent_states = saturating_add_u64(persistent_states, saturating_multiply_u64(state, 2));
+            for (TensorHandle weight : {attention.query_weight, attention.key_weight, attention.value_weight,
+                                        attention.qsa_query_key_weight, attention.output_gate_weight,
+                                        attention.output_weight})
+                add_float8_scratch(weight);
         }
         if (layer.ple.enabled())
         {
@@ -888,6 +970,10 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
             elements = saturating_add_u64(elements,
                                           saturating_add_u64(saturating_multiply_u64(expanded, 6),
                                                              saturating_add_u64(saturating_multiply_u64(layer.ple.embedding_dimension, 2), hidden)));
+            // FP8 PLE key/value projections each retain one quantized activation
+            // copy of the decoded embedding rows.
+            add_float8_scratch(layer.ple.key_weight);
+            add_float8_scratch(layer.ple.value_weight);
             const uint64_t history = saturating_multiply_u64(layer.ple.convolution_kernel_size - 1, layer.ple.ngram_size);
             persistent_states = saturating_add_u64(persistent_states,
                                                    saturating_multiply_u64(saturating_multiply_u64(history, expanded), sizeof(float)));
@@ -909,7 +995,15 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
         const uint64_t head = saturating_add_u64(descriptor.vocabulary_size,
                                                  saturating_add_u64(saturating_multiply_u64(expanded, 2),
                                                                     saturating_add_u64(saturating_multiply_u64(rank, 2), saturating_multiply_u64(hidden, 2))));
-        workspace = saturating_add_u64(workspace, saturating_multiply_u64(head, sizeof(float)));
+        // A blockwise FP8 vocabulary matrix additionally retains one quantized
+        // activation row for the head projection.
+        const TensorData& lm_head_matrix = compiled.weights.at(compiled.lm_head_weight);
+        const uint64_t head_float8_scratch = lm_head_matrix.dtype == DType::Float8E4M3
+                                                 ? proj_columns(compiled, compiled.lm_head_weight)
+                                                 : 0;
+        workspace = saturating_add_u64(workspace,
+                                       saturating_multiply_u64(saturating_add_u64(head, head_float8_scratch),
+                                                               sizeof(float)));
     }
     return {0, persistent_states, saturating_add_u64(peak_initial_state, workspace)};
 }
@@ -1297,15 +1391,37 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
         const bool router_gate = layer.moe.shared_expert_gate_weight != invalid_tensor_handle;
         if (up_down)
         {
-            const bool supported = ffn.activation == ExpertActivation::Relu2
-                                   && up_weight.dtype == DType::BFloat16 && down_weight.dtype == DType::BFloat16
-                                   && up_weight.shape.size() == 2 && up_weight.shape[0] % 4 == 0
-                                   && (!router_gate || model.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::BFloat16)
-                                   && bf16_fused_storage_size(model,
-                                                              {up, layer.moe.shared_expert_gate_weight},
-                                                              alignment, device)
-                                          != 0;
-            if (!supported)
+            const bool bfloat16_supported = ffn.activation == ExpertActivation::Relu2
+                                            && up_weight.dtype == DType::BFloat16 && down_weight.dtype == DType::BFloat16
+                                            && up_weight.shape.size() == 2 && up_weight.shape[0] % 4 == 0
+                                            && (!router_gate || model.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::BFloat16)
+                                            && bf16_fused_storage_size(model,
+                                                                       {up, layer.moe.shared_expert_gate_weight},
+                                                                       alignment, device)
+                                                   != 0;
+            const bool int8_supported = ffn.activation == ExpertActivation::Relu2
+                                        && up_weight.dtype == DType::Int8 && down_weight.dtype == DType::Int8
+                                        && up_weight.shape.size() == 2 && up_weight.shape[0] % 4 == 0
+                                        && down_weight.shape.size() == 2
+                                        && down_weight.shape[1] == up_weight.shape[0]
+                                        && Bfloat16Linear_vulkan::int8_storage_bytes(up_weight, alignment) != 0
+                                        && Bfloat16Linear_vulkan::int8_storage_bytes(down_weight, alignment) != 0
+                                        && (!router_gate
+                                            || (model.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::Int8
+                                                && Bfloat16Linear_vulkan::int8_storage_bytes(model.weights.at(layer.moe.shared_expert_gate_weight), alignment) != 0));
+            // Native Qn_K ungated shared Experts run the routed-Expert macro
+            // chain; the router gate is a dense Qn_K/dense projection.
+            const bool qnk_supported = ffn.activation == ExpertActivation::Relu2
+                                       && is_qnk_dtype(up_weight.dtype)
+                                       && down_weight.dtype == up_weight.dtype
+                                       && has_flag(model.opt.optimization_flags, OptimizationVulkanQnK)
+                                       && up_weight.shape.size() == 2 && down_weight.shape.size() == 2
+                                       && down_weight.shape[1] == up_weight.shape[0]
+                                       && QnkLinear_vulkan::storage_bytes(up_weight, alignment) != 0
+                                       && QnkLinear_vulkan::storage_bytes(down_weight, alignment) != 0
+                                       && (!router_gate
+                                           || QnkLinear_vulkan::storage_bytes(model.weights.at(layer.moe.shared_expert_gate_weight), alignment) != 0);
+            if (!bfloat16_supported && !int8_supported && !qnk_supported)
                 return {};
         }
         else
@@ -1326,10 +1442,25 @@ GpuResourceRequest ffn_resource_request(const CompiledModel& model, const Compil
                                         && bf16_fused_storage_size(model,
                                                                    {gate, up, layer.moe.shared_expert_gate_weight}, alignment, device)
                                                != 0;
+            const bool int8_chain = gate_weight.dtype == DType::Int8 && up_weight.dtype == DType::Int8
+                                    && down_weight.dtype == DType::Int8
+                                    && (ffn.activation == ExpertActivation::Silu
+                                        || ffn.activation == ExpertActivation::DeepSeekSwiGlu
+                                        || ffn.activation == ExpertActivation::GeluTanh)
+                                    && gate_weight.shape.size() == 2 && gate_weight.shape == up_weight.shape
+                                    && down_weight.shape.size() == 2
+                                    && down_weight.shape[1] == up_weight.shape[0]
+                                    && up_weight.shape[0] % 4 == 0
+                                    && Bfloat16Linear_vulkan::int8_storage_bytes(gate_weight, alignment) != 0
+                                    && Bfloat16Linear_vulkan::int8_storage_bytes(up_weight, alignment) != 0
+                                    && Bfloat16Linear_vulkan::int8_storage_bytes(down_weight, alignment) != 0
+                                    && (!router_gate
+                                        || (model.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::Int8
+                                            && Bfloat16Linear_vulkan::int8_storage_bytes(model.weights.at(layer.moe.shared_expert_gate_weight), alignment) != 0));
             // Shared Expert kernels support a narrower activation/router contract
             // than their individual projections (notably FP8 DeepSeek SwiGLU).
             // An unsupported chain is a CPU placement decision before allocation.
-            if (!projection_chain && !float8_chain && !bfloat16_chain)
+            if (!projection_chain && !float8_chain && !bfloat16_chain && !int8_chain)
                 return {};
         }
     }
@@ -1425,6 +1556,16 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
             elements = GatedDeltaNet_vulkan::scratch_elements(attention.head_count, attention.kv_head_count,
                                                               attention.head_dimension, attention.value_head_dimension,
                                                               attention.delta_gate_channels, rows);
+            // FP8 DeltaNet projections own one quantized activation copy per
+            // recording, both for the fused input slices and the output.
+            for (TensorHandle weight : {attention.delta_qkv_weight, attention.delta_z_weight,
+                                        attention.delta_beta_weight, attention.delta_alpha_weight,
+                                        attention.output_weight})
+            {
+                auto ret = add_projection(weight);
+                if (!ret)
+                    return ret.error();
+            }
         }
         else if (attention.kind == AttentionKind::Mamba2)
         {
@@ -1467,6 +1608,16 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
         else if (attention.kind == AttentionKind::Standard)
         {
             elements = QsaAttention_vulkan::scratch_elements(attention, model.descriptor.hidden_size, rows, context_tokens);
+            // FP8 QSA projections own one quantized activation copy per
+            // recording; each is sized to that projection's input columns.
+            for (TensorHandle weight : {attention.query_weight, attention.key_weight, attention.value_weight,
+                                        attention.qsa_query_key_weight, attention.output_gate_weight,
+                                        attention.output_weight})
+            {
+                auto ret = add_projection(weight);
+                if (!ret)
+                    return ret.error();
+            }
         }
         else if (attention.kind == AttentionKind::MultiHeadLatent)
         {
@@ -1539,6 +1690,13 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
         const uint32_t width = static_cast<uint32_t>(intermediate);
         const bool router_gate = shared && layer.moe.shared_expert_gate_weight != invalid_tensor_handle;
         const bool fp8_chain = !routed && (model.operators.at(expert.vulkan_operator).float8 || (shared && !router_gate && expert.activation == ExpertActivation::DeepSeekSwiGlu && model.operators.at_weight(expert.gate_weight).float8 && model.operators.at_weight(expert.up_weight).float8 && model.operators.at_weight(expert.down_weight).float8));
+        // Mixed shared Expert chains compose per-projection operators through a
+        // separate SwiGLU pass: gate, up, activated, down and optional router.
+        const bool mixed_shared_chain = shared && !routed && !qnk && !fp8_chain && !fused_bfloat16
+                                        && expert.activation == ExpertActivation::DeepSeekSwiGlu
+                                        && (static_cast<bool>(model.operators.at_weight(expert.gate_weight).float8)
+                                            || static_cast<bool>(model.operators.at_weight(expert.up_weight).float8)
+                                            || static_cast<bool>(model.operators.at_weight(expert.down_weight).float8));
         std::vector<uint64_t> scratch;
         if (qnk)
             scratch = QnkExpert_vulkan::scratch_elements(width, model.descriptor.hidden_size,
@@ -1549,6 +1707,10 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
             scratch = Bfloat16Linear_vulkan::swiglu_scratch_elements(width, router_gate, count);
         else if (fused_bfloat16)
             scratch = Bfloat16Expert_vulkan::scratch_elements(width * 2, count);
+        else if (mixed_shared_chain)
+            scratch = {saturating_multiply_u64(width, count), saturating_multiply_u64(width, count),
+                       saturating_multiply_u64(width, count), saturating_multiply_u64(width, count),
+                       saturating_multiply_u64(model.descriptor.hidden_size, count)};
         else
             // Separate projection outputs connect the unfused FFN operators.
             scratch = {saturating_multiply_u64(width, count), saturating_multiply_u64(width, count)};

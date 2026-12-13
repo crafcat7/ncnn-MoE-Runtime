@@ -693,17 +693,10 @@ Result<void> append_attention_context(const WeightStore& weights,
     const CompiledOperator& fused_qkv_gate_operator = operators.at(plan.fused_qkv_gate_bfloat16_operator);
     const CompiledOperator& fused_qkv_operator = operators.at(plan.fused_qkv_operator);
     if (backend == ExecutionBackend::Vulkan
-        && ((fused_qkv_gate_operator.bfloat16
-             && fused_qkv_gate_operator.bfloat16->forward(*normalized,
-                                                          fused_qkv))
-            || (fused_qkv_operator.qnk
-                && fused_qkv_operator.qnk->forward(*normalized, fused_qkv))
-            || (fused_qkv_operator.bfloat16
-                && fused_qkv_operator.bfloat16->forward(*normalized,
-                                                        fused_qkv))
-            || (fused_qkv_operator.linear
-                && fused_qkv_operator.linear->forward(*normalized,
-                                                      fused_qkv))))
+        && ((fused_qkv_gate_operator.dense
+             && fused_qkv_gate_operator.dense->forward(*normalized, fused_qkv))
+            || (fused_qkv_operator.dense
+                && fused_qkv_operator.dense->forward(*normalized, fused_qkv))))
     {
         const uint32_t query_columns = plan.head_count * plan.head_dimension;
         const uint32_t key_value_columns = plan.kv_head_count * plan.head_dimension;
@@ -910,34 +903,31 @@ Result<void> forward_attention(const WeightStore& weights,
     ActivationBuffer& fused_qkv = scratch.fused_qkv;
     const CompiledOperator& fused_qkv_gate_operator = operators.at(plan.fused_qkv_gate_bfloat16_operator);
     const CompiledOperator& fused_qkv_operator = operators.at(plan.fused_qkv_operator);
-    // Q/K/V and the output gate share one activation here, so quantize it once
-    // for the int8 kernels instead of once per projection.
-    QnkQ8Input q8;
-    if (hidden.rows() > 0 && backend == ExecutionBackend::Cpu)
+    // Reuse AttentionScratch::q8 across layers to avoid per-layer heap allocations.
+    QnkQ8Input& q8 = scratch.q8;
+    q8.source = nullptr;
+    q8.rows = 0;
+    q8.columns = 0;
+    if (hidden.rows() > 0 && backend == ExecutionBackend::Cpu && qnk_q8_enabled(optimization_flags))
     {
         const DType qkv_dtypes[3] = {weights.at(plan.query_weight).dtype,
                                      weights.at(plan.key_weight).dtype,
                                      weights.at(plan.value_weight).dtype};
-        if ((is_qnk_dtype(qkv_dtypes[0]) || is_qnk_dtype(qkv_dtypes[1]) || is_qnk_dtype(qkv_dtypes[2]))
-            && qnk_q8_act(qkv_dtypes, 3))
-            qnk_quantize_input(*normalized, q8);
+        const bool all_q8 = qnk_q8_act(qkv_dtypes, 3, true);
+        const bool all_k = qnk_has_q8k(qkv_dtypes[0]) && qnk_has_q8k(qkv_dtypes[1]) && qnk_has_q8k(qkv_dtypes[2]);
+        const bool all_q8_0 = qnk_q8_0_activation_dtype(qkv_dtypes[0])
+                              && qnk_q8_0_activation_dtype(qkv_dtypes[1])
+                              && qnk_q8_0_activation_dtype(qkv_dtypes[2]);
+        if (all_q8 && (all_k || all_q8_0))
+            qnk_quantize_input(*normalized, q8, all_k);
     }
     bool gate_ready = backend == ExecutionBackend::Vulkan
-                      && fused_qkv_gate_operator.bfloat16
-                      && fused_qkv_gate_operator.bfloat16->forward(*normalized,
-                                                                   fused_qkv);
+                      && fused_qkv_gate_operator.dense
+                      && fused_qkv_gate_operator.dense->forward(*normalized, fused_qkv);
     const bool fused_projection = gate_ready
                                   || (backend == ExecutionBackend::Vulkan
-                                      && fused_qkv_operator.qnk
-                                      && fused_qkv_operator.qnk->forward(*normalized, fused_qkv))
-                                  || (backend == ExecutionBackend::Vulkan
-                                      && fused_qkv_operator.bfloat16
-                                      && fused_qkv_operator.bfloat16->forward(*normalized,
-                                                                              fused_qkv))
-                                  || (backend == ExecutionBackend::Vulkan
-                                      && fused_qkv_operator.linear
-                                      && fused_qkv_operator.linear->forward(*normalized,
-                                                                            fused_qkv));
+                                      && fused_qkv_operator.dense
+                                      && fused_qkv_operator.dense->forward(*normalized, fused_qkv));
     if (fused_projection)
     {
         const uint32_t query_columns = plan.head_count * plan.head_dimension;

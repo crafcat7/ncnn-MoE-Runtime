@@ -30,6 +30,30 @@ namespace moe {
 
 static constexpr uint64_t default_physical_allowance = UINT64_C(64) * 1024 * 1024;
 
+// One demand window amortizes a transfer submission, its compute-visibility
+// fence, the host round trip, and the caller's bookkeeping across every Expert
+// it carries. The device cache bounds residency; these limits only bound one
+// batch's staging footprint and admission bookkeeping, so a prefill layer's
+// routed union can be admitted in as few waves as the cache allows. A window
+// is capped by bytes first and requests second.
+//
+// The default request count matches the engine's current prefill wave ceiling.
+// Each Expert contributes one staging buffer per quantized matrix, and the
+// bounded admission staging cache retains 32, so a window beyond ~16 two-matrix
+// Experts trades fewer host fences for more staging buffer churn. 32 matches the
+// staging-cache capacity and approaches a whole-layer batch.
+static constexpr size_t default_demand_window_requests = 32;
+static constexpr uint64_t maximum_demand_window_bytes = UINT64_C(256) * 1024 * 1024;
+// Foreground callers submit one demand wave at a time and wait before the next.
+// Keeping two queued windows lets an engine pipeline a wave while the transfer
+// lane still drains; the extra slot is advisory and never assumed by the wait
+// contract.
+static constexpr size_t maximum_inflight_demand_windows = 2;
+// Background admissions run between foreground waves and are deliberately
+// narrower: they must not compete with a foreground cache reservation.
+static constexpr size_t maximum_background_admission_batch = 8;
+static constexpr uint64_t maximum_background_admission_bytes = UINT64_C(64) * 1024 * 1024;
+
 static uint64_t resolve_physical_limit(uint64_t cache_size, uint64_t physical_limit_bytes) noexcept
 {
     if (physical_limit_bytes != 0)
@@ -119,6 +143,41 @@ static uint64_t native_expert_storage_bytes(const TensorData& gate_up, const Ten
     return size;
 }
 
+// Packed blockwise FP8 gate/up rows (MTP draft block, packed Expert layouts)
+// split into the two independent projections the Float8 macro chain consumes.
+// Both halves keep their original bytes and 128-row scale blocks.
+static bool split_float8_gate_up(const TensorData& fused, TensorData& gate, TensorData& up)
+{
+    if (fused.dtype != DType::Float8E4M3 || fused.shape.size() != 2
+        || fused.shape[0] % 2 != 0 || fused.shape[1] == 0 || fused.shape[0] == 0)
+        return false;
+    const uint32_t rows = fused.shape[0] / 2;
+    const uint32_t columns = fused.shape[1];
+    if (rows % 128 != 0 || columns % 128 != 0 || fused.float8_scale_row_size != 128)
+        return false;
+    const std::span<const uint8_t> values = fused.float8_values();
+    const uint64_t half_bytes = static_cast<uint64_t>(rows) * columns;
+    const uint64_t input_blocks = columns / 128;
+    const uint64_t scale_blocks = static_cast<uint64_t>(rows) / 128;
+    const uint64_t half_scales = scale_blocks * input_blocks;
+    if (values.size() != 2 * half_bytes
+        || fused.quantization_scales.size() != 2 * half_scales)
+        return false;
+    const std::span<const float> scales(fused.quantization_scales);
+    const auto make = [&](std::span<const uint8_t> half_values, std::span<const float> half_scale) {
+        TensorData matrix;
+        matrix.dtype = DType::Float8E4M3;
+        matrix.shape = {rows, columns};
+        matrix.float8_scale_row_size = 128;
+        matrix.quantized_data.assign(half_values.begin(), half_values.end());
+        matrix.quantization_scales.assign(half_scale.begin(), half_scale.end());
+        return matrix;
+    };
+    gate = make(values.first(half_bytes), scales.first(half_scales));
+    up = make(values.subspan(half_bytes), scales.subspan(half_scales));
+    return true;
+}
+
 static uint64_t exec_expert_bytes(const TensorData& gate_up, const TensorData* up,
                                   const TensorData& down, const VulkanContext& context,
                                   uint64_t optimization_flags, const TensorData* gate_up_bias,
@@ -158,8 +217,55 @@ static uint64_t exec_expert_bytes(const TensorData& gate_up, const TensorData* u
 
     const bool up_down = activation == ExpertActivation::Relu2;
     const uint32_t expected_down_in = up_down ? gate_up.shape[0] : gate_up.shape[0] / 2;
+    // Separate-projection FP8 Experts run the whole gate/up/SwiGLU/down chain
+    // through three Float8Linear macro operators. The cache entry does not
+    // expand or re-encode the stored FP8 blocks.
+    const auto float8_matrix = [](const TensorData& matrix) {
+        return matrix.dtype == DType::Float8E4M3 && matrix.shape.size() == 2;
+    };
+    uint64_t float8_size = 0;
+    const bool float8_activation = activation == ExpertActivation::Silu || activation == ExpertActivation::DeepSeekSwiGlu;
+    bool fused_float8_expert = false;
+    if (!up && !up_down && float8_activation && float8_matrix(gate_up) && float8_matrix(down)
+        && gate_up.shape[0] % 2 == 0 && gate_up.shape[0] != 0 && gate_up.shape[1] != 0)
+    {
+        const uint32_t half_rows = gate_up.shape[0] / 2;
+        const uint32_t cols = gate_up.shape[1];
+        const uint64_t half_bytes = static_cast<uint64_t>(half_rows) * cols;
+        const uint64_t half_scales = static_cast<uint64_t>(half_rows / 128) * (cols / 128);
+        fused_float8_expert = half_rows % 128 == 0 && cols % 128 == 0 && gate_up.float8_scale_row_size == 128
+                              && gate_up.float8_values().size() == 2 * half_bytes
+                              && gate_up.quantization_scales.size() == 2 * half_scales;
+    }
+    const bool float8_expert = (up != nullptr && !up_down && float8_activation
+                                && float8_matrix(gate_up) && float8_matrix(*up) && float8_matrix(down)
+                                && gate_up.shape == up->shape && down.shape.size() == 2
+                                && gate_up.shape[0] == down.shape[1])
+                               || fused_float8_expert;
+    if (float8_expert)
+    {
+        const uint64_t alignment = std::max<uint64_t>(4, context.device()->info.buffer_offset_alignment());
+        const uint64_t gate_bytes = fused_float8_expert
+                                        ? Float8Linear_vulkan::storage_bytes(gate_up.shape[0] / 2, gate_up.shape[1], 128, alignment)
+                                        : Float8Linear_vulkan::storage_bytes(gate_up, alignment);
+        const uint64_t up_bytes = fused_float8_expert
+                                      ? gate_bytes
+                                      : Float8Linear_vulkan::storage_bytes(*up, alignment);
+        const uint64_t down_bytes = Float8Linear_vulkan::storage_bytes(down, alignment);
+        if (gate_bytes == 0 || up_bytes == 0 || down_bytes == 0
+            || gate_bytes > std::numeric_limits<uint64_t>::max() - up_bytes
+            || gate_bytes + up_bytes > std::numeric_limits<uint64_t>::max() - down_bytes)
+        {
+            return 0;
+        }
+        float8_size = gate_bytes + up_bytes + down_bytes;
+    }
     const bool bfloat16_expert = !up && gate_up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16
-                                 && (activation == ExpertActivation::Silu || up_down)
+                                 && (activation == ExpertActivation::Silu
+                                     || activation == ExpertActivation::DeepSeekSwiGlu
+                                     || activation == ExpertActivation::GeluTanh
+                                     || activation == ExpertActivation::GptOssSwiGlu
+                                     || up_down)
                                  && context.device()->info.subgroup_size() == 32
                                  && (up_down || gate_up.shape[0] % 2 == 0)
                                  && gate_up.shape[1] % 4 == 0
@@ -174,19 +280,27 @@ static uint64_t exec_expert_bytes(const TensorData& gate_up, const TensorData* u
     const bool specialized_mxfp4_expert = mxfp4_expert && is_packed_mxfp4_expert(&gate_up, up, &down);
     const bool mapped_mxfp4_expert = mxfp4_expert && !specialized_mxfp4_expert;
     const auto quantized = [](DType dtype) { return dtype == DType::Int4 || is_qnk_dtype(dtype); };
-    const uint64_t native_size = up || mapped_mxfp4_expert
+    // A BF16 Expert whose fused macro chain is unavailable (for example a
+    // non-32-wide subgroup device) can still execute through the native Qn_K
+    // chain, which accepts BF16 storage; reserve for that representation.
+    const bool native_bfloat16_fallback = !up && !bfloat16_expert
+                                          && gate_up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16;
+    const uint64_t native_size = up || mapped_mxfp4_expert || native_bfloat16_fallback
                                          || quantized(gate_up.dtype) || quantized(down.dtype)
                                          || gate_up.dtype == DType::Float32 || down.dtype == DType::Float32
                                      ? native_expert_storage_bytes(gate_up, up, down, context, optimization_flags)
                                      : 0;
-    if ((!specialized_mxfp4_expert && native_size == 0 && !bfloat16_expert)
+    if ((!specialized_mxfp4_expert && native_size == 0 && !bfloat16_expert && !float8_expert)
         || !valid_bias(gate_up_bias, gate_up.shape[0]) || !valid_bias(down_bias, down.shape[0])
         || (up && !valid_bias(up_bias, up->shape[0]))
         || (activation != ExpertActivation::Silu && activation != ExpertActivation::GptOssSwiGlu
-            && activation != ExpertActivation::DeepSeekSwiGlu && activation != ExpertActivation::Relu2)
+            && activation != ExpertActivation::DeepSeekSwiGlu && activation != ExpertActivation::GeluTanh
+            && activation != ExpertActivation::Relu2)
         || !std::isfinite(activation_limit) || activation_limit < 0.0f)
         return 0;
 
+    if (float8_expert)
+        return float8_size;
     if (native_size != 0)
         return native_size;
 
@@ -356,20 +470,67 @@ void VulkanExpertVictimCache::admit(std::string key, std::shared_ptr<const Tenso
     if (!gate_up || !down)
         return;
 
-    const uint64_t gate_blocks_size = gate_up->mxfp4_blocks.size();
-    const uint64_t gate_scales_size = gate_up->mxfp4_scales.size();
-    const uint64_t down_blocks_size = down->mxfp4_blocks.size();
-    const uint64_t down_scales_size = down->mxfp4_scales.size();
     const uint64_t alignment = std::max<uint64_t>(4, context->device()->info.buffer_offset_alignment());
     uint64_t cursor = 0;
     uint64_t gate_blocks_offset = 0;
     uint64_t gate_scales_offset = 0;
     uint64_t down_blocks_offset = 0;
     uint64_t down_scales_offset = 0;
-    if (!append_segment(gate_blocks_size, alignment, cursor, gate_blocks_offset)
-        || !append_segment(gate_scales_size, alignment, cursor, gate_scales_offset)
-        || !append_segment(down_blocks_size, alignment, cursor, down_blocks_offset)
-        || !append_segment(down_scales_size, alignment, cursor, down_scales_offset))
+    uint64_t gate_blocks_size = 0;
+    uint64_t gate_scales_size = 0;
+    uint64_t down_blocks_size = 0;
+    uint64_t down_scales_size = 0;
+    const auto mxfp4_payload = [](const TensorData& tensor) {
+        return tensor.dtype == DType::MxFp4
+               && tensor.mxfp4_blocks.size() == tensor.element_count() / 2
+               && tensor.mxfp4_scales.size() == tensor.element_count() / 32;
+    };
+    const auto qnk_payload = [](const TensorData& tensor) {
+        if (!is_qnk_dtype(tensor.dtype) || tensor.shape.size() != 2)
+            return false;
+        return tensor.qnk_values().size() == qnk_storage_bytes(tensor.dtype, tensor.shape[0], tensor.shape[1]);
+    };
+    const auto bf16_payload = [](const TensorData& tensor) {
+        return tensor.dtype == DType::BFloat16 && tensor.shape.size() == 2
+               && tensor.bfloat16_values().size() == tensor.element_count();
+    };
+
+    DType dtype = gate_up->dtype;
+    if (mxfp4_payload(*gate_up) && mxfp4_payload(*down))
+    {
+        gate_blocks_size = gate_up->mxfp4_blocks.size();
+        gate_scales_size = gate_up->mxfp4_scales.size();
+        down_blocks_size = down->mxfp4_blocks.size();
+        down_scales_size = down->mxfp4_scales.size();
+        if (!append_segment(gate_blocks_size, alignment, cursor, gate_blocks_offset)
+            || !append_segment(gate_scales_size, alignment, cursor, gate_scales_offset)
+            || !append_segment(down_blocks_size, alignment, cursor, down_blocks_offset)
+            || !append_segment(down_scales_size, alignment, cursor, down_scales_offset))
+        {
+            return;
+        }
+    }
+    else if (qnk_payload(*gate_up) && qnk_payload(*down))
+    {
+        gate_blocks_size = gate_up->qnk_values().size();
+        down_blocks_size = down->qnk_values().size();
+        if (!append_segment(gate_blocks_size, alignment, cursor, gate_blocks_offset)
+            || !append_segment(down_blocks_size, alignment, cursor, down_blocks_offset))
+        {
+            return;
+        }
+    }
+    else if (bf16_payload(*gate_up) && bf16_payload(*down))
+    {
+        gate_blocks_size = gate_up->element_count() * sizeof(uint16_t);
+        down_blocks_size = down->element_count() * sizeof(uint16_t);
+        if (!append_segment(gate_blocks_size, alignment, cursor, gate_blocks_offset)
+            || !append_segment(down_blocks_size, alignment, cursor, down_blocks_offset))
+        {
+            return;
+        }
+    }
+    else
     {
         return;
     }
@@ -399,6 +560,7 @@ void VulkanExpertVictimCache::admit(std::string key, std::shared_ptr<const Tenso
     admission.key = std::move(key);
     admission.gate_up = std::move(gate_up);
     admission.down = std::move(down);
+    admission.dtype = dtype;
     admission.size = size;
     admission.gate_blocks_offset = gate_blocks_offset;
     admission.gate_scales_offset = gate_scales_offset;
@@ -440,6 +602,10 @@ std::optional<VulkanExpertVictimCache::DeviceOperationLease> VulkanExpertVictimC
         const std::lock_guard<std::mutex> lock(mutex);
         const auto existing = entries.find(key);
         if (existing == entries.end() || !existing->second->execution.enabled)
+            return std::nullopt;
+        // Only the MXFP4 device matrix view is aliased; Qn_K and BF16 restore
+        // through the host payload path below.
+        if (existing->second->dtype != DType::MxFp4)
             return std::nullopt;
 
         entry = existing->second;
@@ -651,15 +817,57 @@ void VulkanExpertVictimCache::materialize(const DeviceEntry& entry, const Tensor
                                           ExpertVictimPair& restored)
 {
     restored.gate_up = std::make_shared<TensorData>();
-    restored.gate_up->dtype = DType::MxFp4;
-    restored.gate_up->shape = gate_up_source.shape;
-    restored.gate_up->mxfp4_blocks = copy_bytes(source, entry.gate_blocks_offset, entry.gate_blocks_size);
-    restored.gate_up->mxfp4_scales = copy_bytes(source, entry.gate_scales_offset, entry.gate_scales_size);
     restored.down = std::make_shared<TensorData>();
-    restored.down->dtype = DType::MxFp4;
+    if (entry.dtype == DType::MxFp4)
+    {
+        restored.gate_up->dtype = DType::MxFp4;
+        restored.gate_up->shape = gate_up_source.shape;
+        restored.gate_up->mxfp4_blocks = copy_bytes(source, entry.gate_blocks_offset, entry.gate_blocks_size);
+        restored.gate_up->mxfp4_scales = copy_bytes(source, entry.gate_scales_offset, entry.gate_scales_size);
+        restored.down->dtype = DType::MxFp4;
+        restored.down->shape = down_source.shape;
+        restored.down->mxfp4_blocks = copy_bytes(source, entry.down_blocks_offset, entry.down_blocks_size);
+        restored.down->mxfp4_scales = copy_bytes(source, entry.down_scales_offset, entry.down_scales_size);
+        return;
+    }
+    if (entry.dtype == DType::BFloat16)
+    {
+        restored.gate_up->dtype = DType::BFloat16;
+        restored.gate_up->shape = gate_up_source.shape;
+        restored.gate_up->bfloat16_data.resize(static_cast<size_t>(entry.gate_blocks_size / sizeof(uint16_t)));
+        std::memcpy(restored.gate_up->bfloat16_data.data(), source + entry.gate_blocks_offset,
+                    static_cast<size_t>(entry.gate_blocks_size));
+        restored.down->dtype = DType::BFloat16;
+        restored.down->shape = down_source.shape;
+        restored.down->bfloat16_data.resize(static_cast<size_t>(entry.down_blocks_size / sizeof(uint16_t)));
+        std::memcpy(restored.down->bfloat16_data.data(), source + entry.down_blocks_offset,
+                    static_cast<size_t>(entry.down_blocks_size));
+        return;
+    }
+    // Qn_K: the resident payload is one contiguous native block range. Keep it
+    // as a mapped buffer so the restored operator decodes in place.
+    restored.gate_up->dtype = entry.dtype;
+    restored.gate_up->shape = gate_up_source.shape;
+    restored.gate_up->qnk_interleave_rows = entry.qnk_interleave_rows;
+    restored.gate_up->input_column_indices = entry.gate_input_column_indices;
+    restored.down->dtype = entry.dtype;
     restored.down->shape = down_source.shape;
-    restored.down->mxfp4_blocks = copy_bytes(source, entry.down_blocks_offset, entry.down_blocks_size);
-    restored.down->mxfp4_scales = copy_bytes(source, entry.down_scales_offset, entry.down_scales_size);
+    restored.down->qnk_interleave_rows = entry.qnk_interleave_rows;
+    restored.down->input_column_indices = entry.down_input_column_indices;
+    if (entry.gate_blocks_size != 0)
+    {
+        auto bytes = std::make_shared<std::vector<uint8_t>>(source + entry.gate_blocks_offset,
+                                                            source + entry.gate_blocks_offset + entry.gate_blocks_size);
+        restored.gate_up->mapped_data = std::shared_ptr<const uint8_t>(bytes, bytes->data());
+        restored.gate_up->mapped_size = entry.gate_blocks_size;
+    }
+    if (entry.down_blocks_size != 0)
+    {
+        auto bytes = std::make_shared<std::vector<uint8_t>>(source + entry.down_blocks_offset,
+                                                            source + entry.down_blocks_offset + entry.down_blocks_size);
+        restored.down->mapped_data = std::shared_ptr<const uint8_t>(bytes, bytes->data());
+        restored.down->mapped_size = entry.down_blocks_size;
+    }
 }
 
 std::shared_ptr<VulkanExpertVictimCache::DeviceEntry> VulkanExpertVictimCache::upload(const PendingAdmission& admission)
@@ -671,10 +879,27 @@ std::shared_ptr<VulkanExpertVictimCache::DeviceEntry> VulkanExpertVictimCache::u
     const size_t upload_size = (static_cast<size_t>(admission.size) + 15) / 16 * 16;
     auto entry = std::make_shared<DeviceEntry>();
     entry->size = admission.size;
-    entry->gate_blocks_size = admission.gate_up->mxfp4_blocks.size();
-    entry->gate_scales_size = admission.gate_up->mxfp4_scales.size();
-    entry->down_blocks_size = admission.down->mxfp4_blocks.size();
-    entry->down_scales_size = admission.down->mxfp4_scales.size();
+    entry->dtype = admission.dtype;
+    if (admission.dtype == DType::MxFp4)
+    {
+        entry->gate_blocks_size = admission.gate_up->mxfp4_blocks.size();
+        entry->gate_scales_size = admission.gate_up->mxfp4_scales.size();
+        entry->down_blocks_size = admission.down->mxfp4_blocks.size();
+        entry->down_scales_size = admission.down->mxfp4_scales.size();
+    }
+    else if (admission.dtype == DType::BFloat16)
+    {
+        entry->gate_blocks_size = admission.gate_up->element_count() * sizeof(uint16_t);
+        entry->down_blocks_size = admission.down->element_count() * sizeof(uint16_t);
+    }
+    else
+    {
+        entry->gate_blocks_size = admission.gate_up->qnk_values().size();
+        entry->down_blocks_size = admission.down->qnk_values().size();
+        entry->qnk_interleave_rows = admission.gate_up->qnk_interleave_rows;
+        entry->gate_input_column_indices = admission.gate_up->input_column_indices;
+        entry->down_input_column_indices = admission.down->input_column_indices;
+    }
     entry->gate_blocks_offset = admission.gate_blocks_offset;
     entry->gate_scales_offset = admission.gate_scales_offset;
     entry->down_blocks_offset = admission.down_blocks_offset;
@@ -698,19 +923,63 @@ std::shared_ptr<VulkanExpertVictimCache::DeviceEntry> VulkanExpertVictimCache::u
     if (payload.size() != upload_size)
         return {};
 
-    std::memset(payload.data(), 0, payload.size());
-    std::memcpy(payload.data() + admission.gate_blocks_offset,
-                admission.gate_up->mxfp4_blocks.data(),
-                admission.gate_up->mxfp4_blocks.size());
-    std::memcpy(payload.data() + admission.gate_scales_offset,
-                admission.gate_up->mxfp4_scales.data(),
-                admission.gate_up->mxfp4_scales.size());
-    std::memcpy(payload.data() + admission.down_blocks_offset,
-                admission.down->mxfp4_blocks.data(),
-                admission.down->mxfp4_blocks.size());
-    std::memcpy(payload.data() + admission.down_scales_offset,
-                admission.down->mxfp4_scales.data(),
-                admission.down->mxfp4_scales.size());
+    // Zero only padding gaps between copied payloads rather than the full multi-MB buffer.
+    const std::pair<uint64_t, uint64_t> raw_spans[] = {
+        {admission.gate_blocks_offset, entry->gate_blocks_size},
+        {admission.gate_scales_offset, entry->gate_scales_size},
+        {admission.down_blocks_offset, entry->down_blocks_size},
+        {admission.down_scales_offset, entry->down_scales_size},
+    };
+    std::pair<uint64_t, uint64_t> spans[4];
+    size_t span_count = 0;
+    for (const auto& s : raw_spans)
+    {
+        if (s.second != 0)
+            spans[span_count++] = s;
+    }
+    std::sort(spans, spans + span_count);
+    uint64_t cursor = 0;
+    for (size_t i = 0; i < span_count; ++i)
+    {
+        if (spans[i].first > cursor)
+            std::memset(payload.data() + cursor, 0, static_cast<size_t>(spans[i].first - cursor));
+        cursor = std::max(cursor, spans[i].first + spans[i].second);
+    }
+    if (cursor < payload.size())
+        std::memset(payload.data() + cursor, 0, static_cast<size_t>(payload.size() - cursor));
+    if (admission.dtype == DType::MxFp4)
+    {
+        std::memcpy(payload.data() + admission.gate_blocks_offset,
+                    admission.gate_up->mxfp4_blocks.data(),
+                    admission.gate_up->mxfp4_blocks.size());
+        std::memcpy(payload.data() + admission.gate_scales_offset,
+                    admission.gate_up->mxfp4_scales.data(),
+                    admission.gate_up->mxfp4_scales.size());
+        std::memcpy(payload.data() + admission.down_blocks_offset,
+                    admission.down->mxfp4_blocks.data(),
+                    admission.down->mxfp4_blocks.size());
+        std::memcpy(payload.data() + admission.down_scales_offset,
+                    admission.down->mxfp4_scales.data(),
+                    admission.down->mxfp4_scales.size());
+    }
+    else if (admission.dtype == DType::BFloat16)
+    {
+        const std::span<const uint16_t> gate_values = admission.gate_up->bfloat16_values();
+        const std::span<const uint16_t> down_values = admission.down->bfloat16_values();
+        std::memcpy(payload.data() + admission.gate_blocks_offset, gate_values.data(),
+                    static_cast<size_t>(entry->gate_blocks_size));
+        std::memcpy(payload.data() + admission.down_blocks_offset, down_values.data(),
+                    static_cast<size_t>(entry->down_blocks_size));
+    }
+    else
+    {
+        const std::span<const uint8_t> gate_values = admission.gate_up->qnk_values();
+        const std::span<const uint8_t> down_values = admission.down->qnk_values();
+        std::memcpy(payload.data() + admission.gate_blocks_offset, gate_values.data(),
+                    static_cast<size_t>(entry->gate_blocks_size));
+        std::memcpy(payload.data() + admission.down_blocks_offset, down_values.data(),
+                    static_cast<size_t>(entry->down_blocks_size));
+    }
     if (!command.record_prepared_storage(entry->data, independent_allocator) || !command.submit_and_wait())
         return {};
     return entry;
@@ -719,15 +988,44 @@ std::shared_ptr<VulkanExpertVictimCache::DeviceEntry> VulkanExpertVictimCache::u
 bool VulkanExpertVictimCache::download(const DeviceEntry& entry, const TensorData& gate_up_source,
                                        const TensorData& down_source, ExpertVictimPair& restored)
 {
-    if (!gate_up_source.mxfp4_file_storage || !down_source.mxfp4_file_storage)
-        return false;
-
-    const MxFp4FileStorage& gate_file = *gate_up_source.mxfp4_file_storage;
-    const MxFp4FileStorage& down_file = *down_source.mxfp4_file_storage;
-    if (gate_file.blocks_size != entry.gate_blocks_size || gate_file.scales_size != entry.gate_scales_size
-        || down_file.blocks_size != entry.down_blocks_size || down_file.scales_size != entry.down_scales_size)
+    if (gate_up_source.shape.size() != 2 || gate_up_source.shape[0] != entry.gate_output_columns
+        || gate_up_source.shape[1] != entry.gate_input_columns
+        || down_source.shape.size() != 2 || down_source.shape[0] != entry.down_output_columns
+        || down_source.shape[1] != entry.down_input_columns)
     {
         return false;
+    }
+    if (entry.dtype == DType::MxFp4)
+    {
+        if (!gate_up_source.mxfp4_file_storage || !down_source.mxfp4_file_storage)
+            return false;
+        const MxFp4FileStorage& gate_file = *gate_up_source.mxfp4_file_storage;
+        const MxFp4FileStorage& down_file = *down_source.mxfp4_file_storage;
+        if (gate_file.blocks_size != entry.gate_blocks_size || gate_file.scales_size != entry.gate_scales_size
+            || down_file.blocks_size != entry.down_blocks_size || down_file.scales_size != entry.down_scales_size)
+        {
+            return false;
+        }
+    }
+    else if (entry.dtype == DType::BFloat16)
+    {
+        if (gate_up_source.dtype != DType::BFloat16 || down_source.dtype != DType::BFloat16
+            || gate_up_source.element_count() * sizeof(uint16_t) != entry.gate_blocks_size
+            || down_source.element_count() * sizeof(uint16_t) != entry.down_blocks_size)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        if (gate_up_source.dtype != entry.dtype || down_source.dtype != entry.dtype
+            || qnk_storage_bytes(gate_up_source.dtype, entry.gate_output_columns, entry.gate_input_columns)
+                   != entry.gate_blocks_size
+            || qnk_storage_bytes(down_source.dtype, entry.down_output_columns, entry.down_input_columns)
+                   != entry.down_blocks_size)
+        {
+            return false;
+        }
     }
 
     if (entry.data.mapped_ptr())
@@ -941,6 +1239,7 @@ void VulkanExpertBackend::stop_workers()
     work_available.notify_all();
     execution_available.notify_all();
     demand_available.notify_all();
+    demand_slot.notify_all();
     if (demand_worker.joinable())
         demand_worker.join();
     if (worker.joinable())
@@ -996,6 +1295,7 @@ bool VulkanExpertBackend::make_admission(const ExpertDemandRequest& request,
         admission.up_bias = std::make_shared<TensorData>(*up_bias);
     admission.activation_limit = request.activation_limit;
     admission.activation = request.activation;
+    admission.interleaved_gate_up_rows = request.interleaved_gate_up_rows;
     admission.residency_group = request.residency_group;
     admission.size = size;
     return true;
@@ -1204,8 +1504,13 @@ size_t VulkanExpertBackend::prepare_demand_batch(std::span<const ExpertDemandReq
     if (requests.empty() || requests.size() != pins.size())
         return 0;
 
-    static constexpr size_t maximum_requests = 8;
-    static constexpr uint64_t maximum_upload_bytes = UINT64_C(64) * 1024 * 1024;
+    const size_t maximum_requests = default_demand_window_requests;
+    // Staging never needs to exceed what the device cache can keep resident: a
+    // larger transfer would evict its own prefix before the caller submits it.
+    // An unpinned backend (cache_size == 0) keeps the fixed ceiling.
+    const uint64_t maximum_upload_bytes = cache_size != 0
+                                              ? std::min(maximum_demand_window_bytes, cache_size)
+                                              : maximum_demand_window_bytes;
     const size_t limit = std::min(requests.size(), maximum_requests);
     std::vector<PendingAdmission> candidates;
     candidates.reserve(limit);
@@ -1230,34 +1535,7 @@ size_t VulkanExpertBackend::prepare_demand_batch(std::span<const ExpertDemandReq
     std::vector<size_t> new_indices;
     std::vector<size_t> duplicate_of(candidates.size(), candidates.size());
     new_indices.reserve(candidates.size());
-    size_t settled_admissions = 0;
     size_t maximum_physical_evictions = 0;
-
-    const auto rollback_reservations = [&] {
-        {
-            const std::lock_guard<std::mutex> lock(mutex);
-            for (size_t index = settled_admissions; index < new_indices.size(); ++index)
-            {
-                const auto& admission = candidates[new_indices[index]];
-                pending_size -= admission.size;
-                pending_keys.erase(admission.key);
-                ++dropped_admissions;
-                finish_admission_locked();
-            }
-        }
-        work_available.notify_all();
-    };
-    struct ReservationGuard
-    {
-        const decltype(rollback_reservations)& rollback;
-        bool armed = true;
-
-        ~ReservationGuard()
-        {
-            if (armed)
-                rollback();
-        }
-    } reservation_guard{rollback_reservations};
 
     uint64_t reserved_bytes = 0;
     uint64_t transfer_bytes = 0;
@@ -1500,7 +1778,6 @@ size_t VulkanExpertBackend::prepare_demand_batch(std::span<const ExpertDemandReq
             }
             admission = {};
             finish_admission_locked();
-            ++settled_admissions;
         }
         for (size_t index = 0; index < completed; ++index)
         {
@@ -1510,7 +1787,6 @@ size_t VulkanExpertBackend::prepare_demand_batch(std::span<const ExpertDemandReq
         for (size_t index = completed; index < pins.size(); ++index)
             pins[index].reset();
     }
-    reservation_guard.armed = false;
     work_available.notify_all();
     return completed;
 }
@@ -1584,8 +1860,15 @@ std::unique_ptr<ExpertDemandSubmission> VulkanExpertBackend::begin_demand_batch(
         }
     }
     {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (stopping || demand_pending.size() >= 2)
+        std::unique_lock<std::mutex> lock(mutex);
+        // Foreground waves are strictly serialized by the caller; the bounded
+        // queue only absorbs a pipelined caller. Never fail the wave outright:
+        // an over-capacity caller blocks for a free slot instead of forcing a
+        // CPU fallback, and shutdown wakes every waiter.
+        demand_slot.wait(lock, [this] {
+            return stopping || demand_pending.size() < maximum_inflight_demand_windows;
+        });
+        if (stopping)
         {
             work->requests.clear();
             work->keys.clear();
@@ -1618,6 +1901,7 @@ void VulkanExpertBackend::demand_loop()
             demand_pending.pop_front();
             ++demand_active;
             stopped = stopping;
+            demand_slot.notify_one();
         }
         bool cancelled = false;
         {
@@ -1687,6 +1971,43 @@ std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::create_entry(co
                                                                      optimization_flags,
                                                                      upload_batch);
     }
+    else if (admission.up && admission.gate_up->dtype == DType::Float8E4M3
+             && admission.up->dtype == DType::Float8E4M3 && admission.down->dtype == DType::Float8E4M3)
+    {
+        entry->float8_operation = Float8Expert_vulkan::create_with_allocator(*admission.gate_up,
+                                                                             *admission.up,
+                                                                             *admission.down,
+                                                                             admission.activation_limit,
+                                                                             vulkan_device_index,
+                                                                             expert_weight_allocator.get(),
+                                                                             admission.activation,
+                                                                             vulkan_runtime,
+                                                                             optimization_flags,
+                                                                             upload_batch);
+    }
+    else if (!admission.up && admission.gate_up->dtype == DType::Float8E4M3
+             && admission.down->dtype == DType::Float8E4M3
+             && (admission.activation == ExpertActivation::Silu
+                 || admission.activation == ExpertActivation::DeepSeekSwiGlu))
+    {
+        // Packed FP8 gate/up Experts (for example the MTP draft block) run the
+        // macro chain over the two split row ranges without dequantizing.
+        TensorData split_gate;
+        TensorData split_up;
+        if (split_float8_gate_up(*admission.gate_up, split_gate, split_up))
+        {
+            entry->float8_operation = Float8Expert_vulkan::create_with_allocator(split_gate,
+                                                                                 split_up,
+                                                                                 *admission.down,
+                                                                                 admission.activation_limit,
+                                                                                 vulkan_device_index,
+                                                                                 expert_weight_allocator.get(),
+                                                                                 admission.activation,
+                                                                                 vulkan_runtime,
+                                                                                 optimization_flags,
+                                                                                 upload_batch);
+        }
+    }
     else if (!admission.up && admission.gate_up->dtype == DType::BFloat16
              && admission.down->dtype == DType::BFloat16)
     {
@@ -1700,7 +2021,30 @@ std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::create_entry(co
                                                                                  admission.activation,
                                                                                  vulkan_runtime,
                                                                                  optimization_flags,
-                                                                                 upload_batch);
+                                                                                 upload_batch,
+                                                                                 admission.interleaved_gate_up_rows);
+        // The fused BF16 macro chain needs a 32-wide subgroup device and
+        // 4-column divisibility. The native Qn_K chain also accepts BF16
+        // weights, so keep the Expert on the GPU instead of falling back to
+        // the CPU when that fused kernel cannot be created.
+        if (!entry->bfloat16_operation)
+        {
+            entry->qnk_operation = QnkExpert_vulkan::create_impl(*admission.gate_up,
+                                                                 admission.gate_up_bias.get(),
+                                                                 nullptr,
+                                                                 nullptr,
+                                                                 *admission.down,
+                                                                 admission.down_bias.get(),
+                                                                 admission.activation_limit,
+                                                                 vulkan_device_index,
+                                                                 expert_weight_allocator.get(),
+                                                                 admission_staging_allocator.get(),
+                                                                 admission.activation,
+                                                                 vulkan_runtime,
+                                                                 optimization_flags,
+                                                                 admission.interleaved_gate_up_rows,
+                                                                 upload_batch);
+        }
     }
     else
     {
@@ -1717,9 +2061,10 @@ std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::create_entry(co
                                                              admission.activation,
                                                              vulkan_runtime,
                                                              optimization_flags,
+                                                             admission.interleaved_gate_up_rows,
                                                              upload_batch);
     }
-    if (!entry->operation && !entry->bfloat16_operation && !entry->qnk_operation)
+    if (!entry->operation && !entry->bfloat16_operation && !entry->qnk_operation && !entry->float8_operation)
         return {};
     if (entry->qnk_operation && entry->qnk_operation->device_bytes() != admission.size)
         return {};
@@ -1790,6 +2135,7 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
     selected.clear();
     dispatch.clear();
     bfloat16_experts.clear();
+    float8_experts.clear();
     qnk_experts.clear();
     inputs.clear();
     outputs.clear();
@@ -1810,6 +2156,7 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
                     + selected.capacity() * sizeof(Selection)
                     + dispatch.capacity() * sizeof(Selection)
                     + bfloat16_experts.capacity() * sizeof(const Bfloat16Expert_vulkan*)
+                    + float8_experts.capacity() * sizeof(const Float8Expert_vulkan*)
                     + qnk_experts.capacity() * sizeof(const QnkExpert_vulkan*)
                     + inputs.capacity() * sizeof(const ActivationBuffer*)
                     + outputs.capacity() * sizeof(ActivationBuffer*)
@@ -1831,6 +2178,7 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
         decltype(selected)().swap(selected);
         decltype(dispatch)().swap(dispatch);
         decltype(bfloat16_experts)().swap(bfloat16_experts);
+        decltype(float8_experts)().swap(float8_experts);
         decltype(qnk_experts)().swap(qnk_experts);
         decltype(inputs)().swap(inputs);
         decltype(outputs)().swap(outputs);
@@ -2451,8 +2799,7 @@ std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::find_victim_loc
     // Scanning the full ARC list would sacrifice newer GPU weights whenever
     // their host copies remain warm, increasing demand uploads under churn.
     static constexpr size_t joint_eviction_candidate_limit = 4;
-    const bool use_joint_eviction = residency_coordinator
-                                    && has_flag(optimization_flags, OptimizationVulkanJointCacheEviction);
+    const bool use_joint_eviction = residency_coordinator != nullptr;
     size_t candidate_count = 0;
     std::shared_ptr<Entry> oldest;
     for (const std::string& key : list)
@@ -2552,6 +2899,7 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
             return !entry ? 0 : entry->operation        ? 1
                             : entry->bfloat16_operation ? 2
                             : entry->qnk_operation      ? 3
+                            : entry->float8_operation   ? 4
                                                         : 0;
         };
         const int kind = operation_kind(work->selected.front().entry);
@@ -2563,6 +2911,8 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
                 return forward_batch(work->requests, selected);
             if (selected_kind == 2)
                 return forward_bfloat16_batch(*work, work->requests, selected);
+            if (selected_kind == 4)
+                return forward_float8_batch(*work, work->requests, selected);
             return selected_kind == 3 && forward_qnk_batch(*work, work->requests, selected);
         };
         if (homogeneous)
@@ -2581,7 +2931,7 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
             executed = std::all_of(work->selected.begin(), work->selected.end(), [&](const Selection& selection) {
                 return operation_kind(selection.entry) != 0;
             });
-            for (int selected_kind = 1; executed && selected_kind <= 3; ++selected_kind)
+            for (int selected_kind = 1; executed && selected_kind <= 4; ++selected_kind)
             {
                 std::vector<Selection>& dispatch = work->dispatch;
                 dispatch.clear();
@@ -2688,6 +3038,7 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
         work->selected.clear();
         work->dispatch.clear();
         work->bfloat16_experts.clear();
+        work->float8_experts.clear();
         work->qnk_experts.clear();
         work->inputs.clear();
         work->outputs.clear();
@@ -2726,8 +3077,8 @@ void VulkanExpertBackend::finish_admission_locked()
 
 void VulkanExpertBackend::worker_loop()
 {
-    static constexpr size_t maximum_upload_batch = 8;
-    static constexpr uint64_t maximum_upload_bytes = UINT64_C(64) * 1024 * 1024;
+    static constexpr size_t maximum_upload_batch = maximum_background_admission_batch;
+    static constexpr uint64_t maximum_upload_bytes = maximum_background_admission_bytes;
     while (true)
     {
         {
@@ -2761,17 +3112,14 @@ void VulkanExpertBackend::worker_loop()
             batch.push_back(std::move(pending.front()));
             pending.pop_front();
             ++active_admissions;
-            if (has_flag(optimization_flags, OptimizationVulkanExpertBatchAdmission))
+            uint64_t upload_bytes = batch.front().size;
+            while (batch.size() < maximum_upload_batch && !pending.empty()
+                   && upload_bytes <= maximum_upload_bytes && pending.front().size <= maximum_upload_bytes - upload_bytes)
             {
-                uint64_t upload_bytes = batch.front().size;
-                while (batch.size() < maximum_upload_batch && !pending.empty()
-                       && upload_bytes <= maximum_upload_bytes && pending.front().size <= maximum_upload_bytes - upload_bytes)
-                {
-                    upload_bytes += pending.front().size;
-                    batch.push_back(std::move(pending.front()));
-                    pending.pop_front();
-                    ++active_admissions;
-                }
+                upload_bytes += pending.front().size;
+                batch.push_back(std::move(pending.front()));
+                pending.pop_front();
+                ++active_admissions;
             }
         }
 
@@ -2843,6 +3191,53 @@ bool VulkanExpertBackend::forward_bfloat16_batch(WorkItem& work,
                                                                  aggregated_token_count,
                                                                  optimization_flags);
     if (!Bfloat16Expert_vulkan::forward_batch(experts, inputs, outputs))
+        return false;
+
+    if (use_route_aggregation)
+        return aggregate_host_routes(requests, [&](size_t index) { return selected[index].request_index; }, selected.size(), output_columns, aggregated_output, aggregated_token_count);
+    return true;
+}
+
+bool VulkanExpertBackend::forward_float8_batch(WorkItem& work,
+                                               std::span<const ExpertRequest> requests,
+                                               std::span<const Selection> selected)
+{
+    (void)work;
+    if (selected.empty())
+        return true;
+    if (std::any_of(selected.begin(), selected.end(), [&](const Selection& selection) {
+            return selection.request_index < requests.size()
+                   && (requests[selection.request_index].device_output || requests[selection.request_index].region);
+        }))
+        return forward_device_batch(requests, selected);
+
+    std::vector<const Float8Expert_vulkan*>& experts = work.float8_experts;
+    std::vector<const ActivationBuffer*>& inputs = work.inputs;
+    std::vector<ActivationBuffer*>& outputs = work.outputs;
+    experts.resize(selected.size());
+    inputs.resize(selected.size());
+    outputs.resize(selected.size());
+    for (size_t index = 0; index < selected.size(); ++index)
+    {
+        const Selection& selection = selected[index];
+        const ExpertRequest& request = requests[selection.request_index];
+        if (!request.has_host_input() || !request.output)
+            return false;
+        experts[index] = selection.entry->float8_operation.get();
+        inputs[index] = request.input;
+        outputs[index] = request.output;
+    }
+
+    const uint32_t output_columns = selected.front().entry->float8_operation->output_columns();
+    ActivationBuffer* aggregated_output = nullptr;
+    uint32_t aggregated_token_count = 0;
+    const bool use_route_aggregation = route_aggregation_enabled(requests,
+                                                                 selected,
+                                                                 output_columns,
+                                                                 aggregated_output,
+                                                                 aggregated_token_count,
+                                                                 optimization_flags);
+    if (!Float8Expert_vulkan::forward_batch(experts, inputs, outputs))
         return false;
 
     if (use_route_aggregation)

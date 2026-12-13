@@ -6,6 +6,7 @@
 #endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint PLE_ENCODING = 0xffffffffu;
 layout(binding = 0) readonly buffer a_blob
 { float a[]; };
 layout(binding = 1) readonly buffer b_blob
@@ -18,6 +19,11 @@ layout(binding = 4) buffer state_blob
 { float state[]; };
 layout(binding = 5) writeonly buffer output_blob
 { float output_data[]; };
+// IQ1/IQ2/IQ3 grid codebooks for the mode-7 PLE row decoders.
+layout(binding = 6) readonly buffer iq_grid_blob
+{
+    uint iq_grid_words[];
+};
 layout(push_constant) uniform parameter
 {
     uint mode;
@@ -45,6 +51,340 @@ uint source_byte(uint offset)
 }
 uint source_half(uint offset)
 { return source_byte(offset) | (source_byte(offset + 1u) << 8u); }
+uint source_word(uint offset)
+{
+    return source_byte(offset) | (source_byte(offset + 1u) << 8u)
+           | (source_byte(offset + 2u) << 16u) | (source_byte(offset + 3u) << 24u);
+}
+float source_f16(uint offset)
+{ return unpackHalf2x16(source_half(offset)).x; }
+float source_f32(uint offset)
+{ return uintBitsToFloat(source_word(offset)); }
+int source_signed_byte(uint value)
+{
+    return value < 128u ? int(value) : int(value) - 256;
+}
+
+// The K-quant branch below ports the 256-value block decoders of
+// qnk_projection.comp so PLE shard rows use the same bit layout as the CPU
+// qnk_dequantize_block reference.
+void source_scale_min_k4(uint block, int index, out uint scale, out uint minimum)
+{
+    const uint scales = block + 4u;
+    if (index < 4)
+    {
+        scale = source_byte(scales + uint(index)) & 63u;
+        minimum = source_byte(scales + uint(index + 4)) & 63u;
+    }
+    else
+    {
+        scale = (source_byte(scales + uint(index + 4)) & 15u)
+                | ((source_byte(scales + uint(index - 4)) >> 6u) << 4u);
+        minimum = (source_byte(scales + uint(index + 4)) >> 4u)
+                  | ((source_byte(scales + uint(index)) >> 6u) << 4u);
+    }
+}
+
+int source_q3_scale(uint block, uint index)
+{
+    const uint low = (source_byte(block + 96u + (index & 7u)) >> (index < 8u ? 0u : 4u)) & 15u;
+    const uint high = (source_byte(block + 104u + (index & 3u)) >> ((index >> 2u) * 2u)) & 3u;
+    return int(low | (high << 4u));
+}
+
+float source_qnk_value(uint block, uint type, uint index)
+{
+    if (type == 0u)
+    {
+        // Q2_K: 16 packed 4-bit scale/min pairs, 64 two-bit codes.
+        const uint super = index >> 7u;
+        const uint within = index & 127u;
+        const uint chunk = within >> 5u;
+        const uint lane = within & 15u;
+        const uint q_index = block + 16u + super * 32u + ((within & 16u) != 0u ? 16u : 0u) + lane;
+        const uint scale_min = source_byte(block + (super << 3u) + (within >> 4u));
+        const float d = source_f16(block + 80u);
+        const float minimum = source_f16(block + 82u);
+        return d * float(scale_min & 15u) * float((source_byte(q_index) >> (chunk * 2u)) & 3u)
+               - minimum * float(scale_min >> 4u);
+    }
+    if (type == 1u)
+    {
+        // Q3_K: 32 high-bit bytes, 64 two-bit codes, 12 packed 6-bit scales.
+        const uint q_index = block + 32u + (index >> 7u) * 32u + (index & 31u);
+        const uint code = (source_byte(q_index) >> (((index >> 5u) & 3u) * 2u)) & 3u;
+        const uint high = (source_byte(block + (index & 31u)) >> (index >> 5u)) & 1u;
+        const int value = int(code) - (high != 0u ? 0 : 4);
+        return source_f16(block + 108u) * float(source_q3_scale(block, index / 16u) - 32) * float(value);
+    }
+    if (type == 2u || type == 3u)
+    {
+        // Q4_K/Q5_K: 4-bit codes with packed 6-bit scales and minima; Q5_K adds
+        // one high bit per code from the 32-byte high-bit plane.
+        const uint group = index >> 6u;
+        const uint within = index & 63u;
+        const uint part = within >> 5u;
+        const uint lane = within & 31u;
+        const uint scale_index = (group << 1u) + part;
+        uint scale_value = 0u;
+        uint min_value = 0u;
+        source_scale_min_k4(block, int(scale_index), scale_value, min_value);
+        const uint q_index = block + (type == 2u ? 16u : 48u) + group * 32u + lane;
+        const uint nibble = part == 0u ? source_byte(q_index) & 15u : source_byte(q_index) >> 4u;
+        uint value = nibble;
+        if (type == 3u)
+        {
+            const uint mask = (part == 0u ? 1u : 2u) << (group * 2u);
+            if ((source_byte(block + 16u + lane) & mask) != 0u)
+                value += 16u;
+        }
+        return source_f16(block) * float(scale_value * value)
+               - source_f16(block + 2u) * float(min_value);
+    }
+    if (type == 4u)
+    {
+        // Q6_K: 4-bit low planes, 2-bit high planes, 16 signed 8-bit scales.
+        const uint super = index >> 7u;
+        const uint within = index & 127u;
+        const uint group = within >> 5u;
+        const uint lane = within & 31u;
+        const uint low_index = block + super * 64u + ((group & 1u) != 0u ? 32u : 0u) + lane;
+        const uint high_index = block + 128u + super * 32u + lane;
+        const uint low = (group < 2u) ? source_byte(low_index) & 15u : source_byte(low_index) >> 4u;
+        const uint value = low | (((source_byte(high_index) >> (group * 2u)) & 3u) << 4u);
+        const int signed_value = int(value) - 32;
+        const int scale = source_signed_byte(source_byte(block + 192u + super * 8u + group * 2u + (lane >> 4u)));
+        return source_f16(block + 208u) * float(scale * signed_value);
+    }
+    // Q8_K: one float32 scale followed by 256 signed bytes.
+    return uintBitsToFloat(source_word(block)) * float(source_signed_byte(source_byte(block + 4u + index)));
+}
+
+// The mode-7 PLE decoders below mirror the IQ1/IQ2/IQ3, TQ1_0/TQ2_0
+// and Q1_0/Q2_0 block layouts. Their encoding ids are the GGML storage type
+// ids already used by the legacy and K-quant entries above.
+#define SOURCE_IQ1S_GRID_OFFSET   0u
+#define SOURCE_IQ2XXS_GRID_OFFSET 1024u
+#define SOURCE_IQ2XS_GRID_OFFSET  1536u
+#define SOURCE_IQ2S_GRID_OFFSET   2560u
+#define SOURCE_IQ3XXS_GRID_OFFSET 4608u
+#define SOURCE_IQ3S_GRID_OFFSET   4864u
+
+uint source_grid_word(uint base, uint index)
+{
+    return iq_grid_words[base + index];
+}
+
+uint source_grid_u64(uint base, uint index, uint upper)
+{
+    return iq_grid_words[base + index * 2u + upper];
+}
+
+uint source_grid_u16(uint base, uint index)
+{
+    const uint word = iq_grid_words[base + (index >> 1u)];
+    return (word >> ((index & 1u) * 16u)) & 0xffffu;
+}
+
+float source_grid_u64_byte(uint base, uint index, uint byte_index)
+{
+    const uint word = source_grid_u64(base, index, byte_index >> 2u);
+    return float((word >> ((byte_index & 3u) * 8u)) & 255u);
+}
+
+float source_grid_u32_byte(uint base, uint index, uint byte_index)
+{
+    const uint word = source_grid_word(base, index);
+    return float((word >> (byte_index * 8u)) & 255u);
+}
+
+int source_grid_signed2(uint bits)
+{
+    return int(bits) - int((bits & 2u) << 1u);
+}
+
+uint source_pow3(uint digit)
+{
+    return digit == 0u ? 1u : (digit == 1u ? 3u : (digit == 2u ? 9u : (digit == 3u ? 27u : 81u)));
+}
+
+uint source_extended_block_size(uint encoding)
+{
+    if (encoding == 41u)
+        return 128u;
+    if (encoding == 42u)
+        return 64u;
+    return 256u;
+}
+
+uint source_extended_block_bytes(uint encoding)
+{
+    if (encoding == 16u) return 66u;
+    if (encoding == 17u) return 74u;
+    if (encoding == 18u) return 98u;
+    if (encoding == 19u) return 50u;
+    if (encoding == 21u) return 110u;
+    if (encoding == 22u) return 82u;
+    if (encoding == 29u) return 56u;
+    if (encoding == 34u) return 54u;
+    if (encoding == 35u) return 66u;
+    if (encoding == 41u) return 18u;
+    return 18u;
+}
+
+// One decoded PLE row value for the GGUF block families:
+// 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS, 19 IQ1_S, 21 IQ3_S, 22 IQ2_S,
+// 29 IQ1_M, 34 TQ1_0, 35 TQ2_0, 41 Q1_0 and 42 Q2_0.
+float source_extended_value(uint block, uint encoding, uint index)
+{
+    if (encoding == 16u)
+    {
+        const uint group = index >> 5u;
+        const uint within = index & 31u;
+        const uint sub = within >> 3u;
+        const uint position = within & 7u;
+        const uint base = block + 2u + group * 8u;
+        const uint signscale = source_word(base + 4u);
+        const uint sign7 = (signscale >> (7u * sub)) & 127u;
+        const uint signs = sign7 | (uint(bitCount(sign7)) << 7u);
+        const float db = source_f16(block) * (0.5 + float(signscale >> 28u)) * 0.25;
+        const float magnitude = source_grid_u64_byte(SOURCE_IQ2XXS_GRID_OFFSET, source_byte(base + sub), position);
+        return (signs & (1u << position)) != 0u ? -db * magnitude : db * magnitude;
+    }
+    if (encoding == 17u)
+    {
+        const uint group = index >> 5u;
+        const uint within = index & 31u;
+        const uint sub = within >> 3u;
+        const uint position = within & 7u;
+        const uint code = source_half(block + 2u + (4u * group + sub) * 2u);
+        const uint sign7 = code >> 9u;
+        const uint signs = sign7 | (uint(bitCount(sign7)) << 7u);
+        const float db = source_f16(block)
+                         * (0.5 + float((source_byte(block + 66u + group) >> (4u * (sub >> 1u))) & 15u)) * 0.25;
+        const float magnitude = source_grid_u64_byte(SOURCE_IQ2XS_GRID_OFFSET, code & 511u, position);
+        return (signs & (1u << position)) != 0u ? -db * magnitude : db * magnitude;
+    }
+    if (encoding == 18u)
+    {
+        const uint group = index >> 5u;
+        const uint within = index & 31u;
+        const uint sub = within >> 3u;
+        const uint position = within & 7u;
+        const uint packed = source_word(block + 66u + 4u * group);
+        const uint sign7 = (packed >> (7u * sub)) & 127u;
+        const uint signs = sign7 | (uint(bitCount(sign7)) << 7u);
+        const float db = source_f16(block) * (0.5 + float(packed >> 28u)) * 0.5;
+        const uint grid_index = source_byte(block + 2u + 8u * group + 2u * sub + (position >> 2u));
+        const float magnitude = source_grid_u32_byte(SOURCE_IQ3XXS_GRID_OFFSET, grid_index, position & 3u);
+        return (signs & (1u << position)) != 0u ? -db * magnitude : db * magnitude;
+    }
+    if (encoding == 19u)
+    {
+        const uint group = index >> 5u;
+        const uint within = index & 31u;
+        const uint sub = within >> 3u;
+        const uint position = within & 7u;
+        const uint high = source_half(block + 34u + group * 2u);
+        const uint code = source_byte(block + 2u + 4u * group + sub) | (((high >> (3u * sub)) & 7u) << 8u);
+        const uint packed = source_grid_u16(SOURCE_IQ1S_GRID_OFFSET, code);
+        const float dl = source_f16(block) * (2.0 * float((high >> 12u) & 7u) + 1.0);
+        const float delta = (high & 0x8000u) != 0u ? -0.125 : 0.125;
+        return dl * (float(source_grid_signed2((packed >> (2u * position)) & 3u)) + delta);
+    }
+    if (encoding == 21u)
+    {
+        const uint group = index >> 5u;
+        const uint within = index & 31u;
+        const uint sub = within >> 3u;
+        const uint position = within & 7u;
+        const uint pair = group >> 1u;
+        const uint part = group & 1u;
+        const uint qh = source_byte(block + 66u + group);
+        const uint shift = (position < 4u ? 8u : 7u) - 2u * sub;
+        const uint code = source_byte(block + 2u + pair * 16u + part * 8u + 2u * sub + (position >> 2u))
+                          | ((qh << shift) & 0x100u);
+        const uint signs = source_byte(block + 74u + pair * 8u + part * 4u + sub);
+        const float db = source_f16(block)
+                         * (1.0 + 2.0 * float((source_byte(block + 106u + pair) >> (4u * part)) & 15u));
+        const float magnitude = source_grid_u32_byte(SOURCE_IQ3S_GRID_OFFSET, code, position & 3u);
+        return (signs & (1u << position)) != 0u ? -db * magnitude : db * magnitude;
+    }
+    if (encoding == 22u)
+    {
+        const uint group = index >> 5u;
+        const uint within = index & 31u;
+        const uint sub = within >> 3u;
+        const uint position = within & 7u;
+        const uint qh = source_byte(block + 66u + group);
+        const uint code = source_byte(block + 2u + 4u * group + sub) | ((qh << (8u - 2u * sub)) & 0x300u);
+        const float db = source_f16(block)
+                         * (0.5 + float((source_byte(block + 74u + group) >> (4u * (sub >> 1u))) & 15u)) * 0.25;
+        const uint signs = source_byte(block + 34u + 4u * group + sub);
+        const float magnitude = source_grid_u64_byte(SOURCE_IQ2S_GRID_OFFSET, code, position);
+        return (signs & (1u << position)) != 0u ? -db * magnitude : db * magnitude;
+    }
+    if (encoding == 29u)
+    {
+        const uint group = index >> 5u;
+        const uint within = index & 31u;
+        const uint sub = within >> 3u;
+        const uint position = within & 7u;
+        const uint qh = source_byte(block + 32u + 2u * group + (sub >> 1u)) >> (4u * (sub & 1u));
+        const uint code = source_byte(block + 4u * group + sub) | ((qh & 7u) << 8u);
+        const uint scale0 = source_half(block + 48u);
+        const uint scale1 = source_half(block + 50u);
+        const uint scale2 = source_half(block + 52u);
+        const uint scale3 = source_half(block + 54u);
+        const uint scale_bits = (scale0 >> 12u) | ((scale1 >> 8u) & 0x00f0u)
+                                | ((scale2 >> 4u) & 0x0f00u) | (scale3 & 0xf000u);
+        const uint group_scale = source_half(block + 48u + (group >> 1u) * 2u);
+        const uint shift = (group & 1u) * 6u + (sub >= 2u ? 3u : 0u);
+        const float dl = unpackHalf2x16(scale_bits).x * (2.0 * float((group_scale >> shift) & 7u) + 1.0);
+        const float delta = (qh & 8u) != 0u ? -0.125 : 0.125;
+        const uint packed = source_grid_u16(SOURCE_IQ1S_GRID_OFFSET, code);
+        return dl * (float(source_grid_signed2((packed >> (2u * position)) & 3u)) + delta);
+    }
+    if (encoding == 34u)
+    {
+        uint qbyte;
+        uint digit;
+        if (index < 160u)
+        {
+            qbyte = source_byte(block + index % 32u);
+            digit = index / 32u;
+        }
+        else if (index < 240u)
+        {
+            qbyte = source_byte(block + 32u + (index - 160u) % 16u);
+            digit = (index - 160u) / 16u;
+        }
+        else
+        {
+            qbyte = source_byte(block + 48u + (index - 240u) % 4u);
+            digit = (index - 240u) / 4u;
+        }
+        const uint code = (qbyte * source_pow3(digit)) & 255u;
+        const uint trit = (code * 3u) >> 8u;
+        return source_f16(block + 52u) * float(int(trit) - 1);
+    }
+    if (encoding == 35u)
+    {
+        const uint chunk = index >> 7u;
+        const uint level = (index >> 5u) & 3u;
+        const uint code = (source_byte(block + chunk * 32u + (index & 31u)) >> (level * 2u)) & 3u;
+        return source_f16(block + 64u) * float(int(code) - 1);
+    }
+    if (encoding == 41u)
+    {
+        const float scale = source_f16(block);
+        const uint bit = (source_byte(block + 2u + (index >> 3u)) >> (index & 7u)) & 1u;
+        return bit != 0u ? scale : -scale;
+    }
+    // Q2_0 (42)
+    const uint code = (source_byte(block + 2u + (index >> 2u)) >> ((index & 3u) * 2u)) & 3u;
+    return source_f16(block) * float(int(code) - 1);
+}
 
 void main()
 {
@@ -153,14 +493,16 @@ void main()
     }
     if (row >= p.rows || column >= p.columns) return;
     uint index = row * p.columns + column;
-    if (p.mode == 7u)
+    if (PLE_ENCODING != 0xfffffffeU && p.mode == 7u)
     {
+        const bool decode_all = PLE_ENCODING == 0xffffffffu;
         uint head_dimension = p.ngram_size;
         uint head = column / head_dimension;
         uint lane = column % head_dimension;
         uint start = (row * p.copies + head) * p.state_length;
         float value = 0.0;
-        if (p.kernel_size == 20u || p.kernel_size == 23u)
+        if ((decode_all || PLE_ENCODING == 20u || PLE_ENCODING == 23u)
+            && (p.kernel_size == 20u || p.kernel_size == 23u))
         {
             const int table[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
             bool xs = p.kernel_size == 23u;
@@ -177,7 +519,9 @@ void main()
             }
             value = scale * float(table[code]);
         }
-        else if (p.kernel_size == 2u || p.kernel_size == 3u || p.kernel_size == 6u || p.kernel_size == 7u)
+        else if ((decode_all || PLE_ENCODING == 2u || PLE_ENCODING == 3u
+                  || PLE_ENCODING == 6u || PLE_ENCODING == 7u)
+                 && (p.kernel_size == 2u || p.kernel_size == 3u || p.kernel_size == 6u || p.kernel_size == 7u))
         {
             bool affine = p.kernel_size == 3u || p.kernel_size == 7u;
             bool five = p.kernel_size == 6u || p.kernel_size == 7u;
@@ -195,14 +539,15 @@ void main()
                                                                                                 : 8));
             if (affine) value += unpackHalf2x16(source_half(block + 2u)).x;
         }
-        else if (p.kernel_size == 8u)
+        else if ((decode_all || PLE_ENCODING == 8u) && p.kernel_size == 8u)
         {
             uint block = start + (lane / 32u) * 34u;
             uint raw = source_byte(block + 2u + lane % 32u);
             int code = int(raw) - (raw >= 128u ? 256 : 0);
             value = unpackHalf2x16(source_half(block)).x * float(code);
         }
-        else if (p.kernel_size == 39u || p.kernel_size == 40u)
+        else if ((decode_all || PLE_ENCODING == 39u || PLE_ENCODING == 40u)
+                 && (p.kernel_size == 39u || p.kernel_size == 40u))
         {
             const int table[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
             bool nv = p.kernel_size == 40u;
@@ -225,9 +570,52 @@ void main()
                 scale = uintBitsToFloat(raw < 2u ? (0x00200000u << raw) : ((raw - 1u) << 23u));
             value = scale * float(table[code]);
         }
-        else if (p.kernel_size == 30u)
+        else if ((decode_all || (PLE_ENCODING >= 10u && PLE_ENCODING <= 15u))
+                 && p.kernel_size >= 10u && p.kernel_size <= 15u)
+        {
+            // Q2_K..Q8_K native 256-value blocks.
+            const uint block_bytes[6] = uint[6](84u, 110u, 144u, 176u, 210u, 292u);
+            uint block = start + (lane / 256u) * block_bytes[p.kernel_size - 10u];
+            value = source_qnk_value(block, p.kernel_size - 10u, lane % 256u);
+        }
+        else if ((decode_all || PLE_ENCODING == 100u) && p.kernel_size == 100u)
+        {
+            // INT4 PLE row: packed low-nibble-first codes followed by one f32
+            // scale and one f32 zero point per quantization group. p.first_slot
+            // carries the group size for this encoding.
+            const uint packed_bytes = (p.ngram_size + 1u) / 2u;
+            const uint group_size = max(p.first_slot, 1u);
+            const uint groups = (p.ngram_size + group_size - 1u) / group_size;
+            const uint group = lane / group_size;
+            const uint packed = source_byte(start + lane / 2u);
+            const uint code = (packed >> ((lane & 1u) * 4u)) & 15u;
+            value = (float(int(code)) - source_f32(start + packed_bytes + groups * 4u + group * 4u))
+                    * source_f32(start + packed_bytes + group * 4u);
+        }
+        else if ((decode_all || PLE_ENCODING == 101u) && p.kernel_size == 101u)
+        {
+            // INT8 PLE row: one signed byte per column followed by one f32 row
+            // scale.
+            value = float(source_signed_byte(source_byte(start + lane))) * source_f32(start + p.ngram_size);
+        }
+        else if ((decode_all || PLE_ENCODING == 16u || PLE_ENCODING == 17u || PLE_ENCODING == 18u
+                  || PLE_ENCODING == 19u || PLE_ENCODING == 21u || PLE_ENCODING == 22u
+                  || PLE_ENCODING == 29u || PLE_ENCODING == 34u || PLE_ENCODING == 35u
+                  || PLE_ENCODING == 41u || PLE_ENCODING == 42u)
+                 && (p.kernel_size == 16u || p.kernel_size == 17u || p.kernel_size == 18u
+                     || p.kernel_size == 19u || p.kernel_size == 21u || p.kernel_size == 22u
+                     || p.kernel_size == 29u || p.kernel_size == 34u || p.kernel_size == 35u
+                     || p.kernel_size == 41u || p.kernel_size == 42u))
+        {
+            // IQ1/IQ2/IQ3, TQ1_0/TQ2_0 and Q1_0/Q2_0 block ids.
+            const uint block_size = source_extended_block_size(p.kernel_size);
+            const uint block_bytes = source_extended_block_bytes(p.kernel_size);
+            const uint block = start + (lane / block_size) * block_bytes;
+            value = source_extended_value(block, p.kernel_size, lane % block_size);
+        }
+        else if ((decode_all || PLE_ENCODING == 30u) && p.kernel_size == 30u)
             value = uintBitsToFloat(source_half(start + lane * 2u) << 16u);
-        else if (p.kernel_size == 0u)
+        else if ((decode_all || PLE_ENCODING == 0u) && p.kernel_size == 0u)
             value = a[(start / 4u) + lane];
         output_data[index] = value;
     }

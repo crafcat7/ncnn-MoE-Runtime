@@ -86,6 +86,14 @@ vec4 mxfp4_products(float value, vec4 inputs, float scale)
 #endif
 }
 
+vec4 gelu_tanh(vec4 value)
+{
+    const vec4 coefficient = vec4(0.7978845608028654); // sqrt(2/pi)
+    const vec4 cubic = vec4(0.044715);
+    return vec4(0.5) * value
+           * (vec4(1.0) + tanh(coefficient * (value + cubic * value * value * value)));
+}
+
 shared vec4 sum_partial[workgroup_size];
 shared vec4 up_partial[workgroup_size];
 
@@ -105,10 +113,12 @@ void store_tile(uint first_row, uint output_column, vec4 sum, vec4 up_sum)
             gate = min(gate, vec4(p.activation_limit));
             up = clamp(up, vec4(-p.activation_limit), vec4(p.activation_limit));
         }
-        const vec4 silu = p.activation == 0u
-                              ? gate / (vec4(1.0) + exp(-1.702 * gate))
-                              : gate / (vec4(1.0) + exp(-gate));
-        result = p.activation == 0u ? silu * (up + vec4(1.0)) : silu * up;
+        if (p.activation == 4u)
+            result = gelu_tanh(gate) * up;
+        else if (p.activation == 0u)
+            result = (gate / (vec4(1.0) + exp(-1.702 * gate))) * (up + vec4(1.0));
+        else
+            result = (gate / (vec4(1.0) + exp(-gate))) * up;
     }
     for (uint row = 0u; row < 4u; ++row)
     {

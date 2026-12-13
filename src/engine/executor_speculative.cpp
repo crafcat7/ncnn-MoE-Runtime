@@ -44,36 +44,25 @@ static uint32_t mtp_columns(const CompiledModel& model) noexcept
     return model.descriptor.hidden_size;
 }
 
-static void grouped_rms_norm(const ActivationBuffer& input,
-                             const TensorData& weight,
-                             uint32_t group_size,
-                             uint32_t groups,
-                             float epsilon,
-                             float weight_offset,
-                             ActivationBuffer& output)
+// Normalize the hc-wide residual across all streams and split per-stream rows.
+static void mtp_residual_norm(const ActivationBuffer& residual,
+                              const TensorData& weight,
+                              uint32_t hidden_size,
+                              uint32_t stream_count,
+                              float epsilon,
+                              float weight_offset,
+                              ActivationBuffer& normalized,
+                              ActivationBuffer& stream_rows)
 {
-    output.reset(input.rows() * groups, group_size, false);
-    const bool bf16 = weight.dtype == DType::BFloat16;
-    const std::span<const uint16_t> bf16_w = bf16 ? weight.bfloat16_values() : std::span<const uint16_t>{};
-    const std::span<const float> f32_w = bf16 ? std::span<const float>{} : weight.float32_values();
-    for (size_t row = 0; row < input.rows(); ++row)
+    forward_rms_norm(residual, weight, epsilon, normalized, weight_offset);
+    stream_rows.reset(residual.rows() * stream_count, hidden_size, false);
+    for (size_t row = 0; row < residual.rows(); ++row)
     {
-        for (uint32_t group = 0; group < groups; ++group)
+        for (uint32_t stream = 0; stream < stream_count; ++stream)
         {
-            const size_t offset = static_cast<size_t>(group) * group_size;
-            const float* src = input.row(row) + offset;
-            float* dst = output.row(row * groups + group);
-            if (bf16)
-            {
-                bfloat16_rms_norm(dst, src, bf16_w.data() + offset, epsilon, weight_offset, group_size);
-                continue;
-            }
-            float sum_sq = 0.0f;
-            for (uint32_t col = 0; col < group_size; ++col)
-                sum_sq += src[col] * src[col];
-            const float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(group_size) + epsilon);
-            for (uint32_t col = 0; col < group_size; ++col)
-                dst[col] = src[col] * inv_rms * (f32_w[offset + col] + weight_offset);
+            std::copy_n(normalized.row(row) + static_cast<size_t>(stream) * hidden_size,
+                        hidden_size,
+                        stream_rows.row(row * stream_count + stream));
         }
     }
 }
@@ -381,20 +370,59 @@ static void forward_mtp_input(const CompiledModel& model,
     {
         const uint32_t hidden_size = model.descriptor.hidden_size;
         const uint32_t multiplier = model.descriptor.hyper_connection_multiplier;
+        if (model.speculative.mtp_fused_input_projection_weight != invalid_tensor_handle)
+        {
+            forward_rms_norm(target_hidden,
+                             model.weights.at(model.speculative.mtp_hidden_norm_weight),
+                             model.descriptor.norm_epsilon,
+                             scratch.gate,
+                             model.descriptor.norm_weight_offset);
+            ActivationBuffer& packed = scratch.fused_qkv;
+            packed.reset(target_hidden.rows() * multiplier, hidden_size * 2, false);
+            for (size_t row = 0; row < target_hidden.rows(); ++row)
+            {
+                const float* h_norm = scratch.gate.row(row);
+                for (uint32_t stream = 0; stream < multiplier; ++stream)
+                {
+                    float* destination = packed.row(row * multiplier + stream);
+                    std::copy_n(emb.row(row), hidden_size, destination);
+                    std::copy_n(h_norm + static_cast<size_t>(stream) * hidden_size, hidden_size,
+                                destination + hidden_size);
+                }
+            }
+            ActivationBuffer& projected = scratch.projected;
+            forward_linear(model.weights.at(model.speculative.mtp_fused_input_projection_weight),
+                           packed,
+                           projected,
+                           model.opt.optimization_flags,
+                           model.operators.find_weight(model.speculative.mtp_fused_input_projection_weight));
+            output.reset(target_hidden.rows(), expected_columns, false);
+            for (size_t row = 0; row < target_hidden.rows(); ++row)
+            {
+                for (uint32_t stream = 0; stream < multiplier; ++stream)
+                {
+                    std::copy_n(projected.row(row * multiplier + stream),
+                                hidden_size,
+                                output.row(row) + static_cast<size_t>(stream) * hidden_size);
+                }
+            }
+            return;
+        }
+        ActivationBuffer& h_norm_rows = scratch.query;
+        mtp_residual_norm(target_hidden,
+                          model.weights.at(model.speculative.mtp_hidden_norm_weight),
+                          hidden_size,
+                          multiplier,
+                          model.descriptor.norm_epsilon,
+                          model.descriptor.norm_weight_offset,
+                          scratch.gate,
+                          h_norm_rows);
         ActivationBuffer& e_proj = scratch.projected;
         forward_linear(model.weights.at(model.speculative.mtp_fc_embedding_weight),
                        emb,
                        e_proj,
                        model.opt.optimization_flags,
                        model.operators.find_weight(model.speculative.mtp_fc_embedding_weight));
-        ActivationBuffer& h_norm_rows = scratch.query;
-        grouped_rms_norm(target_hidden,
-                         model.weights.at(model.speculative.mtp_hidden_norm_weight),
-                         hidden_size,
-                         multiplier,
-                         model.descriptor.norm_epsilon,
-                         model.descriptor.norm_weight_offset,
-                         h_norm_rows);
         ActivationBuffer& h_proj = scratch.gate;
         forward_linear(model.weights.at(model.speculative.mtp_fc_hidden_weight),
                        h_norm_rows,
@@ -630,6 +658,34 @@ static Result<void> update_mtp_context(const CompiledModel& model,
                                         + target_hidden.rows() - 1;
     state.speculative_input_ids.clear();
     state.speculative_direct_alignment_ids.clear();
+    return {};
+}
+
+Result<void> replay_speculative_verify_rows(const CompiledModel& model,
+                                            SessionState& state,
+                                            size_t rows)
+{
+    if (rows == 0)
+        return {};
+    for (const CompiledLayerPlan& layer : model.net.layer_plans)
+    {
+        if (layer.attention.kind != AttentionKind::GatedDeltaNet)
+            continue;
+        if (layer.layer_id >= state.layers.size())
+        {
+            return Error{
+                ErrorCode::InternalError,
+                "verification replay layer cache is out of range"};
+        }
+        const CompiledOperator& operation = model.operators.at(layer.attention.gated_delta_vulkan_operator);
+        if (!operation.gated_delta
+            || !operation.gated_delta->replay_window(state.layers[layer.layer_id], rows))
+        {
+            return Error{
+                ErrorCode::InternalError,
+                "failed to replay the accepted verification rows through Vulkan Gated DeltaNet"};
+        }
+    }
     return {};
 }
 

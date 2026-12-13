@@ -155,6 +155,7 @@ struct ExpertScratch
     std::vector<size_t> wave_demand_indices;
     std::vector<std::shared_ptr<const void>> prepared_pins;
     std::vector<MoeCombineInput_vulkan> combine_inputs;
+    std::vector<ExpertRoute> identity_routes;
     bool backend_aggregated_output_valid = false;
     ActivationBuffer backend_aggregated_output;
     ActivationBuffer staged_merged;

@@ -628,6 +628,7 @@ if(TARGET ncnn)
             src/backends/vulkan/expert/dispatch.cpp
             src/backends/vulkan/expert/ffn_region.cpp
             src/backends/vulkan/expert/shared_ffn.cpp
+            src/backends/vulkan/expert/host_offload.cpp
             src/backends/vulkan/net/layer_head.cpp
             src/backends/vulkan/net/latent_layer.cpp
             src/backends/vulkan/net/memory.cpp
@@ -713,8 +714,7 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/hyper_connection_post.comp
         src/kernels/vulkan/router_select.comp
         src/kernels/vulkan/router_select_raw.comp
-        src/kernels/vulkan/expertbank_gate_up.comp
-        src/kernels/vulkan/expertbank_down.comp
+        src/kernels/vulkan/expertbank.comp
         src/kernels/vulkan/expertbank_combine.comp
         src/kernels/vulkan/latent_attention_transform.comp
         src/kernels/vulkan/latent_attention_compress.comp
@@ -736,9 +736,12 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/mxfp4_projection.comp
         src/kernels/vulkan/mxfp4_route_aggregation.comp
         src/kernels/vulkan/qnk_projection.comp
+        src/kernels/vulkan/qnk_expert_grouped.comp
         src/kernels/vulkan/qnk_decode_q8.comp
         src/kernels/vulkan/qnk_decode_bf16.comp
         src/kernels/vulkan/qnk_swiglu.comp
+        src/kernels/vulkan/host_offload.comp
+        src/kernels/vulkan/host_offload_accum.comp
     )
 
     set(NCNN_MOE_VULKAN_SHADER_HEADERS)
@@ -841,6 +844,10 @@ if(NCNN_MOE_BUILD_TESTS)
         add_executable(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test tests/test_${NCNN_MOE_MODEL_TEST}.cpp)
         target_link_libraries(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE ncnn::moe)
         target_compile_features(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE cxx_std_20)
+        target_compile_definitions(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE
+            NCNN_MOE_WITH_NCNN=$<BOOL:${NCNN_MOE_WITH_NCNN}>
+            NCNN_MOE_WITH_VULKAN=$<BOOL:${NCNN_MOE_WITH_VULKAN}>
+        )
         target_include_directories(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
         if(MSVC AND NCNN_MOE_MODEL_TEST STREQUAL "gguf_tokenizer")
             target_compile_options(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE /utf-8)

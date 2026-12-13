@@ -43,6 +43,9 @@ private:
     friend class GpuSegment_vulkan;
     friend class GpuSegmentContinuation_vulkan;
     friend class QnkExpert_vulkan;
+    // Reads the prepared weight storage and its bias segment for the grouped
+    // routed-Expert dispatch.
+    friend class VulkanExpertBackend;
     friend class GatedDeltaNet_vulkan;
     friend class HyperConnection_vulkan;
     friend class LayerHead_vulkan;
@@ -51,9 +54,16 @@ private:
     friend class GatedResidualLayer_vulkan;
     friend class GatedResidual_vulkan;
     friend class LatentAttention_vulkan;
+    friend class Mamba2_vulkan;
+    friend class DenseProjection;
 
+public:
     [[nodiscard]] bool record_forward(const ncnn::VkMat& input, ncnn::VkMat& output,
                                       ncnn::VkCompute& command) const;
+    [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
+    [[nodiscard]] const ncnn::Option& option() const noexcept;
+
+private:
     [[nodiscard]] bool use_cm2() const noexcept;
     void record(const ncnn::VkMat& input, ncnn::VkMat& output, ncnn::VkCompute& command,
                 uint32_t output_column_offset = 0) const;
@@ -61,8 +71,6 @@ private:
                 uint32_t output_column_offset, std::vector<ncnn::VkMat>& bindings,
                 std::vector<ncnn::vk_constant_type>& constants, const ncnn::VkMat* res = nullptr,
                 bool* res_fused = nullptr, bool bf16_out = false) const;
-    [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
-    [[nodiscard]] const ncnn::Option& option() const noexcept;
 
     [[nodiscard]] static std::shared_ptr<QnkLinear_vulkan> create_with_allocator(const TensorData& matrix,
                                                                                  const TensorData* bias,
@@ -133,6 +141,33 @@ public:
                               const ncnn::VkMat* res = nullptr,
                               bool* res_fused = nullptr) const;
 
+#if NCNN_MOE_WITH_VULKAN
+    struct PhaseScratch
+    {
+        ncnn::VkMat gate_gpu;
+        ncnn::VkMat up_gpu;
+        ncnn::VkMat intermediate_gpu;
+        bool use_bf16_inter = false;
+        bool use_bf16_gate_up = false;
+        uint32_t rows = 0;
+    };
+
+    [[nodiscard]] bool record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps,
+                                      ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
+                                      std::vector<ncnn::VkMat>& bindings,
+                                      std::vector<ncnn::vk_constant_type>& constants) const;
+    void record_swiglu(const PhaseScratch& ps, ncnn::VkCompute& command,
+                       std::vector<ncnn::VkMat>& bindings,
+                       std::vector<ncnn::vk_constant_type>& constants) const;
+    [[nodiscard]] bool record_down(const ncnn::VkMat& input, const PhaseScratch& ps,
+                                   ncnn::VkMat& output, ncnn::VkCompute& command,
+                                   std::vector<ncnn::VkMat>& workspace,
+                                   std::vector<ncnn::VkMat>& bindings,
+                                   std::vector<ncnn::vk_constant_type>& constants,
+                                   const ncnn::VkMat* res = nullptr,
+                                   bool* res_fused = nullptr) const;
+#endif
+
 private:
     friend class VulkanExpertBackend;
 
@@ -149,6 +184,7 @@ private:
                                                                        ExpertActivation activation,
                                                                        const VulkanRuntimePtr& vulkan_runtime,
                                                                        uint64_t optimization_flags,
+                                                                       bool interleaved_gate_up_rows = false,
                                                                        VkWeightBatch* upload_batch = nullptr);
     [[nodiscard]] static bool forward_batch(std::span<const QnkExpert_vulkan*> experts,
                                             std::span<const ActivationBuffer*> inputs,

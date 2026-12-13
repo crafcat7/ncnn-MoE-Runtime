@@ -55,7 +55,8 @@ private:
 
 #if NCNN_MOE_WITH_VULKAN
 std::shared_ptr<ncnn::Pipeline> residual_pipeline(const std::shared_ptr<VulkanContext>& context,
-                                                  const ncnn::Option& opt);
+                                                  const ncnn::Option& opt,
+                                                  uint32_t ple_encoding = 0xffffffffu);
 void residual_record(const ncnn::Pipeline* pipeline, uint32_t mode, uint32_t hidden, uint32_t copies,
                      uint32_t rows, uint32_t columns, float epsilon, float offset,
                      std::initializer_list<ncnn::VkMat> values, ncnn::VkCompute& cmd,

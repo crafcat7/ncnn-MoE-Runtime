@@ -1501,12 +1501,12 @@ void test_speculative_generation()
             head_operator = {};
             // The small fixture uses the generic Vulkan Linear implementation
             // for both dtypes; native BF16 projections require wider inputs.
-            head_operator.linear = Linear::create(compiled.weights.at(compiled.lm_head_weight),
-                                                  nullptr,
-                                                  automatic_vulkan_device_index,
-                                                  vulkan_runtime,
-                                                  compiled.opt.optimization_flags);
-            check(static_cast<bool>(head_operator.linear));
+            head_operator.command_graph_linear = Linear::create(compiled.weights.at(compiled.lm_head_weight),
+                                                                nullptr,
+                                                                automatic_vulkan_device_index,
+                                                                vulkan_runtime,
+                                                                compiled.opt.optimization_flags);
+            check(static_cast<bool>(head_operator.command_graph_linear));
             compiled.vulkan_runtime = vulkan_runtime;
             compiled.opt.hybrid_mode = HybridMode::CpuOnly;
             check(static_cast<bool>(build_graph(compiled, false)));
@@ -2525,6 +2525,244 @@ void test_generic_mtp_int4_cache_key()
         check(gpu_cache.bfloat16_keys.empty() && gpu_cache.bfloat16_values.empty());
         check(!gpu_cache.vulkan_attention_state_unknown);
     }
+}
+
+static void require_same_logits(const std::vector<std::vector<float>>& expected,
+                                const std::vector<std::vector<float>>& actual,
+                                float tolerance)
+{
+    check(actual.size() == expected.size());
+    for (size_t row = 0; row < expected.size(); ++row)
+    {
+        check(actual[row].size() == expected[row].size());
+        for (size_t column = 0; column < expected[row].size(); ++column)
+            check_near(actual[row][column], expected[row][column], tolerance);
+    }
+}
+
+// The host-overlap lane runs a layer's independent device work (Shared Expert)
+// on a persistent worker while the caller keeps its routed CPU Expert wave on
+// the current thread. This exercises the concurrency contract directly: a
+// serialized callback would wait forever on the caller's rendezvous.
+static void test_host_overlap_lane()
+{
+    {
+        HostOverlapLane lane;
+        check(!lane.start(MoEOverlap{}));
+        lane.wait();
+    }
+
+    struct Rendezvous
+    {
+        std::atomic<bool> worker_started{false};
+        std::atomic<bool> main_ready{false};
+        std::atomic<int> completed{0};
+    };
+    const auto run = [](void* raw) {
+        Rendezvous& rendezvous = *static_cast<Rendezvous*>(raw);
+        rendezvous.worker_started.store(true, std::memory_order_release);
+        // Bounded so an inline fallback (worker unavailable) fails the test
+        // instead of hanging it.
+        const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!rendezvous.main_ready.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::yield();
+        }
+        rendezvous.completed.fetch_add(1, std::memory_order_acq_rel);
+    };
+    Rendezvous rendezvous;
+    HostOverlapLane lane;
+    check(lane.start(MoEOverlap{&rendezvous, run}));
+    // Stand-in for the routed CPU Expert wave: the caller never waits before
+    // finishing its own work.
+    for (int spin = 0; spin < 100000
+                       && !rendezvous.worker_started.load(std::memory_order_acquire);
+         ++spin)
+    {
+        std::this_thread::yield();
+    }
+    check(rendezvous.worker_started.load(std::memory_order_acquire));
+    rendezvous.main_ready.store(true, std::memory_order_release);
+    lane.wait();
+    check(rendezvous.completed.load(std::memory_order_acquire) == 1);
+    lane.wait();
+
+    // The same lane serves the next layer/token without creating a thread.
+    rendezvous.main_ready.store(false, std::memory_order_release);
+    rendezvous.worker_started.store(false, std::memory_order_release);
+    check(lane.start(MoEOverlap{&rendezvous, run}));
+    for (int spin = 0; spin < 100000
+                       && !rendezvous.worker_started.load(std::memory_order_acquire);
+         ++spin)
+    {
+        std::this_thread::yield();
+    }
+    rendezvous.main_ready.store(true, std::memory_order_release);
+    lane.wait();
+    check(rendezvous.completed.load(std::memory_order_acquire) == 2);
+}
+
+void test_host_layer_expert_execution()
+{
+    test_host_overlap_lane();
+    // 1. Host payload cache API: a file-backed Qn_K pair pages into host memory
+    // in its native block encoding (no dequantization) under the host ARC
+    // budget, and repeat acquisition reuses the same resident pair.
+    constexpr uint32_t columns = 256;
+    {
+        ScopedTestDirectory directory("ncnn_moe_host_expert_cache_test_");
+        const std::filesystem::path path = directory.path() / "host_experts.bin";
+        const uint64_t gate_size = qnk_storage_bytes(DType::Q4K, 8, columns);
+        const uint64_t down_size = qnk_storage_bytes(DType::Q4K, 4, columns);
+        check(gate_size != 0 && down_size != 0);
+        std::vector<uint8_t> bank(static_cast<size_t>(gate_size + down_size));
+        for (size_t index = 0; index < bank.size(); ++index)
+            bank[index] = static_cast<uint8_t>(index * 29 + 7);
+        {
+            std::ofstream stream(path, std::ios::binary);
+            stream.write(reinterpret_cast<const char*>(bank.data()), static_cast<std::streamsize>(bank.size()));
+        }
+        const auto make_tensor = [&path, columns](uint32_t rows, uint64_t offset, uint64_t size) {
+            TensorData tensor;
+            tensor.dtype = DType::Q4K;
+            tensor.shape = {rows, columns};
+            tensor.qnk_interleave_rows = false;
+            auto storage = std::make_shared<MxFp4FileStorage>();
+            storage->blocks_path = path.string();
+            storage->blocks_offset = offset;
+            storage->blocks_size = size;
+            tensor.mxfp4_file_storage = std::move(storage);
+            return tensor;
+        };
+        TensorData gate = make_tensor(8, 0, gate_size);
+        TensorData down = make_tensor(4, gate_size, down_size);
+        const uint64_t pair_bytes = gate_size + down_size;
+        ExpertCache cache(pair_bytes, 1, {}, ExpertIoMode::Buffered);
+
+        const std::string key = ExpertCache::make_pair_key(gate, down);
+        std::array<ExpertCachePairRequest, 1> requests{{&gate, &down, 0, std::string_view(key), {}}};
+        std::array<ExpertCacheLease, 1> leases;
+        const ExpertCacheStatistics baseline = cache.statistics();
+        auto first = cache.wait_acquire_host_pairs(requests, leases, 1);
+        check(static_cast<bool>(first));
+        check(first.value() == 1);
+        check(static_cast<bool>(leases[0].gate_up) && static_cast<bool>(leases[0].down));
+        check(leases[0].gate_up->qnk_values().size() == gate_size);
+        check(leases[0].down->qnk_values().size() == down_size);
+        check(std::equal(bank.begin(), bank.begin() + static_cast<std::ptrdiff_t>(gate_size),
+                         leases[0].gate_up->qnk_values().begin()));
+        check(std::equal(bank.begin() + static_cast<std::ptrdiff_t>(gate_size), bank.end(),
+                         leases[0].down->qnk_values().begin()));
+        ExpertCacheStatistics statistics = cache.statistics();
+        check(statistics.misses == baseline.misses + 1 && statistics.hits == baseline.hits);
+        check(statistics.resident_size == pair_bytes);
+
+        const ExpertCacheStatistics after_first = cache.statistics();
+        auto acquired = cache.wait_acquire_host_pairs(requests, leases, 1);
+        check(static_cast<bool>(acquired));
+        check(acquired.value() == 1);
+        check(leases[0].gate_up && leases[0].down);
+        check(leases[0].gate_up->qnk_values().size() + leases[0].down->qnk_values().size() == pair_bytes);
+        statistics = cache.statistics();
+        check(statistics.hits == after_first.hits + 1 && statistics.misses == after_first.misses);
+        // Host leases reuse the same resident entry: one host copy, one budget.
+        check(statistics.resident_size == pair_bytes);
+    }
+
+    // 2. Host placement executes the routed Expert group from host payloads and
+    // publishes the same logits as the CPU reference, with host-only counters.
+    TemporaryModelPackage package;
+    TestRuntime runtime;
+    Option cpu_options;
+    cpu_options.hybrid_mode = HybridMode::CpuOnly;
+    auto model = runtime.load_model(package.path(), cpu_options);
+    check(static_cast<bool>(model));
+    const CompiledModel& compiled = model_compiled(*model.value());
+    const std::array<int32_t, 3> prompt = {0, 1, 2};
+    SessionState reference_state;
+    SessionStatistics reference_statistics;
+    auto reference = forward_model(compiled, prompt, reference_statistics, reference_state, 0, LogitsOutput::All);
+    check(static_cast<bool>(reference));
+    const std::vector<std::vector<float>> expected = batch_to_vectors(reference_state.logits);
+
+    CompiledModel host_model = compiled;
+    host_model.opt.hybrid_mode = HybridMode::HybridExperts;
+    const MoeBlockPlan& moe = host_model.net.layer_plans.front().moe;
+    check(!moe.experts.empty());
+    host_model.opt.expert_host_layers = 1;
+    check(is_host_expert_layer(host_model, moe, 0));
+    check(!is_host_expert_layer(host_model, moe, 1));
+    MoeBlockPlan foreign_copy = moe;
+    check(!is_host_expert_layer(host_model, foreign_copy, 0));
+    host_model.opt.hybrid_mode = HybridMode::CpuOnly;
+    check(!is_host_expert_layer(host_model, moe, 0));
+    host_model.opt.hybrid_mode = HybridMode::HybridExperts;
+
+    SessionState host_state;
+    SessionStatistics host_statistics;
+    auto placed = forward_model(host_model, prompt, host_statistics, host_state, 0, LogitsOutput::All);
+    check(static_cast<bool>(placed));
+    require_same_logits(expected, batch_to_vectors(host_state.logits), 1e-5f);
+    check(host_statistics.expert_batches > 0);
+    check(host_statistics.expert_cpu_batches == 0 && host_statistics.expert_cpu_routes == 0
+          && host_statistics.expert_gpu_routes == 0 && host_statistics.expert_cpu_fallbacks == 0);
+
+    // Decode exercises the single-row host path (direct input, no route gather).
+    const std::array<int32_t, 1> next = {3};
+    auto reference_decode = forward_model(compiled, next, reference_statistics, reference_state,
+                                          prompt.size(), LogitsOutput::Last);
+    check(static_cast<bool>(reference_decode));
+    const std::vector<std::vector<float>> expected_decode = batch_to_vectors(reference_state.logits);
+    auto host_decode = forward_model(host_model, next, host_statistics, host_state,
+                                     prompt.size(), LogitsOutput::Last);
+    check(static_cast<bool>(host_decode));
+    require_same_logits(expected_decode, batch_to_vectors(host_state.logits), 1e-5f);
+    check(host_statistics.expert_cpu_routes == 0 && host_statistics.expert_gpu_routes == 0);
+
+    // 3. The same hybrid placement with zero host layers keeps the device/CPU
+    // fallback counters and produces identical logits, i.e. host placement is
+    // the only difference between the two configurations.
+    CompiledModel fallback_model = compiled;
+    fallback_model.opt.hybrid_mode = HybridMode::HybridExperts;
+    fallback_model.opt.expert_host_layers = 0;
+    SessionState fallback_state;
+    SessionStatistics fallback_statistics;
+    auto fallback = forward_model(fallback_model, prompt, fallback_statistics, fallback_state, 0, LogitsOutput::All);
+    check(static_cast<bool>(fallback));
+    require_same_logits(expected, batch_to_vectors(fallback_state.logits), 1e-5f);
+    check(fallback_statistics.expert_cpu_batches > 0);
+
+    // 4. Hybrid integration on a usable Vulkan device. The fixture keeps its
+    // resident F32 Experts on the CPU in both runs, so this covers the GPU
+    // attention/Combine plumbing around the host lane rather than device Expert
+    // kernels; environments without a usable device, or where the unmodified
+    // hybrid model cannot execute, skip the comparison.
+    TestRuntime device_runtime;
+    if (!has_usable_vulkan_device(device_runtime.info(), RuntimeVulkan))
+        return;
+    Option hybrid_options;
+    hybrid_options.hybrid_mode = HybridMode::HybridExperts;
+    auto device_model = device_runtime.load_model(package.path(), hybrid_options);
+    if (!device_model)
+        return;
+    const CompiledModel& device = model_compiled(*device_model.value());
+    SessionState device_state;
+    SessionStatistics device_statistics;
+    auto device_run = forward_model(device, prompt, device_statistics, device_state, 0, LogitsOutput::All);
+    if (!device_run)
+        return;
+    CompiledModel device_host = device;
+    device_host.opt.expert_host_layers = 1;
+    SessionState device_host_state;
+    SessionStatistics device_host_statistics;
+    auto device_host_run = forward_model(device_host, prompt, device_host_statistics,
+                                         device_host_state, 0, LogitsOutput::All);
+    check(static_cast<bool>(device_host_run));
+    require_same_logits(batch_to_vectors(device_state.logits),
+                        batch_to_vectors(device_host_state.logits), 1e-4f);
+    if (device.opt.hybrid_mode == HybridMode::HybridExperts)
+        check(device_host_statistics.expert_gpu_routes == 0);
 }
 
 } // namespace moe

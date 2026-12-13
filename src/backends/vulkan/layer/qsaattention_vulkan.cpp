@@ -3,6 +3,7 @@
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/kv_alloc.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
+#include "backends/vulkan/linear/dense_projection.h"
 #include "backends/vulkan/linear/qnk.h"
 #include "kernels/statecache.h"
 #include "kernels/vulkan/qsa_attention.comp.hex.h"
@@ -48,12 +49,15 @@ public:
     uint32_t hidden = 0;
     float concentration = 1.0f;
     std::shared_ptr<QnkLinear_vulkan> fused_qkvgi;
-    std::shared_ptr<QnkLinear_vulkan> query;
-    std::shared_ptr<QnkLinear_vulkan> key;
-    std::shared_ptr<QnkLinear_vulkan> value;
-    std::shared_ptr<QnkLinear_vulkan> gate;
-    std::shared_ptr<QnkLinear_vulkan> index;
-    std::shared_ptr<QnkLinear_vulkan> output;
+    // One projection family slot per architecture weight. Each slot resolves to
+    // the FP8 macro operator or the Qn_K operator from that weight's dtype, so
+    // a layer may mix blockwise FP8 and Qn_K/BF16/F32/INT4 projections.
+    DenseProjection query;
+    DenseProjection key;
+    DenseProjection value;
+    DenseProjection gate;
+    DenseProjection index;
+    DenseProjection output;
     std::shared_ptr<RmsNorm_vulkan> norm;
     ncnn::VkMat query_norm;
     ncnn::VkMat key_norm;
@@ -174,47 +178,62 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
     impl.plan = plan;
     impl.hidden = hidden;
 
-    const auto projection = [&](TensorHandle weight, TensorHandle bias) {
-        return QnkLinear_vulkan::create(weights.at(weight), bias < weights.size() ? &weights.at(bias) : nullptr,
-                                        device_index, runtime, optimization_flags);
-    };
     const bool has_gate = has_flag(plan.flags, AttentionBlockOutputGate);
-    std::vector<const TensorData*> fuse_matrices = {
-        &weights.at(plan.query_weight),
-        &weights.at(plan.key_weight),
-        &weights.at(plan.value_weight),
-        &weights.at(plan.qsa_query_key_weight),
+    const auto is_float8 = [&weights](TensorHandle handle) {
+        return handle < weights.size() && weights.at(handle).dtype == DType::Float8E4M3;
     };
-    std::vector<const TensorData*> fuse_biases = {
-        plan.query_bias < weights.size() ? &weights.at(plan.query_bias) : nullptr,
-        plan.key_bias < weights.size() ? &weights.at(plan.key_bias) : nullptr,
-        plan.value_bias < weights.size() ? &weights.at(plan.value_bias) : nullptr,
-        nullptr,
+    const auto dense_projection = [&](TensorHandle weight, TensorHandle bias) {
+        return DenseProjection::create(weights.at(weight),
+                                       bias < weights.size() ? &weights.at(bias) : nullptr,
+                                       device_index, runtime, optimization_flags);
     };
+    // The Qn_K fused projection cannot consume blockwise FP8 weights. When every
+    // fused input is non-F8 the fused operator still applies; mixing families
+    // falls back to one independently selected projection per weight.
+    bool fused_eligible = !is_float8(plan.query_weight) && !is_float8(plan.key_weight)
+                          && !is_float8(plan.value_weight) && !is_float8(plan.qsa_query_key_weight);
     if (has_gate)
+        fused_eligible = fused_eligible && !is_float8(plan.output_gate_weight);
+    if (fused_eligible)
     {
-        fuse_matrices.push_back(&weights.at(plan.output_gate_weight));
-        fuse_biases.push_back(nullptr);
+        std::vector<const TensorData*> fuse_matrices = {
+            &weights.at(plan.query_weight),
+            &weights.at(plan.key_weight),
+            &weights.at(plan.value_weight),
+            &weights.at(plan.qsa_query_key_weight),
+        };
+        std::vector<const TensorData*> fuse_biases = {
+            plan.query_bias < weights.size() ? &weights.at(plan.query_bias) : nullptr,
+            plan.key_bias < weights.size() ? &weights.at(plan.key_bias) : nullptr,
+            plan.value_bias < weights.size() ? &weights.at(plan.value_bias) : nullptr,
+            nullptr,
+        };
+        if (has_gate)
+        {
+            fuse_matrices.push_back(&weights.at(plan.output_gate_weight));
+            fuse_biases.push_back(nullptr);
+        }
+        impl.fused_qkvgi = QnkLinear_vulkan::create_fused(fuse_matrices, fuse_biases,
+                                                          device_index, runtime, optimization_flags);
     }
-    impl.fused_qkvgi = QnkLinear_vulkan::create_fused(fuse_matrices, fuse_biases,
-                                                      device_index, runtime, optimization_flags);
+    impl.output = dense_projection(plan.output_weight, plan.output_bias);
     if (!impl.fused_qkvgi)
     {
-        impl.query = projection(plan.query_weight, plan.query_bias);
-        impl.key = projection(plan.key_weight, plan.key_bias);
-        impl.value = projection(plan.value_weight, plan.value_bias);
-        impl.index = projection(plan.qsa_query_key_weight, invalid_tensor_handle);
+        impl.query = dense_projection(plan.query_weight, plan.query_bias);
+        impl.key = dense_projection(plan.key_weight, plan.key_bias);
+        impl.value = dense_projection(plan.value_weight, plan.value_bias);
+        impl.index = dense_projection(plan.qsa_query_key_weight, invalid_tensor_handle);
         if (has_gate)
-            impl.gate = projection(plan.output_gate_weight, invalid_tensor_handle);
+            impl.gate = dense_projection(plan.output_gate_weight, invalid_tensor_handle);
+        if (!impl.query.valid() || !impl.key.valid() || !impl.value.valid() || !impl.index.valid()
+            || (has_gate && !impl.gate.valid()))
+            return {};
     }
-    impl.output = projection(plan.output_weight, plan.output_bias);
-    if (!impl.output
-        || (!impl.fused_qkvgi
-            && (!impl.query || !impl.key || !impl.value || !impl.index || (has_gate && !impl.gate))))
+    if (!impl.output.valid())
         return {};
 
-    impl.context = impl.output->context();
-    impl.opt = impl.output->option();
+    impl.context = impl.output.context();
+    impl.opt = impl.output.option();
 
     if (plan.pre_attention_norm_weight != invalid_tensor_handle)
     {
@@ -580,14 +599,15 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     }
     else
     {
-        if (!impl.query->record_forward(normalized, query, command)
-            || !impl.key->record_forward(normalized, key, command)
-            || !impl.value->record_forward(normalized, value, command)
-            || !impl.index->record_forward(normalized, index, command)
-            || (impl.gate && !impl.gate->record_forward(normalized, gate, command)))
+        if (!impl.query.record(normalized, query, command, storage)
+            || !impl.key.record(normalized, key, command, storage)
+            || !impl.value.record(normalized, value, command, storage)
+            || !impl.index.record(normalized, index, command, storage)
+            || (impl.gate.valid() && !impl.gate.record(normalized, gate, command, storage)))
             return false;
-        ticket.dispatches += 4 + (impl.gate ? 1 : 0);
-        if (!impl.gate)
+        ticket.dispatches += impl.query.dispatches() + impl.key.dispatches() + impl.value.dispatches()
+                             + impl.index.dispatches() + (impl.gate.valid() ? impl.gate.dispatches() : 0);
+        if (!impl.gate.valid())
             gate = query;
     }
 
@@ -670,7 +690,7 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
         ++ticket.dispatches;
     }
 
-    if (!impl.output->record_forward(attended, output, command))
+    if (!impl.output.record(attended, output, command, storage))
         return false;
     ++ticket.dispatches;
 

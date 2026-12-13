@@ -277,7 +277,7 @@ static size_t resident_ffn_projections(const CompiledModel& model)
     size_t count = 0;
     for (const CompiledLayerPlan& layer : model.net.layer_plans)
         for (TensorHandle handle : {layer.dense_ffn.gate_weight, layer.dense_ffn.up_weight, layer.dense_ffn.down_weight})
-            if (model.operators.at_weight(handle).bfloat16 || model.operators.at_weight(handle).linear)
+            if (model.operators.at_weight(handle).bfloat16 || model.operators.at_weight(handle).command_graph_linear)
                 ++count;
     return count;
 }
@@ -398,7 +398,7 @@ static bool test_partial_gpu_budget(const std::filesystem::path& root, const Gpu
     if (head_storage != 0)
     {
         const CompiledOperator& head = model.operators.at_weight(model.lm_head_weight);
-        check(head.bfloat16 || head.linear || head.qnk || head.float8,
+        check(head.bfloat16 || head.command_graph_linear || head.qnk || head.float8,
               "a supported LM head was left on CPU with available GPU capacity");
     }
     const DenseBudgetTrace actual = execute_budget_model(model);
@@ -710,7 +710,7 @@ static bool test_dynamic_gpu_cache(const std::filesystem::path& root, const GpuI
         check(static_cast<bool>(compiled), compiled ? "" : compiled.error().message);
         check_dynamic_dense_plan(model, entry_size, false);
         const CompiledOperator& head = model.operators.at_weight(model.lm_head_weight);
-        check((head.bfloat16 || head.linear || head.qnk || head.float8)
+        check((head.bfloat16 || head.command_graph_linear || head.qnk || head.float8)
                   && model.weights.at(model.lm_head_weight).bfloat16_values().empty(),
               "host-release fixture did not release a persistent Vulkan projection");
     }
@@ -973,10 +973,10 @@ static void run_dense_package(const std::filesystem::path& root, bool tied, bool
     if (quantized)
     {
         Option packed = opt;
-        packed.cpu_packed_weight_mode = CpuPackedWeightMode::Enabled;
+        packed.optimization_flags |= OptimizationCpuPackedWeights;
         auto unsupported = runtime.load_model(root, packed);
         check(!unsupported && unsupported.error().code == ErrorCode::UnsupportedModel
-                  && unsupported.error().message.find("CpuPackedWeightMode::Disabled") != std::string::npos,
+                  && unsupported.error().message.find("OptimizationCpuPackedWeights") != std::string::npos,
               "dense packed weights must be rejected before loading");
     }
 

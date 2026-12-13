@@ -39,7 +39,8 @@ layout(push_constant) uniform parameter
     uint intermediate_columns;
     uint block_count;
     uint token_count;
-    // 0 = GptOss SwiGLU, 1 = DeepSeek SwiGLU, 2 = SiLU, 3 = ungated ReLU^2.
+    // 0 = GptOss SwiGLU, 1 = DeepSeek SwiGLU, 2 = SiLU, 3 = ungated ReLU^2,
+    // 4 = GELU-tanh.
     uint activation;
     float activation_limit;
 }
@@ -76,6 +77,13 @@ float mxfp4_product(float value, float input_value, float scale)
 #else
     return value * input_value * scale;
 #endif
+}
+
+float gelu_tanh(float value)
+{
+    const float coefficient = 0.7978845608028654; // sqrt(2/pi)
+    const float cubic = 0.044715;
+    return 0.5 * value * (1.0 + tanh(coefficient * (value + cubic * value * value * value)));
 }
 
 shared float gate_partial[workgroup_size];
@@ -177,21 +185,14 @@ void main()
                 gate = min(gate, p.activation_limit);
                 up = clamp(up, -p.activation_limit, p.activation_limit);
             }
-            if (p.activation == 2)
-            {
-                const float silu = gate / (1.0 + exp(-gate));
-                output_data[token * p.intermediate_columns + intermediate_column] = silu * up;
-            }
-            else if (p.activation == 1)
-            {
-                const float silu = gate / (1.0 + exp(-gate));
-                output_data[token * p.intermediate_columns + intermediate_column] = silu * up;
-            }
+            float activated;
+            if (p.activation == 4)
+                activated = gelu_tanh(gate) * up;
+            else if (p.activation == 2 || p.activation == 1)
+                activated = (gate / (1.0 + exp(-gate))) * up;
             else
-            {
-                const float silu = gate / (1.0 + exp(-1.702 * gate));
-                output_data[token * p.intermediate_columns + intermediate_column] = silu * (up + 1.0);
-            }
+                activated = (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0);
+            output_data[token * p.intermediate_columns + intermediate_column] = activated;
         }
     }
 }

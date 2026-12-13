@@ -210,6 +210,34 @@ uint64_t Bfloat16Linear_vulkan::storage_bytes(const TensorData&, uint64_t) noexc
     return 0;
 }
 
+uint64_t Bfloat16Linear_vulkan::shape_storage_bytes(uint32_t, uint32_t, uint64_t) noexcept
+{
+    return 0;
+}
+
+bool Bfloat16Linear_vulkan::int8_compatible(const TensorData&, uint32_t&, uint32_t&) noexcept
+{
+    return false;
+}
+
+uint64_t Bfloat16Linear_vulkan::int8_storage_bytes(const TensorData&, uint64_t) noexcept
+{
+    return 0;
+}
+
+std::shared_ptr<Bfloat16Linear_vulkan> Bfloat16Linear_vulkan::create_int8(const TensorData&, const TensorData*,
+                                                                          uint32_t, const VulkanRuntimePtr&, uint64_t)
+{
+    return {};
+}
+
+std::shared_ptr<Bfloat16Linear_vulkan> Bfloat16Linear_vulkan::create_fused_int8(const std::vector<const TensorData*>&,
+                                                                                const std::vector<const TensorData*>&,
+                                                                                uint32_t, const VulkanRuntimePtr&, uint64_t)
+{
+    return {};
+}
+
 std::shared_ptr<Bfloat16Linear_vulkan> Bfloat16Linear_vulkan::create(const TensorData&, const TensorData*,
                                                                      uint32_t, const VulkanRuntimePtr&, uint64_t)
 {
@@ -316,14 +344,6 @@ Bfloat16Expert_vulkan::Bfloat16Expert_vulkan()
 
 Bfloat16Expert_vulkan::~Bfloat16Expert_vulkan() = default;
 
-std::shared_ptr<Bfloat16Expert_vulkan> Bfloat16Expert_vulkan::create(const TensorData&, const TensorData*,
-                                                                     const TensorData&, const TensorData*,
-                                                                     float, uint32_t, ExpertActivation,
-                                                                     const VulkanRuntimePtr&, uint64_t)
-{
-    return {};
-}
-
 std::vector<uint64_t> Bfloat16Expert_vulkan::scratch_elements(uint32_t, uint64_t)
 {
     return {};
@@ -344,6 +364,16 @@ Float8Linear_vulkan::Float8Linear_vulkan()
 }
 
 Float8Linear_vulkan::~Float8Linear_vulkan() = default;
+
+uint64_t Float8Linear_vulkan::storage_bytes(uint32_t, uint32_t, uint32_t, uint64_t) noexcept
+{
+    return 0;
+}
+
+uint64_t Float8Linear_vulkan::storage_bytes(const TensorData&, uint64_t) noexcept
+{
+    return 0;
+}
 
 std::shared_ptr<Float8Linear_vulkan> Float8Linear_vulkan::create(const TensorData&, const TensorData*, uint32_t,
                                                                  uint32_t, const VulkanRuntimePtr&, uint64_t)
@@ -438,6 +468,29 @@ uint32_t Float8Linear_vulkan::input_columns() const noexcept
 uint32_t Float8Linear_vulkan::output_columns() const noexcept
 {
     return 0;
+}
+
+class Float8Expert_vulkan::Implementation
+{
+};
+
+Float8Expert_vulkan::Float8Expert_vulkan()
+    : d(new Implementation)
+{
+}
+
+Float8Expert_vulkan::~Float8Expert_vulkan() = default;
+
+std::shared_ptr<Float8Expert_vulkan> Float8Expert_vulkan::create(const TensorData&, const TensorData&,
+                                                                 const TensorData&, float, uint32_t,
+                                                                 ExpertActivation, const VulkanRuntimePtr&, uint64_t)
+{
+    return {};
+}
+
+bool Float8Expert_vulkan::forward(const ActivationBuffer&, ActivationBuffer&) const
+{
+    return false;
 }
 
 class Mxfp4Linear_vulkan::Implementation
@@ -938,11 +991,11 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create(const TensorData&, co
 
 std::shared_ptr<Attention_vulkan> Attention_vulkan::create_native(const TensorData&, const TensorData*,
                                                                   const TensorData*, const TensorData*,
-                                                                  const std::array<CompiledOperator, 5>&,
+                                                                  const std::array<DenseProjection, 5>&,
                                                                   const AttentionConfig_vulkan&,
                                                                   std::shared_ptr<QnkLinear_vulkan>,
                                                                   const TensorData*, const TensorData*,
-                                                                  const std::array<CompiledOperator, 5>*,
+                                                                  const std::array<DenseProjection, 5>*,
                                                                   std::shared_ptr<QnkLinear_vulkan>)
 {
     return {};
@@ -1149,6 +1202,11 @@ void RecurrentState_vulkan::complete_transaction() noexcept
 {
 }
 
+bool RecurrentState_vulkan::has_active_transaction() const noexcept
+{
+    return false;
+}
+
 bool RecurrentState_vulkan::prepare_cpu_state(const std::vector<float>&, const std::vector<float>&)
 {
     return false;
@@ -1206,13 +1264,12 @@ std::shared_ptr<GatedDeltaNet_vulkan> GatedDeltaNet_vulkan::create(const std::sh
     return {};
 }
 
-std::shared_ptr<GatedDeltaNet_vulkan> GatedDeltaNet_vulkan::create_quantized(std::span<const std::shared_ptr<QnkLinear_vulkan>>,
-                                                                             const TensorData&, const TensorData&,
-                                                                             const TensorData&, const TensorData&,
-                                                                             const std::shared_ptr<QnkLinear_vulkan>&,
-                                                                             uint32_t, uint32_t, uint32_t, uint32_t,
-                                                                             uint32_t, float, bool, uint32_t, float,
-                                                                             uint32_t, const VulkanRuntimePtr&, uint64_t)
+std::shared_ptr<GatedDeltaNet_vulkan> GatedDeltaNet_vulkan::create_projections(const GatedDeltaProjectionSet_vulkan&,
+                                                                               const TensorData&, const TensorData&,
+                                                                               const TensorData&, const TensorData&,
+                                                                               uint32_t, uint32_t, uint32_t, uint32_t,
+                                                                               uint32_t, float, bool, uint32_t, float,
+                                                                               uint32_t, const VulkanRuntimePtr&, uint64_t)
 {
     return {};
 }
@@ -1228,6 +1285,11 @@ bool GatedDeltaNet_vulkan::forward_input_rms_norm(const ActivationBuffer&, Layer
 }
 
 bool GatedDeltaNet_vulkan::has_input_rms_norm() const noexcept
+{
+    return false;
+}
+
+bool GatedDeltaNet_vulkan::replay_window(LayerCache&, size_t) const
 {
     return false;
 }
@@ -1257,6 +1319,10 @@ std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloa
                                                      const std::shared_ptr<Bfloat16Linear_vulkan>&,
                                                      const std::shared_ptr<Linear>&,
                                                      const std::shared_ptr<Linear>&,
+                                                     const std::shared_ptr<QnkLinear_vulkan>&,
+                                                     const std::shared_ptr<QnkLinear_vulkan>&,
+                                                     const std::shared_ptr<Float8Linear_vulkan>&,
+                                                     const std::shared_ptr<Float8Linear_vulkan>&,
                                                      const TensorData&, const TensorData*,
                                                      const TensorData&, const TensorData&,
                                                      const TensorData&, const TensorData&,

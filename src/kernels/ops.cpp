@@ -139,21 +139,21 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
     if (quantized_input_scratch == &input)
         return false;
     const DType dtype = weights[0]->dtype;
-    if (is_qnk_dtype(dtype) && (qnk_block_size(dtype) == 32 || dtype == DType::IQ4XS || dtype == DType::NvFp4)
-#if defined(__aarch64__) || defined(_M_ARM64)
-        || is_qnk_dtype(dtype)
-#endif
-    )
+    if (is_qnk_dtype(dtype))
     {
-        if (matrix_count != 2)
-            return false;
+        // Paired QnK GEMMs share activation quantization; 4-way QKV+gate splits into two pairs via q8_input.
+        for (size_t i = 1; i < matrix_count; ++i)
+        {
+            if (weights[i]->dtype != dtype)
+                return false;
+        }
         for (size_t i = 0; i < matrix_count; ++i)
         {
             const CompiledOperator* op = owners ? owners[i] : nullptr;
             if (has_vulkan_linear_operator(op))
                 return false;
         }
-        std::array<std::shared_ptr<const QnKPack>*, 2> sidecars{};
+        std::array<std::shared_ptr<const QnKPack>*, 4> sidecars{};
         bool allow_pack = true;
         if (owners)
         {
@@ -166,19 +166,19 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
             }
         }
         const auto sidecar_span = std::span<std::shared_ptr<const QnKPack>* const>(sidecars.data(), matrix_count);
-        std::array<DType, 2> activation_dtypes{};
-        for (size_t index = 0; index < matrix_count; ++index)
-            activation_dtypes[index] = weights[index]->dtype;
-        return forward_linear_qnk(matrices,
-                                  input,
-                                  outputs,
-                                  allow_pack && has_flag(optimization_flags, OptimizationCpuPackedWeights),
-                                  sidecar_span,
-                                  qnk_q8_act(activation_dtypes.data(), matrix_count),
-                                  q8_input);
+        const bool packed = allow_pack && has_flag(optimization_flags, OptimizationCpuPackedWeights);
+        const bool use_q8 = qnk_q8_enabled(optimization_flags) && qnk_q8_act(&dtype, 1, true);
+        if (matrix_count == 2)
+            return forward_linear_qnk(matrices, input, outputs, packed, sidecar_span, use_q8, q8_input);
+        const bool first_pair = forward_linear_qnk({weights[0], weights[1]}, input,
+                                                   {result[0], result[1]}, packed,
+                                                   sidecar_span.first(2), use_q8, q8_input);
+        if (!first_pair)
+            return false;
+        return forward_linear_qnk({weights[2], weights[3]}, input,
+                                  {result[2], result[3]}, packed,
+                                  sidecar_span.subspan(2, 2), use_q8, q8_input);
     }
-    if (is_qnk_dtype(dtype))
-        return false;
     bool use_bfloat16 = false;
 #if defined(__aarch64__) || defined(_M_ARM64)
     use_bfloat16 = dtype == DType::BFloat16;
@@ -421,10 +421,13 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
                                {&output},
                                allow_pack && has_flag(optimization_flags, OptimizationCpuPackedWeights),
                                sidecar_span,
-                               qnk_q8_act(&matrix.dtype, 1),
+                               // Strictly opt-in int8 activations; see the fused
+                               // path above.
+                               qnk_q8_enabled(optimization_flags)
+                                   && qnk_q8_act(&matrix.dtype, 1, true),
                                q8_input))
             return;
-        throw std::runtime_error("invalid native GGML linear weight or activation shape");
+        throw std::runtime_error("invalid native quantized linear weight or activation shape");
     }
     if (!matrix.input_column_indices.empty() && matrix.dtype != DType::MxFp4)
         throw std::runtime_error("invalid quantized linear weight layout");

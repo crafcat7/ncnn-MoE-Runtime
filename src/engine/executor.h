@@ -93,6 +93,13 @@ struct EmbeddingOverride
                                                       SessionStatistics& statistics,
                                                       SessionState& state);
 
+// Batch MTP verification commit: advances the target recurrent mixer by replaying
+// the first `rows` retained verification-window rows.  The window transaction is
+// still active; the caller publishes the logical counters afterwards.
+[[nodiscard]] Result<void> replay_speculative_verify_rows(const CompiledModel& model,
+                                                          SessionState& state,
+                                                          size_t rows);
+
 // Reuses logits storage; the proposal is consumed only after a successful result.
 [[nodiscard]] Result<void> propose_speculative(const CompiledModel& model,
                                                int32_t input_id,

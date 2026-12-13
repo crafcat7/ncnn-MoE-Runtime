@@ -96,11 +96,6 @@ static bool use_bfloat16_float8_linear_dot(uint64_t optimization_flags) noexcept
            && has_flag(optimization_flags, OptimizationCpuFloat8Bf16Dot);
 }
 
-static bool use_float8_batch_tile(uint64_t optimization_flags) noexcept
-{
-    return has_flag(optimization_flags, OptimizationCpuFloat8BatchTile);
-}
-
 float float8_e4m3_quantized_input_dot(const uint8_t* weights,
                                       const float* scales,
                                       const float* input,
@@ -211,7 +206,6 @@ void float8_e4m3_quantized_input_dot_rows_batch(const uint8_t* weights,
     }
 
     if (!cpu_backend_caps().float8_native
-        && use_float8_batch_tile(optimization_flags)
         && token_count >= 4
         && row_count >= 4
         && count >= block_size)
@@ -227,22 +221,6 @@ void float8_e4m3_quantized_input_dot_rows_batch(const uint8_t* weights,
                                                         output_stride,
                                                         token_count,
                                                         output);
-        return;
-    }
-
-    if (!use_float8_batch_tile(optimization_flags))
-    {
-        for (uint32_t first_row = 0; first_row < row_count; first_row += 4)
-        {
-            const uint32_t rows = std::min<uint32_t>(4, row_count - first_row);
-            for (size_t token = 0; token < token_count; ++token)
-            {
-                float8_e4m3_quantized_input_dot_rows(weights + static_cast<size_t>(first_row) * weight_row_stride,
-                                                     weight_row_stride, scales, input + token * input_stride,
-                                                     count, block_size, rows,
-                                                     output + token * output_stride + first_row, optimization_flags);
-            }
-        }
         return;
     }
 

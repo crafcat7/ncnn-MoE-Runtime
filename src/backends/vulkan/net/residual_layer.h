@@ -57,6 +57,7 @@ private:
     std::unique_ptr<Implementation> d;
 };
 
+// Gated-residual layer entry point.
 class GatedResidualLayer_vulkan
 {
 public:
@@ -104,6 +105,16 @@ private:
     GatedResidualLayer_vulkan();
     std::unique_ptr<Implementation> d;
 };
+
+#if NCNN_MOE_WITH_VULKAN
+// Packed-row encoding id and float-aligned byte stride used by
+// residual_ple.comp mode 7 for one PLE embedding shard dtype. group_size is the
+// INT4 quantization group size (0 for other dtypes); INT4/INT8 rows append their
+// scale metadata after the packed payload. Returns false for dtypes the device
+// decoder does not implement.
+[[nodiscard]] bool ple_row_encoding(DType dtype, uint32_t dimension, uint32_t group_size,
+                                    uint32_t& encoding, uint32_t& stride);
+#endif
 
 } // namespace moe
 } // namespace ncnn

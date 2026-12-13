@@ -338,6 +338,56 @@ static std::string source_quantized_prefix(const std::string& name)
     return {};
 }
 
+// Sharded embedding tables (for example Qwen4 PLE ngram tables) store one
+// per-tensor dequantization scale on the parent module while the weight itself
+// is split into <module>.shard_<n>.weight. Return that parent prefix.
+static std::optional<std::string> sharded_module_prefix(const std::string& name)
+{
+    if (!name.ends_with(".weight"))
+        return std::nullopt;
+    const std::string base = name.substr(0, name.size() - 7);
+    constexpr std::string_view marker = ".shard_";
+    const size_t separator = base.rfind(marker);
+    if (separator == std::string::npos || separator + marker.size() == base.size())
+        return std::nullopt;
+    for (size_t index = separator + marker.size(); index < base.size(); ++index)
+    {
+        if (base[index] < '0' || base[index] > '9')
+            return std::nullopt;
+    }
+    return base.substr(0, separator);
+}
+
+static bool find_float8_scale_name(const SafetensorsArchive& archive, const std::string& name,
+                                   std::string& scale_name)
+{
+    const std::string_view base = name.ends_with(".weight") ? std::string_view(name.data(), name.size() - 7)
+                                                            : std::string_view(name);
+    const std::string_view base_suffixes[] = {".weight_scale_inv", ".weight_scale", ".scale", ".scale_inv"};
+    for (std::string_view suffix : base_suffixes)
+    {
+        scale_name.assign(base).append(suffix);
+        if (archive.find(scale_name))
+            return true;
+    }
+    for (std::string_view suffix : {"_scale_inv", "_scale"})
+    {
+        scale_name.assign(name).append(suffix);
+        if (archive.find(scale_name))
+            return true;
+    }
+    if (const auto module = sharded_module_prefix(name))
+    {
+        for (std::string_view suffix : {".weight_scale_inv", ".weight_scale", ".scale"})
+        {
+            scale_name.assign(*module).append(suffix);
+            if (archive.find(scale_name))
+                return true;
+        }
+    }
+    return false;
+}
+
 struct Int4Info
 {
     const SafetensorInfo* weights = nullptr;
@@ -591,6 +641,20 @@ static std::optional<DType> gguf_quantized_dtype(uint32_t type) noexcept
     case 6: return DType::Q5_0;
     case 7: return DType::Q5_1;
     case 8: return DType::Q8_0;
+    // Additional GGUF block families shared with include/ncnn/moe/types.h and
+    // the native safetensors tags (256 + ggml type). Keeping the two mappings
+    // identical lets GGUF sources and converted native files load the same way.
+    case 16: return DType::IQ2XXS;
+    case 17: return DType::IQ2XS;
+    case 18: return DType::IQ3XXS;
+    case 19: return DType::IQ1S;
+    case 21: return DType::IQ3S;
+    case 22: return DType::IQ2S;
+    case 29: return DType::IQ1M;
+    case 34: return DType::TQ1_0;
+    case 35: return DType::TQ2_0;
+    case 41: return DType::Q1_0;
+    case 42: return DType::Q2_0;
     case 20: return DType::IQ4NL;
     case 23: return DType::IQ4XS;
     case 40: return DType::NvFp4;
@@ -702,6 +766,19 @@ static Result<QuantizedTensorInfo> tensor_encoding(const SafetensorsArchive& arc
         case 276: dtype = DType::IQ4NL; break;
         case 279: dtype = DType::IQ4XS; break;
         case 296: dtype = DType::NvFp4; break;
+        // Other native block formats use 256 + their GGML type id, so a tagged
+        // Qn_K matrix is unambiguous regardless of block/byte size.
+        case 272: dtype = DType::IQ2XXS; break;
+        case 273: dtype = DType::IQ2XS; break;
+        case 274: dtype = DType::IQ3XXS; break;
+        case 275: dtype = DType::IQ1S; break;
+        case 277: dtype = DType::IQ3S; break;
+        case 278: dtype = DType::IQ2S; break;
+        case 285: dtype = DType::IQ1M; break;
+        case 290: dtype = DType::TQ1_0; break;
+        case 291: dtype = DType::TQ2_0; break;
+        case 297: dtype = DType::Q1_0; break;
+        case 298: dtype = DType::Q2_0; break;
         default: return Error{ErrorCode::InvalidModel, "invalid native quantization tag: " + name};
         }
         const uint32_t rows = static_cast<uint32_t>(shape.value()[1]);
@@ -1038,13 +1115,10 @@ Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint
         return load_int4_tensor(name);
     if (info && info->dtype == "F8_E4M3")
     {
-        const std::string base = name.ends_with(".weight") ? name.substr(0, name.size() - 7) : name;
-        for (const std::string& scale_name : {base + ".scale", base + ".weight_scale_inv", name + "_scale_inv"})
-        {
-            if (find(scale_name))
-                return load_float8_tensor(name, scale_name);
-        }
-        return Error{ErrorCode::InvalidModel, "missing blockwise FP8 scale: " + name};
+        std::string scale_name;
+        if (find_float8_scale_name(*this, name, scale_name))
+            return load_float8_tensor(name, scale_name);
+        return Error{ErrorCode::InvalidModel, "missing FP8 scale: " + name};
     }
     auto encoding = tensor_encoding(*this, name, info);
     if (!encoding)
@@ -1841,15 +1915,22 @@ Result<TensorData> SafetensorsArchive::load_float8_tensor(const std::string& wei
     const SafetensorInfo* scale = find(scale_name);
     if (!weight || !scale || weight->dtype != "F8_E4M3"
         || (scale->dtype != "F8_E8M0" && scale->dtype != "F32" && scale->dtype != "F16" && scale->dtype != "BF16")
-        || weight->shape.size() != 2 || scale->shape.size() != 2)
+        || weight->shape.size() != 2 || weight->shape[0] == 0 || weight->shape[1] == 0)
         return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 tensor: " + weight_name};
     const uint32_t output_blocks = (weight->shape[0] + 127) / 128;
     const uint32_t input_blocks = (weight->shape[1] + 127) / 128;
     const size_t scale_bytes = scale->dtype == "F32" ? 4 : scale->dtype == "F8_E8M0" ? 1
                                                                                      : 2;
-    if (scale->shape != std::vector<uint32_t>{output_blocks, input_blocks}
-        || weight->size != static_cast<uint64_t>(weight->shape[0]) * weight->shape[1]
-        || scale->size != static_cast<uint64_t>(output_blocks) * input_blocks * scale_bytes)
+    // A one-element scale quantizes the whole matrix with one value. Expand it
+    // to the blockwise layout so validation, row selection and every kernel
+    // lookup share one representation.
+    const bool per_tensor = scale->shape.empty()
+                            || scale->shape == std::vector<uint32_t>{1}
+                            || scale->shape == std::vector<uint32_t>{1, 1};
+    if (weight->size != static_cast<uint64_t>(weight->shape[0]) * weight->shape[1]
+        || (per_tensor ? scale->size != scale_bytes
+                       : scale->shape != std::vector<uint32_t>{output_blocks, input_blocks}
+                             || scale->size != static_cast<uint64_t>(output_blocks) * input_blocks * scale_bytes))
     {
         return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 tensor shape: " + weight_name};
     }
@@ -1872,14 +1953,18 @@ Result<TensorData> SafetensorsArchive::load_float8_tensor(const std::string& wei
     if (!scale_data)
         return scale_data.error();
     tensor.quantization_scales.resize(static_cast<size_t>(output_blocks) * input_blocks);
-    for (size_t index = 0; index < tensor.quantization_scales.size(); ++index)
+    const size_t stored_scales = per_tensor ? 1 : tensor.quantization_scales.size();
+    for (size_t index = 0; index < stored_scales; ++index)
     {
         const float value = scale->dtype == "F8_E8M0"
                                 ? std::ldexp(1.0f, static_cast<int>(scale_data.value()[index]) - 127)
                                 : read_safetensor_float(scale_data.value().data(), index, scale->dtype);
         if (!std::isfinite(value) || value <= 0.0f)
             return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 scale: " + scale_name};
-        tensor.quantization_scales[index] = value;
+        if (per_tensor)
+            std::fill(tensor.quantization_scales.begin(), tensor.quantization_scales.end(), value);
+        else
+            tensor.quantization_scales[index] = value;
     }
     return tensor;
 }

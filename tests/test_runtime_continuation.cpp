@@ -2128,7 +2128,7 @@ void test_gated_delta_net_continuation()
                                                    },
                                                    {nullptr, nullptr, nullptr, nullptr}, get_default_gpu_index(), vulkan_runtime, g_test_optimization_flags);
         check(static_cast<bool>(fused_operator));
-        operators.at_mutable(fused_delta_handle).linear = std::move(fused_operator);
+        operators.at_mutable(fused_delta_handle).command_graph_linear = std::move(fused_operator);
     }
 #endif
     plan.fused_delta_input_operator = fused_delta_handle;
@@ -2293,7 +2293,7 @@ void test_gated_delta_net_continuation()
     };
     cpu_gdn_release_model.operators.bind_weight_count(cpu_gdn_release_model.weights.size());
     const CompiledOperatorHandle cpu_gdn_handle = cpu_gdn_release_model.operators.allocate();
-    cpu_gdn_release_model.operators.at_mutable(cpu_gdn_handle).linear = operators.at(fused_delta_handle).linear;
+    cpu_gdn_release_model.operators.at_mutable(cpu_gdn_handle).command_graph_linear = operators.at(fused_delta_handle).command_graph_linear;
     CompiledLayerPlan cpu_gdn_layer;
     cpu_gdn_layer.attention.kind = AttentionKind::GatedDeltaNet;
     cpu_gdn_layer.attention.fused_delta_input_operator = cpu_gdn_handle;

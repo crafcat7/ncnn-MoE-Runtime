@@ -10,6 +10,7 @@
 #include "backends/vulkan/layer/qsaattention_vulkan.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/layer/router_vulkan.h"
+#include "backends/vulkan/linear/dense_projection.h"
 #include "backends/vulkan/linear/linear.h"
 #include "backends/vulkan/net/latent_layer.h"
 #include "backends/vulkan/net/layer_head.h"
@@ -26,6 +27,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <memory>
@@ -35,6 +38,45 @@
 
 namespace ncnn {
 namespace moe {
+
+// Hybrid mode intentionally keeps components without a complete device product
+// on the CPU, but a device-requested component that ends up there must stay
+// observable instead of silently changing execution. One diagnostic per
+// operation keeps the log compact for models that are CPU-only by design.
+enum class FallbackOp : uint32_t
+{
+    Attention = 0,
+    GatedDeltaNet,
+    Mamba2,
+    SharedExpert,
+    LmHead,
+    DenseFfn
+};
+
+static const char* fallback_name(FallbackOp operation) noexcept
+{
+    switch (operation)
+    {
+    case FallbackOp::Attention: return "Attention";
+    case FallbackOp::GatedDeltaNet: return "Gated DeltaNet";
+    case FallbackOp::Mamba2: return "Mamba2";
+    case FallbackOp::SharedExpert: return "Shared Expert";
+    case FallbackOp::LmHead: return "LM head";
+    default: return "dense FFN";
+    }
+}
+
+static void note_vulkan_cpu_fallback(FallbackOp operation, uint32_t layer_id)
+{
+    static std::atomic<uint32_t> reported{0};
+    const uint32_t bit = 1u << static_cast<uint32_t>(operation);
+    if (reported.fetch_or(bit, std::memory_order_relaxed) & bit)
+        return;
+    std::fprintf(stderr,
+                 "[ncnn-moe] Vulkan %s stays on the CPU (first at layer %u): the device product is "
+                 "unsupported for this model or exceeds the device budget\n",
+                 fallback_name(operation), layer_id);
+}
 
 static Result<void> prepare_linear_vk(WeightStore& weights,
                                       CompiledOperatorTable& operators,
@@ -50,6 +92,21 @@ static Result<void> prepare_linear_vk(WeightStore& weights,
     TensorData& matrix = weights.at_mutable(matrix_handle);
     CompiledOperator& compiled_operator = operators.at_weight_mutable(matrix_handle);
     const TensorData* bias = bias_handle == invalid_tensor_handle ? nullptr : &weights.at(bias_handle);
+    if (matrix.dtype == DType::Int8)
+    {
+        // INT8 dense weights keep their host payload for the CPU reference path;
+        // the device copy is an owned BF16 expansion that reuses the proven
+        // Bfloat16Linear_vulkan kernels.
+        compiled_operator.bfloat16 = Bfloat16Linear_vulkan::create_int8(matrix,
+                                                                        bias,
+                                                                        vulkan_device_index,
+                                                                        vulkan_runtime,
+                                                                        optimization_flags);
+        if (!compiled_operator.bfloat16)
+            return Error{ErrorCode::InternalError, "failed to create the Vulkan INT8 Linear operator for BF16-expanded weights (the input columns must be 4-aligned, the device needs a 32-wide subgroup, the expanded matrix must fit maxStorageBufferRange, and the weight upload must succeed)"};
+        bind_dense(compiled_operator);
+        return {};
+    }
     if (matrix.dtype == DType::Float8E4M3)
     {
         compiled_operator.float8 = Float8Linear_vulkan::create(matrix,
@@ -60,6 +117,7 @@ static Result<void> prepare_linear_vk(WeightStore& weights,
                                                                optimization_flags);
         if (!compiled_operator.float8)
             return Error{ErrorCode::InternalError, "failed to create Vulkan FP8 Linear operator"};
+        bind_dense(compiled_operator);
         return {};
     }
     if (matrix.dtype == DType::Int4 || matrix.dtype == DType::MxFp4 || is_qnk_dtype(matrix.dtype)
@@ -75,6 +133,7 @@ static Result<void> prepare_linear_vk(WeightStore& weights,
                                                              optimization_flags, input_group_count);
             if (!compiled_operator.qnk)
                 return Error{ErrorCode::InternalError, "failed to create Vulkan Qn_K Linear operator"};
+            bind_dense(compiled_operator);
         }
         return {};
     }
@@ -89,17 +148,22 @@ static Result<void> prepare_linear_vk(WeightStore& weights,
                                                                    vulkan_runtime,
                                                                    optimization_flags);
         if (compiled_operator.bfloat16)
+        {
+            bind_dense(compiled_operator);
             return {};
+        }
         if (!allow_float32_fallback)
             return Error{ErrorCode::InternalError, "failed to create Vulkan BF16 Linear operator"};
     }
-    compiled_operator.linear = Linear::create(matrix,
-                                              bias,
-                                              vulkan_device_index,
-                                              vulkan_runtime,
-                                              optimization_flags);
-    if (!compiled_operator.linear)
+    const std::shared_ptr<Linear> linear = Linear::create(matrix,
+                                                          bias,
+                                                          vulkan_device_index,
+                                                          vulkan_runtime,
+                                                          optimization_flags);
+    if (!linear)
         return Error{ErrorCode::InternalError, "failed to create Vulkan InnerProduct operator"};
+    compiled_operator.command_graph_linear = linear;
+    bind_dense(compiled_operator);
     return {};
 }
 
@@ -176,6 +240,14 @@ static uint64_t release_storage(TensorData& tensor)
         released_size = tensor.quantized_data.size();
         std::vector<uint8_t>().swap(tensor.quantized_data);
     }
+    else if (tensor.dtype == DType::Int8)
+    {
+        // The Vulkan operator owns an expanded BF16 device copy, so the host
+        // INT8 payload and its per-row scales are no longer needed.
+        released_size = tensor.int8_data.size() + tensor.quantization_scales.size() * sizeof(float);
+        std::vector<int8_t>().swap(tensor.int8_data);
+        std::vector<float>().swap(tensor.quantization_scales);
+    }
     else
     {
         return 0;
@@ -248,6 +320,9 @@ void release_host_copies(CompiledModel& compiled)
             shared_fallback_handles.push_back(shared.gate_weight);
             shared_fallback_handles.push_back(shared.up_weight);
             shared_fallback_handles.push_back(shared.down_weight);
+            if (layer.moe.shared_expert_gate_weight != invalid_tensor_handle
+                && compiled.weights.at(layer.moe.shared_expert_gate_weight).dtype == DType::Float8E4M3)
+                shared_fallback_handles.push_back(layer.moe.shared_expert_gate_weight);
         }
     };
     for (const CompiledLayerPlan& layer : compiled.net.layer_plans)
@@ -360,7 +435,7 @@ void release_host_copies(CompiledModel& compiled)
            }))
     {
         const CompiledOperator& head = compiled.operators.at_weight(compiled.lm_head_weight);
-        if (head.qnk || head.bfloat16 || head.float8 || head.linear)
+        if (head.has_dense())
             release_dense(compiled, compiled.lm_head_weight);
     }
 
@@ -380,6 +455,39 @@ static bool updown_bf16_ffn(const ExpertPlan& ffn, const TensorData& up, const T
     return ffn.activation == ExpertActivation::Relu2
            && up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16
            && up.shape.size() == 2 && up.shape[0] % 4 == 0;
+}
+
+// INT8 dense weights become BF16 device copies, so they must satisfy the same
+// activation/layout contract as the fused BF16 kernels. Shapes are checked
+// against one another because the fused gate/up operator is decoded by the
+// shared FFN wrapper as one wide projection.
+static bool ffn_int8_chain_supported(const ExpertPlan& ffn,
+                                     const TensorData* gate,
+                                     const TensorData* up,
+                                     const TensorData* down) noexcept
+{
+    if (!up || !down || up->dtype != DType::Int8 || down->dtype != DType::Int8
+        || up->shape.size() != 2 || down->shape.size() != 2
+        || up->shape[0] % 4 != 0 || down->shape[1] != up->shape[0])
+    {
+        return false;
+    }
+    uint32_t input_columns = 0;
+    uint32_t output_columns = 0;
+    if (!Bfloat16Linear_vulkan::int8_compatible(*up, input_columns, output_columns)
+        || !Bfloat16Linear_vulkan::int8_compatible(*down, input_columns, output_columns))
+    {
+        return false;
+    }
+    if (ffn.layout == ExpertLayout::UpDown)
+        return gate == nullptr && ffn.activation == ExpertActivation::Relu2;
+    if (!gate || gate->dtype != DType::Int8 || gate->shape != up->shape)
+        return false;
+    if (!Bfloat16Linear_vulkan::int8_compatible(*gate, input_columns, output_columns))
+        return false;
+    return ffn.activation == ExpertActivation::Silu
+           || ffn.activation == ExpertActivation::DeepSeekSwiGlu
+           || ffn.activation == ExpertActivation::GeluTanh;
 }
 
 static Result<void> prepare_ffn_operators(WeightStore& weights,
@@ -407,8 +515,42 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
                                          1, true, allow_float32_fallback);
             }
         }
+        if (ffn_int8_chain_supported(ffn, nullptr, &up, &down))
+        {
+            auto up_op = Bfloat16Linear_vulkan::create_int8(up, nullptr, vulkan_device_index,
+                                                            vulkan_runtime, optimization_flags);
+            if (up_op)
+            {
+                ffn.vulkan_operator = operators.allocate();
+                operators.at_mutable(ffn.vulkan_operator).bfloat16 = std::move(up_op);
+                return prepare_linear_vk(weights, operators, ffn.down_weight, invalid_tensor_handle,
+                                         vulkan_device_index, vulkan_runtime, optimization_flags,
+                                         1, true, allow_float32_fallback);
+            }
+        }
+        // Native Qn_K ungated (UpDown) FFNs run the same gate/up -> activation ->
+        // down macro Expert chain as routed Experts. The block decoder is dtype
+        // agnostic, so every Qn_K format (Q2_K..Q8_K, the 32-value legacy
+        // formats, IQ4_XS and NVFP4) keeps the FFN on the device.
+        if (is_qnk_dtype(up.dtype) && down.dtype == up.dtype
+            && has_flag(optimization_flags, OptimizationVulkanQnK)
+            && support_vulkan_expert(ffn, up, down, optimization_flags, nullptr))
+        {
+            auto chain = QnkExpert_vulkan::create(up, nullptr, down, nullptr,
+                                                  ffn.activation_limit, vulkan_device_index,
+                                                  ffn.activation, vulkan_runtime,
+                                                  optimization_flags);
+            if (chain)
+            {
+                ffn.vulkan_operator = operators.allocate();
+                operators.at_mutable(ffn.vulkan_operator).qnk_expert = std::move(chain);
+                return {};
+            }
+            if (!allow_float32_fallback)
+                return Error{ErrorCode::InternalError, "failed to create the native Vulkan Qn_K UpDown FFN operator"};
+        }
         if (!allow_float32_fallback)
-            return Error{ErrorCode::InternalError, "failed to create Vulkan UpDown FFN operator"};
+            return Error{ErrorCode::InternalError, "failed to create the Vulkan INT8 UpDown FFN operator (BF16-expanded weights require a 32-wide subgroup device and a single binding within maxStorageBufferRange)"};
         for (TensorHandle handle : {ffn.up_weight, ffn.down_weight})
         {
             auto prepared = prepare_linear_vk(weights, operators, handle, invalid_tensor_handle,
@@ -466,6 +608,20 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
                                      vulkan_device_index, vulkan_runtime, optimization_flags, 1, true, allow_float32_fallback);
         }
     }
+    if (ffn_int8_chain_supported(ffn, &gate, &up, &down))
+    {
+        auto fused = Bfloat16Linear_vulkan::create_fused_int8({&gate, &up}, {nullptr, nullptr},
+                                                              vulkan_device_index, vulkan_runtime, optimization_flags);
+        if (fused)
+        {
+            ffn.vulkan_operator = operators.allocate();
+            operators.at_mutable(ffn.vulkan_operator).bfloat16 = std::move(fused);
+            return prepare_linear_vk(weights, operators, ffn.down_weight, invalid_tensor_handle,
+                                     vulkan_device_index, vulkan_runtime, optimization_flags, 1, true, allow_float32_fallback);
+        }
+        if (!allow_float32_fallback)
+            return Error{ErrorCode::InternalError, "failed to create the fused Vulkan INT8 FFN operator (BF16-expanded gate/up weights require a 32-wide subgroup device and a single binding within maxStorageBufferRange)"};
+    }
     if (!allow_float32_fallback)
         return Error{ErrorCode::InternalError, "failed to create fused Vulkan BF16 FFN operator"};
     for (TensorHandle handle : {ffn.gate_weight, ffn.up_weight, ffn.down_weight})
@@ -491,26 +647,58 @@ static Result<void> prepare_shared_ops(WeightStore& weights,
     const bool has_router_gate = moe.shared_expert_gate_weight != invalid_tensor_handle;
     if (shared.layout == ExpertLayout::UpDown)
     {
-        if (!updown_bf16_ffn(shared, up, down)
-            || (has_router_gate && weights.at(moe.shared_expert_gate_weight).dtype != DType::BFloat16))
+        const bool bf16_updown = updown_bf16_ffn(shared, up, down);
+        const bool int8_updown = ffn_int8_chain_supported(shared, nullptr, &up, &down);
+        // Native Qn_K ungated shared Experts use the same macro Expert chain as
+        // routed Experts, including the optional router gate, so a quantized
+        // ungated FFN and its gate stay on the device.
+        if (!bf16_updown && !int8_updown
+            && is_qnk_dtype(up.dtype) && down.dtype == up.dtype
+            && has_flag(optimization_flags, OptimizationVulkanQnK)
+            && support_vulkan_expert(shared, up, down, optimization_flags, nullptr))
+        {
+            auto chain = QnkExpert_vulkan::create(up, nullptr, down, nullptr,
+                                                  shared.activation_limit, vulkan_device_index,
+                                                  shared.activation, vulkan_runtime,
+                                                  optimization_flags);
+            if (chain)
+            {
+                if (has_router_gate
+                    && !chain->prepare_router_gate(weights.at(moe.shared_expert_gate_weight)))
+                {
+                    return Error{ErrorCode::InternalError, "failed to prepare the selected Vulkan Shared Expert router gate"};
+                }
+                const CompiledOperatorHandle handle = operators.allocate();
+                operators.at_mutable(handle).qnk_expert = std::move(chain);
+                shared.vulkan_operator = handle;
+                return {};
+            }
+        }
+        const DType updown_dtype = bf16_updown ? DType::BFloat16 : DType::Int8;
+        if ((!bf16_updown && !int8_updown)
+            || (has_router_gate && weights.at(moe.shared_expert_gate_weight).dtype != updown_dtype))
             return {};
 
         std::shared_ptr<Bfloat16Linear_vulkan> up_operator;
         if (has_router_gate)
         {
-            up_operator = Bfloat16Linear_vulkan::create_fused({&up, &weights.at(moe.shared_expert_gate_weight)},
-                                                              {nullptr, nullptr},
-                                                              vulkan_device_index,
-                                                              vulkan_runtime,
-                                                              optimization_flags);
+            std::vector<const TensorData*> matrices = {&up, &weights.at(moe.shared_expert_gate_weight)};
+            std::vector<const TensorData*> biases = {nullptr, nullptr};
+            up_operator = int8_updown
+                              ? Bfloat16Linear_vulkan::create_fused_int8(matrices, biases,
+                                                                         vulkan_device_index, vulkan_runtime,
+                                                                         optimization_flags)
+                              : Bfloat16Linear_vulkan::create_fused(matrices, biases,
+                                                                    vulkan_device_index, vulkan_runtime,
+                                                                    optimization_flags);
         }
         else
         {
-            up_operator = Bfloat16Linear_vulkan::create(up,
-                                                        nullptr,
-                                                        vulkan_device_index,
-                                                        vulkan_runtime,
-                                                        optimization_flags);
+            up_operator = int8_updown
+                              ? Bfloat16Linear_vulkan::create_int8(up, nullptr, vulkan_device_index,
+                                                                   vulkan_runtime, optimization_flags)
+                              : Bfloat16Linear_vulkan::create(up, nullptr, vulkan_device_index,
+                                                              vulkan_runtime, optimization_flags);
         }
         if (!up_operator)
             return {};
@@ -552,10 +740,12 @@ static Result<void> prepare_shared_ops(WeightStore& weights,
         return prepare_linear_vk(weights, operators, moe.shared_expert_gate_weight, invalid_tensor_handle,
                                  vulkan_device_index, vulkan_runtime, optimization_flags);
     }
-    if (!has_router_gate && shared.activation == ExpertActivation::DeepSeekSwiGlu
+    if (shared.activation == ExpertActivation::DeepSeekSwiGlu
         && gate.dtype == DType::Float8E4M3 && up.dtype == DType::Float8E4M3
         && weights.at(shared.down_weight).dtype == DType::Float8E4M3)
     {
+        if (has_router_gate && weights.at(moe.shared_expert_gate_weight).dtype != DType::Float8E4M3)
+            return {};
         const TensorHandle handles[] = {shared.gate_weight, shared.up_weight, shared.down_weight};
         std::shared_ptr<Float8Linear_vulkan> prepared[3];
         // Shared GPU execution is optional. Keep all creation private until the
@@ -570,13 +760,75 @@ static Result<void> prepare_shared_ops(WeightStore& weights,
         }
         for (size_t index = 0; index < 3; ++index)
             operators.at_weight_mutable(handles[index]).float8 = std::move(prepared[index]);
+        if (has_router_gate)
+            return prepare_linear_vk(weights, operators, moe.shared_expert_gate_weight, invalid_tensor_handle,
+                                     vulkan_device_index, vulkan_runtime, optimization_flags);
         return {};
+    }
+    // Mixed dense shared Expert families stage one operator per projection; pure
+    // families keep their fused whole-chain paths above.
+    const auto dense_family = [](DType dtype) {
+        return dtype == DType::Float8E4M3 || dtype == DType::BFloat16 || dtype == DType::Float32
+               || dtype == DType::Int8 || dtype == DType::Int4 || is_qnk_dtype(dtype);
+    };
+    const bool has_float8_projection = gate.dtype == DType::Float8E4M3 || up.dtype == DType::Float8E4M3
+                                       || down.dtype == DType::Float8E4M3;
+    const bool all_float8_projection = gate.dtype == DType::Float8E4M3 && up.dtype == DType::Float8E4M3
+                                       && down.dtype == DType::Float8E4M3;
+    if (has_float8_projection && !all_float8_projection
+        && dense_family(gate.dtype) && dense_family(up.dtype) && dense_family(down.dtype)
+        && (!has_router_gate || dense_family(weights.at(moe.shared_expert_gate_weight).dtype)))
+    {
+        auto prepared = prepare_ffn_operators(weights, operators, shared, vulkan_device_index,
+                                              vulkan_runtime, optimization_flags);
+        if (!prepared)
+            return prepared.error();
+        return has_router_gate
+                   ? prepare_linear_vk(weights, operators, moe.shared_expert_gate_weight, invalid_tensor_handle,
+                                       vulkan_device_index, vulkan_runtime, optimization_flags)
+                   : prepared;
     }
     if (gate.dtype != DType::BFloat16
         || up.dtype != DType::BFloat16
         || (has_router_gate
             && weights.at(moe.shared_expert_gate_weight).dtype != DType::BFloat16))
+    {
+        if (ffn_int8_chain_supported(shared, &gate, &up, &down)
+            && (!has_router_gate || weights.at(moe.shared_expert_gate_weight).dtype == DType::Int8))
+        {
+            std::vector<const TensorData*> matrices = {
+                &gate,
+                &up,
+            };
+            std::vector<const TensorData*> biases = {
+                nullptr,
+                nullptr,
+            };
+            if (has_router_gate)
+            {
+                matrices.push_back(&weights.at(moe.shared_expert_gate_weight));
+                biases.push_back(nullptr);
+            }
+            std::shared_ptr<Bfloat16Linear_vulkan> fused_operator = Bfloat16Linear_vulkan::create_fused_int8(matrices,
+                                                                                                             biases,
+                                                                                                             vulkan_device_index,
+                                                                                                             vulkan_runtime,
+                                                                                                             optimization_flags);
+            if (!fused_operator)
+                return {};
+            const CompiledOperatorHandle fused_handle = operators.allocate();
+            operators.at_mutable(fused_handle).bfloat16 = std::move(fused_operator);
+            moe.fused_shared_input_bfloat16_operator = fused_handle;
+            return prepare_linear_vk(weights,
+                                     operators,
+                                     shared.down_weight,
+                                     invalid_tensor_handle,
+                                     vulkan_device_index,
+                                     vulkan_runtime,
+                                     optimization_flags);
+        }
         return {};
+    }
 
     std::vector<const TensorData*> matrices = {
         &gate,
@@ -631,6 +883,18 @@ static Result<void> prepare_vulkan_qkv_operator(CompiledModel& compiled,
         key_bias_data,
         value_bias_data,
     };
+    const std::vector<const TensorData*> no_biases(4, nullptr);
+    const auto qkv_gate_matrices = [&](const TensorData* gate) {
+        return std::vector<const TensorData*>{qkv_matrices[0], qkv_matrices[1], qkv_matrices[2], gate};
+    };
+    const auto publish_qkv_fused = [&](std::shared_ptr<Bfloat16Linear_vulkan> fused, bool gate) {
+        if (!fused)
+            return false;
+        const CompiledOperatorHandle handle = compiled.operators.allocate();
+        compiled.operators.at_mutable(handle).bfloat16 = std::move(fused);
+        (gate ? plan.fused_qkv_gate_bfloat16_operator : plan.fused_qkv_operator) = handle;
+        return true;
+    };
     if (std::any_of(qkv_matrices.begin(), qkv_matrices.end(), [](const TensorData* matrix) {
             return matrix->dtype == DType::Int4 || matrix->dtype == DType::MxFp4 || matrix->dtype == DType::Float8E4M3 || is_qnk_dtype(matrix->dtype);
         }))
@@ -656,18 +920,12 @@ static Result<void> prepare_vulkan_qkv_operator(CompiledModel& compiled,
         && !value_bias_data)
     {
         const TensorData* output_gate = &compiled.weights.at(plan.output_gate_weight);
-        auto fused_operator = Bfloat16Linear_vulkan::create_fused({qkv_matrices[0], qkv_matrices[1], qkv_matrices[2], output_gate},
-                                                                  {nullptr, nullptr, nullptr, nullptr},
+        auto fused_operator = Bfloat16Linear_vulkan::create_fused(qkv_gate_matrices(output_gate), no_biases,
                                                                   layer_plan.vulkan_device_index,
                                                                   compiled.vulkan_runtime,
                                                                   compiled.opt.optimization_flags);
-        if (fused_operator)
-        {
-            const CompiledOperatorHandle fused_handle = compiled.operators.allocate();
-            compiled.operators.at_mutable(fused_handle).bfloat16 = std::move(fused_operator);
-            plan.fused_qkv_gate_bfloat16_operator = fused_handle;
+        if (publish_qkv_fused(std::move(fused_operator), true))
             return {};
-        }
         if (!allow_float32_fallback)
             return Error{ErrorCode::InternalError, failure_message};
     }
@@ -679,13 +937,46 @@ static Result<void> prepare_vulkan_qkv_operator(CompiledModel& compiled,
                                                                   layer_plan.vulkan_device_index,
                                                                   compiled.vulkan_runtime,
                                                                   compiled.opt.optimization_flags);
-        if (fused_operator)
-        {
-            const CompiledOperatorHandle fused_handle = compiled.operators.allocate();
-            compiled.operators.at_mutable(fused_handle).bfloat16 = std::move(fused_operator);
-            plan.fused_qkv_operator = fused_handle;
+        if (publish_qkv_fused(std::move(fused_operator), false))
             return {};
+    }
+    // INT8 Q/K/V share one BF16-expanded fused projection so the native
+    // attention recorder sees the same wide layout as the BF16 path.
+    const bool int8_qkv = std::all_of(qkv_matrices.begin(), qkv_matrices.end(), [](const TensorData* matrix) {
+        uint32_t input_columns = 0;
+        uint32_t output_columns = 0;
+        return matrix->dtype == DType::Int8
+               && Bfloat16Linear_vulkan::int8_compatible(*matrix, input_columns, output_columns);
+    });
+    if (int8_qkv && plan.output_gate_weight != invalid_tensor_handle
+        && !query_bias_data && !key_bias_data && !value_bias_data)
+    {
+        const TensorData* output_gate = &compiled.weights.at(plan.output_gate_weight);
+        uint32_t gate_input_columns = 0;
+        uint32_t gate_output_columns = 0;
+        if (Bfloat16Linear_vulkan::int8_compatible(*output_gate, gate_input_columns, gate_output_columns))
+        {
+            auto fused_operator = Bfloat16Linear_vulkan::create_fused_int8(qkv_gate_matrices(output_gate), no_biases,
+                                                                           layer_plan.vulkan_device_index,
+                                                                           compiled.vulkan_runtime,
+                                                                           compiled.opt.optimization_flags);
+            if (publish_qkv_fused(std::move(fused_operator), true))
+                return {};
+            if (!allow_float32_fallback)
+                return Error{ErrorCode::InternalError, failure_message};
         }
+    }
+    if (int8_qkv)
+    {
+        auto fused_operator = Bfloat16Linear_vulkan::create_fused_int8(qkv_matrices,
+                                                                       qkv_biases,
+                                                                       layer_plan.vulkan_device_index,
+                                                                       compiled.vulkan_runtime,
+                                                                       compiled.opt.optimization_flags);
+        if (publish_qkv_fused(std::move(fused_operator), false))
+            return {};
+        if (!allow_float32_fallback)
+            return Error{ErrorCode::InternalError, failure_message};
     }
     if (!allow_float32_fallback)
         return Error{ErrorCode::InternalError, failure_message};
@@ -697,7 +988,7 @@ static Result<void> prepare_vulkan_qkv_operator(CompiledModel& compiled,
     if (fused_operator)
     {
         const CompiledOperatorHandle fused_handle = compiled.operators.allocate();
-        compiled.operators.at_mutable(fused_handle).linear = std::move(fused_operator);
+        compiled.operators.at_mutable(fused_handle).command_graph_linear = std::move(fused_operator);
         plan.fused_qkv_operator = fused_handle;
         return {};
     }
@@ -872,6 +1163,74 @@ static void prepare_gdn_ops(CompiledModel& compiled,
     };
     const TensorData& output_matrix = compiled.weights.at(plan.output_weight);
     const auto native_projection = [](const TensorData& weight) { return weight.dtype == DType::Float32 || weight.dtype == DType::Int4 || weight.dtype == DType::MxFp4 || is_qnk_dtype(weight.dtype); };
+    // Blockwise FP8 and native dense DeltaNet projections may be mixed within
+    // one layer: every projection independently selects the FP8 macro operator
+    // or the Qn_K operator. Only dtypes without a dense device operator (for
+    // example blockwise MXFP4, whose file layout needs the packed Expert path)
+    // keep the layer on the CPU.
+    const auto float8_projection = [](const TensorData& weight) { return weight.dtype == DType::Float8E4M3; };
+    const auto dense_projection = [](const TensorData& weight) {
+        return weight.dtype == DType::Float32 || weight.dtype == DType::BFloat16
+               || weight.dtype == DType::Int4 || is_qnk_dtype(weight.dtype);
+    };
+    const bool float8_inputs = std::any_of(delta_input_matrices.begin(), delta_input_matrices.end(),
+                                           [&](const TensorData* weight) { return float8_projection(*weight); });
+    if (float8_projection(output_matrix) || float8_inputs)
+    {
+        for (const TensorData* weight : delta_input_matrices)
+        {
+            if (!float8_projection(*weight) && !dense_projection(*weight))
+                return;
+        }
+        if (!float8_projection(output_matrix) && !dense_projection(output_matrix))
+            return;
+        if (!has_flag(compiled.opt.optimization_flags, OptimizationVulkanQnK))
+        {
+            const bool qnk_inputs = std::any_of(delta_input_matrices.begin(), delta_input_matrices.end(),
+                                                [](const TensorData* weight) { return is_qnk_dtype(weight->dtype); });
+            if (qnk_inputs || is_qnk_dtype(output_matrix.dtype))
+                return;
+        }
+        GatedDeltaProjectionSet_vulkan projections;
+        const TensorHandle input_handles[] = {plan.delta_qkv_weight, plan.delta_z_weight, plan.delta_beta_weight, plan.delta_alpha_weight};
+        for (size_t index = 0; index < delta_input_matrices.size(); ++index)
+        {
+            projections.inputs[index] = DenseProjection::create(*delta_input_matrices[index], nullptr,
+                                                                layer_plan.vulkan_device_index,
+                                                                compiled.vulkan_runtime,
+                                                                compiled.opt.optimization_flags);
+            if (!projections.inputs[index].valid())
+                return;
+            CompiledOperator& executable = compiled.operators.at_weight_mutable(input_handles[index]);
+            executable.float8 = projections.inputs[index].float8;
+            executable.qnk = projections.inputs[index].qnk;
+        }
+        projections.output = DenseProjection::create(output_matrix, nullptr,
+                                                     layer_plan.vulkan_device_index,
+                                                     compiled.vulkan_runtime,
+                                                     compiled.opt.optimization_flags);
+        if (!projections.output.valid())
+            return;
+        compiled.operators.at_weight_mutable(plan.output_weight).float8 = projections.output.float8;
+        compiled.operators.at_weight_mutable(plan.output_weight).qnk = projections.output.qnk;
+        auto gated = GatedDeltaNet_vulkan::create_projections(projections,
+                                                              compiled.weights.at(plan.delta_convolution_weight),
+                                                              compiled.weights.at(plan.delta_time_bias),
+                                                              compiled.weights.at(plan.delta_decay_log),
+                                                              compiled.weights.at(plan.delta_norm_weight),
+                                                              plan.head_count, plan.kv_head_count, plan.head_dimension,
+                                                              plan.value_head_dimension, plan.convolution_kernel_size,
+                                                              plan.norm_epsilon, has_flag(plan.flags, AttentionBlockSigmoidGate),
+                                                              plan.delta_gate_channels, plan.delta_lower_bound,
+                                                              layer_plan.vulkan_device_index, compiled.vulkan_runtime,
+                                                              compiled.opt.optimization_flags);
+        if (!gated)
+            return;
+        const CompiledOperatorHandle handle = compiled.operators.allocate();
+        compiled.operators.at_mutable(handle).gated_delta = std::move(gated);
+        plan.gated_delta_vulkan_operator = handle;
+        return;
+    }
     if (native_projection(output_matrix)
         || std::any_of(delta_input_matrices.begin(), delta_input_matrices.end(), [&](const TensorData* weight) { return native_projection(*weight); }))
     {
@@ -881,39 +1240,44 @@ static void prepare_gdn_ops(CompiledModel& compiled,
         {
             return;
         }
-        std::vector<std::shared_ptr<QnkLinear_vulkan>> inputs;
-        for (const TensorData* weight : delta_input_matrices)
+        // Native dense projections all resolve to the Qn_K operator, so they fill
+        // the same projection set the FP8/mixed branch builds and share its entry
+        // point.
+        GatedDeltaProjectionSet_vulkan projections;
+        for (size_t index = 0; index < delta_input_matrices.size(); ++index)
         {
-            auto projection = QnkLinear_vulkan::create(*weight, nullptr, layer_plan.vulkan_device_index,
+            auto projection = QnkLinear_vulkan::create(*delta_input_matrices[index], nullptr,
+                                                       layer_plan.vulkan_device_index,
                                                        compiled.vulkan_runtime, compiled.opt.optimization_flags);
             if (!projection)
                 return;
-            inputs.push_back(std::move(projection));
+            projections.inputs[index].qnk = std::move(projection);
         }
         auto output = QnkLinear_vulkan::create(output_matrix, nullptr, layer_plan.vulkan_device_index,
                                                compiled.vulkan_runtime, compiled.opt.optimization_flags);
         if (!output)
             return;
-        auto gated = GatedDeltaNet_vulkan::create_quantized(inputs,
-                                                            compiled.weights.at(plan.delta_convolution_weight),
-                                                            compiled.weights.at(plan.delta_time_bias),
-                                                            compiled.weights.at(plan.delta_decay_log),
-                                                            compiled.weights.at(plan.delta_norm_weight), output,
-                                                            plan.head_count, plan.kv_head_count, plan.head_dimension,
-                                                            plan.value_head_dimension, plan.convolution_kernel_size,
-                                                            plan.norm_epsilon, has_flag(plan.flags, AttentionBlockSigmoidGate),
-                                                            plan.delta_gate_channels, plan.delta_lower_bound,
-                                                            layer_plan.vulkan_device_index, compiled.vulkan_runtime,
-                                                            compiled.opt.optimization_flags);
+        projections.output.qnk = std::move(output);
+        auto gated = GatedDeltaNet_vulkan::create_projections(projections,
+                                                              compiled.weights.at(plan.delta_convolution_weight),
+                                                              compiled.weights.at(plan.delta_time_bias),
+                                                              compiled.weights.at(plan.delta_decay_log),
+                                                              compiled.weights.at(plan.delta_norm_weight),
+                                                              plan.head_count, plan.kv_head_count, plan.head_dimension,
+                                                              plan.value_head_dimension, plan.convolution_kernel_size,
+                                                              plan.norm_epsilon, has_flag(plan.flags, AttentionBlockSigmoidGate),
+                                                              plan.delta_gate_channels, plan.delta_lower_bound,
+                                                              layer_plan.vulkan_device_index, compiled.vulkan_runtime,
+                                                              compiled.opt.optimization_flags);
         if (!gated)
             return;
         const CompiledOperatorHandle handle = compiled.operators.allocate();
         compiled.operators.at_mutable(handle).gated_delta = std::move(gated);
         plan.gated_delta_vulkan_operator = handle;
         const TensorHandle input_handles[] = {plan.delta_qkv_weight, plan.delta_z_weight, plan.delta_beta_weight, plan.delta_alpha_weight};
-        for (size_t index = 0; index < inputs.size(); ++index)
-            compiled.operators.at_weight_mutable(input_handles[index]).qnk = std::move(inputs[index]);
-        compiled.operators.at_weight_mutable(plan.output_weight).qnk = std::move(output);
+        for (size_t index = 0; index < projections.inputs.size(); ++index)
+            compiled.operators.at_weight_mutable(input_handles[index]).qnk = std::move(projections.inputs[index].qnk);
+        compiled.operators.at_weight_mutable(plan.output_weight).qnk = std::move(projections.output.qnk);
         return;
     }
     if (delta_input_matrices.front()->dtype != DType::BFloat16
@@ -1002,75 +1366,95 @@ static void prepare_mamba2_ops(CompiledModel& compiled,
                                       : &compiled.weights.at(plan.mamba_conv_bias);
     const uint32_t device = layer_plan.vulkan_device_index;
     const uint64_t optimization_flags = compiled.opt.optimization_flags;
-    const auto create_operator = [&](const std::shared_ptr<Bfloat16Linear_vulkan>& bf16_in,
-                                     const std::shared_ptr<Bfloat16Linear_vulkan>& bf16_out,
-                                     const std::shared_ptr<Linear>& fp32_in,
-                                     const std::shared_ptr<Linear>& fp32_out) {
-        return Mamba2_vulkan::create(bf16_in, bf16_out, fp32_in, fp32_out,
-                                     conv_weight, conv_bias, a_log, d_param, dt_bias, norm_weight,
-                                     plan.head_count,
-                                     plan.kv_head_count,
-                                     plan.head_dimension,
-                                     plan.value_head_dimension,
-                                     plan.convolution_kernel_size,
-                                     plan.norm_epsilon,
-                                     plan.mamba_dt_min,
-                                     plan.mamba_dt_max,
-                                     device,
-                                     compiled.vulkan_runtime,
-                                     optimization_flags);
-    };
 
-    if (in_matrix.dtype == DType::BFloat16 && out_matrix.dtype == DType::BFloat16)
+    // Each projection resolves its own operator family. A mixed-quantized layer
+    // (for example Q4_K in and Q6_K out, or BF16 in with a native Qn_K out)
+    // therefore keeps both projections on the device instead of silently
+    // falling back to the CPU; families without a dense device operator remain
+    // a CPU placement decision made by the resource predicate.
+    struct ProjectionOperators
     {
-        std::shared_ptr<Bfloat16Linear_vulkan> in_op = Bfloat16Linear_vulkan::create(in_matrix,
-                                                                                     nullptr,
-                                                                                     device,
-                                                                                     compiled.vulkan_runtime,
-                                                                                     optimization_flags);
-        std::shared_ptr<Bfloat16Linear_vulkan> out_op = Bfloat16Linear_vulkan::create(out_matrix,
-                                                                                      nullptr,
-                                                                                      device,
-                                                                                      compiled.vulkan_runtime,
-                                                                                      optimization_flags);
-        if (in_op && out_op)
+        std::shared_ptr<Bfloat16Linear_vulkan> bf16;
+        std::shared_ptr<Linear> fp32;
+        std::shared_ptr<QnkLinear_vulkan> qnk;
+        std::shared_ptr<Float8Linear_vulkan> fp8;
+    };
+    const auto create_projection = [&](const TensorData& matrix) {
+        ProjectionOperators result;
+        if (matrix.shape.size() != 2)
         {
-            if (plan.pre_attention_norm_weight != invalid_tensor_handle)
-            {
-                (void)in_op->prepare_rms_norm(compiled.weights.at(plan.pre_attention_norm_weight),
-                                              plan.norm_epsilon, plan.norm_weight_offset);
-                (void)in_op->prepare_input_rms_norm(compiled.weights.at(plan.pre_attention_norm_weight),
-                                                    plan.norm_epsilon, plan.norm_weight_offset);
-            }
-            auto mamba = create_operator(in_op, out_op, nullptr, nullptr);
-            if (mamba)
-            {
-                const CompiledOperatorHandle handle = compiled.operators.allocate();
-                compiled.operators.at_mutable(handle).mamba2 = std::move(mamba);
-                plan.mamba_vulkan_operator = handle;
-                compiled.operators.at_weight_mutable(plan.mamba_in_proj_weight).bfloat16 = std::move(in_op);
-                compiled.operators.at_weight_mutable(plan.output_weight).bfloat16 = std::move(out_op);
-                return;
-            }
+            return result;
         }
+        if (matrix.dtype == DType::BFloat16)
+        {
+            result.bf16 = Bfloat16Linear_vulkan::create(matrix, nullptr, device, compiled.vulkan_runtime,
+                                                        optimization_flags);
+        }
+        else if (matrix.dtype == DType::Float32)
+        {
+            result.fp32 = Linear::create(matrix, nullptr, device, compiled.vulkan_runtime, optimization_flags);
+        }
+        else if (matrix.dtype == DType::Int4 || matrix.dtype == DType::MxFp4 || is_qnk_dtype(matrix.dtype))
+        {
+            result.qnk = QnkLinear_vulkan::create(matrix, nullptr, device, compiled.vulkan_runtime,
+                                                  optimization_flags);
+        }
+        else if (matrix.dtype == DType::Float8E4M3)
+        {
+            result.fp8 = Float8Linear_vulkan::create(matrix, nullptr, 1, device, compiled.vulkan_runtime,
+                                                     optimization_flags);
+        }
+        return result;
+    };
+    const auto has_operator = [](const ProjectionOperators& operators) {
+        return static_cast<bool>(operators.bf16 || operators.fp32 || operators.qnk || operators.fp8);
+    };
+    const ProjectionOperators in = create_projection(in_matrix);
+    const ProjectionOperators out = create_projection(out_matrix);
+    if (!has_operator(in) || !has_operator(out))
+    {
+        return;
     }
 
-    std::shared_ptr<Linear> in_fp32 = Linear::create(in_matrix, nullptr, device,
-                                                     compiled.vulkan_runtime, optimization_flags);
-    std::shared_ptr<Linear> out_fp32 = Linear::create(out_matrix, nullptr, device,
-                                                      compiled.vulkan_runtime, optimization_flags);
-    if (!in_fp32 || !out_fp32)
-        return;
-
-    auto mamba = create_operator(nullptr, nullptr, in_fp32, out_fp32);
+    // The fused pre-attention RMSNorm chain only exists for the BF16 input
+    // projection; every other family keeps the separate norm segment pass.
+    if (in.bf16 && plan.pre_attention_norm_weight != invalid_tensor_handle)
+    {
+        (void)in.bf16->prepare_rms_norm(compiled.weights.at(plan.pre_attention_norm_weight),
+                                        plan.norm_epsilon, plan.norm_weight_offset);
+        (void)in.bf16->prepare_input_rms_norm(compiled.weights.at(plan.pre_attention_norm_weight),
+                                              plan.norm_epsilon, plan.norm_weight_offset);
+    }
+    auto mamba = Mamba2_vulkan::create(in.bf16, out.bf16, in.fp32, out.fp32,
+                                       in.qnk, out.qnk, in.fp8, out.fp8,
+                                       conv_weight, conv_bias, a_log, d_param, dt_bias, norm_weight,
+                                       plan.head_count,
+                                       plan.kv_head_count,
+                                       plan.head_dimension,
+                                       plan.value_head_dimension,
+                                       plan.convolution_kernel_size,
+                                       plan.norm_epsilon,
+                                       plan.mamba_dt_min,
+                                       plan.mamba_dt_max,
+                                       device,
+                                       compiled.vulkan_runtime,
+                                       optimization_flags);
     if (!mamba)
         return;
-
     const CompiledOperatorHandle handle = compiled.operators.allocate();
     compiled.operators.at_mutable(handle).mamba2 = std::move(mamba);
     plan.mamba_vulkan_operator = handle;
-    compiled.operators.at_weight_mutable(plan.mamba_in_proj_weight).linear = std::move(in_fp32);
-    compiled.operators.at_weight_mutable(plan.output_weight).linear = std::move(out_fp32);
+
+    CompiledOperator& in_operator = compiled.operators.at_weight_mutable(plan.mamba_in_proj_weight);
+    in_operator.bfloat16 = in.bf16;
+    in_operator.command_graph_linear = in.fp32;
+    in_operator.qnk = in.qnk;
+    in_operator.float8 = in.fp8;
+    CompiledOperator& out_operator = compiled.operators.at_weight_mutable(plan.output_weight);
+    out_operator.bfloat16 = out.bf16;
+    out_operator.command_graph_linear = out.fp32;
+    out_operator.qnk = out.qnk;
+    out_operator.float8 = out.fp8;
 }
 
 static Result<void> prepare_native_attention(CompiledModel& compiled,
@@ -1117,7 +1501,7 @@ static Result<void> prepare_native_attention(CompiledModel& compiled,
         return QnkLinear_vulkan::create(matrix, bias, layer_plan.vulkan_device_index,
                                         compiled.vulkan_runtime, compiled.opt.optimization_flags);
     };
-    std::array<CompiledOperator, 5> projections;
+    std::array<DenseProjection, 5> projections;
     for (size_t index = 0; index < projections.size(); ++index)
     {
         const TensorHandle handle = weights[index];
@@ -1132,14 +1516,14 @@ static Result<void> prepare_native_attention(CompiledModel& compiled,
         CompiledOperator& projection_operator = compiled.operators.at_weight_mutable(handle);
         if (projection_operator.qnk || projection_operator.float8)
         {
-            projections[index] = projection_operator;
+            projections[index] = DenseProjection::from_operator(projection_operator);
             continue;
         }
 
         const TensorData* bias = biases[index] == invalid_tensor_handle
                                      ? nullptr
                                      : &compiled.weights.at(biases[index]);
-        CompiledOperator projection;
+        DenseProjection projection;
         if (compiled.weights.at(handle).dtype == DType::Float8E4M3)
         {
             projection.float8 = Float8Linear_vulkan::create(compiled.weights.at(handle), bias, 1,
@@ -1157,14 +1541,17 @@ static Result<void> prepare_native_attention(CompiledModel& compiled,
                              + std::to_string(layer_plan.layer_id)};
         // This path owns one native operator per matrix. Do not retain an
         // older FP32/BF16 upload for the same weight alongside it.
-        projection_operator = projection;
+        projection_operator = {};
+        projection_operator.float8 = projection.float8;
+        projection_operator.qnk = projection.qnk;
+        bind_dense(projection_operator);
         projections[index] = std::move(projection);
     }
 
     // Decode override: rebuild the projections from the retained block-
     // quantized payload. One-row decode then streams half the bytes while the
     // BF16 set above keeps serving multi-row prefill.
-    std::array<CompiledOperator, 5> projections_q8;
+    std::array<DenseProjection, 5> projections_q8;
     std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8;
     std::vector<TensorData> shadows;
     bool ready = false;
@@ -1334,8 +1721,8 @@ static Result<void> prepare_attn_ops(CompiledModel& compiled,
                 || (use_bfloat16_fusion
                         ? (!compiled.operators.at(plan.fused_qkv_operator).bfloat16
                            || !compiled.operators.at_weight(plan.output_weight).bfloat16)
-                        : (!compiled.operators.at(plan.fused_qkv_operator).linear
-                           || !compiled.operators.at_weight(plan.output_weight).linear)))
+                        : (!compiled.operators.at(plan.fused_qkv_operator).command_graph_linear
+                           || !compiled.operators.at_weight(plan.output_weight).command_graph_linear)))
             {
                 return Error{ErrorCode::UnsupportedModel,
                              "Vulkan Standard Attention has no compatible fused projection operator at layer "
@@ -1353,8 +1740,8 @@ static Result<void> prepare_attn_ops(CompiledModel& compiled,
                                                               attention_config, norm_bias);
             else
                 attention_operator = Attention_vulkan::create(compiled.weights.at(plan.pre_attention_norm_weight), sinks,
-                                                              fused_operator.linear,
-                                                              compiled.operators.at_weight(plan.output_weight).linear,
+                                                              fused_operator.command_graph_linear,
+                                                              compiled.operators.at_weight(plan.output_weight).command_graph_linear,
                                                               attention_config, norm_bias);
         }
         else
@@ -1414,11 +1801,84 @@ static bool use_gated_residual_pipeline(const CompiledModel& compiled, const Com
            && has_flag(opt.optimization_flags, OptimizationVulkanCommandGraph);
 }
 
+static Result<void> validate_gated_residual_weights(const CompiledModel& compiled)
+{
+    // Host-only or CPU-executed FP8 tensors are allowed here: routed Experts
+    // run through the CPU Expert fallback, PLE embedding shards are dequantized
+    // to BF16 before each row upload, the MTP input projections run on the CPU,
+    // and the architecture projections below have native Vulkan FP8 operators.
+    // Any other FP8 tensor would have to feed a native projection without an
+    // FP8 variant.
+    std::vector<bool> host_only(compiled.weights.size(), false);
+    const auto mark = [&host_only](TensorHandle handle) {
+        if (handle != invalid_tensor_handle)
+            host_only[handle] = true;
+    };
+    mark(compiled.token_embedding);
+    mark(compiled.lm_head_weight);
+    mark(compiled.speculative.mtp_fc_embedding_weight);
+    mark(compiled.speculative.mtp_fc_hidden_weight);
+    mark(compiled.speculative.mtp_fused_input_projection_weight);
+    const auto mark_graph = [&mark](const Net& graph) {
+        for (const CompiledLayerPlan& layer : graph.layer_plans)
+        {
+            for (const ExpertPlan& expert : layer.moe.experts)
+            {
+                mark(expert.gate_weight);
+                mark(expert.up_weight);
+                mark(expert.gate_up_weight);
+                mark(expert.down_weight);
+            }
+            for (TensorHandle shard : layer.ple.embedding_shards)
+                mark(shard);
+            const AttentionBlockPlan& attention = layer.attention;
+            if (attention.kind == AttentionKind::GatedDeltaNet)
+            {
+                mark(attention.delta_qkv_weight);
+                mark(attention.delta_z_weight);
+                mark(attention.delta_beta_weight);
+                mark(attention.delta_alpha_weight);
+                mark(attention.output_weight);
+            }
+            else if (has_flag(attention.flags, AttentionBlockQsa))
+            {
+                for (TensorHandle handle : {attention.query_weight, attention.key_weight, attention.value_weight,
+                                            attention.output_weight, attention.output_gate_weight,
+                                            attention.qsa_query_key_weight})
+                    mark(handle);
+            }
+            if (layer.moe.has_shared_expert)
+            {
+                mark(layer.moe.shared_expert.gate_weight);
+                mark(layer.moe.shared_expert.up_weight);
+                mark(layer.moe.shared_expert.down_weight);
+                mark(layer.moe.shared_expert_gate_weight);
+            }
+            if (layer.ple.enabled())
+            {
+                mark(layer.ple.key_weight);
+                mark(layer.ple.value_weight);
+            }
+        }
+    };
+    mark_graph(compiled.net);
+    mark_graph(compiled.speculative.net);
+    for (TensorHandle handle = 0; handle < compiled.weights.size(); ++handle)
+    {
+        if (compiled.weights.at(handle).dtype == DType::Float8E4M3 && !host_only[handle])
+        {
+            return Error{ErrorCode::UnsupportedModel,
+                         "continuous gated residual Vulkan execution does not support FP8 model weights outside the native FP8 projection set, routed Experts, PLE embeddings, the LM head and the MTP inputs"};
+        }
+    }
+    return {};
+}
+
 static Result<void> prepare_gated_residual_pipeline(CompiledModel& compiled)
 {
-    for (TensorHandle handle = 0; handle < compiled.weights.size(); ++handle)
-        if (compiled.weights.at(handle).dtype == DType::Float8E4M3)
-            return Error{ErrorCode::UnsupportedModel, "continuous gated residual Vulkan execution does not support FP8 model weights"};
+    auto float8_status = validate_gated_residual_weights(compiled);
+    if (!float8_status)
+        return float8_status.error();
     for (const auto& layer : compiled.net.layer_plans)
     {
         if (layer.vulkan_device_index != compiled.opt.vulkan_device_index)
@@ -1432,12 +1892,37 @@ static Result<void> prepare_gated_residual_pipeline(CompiledModel& compiled)
                 return Error{ErrorCode::UnsupportedModel, "gated residual device execution requires speculative layers on the main Vulkan device"};
         }
     }
-    auto head = QnkLinear_vulkan::create(compiled.weights.at(compiled.lm_head_weight), nullptr,
-                                         compiled.opt.vulkan_device_index, compiled.vulkan_runtime,
-                                         compiled.opt.optimization_flags);
-    if (!head)
-        return Error{ErrorCode::InternalError, "failed to create the required native Vulkan LM head for gated residual execution"};
-    compiled.operators.at_weight_mutable(compiled.lm_head_weight).qnk = std::move(head);
+    const TensorData& lm_head_matrix = compiled.weights.at(compiled.lm_head_weight);
+    if (lm_head_matrix.dtype == DType::Float8E4M3)
+    {
+        auto head = Float8Linear_vulkan::create(lm_head_matrix, nullptr, 1,
+                                                compiled.opt.vulkan_device_index, compiled.vulkan_runtime,
+                                                compiled.opt.optimization_flags);
+        if (!head)
+            return Error{ErrorCode::InternalError, "failed to create the required native Vulkan FP8 LM head for gated residual execution"};
+        compiled.operators.at_weight_mutable(compiled.lm_head_weight).float8 = std::move(head);
+    }
+    else if (lm_head_matrix.dtype == DType::Int8)
+    {
+        // The continuous chain head must execute on the device; the INT8
+        // vocabulary matrix is expanded to an owned BF16 device copy.
+        auto head = Bfloat16Linear_vulkan::create_int8(lm_head_matrix, nullptr,
+                                                       compiled.opt.vulkan_device_index,
+                                                       compiled.vulkan_runtime,
+                                                       compiled.opt.optimization_flags);
+        if (!head)
+            return Error{ErrorCode::InternalError, "failed to create the required Vulkan INT8 LM head for gated residual execution (BF16-expanded vocabulary weights require a 32-wide subgroup device and a single binding within maxStorageBufferRange)"};
+        compiled.operators.at_weight_mutable(compiled.lm_head_weight).bfloat16 = std::move(head);
+    }
+    else
+    {
+        auto head = QnkLinear_vulkan::create(lm_head_matrix, nullptr,
+                                             compiled.opt.vulkan_device_index, compiled.vulkan_runtime,
+                                             compiled.opt.optimization_flags);
+        if (!head)
+            return Error{ErrorCode::InternalError, "failed to create the required native Vulkan LM head for gated residual execution"};
+        compiled.operators.at_weight_mutable(compiled.lm_head_weight).qnk = std::move(head);
+    }
     compiled.gated_residual_device_head = GatedResidualLayer_vulkan::create_head(compiled);
     if (!compiled.gated_residual_device_head)
         return Error{ErrorCode::InternalError, "failed to create the required Vulkan LM head for gated residual execution"};
@@ -1473,11 +1958,19 @@ static Result<void> prepare_gated_residual_pipeline(CompiledModel& compiled)
                 if (!support_vulkan_shared_experts(compiled.operators, layer.moe))
                 {
                     auto& plan = layer.moe.shared_expert;
-                    auto shared = QnkExpert_vulkan::create_separate(compiled.weights.at(plan.gate_weight), nullptr,
-                                                                    compiled.weights.at(plan.up_weight), nullptr,
-                                                                    compiled.weights.at(plan.down_weight), nullptr,
-                                                                    plan.activation_limit, layer.vulkan_device_index, plan.activation,
-                                                                    compiled.vulkan_runtime, compiled.opt.optimization_flags);
+                    // UpDown shared Experts keep the ungated projection in
+                    // up_weight and have no gate matrix; a gated create_separate
+                    // would read an invalid handle.
+                    auto shared = plan.layout == ExpertLayout::UpDown
+                                      ? QnkExpert_vulkan::create(compiled.weights.at(plan.up_weight), nullptr,
+                                                                 compiled.weights.at(plan.down_weight), nullptr,
+                                                                 plan.activation_limit, layer.vulkan_device_index, plan.activation,
+                                                                 compiled.vulkan_runtime, compiled.opt.optimization_flags)
+                                      : QnkExpert_vulkan::create_separate(compiled.weights.at(plan.gate_weight), nullptr,
+                                                                          compiled.weights.at(plan.up_weight), nullptr,
+                                                                          compiled.weights.at(plan.down_weight), nullptr,
+                                                                          plan.activation_limit, layer.vulkan_device_index, plan.activation,
+                                                                          compiled.vulkan_runtime, compiled.opt.optimization_flags);
                     if (!shared || (layer.moe.shared_expert_gate_weight != invalid_tensor_handle && !shared->prepare_router_gate(compiled.weights.at(layer.moe.shared_expert_gate_weight))))
                         return Error{ErrorCode::InternalError, "failed to create required Vulkan shared Expert for gated residual layer " + std::to_string(layer.layer_id)};
                     const auto handle = compiled.operators.allocate();
@@ -1519,9 +2012,24 @@ static bool ffn_kernel_ready(const CompiledModel& model, const CompiledLayerPlan
     if (ffn.layout == ExpertLayout::UpDown)
     {
         // Keep the placement predicate identical to prepare_ffn_operators().
-        return updown_bf16_ffn(ffn, up, down)
-               && bf16_projection_supported(model, up, alignment, layer.vulkan_device_index)
-               && bf16_projection_supported(model, down, alignment, layer.vulkan_device_index);
+        if (updown_bf16_ffn(ffn, up, down))
+        {
+            return bf16_projection_supported(model, up, alignment, layer.vulkan_device_index)
+                   && bf16_projection_supported(model, down, alignment, layer.vulkan_device_index);
+        }
+        if (is_qnk_dtype(up.dtype) && down.dtype == up.dtype
+            && has_flag(model.opt.optimization_flags, OptimizationVulkanQnK)
+            && support_vulkan_expert(ffn, up, down, model.opt.optimization_flags, nullptr))
+        {
+            return quant_expert_bytes(up, nullptr, down, layer.vulkan_device_index,
+                                      model.vulkan_runtime, model.opt.optimization_flags,
+                                      nullptr, nullptr, nullptr, ffn.activation,
+                                      ffn.activation_limit)
+                   != 0;
+        }
+        return ffn_int8_chain_supported(ffn, nullptr, &up, &down)
+               && Bfloat16Linear_vulkan::int8_storage_bytes(up, alignment) != 0
+               && Bfloat16Linear_vulkan::int8_storage_bytes(down, alignment) != 0;
     }
     const TensorData& gate = model.weights.at(ffn.gate_weight);
     if (gate.dtype == DType::Float8E4M3 && up.dtype == DType::Float8E4M3 && down.dtype == DType::Float8E4M3
@@ -1532,6 +2040,12 @@ static bool ffn_kernel_ready(const CompiledModel& model, const CompiledLayerPlan
                            model.vulkan_runtime, model.opt.optimization_flags, nullptr, nullptr, nullptr, ffn.activation, ffn.activation_limit)
         != 0)
         return true;
+    if (ffn_int8_chain_supported(ffn, &gate, &up, &down))
+    {
+        return Bfloat16Linear_vulkan::int8_storage_bytes(gate, alignment) != 0
+               && Bfloat16Linear_vulkan::int8_storage_bytes(up, alignment) != 0
+               && Bfloat16Linear_vulkan::int8_storage_bytes(down, alignment) != 0;
+    }
     return (ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu
             || ffn.activation == ExpertActivation::GeluTanh)
            && up.shape.size() == 2 && up.shape[0] % 4 == 0
@@ -1646,6 +2160,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             return Error{ErrorCode::InvalidArgument, "gated residual Vulkan persistent weights and minimum working set exceed the GPU heap budget on device " + std::to_string(device)};
         }
         resources.commit(device, request);
+        bind_dense_operators(compiled.operators);
         return {};
     }
 
@@ -1669,13 +2184,40 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             const GpuResourceRequest request = std::move(request_result).value();
             auto prepared = prepare_resource_group(compiled, resources, layer.vulkan_device_index, request, &layer, "attention at layer " + std::to_string(layer.layer_id), [&]() -> Result<void> {
                     if (kind == AttentionKind::Standard) return prepare_attn_ops(compiled, layer);
-                    if (kind == AttentionKind::GatedDeltaNet) { prepare_gdn_ops(compiled, layer); return {}; }
-                    if (kind == AttentionKind::Mamba2) { prepare_mamba2_ops(compiled, layer); return {}; }
+                    if (kind == AttentionKind::GatedDeltaNet)
+                    {
+                        prepare_gdn_ops(compiled, layer);
+                        // A planned device product must not silently degrade to
+                        // CPU execution: report the missing operator explicitly.
+                        return support_vulkan_attention(compiled.operators, layer.attention)
+                                   ? Result<void>{}
+                                   : Result<void>(Error{ErrorCode::InternalError,
+                                                        "failed to create the requested Vulkan Gated DeltaNet operator at layer "
+                                                            + std::to_string(layer.layer_id)});
+                    }
+                    if (kind == AttentionKind::Mamba2)
+                    {
+                        prepare_mamba2_ops(compiled, layer);
+                        return support_vulkan_attention(compiled.operators, layer.attention)
+                                   ? Result<void>{}
+                                   : Result<void>(Error{ErrorCode::InternalError,
+                                                        "failed to create the requested Vulkan Mamba2 operator at layer "
+                                                            + std::to_string(layer.layer_id)});
+                    }
                     auto prepared = prepare_latent_ops(compiled, layer, "", attention_enabled);
                     if (prepared) prepare_latent_layer_ops(compiled, layer);
                     return prepared; }, [&] { return support_vulkan_attention(compiled.operators, layer.attention); });
             if (!prepared)
                 return prepared.error();
+            if (!prepared.value())
+            {
+                FallbackOp operation = FallbackOp::Attention;
+                if (kind == AttentionKind::GatedDeltaNet)
+                    operation = FallbackOp::GatedDeltaNet;
+                else if (kind == AttentionKind::Mamba2)
+                    operation = FallbackOp::Mamba2;
+                note_vulkan_cpu_fallback(operation, layer.layer_id);
+            }
         }
     }
     for (Net* graph : {&compiled.net, &compiled.speculative.net})
@@ -1688,6 +2230,8 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                                                                                                                                                                                                                                                         layer.vulkan_device_index, compiled.vulkan_runtime, compiled.opt.optimization_flags); }, [&] { return support_vulkan_shared_experts(compiled.operators, layer.moe); });
                 if (!prepared)
                     return prepared.error();
+                if (!prepared.value())
+                    note_vulkan_cpu_fallback(FallbackOp::SharedExpert, layer.layer_id);
             }
         }
     }
@@ -1717,6 +2261,8 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             return {}; }, [&] { return uses_vulkan_dense_operator(compiled.operators.at_weight(compiled.lm_head_weight)); });
     if (!head_prepared)
         return head_prepared.error();
+    if (!head_prepared.value())
+        note_vulkan_cpu_fallback(FallbackOp::LmHead, 0);
 
     // Automatic dense placement keeps frequently reused FFNs resident after
     // attention and the output head. Explicit cache capacity selects the
@@ -1737,6 +2283,8 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                                                                                                                                                                                                                compiled.opt.optimization_flags, false); }, [&] { return support_vulkan_ffn(compiled.operators, layer.dense_ffn); }, cached);
             if (!prepared)
                 return prepared.error();
+            if (!prepared.value() && !cached)
+                note_vulkan_cpu_fallback(FallbackOp::DenseFfn, layer.layer_id);
             if (prepared.value() && cached)
             {
                 layer.dense_ffn.use_gpu_cache = false;
@@ -1862,6 +2410,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             resources.commit(device, request);
         }
     }
+    bind_dense_operators(compiled.operators);
     return {};
 }
 

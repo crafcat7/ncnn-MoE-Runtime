@@ -1,7 +1,10 @@
 #include "test_runtime_decls.h"
 #include "test_runtime_support.h"
 
+#include "backends/vulkan/layer/gateddeltanet_vulkan.h"
+#include "backends/vulkan/layer/gatedresidual_vulkan.h"
 #include "backends/vulkan/layer/qsaattention_vulkan.h"
+#include "backends/vulkan/net/residual_layer.h"
 #include "models/tensornames.h"
 #include "multimodal/mm.h"
 
@@ -722,6 +725,639 @@ void test_qwen4_moe_mrope_vulkan()
             ++differing_gpu_values;
     }
     check(differing_gpu_values > 0);
+#endif // NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+}
+
+#if NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+
+// E4M3 keeps three mantissa bits, so these values survive float->FP8 exactly and
+// the operator comparison isolates the per-recording activation quantization.
+static std::vector<float> exact_float8_values(size_t count, uint32_t seed)
+{
+    static const float pool[11] = {0.5f, -0.25f, 0.125f, -0.5f, 0.25f, -0.125f,
+                                   0.0625f, -0.0625f, 0.375f, -0.375f, 0.0f};
+    std::vector<float> values(count);
+    for (size_t index = 0; index < count; ++index)
+        values[index] = pool[(index * 7u + seed) % 11u];
+    return values;
+}
+
+static TensorHandle add_float8_tensor(WeightStore& weights, const std::string& name,
+                                      std::vector<uint32_t> shape, const std::vector<float>& values)
+{
+    TensorData tensor;
+    tensor.dtype = DType::Float8E4M3;
+    tensor.shape = std::move(shape);
+    check(tensor.shape.size() == 2 && tensor.shape[1] % 128 == 0);
+    const size_t element_count = tensor.element_count();
+    check(values.size() == element_count);
+    tensor.quantized_data.resize(element_count);
+    for (size_t index = 0; index < element_count; ++index)
+        tensor.quantized_data[index] = float_to_float8_e4m3(values[index]);
+    const uint32_t input_blocks = tensor.shape[1] / 128;
+    const uint32_t scale_rows = tensor.shape[0] / tensor.float8_scale_row_size
+                                + (tensor.shape[0] % tensor.float8_scale_row_size != 0);
+    tensor.quantization_scales.assign(static_cast<size_t>(input_blocks) * scale_rows, 1.0f);
+    auto added = weights.add(name, std::move(tensor));
+    check(static_cast<bool>(added));
+    return added.value();
+}
+
+static TensorHandle add_q8_0_tensor(WeightStore& weights, const std::string& name,
+                                    std::vector<uint32_t> shape, uint32_t seed)
+{
+    TensorData tensor;
+    tensor.dtype = DType::Q8_0;
+    tensor.shape = std::move(shape);
+    const size_t element_count = tensor.element_count();
+    check(element_count % 32 == 0 && !tensor.shape.empty() && tensor.shape[1] % 32 == 0);
+    tensor.quantized_data.resize(element_count / 32 * 34);
+    for (size_t block = 0; block < element_count / 32; ++block)
+    {
+        uint8_t* encoded = tensor.quantized_data.data() + block * 34;
+        encoded[0] = 0x00;
+        encoded[1] = 0x3c; // fp16 1.0
+        for (uint32_t lane = 0; lane < 32; ++lane)
+        {
+            encoded[2 + lane] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>((block * 13 + lane * 5 + seed) % 33) - 16));
+        }
+    }
+    auto added = weights.add(name, std::move(tensor));
+    check(static_cast<bool>(added));
+    return added.value();
+}
+
+static std::vector<uint8_t> synthetic_kquant_rows(DType dtype, uint32_t rows, uint32_t columns)
+{
+    const size_t block_bytes = qnk_block_bytes(dtype);
+    const uint32_t block_count = columns / qnk_block_elements;
+    std::vector<uint8_t> raw(static_cast<size_t>(qnk_storage_bytes(dtype, rows, columns)));
+    for (uint32_t row = 0; row < rows; ++row)
+    {
+        for (uint32_t block = 0; block < block_count; ++block)
+        {
+            uint8_t* encoded = raw.data() + (static_cast<size_t>(row) * block_count + block) * block_bytes;
+            for (size_t byte = 0; byte < block_bytes; ++byte)
+                encoded[byte] = static_cast<uint8_t>((byte * 37u + row * 11u + block * 5u) & 0xffu);
+            // Scale metadata stays finite; the remaining random bytes exercise
+            // the nibble, high-bit and sign decoder paths.
+            if (dtype == DType::Q2K)
+            {
+                encoded[80] = 0x00;
+                encoded[81] = 0x3c;
+                encoded[82] = 0x00;
+                encoded[83] = 0x00;
+            }
+            else if (dtype == DType::Q3K)
+            {
+                encoded[108] = 0x00;
+                encoded[109] = 0x3c;
+            }
+            else if (dtype == DType::Q4K || dtype == DType::Q5K)
+            {
+                encoded[0] = 0x00;
+                encoded[1] = 0x3c;
+                encoded[2] = 0x00;
+                encoded[3] = 0x00;
+            }
+            else if (dtype == DType::Q8_0)
+            {
+                encoded[0] = 0x00;
+                encoded[1] = 0x3c;
+            }
+            else if (dtype == DType::Q6K)
+            {
+                encoded[208] = 0x00;
+                encoded[209] = 0x3c;
+            }
+            else if (dtype == DType::Q8K)
+            {
+                encoded[0] = 0x00;
+                encoded[1] = 0x00;
+                encoded[2] = 0x80;
+                encoded[3] = 0x3f;
+            }
+        }
+    }
+    return raw;
+}
+
+#endif // NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+
+#if NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+
+// One weight-set variant of the architecture projection test. The all-FP8 layer
+// keeps every QSA and DeltaNet projection on the blockwise FP8 macro operator;
+// the mixed layer keeps the QSA index projection and the DeltaNet z/alpha
+// projections on Q8_0 so every slot resolves from its own weight dtype.
+struct Fp8ArchitectureVariant
+{
+    const char* name;
+    bool mixed;
+    uint32_t qsa_seed;   // Query/key/value/output FP8 seeds are qsa_seed + 0..3.
+    uint32_t index_seed; // Q8_0 block seed when mixed, FP8 weight seed otherwise.
+    uint32_t delta_seed; // qkv/beta/output FP8 seeds are delta_seed + 0, 2, 4.
+    uint32_t z_seed;     // Q8_0 block seed when mixed; unused for all-FP8.
+    uint32_t alpha_seed; // Q8_0 block seed when mixed; unused for all-FP8.
+};
+
+static const Fp8ArchitectureVariant kFp8ArchitectureVariants[] = {
+    {"all-FP8", false, 1, 5, 6, 0, 0},
+    {"mixed", true, 21, 7, 31, 11, 12},
+};
+
+// Runs one weight-set variant end to end. Both variants share the QSA and Gated
+// DeltaNet plans, the exact-FP8 weight helper, the input fixtures and the CPU
+// reference, and both assert the same numerical contracts against the GPU.
+static void run_fp8_architecture_variant(const Fp8ArchitectureVariant& variant,
+                                         const VulkanRuntimePtr& vulkan_runtime,
+                                         const std::shared_ptr<VulkanContext>& context)
+{
+    const std::string prefix = variant.mixed ? "mixed_" : "fp8_";
+
+    // QSA: hidden = 128 keeps every FP8 projection input 128-block aligned.
+    // Query/key/value/output cover [128,128] and the fused index projection
+    // covers index_query_key [192,128].
+    WeightStore weights;
+    CompiledOperatorTable operators;
+    AttentionBlockPlan plan;
+    plan.norm_epsilon = 1e-6f;
+    plan.kv_cache_dtype = DType::BFloat16;
+    plan.kind = AttentionKind::Standard;
+    plan.head_count = 2;
+    plan.kv_head_count = 2;
+    plan.head_dimension = 64;
+    plan.value_head_dimension = 64;
+    plan.rope_head_dimension = 0;
+    plan.rope_theta = 10000.0f;
+    plan.rope_scaling_factor = 1.0f;
+    plan.norm_weight_offset = 1.0f;
+    plan.index_head_count = 2;
+    plan.index_head_dimension = 64;
+    plan.index_top_k = 1;
+    plan.compression_ratio = 2;
+    plan.flags = AttentionBlockQsa | AttentionBlockExternalResidual | AttentionBlockQueryKeyNorm;
+    build_rope_plan(plan);
+    constexpr uint32_t hidden = 128;
+    constexpr uint32_t head_dimension = 64;
+    const uint32_t index_query_key_columns = plan.index_head_count * plan.index_head_dimension
+                                             + plan.index_head_dimension;
+    plan.query_weight = add_float8_tensor(weights, prefix + "qsa_query", {hidden, hidden},
+                                          exact_float8_values(hidden * hidden, variant.qsa_seed));
+    plan.key_weight = add_float8_tensor(weights, prefix + "qsa_key", {hidden, hidden},
+                                        exact_float8_values(hidden * hidden, variant.qsa_seed + 1));
+    plan.value_weight = add_float8_tensor(weights, prefix + "qsa_value", {hidden, hidden},
+                                          exact_float8_values(hidden * hidden, variant.qsa_seed + 2));
+    plan.output_weight = add_float8_tensor(weights, prefix + "qsa_output", {hidden, hidden},
+                                           exact_float8_values(hidden * hidden, variant.qsa_seed + 3));
+    if (variant.mixed)
+    {
+        plan.qsa_query_key_weight = add_q8_0_tensor(weights, prefix + "qsa_query_key",
+                                                    {index_query_key_columns, hidden}, variant.index_seed);
+    }
+    else
+    {
+        plan.qsa_query_key_weight = add_float8_tensor(weights, prefix + "qsa_query_key",
+                                                      {index_query_key_columns, hidden},
+                                                      exact_float8_values(index_query_key_columns * hidden,
+                                                                          variant.index_seed));
+    }
+    const std::vector<float> zero_norm(head_dimension, 0.0f);
+    plan.query_norm_weight = add_float_tensor(weights, prefix + "qsa_query_norm", {head_dimension}, zero_norm);
+    plan.key_norm_weight = add_float_tensor(weights, prefix + "qsa_key_norm", {head_dimension}, zero_norm);
+    plan.qsa_query_norm_weight = add_float_tensor(weights, prefix + "qsa_index_query_norm", {head_dimension}, zero_norm);
+    plan.qsa_key_norm_weight = add_float_tensor(weights, prefix + "qsa_index_key_norm", {head_dimension}, zero_norm);
+
+    constexpr size_t row_count = 4;
+    ActivationBuffer input(row_count, hidden);
+    for (size_t row = 0; row < input.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < input.columns(); ++column)
+        {
+            input.row(row)[column] = static_cast<float>(static_cast<int>((row * 7 + column * 3) % 9) - 4) / 8.0f;
+        }
+    }
+    LayerCache cpu_cache;
+    AttentionScratch cpu_scratch;
+    ActivationBuffer cpu_output;
+    auto cpu_status = forward_attention(weights, operators, plan, ExecutionBackend::Cpu, 0,
+                                        cpu_cache, cpu_scratch, input, cpu_output,
+                                        g_test_optimization_flags);
+    if (!cpu_status)
+    {
+        throw std::runtime_error(std::string("FP8 QSA CPU reference failed (") + variant.name + "): "
+                                 + cpu_status.error().message);
+    }
+    check(cpu_output.rows() == row_count && cpu_output.columns() == hidden);
+
+    const auto attention = QsaAttention_vulkan::create(weights, plan, get_default_gpu_index(),
+                                                       vulkan_runtime, g_test_optimization_flags);
+    if (!attention)
+        throw std::runtime_error(std::string("FP8 QSA Vulkan operator creation failed (") + variant.name + ")");
+    ActivationBuffer gpu_output;
+    run_qsa(attention, context, hidden, input, std::span<const int64_t>{}, gpu_output);
+    float largest_qsa_value = 0.0f;
+    for (size_t index = 0; index < gpu_output.values().size(); ++index)
+    {
+        check(std::isfinite(gpu_output.values()[index]));
+        largest_qsa_value = std::max(largest_qsa_value, std::abs(gpu_output.values()[index]));
+        check_near(gpu_output.values()[index], cpu_output.values()[index],
+                   0.05f + 0.05f * std::abs(cpu_output.values()[index]));
+    }
+    if (!variant.mixed)
+        check(largest_qsa_value > 1e-4f);
+
+    // The all-FP8 layer still stages one operator per projection, so replacing
+    // the FP8 query with a dense float weight must keep the block creatable;
+    // only a dtype without any dense Vulkan operator may fall back to the CPU.
+    if (!variant.mixed)
+    {
+        AttentionBlockPlan staging_plan = plan;
+        staging_plan.query_weight = add_float_tensor(weights, prefix + "qsa_dense_query", {hidden, hidden},
+                                                     std::vector<float>(hidden * hidden, 0.0f));
+        check(static_cast<bool>(QsaAttention_vulkan::create(weights, staging_plan, get_default_gpu_index(),
+                                                            vulkan_runtime, g_test_optimization_flags)));
+    }
+
+    // Gated DeltaNet: hidden = 128, value size = 128, key size = 16.
+    WeightStore delta_weights;
+    AttentionBlockPlan delta_plan;
+    delta_plan.norm_epsilon = 1e-6f;
+    delta_plan.kind = AttentionKind::GatedDeltaNet;
+    delta_plan.head_count = 2;
+    delta_plan.kv_head_count = 2;
+    delta_plan.head_dimension = 8;
+    delta_plan.value_head_dimension = 64;
+    delta_plan.convolution_kernel_size = 2;
+    delta_plan.norm_weight_offset = 1.0f;
+    delta_plan.delta_gate_channels = 1;
+    delta_plan.delta_lower_bound = 0.0f;
+    delta_plan.flags = AttentionBlockExternalResidual;
+    constexpr uint32_t delta_hidden = 128;
+    const uint32_t key_size = delta_plan.kv_head_count * delta_plan.head_dimension;
+    const uint32_t value_size = delta_plan.head_count * delta_plan.value_head_dimension;
+    const uint32_t convolution_size = key_size * 2 + value_size;
+    const TensorHandle delta_qkv = add_float8_tensor(delta_weights, prefix + "delta_qkv",
+                                                     {key_size * 2 + value_size, delta_hidden},
+                                                     exact_float8_values((key_size * 2 + value_size) * delta_hidden,
+                                                                         variant.delta_seed));
+    TensorHandle delta_z;
+    TensorHandle delta_alpha;
+    if (variant.mixed)
+    {
+        delta_z = add_q8_0_tensor(delta_weights, prefix + "delta_z", {value_size, delta_hidden}, variant.z_seed);
+        delta_alpha = add_q8_0_tensor(delta_weights, prefix + "delta_alpha",
+                                      {delta_plan.head_count, delta_hidden}, variant.alpha_seed);
+    }
+    else
+    {
+        delta_z = add_float8_tensor(delta_weights, prefix + "delta_z", {value_size, delta_hidden},
+                                    exact_float8_values(value_size * delta_hidden, variant.delta_seed + 1));
+        delta_alpha = add_float8_tensor(delta_weights, prefix + "delta_alpha",
+                                        {delta_plan.head_count, delta_hidden},
+                                        exact_float8_values(delta_plan.head_count * delta_hidden,
+                                                            variant.delta_seed + 3));
+    }
+    const TensorHandle delta_beta = add_float8_tensor(delta_weights, prefix + "delta_beta",
+                                                      {delta_plan.head_count, delta_hidden},
+                                                      exact_float8_values(delta_plan.head_count * delta_hidden,
+                                                                          variant.delta_seed + 2));
+    const TensorHandle delta_output = add_float8_tensor(delta_weights, prefix + "delta_output",
+                                                        {delta_hidden, value_size},
+                                                        exact_float8_values(delta_hidden * value_size,
+                                                                            variant.delta_seed + 4));
+    delta_plan.delta_qkv_weight = delta_qkv;
+    delta_plan.delta_z_weight = delta_z;
+    delta_plan.delta_beta_weight = delta_beta;
+    delta_plan.delta_alpha_weight = delta_alpha;
+    delta_plan.output_weight = delta_output;
+    std::vector<float> convolution_values(static_cast<size_t>(convolution_size) * delta_plan.convolution_kernel_size);
+    for (size_t index = 0; index < convolution_values.size(); ++index)
+        convolution_values[index] = static_cast<float>(static_cast<int>((index * 5) % 13) - 6) * 0.03125f;
+    delta_plan.delta_convolution_weight = add_float_tensor(delta_weights, prefix + "delta_conv",
+                                                           {convolution_size, 1, delta_plan.convolution_kernel_size},
+                                                           std::move(convolution_values));
+    delta_plan.delta_time_bias = add_float_tensor(delta_weights, prefix + "delta_time_bias",
+                                                  {delta_plan.head_count},
+                                                  std::vector<float>(delta_plan.head_count, 0.0f));
+    delta_plan.delta_decay_log = add_float_tensor(delta_weights, prefix + "delta_decay",
+                                                  {delta_plan.head_count},
+                                                  std::vector<float>(delta_plan.head_count, 0.0f));
+    delta_plan.delta_norm_weight = add_float_tensor(delta_weights, prefix + "delta_norm",
+                                                    {delta_plan.value_head_dimension},
+                                                    std::vector<float>(delta_plan.value_head_dimension, 1.0f));
+
+    constexpr size_t delta_rows = 3;
+    ActivationBuffer delta_input(delta_rows, delta_hidden);
+    for (size_t row = 0; row < delta_input.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < delta_input.columns(); ++column)
+        {
+            delta_input.row(row)[column] = static_cast<float>(static_cast<int>((row * 11 + column * 5) % 9) - 4) / 8.0f;
+        }
+    }
+    LayerCache cpu_delta_cache;
+    GatedDeltaScratch cpu_delta_scratch;
+    ActivationBuffer cpu_delta_output;
+    auto cpu_delta = forward_gated_delta(delta_weights, operators, delta_plan, ExecutionBackend::Cpu,
+                                         cpu_delta_cache, cpu_delta_scratch, delta_input, cpu_delta_output,
+                                         g_test_optimization_flags);
+    if (!cpu_delta)
+    {
+        throw std::runtime_error(std::string("FP8 GatedDeltaNet CPU reference failed (") + variant.name + "): "
+                                 + cpu_delta.error().message);
+    }
+    check(cpu_delta_output.rows() == delta_rows && cpu_delta_output.columns() == delta_hidden);
+
+    std::shared_ptr<GatedDeltaNet_vulkan> delta_operator;
+    if (variant.mixed)
+    {
+        // Every projection resolves independently from its own weight dtype.
+        GatedDeltaProjectionSet_vulkan projections;
+        const TensorHandle projection_handles[4] = {delta_qkv, delta_z, delta_beta, delta_alpha};
+        for (size_t index = 0; index < 4; ++index)
+        {
+            projections.inputs[index] = DenseProjection::create(delta_weights.at(projection_handles[index]),
+                                                                nullptr, get_default_gpu_index(),
+                                                                vulkan_runtime, g_test_optimization_flags);
+            check(projections.inputs[index].valid());
+        }
+        projections.output = DenseProjection::create(delta_weights.at(delta_output), nullptr,
+                                                     get_default_gpu_index(), vulkan_runtime,
+                                                     g_test_optimization_flags);
+        check(projections.output.valid());
+        delta_operator = GatedDeltaNet_vulkan::create_projections(projections,
+                                                                  delta_weights.at(delta_plan.delta_convolution_weight),
+                                                                  delta_weights.at(delta_plan.delta_time_bias),
+                                                                  delta_weights.at(delta_plan.delta_decay_log),
+                                                                  delta_weights.at(delta_plan.delta_norm_weight),
+                                                                  delta_plan.head_count,
+                                                                  delta_plan.kv_head_count,
+                                                                  delta_plan.head_dimension,
+                                                                  delta_plan.value_head_dimension,
+                                                                  delta_plan.convolution_kernel_size,
+                                                                  delta_plan.norm_epsilon,
+                                                                  false,
+                                                                  delta_plan.delta_gate_channels,
+                                                                  delta_plan.delta_lower_bound,
+                                                                  get_default_gpu_index(), vulkan_runtime,
+                                                                  g_test_optimization_flags);
+    }
+    else
+    {
+        // The all-FP8 variant resolves every slot to the FP8 macro operator and
+        // hands the set to the same entry point as the mixed variant.
+        GatedDeltaProjectionSet_vulkan projections;
+        const TensorHandle projection_handles[4] = {delta_qkv, delta_z, delta_beta, delta_alpha};
+        for (size_t index = 0; index < 4; ++index)
+        {
+            projections.inputs[index].float8 = Float8Linear_vulkan::create(delta_weights.at(projection_handles[index]),
+                                                                           nullptr, 1, get_default_gpu_index(),
+                                                                           vulkan_runtime, g_test_optimization_flags);
+            check(static_cast<bool>(projections.inputs[index].float8));
+        }
+        projections.output.float8 = Float8Linear_vulkan::create(delta_weights.at(delta_output), nullptr, 1,
+                                                                get_default_gpu_index(), vulkan_runtime,
+                                                                g_test_optimization_flags);
+        check(static_cast<bool>(projections.output.float8));
+        delta_operator = GatedDeltaNet_vulkan::create_projections(projections,
+                                                                  delta_weights.at(delta_plan.delta_convolution_weight),
+                                                                  delta_weights.at(delta_plan.delta_time_bias),
+                                                                  delta_weights.at(delta_plan.delta_decay_log),
+                                                                  delta_weights.at(delta_plan.delta_norm_weight),
+                                                                  delta_plan.head_count,
+                                                                  delta_plan.kv_head_count,
+                                                                  delta_plan.head_dimension,
+                                                                  delta_plan.value_head_dimension,
+                                                                  delta_plan.convolution_kernel_size,
+                                                                  delta_plan.norm_epsilon,
+                                                                  false,
+                                                                  delta_plan.delta_gate_channels,
+                                                                  delta_plan.delta_lower_bound,
+                                                                  get_default_gpu_index(), vulkan_runtime,
+                                                                  g_test_optimization_flags);
+    }
+    if (!delta_operator)
+    {
+        throw std::runtime_error(std::string("FP8 GatedDeltaNet Vulkan operator creation failed (")
+                                 + variant.name + ")");
+    }
+    LayerCache gpu_delta_cache;
+    ActivationBuffer gpu_delta_output;
+    check(delta_operator->forward(delta_input, gpu_delta_cache, gpu_delta_output));
+    check(gpu_delta_output.rows() == cpu_delta_output.rows()
+          && gpu_delta_output.columns() == cpu_delta_output.columns());
+    float largest_delta_value = 0.0f;
+    for (size_t index = 0; index < gpu_delta_output.values().size(); ++index)
+    {
+        check(std::isfinite(gpu_delta_output.values()[index]));
+        largest_delta_value = std::max(largest_delta_value, std::abs(gpu_delta_output.values()[index]));
+        check_near(gpu_delta_output.values()[index], cpu_delta_output.values()[index],
+                   0.02f + 0.05f * std::abs(cpu_delta_output.values()[index]));
+    }
+    // The all-FP8 layer also pins the output magnitude and the recurrent token
+    // count; the mixed variant keeps the same CPU comparison contract.
+    if (!variant.mixed)
+    {
+        check(largest_delta_value > 1e-6f);
+        check(gpu_delta_cache.recurrent_tokens == cpu_delta_cache.recurrent_tokens);
+    }
+}
+
+#endif // NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+
+// Both weight-set variants reuse the same QSA and Gated DeltaNet plans, the
+// exact-FP8 weight helper and the CPU reference; only the projection dtypes and
+// the operator family that resolves them differ.
+void test_qwen4_fp8_architecture_projections()
+{
+#if NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+    if (get_gpu_count() == 0)
+        return;
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    const auto context = VulkanContext::acquire(get_default_gpu_index(), vulkan_runtime,
+                                                g_test_optimization_flags);
+    check(static_cast<bool>(context));
+    for (const Fp8ArchitectureVariant& variant : kFp8ArchitectureVariants)
+        run_fp8_architecture_variant(variant, vulkan_runtime, context);
+#endif // NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+}
+
+void test_ple_shard_row_decode()
+{
+#if NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+    if (get_gpu_count() == 0)
+        return;
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    const auto context = VulkanContext::acquire(get_default_gpu_index(), vulkan_runtime,
+                                                g_test_optimization_flags);
+    check(static_cast<bool>(context));
+    ncnn::Option opt = make_vk_opt(*context);
+    const auto pipeline = residual_pipeline(context, opt);
+    if (!pipeline)
+        throw std::runtime_error("PLE row decode pipeline creation failed");
+
+    constexpr uint32_t dimension = 256;
+    constexpr uint32_t heads = 2;
+    constexpr uint32_t tokens = 2;
+    constexpr uint32_t embedding_dimension = heads * dimension;
+    constexpr uint32_t table_rows = 4;
+    const DType dtypes[3] = {DType::BFloat16, DType::Int4, DType::Int8};
+    const uint32_t encodings[3] = {30, 100, 101};
+    constexpr uint32_t int4_group_size = 32;
+    for (size_t case_index = 0; case_index < 3; ++case_index)
+    {
+        const DType dtype = dtypes[case_index];
+        TensorData table;
+        table.dtype = dtype;
+        table.shape = {table_rows, dimension};
+        if (dtype == DType::BFloat16)
+        {
+            table.bfloat16_data.resize(table.element_count());
+            for (size_t index = 0; index < table.bfloat16_data.size(); ++index)
+            {
+                table.bfloat16_data[index] = float_to_bfloat16(static_cast<float>(static_cast<int>((index * 5) % 29) - 14)
+                                                               * 0.0625f);
+            }
+        }
+        else if (dtype == DType::Int4)
+        {
+            // PLE INT4 rows carry their affine group metadata inline.
+            const size_t groups = (dimension + int4_group_size - 1) / int4_group_size;
+            const size_t int4_row_bytes = (dimension + 1) / 2;
+            table.quantization_group_size = int4_group_size;
+            table.quantized_data.resize(static_cast<size_t>(table_rows) * int4_row_bytes);
+            for (size_t index = 0; index < table.quantized_data.size(); ++index)
+                table.quantized_data[index] = static_cast<uint8_t>((index * 37u + 11u) & 0xffu);
+            table.quantization_scales.resize(static_cast<size_t>(table_rows) * groups);
+            for (size_t index = 0; index < table.quantization_scales.size(); ++index)
+                table.quantization_scales[index] = 0.0078125f * static_cast<float>(1 + index % 7);
+            table.quantization_zero_points.resize(static_cast<size_t>(table_rows) * groups);
+            for (size_t index = 0; index < table.quantization_zero_points.size(); ++index)
+                table.quantization_zero_points[index] = static_cast<uint8_t>(index % 16);
+        }
+        else if (dtype == DType::Int8)
+        {
+            table.int8_data.resize(table.element_count());
+            for (size_t index = 0; index < table.int8_data.size(); ++index)
+                table.int8_data[index] = static_cast<int8_t>(static_cast<int>((index * 13) % 61) - 30);
+            table.quantization_scales.resize(table_rows);
+            for (size_t row = 0; row < table_rows; ++row)
+                table.quantization_scales[row] = 0.0078125f * static_cast<float>(1 + row % 5);
+        }
+        else
+        {
+            table.quantized_data = synthetic_kquant_rows(dtype, table_rows, dimension);
+        }
+
+        uint32_t encoding = 0;
+        uint32_t stride = 0;
+        const uint32_t row_group_size = dtype == DType::Int4 ? int4_group_size : 0;
+        check(ple_row_encoding(dtype, dimension, row_group_size, encoding, stride));
+        check(encoding == encodings[case_index]);
+        const size_t row_bytes = dtype == DType::BFloat16
+                                     ? static_cast<size_t>(dimension) * sizeof(uint16_t)
+                                 : dtype == DType::Int4
+                                     ? (static_cast<size_t>(dimension) + 1) / 2
+                                           + ((static_cast<size_t>(dimension) + int4_group_size - 1) / int4_group_size) * 8
+                                 : dtype == DType::Int8
+                                     ? static_cast<size_t>(dimension) + sizeof(float)
+                                     : static_cast<size_t>(qnk_storage_bytes(dtype, 1, dimension));
+        check(row_bytes != 0);
+        check(stride == static_cast<uint32_t>((row_bytes + 3) / 4 * 4));
+
+        // Mirror the host row packer: selected table rows are copied verbatim
+        // into one strided float-blade row per (token, head).
+        ActivationBuffer packed;
+        packed.reset(tokens * heads, stride / sizeof(float), false);
+        for (uint32_t token = 0; token < tokens; ++token)
+        {
+            for (uint32_t head = 0; head < heads; ++head)
+            {
+                const uint32_t row = token * heads + head;
+                const auto destination = packed.mutable_row_bytes(row);
+                if (dtype == DType::Int4)
+                {
+                    const size_t groups = (dimension + int4_group_size - 1) / int4_group_size;
+                    const size_t payload = (dimension + 1) / 2;
+                    std::byte* target = destination.data();
+                    std::memcpy(target, table.quantized_data.data() + static_cast<size_t>(row) * payload, payload);
+                    const float* scales = table.quantization_scales.data() + static_cast<size_t>(row) * groups;
+                    const uint8_t* zeros = table.quantization_zero_points.data() + static_cast<size_t>(row) * groups;
+                    for (size_t group = 0; group < groups; ++group)
+                    {
+                        std::memcpy(target + payload + group * sizeof(float), &scales[group], sizeof(float));
+                        const float zero = static_cast<float>(zeros[group]);
+                        std::memcpy(target + payload + (groups + group) * sizeof(float), &zero, sizeof(float));
+                    }
+                }
+                else if (dtype == DType::Int8)
+                {
+                    std::byte* target = destination.data();
+                    std::memcpy(target, table.int8_data.data() + static_cast<size_t>(row) * dimension, dimension);
+                    const float scale = table.quantization_scales[row];
+                    std::memcpy(target + dimension, &scale, sizeof(float));
+                }
+                else
+                {
+                    const uint8_t* source = dtype == DType::BFloat16
+                                                ? reinterpret_cast<const uint8_t*>(table.bfloat16_values().data())
+                                                : table.qnk_values().data();
+                    check(source != nullptr);
+                    std::memcpy(destination.data(), source + static_cast<size_t>(row) * row_bytes, row_bytes);
+                }
+            }
+        }
+
+        ActivationBuffer decoded;
+        {
+            const std::lock_guard<std::mutex> lock(context->command_mutex());
+            ncnn::VkCompute command(context->device());
+            ncnn::VkMat upload_staging;
+            ncnn::VkMat packed_gpu;
+            check(fill_staging_upload(packed, upload_staging, context->staging_allocator()));
+            check(record_mapped_act_upload(upload_staging, packed_gpu, command, context->device(),
+                                           opt, DType::Float32));
+            ncnn::VkMat output_gpu;
+            check(residual_allocate(output_gpu, embedding_dimension, tokens, context));
+            residual_record(pipeline.get(), 7, embedding_dimension, heads, tokens, embedding_dimension,
+                            0.0f, 0.0f,
+                            {packed_gpu, packed_gpu, packed_gpu, packed_gpu, packed_gpu, output_gpu,
+                             context->iq_grids()},
+                            command, encoding, dimension, stride, row_group_size);
+            ncnn::VkMat download_staging;
+            check(prepare_staging_batch(download_staging, tokens, embedding_dimension,
+                                        context->staging_allocator()));
+            check(record_staging_download(output_gpu, tokens, embedding_dimension, download_staging,
+                                          command, context->device(), opt));
+            check(submit_wait(command, context->device()) == 0);
+            decoded.reset(tokens, embedding_dimension, false);
+            check(copy_staging_to_cpu_batch(download_staging, decoded));
+        }
+        for (uint32_t token = 0; token < tokens; ++token)
+        {
+            for (uint32_t head = 0; head < heads; ++head)
+            {
+                std::vector<float> expected(dimension, 0.0f);
+                forward_embedding_row(table, token * heads + head, expected.data());
+                for (uint32_t lane = 0; lane < dimension; ++lane)
+                {
+                    const float expected_value = expected[lane];
+                    check_near(decoded.row(token)[head * dimension + lane], expected_value,
+                               1e-3f + 1e-3f * std::abs(expected_value));
+                }
+            }
+        }
+    }
+
+    // The host mapping rejects row shapes that are not a whole number of native
+    // blocks and INT4 rows without a quantization group size.
+    uint32_t encoding = 0;
+    uint32_t stride = 0;
+    check(!ple_row_encoding(DType::Q4K, 100, 0, encoding, stride));
+    check(!ple_row_encoding(DType::Int4, dimension, 0, encoding, stride));
+    check(ple_row_encoding(DType::Int8, dimension, 0, encoding, stride));
+    check(encoding == 101);
 #endif // NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
 }
 

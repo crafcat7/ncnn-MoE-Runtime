@@ -16,12 +16,19 @@ namespace ncnn {
 namespace moe {
 
 std::shared_ptr<ncnn::Pipeline> residual_pipeline(const std::shared_ptr<VulkanContext>& context,
-                                                  const ncnn::Option& opt)
+                                                  const ncnn::Option& opt,
+                                                  uint32_t ple_encoding)
 {
+    // residual_ple.comp declares six operand buffers plus the IQ grid codebook.
+    const auto& limits = context->device()->info.physicalDeviceProperties().limits;
+    if (limits.maxPerStageDescriptorStorageBuffers < 7 || limits.maxDescriptorSetStorageBuffers < 7)
+        return {};
+    std::vector<ncnn::vk_specialization_type> specs(1);
+    specs[0].u32 = ple_encoding;
     std::shared_ptr<ncnn::Pipeline> pipe;
     (void)create_pipeline(context, residual_ple_shader,
                           static_cast<int>(sizeof(residual_ple_shader) - 1),
-                          opt, 0, 0, 128, pipe);
+                          opt, 0, static_cast<uint64_t>(ple_encoding), 128, pipe, specs);
     return pipe;
 }
 
@@ -31,11 +38,13 @@ void residual_record(const ncnn::Pipeline* pipeline, uint32_t mode, uint32_t hid
                      uint32_t kernel, uint32_t ngram, uint32_t length, uint32_t slot,
                      uint32_t input_columns, uint32_t input_offset)
 {
-    static thread_local std::vector<ncnn::VkMat> bindings(6);
+    static thread_local std::vector<ncnn::VkMat> bindings(7);
     static thread_local std::vector<ncnn::vk_constant_type> constants(13);
     try
     {
         bindings.assign(values.begin(), values.end());
+        if (bindings.size() == 6)
+            bindings.push_back(bindings[0]);
         constants[0].u32 = mode;
         constants[1].u32 = hidden;
         constants[2].u32 = copies;
@@ -155,7 +164,7 @@ std::shared_ptr<GatedResidual_vulkan> GatedResidual_vulkan::create(const WeightS
     impl.offset = descriptor.norm_weight_offset;
 
     const std::lock_guard<std::mutex> lock(impl.context->command_mutex());
-    impl.pipeline = residual_pipeline(impl.context, impl.opt);
+    impl.pipeline = residual_pipeline(impl.context, impl.opt, 0xfffffffeU);
     if (!impl.pipeline)
         return {};
 

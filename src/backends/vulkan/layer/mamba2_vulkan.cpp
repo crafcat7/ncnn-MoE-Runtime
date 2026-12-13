@@ -32,6 +32,10 @@ public:
     std::shared_ptr<Bfloat16Linear_vulkan> bf16_out;
     std::shared_ptr<Linear> fp32_in;
     std::shared_ptr<Linear> fp32_out;
+    std::shared_ptr<QnkLinear_vulkan> qnk_in;
+    std::shared_ptr<QnkLinear_vulkan> qnk_out;
+    std::shared_ptr<Float8Linear_vulkan> fp8_in;
+    std::shared_ptr<Float8Linear_vulkan> fp8_out;
     std::unique_ptr<ncnn::VkWeightAllocator> weight_allocator;
     std::unique_ptr<ncnn::VkWeightStagingAllocator> weight_staging_allocator;
     std::shared_ptr<ncnn::Pipeline> conv_pipe;
@@ -87,6 +91,10 @@ std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloa
                                                      const std::shared_ptr<Bfloat16Linear_vulkan>& bf16_out,
                                                      const std::shared_ptr<Linear>& fp32_in,
                                                      const std::shared_ptr<Linear>& fp32_out,
+                                                     const std::shared_ptr<QnkLinear_vulkan>& qnk_in,
+                                                     const std::shared_ptr<QnkLinear_vulkan>& qnk_out,
+                                                     const std::shared_ptr<Float8Linear_vulkan>& fp8_in,
+                                                     const std::shared_ptr<Float8Linear_vulkan>& fp8_out,
                                                      const TensorData& conv_weight,
                                                      const TensorData* conv_bias,
                                                      const TensorData& a_log,
@@ -105,14 +113,24 @@ std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloa
                                                      const VulkanRuntimePtr& vulkan_runtime,
                                                      uint64_t optimization_flags)
 {
-    const bool use_bf16 = bf16_in && bf16_out;
     // prepare_mamba2_ops() only calls this factory after the compiler bound the
-    // weights to the plan geometry and created exactly one operator pair.
+    // weights to the plan geometry and created one in/out operator pair.
     const Mamba2PlanSize mamba = mamba2_plan_size(head_count, kv_head_count, head_dimension, value_head_dimension);
     const uint64_t d_inner = mamba.inner;
     const uint64_t conv_dim = mamba.conv;
     const uint64_t in_proj_rows = mamba.in_proj_rows;
-    const uint32_t out_cols = use_bf16 ? bf16_out->output_columns() : fp32_out->output_columns();
+    uint32_t out_cols = 0;
+    if (bf16_out)
+        out_cols = bf16_out->output_columns();
+    else if (fp32_out)
+        out_cols = fp32_out->output_columns();
+    else if (qnk_out)
+        out_cols = qnk_out->output_columns();
+    else if (fp8_out)
+        out_cols = fp8_out->output_columns();
+    const bool has_input = bf16_in || fp32_in || qnk_in || fp8_in;
+    if (out_cols == 0 || !has_input)
+        return {};
 
     std::shared_ptr<VulkanContext> context = VulkanContext::acquire(vulkan_device_index, vulkan_runtime, optimization_flags);
     if (!context)
@@ -121,11 +139,24 @@ std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloa
     std::shared_ptr<Mamba2_vulkan> result(new Mamba2_vulkan);
     Implementation& impl = *result->d;
     impl.vulkan_context = std::move(context);
-    impl.opt = use_bf16 ? bf16_in->option() : fp32_in->option();
+    // Every projection operator shares this device context; keep the option
+    // family of the first available operator so activation variants agree.
+    if (bf16_in)
+        impl.opt = bf16_in->option();
+    else if (fp32_in)
+        impl.opt = fp32_in->option();
+    else if (qnk_in)
+        impl.opt = qnk_in->option();
+    else
+        impl.opt = fp8_in->option();
     impl.bf16_in = bf16_in;
     impl.bf16_out = bf16_out;
     impl.fp32_in = fp32_in;
     impl.fp32_out = fp32_out;
+    impl.qnk_in = qnk_in;
+    impl.qnk_out = qnk_out;
+    impl.fp8_in = fp8_in;
+    impl.fp8_out = fp8_out;
     impl.output_columns = out_cols;
     impl.head_count = head_count;
     impl.kv_head_count = kv_head_count;
@@ -269,6 +300,9 @@ bool Mamba2_vulkan::record_forward(const ncnn::VkMat& input,
                                                   impl.head_dimension,
                                                   impl.value_head_dimension,
                                                   token_count,
+                                                  // Mamba2 has no speculative window; the live
+                                                  // recurrent state is always committed.
+                                                  false,
                                                   command,
                                                   work,
                                                   conv_state_mat,
@@ -290,12 +324,24 @@ bool Mamba2_vulkan::record_forward(const ncnn::VkMat& input,
         return false;
 
     ncnn::VkMat row_scale;
+    std::vector<ncnn::VkMat> retained;
+    retained.reserve(10);
     if (impl.bf16_in)
     {
         if (apply_input_rms_norm)
             impl.bf16_in->record_norm_projection(input, in_proj_gpu, command, &row_scale);
         else
             impl.bf16_in->record_scalar_projection(input, in_proj_gpu, command);
+    }
+    else if (impl.qnk_in)
+    {
+        if (!impl.qnk_in->record_forward(input, in_proj_gpu, command))
+            return false;
+    }
+    else if (impl.fp8_in)
+    {
+        if (!impl.fp8_in->record_forward(input, in_proj_gpu, command, retained))
+            return false;
     }
     else
     {
@@ -320,10 +366,20 @@ bool Mamba2_vulkan::record_forward(const ncnn::VkMat& input,
 
     if (impl.bf16_out)
         impl.bf16_out->record_scalar_projection(y_gpu, out_proj_gpu, command);
+    else if (impl.qnk_out)
+    {
+        if (!impl.qnk_out->record_forward(y_gpu, out_proj_gpu, command))
+            return false;
+    }
+    else if (impl.fp8_out)
+    {
+        if (!impl.fp8_out->record_forward(y_gpu, out_proj_gpu, command, retained))
+            return false;
+    }
     else if (impl.fp32_out->forward(y_gpu, out_proj_gpu, command, impl.opt) != 0)
         return false;
 
-    std::vector<ncnn::VkMat> retained = {input, in_proj_gpu, act_xbc_gpu, y_gpu, out_proj_gpu, row_scale};
+    retained.insert(retained.end(), {input, in_proj_gpu, act_xbc_gpu, y_gpu, out_proj_gpu, row_scale});
     if (!RecurrentState_vulkan::finish_recording(command, work, 5u, std::move(retained)))
         return false;
     projected = out_proj_gpu;

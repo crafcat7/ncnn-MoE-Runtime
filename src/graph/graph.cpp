@@ -762,8 +762,7 @@ Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts)
 
     const CompiledOperator& lm_head_operator = compiled.operators.at_weight(compiled.lm_head_weight);
     const bool vulkan_lm_head = uses_vulkan(compiled.opt.hybrid_mode)
-                                && (lm_head_operator.linear || lm_head_operator.bfloat16
-                                    || lm_head_operator.float8 || lm_head_operator.qnk);
+                                && lm_head_operator.has_dense();
     if (gpu_only && !vulkan_lm_head)
         return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for LmHead"};
     const ExecutionBackend lm_head_backend = vulkan_lm_head ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;

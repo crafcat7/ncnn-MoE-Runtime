@@ -290,9 +290,9 @@ public:
     std::shared_ptr<Bfloat16Linear_vulkan> fused_qkv_gate;
     std::shared_ptr<Linear> output_projection;
     std::shared_ptr<Bfloat16Linear_vulkan> output_projection_bfloat16;
-    std::array<CompiledOperator, 5> native_projections;
+    std::array<DenseProjection, 5> native_projections;
     // Decode override: the same projections fed from the retained QnK payload.
-    std::array<CompiledOperator, 5> projections_q8;
+    std::array<DenseProjection, 5> projections_q8;
     std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8;
     bool q8 = false;
     bool flash_ok = false;
@@ -762,7 +762,7 @@ bool Attention_vulkan::record_native_qkv(const ncnn::VkMat& input,
     const uint32_t value_offset = static_cast<uint32_t>(query_columns + key_value_columns);
     std::vector<ncnn::VkMat> projection_bindings;
     std::vector<ncnn::vk_constant_type> projection_constants;
-    const auto record_projection = [&](const CompiledOperator& projection, uint32_t offset) {
+    const auto record_projection = [&](const DenseProjection& projection, uint32_t offset) {
         if (projection.qnk)
         {
             projection.qnk->record(input, output, command, offset, projection_bindings,
@@ -1438,12 +1438,12 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_native(const TensorDa
                                                                   const TensorData* query_norm_weight,
                                                                   const TensorData* key_norm_weight,
                                                                   const TensorData* sinks,
-                                                                  const std::array<CompiledOperator, 5>& projections,
+                                                                  const std::array<DenseProjection, 5>& projections,
                                                                   const AttentionConfig_vulkan& config,
                                                                   std::shared_ptr<QnkLinear_vulkan> fused_native_qkv,
                                                                   const TensorData* norm_bias,
                                                                   const TensorData* attn_post_norm,
-                                                                  const std::array<CompiledOperator, 5>* projections_q8,
+                                                                  const std::array<DenseProjection, 5>* projections_q8,
                                                                   std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8)
 {
     return create_impl(norm_weight, query_norm_weight, key_norm_weight, sinks, {}, {}, {}, {},
@@ -1459,12 +1459,12 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
                                                                 std::shared_ptr<Linear> output_projection,
                                                                 std::shared_ptr<Bfloat16Linear_vulkan> fused_qkv_gate,
                                                                 std::shared_ptr<Bfloat16Linear_vulkan> output_projection_bfloat16,
-                                                                std::array<CompiledOperator, 5> native_projections,
+                                                                std::array<DenseProjection, 5> native_projections,
                                                                 const AttentionConfig_vulkan& config,
                                                                 std::shared_ptr<QnkLinear_vulkan> fused_native_qkv,
                                                                 const TensorData* norm_bias,
                                                                 const TensorData* attn_post_norm,
-                                                                const std::array<CompiledOperator, 5>* projections_q8,
+                                                                const std::array<DenseProjection, 5>* projections_q8,
                                                                 std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8)
 {
 #if !NCNN_BATCH
@@ -2667,9 +2667,9 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     }
     else if (use_native)
     {
-        const CompiledOperator& output_operator = token_count == 1 && implementation.q8
-                                                      ? implementation.projections_q8[3]
-                                                      : implementation.native_projections[3];
+        const DenseProjection& output_operator = token_count == 1 && implementation.q8
+                                                     ? implementation.projections_q8[3]
+                                                     : implementation.native_projections[3];
         const bool recorded = output_operator.qnk
                                   ? output_operator.qnk->record_forward(attention_matrix, projected_gpu, command)
                                   : output_operator.float8
@@ -3407,7 +3407,7 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const Atte
         }
         else if (use_native)
         {
-            const CompiledOperator& output_operator = implementation.native_projections[3];
+            const DenseProjection& output_operator = implementation.native_projections[3];
             const bool recorded = output_operator.qnk
                                       ? output_operator.qnk->record_forward(work.attention_matrix,
                                                                             work.projected_gpu, command)

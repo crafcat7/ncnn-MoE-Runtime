@@ -37,7 +37,9 @@ struct EffectiveOption
     HybridMode hybrid_mode = HybridMode::CpuOnly;
     uint64_t expert_gpu_cache_size = 0;
     uint64_t expert_gpu_victim_cache_size = 0;
-    uint32_t expert_gpu_victim_reuse_probe_interval = 1;
+    // Main layers below this count execute their routed Experts from host
+    // storage on the CPU, so they never enter the GPU Expert cache statistics.
+    uint32_t expert_host_layers = 0;
     uint32_t num_expert_io_threads = 0;
     ExpertIoMode expert_io_mode = ExpertIoMode::Auto;
     uint32_t vulkan_device_index = automatic_vulkan_device_index;
@@ -73,6 +75,9 @@ struct SpeculativeModelPlan
     TensorHandle mtp_input_projection_weight = invalid_tensor_handle;
     TensorHandle mtp_fc_embedding_weight = invalid_tensor_handle;
     TensorHandle mtp_fc_hidden_weight = invalid_tensor_handle;
+    // Gated-residual MTP may bind one fused [e | h_stream] projection instead of
+    // the separate embedding/hidden projections.
+    TensorHandle mtp_fused_input_projection_weight = invalid_tensor_handle;
     TensorHandle main_projection_weight = invalid_tensor_handle;
     TensorHandle main_norm_weight = invalid_tensor_handle;
     TensorHandle final_norm_weight = invalid_tensor_handle;

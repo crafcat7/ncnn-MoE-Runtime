@@ -1657,7 +1657,7 @@ void test_qwen4_exp_compile_and_execute()
     check(gdn_attention.gated_delta_vulkan_operator
           == invalid_compiled_operator_handle);
     check(!compiled.operators.at_weight(gdn_attention.output_weight).bfloat16);
-    check(!compiled.operators.at_weight(gdn_attention.output_weight).linear);
+    check(!compiled.operators.at_weight(gdn_attention.output_weight).command_graph_linear);
     check(has_flag(compiled.net.layer_plans[0].attention.flags,
                    AttentionBlockSigmoidGate));
     check(has_flag(compiled.net.layer_plans[0].attention.flags,

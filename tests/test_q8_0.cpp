@@ -246,7 +246,9 @@ static void test_linear_and_embedding()
                         const uint16_t bf = float_to_bfloat16(value);
                         std::memcpy(bf_input.mutable_row_bytes(token).data() + column * sizeof(bf), &bf, sizeof(bf));
                     }
-                for (uint64_t flags : {uint64_t{0}, uint64_t{OptimizationCpuPackedWeights}})
+                for (uint64_t flags : {uint64_t{0}, uint64_t{OptimizationCpuPackedWeights},
+                                       uint64_t{OptimizationCpuInt8Activation},
+                                       uint64_t{OptimizationCpuPackedWeights | OptimizationCpuInt8Activation}})
                 {
                     CompiledOperator owner;
                     ActivationBuffer output;
@@ -258,18 +260,23 @@ static void test_linear_and_embedding()
                     forward_linear(matrix, bf_input, bf_float_output, flags, &owner, ExecutionBackend::Cpu);
                     ActivationBuffer float_bf_output(0, 0, DType::BFloat16);
                     forward_linear(matrix, input, float_bf_output, flags, &owner, ExecutionBackend::Cpu);
-                    // The dispatcher pairs native 32-value blocks with int8
-                    // activations; compare against the same projection called
-                    // directly with int8.
-                    ActivationBuffer int8_float;
-                    ActivationBuffer int8_bf;
-                    q8_check(forward_linear_qnk({&matrix}, input, {&int8_float}, false, {}, true), "Q8_0 int8 dispatch reference");
-                    q8_check(forward_linear_qnk({&matrix}, bf_input, {&int8_bf}, false, {}, true), "Q8_0 int8 BF16 reference");
+                    // The int8 activation path is opt-in through
+                    // OptimizationCpuInt8Activation; mirror the dispatcher's
+                    // packed/int8 selection so both runs share one kernel path.
+                    // Under the default flags this also pins the exact float dot.
+                    const bool packed = (flags & OptimizationCpuPackedWeights) != 0;
+                    const bool int8_activation = (flags & OptimizationCpuInt8Activation) != 0;
+                    ActivationBuffer dispatch_float;
+                    ActivationBuffer dispatch_bf;
+                    q8_check(forward_linear_qnk({&matrix}, input, {&dispatch_float}, packed, {}, int8_activation),
+                             "Q8_0 dispatch reference");
+                    q8_check(forward_linear_qnk({&matrix}, bf_input, {&dispatch_bf}, packed, {}, int8_activation),
+                             "Q8_0 dispatch BF16 reference");
                     for (size_t token = 0; token < tokens; ++token)
                         for (uint32_t row = 0; row < rows; ++row)
                         {
-                            q8_near(output.row(token)[row], int8_float.row(token)[row], 1e-6f);
-                            q8_near(bf_float_output.row(token)[row], int8_bf.row(token)[row], 1e-6f);
+                            q8_near(output.row(token)[row], dispatch_float.row(token)[row], 1e-6f);
+                            q8_near(bf_float_output.row(token)[row], dispatch_bf.row(token)[row], 1e-6f);
                             uint16_t bf, from_float;
                             std::memcpy(&bf, bf_output.row_bytes(token).data() + row * sizeof(bf), sizeof(bf));
                             std::memcpy(&from_float, float_bf_output.row_bytes(token).data() + row * sizeof(from_float), sizeof(from_float));
@@ -302,8 +309,12 @@ static void test_paired_and_rejections()
     for (size_t token = 0; token < input.rows(); ++token)
         for (uint32_t column = 0; column < input.columns(); ++column)
             input.row(token)[column] = static_cast<float>(static_cast<int>((column + token * 5) % 23) - 11) * 0.125f;
-    for (uint64_t flags : {uint64_t{0}, uint64_t{OptimizationCpuPackedWeights}})
+    for (uint64_t flags : {uint64_t{0}, uint64_t{OptimizationCpuPackedWeights},
+                           uint64_t{OptimizationCpuInt8Activation},
+                           uint64_t{OptimizationCpuPackedWeights | OptimizationCpuInt8Activation}})
     {
+        const bool packed = (flags & OptimizationCpuPackedWeights) != 0;
+        const bool int8_activation = (flags & OptimizationCpuInt8Activation) != 0;
         ActivationBuffer left, right;
         q8_check(forward_linear({&first, &second}, input, {&left, &right}, flags), "Q8_0 paired projection");
         ActivationBuffer bf_input(input.rows(), input.columns(), DType::BFloat16);
@@ -315,24 +326,31 @@ static void test_paired_and_rejections()
             }
         ActivationBuffer bf_left(0, 0, DType::BFloat16);
         ActivationBuffer bf_right;
-        q8_check(forward_linear_qnk({&first, &second}, bf_input, {&bf_left, &bf_right}, flags != 0), "Q8_0 BF16 paired projection");
-        ActivationBuffer int8_left;
-        ActivationBuffer int8_right;
-        q8_check(forward_linear_qnk({&first, &second}, input, {&int8_left, &int8_right}, false, {}, true),
-                 "Q8_0 paired int8 dispatch reference");
+        q8_check(forward_linear_qnk({&first, &second}, bf_input, {&bf_left, &bf_right}, packed, {}, int8_activation),
+                 "Q8_0 BF16 paired projection");
+        // Mirror the dispatcher's packed/int8 selection: the default flags must
+        // land on the exact float dot, while OptimizationCpuInt8Activation is the
+        // only way to select the int8 activation kernels.
+        ActivationBuffer reference_left;
+        ActivationBuffer reference_right;
+        q8_check(forward_linear_qnk({&first, &second}, input, {&reference_left, &reference_right}, packed, {},
+                                    int8_activation),
+                 "Q8_0 paired dispatch reference");
         for (size_t token = 0; token < input.rows(); ++token)
         {
             for (uint32_t row = 0; row < first.shape[0]; ++row)
             {
-                q8_near(left.row(token)[row], int8_left.row(token)[row], 1e-6f);
+                q8_near(left.row(token)[row], reference_left.row(token)[row], 1e-6f);
                 uint16_t value;
                 std::memcpy(&value, bf_left.row_bytes(token).data() + row * sizeof(value), sizeof(value));
-                q8_near(bfloat16_to_float(value), q8_reference(first, row, input.row(token)), 0.004f);
+                if (!int8_activation)
+                    q8_near(bfloat16_to_float(value), q8_reference(first, row, input.row(token)), 0.004f);
             }
             for (uint32_t row = 0; row < second.shape[0]; ++row)
             {
-                q8_near(right.row(token)[row], int8_right.row(token)[row], 1e-6f);
-                q8_near(bf_right.row(token)[row], q8_reference(second, row, input.row(token)));
+                q8_near(right.row(token)[row], reference_right.row(token)[row], 1e-6f);
+                if (!int8_activation)
+                    q8_near(bf_right.row(token)[row], q8_reference(second, row, input.row(token)));
             }
         }
     }

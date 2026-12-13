@@ -22,7 +22,8 @@ if str(REPO_ROOT) not in sys.path:
 from tools import ncnn_moe  # noqa: E402
 from tools.vision_l24sq import VisionError, extract_image_blocks  # noqa: E402
 from tools.worker_client import (  # noqa: E402
-    AdapterError, ModelProfile, SessionStore, VisionMeta, WorkerClient, WorkerError,
+    AdapterError, ModelProfile, RUNTIME_SETTINGS, SessionStore, VisionMeta, WorkerClient,
+    WorkerError, runtime_args_from_settings,
 )
 TEMP_ROOT = Path(os.environ.get("NCNN_MOE_TEST_TMP", tempfile.gettempdir()))
 TEMP_ROOT.mkdir(parents=True, exist_ok=True)
@@ -247,6 +248,27 @@ class VisionExtractionTests(unittest.TestCase):
 
             args = ncnn_moe.parse_arguments(["run", "--model", str(profile.model), "--prompt", "hi", "--audio", "a.wav"])
             self.assertEqual(args.audio, ["a.wav"])
+
+
+class HostLayerPlacementTest(unittest.TestCase):
+    """Runtime-process Expert placement option plumbing."""
+
+    def test_runtime_settings_forward_expert_host_layers(self) -> None:
+        self.assertIn("expert_host_layers", RUNTIME_SETTINGS)
+        self.assertEqual(runtime_args_from_settings({"expert_host_layers": 28}),
+                         ["--expert-host-layers", "28"])
+        self.assertEqual(runtime_args_from_settings({"expert_host_layers": 0}), [])
+        self.assertEqual(runtime_args_from_settings({"gpu_cache_mb": 8700}),
+                         ["--gpu-cache-mb", "8700"])
+
+    def test_cli_parses_expert_host_layers(self) -> None:
+        args = ncnn_moe.parse_arguments(
+            ["inspect", "--model", "model.gguf", "--gpu-cache-mb", "8700", "--expert-host-layers", "18"])
+        self.assertEqual(args.expert_host_layers, 18)
+        self.assertEqual(ncnn_moe._runtime_settings(args)["expert_host_layers"], 18)
+        defaults = ncnn_moe.parse_arguments(["inspect", "--model", "model.gguf"])
+        self.assertIsNone(defaults.expert_host_layers)
+        self.assertNotIn("expert_host_layers", ncnn_moe._runtime_settings(defaults))
 
 
 if __name__ == "__main__":

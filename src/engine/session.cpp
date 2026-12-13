@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -146,7 +147,6 @@ static void apply_cache_stats(SessionStatistics& stats, const ExpertCacheStatist
 {
     stats.expert_cache_hits = cache.hits;
     stats.expert_cache_misses = cache.misses;
-    stats.expert_cache_evictions = cache.evictions;
     stats.expert_cache_bytes_read = cache.bytes_read;
     stats.expert_cache_resident_size = cache.resident_size;
 }
@@ -639,11 +639,13 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
                          == SpeculativeModelKind::Mtp;
     const auto begin_cache =
         [use_mtp](std::span<LayerCache> caches,
-                  size_t expected_rows) -> Result<void> {
+                  size_t expected_rows,
+                  bool window = false) -> Result<void> {
         if (use_mtp)
         {
             return begin_state_cache_transaction(caches,
-                                                 expected_rows);
+                                                 expected_rows,
+                                                 window);
         }
         begin_latent_cache_transaction(caches);
         return {};
@@ -662,6 +664,10 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
             state->execution_failed = previous_execution_failure;
         return finished;
     };
+    // Once the accepted-prefix replay starts, a thrown allocation can leave the
+    // recurrent state half advanced; keep the session failed instead of aborting
+    // the window transaction into counters that no longer match the state.
+    bool verify_window_replay_started = false;
     try
     {
         auto initial = sample_unlocked(state->logits.values(), opt.sampling);
@@ -687,12 +693,35 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
             return result;
         }
 
-        std::vector<ActivationBuffer> logits;
         std::vector<int32_t> verify_input_ids;
         std::vector<float> accepted_probabilities;
         std::vector<SampledToken> output_tokens;
         SpeculativeProposal proposal;
         bool speculative_active = true;
+        // The MTP verification rows run as one batched target forward when the
+        // model uses the continuous gated residual chain: the recurrent mixer
+        // keeps its window prefix while the window runs, and the accepted prefix
+        // is replayed before the logical cache counters advance.
+        bool window_verify = use_mtp && compiled.gated_residual_chain;
+        if (window_verify)
+        {
+            // A PLE without a convolution ring has no per-row state to restore,
+            // and the window PLE replay path assumes a ring.
+            for (const CompiledLayerPlan& layer : compiled.net.layer_plans)
+            {
+                if (layer.ple.enabled() && layer.ple.convolution_kernel_size <= 1)
+                {
+                    window_verify = false;
+                    break;
+                }
+            }
+        }
+        const uint32_t mtp_hidden_columns = compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual
+                                                ? compiled.descriptor.hidden_size * compiled.descriptor.hyper_connection_multiplier
+                                                : compiled.descriptor.hidden_size;
+        // MTP drafting costs a full draft layer per proposal; stop paying for it
+        // when the draft keeps being rejected.
+        size_t consecutive_rejected_proposals = 0;
         while (result.tokens.size() < opt.max_new_tokens)
         {
             verify_input_ids.clear();
@@ -794,69 +823,90 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
 
             stats_scratch = stats;
             auto target_transaction = begin_cache(state->layers,
-                                                  verify_input_ids.size());
+                                                  verify_input_ids.size(),
+                                                  window_verify);
+            if (!target_transaction && window_verify)
+            {
+                auto transaction_error = target_transaction.error();
+                // A cache layout without device recurrent state cannot run the
+                // verification window; the sequential transaction stays available.
+                if (transaction_error.code != ErrorCode::UnsupportedModel)
+                    return transaction_error;
+                window_verify = false;
+                target_transaction = begin_cache(state->layers,
+                                                 verify_input_ids.size(),
+                                                 false);
+            }
             if (!target_transaction)
                 return target_transaction.error();
+            std::vector<ActivationBuffer> sequential_logits;
             auto forward = [&]() -> Result<void> {
-                if (!use_mtp)
+                if (use_mtp && !window_verify)
                 {
-                    auto executed = forward_model(compiled,
-                                                  verify_input_ids,
-                                                  stats_scratch,
-                                                  *state,
-                                                  token_count,
-                                                  LogitsOutput::All);
-                    if (!executed)
-                        return executed.error();
-                    if (state->logits.rows() != verify_input_ids.size()
-                        || state->logits.columns() != compiled.descriptor.vocabulary_size)
+                    // Transaction rollback only holds per-row recurrent snapshots,
+                    // so the CPU fallback keeps one target forward per row.
+                    if (sequential_logits.size() < draft_count)
+                        sequential_logits.resize(draft_count);
+                    ActivationBuffer hidden(verify_input_ids.size(),
+                                            mtp_hidden_columns);
+                    for (size_t index = 0;
+                         index < verify_input_ids.size();
+                         ++index)
                     {
-                        return Error{
-                            ErrorCode::InternalError,
-                            "speculative verification produced invalid logits rows"};
+                        const std::span<const int32_t> input(&verify_input_ids[index],
+                                                             1);
+                        auto executed = forward_model(compiled,
+                                                      input,
+                                                      stats_scratch,
+                                                      *state,
+                                                      token_count + index,
+                                                      LogitsOutput::All);
+                        if (!executed)
+                            return executed.error();
+                        if (state->logits.rows() != 1
+                            || state->logits.columns() != compiled.descriptor.vocabulary_size
+                            || state->speculative_main_hidden.rows() != 1
+                            || state->speculative_main_hidden.columns() != mtp_hidden_columns)
+                        {
+                            return Error{
+                                ErrorCode::InternalError,
+                                "sequential MTP verification produced invalid rows"};
+                        }
+                        std::copy_n(state->speculative_main_hidden.row(0),
+                                    mtp_hidden_columns,
+                                    hidden.row(index));
+                        // Keep the last row in the Session and retain earlier rows without copying.
+                        if (index < draft_count)
+                            sequential_logits[index].swap(state->logits);
                     }
+                    state->speculative_main_hidden = std::move(hidden);
+                    state->speculative_main_hidden_position = token_count;
                     return {};
                 }
 
-                if (logits.size() < draft_count)
-                    logits.resize(draft_count);
-                const uint32_t mtp_hidden_columns = compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual
-                                                        ? compiled.descriptor.hidden_size * compiled.descriptor.hyper_connection_multiplier
-                                                        : compiled.descriptor.hidden_size;
-                ActivationBuffer hidden(verify_input_ids.size(),
-                                        mtp_hidden_columns);
-                for (size_t index = 0;
-                     index < verify_input_ids.size();
-                     ++index)
+                auto executed = forward_model(compiled,
+                                              verify_input_ids,
+                                              stats_scratch,
+                                              *state,
+                                              token_count,
+                                              LogitsOutput::All);
+                if (!executed)
+                    return executed.error();
+                if (state->logits.rows() != verify_input_ids.size()
+                    || state->logits.columns() != compiled.descriptor.vocabulary_size)
                 {
-                    const std::span<const int32_t> input(&verify_input_ids[index],
-                                                         1);
-                    auto executed = forward_model(compiled,
-                                                  input,
-                                                  stats_scratch,
-                                                  *state,
-                                                  token_count + index,
-                                                  LogitsOutput::All);
-                    if (!executed)
-                        return executed.error();
-                    if (state->logits.rows() != 1
-                        || state->logits.columns() != compiled.descriptor.vocabulary_size
-                        || state->speculative_main_hidden.rows() != 1
-                        || state->speculative_main_hidden.columns() != mtp_hidden_columns)
-                    {
-                        return Error{
-                            ErrorCode::InternalError,
-                            "sequential MTP verification produced invalid rows"};
-                    }
-                    std::copy_n(state->speculative_main_hidden.row(0),
-                                mtp_hidden_columns,
-                                hidden.row(index));
-                    // Keep the last row in the Session and retain earlier rows without copying.
-                    if (index < draft_count)
-                        logits[index].swap(state->logits);
+                    return Error{
+                        ErrorCode::InternalError,
+                        "speculative verification produced invalid logits rows"};
                 }
-                state->speculative_main_hidden = std::move(hidden);
-                state->speculative_main_hidden_position = token_count;
+                if (use_mtp
+                    && (state->speculative_main_hidden.rows() != verify_input_ids.size()
+                        || state->speculative_main_hidden.columns() != mtp_hidden_columns))
+                {
+                    return Error{
+                        ErrorCode::InternalError,
+                        "speculative verification did not capture one hidden row per target row"};
+                }
                 return {};
             };
             auto verified = forward();
@@ -868,6 +918,12 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
                     return rolled_back.error();
                 return verified.error();
             }
+            const auto target_row_at = [&](size_t row) -> std::span<const float> {
+                if (use_mtp && !window_verify)
+                    return sequential_logits[row].values();
+                return std::span<const float>(state->logits.row(row),
+                                              state->logits.columns());
+            };
             // Verification rows are consumed before callbacks can reuse state.logits.
             size_t accepted = 0;
             accepted_probabilities.reserve(draft_count);
@@ -875,11 +931,7 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
             {
                 if (opt.sampling.temperature == 0.0f)
                 {
-                    const std::span<const float> target_row = use_mtp
-                                                                  ? logits[accepted].values()
-                                                                  : std::span<const float>(state->logits.row(accepted),
-                                                                                           state->logits.columns());
-                    auto target_token = sample_unlocked(target_row, opt.sampling);
+                    auto target_token = sample_unlocked(target_row_at(accepted), opt.sampling);
                     if (!target_token)
                     {
                         auto rolled_back = finish_cache(state->layers,
@@ -897,11 +949,7 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
                 }
                 else
                 {
-                    const std::span<const float> target_row = use_mtp
-                                                                  ? logits[accepted].values()
-                                                                  : std::span<const float>(state->logits.row(accepted),
-                                                                                           state->logits.columns());
-                    auto target_distribution = sampling_distribution_into(target_row,
+                    auto target_distribution = sampling_distribution_into(target_row_at(accepted),
                                                                           opt.sampling,
                                                                           sampling_candidates[0],
                                                                           sampling_token_ids,
@@ -965,6 +1013,15 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
                 speculative_active = false;
                 continue;
             }
+            if (use_mtp)
+            {
+                consecutive_rejected_proposals = accepted == 0 ? consecutive_rejected_proposals + 1 : 0;
+                if (consecutive_rejected_proposals >= 2)
+                {
+                    speculative_active = false;
+                    consecutive_rejected_proposals = 0;
+                }
+            }
             auto next = [&]() -> Result<SampledToken> {
                 if (accepted < draft_count
                     && opt.sampling.temperature > 0.0f)
@@ -975,12 +1032,18 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
                                                         sampling_residual,
                                                         random_generator);
                 }
-                const std::span<const float> target_row = use_mtp
-                                                              ? (accepted < draft_count
-                                                                     ? logits[accepted].values()
-                                                                     : state->logits.values())
-                                                              : std::span<const float>(state->logits.row(accepted),
-                                                                                       state->logits.columns());
+                std::span<const float> target_row;
+                if (use_mtp && !window_verify)
+                {
+                    target_row = accepted < draft_count
+                                     ? sequential_logits[accepted].values()
+                                     : state->logits.values();
+                }
+                else
+                {
+                    target_row = std::span<const float>(state->logits.row(accepted),
+                                                        state->logits.columns());
+                }
                 return sample_unlocked(target_row, opt.sampling);
             }();
             if (!next)
@@ -1037,12 +1100,39 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
                 }
             }
 
-            state->execution_failed = true;
-            auto committed = finish_cache(state->layers,
-                                          emitted);
-            if (!committed)
+            if (use_mtp && window_verify)
             {
-                return committed.error();
+                const bool previous_execution_failure = state->execution_failed;
+                state->execution_failed = true;
+                verify_window_replay_started = true;
+                VulkanStatistics replay_before;
+                if (compiled.vulkan_runtime)
+                    replay_before = get_vulkan_statistics(compiled.vulkan_runtime);
+                auto replayed = replay_speculative_verify_rows(compiled, *state, emitted);
+                if (!replayed)
+                    return replayed.error();
+                auto committed = finish_state_cache_window_transaction(state->layers,
+                                                                       emitted);
+                if (!committed)
+                    return committed.error();
+                verify_window_replay_started = false;
+                if (compiled.vulkan_runtime)
+                {
+                    record_vulkan_delta(stats_scratch,
+                                        replay_before,
+                                        get_vulkan_statistics(compiled.vulkan_runtime));
+                }
+                state->execution_failed = previous_execution_failure;
+            }
+            else
+            {
+                state->execution_failed = true;
+                auto committed = finish_cache(state->layers,
+                                              emitted);
+                if (!committed)
+                {
+                    return committed.error();
+                }
             }
             state->speculative_main_hidden.reset(emitted,
                                                  state->speculative_main_hidden.columns(),
@@ -1072,6 +1162,8 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
         // A thrown callback or allocation must not leave either cache transaction active.
         auto target = finish_cache(state->layers, 0);
         auto draft = finish_cache(state->speculative_layers, 0);
+        if (verify_window_replay_started)
+            state->execution_failed = true;
         if (!target)
             return target.error();
         if (!draft)
