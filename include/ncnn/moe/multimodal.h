@@ -4,12 +4,12 @@
 #include <cstdint>
 #include <vector>
 
-namespace ncnn {
-namespace moe {
-
 #define NCNN_MOE_MOD_IMAGE_BIT 0
 #define NCNN_MOE_MOD_VIDEO_BIT 1
 #define NCNN_MOE_MOD_AUDIO_BIT 2
+
+namespace ncnn {
+namespace moe {
 
 // Bitmask flags for multimodal input/output capabilities.
 enum MmModFlag : uint32_t

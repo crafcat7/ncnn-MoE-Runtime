@@ -43,22 +43,28 @@ struct SchedulerStatistics
 
 class BatchSchedulerPrivate;
 
+// Schedules single and staged multi-session prefill/decode batches across worker threads.
 class BatchScheduler
 {
 public:
+    // Stops worker threads and destroys internal scheduler state.
     ~BatchScheduler();
 
-    BatchScheduler(const BatchScheduler&) = delete;
-    BatchScheduler& operator=(const BatchScheduler&) = delete;
-
+    // Enqueues a prefill batch and returns a future for per-request results.
     [[nodiscard]] std::future<std::vector<Result<PrefillResult>>> submit_prefill(std::vector<PrefillBatchRequest> requests);
+
+    // Enqueues a decode batch and returns a future for per-request results.
     [[nodiscard]] std::future<std::vector<Result<DecodeResult>>> submit_decode(std::vector<DecodeBatchRequest> requests);
+
+    // Returns cumulative batch execution statistics.
     [[nodiscard]] SchedulerStatistics statistics() const noexcept;
 
 private:
     explicit BatchScheduler(const SchedulerOptions& opt);
+    BatchScheduler(const BatchScheduler&);
+    BatchScheduler& operator=(const BatchScheduler&);
 
-    std::unique_ptr<BatchSchedulerPrivate> d;
+    BatchSchedulerPrivate* const d;
 
     friend class Runtime;
 };

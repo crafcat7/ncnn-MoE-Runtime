@@ -196,18 +196,17 @@ void VkTransferPool::release(Lane* lane, bool reusable) noexcept
     if (!lane)
         return;
 
+    d->mutex.lock();
+    for (auto& slot : d->slots)
     {
-        const std::lock_guard<std::mutex> lock(d->mutex);
-        for (auto& slot : d->slots)
-        {
-            if (slot.lane.get() != lane)
-                continue;
-            if (!reusable)
-                slot.lane.reset();
-            slot.in_use = false;
-            break;
-        }
+        if (slot.lane.get() != lane)
+            continue;
+        if (!reusable)
+            slot.lane.reset();
+        slot.in_use = false;
+        break;
     }
+    d->mutex.unlock();
 
     d->available.notify_one();
 }
@@ -741,7 +740,7 @@ bool VkWeightBatch::record(const ncnn::Mat& src, ncnn::VkMat& dst,
 
 void VkWeightBatch::settle_legacy_upload() noexcept
 {
-    const std::lock_guard<std::mutex> lock(legacy_queue_drain_mutex);
+    legacy_queue_drain_mutex.lock();
     const ncnn::VulkanDevice* dev = context->device();
     const auto& info = dev->info;
 
@@ -752,6 +751,7 @@ void VkWeightBatch::settle_legacy_upload() noexcept
 
     drain_queue_family(dev, info.compute_queue_family_index(),
                        std::span<VkQueue>(legacy_queue_scratch.data(), info.compute_queue_count()));
+    legacy_queue_drain_mutex.unlock();
 }
 
 bool VkWeightBatch::submit()

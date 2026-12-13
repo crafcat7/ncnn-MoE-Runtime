@@ -231,8 +231,11 @@ std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create_with_allocator(co
     }
     else
     {
-        const std::lock_guard<std::mutex> lock(impl.vulkan_context->command_mutex());
-        if (!create_mxfp4_pipeline(impl.vulkan_context, impl.option, mxfp4_projection_shader, shader_len, impl.pipeline))
+        std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+        command_mutex.lock();
+        const bool created = create_mxfp4_pipeline(impl.vulkan_context, impl.option, mxfp4_projection_shader, shader_len, impl.pipeline);
+        command_mutex.unlock();
+        if (!created)
             return {};
     }
 
@@ -254,11 +257,13 @@ std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create_with_allocator(co
         upload_opt.staging_vkallocator = impl.weight_staging_allocator.get();
 
         // Serialize background weight uploads with foreground context compute users.
-        const std::lock_guard<std::mutex> lock(impl.vulkan_context->command_mutex());
+        std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+        command_mutex.lock();
         ncnn::VkTransfer cmd(device);
         cmd.record_upload(combined, impl.storage, upload_opt);
         uploaded = !impl.storage.empty() && cmd.submit_and_wait() == 0;
         impl.weight_staging_allocator.reset();
+        command_mutex.unlock();
     }
     if (!uploaded)
         return {};
@@ -290,50 +295,55 @@ bool Mxfp4Linear_vulkan::forward(const ActivationBuffer& input, ActivationBuffer
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), impl.output_columns, false);
 
-    const std::lock_guard<std::mutex> lock(impl.vulkan_context->command_mutex());
-    ncnn::VkCompute& cmd = *slot.command;
-    if (slot.command_used && cmd.reset() != 0)
-        return false;
-    slot.command_used = true;
+    std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        ncnn::VkCompute& cmd = *slot.command;
+        if (slot.command_used && cmd.reset() != 0)
+            return false;
+        slot.command_used = true;
 
-    ncnn::VkMat input_gpu;
-    if (direct_in)
-        input_gpu = bind_host_in(slot.upload);
-    else if (!record_mapped_upload(slot.upload, input_gpu, cmd, impl.option))
-        return false;
+        ncnn::VkMat input_gpu;
+        if (direct_in)
+            input_gpu = bind_host_in(slot.upload);
+        else if (!record_mapped_upload(slot.upload, input_gpu, cmd, impl.option))
+            return false;
 
-    ncnn::VkMat output_gpu;
-    if (direct_out)
-        output_gpu = bind_host_out(slot.download);
-    else
-        output_gpu.create(static_cast<int>(impl.output_columns), static_cast<int>(input.rows()),
-                          sizeof(float), impl.vulkan_context->blob_allocator());
-    if (output_gpu.empty())
-        return false;
+        ncnn::VkMat output_gpu;
+        if (direct_out)
+            output_gpu = bind_host_out(slot.download);
+        else
+            output_gpu.create(static_cast<int>(impl.output_columns), static_cast<int>(input.rows()),
+                              sizeof(float), impl.vulkan_context->blob_allocator());
+        if (output_gpu.empty())
+            return false;
 
-    std::vector<ncnn::VkMat> bindings = {input_gpu, impl.packed, impl.scales, impl.bias, output_gpu};
-    std::vector<ncnn::vk_constant_type> constants(4);
-    constants[0].u32 = impl.input_columns;
-    constants[1].u32 = impl.output_columns;
-    constants[2].u32 = impl.block_count;
-    constants[3].u32 = static_cast<uint32_t>(input.rows());
+        std::vector<ncnn::VkMat> bindings = {input_gpu, impl.packed, impl.scales, impl.bias, output_gpu};
+        std::vector<ncnn::vk_constant_type> constants(4);
+        constants[0].u32 = impl.input_columns;
+        constants[1].u32 = impl.output_columns;
+        constants[2].u32 = impl.block_count;
+        constants[3].u32 = static_cast<uint32_t>(input.rows());
 
-    ncnn::VkMat dispatch;
-    dispatch.w = static_cast<int>(static_cast<uint64_t>(impl.output_columns) * impl.pipeline->local_size_x());
-    dispatch.h = static_cast<int>(input.rows());
-    dispatch.c = 1;
-    cmd.record_pipeline(impl.pipeline.get(), bindings, constants, dispatch);
+        ncnn::VkMat dispatch;
+        dispatch.w = static_cast<int>(static_cast<uint64_t>(impl.output_columns) * impl.pipeline->local_size_x());
+        dispatch.h = static_cast<int>(input.rows());
+        dispatch.c = 1;
+        cmd.record_pipeline(impl.pipeline.get(), bindings, constants, dispatch);
 
-    if ((!direct_out && !record_staging_download(output_gpu, input.rows(), impl.output_columns, slot.download, cmd, impl.vulkan_context->device(), impl.option, output_dtype))
-        || submit_wait(cmd, impl.vulkan_context->device()) != 0
-        || !copy_staging_to_cpu_batch(slot.download, output))
-        return false;
+        if ((!direct_out && !record_staging_download(output_gpu, input.rows(), impl.output_columns, slot.download, cmd, impl.vulkan_context->device(), impl.option, output_dtype))
+            || submit_wait(cmd, impl.vulkan_context->device()) != 0
+            || !copy_staging_to_cpu_batch(slot.download, output))
+            return false;
 
-    ++state.dispatches;
-    ++state.compute_submissions;
-    ++state.batch_uploads;
-    ++state.batch_downloads;
-    return true;
+        ++state.dispatches;
+        ++state.compute_submissions;
+        ++state.batch_uploads;
+        ++state.batch_downloads;
+        return true;
+    }();
+    command_mutex.unlock();
+    return ok;
 }
 
 uint32_t Mxfp4Linear_vulkan::input_columns() const noexcept
@@ -357,23 +367,29 @@ bool Mxfp4Expert_vulkan::init_pipelines(Implementation& impl, uint64_t optimizat
     const int gate_len = static_cast<int>(sizeof(mxfp4_gate_up_shader) - 1);
     const int tile_len = static_cast<int>(sizeof(mxfp4_row_tile_shader) - 1);
 
-    std::unique_lock<std::mutex> lock(gate.vulkan_context->command_mutex(), std::defer_lock);
+    std::mutex& command_mutex = gate.vulkan_context->command_mutex();
     if (hold_lock)
-        lock.lock();
+        command_mutex.lock();
 
-    if (!create_mxfp4_pipeline(gate.vulkan_context, gate.option, mxfp4_gate_up_shader, gate_len, impl.gate_up_pipeline)
-        || (row_tile && !create_mxfp4_pipeline(gate.vulkan_context, gate.option, mxfp4_row_tile_shader, tile_len, impl.row_tile_pipeline)))
-        return false;
+    const bool ok = [&]() -> bool {
+        if (!create_mxfp4_pipeline(gate.vulkan_context, gate.option, mxfp4_gate_up_shader, gate_len, impl.gate_up_pipeline)
+            || (row_tile && !create_mxfp4_pipeline(gate.vulkan_context, gate.option, mxfp4_row_tile_shader, tile_len, impl.row_tile_pipeline)))
+            return false;
 
-    const uint32_t intermediate_columns = impl.down->d->input_columns;
-    if (!valid_dispatch_columns(impl.gate_up_pipeline.get(), intermediate_columns))
-        return false;
-    if (impl.row_tile_pipeline
-        && (!valid_dispatch_columns(impl.row_tile_pipeline.get(), intermediate_columns)
-            || !valid_dispatch_columns(impl.row_tile_pipeline.get(), impl.down->d->output_columns)))
-        return false;
+        const uint32_t intermediate_columns = impl.down->d->input_columns;
+        if (!valid_dispatch_columns(impl.gate_up_pipeline.get(), intermediate_columns))
+            return false;
+        if (impl.row_tile_pipeline
+            && (!valid_dispatch_columns(impl.row_tile_pipeline.get(), intermediate_columns)
+                || !valid_dispatch_columns(impl.row_tile_pipeline.get(), impl.down->d->output_columns)))
+            return false;
 
-    return true;
+        return true;
+    }();
+
+    if (hold_lock)
+        command_mutex.unlock();
+    return ok;
 }
 
 Mxfp4Expert_vulkan::Mxfp4Expert_vulkan()
@@ -544,15 +560,19 @@ std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create_from_device_stora
         ncnn::Option upload_opt = impl.option;
         upload_opt.staging_vkallocator = impl.weight_staging_allocator.get();
         {
-            const std::lock_guard<std::mutex> lock(impl.vulkan_context->command_mutex());
+            std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+            command_mutex.lock();
             const int shader_len = static_cast<int>(sizeof(mxfp4_projection_shader) - 1);
-            if (!create_mxfp4_pipeline(impl.vulkan_context, impl.option, mxfp4_projection_shader, shader_len, impl.pipeline)
-                || !valid_dispatch_columns(impl.pipeline.get(), output_columns))
-                return {};
-
-            ncnn::VkTransfer cmd(device);
-            cmd.record_upload(biases, impl.bias, upload_opt);
-            if (impl.bias.empty() || cmd.submit_and_wait() != 0)
+            bool ok = create_mxfp4_pipeline(impl.vulkan_context, impl.option, mxfp4_projection_shader, shader_len, impl.pipeline)
+                      && valid_dispatch_columns(impl.pipeline.get(), output_columns);
+            if (ok)
+            {
+                ncnn::VkTransfer cmd(device);
+                cmd.record_upload(biases, impl.bias, upload_opt);
+                ok = !impl.bias.empty() && cmd.submit_and_wait() == 0;
+            }
+            command_mutex.unlock();
+            if (!ok)
                 return {};
         }
         impl.weight_staging_allocator.reset();
@@ -606,39 +626,44 @@ bool Mxfp4Expert_vulkan::forward(const ActivationBuffer& input, ActivationBuffer
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), down.output_columns, false);
 
-    const std::lock_guard<std::mutex> lock(gate.vulkan_context->command_mutex());
-    ncnn::VkCompute& cmd = *slot.command;
-    if (slot.command_used && cmd.reset() != 0)
-        return false;
-    slot.command_used = true;
+    std::mutex& command_mutex = gate.vulkan_context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        ncnn::VkCompute& cmd = *slot.command;
+        if (slot.command_used && cmd.reset() != 0)
+            return false;
+        slot.command_used = true;
 
-    ncnn::VkMat input_gpu;
-    if (!record_mapped_upload(slot.upload, input_gpu, cmd, gate.option))
-        return false;
+        ncnn::VkMat input_gpu;
+        if (!record_mapped_upload(slot.upload, input_gpu, cmd, gate.option))
+            return false;
 
-    ncnn::VkMat intermediate_gpu(static_cast<int>(intermediate_columns), static_cast<int>(input.rows()),
-                                 sizeof(float), gate.vulkan_context->blob_allocator());
-    ncnn::VkMat output_gpu(static_cast<int>(down.output_columns), static_cast<int>(input.rows()),
-                           sizeof(float), gate.vulkan_context->blob_allocator());
-    if (intermediate_gpu.empty() || output_gpu.empty())
-        return false;
+        ncnn::VkMat intermediate_gpu(static_cast<int>(intermediate_columns), static_cast<int>(input.rows()),
+                                     sizeof(float), gate.vulkan_context->blob_allocator());
+        ncnn::VkMat output_gpu(static_cast<int>(down.output_columns), static_cast<int>(input.rows()),
+                               sizeof(float), gate.vulkan_context->blob_allocator());
+        if (intermediate_gpu.empty() || output_gpu.empty())
+            return false;
 
-    std::vector<ncnn::VkMat> bindings(5);
-    std::vector<ncnn::vk_constant_type> constants(7);
-    record(input_gpu, intermediate_gpu, output_gpu, cmd, bindings, constants);
+        std::vector<ncnn::VkMat> bindings(5);
+        std::vector<ncnn::vk_constant_type> constants(7);
+        record(input_gpu, intermediate_gpu, output_gpu, cmd, bindings, constants);
 
-    if (!record_staging_download(output_gpu, input.rows(), down.output_columns,
-                                 slot.download, cmd, gate.vulkan_context->device(),
-                                 down.option, output_dtype)
-        || submit_wait(cmd, gate.vulkan_context->device()) != 0
-        || !copy_staging_to_cpu_batch(slot.download, output))
-        return false;
+        if (!record_staging_download(output_gpu, input.rows(), down.output_columns,
+                                     slot.download, cmd, gate.vulkan_context->device(),
+                                     down.option, output_dtype)
+            || submit_wait(cmd, gate.vulkan_context->device()) != 0
+            || !copy_staging_to_cpu_batch(slot.download, output))
+            return false;
 
-    state.dispatches += 2;
-    ++state.compute_submissions;
-    ++state.batch_uploads;
-    ++state.batch_downloads;
-    return true;
+        state.dispatches += 2;
+        ++state.compute_submissions;
+        ++state.batch_uploads;
+        ++state.batch_downloads;
+        return true;
+    }();
+    command_mutex.unlock();
+    return ok;
 }
 
 void Mxfp4Expert_vulkan::record(const ncnn::VkMat& input,

@@ -204,9 +204,21 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
             {
                 prepared.float8_router_gate = fp8_router;
                 const ncnn::Option scale_option = make_vk_opt(*prepared.context);
-                const std::lock_guard<std::mutex> lock(prepared.context->command_mutex());
-                if (!create_qnk_swiglu_pipe(prepared.context, scale_option, prepared.router_scale_pipeline,
-                                            false, false, 2u, false, 2u))
+                std::mutex& cmd_mutex = prepared.context->command_mutex();
+                cmd_mutex.lock();
+                bool pipe_ok = false;
+                try
+                {
+                    pipe_ok = create_qnk_swiglu_pipe(prepared.context, scale_option, prepared.router_scale_pipeline,
+                                                     false, false, 2u, false, 2u);
+                }
+                catch (...)
+                {
+                    cmd_mutex.unlock();
+                    throw;
+                }
+                cmd_mutex.unlock();
+                if (!pipe_ok)
                 {
                     return {};
                 }
@@ -237,15 +249,24 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
             prepared.intermediate_columns = mixed_gate.output_columns();
             const ncnn::Option pipeline_option = make_vk_opt(*prepared.context);
             const bool activation_limited = prepared.activation_limit > 0.0f;
-            const std::lock_guard<std::mutex> lock(prepared.context->command_mutex());
-            if (!create_qnk_swiglu_pipe(prepared.context, pipeline_option, prepared.mixed_swiglu_pipeline,
-                                        false, false, 1u, activation_limited, 2u))
+            std::mutex& cmd_mutex = prepared.context->command_mutex();
+            cmd_mutex.lock();
+            bool pipes_ok = false;
+            try
             {
-                return {};
+                pipes_ok = create_qnk_swiglu_pipe(prepared.context, pipeline_option, prepared.mixed_swiglu_pipeline,
+                                                  false, false, 1u, activation_limited, 2u)
+                           && (!prepared.router_gate
+                               || create_qnk_swiglu_pipe(prepared.context, pipeline_option, prepared.router_scale_pipeline,
+                                                         false, false, 2u, false, 2u));
             }
-            if (prepared.router_gate
-                && !create_qnk_swiglu_pipe(prepared.context, pipeline_option, prepared.router_scale_pipeline,
-                                           false, false, 2u, false, 2u))
+            catch (...)
+            {
+                cmd_mutex.unlock();
+                throw;
+            }
+            cmd_mutex.unlock();
+            if (!pipes_ok)
             {
                 return {};
             }

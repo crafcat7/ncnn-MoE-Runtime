@@ -204,14 +204,20 @@ static std::string compact_timing_json(const GenerationTimingMetrics& timing)
     result.add_uint("input_tokens", timing.input_tokens);
     result.add_uint("output_tokens", timing.output_tokens);
     result.add_double("elapsed_ms", static_cast<double>(timing.elapsed_microseconds) / 1000.0);
-    result.add_optional_double("prompt_tps", timing.prompt_tokens_per_second);
-    result.add_optional_double("gen_tps", timing.generation_tokens_per_second);
-    if (timing.ttft_microseconds)
-        result.add_double("ttft_ms", static_cast<double>(*timing.ttft_microseconds) / 1000.0);
+    if (timing.has_prompt_tokens_per_second)
+        result.add_double("prompt_tps", timing.prompt_tokens_per_second);
+    else
+        result.add_null("prompt_tps");
+    if (timing.has_generation_tokens_per_second)
+        result.add_double("gen_tps", timing.generation_tokens_per_second);
+    else
+        result.add_null("gen_tps");
+    if (timing.has_ttft)
+        result.add_double("ttft_ms", static_cast<double>(timing.ttft_microseconds) / 1000.0);
     else
         result.add_null("ttft_ms");
-    if (timing.tpot_microseconds)
-        result.add_double("tpot_ms", *timing.tpot_microseconds / 1000.0);
+    if (timing.has_tpot)
+        result.add_double("tpot_ms", timing.tpot_microseconds / 1000.0);
     else
         result.add_null("tpot_ms");
     return result.finish();

@@ -19,6 +19,13 @@
 namespace ncnn {
 namespace moe {
 
+// Lock-free MPSC stack node holding a deferred layer/pipeline cleanup callback.
+struct VulkanContext::RetiredCallbackNode
+{
+    std::function<void()> fn;
+    RetiredCallbackNode* next;
+};
+
 static ncnn::Option source_act_opt(const ncnn::Option& opt, DType src_dtype)
 {
     ncnn::Option src_opt = opt;
@@ -407,12 +414,28 @@ bool create_pipeline(const std::shared_ptr<VulkanContext>& ctx,
 
     if (lock_create)
     {
-        const std::lock_guard<std::mutex> lock(ctx->command_mutex());
-        dst = ctx->find_pipeline(src, pipe_variant);
-        if (dst)
-            return true;
-        if (pipe->create(spirv->data(), spirv->size() * sizeof(uint32_t), specs) != 0)
-            return false;
+        std::mutex& cmd_mutex = ctx->command_mutex();
+        cmd_mutex.lock();
+        try
+        {
+            dst = ctx->find_pipeline(src, pipe_variant);
+            if (dst)
+            {
+                cmd_mutex.unlock();
+                return true;
+            }
+            if (pipe->create(spirv->data(), spirv->size() * sizeof(uint32_t), specs) != 0)
+            {
+                cmd_mutex.unlock();
+                return false;
+            }
+        }
+        catch (...)
+        {
+            cmd_mutex.unlock();
+            throw;
+        }
+        cmd_mutex.unlock();
     }
     else
     {
@@ -543,6 +566,8 @@ VulkanContext::VulkanContext(ncnn::VulkanDevice* device, VulkanRuntimePtr _runti
       vulkan_runtime(std::move(_runtime)),
       flags(opt_flags)
 {
+    next_transfer_slot.init(0);
+    retired_head.init(0);
     try
     {
         weight_transfer_pool = std::make_unique<VkTransferPool>(device);
@@ -565,8 +590,9 @@ VulkanContext::VulkanContext(ncnn::VulkanDevice* device, VulkanRuntimePtr _runti
 
 VulkanContext::~VulkanContext()
 {
-    const std::lock_guard<std::mutex> lock(command_lock);
+    command_lock.lock();
     release_resources();
+    command_lock.unlock();
 }
 
 void VulkanContext::release_resources() noexcept
@@ -584,10 +610,9 @@ void VulkanContext::release_resources() noexcept
 
     // Destroy deferred resources and cached pipelines before releasing allocators.
     drain_retired();
-    {
-        const std::lock_guard<std::mutex> lock(pipeline_cache_mutex);
-        pipelines.clear();
-    }
+    pipeline_cache_mutex.lock();
+    pipelines.clear();
+    pipeline_cache_mutex.unlock();
 
     for (VkTransferSlot& slot : transfer_slots)
     {
@@ -749,9 +774,11 @@ std::shared_ptr<VulkanContext> VulkanContext::find(uint32_t requested_device,
                                       ? static_cast<uint32_t>(ncnn::get_default_gpu_index())
                                       : requested_device;
 
-    const std::lock_guard<std::mutex> lock(runtime->ctx_mutex);
+    runtime->ctx_mutex.lock();
     const auto it = runtime->contexts.find({device_index, opt_flags});
-    return it == runtime->contexts.end() ? std::shared_ptr<VulkanContext>{} : it->second.lock();
+    std::shared_ptr<VulkanContext> found = it == runtime->contexts.end() ? std::shared_ptr<VulkanContext>{} : it->second.lock();
+    runtime->ctx_mutex.unlock();
+    return found;
 }
 
 std::shared_ptr<VulkanContext> VulkanContext::acquire(uint32_t requested_device,
@@ -761,20 +788,25 @@ std::shared_ptr<VulkanContext> VulkanContext::acquire(uint32_t requested_device,
     if (!runtime)
         return {};
 
+    int32_t init = runtime->init_state.load();
+    if (init == 0)
     {
-        const std::lock_guard<std::mutex> lock(runtime->init_mutex);
-        if (!runtime->init_attempted)
+        runtime->init_mutex.lock();
+        init = runtime->init_state.load();
+        if (init == 0)
         {
-            runtime->init_attempted = true;
 #if defined(__APPLE__) && defined(NCNN_MOE_MOLTENVK_LIBRARY_PATH)
-            runtime->instance_ready = ncnn::create_gpu_instance(NCNN_MOE_MOLTENVK_LIBRARY_PATH) == 0 && ncnn::get_gpu_count() > 0;
+            const bool ready = ncnn::create_gpu_instance(NCNN_MOE_MOLTENVK_LIBRARY_PATH) == 0 && ncnn::get_gpu_count() > 0;
 #else
-            runtime->instance_ready = ncnn::create_gpu_instance() == 0 && ncnn::get_gpu_count() > 0;
+            const bool ready = ncnn::create_gpu_instance() == 0 && ncnn::get_gpu_count() > 0;
 #endif
+            init = ready ? 1 : -1;
+            runtime->init_state.store(init);
         }
+        runtime->init_mutex.unlock();
     }
 
-    if (!runtime->instance_ready)
+    if (init != 1)
         return {};
 
     const uint32_t device_index = requested_device == automatic_vulkan_device_index
@@ -788,18 +820,30 @@ std::shared_ptr<VulkanContext> VulkanContext::acquire(uint32_t requested_device,
         return {};
 
     const VulkanContextKey key{device_index, opt_flags};
-    const std::lock_guard<std::mutex> lock(runtime->ctx_mutex);
-
-    const auto it = runtime->contexts.find(key);
-    if (it != runtime->contexts.end())
+    runtime->ctx_mutex.lock();
+    std::shared_ptr<VulkanContext> ctx;
+    try
     {
-        if (auto existing = it->second.lock())
-            return existing;
-        runtime->contexts.erase(it);
-    }
+        const auto it = runtime->contexts.find(key);
+        if (it != runtime->contexts.end())
+        {
+            if (auto existing = it->second.lock())
+            {
+                runtime->ctx_mutex.unlock();
+                return existing;
+            }
+            runtime->contexts.erase(it);
+        }
 
-    auto ctx = std::shared_ptr<VulkanContext>(new VulkanContext(device, runtime, opt_flags));
-    runtime->contexts.emplace(key, ctx);
+        ctx = std::shared_ptr<VulkanContext>(new VulkanContext(device, runtime, opt_flags));
+        runtime->contexts.emplace(key, ctx);
+    }
+    catch (...)
+    {
+        runtime->ctx_mutex.unlock();
+        throw;
+    }
+    runtime->ctx_mutex.unlock();
     return ctx;
 }
 
@@ -809,41 +853,73 @@ std::shared_ptr<const std::vector<uint32_t>> VulkanContext::shader_binary(const 
                                                                           uint64_t variant)
 {
     const ShaderKey key{src, variant};
-    const std::lock_guard<std::mutex> lock(pipeline_cache_mutex);
-
-    const auto it = shader_binaries.find(key);
-    if (it != shader_binaries.end())
-        return it->second;
-
-    std::vector<uint32_t> spirv;
-    if (ncnn::compile_spirv_module(src, len, opt, spirv) != 0 || spirv.empty())
+    pipeline_cache_mutex.lock();
+    std::shared_ptr<const std::vector<uint32_t>> result;
+    try
     {
-        auto empty = std::make_shared<const std::vector<uint32_t>>();
-        shader_binaries.emplace(key, empty);
-        return empty;
-    }
+        const auto it = shader_binaries.find(key);
+        if (it != shader_binaries.end())
+        {
+            result = it->second;
+            pipeline_cache_mutex.unlock();
+            return result;
+        }
 
-    auto binary = std::make_shared<const std::vector<uint32_t>>(std::move(spirv));
-    shader_binaries.emplace(key, binary);
-    return binary;
+        std::vector<uint32_t> spirv;
+        if (ncnn::compile_spirv_module(src, len, opt, spirv) != 0 || spirv.empty())
+        {
+            result = std::make_shared<const std::vector<uint32_t>>();
+            shader_binaries.emplace(key, result);
+            pipeline_cache_mutex.unlock();
+            return result;
+        }
+
+        result = std::make_shared<const std::vector<uint32_t>>(std::move(spirv));
+        shader_binaries.emplace(key, result);
+    }
+    catch (...)
+    {
+        pipeline_cache_mutex.unlock();
+        throw;
+    }
+    pipeline_cache_mutex.unlock();
+    return result;
 }
 
 std::shared_ptr<ncnn::Pipeline> VulkanContext::find_pipeline(const char* src, uint64_t variant) const
 {
-    const std::lock_guard<std::mutex> lock(pipeline_cache_mutex);
-    const auto it = pipelines.find({src, variant});
-    return it == pipelines.end() ? std::shared_ptr<ncnn::Pipeline>{} : it->second;
+    pipeline_cache_mutex.lock();
+    std::shared_ptr<ncnn::Pipeline> found;
+    try
+    {
+        const auto it = pipelines.find({src, variant});
+        found = it == pipelines.end() ? std::shared_ptr<ncnn::Pipeline>{} : it->second;
+    }
+    catch (...)
+    {
+        pipeline_cache_mutex.unlock();
+        throw;
+    }
+    pipeline_cache_mutex.unlock();
+    return found;
 }
 
 std::shared_ptr<ncnn::Pipeline> VulkanContext::cache_pipeline(const char* src, uint64_t variant,
                                                               std::shared_ptr<ncnn::Pipeline> pipe)
 {
     std::shared_ptr<ncnn::Pipeline> out;
+    pipeline_cache_mutex.lock();
+    try
     {
-        const std::lock_guard<std::mutex> lock(pipeline_cache_mutex);
         auto [it, inserted] = pipelines.try_emplace(ShaderKey{src, variant}, std::move(pipe));
         out = it->second;
     }
+    catch (...)
+    {
+        pipeline_cache_mutex.unlock();
+        throw;
+    }
+    pipeline_cache_mutex.unlock();
     if (pipe)
         retire([dup = std::move(pipe)]() mutable { dup.reset(); });
     return out;
@@ -855,9 +931,14 @@ void VulkanContext::retire(std::function<void()> fn) noexcept
         return;
     try
     {
-        const std::lock_guard<std::mutex> lock(retire_lock);
-        retired.push_back(std::move(fn));
-        has_retired.store(true, std::memory_order_release);
+        RetiredCallbackNode* node = new RetiredCallbackNode{std::move(fn), 0};
+        void* head = retired_head.load();
+        for (;;)
+        {
+            node->next = static_cast<RetiredCallbackNode*>(head);
+            if (retired_head.compare_exchange(&head, node))
+                break;
+        }
     }
     catch (...)
     {
@@ -866,29 +947,35 @@ void VulkanContext::retire(std::function<void()> fn) noexcept
 
 void VulkanContext::drain_retired() noexcept
 {
-    if (!has_retired.load(std::memory_order_acquire))
+    if (retired_head.load() == 0)
         return;
-    std::vector<std::function<void()>> pending;
+    RetiredCallbackNode* node = static_cast<RetiredCallbackNode*>(retired_head.exchange(0));
+    RetiredCallbackNode* ordered = 0;
+    while (node != 0)
     {
-        const std::lock_guard<std::mutex> lock(retire_lock);
-        pending.swap(retired);
-        has_retired.store(false, std::memory_order_release);
+        RetiredCallbackNode* next = node->next;
+        node->next = ordered;
+        ordered = node;
+        node = next;
     }
-    for (auto& fn : pending)
+    while (ordered != 0)
     {
+        RetiredCallbackNode* next = ordered->next;
         try
         {
-            fn();
+            ordered->fn();
         }
         catch (...)
         {
         }
+        delete ordered;
+        ordered = next;
     }
 }
 
 VkTransferLease VulkanContext::acquire_transfer_slot()
 {
-    const size_t idx = next_transfer_slot.fetch_add(1, std::memory_order_relaxed) % transfer_slots.size();
+    const size_t idx = static_cast<size_t>(next_transfer_slot.fetch_add(1)) % transfer_slots.size();
     VkTransferSlot& slot = transfer_slots[idx];
 
     std::unique_lock<std::mutex> lock(slot.mutex, std::try_to_lock);

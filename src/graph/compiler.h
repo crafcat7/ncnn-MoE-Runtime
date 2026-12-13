@@ -4,11 +4,6 @@
 #include "compiledmodel.h"
 #include "resourceplan.h"
 
-namespace ncnn {
-namespace moe {
-
-[[nodiscard]] Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor);
-
 // Retired bit 4 stays unused; resident dense host copies are reclaimed automatically.
 #define NCNN_MOE_COMPILER_BACKEND_CPU_BIT           0
 #define NCNN_MOE_COMPILER_BACKEND_VULKAN_DENSE_BIT  1
@@ -16,6 +11,11 @@ namespace moe {
 #define NCNN_MOE_COMPILER_BACKEND_MXFP4_CPU_BIT     3
 #define NCNN_MOE_COMPILER_BACKEND_VULKAN_EXPERT_BIT 5
 #define NCNN_MOE_COMPILER_BACKEND_FILE_EXPERT_BIT   6
+
+namespace ncnn {
+namespace moe {
+
+[[nodiscard]] Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor);
 
 enum BackendFlag : uint32_t
 {

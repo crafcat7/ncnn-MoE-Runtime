@@ -130,6 +130,7 @@ set(NCNN_MOE_SOURCES
     src/engine/expertbackend.cpp
     src/engine/modelloader.cpp
     src/engine/runtime.cpp
+    src/engine/sampler.cpp
     src/engine/scheduler.cpp
     src/engine/session.cpp
     # Graph
@@ -959,8 +960,10 @@ install(FILES
     include/ncnn/moe/model.h
     include/ncnn/moe/multimodal.h
     include/ncnn/moe/option.h
+    include/ncnn/moe/platform.h
     include/ncnn/moe/result.h
     include/ncnn/moe/runtime.h
+    include/ncnn/moe/sampler.h
     include/ncnn/moe/scheduler.h
     include/ncnn/moe/session.h
     include/ncnn/moe/types.h

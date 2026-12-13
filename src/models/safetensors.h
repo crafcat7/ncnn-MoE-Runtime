@@ -12,6 +12,9 @@
 #include <unordered_map>
 #include <vector>
 
+#define NCNN_MOE_SAFETENSOR_DEFER_MXFP4_BIT      0
+#define NCNN_MOE_SAFETENSOR_CONVERT_F32_BF16_BIT 1
+
 namespace ncnn {
 namespace moe {
 
@@ -48,9 +51,6 @@ struct GgufTensorTransform
     GgufValueTransform value_transform = GgufValueTransform::None;
     std::vector<int64_t> generated_i64;
 };
-
-#define NCNN_MOE_SAFETENSOR_DEFER_MXFP4_BIT      0
-#define NCNN_MOE_SAFETENSOR_CONVERT_F32_BF16_BIT 1
 
 enum SafetensorLoadFlag : uint32_t
 {

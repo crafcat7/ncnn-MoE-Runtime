@@ -6,9 +6,6 @@
 #include <cstdint>
 #include <vector>
 
-namespace ncnn {
-namespace moe {
-
 // Model loading option flags are kept in this public header. Retired bit 6
 // stays unused; resident Vulkan dense host storage is reclaimed automatically.
 #define NCNN_MOE_OPTION_DISABLE_VICTIM_EXEC_BIT 0
@@ -18,17 +15,6 @@ namespace moe {
 #define NCNN_MOE_OPTION_READ_MERGE_BIT          4
 #define NCNN_MOE_OPTION_ASYNC_ROUTER_PRED_BIT   5
 #define NCNN_MOE_OPTION_DISABLE_GPU_EXPERT_BIT  7
-
-enum OptionFlag : uint32_t
-{
-    OptionDisableGpuVictimExecution = UINT32_C(1) << NCNN_MOE_OPTION_DISABLE_VICTIM_EXEC_BIT,
-    OptionRouterPrediction = UINT32_C(1) << NCNN_MOE_OPTION_ROUTER_PRED_BIT,
-    OptionForwardAwareCache = UINT32_C(1) << NCNN_MOE_OPTION_FORWARD_ARC_BIT,
-    OptionRankAdaptivePrefetch = UINT32_C(1) << NCNN_MOE_OPTION_RANK_ADAPT_BIT,
-    OptionCrossExpertReadCoalescing = UINT32_C(1) << NCNN_MOE_OPTION_READ_MERGE_BIT,
-    OptionAsyncRouterPrediction = UINT32_C(1) << NCNN_MOE_OPTION_ASYNC_ROUTER_PRED_BIT,
-    OptionDisableGpuExpertExecution = UINT32_C(1) << NCNN_MOE_OPTION_DISABLE_GPU_EXPERT_BIT
-};
 
 // Algorithm and backend choices use a separate bitmap from storage policy.
 // Normalization, GatedDelta and row/group scheduling are automatic. Retired
@@ -62,6 +48,20 @@ enum OptionFlag : uint32_t
 #define NCNN_MOE_OPT_VULKAN_SHARED_EXPERT_OVERLAP_BIT 45
 #define NCNN_MOE_OPT_CPU_FLASH_ATTENTION_F16_BIT      46
 #define NCNN_MOE_OPT_CPU_INT8_ACTIVATION_BIT          47
+
+namespace ncnn {
+namespace moe {
+
+enum OptionFlag : uint32_t
+{
+    OptionDisableGpuVictimExecution = UINT32_C(1) << NCNN_MOE_OPTION_DISABLE_VICTIM_EXEC_BIT,
+    OptionRouterPrediction = UINT32_C(1) << NCNN_MOE_OPTION_ROUTER_PRED_BIT,
+    OptionForwardAwareCache = UINT32_C(1) << NCNN_MOE_OPTION_FORWARD_ARC_BIT,
+    OptionRankAdaptivePrefetch = UINT32_C(1) << NCNN_MOE_OPTION_RANK_ADAPT_BIT,
+    OptionCrossExpertReadCoalescing = UINT32_C(1) << NCNN_MOE_OPTION_READ_MERGE_BIT,
+    OptionAsyncRouterPrediction = UINT32_C(1) << NCNN_MOE_OPTION_ASYNC_ROUTER_PRED_BIT,
+    OptionDisableGpuExpertExecution = UINT32_C(1) << NCNN_MOE_OPTION_DISABLE_GPU_EXPERT_BIT
+};
 
 enum OptimizationFlag : uint64_t
 {

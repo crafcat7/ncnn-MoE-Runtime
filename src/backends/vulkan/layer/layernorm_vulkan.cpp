@@ -73,11 +73,21 @@ std::shared_ptr<LayerNorm_vulkan> LayerNorm_vulkan::create(const TensorData& wei
     norm->gamma_data = gamma;
     norm->beta_data = beta;
 
+    std::mutex& cmd_mutex = impl.context->command_mutex();
+    cmd_mutex.lock();
+    int create_status = -1;
+    try
     {
-        const std::lock_guard<std::mutex> lock(impl.context->command_mutex());
-        if (raw_layer->create_pipeline(upload_opt) != 0)
-            return {};
+        create_status = raw_layer->create_pipeline(upload_opt);
     }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    if (create_status != 0)
+        return {};
 
     ncnn::VkTransfer transfer(impl.context->device());
     if (raw_layer->upload_model(transfer, upload_opt) != 0 || transfer.submit_and_wait() != 0)

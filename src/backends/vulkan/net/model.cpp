@@ -39,6 +39,15 @@
 namespace ncnn {
 namespace moe {
 
+// Holds resolved Vulkan linear operator variants for one dense projection weight.
+struct ProjectionOperators
+{
+    std::shared_ptr<Bfloat16Linear_vulkan> bf16;
+    std::shared_ptr<Linear> fp32;
+    std::shared_ptr<QnkLinear_vulkan> qnk;
+    std::shared_ptr<Float8Linear_vulkan> fp8;
+};
+
 // Hybrid mode intentionally keeps components without a complete device product
 // on the CPU, but a device-requested component that ends up there must stay
 // observable instead of silently changing execution. One diagnostic per
@@ -1372,13 +1381,6 @@ static void prepare_mamba2_ops(CompiledModel& compiled,
     // therefore keeps both projections on the device instead of silently
     // falling back to the CPU; families without a dense device operator remain
     // a CPU placement decision made by the resource predicate.
-    struct ProjectionOperators
-    {
-        std::shared_ptr<Bfloat16Linear_vulkan> bf16;
-        std::shared_ptr<Linear> fp32;
-        std::shared_ptr<QnkLinear_vulkan> qnk;
-        std::shared_ptr<Float8Linear_vulkan> fp8;
-    };
     const auto create_projection = [&](const TensorData& matrix) {
         ProjectionOperators result;
         if (matrix.shape.size() != 2)

@@ -10,9 +10,6 @@
 #include <string>
 #include <vector>
 
-namespace ncnn {
-namespace moe {
-
 #define NCNN_MOE_ATTN_BIAS_BIT         0
 #define NCNN_MOE_ATTN_SINK_BIT         1
 #define NCNN_MOE_ATTN_QK_NORM_BIT      2
@@ -25,6 +22,17 @@ namespace moe {
 #define NCNN_MOE_ATTN_POST_NORM_BIT    9
 #define NCNN_MOE_ATTN_NO_ROPE_BIT      10
 #define NCNN_MOE_ATTN_MROPE_BIT        11
+
+#define NCNN_MOE_DESC_ROUTER_BIAS_BIT      0
+#define NCNN_MOE_DESC_PROJECTION_BIAS_BIT  1
+#define NCNN_MOE_DESC_SHARED_GATE_BIT      2
+#define NCNN_MOE_DESC_FILE_BACKED_BIT      3
+#define NCNN_MOE_DESC_PARALLEL_FFN_BIT     4
+#define NCNN_MOE_DESC_ROUTER_NORM_BIT      5
+#define NCNN_MOE_DESC_PER_EXPERT_SCALE_BIT 6
+
+namespace ncnn {
+namespace moe {
 
 enum AttentionDescriptorFlag : uint32_t
 {
@@ -103,14 +111,6 @@ struct AttentionDescriptor
     DType projection_weight_dtype = DType::Float32;
     uint32_t flags = 0;
 };
-
-#define NCNN_MOE_DESC_ROUTER_BIAS_BIT      0
-#define NCNN_MOE_DESC_PROJECTION_BIAS_BIT  1
-#define NCNN_MOE_DESC_SHARED_GATE_BIT      2
-#define NCNN_MOE_DESC_FILE_BACKED_BIT      3
-#define NCNN_MOE_DESC_PARALLEL_FFN_BIT     4
-#define NCNN_MOE_DESC_ROUTER_NORM_BIT      5
-#define NCNN_MOE_DESC_PER_EXPERT_SCALE_BIT 6
 
 enum MoeDescriptorFlag : uint32_t
 {

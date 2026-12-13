@@ -788,13 +788,13 @@ void test_sampling_and_streaming_generation()
     check(static_cast<bool>(!metrics.timing.active));
     check(static_cast<bool>(metrics.timing.input_tokens == 1));
     check(static_cast<bool>(metrics.timing.output_tokens == 3));
-    check(static_cast<bool>(metrics.timing.prompt_elapsed_microseconds.has_value()));
-    check(static_cast<bool>(metrics.timing.generation_elapsed_microseconds.has_value()));
-    check(static_cast<bool>(metrics.timing.prompt_tokens_per_second.has_value()));
-    check(static_cast<bool>(metrics.timing.generation_tokens_per_second.has_value()));
-    check(static_cast<bool>(metrics.timing.ttft_microseconds.has_value()));
-    check(static_cast<bool>(metrics.timing.tpot_microseconds.has_value()));
-    check(static_cast<bool>(metrics.timing.decode_tokens_per_second.has_value()));
+    check(static_cast<bool>(metrics.timing.has_prompt_elapsed));
+    check(static_cast<bool>(metrics.timing.has_generation_elapsed));
+    check(static_cast<bool>(metrics.timing.has_prompt_tokens_per_second));
+    check(static_cast<bool>(metrics.timing.has_generation_tokens_per_second));
+    check(static_cast<bool>(metrics.timing.has_ttft));
+    check(static_cast<bool>(metrics.timing.has_tpot));
+    check(static_cast<bool>(metrics.timing.has_decode_tokens_per_second));
     check(static_cast<bool>(metrics.timing.generation_tokens_per_second == metrics.timing.decode_tokens_per_second));
     check(static_cast<bool>(metrics.generation.prefill_tokens == 1));
     check(static_cast<bool>(metrics.cumulative.prefill_tokens >= metrics.generation.prefill_tokens));
@@ -1036,7 +1036,7 @@ void test_generation_callback_errors()
         const SessionMetrics metrics = session.value()->metrics();
         check(!metrics.timing.active);
         check(metrics.timing.output_tokens == 1);
-        check(metrics.timing.ttft_microseconds.has_value());
+        check(metrics.timing.has_ttft);
         check(session.value()->sequence_length() == 1);
     }
 
@@ -1075,7 +1075,7 @@ void test_generation_callback_errors()
     const SessionMetrics failed_metrics = session.value()->metrics();
     check(!failed_metrics.timing.active);
     check(failed_metrics.timing.output_tokens == 0);
-    check(!failed_metrics.timing.ttft_microseconds.has_value());
+    check(!failed_metrics.timing.has_ttft);
     auto resumed = session.value()->generate(std::vector<int32_t>{0}, opt);
     check(static_cast<bool>(resumed));
     check(resumed.value().tokens.size() == opt.max_new_tokens);

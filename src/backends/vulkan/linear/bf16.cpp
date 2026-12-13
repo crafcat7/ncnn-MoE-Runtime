@@ -42,6 +42,25 @@
 namespace ncnn {
 namespace moe {
 
+// Specifies block dimensions and workgroup size for cooperative-matrix BF16 GEMM.
+struct Bf16Cm2Geometry
+{
+    uint32_t bm;
+    uint32_t bn;
+    uint32_t bk;
+    uint32_t wg;
+};
+
+// Specifies shader variant and tile dimensions for tiled BF16 GEMM pipelines.
+struct Bf16TileGeometry
+{
+    const char* source;
+    int length;
+    uint32_t bm;
+    uint32_t bn;
+    uint32_t wg;
+};
+
 // --- Pipeline & upload helpers -----------------------------------------------
 
 static bool create_bf16_pipeline(const std::shared_ptr<VulkanContext>& context,
@@ -399,14 +418,7 @@ bool create_cm2_gemm(const std::shared_ptr<VulkanContext>& context,
     if (device->info.subgroup_size() != 32)
         return false;
 
-    struct Geometry
-    {
-        uint32_t bm;
-        uint32_t bn;
-        uint32_t bk;
-        uint32_t wg;
-    };
-    const Geometry geometries[4] = {
+    const Bf16Cm2Geometry geometries[4] = {
         {128, 128, 64, 256},
         {64, 128, 64, 128},
         {64, 64, 64, 128},
@@ -434,7 +446,7 @@ bool create_cm2_gemm(const std::shared_ptr<VulkanContext>& context,
     bool any = false;
     for (size_t index = 0; index < 4; ++index)
     {
-        Geometry item = geometries[index];
+        Bf16Cm2Geometry item = geometries[index];
         if (!supports_gemm_cm2_shape(device->info, item.wg, item.bm, item.bn, item.bk))
         {
             if (supports_gemm_cm2_shape(device->info, item.wg, item.bm, item.bn, 32u))
@@ -605,15 +617,7 @@ bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
 {
     // One kernel body, two compile-time geometries: a narrow output tile would
     // otherwise idle most of the last wave.
-    struct Geometry
-    {
-        const char* source;
-        int length;
-        uint32_t bm;
-        uint32_t bn;
-        uint32_t wg;
-    };
-    const Geometry geometries[2] = {
+    const Bf16TileGeometry geometries[2] = {
         {bfloat16_tile_64x64_shader, static_cast<int>(sizeof(bfloat16_tile_64x64_shader) - 1), 64, 64, 256},
         {bfloat16_tile_32x64_shader, static_cast<int>(sizeof(bfloat16_tile_32x64_shader) - 1), 32, 64, 128},
     };
@@ -621,7 +625,7 @@ bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
     bool any = false;
     for (size_t index = 0; index < 2; ++index)
     {
-        const Geometry& item = geometries[index];
+        const Bf16TileGeometry& item = geometries[index];
         if (!create_bf16_pipeline(context, option, item.source, item.length,
                                   static_cast<int>(item.wg), pipes[index].pipeline))
         {
@@ -1022,46 +1026,50 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
     }
 
     bool cm2_ready = false;
+    bool pipeline_ready = false;
     {
-        const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
-        if (!create_bf16_pipeline(implementation.vulkan_context,
+        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        command_mutex.lock();
+        if (create_bf16_pipeline(implementation.vulkan_context,
+                                 implementation.option,
+                                 bfloat16_projection_shader,
+                                 static_cast<int>(sizeof(bfloat16_projection_shader) - 1),
+                                 32,
+                                 implementation.pipeline))
+        {
+            pipeline_ready = true;
+            implementation.cm2_ok = create_cm2_gemm(implementation.vulkan_context,
+                                                    implementation.option,
+                                                    implementation.gemm_cm2);
+            cm2_ready = implementation.cm2_ok;
+            (void)create_tile_gemm(implementation.vulkan_context,
+                                   implementation.option,
+                                   implementation.tile_gemm);
+            (void)create_pipeline(implementation.vulkan_context,
+                                  bfloat16_row_rms_shader,
+                                  static_cast<int>(sizeof(bfloat16_row_rms_shader) - 1),
                                   implementation.option,
-                                  bfloat16_projection_shader,
-                                  static_cast<int>(sizeof(bfloat16_projection_shader) - 1),
-                                  32,
-                                  implementation.pipeline))
-        {
-            return {};
+                                  0, 0, 256,
+                                  implementation.row_rms_scale_pipeline,
+                                  {}, 32);
+            if (has_flag(implementation.optimization_flags,
+                         OptimizationVulkanBfloat16CoopMatrix))
+            {
+                (void)create_bfloat16_cooperative_projection_pipeline(implementation.vulkan_context,
+                                                                      implementation.option,
+                                                                      input_columns,
+                                                                      output_columns,
+                                                                      implementation.cooperative_pipeline,
+                                                                      implementation.cooperative_tile_m,
+                                                                      implementation.cooperative_tile_n,
+                                                                      implementation.cooperative_tile_k,
+                                                                      implementation.cooperative_subgroup_size);
+            }
         }
-
-        implementation.cm2_ok = create_cm2_gemm(implementation.vulkan_context,
-                                                implementation.option,
-                                                implementation.gemm_cm2);
-        cm2_ready = implementation.cm2_ok;
-        (void)create_tile_gemm(implementation.vulkan_context,
-                               implementation.option,
-                               implementation.tile_gemm);
-        (void)create_pipeline(implementation.vulkan_context,
-                              bfloat16_row_rms_shader,
-                              static_cast<int>(sizeof(bfloat16_row_rms_shader) - 1),
-                              implementation.option,
-                              0, 0, 256,
-                              implementation.row_rms_scale_pipeline,
-                              {}, 32);
-        if (has_flag(implementation.optimization_flags,
-                     OptimizationVulkanBfloat16CoopMatrix))
-        {
-            (void)create_bfloat16_cooperative_projection_pipeline(implementation.vulkan_context,
-                                                                  implementation.option,
-                                                                  input_columns,
-                                                                  output_columns,
-                                                                  implementation.cooperative_pipeline,
-                                                                  implementation.cooperative_tile_m,
-                                                                  implementation.cooperative_tile_n,
-                                                                  implementation.cooperative_tile_k,
-                                                                  implementation.cooperative_subgroup_size);
-        }
+        command_mutex.unlock();
     }
+    if (!pipeline_ready)
+        return {};
 
     if (matvec_supported(implementation.vulkan_context, input_columns, output_columns, true)
         && !create_matvec_pipeline(implementation.vulkan_context, implementation.option, true,
@@ -1092,13 +1100,15 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
     }
     else
     {
-        const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
+        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        command_mutex.lock();
         ncnn::VkTransfer command(device);
         command.record_upload(packed, implementation.packed, upload_option);
         command.record_upload(biases, implementation.bias, upload_option);
         uploaded = !implementation.packed.empty()
                    && !implementation.bias.empty()
                    && command.submit_and_wait() == 0;
+        command_mutex.unlock();
     }
     implementation.weight_staging_allocator.reset();
     if (!uploaded)
@@ -1108,11 +1118,13 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
     {
         // Pipeline creation and the weight upload both submit through the shared
         // context; the QNK path takes this same lock.
-        const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
+        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        command_mutex.lock();
         (void)create_coop_gemm(implementation.vulkan_context, implementation.option,
                                input_columns, output_columns, cooperative_weights,
                                std::span<const float>(bias_values, static_cast<size_t>(output_columns)),
                                implementation.coop_gemm, implementation.coop_opt);
+        command_mutex.unlock();
     }
     return result;
 }
@@ -1411,10 +1423,12 @@ bool Bfloat16Linear_vulkan::prepare_rms_norm(const TensorData& weight,
 
     bool uploaded = false;
     {
-        const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
+        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        command_mutex.lock();
         ncnn::VkTransfer command(implementation.vulkan_context->device());
         command.record_upload(values, implementation.rms_norm_weight, upload_option);
         uploaded = !implementation.rms_norm_weight.empty() && command.submit_and_wait() == 0;
+        command_mutex.unlock();
     }
     implementation.weight_staging_allocator.reset();
     if (!uploaded)
@@ -1831,56 +1845,61 @@ bool Bfloat16Linear_vulkan::forward(const ActivationBuffer& input,
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), implementation.output_columns, false);
 
-    const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
-    ncnn::VkCompute& command = *transfer_slot.command;
-    if (transfer_slot.command_used && command.reset() != 0)
-        return false;
-    transfer_slot.command_used = true;
+    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        ncnn::VkCompute& command = *transfer_slot.command;
+        if (transfer_slot.command_used && command.reset() != 0)
+            return false;
+        transfer_slot.command_used = true;
 
-    ncnn::VkMat input_gpu;
-    if (direct_host_input)
-    {
-        input_gpu = bind_host_in(transfer_slot.upload);
-    }
-    else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
-                                       implementation.vulkan_context->device(),
-                                       implementation.option, input.dtype()))
-    {
-        return false;
-    }
+        ncnn::VkMat input_gpu;
+        if (direct_host_input)
+        {
+            input_gpu = bind_host_in(transfer_slot.upload);
+        }
+        else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
+                                           implementation.vulkan_context->device(),
+                                           implementation.option, input.dtype()))
+        {
+            return false;
+        }
 
-    ncnn::VkMat output_gpu;
-    if (direct_host_output)
-        output_gpu = bind_host_out(transfer_slot.download);
-    else
-        output_gpu.create(static_cast<int>(implementation.output_columns),
-                          static_cast<int>(input.rows()),
-                          act_element_size(implementation.option),
-                          implementation.vulkan_context->blob_allocator());
-    if (output_gpu.empty())
-        return false;
+        ncnn::VkMat output_gpu;
+        if (direct_host_output)
+            output_gpu = bind_host_out(transfer_slot.download);
+        else
+            output_gpu.create(static_cast<int>(implementation.output_columns),
+                              static_cast<int>(input.rows()),
+                              act_element_size(implementation.option),
+                              implementation.vulkan_context->blob_allocator());
+        if (output_gpu.empty())
+            return false;
 
-    std::vector<ncnn::VkMat> bindings;
-    std::vector<ncnn::vk_constant_type> constants;
-    (void)implementation.record_projection(input_gpu, output_gpu,
-                                           static_cast<uint32_t>(input.rows()),
-                                           command, bindings, constants);
-    if ((!direct_host_output
-         && !record_staging_download(output_gpu, input.rows(), implementation.output_columns,
-                                     transfer_slot.download, command,
-                                     implementation.vulkan_context->device(),
-                                     implementation.option, output_dtype))
-        || submit_wait(command, implementation.vulkan_context->device()) != 0
-        || !copy_staging_to_cpu_batch(transfer_slot.download, output))
-    {
-        return false;
-    }
+        std::vector<ncnn::VkMat> bindings;
+        std::vector<ncnn::vk_constant_type> constants;
+        (void)implementation.record_projection(input_gpu, output_gpu,
+                                               static_cast<uint32_t>(input.rows()),
+                                               command, bindings, constants);
+        if ((!direct_host_output
+             && !record_staging_download(output_gpu, input.rows(), implementation.output_columns,
+                                         transfer_slot.download, command,
+                                         implementation.vulkan_context->device(),
+                                         implementation.option, output_dtype))
+            || submit_wait(command, implementation.vulkan_context->device()) != 0
+            || !copy_staging_to_cpu_batch(transfer_slot.download, output))
+        {
+            return false;
+        }
 
-    ++runtime_state.dispatches;
-    ++runtime_state.compute_submissions;
-    ++runtime_state.batch_uploads;
-    ++runtime_state.batch_downloads;
-    return true;
+        ++runtime_state.dispatches;
+        ++runtime_state.compute_submissions;
+        ++runtime_state.batch_uploads;
+        ++runtime_state.batch_downloads;
+        return true;
+    }();
+    command_mutex.unlock();
+    return ok;
 }
 
 bool Bfloat16Linear_vulkan::forward_rms_norm_chain(const ActivationBuffer& input,
@@ -1916,52 +1935,57 @@ bool Bfloat16Linear_vulkan::forward_rms_norm_chain(const ActivationBuffer& input
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), implementation.output_columns, false);
 
-    const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
-    ncnn::VkCompute& command = *transfer_slot.command;
-    if (transfer_slot.command_used && command.reset() != 0)
-        return false;
-    transfer_slot.command_used = true;
+    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        ncnn::VkCompute& command = *transfer_slot.command;
+        if (transfer_slot.command_used && command.reset() != 0)
+            return false;
+        transfer_slot.command_used = true;
 
-    ncnn::VkMat input_gpu;
-    if (direct_host_input)
-    {
-        input_gpu = bind_host_in(transfer_slot.upload);
-    }
-    else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
-                                       implementation.vulkan_context->device(),
-                                       implementation.option, input.dtype()))
-    {
-        return false;
-    }
+        ncnn::VkMat input_gpu;
+        if (direct_host_input)
+        {
+            input_gpu = bind_host_in(transfer_slot.upload);
+        }
+        else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
+                                           implementation.vulkan_context->device(),
+                                           implementation.option, input.dtype()))
+        {
+            return false;
+        }
 
-    ncnn::VkMat output_gpu;
-    if (direct_host_output)
-        output_gpu = bind_host_out(transfer_slot.download);
-    else
-        output_gpu.create(static_cast<int>(implementation.output_columns),
-                          static_cast<int>(input.rows()),
-                          act_element_size(implementation.option),
-                          implementation.vulkan_context->blob_allocator());
-    if (output_gpu.empty())
-        return false;
+        ncnn::VkMat output_gpu;
+        if (direct_host_output)
+            output_gpu = bind_host_out(transfer_slot.download);
+        else
+            output_gpu.create(static_cast<int>(implementation.output_columns),
+                              static_cast<int>(input.rows()),
+                              act_element_size(implementation.option),
+                              implementation.vulkan_context->blob_allocator());
+        if (output_gpu.empty())
+            return false;
 
-    record_rms_norm_projection(input_gpu, output_gpu, command);
-    if ((!direct_host_output
-         && !record_staging_download(output_gpu, input.rows(), implementation.output_columns,
-                                     transfer_slot.download, command,
-                                     implementation.vulkan_context->device(),
-                                     implementation.option, output_dtype))
-        || submit_wait(command, implementation.vulkan_context->device()) != 0
-        || !copy_staging_to_cpu_batch(transfer_slot.download, output))
-    {
-        return false;
-    }
+        record_rms_norm_projection(input_gpu, output_gpu, command);
+        if ((!direct_host_output
+             && !record_staging_download(output_gpu, input.rows(), implementation.output_columns,
+                                         transfer_slot.download, command,
+                                         implementation.vulkan_context->device(),
+                                         implementation.option, output_dtype))
+            || submit_wait(command, implementation.vulkan_context->device()) != 0
+            || !copy_staging_to_cpu_batch(transfer_slot.download, output))
+        {
+            return false;
+        }
 
-    ++runtime_state.dispatches;
-    ++runtime_state.compute_submissions;
-    ++runtime_state.batch_uploads;
-    ++runtime_state.batch_downloads;
-    return true;
+        ++runtime_state.dispatches;
+        ++runtime_state.compute_submissions;
+        ++runtime_state.batch_uploads;
+        ++runtime_state.batch_downloads;
+        return true;
+    }();
+    command_mutex.unlock();
+    return ok;
 }
 
 bool Bfloat16Linear_vulkan::forward_parallel(const ActivationBuffer& input,
@@ -2010,75 +2034,80 @@ bool Bfloat16Linear_vulkan::forward_parallel(const ActivationBuffer& input,
     output.reset(input.rows(), first.output_columns, false);
     parallel_output.reset(input.rows(), parallel.output_columns, false);
 
-    const std::lock_guard<std::mutex> lock(first.vulkan_context->command_mutex());
-    ncnn::VkCompute& command = *transfer_slot.command;
-    if (transfer_slot.command_used && command.reset() != 0)
-        return false;
-    transfer_slot.command_used = true;
+    std::mutex& command_mutex = first.vulkan_context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        ncnn::VkCompute& command = *transfer_slot.command;
+        if (transfer_slot.command_used && command.reset() != 0)
+            return false;
+        transfer_slot.command_used = true;
 
-    ncnn::VkMat input_gpu;
-    if (direct_host_input)
-    {
-        input_gpu = bind_host_in(transfer_slot.upload);
-    }
-    else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
-                                       first.vulkan_context->device(),
-                                       first.option, input.dtype()))
-    {
-        return false;
-    }
+        ncnn::VkMat input_gpu;
+        if (direct_host_input)
+        {
+            input_gpu = bind_host_in(transfer_slot.upload);
+        }
+        else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
+                                           first.vulkan_context->device(),
+                                           first.option, input.dtype()))
+        {
+            return false;
+        }
 
-    ncnn::VkMat output_gpu;
-    if (direct_host_output)
-        output_gpu = bind_host_out(transfer_slot.download);
-    else
-        output_gpu.create(static_cast<int>(first.output_columns),
-                          static_cast<int>(input.rows()),
-                          act_element_size(first.option),
-                          first.vulkan_context->blob_allocator());
+        ncnn::VkMat output_gpu;
+        if (direct_host_output)
+            output_gpu = bind_host_out(transfer_slot.download);
+        else
+            output_gpu.create(static_cast<int>(first.output_columns),
+                              static_cast<int>(input.rows()),
+                              act_element_size(first.option),
+                              first.vulkan_context->blob_allocator());
 
-    ncnn::VkMat parallel_output_gpu;
-    if (parallel_direct_host_output)
-        parallel_output_gpu = bind_host_out(parallel_download);
-    else
-        parallel_output_gpu.create(static_cast<int>(parallel.output_columns),
-                                   static_cast<int>(input.rows()),
-                                   act_element_size(parallel.option),
-                                   parallel.vulkan_context->blob_allocator());
-    if (output_gpu.empty() || parallel_output_gpu.empty())
-        return false;
+        ncnn::VkMat parallel_output_gpu;
+        if (parallel_direct_host_output)
+            parallel_output_gpu = bind_host_out(parallel_download);
+        else
+            parallel_output_gpu.create(static_cast<int>(parallel.output_columns),
+                                       static_cast<int>(input.rows()),
+                                       act_element_size(parallel.option),
+                                       parallel.vulkan_context->blob_allocator());
+        if (output_gpu.empty() || parallel_output_gpu.empty())
+            return false;
 
-    std::vector<ncnn::VkMat> bindings;
-    std::vector<ncnn::vk_constant_type> constants;
-    (void)first.record_projection(input_gpu, output_gpu,
-                                  static_cast<uint32_t>(input.rows()),
-                                  command, bindings, constants);
-    (void)parallel.record_projection(input_gpu, parallel_output_gpu,
-                                     static_cast<uint32_t>(input.rows()),
-                                     command, bindings, constants);
+        std::vector<ncnn::VkMat> bindings;
+        std::vector<ncnn::vk_constant_type> constants;
+        (void)first.record_projection(input_gpu, output_gpu,
+                                      static_cast<uint32_t>(input.rows()),
+                                      command, bindings, constants);
+        (void)parallel.record_projection(input_gpu, parallel_output_gpu,
+                                         static_cast<uint32_t>(input.rows()),
+                                         command, bindings, constants);
 
-    if ((!direct_host_output
-         && !record_staging_download(output_gpu, input.rows(), first.output_columns,
-                                     transfer_slot.download, command,
-                                     first.vulkan_context->device(),
-                                     first.option, output_dtype))
-        || (!parallel_direct_host_output
-            && !record_staging_download(parallel_output_gpu, input.rows(), parallel.output_columns,
-                                        parallel_download, command,
-                                        parallel.vulkan_context->device(),
-                                        parallel.option, parallel_output_dtype))
-        || submit_wait(command, first.vulkan_context->device()) != 0
-        || !copy_staging_to_cpu_batch(transfer_slot.download, output)
-        || !copy_staging_to_cpu_batch(parallel_download, parallel_output))
-    {
-        return false;
-    }
+        if ((!direct_host_output
+             && !record_staging_download(output_gpu, input.rows(), first.output_columns,
+                                         transfer_slot.download, command,
+                                         first.vulkan_context->device(),
+                                         first.option, output_dtype))
+            || (!parallel_direct_host_output
+                && !record_staging_download(parallel_output_gpu, input.rows(), parallel.output_columns,
+                                            parallel_download, command,
+                                            parallel.vulkan_context->device(),
+                                            parallel.option, parallel_output_dtype))
+            || submit_wait(command, first.vulkan_context->device()) != 0
+            || !copy_staging_to_cpu_batch(transfer_slot.download, output)
+            || !copy_staging_to_cpu_batch(parallel_download, parallel_output))
+        {
+            return false;
+        }
 
-    runtime_state.dispatches += 2;
-    ++runtime_state.compute_submissions;
-    ++runtime_state.batch_uploads;
-    runtime_state.batch_downloads += 2;
-    return true;
+        runtime_state.dispatches += 2;
+        ++runtime_state.compute_submissions;
+        ++runtime_state.batch_uploads;
+        runtime_state.batch_downloads += 2;
+        return true;
+    }();
+    command_mutex.unlock();
+    return ok;
 }
 
 bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
@@ -2136,69 +2165,74 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
                                     : 0.0f;
     const bool has_limit = clamped_limit > 0.0f;
 
-    const std::lock_guard<std::mutex> lock(first.vulkan_context->command_mutex());
-    if (!ensure_bf16_swiglu_down_pipe(first, activation, has_limit, apply_router_gate, first.swiglu_interleaved))
-        return false;
+    std::mutex& command_mutex = first.vulkan_context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        if (!ensure_bf16_swiglu_down_pipe(first, activation, has_limit, apply_router_gate, first.swiglu_interleaved))
+            return false;
 
-    ncnn::VkCompute& command = *transfer_slot.command;
-    if (transfer_slot.command_used && command.reset() != 0)
-        return false;
-    transfer_slot.command_used = true;
+        ncnn::VkCompute& command = *transfer_slot.command;
+        if (transfer_slot.command_used && command.reset() != 0)
+            return false;
+        transfer_slot.command_used = true;
 
-    ncnn::VkMat input_gpu;
-    if (direct_host_input)
-    {
-        input_gpu = bind_host_in(transfer_slot.upload);
-    }
-    else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
-                                       first.vulkan_context->device(),
-                                       first.option, input.dtype()))
-    {
-        return false;
-    }
+        ncnn::VkMat input_gpu;
+        if (direct_host_input)
+        {
+            input_gpu = bind_host_in(transfer_slot.upload);
+        }
+        else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
+                                           first.vulkan_context->device(),
+                                           first.option, input.dtype()))
+        {
+            return false;
+        }
 
-    ncnn::VkMat fused_gpu(static_cast<int>(first.output_columns),
-                          static_cast<int>(input.rows()),
-                          act_element_size(first.option),
-                          first.vulkan_context->blob_allocator());
-    ncnn::VkMat output_gpu;
-    if (direct_host_output)
-        output_gpu = bind_host_out(transfer_slot.download);
-    else
-        output_gpu.create(static_cast<int>(down.output_columns),
-                          static_cast<int>(input.rows()),
-                          act_element_size(first.option),
-                          first.vulkan_context->blob_allocator());
-    if (fused_gpu.empty() || output_gpu.empty())
-        return false;
+        ncnn::VkMat fused_gpu(static_cast<int>(first.output_columns),
+                              static_cast<int>(input.rows()),
+                              act_element_size(first.option),
+                              first.vulkan_context->blob_allocator());
+        ncnn::VkMat output_gpu;
+        if (direct_host_output)
+            output_gpu = bind_host_out(transfer_slot.download);
+        else
+            output_gpu.create(static_cast<int>(down.output_columns),
+                              static_cast<int>(input.rows()),
+                              act_element_size(first.option),
+                              first.vulkan_context->blob_allocator());
+        if (fused_gpu.empty() || output_gpu.empty())
+            return false;
 
-    std::vector<ncnn::VkMat> bindings(4);
-    std::vector<ncnn::vk_constant_type> constants(5);
-    (void)first.record_projection(input_gpu, fused_gpu,
-                                  static_cast<uint32_t>(input.rows()),
-                                  command, bindings, constants);
-    record_swiglu_down(first.swiglu_down_pipeline.get(), fused_gpu, down, output_gpu,
-                       intermediate_columns, first.output_columns,
-                       static_cast<uint32_t>(input.rows()),
-                       clamped_limit, command, bindings, constants);
+        std::vector<ncnn::VkMat> bindings(4);
+        std::vector<ncnn::vk_constant_type> constants(5);
+        (void)first.record_projection(input_gpu, fused_gpu,
+                                      static_cast<uint32_t>(input.rows()),
+                                      command, bindings, constants);
+        record_swiglu_down(first.swiglu_down_pipeline.get(), fused_gpu, down, output_gpu,
+                           intermediate_columns, first.output_columns,
+                           static_cast<uint32_t>(input.rows()),
+                           clamped_limit, command, bindings, constants);
 
-    if ((!direct_host_output
-         && !record_staging_download(output_gpu, input.rows(), down.output_columns,
-                                     transfer_slot.download, command,
-                                     first.vulkan_context->device(),
-                                     first.option, output_dtype))
-        || submit_wait(command, first.vulkan_context->device()) != 0
-        || !copy_staging_to_cpu_batch(transfer_slot.download, output))
-    {
-        return false;
-    }
+        if ((!direct_host_output
+             && !record_staging_download(output_gpu, input.rows(), down.output_columns,
+                                         transfer_slot.download, command,
+                                         first.vulkan_context->device(),
+                                         first.option, output_dtype))
+            || submit_wait(command, first.vulkan_context->device()) != 0
+            || !copy_staging_to_cpu_batch(transfer_slot.download, output))
+        {
+            return false;
+        }
 
-    runtime_state.dispatches += 2;
-    ++runtime_state.shared_expert_swiglu_fusions;
-    ++runtime_state.compute_submissions;
-    ++runtime_state.batch_uploads;
-    ++runtime_state.batch_downloads;
-    return true;
+        runtime_state.dispatches += 2;
+        ++runtime_state.shared_expert_swiglu_fusions;
+        ++runtime_state.compute_submissions;
+        ++runtime_state.batch_uploads;
+        ++runtime_state.batch_downloads;
+        return true;
+    }();
+    command_mutex.unlock();
+    return ok;
 }
 
 bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
@@ -2339,51 +2373,53 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain_device(const DeviceTensor_vulka
     VkTransferLease lease = context->acquire_transfer_slot();
     VkTransferSlot& slot = lease.slot();
 
-    const std::lock_guard<std::mutex> lock(context->command_mutex());
+    std::mutex& command_mutex = context->command_mutex();
+    command_mutex.lock();
     if (slot.command_used && slot.command->reset() != 0)
+    {
+        command_mutex.unlock();
         return false;
+    }
     slot.command_used = true;
 
     ncnn::VkCompute& command = *slot.command;
-    bool successful = false;
-    const auto cleanup = [&](void*) {
-        if (!successful)
-            (void)command.reset();
-    };
-    std::unique_ptr<void, decltype(cleanup)> guard(reinterpret_cast<void*>(1), cleanup);
+    const bool ok = [&]() -> bool {
+        input.prepare_read();
+        ncnn::VkMat input_gpu = retained_input;
+        if (input_gpu.elempack != 1)
+        {
+            context->device()->convert_packing(retained_input, input_gpu, 1, 1, command, d->option);
+            if (input_gpu.empty())
+                return false;
+        }
 
-    input.prepare_read();
-    ncnn::VkMat input_gpu = retained_input;
-    if (input_gpu.elempack != 1)
-    {
-        context->device()->convert_packing(retained_input, input_gpu, 1, 1, command, d->option);
-        if (input_gpu.empty())
+        ncnn::VkMat output_gpu;
+        std::vector<ncnn::VkMat> workspace;
+        FfnRecordStatistics_vulkan statistics;
+        if (!record_swiglu_chain(input_gpu, down_operator, intermediate_columns, activation,
+                                 activation_limit, apply_router_gate, output_gpu,
+                                 command, workspace, statistics)
+            || submit_wait(command, context->device()) != 0)
+        {
             return false;
-    }
+        }
 
-    ncnn::VkMat output_gpu;
-    std::vector<ncnn::VkMat> workspace;
-    FfnRecordStatistics_vulkan statistics;
-    if (!record_swiglu_chain(input_gpu, down_operator, intermediate_columns, activation,
-                             activation_limit, apply_router_gate, output_gpu,
-                             command, workspace, statistics)
-        || submit_wait(command, context->device()) != 0)
-    {
-        return false;
-    }
+        DeviceTensor_vulkan completed;
+        if (!completed.assign_completed(output_gpu, context))
+            return false;
+        output = std::move(completed);
 
-    DeviceTensor_vulkan completed;
-    if (!completed.assign_completed(output_gpu, context))
-        return false;
-    output = std::move(completed);
-
-    VulkanRuntimeState& state = context->runtime_state();
-    state.dispatches += statistics.dispatches;
-    state.int4_dispatches += statistics.int4_dispatches;
-    state.shared_expert_swiglu_fusions += statistics.shared_expert_swiglu_fusions;
-    ++state.compute_submissions;
-    successful = true;
-    return true;
+        VulkanRuntimeState& state = context->runtime_state();
+        state.dispatches += statistics.dispatches;
+        state.int4_dispatches += statistics.int4_dispatches;
+        state.shared_expert_swiglu_fusions += statistics.shared_expert_swiglu_fusions;
+        ++state.compute_submissions;
+        return true;
+    }();
+    if (!ok)
+        (void)command.reset();
+    command_mutex.unlock();
+    return ok;
 }
 
 bool Bfloat16Linear_vulkan::materialize(const DeviceTensor_vulkan& input, ActivationBuffer& output) const
@@ -2482,8 +2518,11 @@ Bfloat16Expert_vulkan::create_with_allocator(const TensorData& gate_up,
     const bool has_limit = (activation == ExpertActivation::DeepSeekSwiGlu
                             || activation == ExpertActivation::GptOssSwiGlu)
                            && activation_limit > 0.0f;
-    const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
-    if (!ensure_bf16_swiglu_down_pipe(gate, activation, has_limit, false, interleaved_gate_up_rows))
+    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    command_mutex.lock();
+    const bool ready = ensure_bf16_swiglu_down_pipe(gate, activation, has_limit, false, interleaved_gate_up_rows);
+    command_mutex.unlock();
+    if (!ready)
         return {};
     return result;
 }
@@ -2585,97 +2624,102 @@ bool Bfloat16Expert_vulkan::forward_batch(std::span<const Bfloat16Expert_vulkan*
     }
     (void)bind_host_in(transfer_slot.upload);
 
-    std::unique_lock<std::mutex> lock(first_expert.vulkan_context->command_mutex());
-    ncnn::VkCompute& command = *transfer_slot.command;
-    if (transfer_slot.command_used && command.reset() != 0)
-        return false;
-    transfer_slot.command_used = true;
-
-    ncnn::VkMat input_gpu;
-    if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
-                                  first_expert.vulkan_context->device(),
-                                  first_gate.option, DType::Float32))
-    {
-        return false;
-    }
-
-    ncnn::VkMat output_gpu(static_cast<int>(output_columns),
-                           static_cast<int>(total_rows),
-                           act_element_size(first_gate.option),
-                           first_expert.vulkan_context->blob_allocator());
-    if (output_gpu.empty())
-        return false;
-
-    const size_t descriptor_alignment = std::max<size_t>(4, first_expert.vulkan_context->device()->info.buffer_offset_alignment());
-    const bool align_output_rows = experts.size() > 1
-                                   && (static_cast<size_t>(output_columns) * output_gpu.elemsize) % descriptor_alignment != 0;
-    std::vector<ncnn::VkMat> aligned_inputs;
-    std::vector<ncnn::VkMat> aligned_outputs(align_output_rows ? experts.size() : 0);
-    std::vector<ncnn::VkMat> intermediates;
-    intermediates.reserve(experts.size());
-    std::vector<ncnn::VkMat> bindings(4);
-    std::vector<ncnn::vk_constant_type> constants(5);
-
-    row_offset = 0;
-    for (size_t index = 0; index < experts.size(); ++index)
-    {
-        const Implementation& expert = *experts[index]->d;
-        const Bfloat16Linear_vulkan::Implementation& gate = *expert.gate_up->d;
-        const Bfloat16Linear_vulkan::Implementation& down = *expert.down->d;
-        const size_t rows = inputs[index]->rows();
-
-        ncnn::VkMat input_view = aligned_row_view(input_gpu, shared_input ? 0 : row_offset, rows,
-                                                  command, first_gate.option,
-                                                  first_expert.vulkan_context, aligned_inputs, experts.size());
-        ncnn::VkMat output_view = row_view(output_gpu, row_offset, rows);
-        if (input_view.empty() || output_view.empty())
+    std::mutex& command_mutex = first_expert.vulkan_context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        ncnn::VkCompute& command = *transfer_slot.command;
+        if (transfer_slot.command_used && command.reset() != 0)
             return false;
-        if (align_output_rows)
+        transfer_slot.command_used = true;
+
+        ncnn::VkMat input_gpu;
+        if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
+                                      first_expert.vulkan_context->device(),
+                                      first_gate.option, DType::Float32))
         {
-            aligned_outputs[index].create(output_view.w, output_view.h, output_view.elemsize,
-                                          first_expert.vulkan_context->blob_allocator());
-            output_view = aligned_outputs[index];
-            if (output_view.empty())
-                return false;
+            return false;
         }
 
-        ncnn::VkMat& fused_gpu = intermediates.emplace_back(static_cast<int>(gate.output_columns),
-                                                            static_cast<int>(rows),
-                                                            act_element_size(first_gate.option),
-                                                            first_expert.vulkan_context->blob_allocator());
-        if (fused_gpu.empty())
+        ncnn::VkMat output_gpu(static_cast<int>(output_columns),
+                               static_cast<int>(total_rows),
+                               act_element_size(first_gate.option),
+                               first_expert.vulkan_context->blob_allocator());
+        if (output_gpu.empty())
             return false;
 
-        (void)gate.record_projection(input_view, fused_gpu, static_cast<uint32_t>(rows),
-                                     command, bindings, constants);
-        const float clamped_limit = (expert.activation == ExpertActivation::DeepSeekSwiGlu
-                                     || expert.activation == ExpertActivation::GptOssSwiGlu)
-                                        ? expert.activation_limit
-                                        : 0.0f;
-        record_swiglu_down(gate.swiglu_down_pipeline.get(), fused_gpu, down, output_view,
-                           expert.intermediate_columns, gate.output_columns,
-                           static_cast<uint32_t>(rows),
-                           clamped_limit, command, bindings, constants);
-        if (align_output_rows)
+        const size_t descriptor_alignment = std::max<size_t>(4, first_expert.vulkan_context->device()->info.buffer_offset_alignment());
+        const bool align_output_rows = experts.size() > 1
+                                       && (static_cast<size_t>(output_columns) * output_gpu.elemsize) % descriptor_alignment != 0;
+        std::vector<ncnn::VkMat> aligned_inputs;
+        std::vector<ncnn::VkMat> aligned_outputs(align_output_rows ? experts.size() : 0);
+        std::vector<ncnn::VkMat> intermediates;
+        intermediates.reserve(experts.size());
+        std::vector<ncnn::VkMat> bindings(4);
+        std::vector<ncnn::vk_constant_type> constants(5);
+
+        row_offset = 0;
+        for (size_t index = 0; index < experts.size(); ++index)
         {
-            ncnn::VkMat destination = row_view(output_gpu, row_offset, rows);
-            if (!record_row_copy(output_view, destination, command, first_gate.option))
+            const Implementation& expert = *experts[index]->d;
+            const Bfloat16Linear_vulkan::Implementation& gate = *expert.gate_up->d;
+            const Bfloat16Linear_vulkan::Implementation& down = *expert.down->d;
+            const size_t rows = inputs[index]->rows();
+
+            ncnn::VkMat input_view = aligned_row_view(input_gpu, shared_input ? 0 : row_offset, rows,
+                                                      command, first_gate.option,
+                                                      first_expert.vulkan_context, aligned_inputs, experts.size());
+            ncnn::VkMat output_view = row_view(output_gpu, row_offset, rows);
+            if (input_view.empty() || output_view.empty())
                 return false;
+            if (align_output_rows)
+            {
+                aligned_outputs[index].create(output_view.w, output_view.h, output_view.elemsize,
+                                              first_expert.vulkan_context->blob_allocator());
+                output_view = aligned_outputs[index];
+                if (output_view.empty())
+                    return false;
+            }
+
+            ncnn::VkMat& fused_gpu = intermediates.emplace_back(static_cast<int>(gate.output_columns),
+                                                                static_cast<int>(rows),
+                                                                act_element_size(first_gate.option),
+                                                                first_expert.vulkan_context->blob_allocator());
+            if (fused_gpu.empty())
+                return false;
+
+            (void)gate.record_projection(input_view, fused_gpu, static_cast<uint32_t>(rows),
+                                         command, bindings, constants);
+            const float clamped_limit = (expert.activation == ExpertActivation::DeepSeekSwiGlu
+                                         || expert.activation == ExpertActivation::GptOssSwiGlu)
+                                            ? expert.activation_limit
+                                            : 0.0f;
+            record_swiglu_down(gate.swiglu_down_pipeline.get(), fused_gpu, down, output_view,
+                               expert.intermediate_columns, gate.output_columns,
+                               static_cast<uint32_t>(rows),
+                               clamped_limit, command, bindings, constants);
+            if (align_output_rows)
+            {
+                ncnn::VkMat destination = row_view(output_gpu, row_offset, rows);
+                if (!record_row_copy(output_view, destination, command, first_gate.option))
+                    return false;
+            }
+            row_offset += rows;
         }
-        row_offset += rows;
-    }
 
-    if (!record_staging_download(output_gpu, total_rows, output_columns,
-                                 transfer_slot.download, command,
-                                 first_expert.vulkan_context->device(),
-                                 first_down.option, DType::Float32)
-        || submit_wait(command, first_expert.vulkan_context->device()) != 0
-        || !copy_staging_to_cpu_batches(transfer_slot.download, inputs, outputs, output_columns))
-    {
+        if (!record_staging_download(output_gpu, total_rows, output_columns,
+                                     transfer_slot.download, command,
+                                     first_expert.vulkan_context->device(),
+                                     first_down.option, DType::Float32)
+            || submit_wait(command, first_expert.vulkan_context->device()) != 0
+            || !copy_staging_to_cpu_batches(transfer_slot.download, inputs, outputs, output_columns))
+        {
+            return false;
+        }
+        return true;
+    }();
+    command_mutex.unlock();
+    if (!ok)
         return false;
-    }
-
-    lock.unlock();
     runtime_state.dispatches += static_cast<uint64_t>(experts.size()) * 2;
     ++runtime_state.compute_submissions;
     ++runtime_state.batch_uploads;

@@ -3,6 +3,7 @@
 
 #include "ncnn/moe/model.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/scheduler.h"
 #include "ncnn/moe/session.h"
@@ -11,11 +12,6 @@
 #include <filesystem>
 #include <memory>
 #include <vector>
-
-namespace ncnn {
-namespace moe {
-
-class ModelAdapter;
 
 // Runtime capability bit positions.
 #define NCNN_MOE_RUNTIME_CPU_BIT              0
@@ -51,6 +47,12 @@ class ModelAdapter;
 #define NCNN_MOE_ISA_ARM_I8MM_BIT        12
 #define NCNN_MOE_ISA_ARM_FP16_BIT        13
 #define NCNN_MOE_ISA_ARM_BF16_BIT        14
+
+namespace ncnn {
+namespace moe {
+
+class ModelAdapter;
+class RuntimePrivate;
 
 // Runtime capability flags.
 enum RuntimeFlag : uint32_t
@@ -112,30 +114,57 @@ struct RuntimeInfo
     uint32_t flags = RuntimeCpu | RuntimeMxfp4Cpu | RuntimeCrossSession;
 };
 
+// Discovers hardware capabilities, loads models, and creates sessions.
 class Runtime
 {
 public:
+    // Constructs the runtime and probes CPU/Vulkan capabilities.
     Runtime();
 
-    [[nodiscard]] const RuntimeInfo& info() const noexcept
-    {
-        return runtime_info;
-    }
+    // Releases registered adapters and destroys internal state.
+    virtual ~Runtime();
 
+    // Clears registered adapters and last error state.
+    void clear();
+
+    // Returns probed host and Vulkan device capability info.
+    [[nodiscard]] const RuntimeInfo& info() const noexcept;
+
+    // Registers an additional model adapter for format detection.
     void register_adapter(std::shared_ptr<ModelAdapter> adapter);
 
+    // Loads a model package into out_model using explicit non-RAII ownership.
+    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    int load_model(const char* model_path, Model* out_model, const LoadOption& opt = LoadOption());
+
+    // Waits for background expert cache/upload work on model.
+    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    int synchronize_model_caches(const Model* model);
+
+    // Initializes out_session for model using explicit non-RAII ownership.
+    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    int create_session(const Model* model, Session* out_session, const SessionOptions& opt = SessionOptions());
+
+    // Returns the latest error message from non-RAII Runtime calls.
+    const char* last_error() const;
+
+    // Loads a model package and returns an owning ModelPtr.
     [[nodiscard]] Result<ModelPtr> load_model(const std::filesystem::path& model_path, const Option& opt = {});
 
-    // Synchronization point for warm-up and traffic transitions.
+    // Waits for background expert cache/upload work on model.
     [[nodiscard]] Result<void> synchronize_model_caches(const ModelPtr& model);
 
+    // Creates a heap-allocated session for model.
     [[nodiscard]] Result<SessionPtr> create_session(const ModelPtr& model, const SessionOptions& opt = {});
 
+    // Creates a cross-session batch scheduler.
     [[nodiscard]] Result<BatchSchedulerPtr> create_scheduler(const SchedulerOptions& opt = {});
 
 private:
-    std::vector<std::shared_ptr<ModelAdapter>> adapters;
-    RuntimeInfo runtime_info;
+    Runtime(const Runtime&);
+    Runtime& operator=(const Runtime&);
+
+    RuntimePrivate* const d;
 };
 
 } // namespace moe

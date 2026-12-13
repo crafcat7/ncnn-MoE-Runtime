@@ -176,50 +176,72 @@ std::shared_ptr<HyperConnection_vulkan> HyperConnection_vulkan::create(const Ten
             return {};
     }
 
-    const std::lock_guard<std::mutex> lock(context->command_mutex());
-    if ((!native_projection
-         && !create_pipeline(context, hyper_connection_project_shader,
-                             static_cast<int>(sizeof(hyper_connection_project_shader) - 1),
-                             implementation.opt, 0, 0, 128, implementation.project_pipeline))
-        || !create_pipeline(context, hyper_connection_mix_shader,
-                            static_cast<int>(sizeof(hyper_connection_mix_shader) - 1),
-                            implementation.opt, 0, 0, 128, implementation.mix_pipeline)
-        || !create_pipeline(context, hyper_connection_reduce_shader,
-                            static_cast<int>(sizeof(hyper_connection_reduce_shader) - 1),
-                            implementation.opt, 0, 0, 128, implementation.reduce_pipeline)
-        || !create_pipeline(context, hyper_connection_post_shader,
-                            static_cast<int>(sizeof(hyper_connection_post_shader) - 1),
-                            implementation.opt, 0, 0, 128, implementation.post_pipeline))
-        return {};
-
-    ncnn::Mat function_host;
-    ncnn::Mat scale_host;
-    ncnn::Mat base_host;
-    if (!prepare_float_upload(scale, scale_host) || !prepare_float_upload(base, base_host))
-        return {};
-
-    if (!native_projection)
+    std::mutex& cmd_mutex = context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
     {
-        if (function.float32_values().size() != static_cast<size_t>(function.element_count()))
-            return {};
-        function_host.create(static_cast<int>(implementation.columns),
-                             static_cast<int>(implementation.output_columns), sizeof(float));
-        if (function_host.empty())
-            return {};
-        std::memcpy(function_host.data, function.float32_values().data(),
-                    static_cast<size_t>(function.element_count()) * sizeof(float));
+        if ((native_projection
+             || create_pipeline(context, hyper_connection_project_shader,
+                                static_cast<int>(sizeof(hyper_connection_project_shader) - 1),
+                                implementation.opt, 0, 0, 128, implementation.project_pipeline))
+            && create_pipeline(context, hyper_connection_mix_shader,
+                               static_cast<int>(sizeof(hyper_connection_mix_shader) - 1),
+                               implementation.opt, 0, 0, 128, implementation.mix_pipeline)
+            && create_pipeline(context, hyper_connection_reduce_shader,
+                               static_cast<int>(sizeof(hyper_connection_reduce_shader) - 1),
+                               implementation.opt, 0, 0, 128, implementation.reduce_pipeline)
+            && create_pipeline(context, hyper_connection_post_shader,
+                               static_cast<int>(sizeof(hyper_connection_post_shader) - 1),
+                               implementation.opt, 0, 0, 128, implementation.post_pipeline))
+        {
+            ncnn::Mat function_host;
+            ncnn::Mat scale_host;
+            ncnn::Mat base_host;
+            bool inputs_ready = prepare_float_upload(scale, scale_host) && prepare_float_upload(base, base_host);
+            if (inputs_ready && !native_projection)
+            {
+                if (function.float32_values().size() != static_cast<size_t>(function.element_count()))
+                {
+                    inputs_ready = false;
+                }
+                else
+                {
+                    function_host.create(static_cast<int>(implementation.columns),
+                                         static_cast<int>(implementation.output_columns), sizeof(float));
+                    if (function_host.empty())
+                        inputs_ready = false;
+                    else
+                        std::memcpy(function_host.data, function.float32_values().data(),
+                                    static_cast<size_t>(function.element_count()) * sizeof(float));
+                }
+            }
+            if (inputs_ready)
+            {
+                ncnn::VkCompute cmd(context->device());
+                // record_upload packs a 2-D matrix along its rows even when packing layout is disabled.
+                // These shaders address the original row-major FP32 values, so preserve pack1 storage.
+                if (!native_projection)
+                    cmd.record_clone(function_host, implementation.function, implementation.opt);
+                cmd.record_clone(scale_host, implementation.scale, implementation.opt);
+                cmd.record_clone(base_host, implementation.base, implementation.opt);
+                if ((native_projection || !implementation.function.empty())
+                    && !implementation.scale.empty()
+                    && !implementation.base.empty()
+                    && submit_wait(cmd, context->device()) == 0)
+                {
+                    ok = true;
+                }
+            }
+        }
     }
-
-    ncnn::VkCompute cmd(context->device());
-    // record_upload packs a 2-D matrix along its rows even when packing layout is disabled.
-    // These shaders address the original row-major FP32 values, so preserve pack1 storage.
-    if (!native_projection)
-        cmd.record_clone(function_host, implementation.function, implementation.opt);
-    cmd.record_clone(scale_host, implementation.scale, implementation.opt);
-    cmd.record_clone(base_host, implementation.base, implementation.opt);
-    if ((!native_projection && implementation.function.empty())
-        || implementation.scale.empty() || implementation.base.empty()
-        || submit_wait(cmd, context->device()) != 0)
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    if (!ok)
         return {};
 
     const uint64_t alignment = std::max<uint64_t>(4, context->device()->info.buffer_offset_alignment());

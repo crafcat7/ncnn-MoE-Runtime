@@ -33,6 +33,8 @@ private:
     struct State;
     [[nodiscard]] std::shared_ptr<const void> register_copy(std::string_view key, bool device) noexcept;
     std::shared_ptr<State> state;
+
+    friend struct ResidencyRegistration;
 };
 
 } // namespace moe

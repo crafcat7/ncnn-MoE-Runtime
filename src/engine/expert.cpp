@@ -988,10 +988,9 @@ private:
 
     void stop() noexcept
     {
-        {
-            const std::lock_guard<std::mutex> lock(mutex);
-            stopping = true;
-        }
+        mutex.lock();
+        stopping = true;
+        mutex.unlock();
         ready.notify_all();
         if (worker.joinable())
             worker.join();
@@ -1830,54 +1829,34 @@ Result<void> request_experts(const CompiledModel& model,
     return {};
 }
 
-Result<void> forward_moe(const CompiledModel& model,
-                         const MoeBlockPlan& moe,
-                         LayerState& layer_state,
-                         SessionStatistics* stats,
-                         ExpertScratch& scratch,
-                         uint32_t residency_group,
-                         ExecutionBackend backend,
-                         bool prefetch,
-                         MoEOverlap overlap)
-try
+static void cleanup_expert_wave(ExpertScratch& scratch, LayerState& state, bool completed) noexcept
 {
-    // Host-placed routed Experts never touch the device Expert cache. The whole
-    // layer runs from host payloads before any device admission or demand
-    // upload is prepared, which removes the per-route PCIe staging that makes
-    // hybrid decode transfer-bound.
-    if (is_host_expert_layer(model, moe, residency_group))
+    if (!completed)
     {
-        if (layer_state.require_device_execution || layer_state.region || layer_state.gpu_segment)
-        {
-            return Error{ErrorCode::InternalError,
-                         "host-placed Expert layer " + std::to_string(residency_group)
-                             + " was configured with device execution (resident Expert bank/graph chains are incompatible with expert_host_layers)"};
-        }
-        return forward_moe_host_layer(model, moe, layer_state, stats, scratch, residency_group, prefetch, overlap);
+        for (ExpertState& active : state.active_experts())
+            active.lease = {};
     }
-    // Declare before submission owners so exception/early-return cleanup
-    // releases retained weights only after in-flight work has been drained.
-    struct WaveCleanup
-    {
-        ExpertScratch& scratch;
-        LayerState& state;
-        bool completed = false;
-        ~WaveCleanup()
-        {
-            if (!completed)
-                for (ExpertState& active : state.active_experts())
-                    active.lease = {};
-            scratch.backend_requests.clear();
-            scratch.cache_leases.clear();
-            scratch.prestaged_demands.clear();
-            scratch.prestaged_pins.clear();
-            scratch.prestaged_cache_leases.clear();
-            scratch.current_wave_requests.clear();
-            scratch.next_wave_requests.clear();
-            scratch.wave_demands.clear();
-            scratch.prepared_pins.clear();
-        }
-    } wave_cleanup{scratch, layer_state};
+    scratch.backend_requests.clear();
+    scratch.cache_leases.clear();
+    scratch.prestaged_demands.clear();
+    scratch.prestaged_pins.clear();
+    scratch.prestaged_cache_leases.clear();
+    scratch.current_wave_requests.clear();
+    scratch.next_wave_requests.clear();
+    scratch.wave_demands.clear();
+    scratch.prepared_pins.clear();
+}
+
+static Result<void> forward_moe_wave_impl(const CompiledModel& model,
+                                          const MoeBlockPlan& moe,
+                                          LayerState& layer_state,
+                                          SessionStatistics* stats,
+                                          ExpertScratch& scratch,
+                                          uint32_t residency_group,
+                                          ExecutionBackend backend,
+                                          bool prefetch,
+                                          MoEOverlap overlap)
+{
     bool overlap_started = false;
     const auto run_overlap = [&] {
         if (!overlap.run || overlap_started) return;
@@ -1902,7 +1881,7 @@ try
                                        || (!cpu_miss
                                            && backend == ExecutionBackend::Vulkan
                                            && uses_vulkan(model.opt.hybrid_mode));
-    const auto gpu_error = [&](const char* reason) {
+    const auto gpu_error = [&, residency_group](const char* reason) {
         return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", reason)};
     };
     const bool gpu_priority = !cpu_miss
@@ -2961,20 +2940,59 @@ try
         for (const ExpertState& active : layer_state.active_experts())
             if (!active.device_output || active.device_output->empty()
                 || active.device_output->rows() != active.batch.routes.size())
-                return gpu_error("Vulkan Expert completed without publishing its device output");
+                return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", "Vulkan Expert completed without publishing its device output")};
     layer_state.experts_executed = true;
-    wave_cleanup.completed = true;
     return {};
 }
-catch (const std::exception& error)
+
+Result<void> forward_moe(const CompiledModel& model,
+                         const MoeBlockPlan& moe,
+                         LayerState& layer_state,
+                         SessionStatistics* stats,
+                         ExpertScratch& scratch,
+                         uint32_t residency_group,
+                         ExecutionBackend backend,
+                         bool prefetch,
+                         MoEOverlap overlap)
 {
-    if (backend == ExecutionBackend::Vulkan && uses_vulkan(model.opt.hybrid_mode))
-        return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", error.what())};
-    return Error{ErrorCode::InternalError, error.what()};
-}
-catch (...)
-{
-    return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", "Expert backend raised an unknown execution error")};
+    if (is_host_expert_layer(model, moe, residency_group))
+    {
+        if (layer_state.require_device_execution || layer_state.region || layer_state.gpu_segment)
+        {
+            return Error{ErrorCode::InternalError,
+                         "host-placed Expert layer " + std::to_string(residency_group)
+                             + " was configured with device execution (resident Expert bank/graph chains are incompatible with expert_host_layers)"};
+        }
+        return forward_moe_host_layer(model, moe, layer_state, stats, scratch, residency_group, prefetch, overlap);
+    }
+
+    Result<void> status = Error{ErrorCode::InternalError, "forward_moe failed"};
+    try
+    {
+        status = forward_moe_wave_impl(model,
+                                       moe,
+                                       layer_state,
+                                       stats,
+                                       scratch,
+                                       residency_group,
+                                       backend,
+                                       prefetch,
+                                       overlap);
+    }
+    catch (const std::exception& error)
+    {
+        cleanup_expert_wave(scratch, layer_state, false);
+        if (backend == ExecutionBackend::Vulkan && uses_vulkan(model.opt.hybrid_mode))
+            return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", error.what())};
+        return Error{ErrorCode::InternalError, error.what()};
+    }
+    catch (...)
+    {
+        cleanup_expert_wave(scratch, layer_state, false);
+        return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", "Expert backend raised an unknown execution error")};
+    }
+    cleanup_expert_wave(scratch, layer_state, static_cast<bool>(status));
+    return status;
 }
 
 bool init_moe_output(ExpertScratch& scratch,

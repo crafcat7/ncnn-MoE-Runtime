@@ -9,6 +9,18 @@
 #include <cstring>
 #include <immintrin.h>
 
+#define NCNN_MOE_AVX512_Q8K_LOOP(fn)                                             \
+    do                                                                           \
+    {                                                                            \
+        float sum = 0.0f;                                                        \
+        for (uint32_t block = 0; block < block_count; ++block)                   \
+        {                                                                        \
+            sum += fn(weights + static_cast<size_t>(block) * block_stride,       \
+                      q8_blocks + static_cast<size_t>(block) * q8_block_stride); \
+        }                                                                        \
+        return sum;                                                              \
+    } while (0)
+
 namespace ncnn {
 namespace moe {
 
@@ -896,18 +908,6 @@ static float row_q8k_strided(DType dtype,
                              const uint8_t* q8_blocks,
                              size_t q8_block_stride) noexcept
 {
-#define NCNN_MOE_AVX512_Q8K_LOOP(fn)                                             \
-    do                                                                           \
-    {                                                                            \
-        float sum = 0.0f;                                                        \
-        for (uint32_t block = 0; block < block_count; ++block)                   \
-        {                                                                        \
-            sum += fn(weights + static_cast<size_t>(block) * block_stride,       \
-                      q8_blocks + static_cast<size_t>(block) * q8_block_stride); \
-        }                                                                        \
-        return sum;                                                              \
-    } while (0)
-
     switch (dtype)
     {
     case DType::Q4K: NCNN_MOE_AVX512_Q8K_LOOP(dot_q4k_q8k);
@@ -931,7 +931,6 @@ static float row_q8k_strided(DType dtype,
         }
         return sum;
     }
-#undef NCNN_MOE_AVX512_Q8K_LOOP
 }
 
 static void row_q4k_q8k_batch4(const uint8_t* weights,
@@ -1582,5 +1581,7 @@ void avx512_qnk_repack_tile16x4(DType dtype,
 
 } // namespace moe
 } // namespace ncnn
+
+#undef NCNN_MOE_AVX512_Q8K_LOOP
 
 #endif

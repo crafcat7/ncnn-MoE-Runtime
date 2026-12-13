@@ -99,29 +99,54 @@ std::shared_ptr<Router_vulkan> Router_vulkan::create(const TensorData& weight,
             return {};
     }
 
-    const std::lock_guard<std::mutex> lock(impl.context->command_mutex());
-    ncnn::VkTransfer transfer(impl.context->device());
-    ncnn::Mat dummy(1, sizeof(float));
-    dummy[0] = 0.0f;
-    transfer.record_upload(dummy, impl.dummy, impl.opt);
-
-    if (selection_bias)
+    std::mutex& cmd_mutex = impl.context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
     {
-        ncnn::Mat values;
-        if (!prepare_float_upload(*selection_bias, values))
-            return {};
-        const float* data = static_cast<const float*>(values.data);
-        impl.selection_values.assign(data, data + impl.expert_count);
-        for (float value : impl.selection_values)
-        {
-            if (!std::isfinite(value))
-                return {};
-        }
-        transfer.record_upload(values, impl.selection_bias, impl.opt);
-    }
+        ncnn::VkTransfer transfer(impl.context->device());
+        ncnn::Mat dummy(1, sizeof(float));
+        dummy[0] = 0.0f;
+        transfer.record_upload(dummy, impl.dummy, impl.opt);
 
-    if (transfer.submit_and_wait() != 0 || impl.dummy.empty()
-        || (selection_bias && impl.selection_bias.empty()))
+        bool bias_ok = true;
+        if (selection_bias)
+        {
+            ncnn::Mat values;
+            if (!prepare_float_upload(*selection_bias, values))
+            {
+                bias_ok = false;
+            }
+            else
+            {
+                const float* data = static_cast<const float*>(values.data);
+                impl.selection_values.assign(data, data + impl.expert_count);
+                for (float value : impl.selection_values)
+                {
+                    if (!std::isfinite(value))
+                    {
+                        bias_ok = false;
+                        break;
+                    }
+                }
+                if (bias_ok)
+                    transfer.record_upload(values, impl.selection_bias, impl.opt);
+            }
+        }
+
+        if (bias_ok && transfer.submit_and_wait() == 0 && !impl.dummy.empty()
+            && (!selection_bias || !impl.selection_bias.empty()))
+        {
+            ok = true;
+        }
+    }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    if (!ok)
         return {};
 
     return result;

@@ -10,6 +10,8 @@ void test_int4();
 void test_quant_archive();
 void test_native_awq();
 void test_prefill_decode_and_reset();
+void test_layered_prefill_decode_roles();
+void test_non_raii_runtime_model_session_flow();
 void test_linear_operator();
 void test_vulkan_device_tensor_residency();
 void test_dense_mxn_tiles();

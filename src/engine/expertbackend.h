@@ -260,18 +260,11 @@ public:
     [[nodiscard]] virtual ExpertBackendStatistics statistics() const = 0;
 };
 
-class ScopedExpertBackendForeground
-{
-public:
-    explicit ScopedExpertBackendForeground(const std::shared_ptr<ExpertBackend>& _backend) noexcept;
-    ~ScopedExpertBackendForeground();
+// Marks the start of foreground execution on backend when non-null.
+void expert_backend_enter_foreground(const std::shared_ptr<ExpertBackend>& backend) noexcept;
 
-    ScopedExpertBackendForeground(const ScopedExpertBackendForeground&) = delete;
-    ScopedExpertBackendForeground& operator=(const ScopedExpertBackendForeground&) = delete;
-
-private:
-    std::shared_ptr<ExpertBackend> backend;
-};
+// Marks the end of foreground execution on backend when non-null.
+void expert_backend_leave_foreground(const std::shared_ptr<ExpertBackend>& backend) noexcept;
 
 [[nodiscard]] std::shared_ptr<ExpertBackend> create_multi_device(std::vector<std::shared_ptr<ExpertBackend>> backends, std::vector<uint32_t> device_indices, std::vector<uint32_t> residency_group_devices);
 

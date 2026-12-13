@@ -446,7 +446,23 @@ Result<void> MmEngine::load_aud()
 
 Result<AudOut> MmEngine::enc_mel(std::span<const float> mel, uint32_t frames, uint32_t bins)
 {
-    const std::lock_guard<std::mutex> lock(m_mu);
+    m_mu.lock();
+    Result<AudOut> result = Error{ErrorCode::InternalError, "Audio forward failed"};
+    try
+    {
+        result = enc_mel_locked(mel, frames, bins);
+    }
+    catch (...)
+    {
+        m_mu.unlock();
+        throw;
+    }
+    m_mu.unlock();
+    return result;
+}
+
+Result<AudOut> MmEngine::enc_mel_locked(std::span<const float> mel, uint32_t frames, uint32_t bins)
+{
     auto st = load_aud();
     if (!st)
         return st.error();

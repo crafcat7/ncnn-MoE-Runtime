@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <string>
 
+#define NCNN_MOE_MODEL_DEFER_MXFP4_BIT 0
+
 namespace ncnn {
 namespace moe {
 
@@ -15,8 +17,6 @@ struct ModelManifest
     std::string model_type;
     std::string raw_json;
 };
-
-#define NCNN_MOE_MODEL_DEFER_MXFP4_BIT 0
 
 enum ModelPackageFlag : uint32_t
 {

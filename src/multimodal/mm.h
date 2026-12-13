@@ -287,11 +287,18 @@ public:
 
 private:
     [[nodiscard]] Result<AudOut> enc_mel(std::span<const float> mel, uint32_t frames, uint32_t bins);
+    [[nodiscard]] Result<AudOut> enc_mel_locked(std::span<const float> mel, uint32_t frames, uint32_t bins);
     [[nodiscard]] Result<VisOut> enc_patches(std::span<const float> patches,
                                              std::span<const int32_t> pos,
                                              uint32_t t,
                                              uint32_t h,
                                              uint32_t w);
+    [[nodiscard]] Result<VisOut> enc_patches_locked(std::span<const float> patches,
+                                                    std::span<const int32_t> pos,
+                                                    uint32_t t,
+                                                    uint32_t h,
+                                                    uint32_t w);
+    [[nodiscard]] Result<std::vector<uint8_t>> dec_bmp_locked(std::span<const int32_t> codes, uint32_t h, uint32_t w);
     MmCfg m_cfg;
     std::filesystem::path m_root;
     uint64_t m_opt = 0;

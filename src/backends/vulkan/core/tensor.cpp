@@ -134,10 +134,15 @@ bool DeviceTensor_vulkan::materialize(ActivationBuffer& output) const
         return false;
 
     const ncnn::Option opt = make_vk_opt(*ctx);
+    std::mutex& cmd_mutex = ctx->command_mutex();
+    cmd_mutex.lock();
+    try
     {
-        const std::lock_guard<std::mutex> lock(ctx->command_mutex());
         if (slot.command_used && slot.command->reset() != 0)
+        {
+            cmd_mutex.unlock();
             return false;
+        }
         slot.command_used = true;
 
         prepare_read();
@@ -145,12 +150,22 @@ bool DeviceTensor_vulkan::materialize(ActivationBuffer& output) const
                                      *slot.command, ctx->device(), opt, dst_dtype))
         {
             (void)slot.command->reset();
+            cmd_mutex.unlock();
             return false;
         }
 
         if (submit_wait(*slot.command, ctx->device()) != 0)
+        {
+            cmd_mutex.unlock();
             return false;
+        }
     }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
 
     output.reset(d->rows, d->columns, false);
     if (!copy_staging_to_cpu_batch(slot.download, output))

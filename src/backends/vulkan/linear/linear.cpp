@@ -213,10 +213,12 @@ public:
     {
         if (layer)
         {
-            const std::lock_guard<std::mutex> lock(vulkan_context->command_mutex());
+            std::mutex& command_mutex = vulkan_context->command_mutex();
+            command_mutex.lock();
             if (pipeline_created)
                 layer->destroy_pipeline(option);
             delete layer;
+            command_mutex.unlock();
         }
         weight_staging_allocator.reset();
         weight_allocator.reset();
@@ -288,18 +290,23 @@ std::shared_ptr<Linear> Linear::create(const TensorData& matrix, const TensorDat
     impl.weight_allocator.reset(new ncnn::VkWeightAllocator(vkdev));
     impl.weight_staging_allocator.reset(new ncnn::VkWeightStagingAllocator(vkdev));
     {
-        const std::lock_guard<std::mutex> lock(impl.vulkan_context->command_mutex());
+        std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+        command_mutex.lock();
         ncnn::VkTransfer cmd(vkdev);
         ncnn::Option upload_opt = impl.option;
         upload_opt.blob_vkallocator = impl.weight_allocator.get();
         upload_opt.workspace_vkallocator = impl.weight_allocator.get();
         upload_opt.staging_vkallocator = impl.weight_staging_allocator.get();
-        if (impl.layer->upload_model(cmd, upload_opt) != 0 || cmd.submit_and_wait() != 0)
-            return {};
-
-        // InnerProduct_vulkan::upload_model can succeed despite an empty GPU allocation.
-        const auto& inner_product = *static_cast<const ncnn::InnerProduct_vulkan*>(impl.layer);
-        if (inner_product.weight_data_gpu.empty() || (bias && inner_product.bias_data_gpu.empty()))
+        bool upload_ok = impl.layer->upload_model(cmd, upload_opt) == 0 && cmd.submit_and_wait() == 0;
+        if (upload_ok)
+        {
+            // InnerProduct_vulkan::upload_model can succeed despite an empty GPU allocation.
+            const auto& inner_product = *static_cast<const ncnn::InnerProduct_vulkan*>(impl.layer);
+            if (inner_product.weight_data_gpu.empty() || (bias && inner_product.bias_data_gpu.empty()))
+                upload_ok = false;
+        }
+        command_mutex.unlock();
+        if (!upload_ok)
             return {};
     }
 
@@ -405,42 +412,47 @@ bool Linear::forward(const ActivationBuffer& input, ActivationBuffer& output) co
         return false;
 
     output.reset(input.rows(), impl.output_columns, false);
-    const std::lock_guard<std::mutex> lock(impl.vulkan_context->command_mutex());
-    ncnn::VulkanDevice* vkdev = impl.vulkan_context->device();
-    ncnn::VkCompute& cmd = *slot.command;
+    std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        ncnn::VulkanDevice* vkdev = impl.vulkan_context->device();
+        ncnn::VkCompute& cmd = *slot.command;
 
-    if (slot.command_used && cmd.reset() != 0)
-        return false;
-    slot.command_used = true;
+        if (slot.command_used && cmd.reset() != 0)
+            return false;
+        slot.command_used = true;
 
-    ncnn::VkMat bottom_gpu;
-    if (!record_prepared_staging_upload(slot.upload, input.rows(), bottom_gpu, cmd,
-                                        vkdev, impl.option, input.dtype()))
-        return false;
+        ncnn::VkMat bottom_gpu;
+        if (!record_prepared_staging_upload(slot.upload, input.rows(), bottom_gpu, cmd,
+                                            vkdev, impl.option, input.dtype()))
+            return false;
 
-    ncnn::VkMat top_gpu;
-    if (forward(bottom_gpu, top_gpu, cmd, impl.option) != 0)
-        return false;
+        ncnn::VkMat top_gpu;
+        if (forward(bottom_gpu, top_gpu, cmd, impl.option) != 0)
+            return false;
 
-    ncnn::VkMat download_gpu = top_gpu;
-    if (top_gpu.elempack != 1)
-    {
-        ncnn::VkMat unpacked;
-        vkdev->convert_packing(top_gpu, unpacked, 1, cmd, impl.option);
-        download_gpu = unpacked;
-    }
+        ncnn::VkMat download_gpu = top_gpu;
+        if (top_gpu.elempack != 1)
+        {
+            ncnn::VkMat unpacked;
+            vkdev->convert_packing(top_gpu, unpacked, 1, cmd, impl.option);
+            download_gpu = unpacked;
+        }
 
-    if (!record_staging_download(download_gpu, input.rows(), impl.output_columns,
-                                 slot.download, cmd, vkdev, impl.option, output_dtype)
-        || submit_wait(cmd, vkdev) != 0
-        || !copy_staging_to_cpu_batch(slot.download, output))
-        return false;
+        if (!record_staging_download(download_gpu, input.rows(), impl.output_columns,
+                                     slot.download, cmd, vkdev, impl.option, output_dtype)
+            || submit_wait(cmd, vkdev) != 0
+            || !copy_staging_to_cpu_batch(slot.download, output))
+            return false;
 
-    ++state.dispatches;
-    ++state.compute_submissions;
-    ++state.batch_uploads;
-    ++state.batch_downloads;
-    return true;
+        ++state.dispatches;
+        ++state.compute_submissions;
+        ++state.batch_uploads;
+        ++state.batch_downloads;
+        return true;
+    }();
+    command_mutex.unlock();
+    return ok;
 }
 
 int Linear::forward(const ncnn::VkMat& input, ncnn::VkMat& output,
@@ -519,8 +531,10 @@ CommandGraph_vulkan::~CommandGraph_vulkan()
         (void)wait();
     if (d && !d->submitted && d->context && d->transfer_lease)
     {
-        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        std::mutex& command_mutex = d->context->command_mutex();
+        command_mutex.lock();
         (void)d->transfer_lease->slot().command->reset();
+        command_mutex.unlock();
     }
 }
 
@@ -550,10 +564,15 @@ std::unique_ptr<CommandGraph_vulkan> CommandGraph_vulkan::create(const Linear& s
     impl->transfer_lease = std::make_unique<VkTransferLease>(impl->context->acquire_transfer_slot());
 
     VkTransferSlot& slot = impl->transfer_lease->slot();
-    const std::lock_guard<std::mutex> lock(impl->context->command_mutex());
+    std::mutex& command_mutex = impl->context->command_mutex();
+    command_mutex.lock();
     if (slot.command_used && slot.command->reset() != 0)
+    {
+        command_mutex.unlock();
         return {};
+    }
     slot.command_used = true;
+    command_mutex.unlock();
     return std::unique_ptr<CommandGraph_vulkan>(new CommandGraph_vulkan(std::move(impl)));
 }
 
@@ -570,10 +589,13 @@ bool CommandGraph_vulkan::upload(const ActivationBuffer& input, DeviceTensor_vul
 
     ncnn::VkMat device_input;
     {
-        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
-        if (!record_prepared_staging_upload(staging, input.rows(), device_input,
-                                            *d->transfer_lease->slot().command,
-                                            d->context->device(), d->option, input.dtype()))
+        std::mutex& command_mutex = d->context->command_mutex();
+        command_mutex.lock();
+        const bool ok = record_prepared_staging_upload(staging, input.rows(), device_input,
+                                                       *d->transfer_lease->slot().command,
+                                                       d->context->device(), d->option, input.dtype());
+        command_mutex.unlock();
+        if (!ok)
             return false;
     }
 
@@ -600,18 +622,21 @@ bool CommandGraph_vulkan::linear(const Linear& op, const DeviceTensor_vulkan& in
     const std::shared_ptr<CommandGraphState_vulkan>& input_graph = input.graph_state();
     ncnn::VkMat device_output;
     {
-        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        std::mutex& command_mutex = d->context->command_mutex();
+        command_mutex.lock();
         if (input_graph.get() != d->state.get())
             input.prepare_read();
-        if (op.forward(input.raw_value(), device_output, *d->transfer_lease->slot().command, opt) != 0)
-            return false;
-        if (device_output.elempack != 1)
+        const int forward_ret = op.forward(input.raw_value(), device_output, *d->transfer_lease->slot().command, opt);
+        if (forward_ret == 0 && device_output.elempack != 1)
         {
             ncnn::VkMat unpacked;
             d->context->device()->convert_packing(device_output, unpacked, 1,
                                                   *d->transfer_lease->slot().command, opt);
             device_output = unpacked;
         }
+        command_mutex.unlock();
+        if (forward_ret != 0)
+            return false;
     }
     if (device_output.empty())
         return false;
@@ -638,12 +663,15 @@ bool CommandGraph_vulkan::download(const DeviceTensor_vulkan& input, ActivationB
 
     output.reset(input.rows(), input.columns(), false);
     {
-        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        std::mutex& command_mutex = d->context->command_mutex();
+        command_mutex.lock();
         if (input_graph.get() != d->state.get())
             input.prepare_read();
-        if (!record_staging_download(input.raw_value(), input.rows(), input.columns(),
-                                     pending.staging, *d->transfer_lease->slot().command,
-                                     d->context->device(), d->option, output_dtype))
+        const bool ok = record_staging_download(input.raw_value(), input.rows(), input.columns(),
+                                                pending.staging, *d->transfer_lease->slot().command,
+                                                d->context->device(), d->option, output_dtype);
+        command_mutex.unlock();
+        if (!ok)
             return false;
     }
 
@@ -660,11 +688,13 @@ bool CommandGraph_vulkan::submit()
         return false;
 
     ncnn::VkCompute& cmd = *d->transfer_lease->slot().command;
-    const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+    std::mutex& command_mutex = d->context->command_mutex();
+    command_mutex.lock();
     VulkanRuntimeState& state = d->context->runtime_state();
     if (cmd.submit() != 0)
     {
         d->state->failed = true;
+        command_mutex.unlock();
         return false;
     }
 
@@ -674,6 +704,7 @@ bool CommandGraph_vulkan::submit()
     ++state.compute_submissions;
     state.batch_uploads += d->upload_staging.size();
     state.batch_downloads += d->pending_downloads.size();
+    command_mutex.unlock();
     return true;
 }
 
@@ -684,10 +715,12 @@ bool CommandGraph_vulkan::wait()
 
     ncnn::VkCompute& cmd = *d->transfer_lease->slot().command;
     {
-        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        std::mutex& command_mutex = d->context->command_mutex();
+        command_mutex.lock();
         const int wait_result = wait_cmd(cmd, d->context->device());
         // Native CB is now complete (or lost); avoid a second wait on CPU copy errors.
         d->completed = true;
+        command_mutex.unlock();
         if (wait_result != 0)
         {
             d->state->failed = true;

@@ -60,9 +60,19 @@ uint64_t VkKvAllocator::add_reclaimer(ReclaimFn fn)
 {
     if (!fn)
         return 0;
-    const std::lock_guard<std::mutex> guard(lock);
-    const uint64_t id = next_id++;
-    reclaimers.push_back({id, std::move(fn)});
+    lock.lock();
+    uint64_t id = 0;
+    try
+    {
+        id = next_id++;
+        reclaimers.push_back({id, std::move(fn)});
+    }
+    catch (...)
+    {
+        lock.unlock();
+        throw;
+    }
+    lock.unlock();
     return id;
 }
 
@@ -87,10 +97,14 @@ uint64_t VkKvAllocator::reclaim(uint64_t target) noexcept
     std::array<ReclaimFn, 8> local;
     size_t local_n = 0;
     std::vector<ReclaimFn> extra;
+    lock.lock();
+    if (reclaimers.empty())
     {
-        const std::lock_guard<std::mutex> guard(lock);
-        if (reclaimers.empty())
-            return freed;
+        lock.unlock();
+        return freed;
+    }
+    try
+    {
         ++active;
         if (reclaimers.size() <= local.size())
         {
@@ -104,6 +118,15 @@ uint64_t VkKvAllocator::reclaim(uint64_t target) noexcept
                 extra.push_back(entry.fn);
         }
     }
+    catch (...)
+    {
+        --active;
+        if (active == 0)
+            cv.notify_all();
+        lock.unlock();
+        return freed;
+    }
+    lock.unlock();
 
     const ReclaimFn* fns = extra.empty() ? local.data() : extra.data();
     const size_t n = extra.empty() ? local_n : extra.size();
@@ -121,12 +144,11 @@ uint64_t VkKvAllocator::reclaim(uint64_t target) noexcept
         }
     }
 
-    {
-        const std::lock_guard<std::mutex> guard(lock);
-        --active;
-        if (active == 0)
-            cv.notify_all();
-    }
+    lock.lock();
+    --active;
+    if (active == 0)
+        cv.notify_all();
+    lock.unlock();
     return freed;
 }
 

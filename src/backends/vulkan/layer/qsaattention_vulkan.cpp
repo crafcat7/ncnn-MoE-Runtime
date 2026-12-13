@@ -286,47 +286,61 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
         frequencies[index] = inverse;
     }
 
-    const std::lock_guard<std::mutex> lock(impl.context->command_mutex());
-    if (!create_pipeline(impl.context, qsa_norm_rope_shader, static_cast<int>(sizeof(qsa_norm_rope_shader) - 1),
-                         impl.opt, 0, 0, 32, impl.norm_rope_pipeline)
-        || !create_pipeline(impl.context, qsa_cache_write_shader, static_cast<int>(sizeof(qsa_cache_write_shader) - 1),
-                            impl.opt, 0, 0, 32, impl.cache_write_pipeline)
-        || !create_pipeline(impl.context, qsa_pool_shader, static_cast<int>(sizeof(qsa_pool_shader) - 1),
-                            impl.opt, 0, 0, 32, impl.pool_pipeline)
-        || !create_pipeline(impl.context, qsa_scores_shader, static_cast<int>(sizeof(qsa_scores_shader) - 1),
-                            impl.opt, 0, 0, 32, impl.scores_pipeline)
-        || !create_pipeline(impl.context, qsa_select_shader, static_cast<int>(sizeof(qsa_select_shader) - 1),
-                            impl.opt, 0, 0, 32, impl.select_pipeline)
-        || !create_pipeline(impl.context, qsa_attention_shader, static_cast<int>(sizeof(qsa_attention_shader) - 1),
-                            impl.opt, 0, 0, 32, impl.attention_pipeline)
-        || !create_pipeline(impl.context, qsa_attention_merge_shader, static_cast<int>(sizeof(qsa_attention_merge_shader) - 1),
-                            impl.opt, 0, 0, 32, impl.merge_pipeline)
-        || !create_pipeline(impl.context, qsa_copy_shader, static_cast<int>(sizeof(qsa_copy_shader) - 1),
-                            impl.opt, 0, 0, 32, impl.copy_pipeline))
+    std::mutex& cmd_mutex = impl.context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
+    {
+        if (create_pipeline(impl.context, qsa_norm_rope_shader, static_cast<int>(sizeof(qsa_norm_rope_shader) - 1),
+                            impl.opt, 0, 0, 32, impl.norm_rope_pipeline)
+            && create_pipeline(impl.context, qsa_cache_write_shader, static_cast<int>(sizeof(qsa_cache_write_shader) - 1),
+                               impl.opt, 0, 0, 32, impl.cache_write_pipeline)
+            && create_pipeline(impl.context, qsa_pool_shader, static_cast<int>(sizeof(qsa_pool_shader) - 1),
+                               impl.opt, 0, 0, 32, impl.pool_pipeline)
+            && create_pipeline(impl.context, qsa_scores_shader, static_cast<int>(sizeof(qsa_scores_shader) - 1),
+                               impl.opt, 0, 0, 32, impl.scores_pipeline)
+            && create_pipeline(impl.context, qsa_select_shader, static_cast<int>(sizeof(qsa_select_shader) - 1),
+                               impl.opt, 0, 0, 32, impl.select_pipeline)
+            && create_pipeline(impl.context, qsa_attention_shader, static_cast<int>(sizeof(qsa_attention_shader) - 1),
+                               impl.opt, 0, 0, 32, impl.attention_pipeline)
+            && create_pipeline(impl.context, qsa_attention_merge_shader, static_cast<int>(sizeof(qsa_attention_merge_shader) - 1),
+                               impl.opt, 0, 0, 32, impl.merge_pipeline)
+            && create_pipeline(impl.context, qsa_copy_shader, static_cast<int>(sizeof(qsa_copy_shader) - 1),
+                               impl.opt, 0, 0, 32, impl.copy_pipeline))
+        {
+            ncnn::VkWeightStagingAllocator staging(impl.context->device());
+            ncnn::Option upload_opt = impl.opt;
+            upload_opt.blob_vkallocator = impl.context->blob_allocator();
+            upload_opt.workspace_vkallocator = impl.context->blob_allocator();
+            upload_opt.staging_vkallocator = &staging;
+
+            ncnn::VkTransfer command(impl.context->device());
+            std::array<ncnn::VkMat*, 6> destination = {&impl.query_norm, &impl.key_norm,
+                                                       &impl.index_query_norm, &impl.index_key_norm,
+                                                       &impl.frequency, &impl.dummy_i32};
+            for (size_t index = 0; index < upload.size(); ++index)
+                command.record_upload(upload[index], *destination[index], upload_opt);
+            if (command.submit_and_wait() == 0
+                && !std::any_of(destination.begin(), destination.end(), [](const ncnn::VkMat* value) { return value->empty(); }))
+            {
+                for (ncnn::VkMat* value : destination)
+                    rearm_read(*value);
+
+                impl.bindings.reserve(7);
+                impl.readonly.reserve(7);
+                impl.constants.reserve(16);
+                ok = true;
+            }
+        }
+    }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    if (!ok)
         return {};
-
-    ncnn::VkWeightStagingAllocator staging(impl.context->device());
-    ncnn::Option upload_opt = impl.opt;
-    upload_opt.blob_vkallocator = impl.context->blob_allocator();
-    upload_opt.workspace_vkallocator = impl.context->blob_allocator();
-    upload_opt.staging_vkallocator = &staging;
-
-    ncnn::VkTransfer command(impl.context->device());
-    std::array<ncnn::VkMat*, 6> destination = {&impl.query_norm, &impl.key_norm,
-                                               &impl.index_query_norm, &impl.index_key_norm,
-                                               &impl.frequency, &impl.dummy_i32};
-    for (size_t index = 0; index < upload.size(); ++index)
-        command.record_upload(upload[index], *destination[index], upload_opt);
-    if (command.submit_and_wait() != 0
-        || std::any_of(destination.begin(), destination.end(), [](const ncnn::VkMat* value) { return value->empty(); }))
-        return {};
-
-    for (ncnn::VkMat* value : destination)
-        rearm_read(*value);
-
-    impl.bindings.reserve(7);
-    impl.readonly.reserve(7);
-    impl.constants.reserve(16);
     return result;
 }
 

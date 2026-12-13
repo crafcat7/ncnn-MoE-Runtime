@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -36,8 +35,91 @@
 #include <unistd.h>
 #endif
 
+#define NCNN_MOE_CACHE_ENTRY_SPECULATIVE_BIT 0
+#define NCNN_MOE_CACHE_ENTRY_EXACT_MISS_BIT  1
+#define NCNN_MOE_CACHE_ENTRY_DISCARD_BIT     2
+
 namespace ncnn {
 namespace moe {
+
+// Holds a loaded file range payload and whether it came from memory mapping.
+struct ExpertLoadedRange
+{
+    MxFp4ByteBuffer data;
+    bool mapped = false;
+};
+
+#if defined(_WIN32)
+// Identifies one target TensorData destination for pipelined Direct row loading.
+struct ExpertRowTarget
+{
+    const TensorData* source = nullptr;
+    TensorData* destination = nullptr;
+    size_t range = 0;
+};
+
+typedef Result<void> (*ExpertRowConverter)(const TensorData&, TensorData&, size_t, std::span<const uint8_t>);
+
+// Carries per-slot row conversion state for overlapped Windows Direct I/O.
+struct ExpertConversionContext
+{
+    const ExpertRowTarget* targets;
+    ExpertRowConverter convert;
+};
+#endif
+
+// Describes one slice of an interleaved file-backed MXFP4 expert tensor pair.
+struct InterleavedRange
+{
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint32_t destination = 0;
+    uint32_t cluster = 0;
+};
+
+// Describes one merged contiguous read covering adjacent InterleavedRange items.
+struct InterleavedCluster
+{
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    ExpertLoadedRange loaded;
+};
+
+// Describes one slice of a contiguous gate/projection expert tensor pair.
+struct ContiguousPairRange
+{
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint32_t destination = 0;
+};
+
+// Describes one file range belonging to a coalesced multi-expert batch read.
+struct CoalescedRange
+{
+    const std::string* path = nullptr;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    uint32_t entry = 0;
+    uint32_t destination = 0;
+    uint32_t cluster = 0;
+};
+
+// Describes one merged multi-expert read cluster in a coalesced batch.
+struct CoalescedCluster
+{
+    const std::string* path = nullptr;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    ExpertLoadedRange loaded;
+};
+
+// Describes one physical file extent inspected for adjacency coalescing.
+struct ExpertPhysicalRange
+{
+    const std::string* path = nullptr;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
 
 #if defined(_WIN32)
 struct ThreadReadEvent
@@ -72,10 +154,6 @@ static std::array<ThreadReadEvent, 3>& thread_direct_batch_events() noexcept
 }
 
 #endif
-
-#define NCNN_MOE_CACHE_ENTRY_SPECULATIVE_BIT 0
-#define NCNN_MOE_CACHE_ENTRY_EXACT_MISS_BIT  1
-#define NCNN_MOE_CACHE_ENTRY_DISCARD_BIT     2
 
 struct ExpertCache::Entry
 {
@@ -123,11 +201,7 @@ struct ExpertCache::Entry
 
 struct ExpertCache::FileRangeReader
 {
-    struct LoadedRange
-    {
-        MxFp4ByteBuffer data;
-        bool mapped = false;
-    };
+    using LoadedRange = ExpertLoadedRange;
 
     static constexpr uint32_t ReadPolicySampling = 0;
     static constexpr uint32_t ReadPolicyBuffered = 1;
@@ -146,6 +220,27 @@ struct ExpertCache::FileRangeReader
         return -1;
     }
 #endif
+
+    FileRangeReader()
+    {
+#if defined(_WIN32)
+        adaptive_read_policy.init(static_cast<int32_t>(ReadPolicyDirect));
+#else
+        adaptive_read_policy.init(static_cast<int32_t>(ReadPolicyBuffered));
+#endif
+        adaptive_sample_ticket.init(0);
+        adaptive_direct_samples.init(0);
+        adaptive_buffered_samples.init(0);
+        adaptive_direct_bytes.init(0);
+        adaptive_buffered_bytes.init(0);
+        adaptive_direct_nanoseconds.init(0);
+        adaptive_buffered_nanoseconds.init(0);
+        direct_read_ranges.init(0);
+        direct_read_bytes.init(0);
+        direct_read_fallbacks.init(0);
+        buffered_read_ranges.init(0);
+        buffered_read_bytes.init(0);
+    }
 
     ~FileRangeReader()
     {
@@ -188,12 +283,12 @@ struct ExpertCache::FileRangeReader
         }
 #if defined(_WIN32)
         const bool adaptive = io_mode == ExpertIoMode::Auto || io_mode == ExpertIoMode::Mmap;
-        const uint32_t policy = adaptive_read_policy.load(std::memory_order_relaxed);
+        const uint32_t policy = static_cast<uint32_t>(adaptive_read_policy.load());
         const bool sample = adaptive && policy == ReadPolicySampling && size >= 1024 * 1024;
         const bool try_direct = io_mode == ExpertIoMode::Direct
                                 || (adaptive
                                     && (policy == ReadPolicyDirect
-                                        || (sample && adaptive_sample_ticket.fetch_add(1, std::memory_order_relaxed) % 2 == 1)));
+                                        || (sample && adaptive_sample_ticket.fetch_add(1) % 2 == 1)));
         if (try_direct)
         {
             const auto started = sample ? std::chrono::steady_clock::now()
@@ -201,8 +296,8 @@ struct ExpertCache::FileRangeReader
             auto direct = read_direct(path, offset, size, scratch, scratch_limit);
             if (direct)
             {
-                direct_read_ranges.fetch_add(1, std::memory_order_relaxed);
-                direct_read_bytes.fetch_add(size, std::memory_order_relaxed);
+                direct_read_ranges.fetch_add(1);
+                direct_read_bytes.fetch_add(size);
                 if (sample)
                 {
                     const uint64_t elapsed = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
@@ -212,10 +307,10 @@ struct ExpertCache::FileRangeReader
                 loaded.data = std::move(direct).value();
                 return loaded;
             }
-            direct_read_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            direct_read_fallbacks.fetch_add(1);
             if (adaptive)
             {
-                adaptive_read_policy.store(ReadPolicyBuffered, std::memory_order_relaxed);
+                adaptive_read_policy.store(static_cast<int32_t>(ReadPolicyBuffered));
             }
         }
 #endif
@@ -252,40 +347,40 @@ struct ExpertCache::FileRangeReader
     {
         if (use_direct)
         {
-            adaptive_direct_bytes.fetch_add(size, std::memory_order_relaxed);
-            adaptive_direct_nanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
-            adaptive_direct_samples.fetch_add(1, std::memory_order_relaxed);
+            adaptive_direct_bytes.fetch_add(size);
+            adaptive_direct_nanoseconds.fetch_add(nanoseconds);
+            adaptive_direct_samples.fetch_add(1);
         }
         else
         {
-            adaptive_buffered_bytes.fetch_add(size, std::memory_order_relaxed);
-            adaptive_buffered_nanoseconds.fetch_add(nanoseconds, std::memory_order_relaxed);
-            adaptive_buffered_samples.fetch_add(1, std::memory_order_relaxed);
+            adaptive_buffered_bytes.fetch_add(size);
+            adaptive_buffered_nanoseconds.fetch_add(nanoseconds);
+            adaptive_buffered_samples.fetch_add(1);
         }
-        if (adaptive_direct_samples.load(std::memory_order_relaxed) < 16 || adaptive_buffered_samples.load(std::memory_order_relaxed) < 16)
+        if (adaptive_direct_samples.load() < 16 || adaptive_buffered_samples.load() < 16)
         {
             return;
         }
 
-        const long double direct_rate = static_cast<long double>(adaptive_direct_bytes.load(std::memory_order_relaxed))
-                                        / static_cast<long double>(adaptive_direct_nanoseconds.load(std::memory_order_relaxed));
-        const long double buffered_rate = static_cast<long double>(adaptive_buffered_bytes.load(std::memory_order_relaxed))
-                                          / static_cast<long double>(adaptive_buffered_nanoseconds.load(std::memory_order_relaxed));
-        adaptive_read_policy.store(direct_rate > buffered_rate * 1.05L ? ReadPolicyDirect : ReadPolicyBuffered, std::memory_order_relaxed);
+        const long double direct_rate = static_cast<long double>(adaptive_direct_bytes.load())
+                                        / static_cast<long double>(adaptive_direct_nanoseconds.load());
+        const long double buffered_rate = static_cast<long double>(adaptive_buffered_bytes.load())
+                                          / static_cast<long double>(adaptive_buffered_nanoseconds.load());
+        adaptive_read_policy.store(static_cast<int32_t>(direct_rate > buffered_rate * 1.05L ? ReadPolicyDirect : ReadPolicyBuffered));
     }
 
     [[nodiscard]] uint32_t selected_read_policy() const noexcept
     {
-        return adaptive_read_policy.load(std::memory_order_relaxed);
+        return static_cast<uint32_t>(adaptive_read_policy.load());
     }
 
     void populate_statistics(ExpertCacheStatistics& result) const noexcept
     {
-        result.direct_read_ranges = direct_read_ranges.load(std::memory_order_relaxed);
-        result.direct_read_bytes = direct_read_bytes.load(std::memory_order_relaxed);
-        result.direct_read_fallbacks = direct_read_fallbacks.load(std::memory_order_relaxed);
-        result.buffered_read_ranges = buffered_read_ranges.load(std::memory_order_relaxed);
-        result.buffered_read_bytes = buffered_read_bytes.load(std::memory_order_relaxed);
+        result.direct_read_ranges = direct_read_ranges.load();
+        result.direct_read_bytes = direct_read_bytes.load();
+        result.direct_read_fallbacks = direct_read_fallbacks.load();
+        result.buffered_read_ranges = buffered_read_ranges.load();
+        result.buffered_read_bytes = buffered_read_bytes.load();
         result.adaptive_read_policy = selected_read_policy();
     }
 
@@ -430,38 +525,150 @@ struct ExpertCache::FileRangeReader
 
     void completed_direct_slot(const DirectSlot& slot) noexcept
     {
-        direct_read_ranges.fetch_add(1, std::memory_order_relaxed);
-        direct_read_bytes.fetch_add(slot.range->size, std::memory_order_relaxed);
+        direct_read_ranges.fetch_add(1);
+        direct_read_bytes.fetch_add(slot.range->size);
     }
 
-    // Owns every submitted OVERLAPPED until completion, including exceptions
-    // from a converter or a Buffered retry. Never cancel another worker's I/O.
-    struct DirectBatchDrain
+    // Cancels and drains all submitted OVERLAPPED reads before slot storage ends.
+    void drain_direct_slots(DirectSlot* slots, size_t count) noexcept
     {
-        FileRangeReader& reader;
-        std::span<DirectSlot> slots;
-
-        ~DirectBatchDrain() noexcept
+        for (size_t index = 0; index < count; ++index)
         {
-            for (DirectSlot& slot : slots)
-                if (slot.active)
-                    CancelIoEx(slot.handle, &slot.operation);
-            for (DirectSlot& slot : slots)
-            {
-                if (!slot.active)
-                    continue;
-                DWORD bytes = 0;
-                const BOOL completed = GetOverlappedResult(slot.handle, &slot.operation, &bytes, TRUE);
-                slot.active = false;
-                if (completed && static_cast<uint64_t>(bytes) >= slot.plan.logical_size)
-                    reader.completed_direct_slot(slot);
-                // An intentional cancellation is not a failed Direct-policy
-                // probe and must not force Auto to Buffered or request retry.
-            }
+            if (slots[index].active)
+                CancelIoEx(slots[index].handle, &slots[index].operation);
         }
-    };
+        for (size_t index = 0; index < count; ++index)
+        {
+            DirectSlot& slot = slots[index];
+            if (!slot.active)
+                continue;
+            DWORD bytes = 0;
+            const BOOL completed = GetOverlappedResult(slot.handle, &slot.operation, &bytes, TRUE);
+            slot.active = false;
+            if (completed && static_cast<uint64_t>(bytes) >= slot.plan.logical_size)
+                completed_direct_slot(slot);
+            // An intentional cancellation is not a failed Direct-policy
+            // probe and must not force Auto to Buffered or request retry.
+        }
+    }
 
     using DirectConverter = Result<void> (*)(const void*, size_t, std::span<const uint8_t>);
+
+    Result<void> load_direct_batch_impl(std::span<const DirectRange> ranges,
+                                        size_t cursor,
+                                        size_t count,
+                                        const std::array<DirectPlan, 3>& plans,
+                                        MxFp4ByteBuffer& arena,
+                                        std::array<ThreadReadEvent, 3>& events,
+                                        ExpertIoMode io_mode,
+                                        const void* conversion_context,
+                                        DirectConverter convert,
+                                        std::array<DirectSlot, 3>& slots)
+    {
+        const auto fail_direct = [&](DirectSlot& slot) {
+            slot.fallback = true;
+            direct_read_fallbacks.fetch_add(1);
+            if (io_mode == ExpertIoMode::Auto)
+                adaptive_read_policy.store(static_cast<int32_t>(ReadPolicyBuffered));
+        };
+        uint64_t arena_offset = 0;
+        for (size_t index = 0; index < count; ++index)
+        {
+            DirectSlot& slot = slots[index];
+            slot.range = &ranges[cursor + index];
+            slot.plan = plans[index];
+            slot.base = arena.data() + static_cast<size_t>(arena_offset);
+            arena_offset += slot.plan.request_size;
+            // A failure in an earlier submission only changes work which
+            // has not yet been submitted; already active slots complete.
+            if (io_mode == ExpertIoMode::Auto && selected_read_policy() != ReadPolicyDirect)
+            {
+                slot.fallback = true;
+                continue;
+            }
+            auto handle = direct_handle_for(*slot.range->path);
+            slot.operation.Offset = static_cast<DWORD>(slot.plan.aligned_offset);
+            slot.operation.OffsetHigh = static_cast<DWORD>(slot.plan.aligned_offset >> 32);
+            slot.operation.hEvent = events[index].handle;
+            if (!handle || !slot.operation.hEvent || !ResetEvent(slot.operation.hEvent))
+            {
+                fail_direct(slot);
+                continue;
+            }
+            slot.handle = handle.value();
+            const BOOL started = ReadFile(slot.handle, slot.base, static_cast<DWORD>(slot.plan.request_size), nullptr, &slot.operation);
+            const DWORD error = started ? ERROR_SUCCESS : GetLastError();
+            if (!started && error != ERROR_IO_PENDING)
+            {
+                fail_direct(slot);
+                continue;
+            }
+            slot.active = true;
+        }
+
+        size_t remaining = count;
+        while (remaining != 0)
+        {
+            size_t selected = count;
+            std::array<HANDLE, 3> waiting{};
+            std::array<size_t, 3> waiting_slots{};
+            DWORD waiting_count = 0;
+            for (size_t index = 0; index < count; ++index)
+            {
+                if (slots[index].processed)
+                    continue;
+                if (slots[index].fallback)
+                {
+                    selected = index;
+                    break;
+                }
+                waiting[waiting_count] = slots[index].operation.hEvent;
+                waiting_slots[waiting_count++] = index;
+            }
+            if (selected == count)
+            {
+                const DWORD completed = WaitForMultipleObjects(waiting_count, waiting.data(), FALSE, INFINITE);
+                if (completed - WAIT_OBJECT_0 >= waiting_count)
+                    return Error{ErrorCode::IoError, "cannot wait for pipelined Direct Expert reads"};
+                selected = waiting_slots[completed - WAIT_OBJECT_0];
+            }
+            DirectSlot& slot = slots[selected];
+            bool direct_complete = false;
+            if (slot.active)
+            {
+                DWORD bytes = 0;
+                const BOOL completed = GetOverlappedResult(slot.handle, &slot.operation, &bytes, FALSE);
+                if (!completed && GetLastError() == ERROR_IO_INCOMPLETE)
+                    continue;
+                slot.active = false;
+                if (completed && static_cast<uint64_t>(bytes) >= slot.plan.logical_size)
+                {
+                    completed_direct_slot(slot);
+                    direct_complete = true;
+                }
+                else
+                {
+                    fail_direct(slot);
+                }
+            }
+            if (slot.fallback)
+            {
+                // This slot is disjoint from every still-pending Direct
+                // destination. Never retry through the arena base owner.
+                auto read_status = read(*slot.range->path, slot.range->offset,
+                                        std::span<uint8_t>(slot.base, static_cast<size_t>(slot.range->size)));
+                if (!read_status)
+                    return read_status.error();
+            }
+            const uint8_t* payload = slot.base + (direct_complete ? static_cast<size_t>(slot.plan.prefix) : 0);
+            auto converted = convert(conversion_context, cursor + selected, std::span<const uint8_t>(payload, static_cast<size_t>(slot.range->size)));
+            if (!converted)
+                return converted.error();
+            slot.processed = true;
+            --remaining;
+        }
+        return {};
+    }
 
     Result<void> load_direct_ranges(std::span<const DirectRange> ranges, ExpertIoMode io_mode,
                                     MxFp4ByteBuffer& scratch, uint64_t scratch_limit,
@@ -522,109 +729,19 @@ struct ExpertCache::FileRangeReader
                 continue;
             }
             std::array<DirectSlot, 3> slots{};
-            DirectBatchDrain drain{*this, {slots.data(), count}};
-            const auto fail_direct = [&](DirectSlot& slot) {
-                slot.fallback = true;
-                direct_read_fallbacks.fetch_add(1, std::memory_order_relaxed);
-                if (io_mode == ExpertIoMode::Auto)
-                    adaptive_read_policy.store(ReadPolicyBuffered, std::memory_order_relaxed);
-            };
-            uint64_t arena_offset = 0;
-            for (size_t index = 0; index < count; ++index)
+            Result<void> batch_status;
+            try
             {
-                DirectSlot& slot = slots[index];
-                slot.range = &ranges[cursor + index];
-                slot.plan = plans[index];
-                slot.base = arena.value().data() + static_cast<size_t>(arena_offset);
-                arena_offset += slot.plan.request_size;
-                // A failure in an earlier submission only changes work which
-                // has not yet been submitted; already active slots complete.
-                if (io_mode == ExpertIoMode::Auto && selected_read_policy() != ReadPolicyDirect)
-                {
-                    slot.fallback = true;
-                    continue;
-                }
-                auto handle = direct_handle_for(*slot.range->path);
-                slot.operation.Offset = static_cast<DWORD>(slot.plan.aligned_offset);
-                slot.operation.OffsetHigh = static_cast<DWORD>(slot.plan.aligned_offset >> 32);
-                slot.operation.hEvent = events[index].handle;
-                if (!handle || !slot.operation.hEvent || !ResetEvent(slot.operation.hEvent))
-                {
-                    fail_direct(slot);
-                    continue;
-                }
-                slot.handle = handle.value();
-                const BOOL started = ReadFile(slot.handle, slot.base, static_cast<DWORD>(slot.plan.request_size), nullptr, &slot.operation);
-                const DWORD error = started ? ERROR_SUCCESS : GetLastError();
-                if (!started && error != ERROR_IO_PENDING)
-                {
-                    fail_direct(slot);
-                    continue;
-                }
-                slot.active = true;
+                batch_status = load_direct_batch_impl(ranges, cursor, count, plans, arena.value(), events, io_mode, conversion_context, convert, slots);
             }
-
-            size_t remaining = count;
-            while (remaining != 0)
+            catch (...)
             {
-                size_t selected = count;
-                std::array<HANDLE, 3> waiting{};
-                std::array<size_t, 3> waiting_slots{};
-                DWORD waiting_count = 0;
-                for (size_t index = 0; index < count; ++index)
-                {
-                    if (slots[index].processed)
-                        continue;
-                    if (slots[index].fallback)
-                    {
-                        selected = index;
-                        break;
-                    }
-                    waiting[waiting_count] = slots[index].operation.hEvent;
-                    waiting_slots[waiting_count++] = index;
-                }
-                if (selected == count)
-                {
-                    const DWORD completed = WaitForMultipleObjects(waiting_count, waiting.data(), FALSE, INFINITE);
-                    if (completed - WAIT_OBJECT_0 >= waiting_count)
-                        return Error{ErrorCode::IoError, "cannot wait for pipelined Direct Expert reads"};
-                    selected = waiting_slots[completed - WAIT_OBJECT_0];
-                }
-                DirectSlot& slot = slots[selected];
-                bool direct_complete = false;
-                if (slot.active)
-                {
-                    DWORD bytes = 0;
-                    const BOOL completed = GetOverlappedResult(slot.handle, &slot.operation, &bytes, FALSE);
-                    if (!completed && GetLastError() == ERROR_IO_INCOMPLETE)
-                        continue;
-                    slot.active = false;
-                    if (completed && static_cast<uint64_t>(bytes) >= slot.plan.logical_size)
-                    {
-                        completed_direct_slot(slot);
-                        direct_complete = true;
-                    }
-                    else
-                    {
-                        fail_direct(slot);
-                    }
-                }
-                if (slot.fallback)
-                {
-                    // This slot is disjoint from every still-pending Direct
-                    // destination. Never retry through the arena base owner.
-                    auto read_status = read(*slot.range->path, slot.range->offset,
-                                            std::span<uint8_t>(slot.base, static_cast<size_t>(slot.range->size)));
-                    if (!read_status)
-                        return read_status.error();
-                }
-                const uint8_t* payload = slot.base + (direct_complete ? static_cast<size_t>(slot.plan.prefix) : 0);
-                auto converted = convert(conversion_context, cursor + selected, std::span<const uint8_t>(payload, static_cast<size_t>(slot.range->size)));
-                if (!converted)
-                    return converted.error();
-                slot.processed = true;
-                --remaining;
+                drain_direct_slots(slots.data(), count);
+                throw;
             }
+            drain_direct_slots(slots.data(), count);
+            if (!batch_status)
+                return batch_status.error();
             cursor += count;
         }
         return {};
@@ -713,8 +830,8 @@ struct ExpertCache::FileRangeReader
             posix_fadvise(handle, static_cast<off_t>(offset), static_cast<off_t>(destination.size()), POSIX_FADV_DONTNEED);
         }
 #endif
-        buffered_read_ranges.fetch_add(1, std::memory_order_relaxed);
-        buffered_read_bytes.fetch_add(destination.size(), std::memory_order_relaxed);
+        buffered_read_ranges.fetch_add(1);
+        buffered_read_bytes.fetch_add(destination.size());
         return {};
     }
 
@@ -814,8 +931,8 @@ struct ExpertCache::FileRangeReader
 #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
         posix_fadvise(handle, static_cast<off_t>(offset), static_cast<off_t>(size), POSIX_FADV_DONTNEED);
 #endif
-        buffered_read_ranges.fetch_add(1, std::memory_order_relaxed);
-        buffered_read_bytes.fetch_add(size, std::memory_order_relaxed);
+        buffered_read_ranges.fetch_add(1);
+        buffered_read_bytes.fetch_add(size);
         return {};
     }
 #endif
@@ -907,23 +1024,19 @@ private:
 #if defined(_WIN32)
     std::unordered_map<std::string, Handle> direct_handles;
 #endif
-#if defined(_WIN32)
-    std::atomic<uint32_t> adaptive_read_policy{ReadPolicyDirect};
-#else
-    std::atomic<uint32_t> adaptive_read_policy{ReadPolicyBuffered};
-#endif
-    std::atomic<uint64_t> adaptive_sample_ticket{0};
-    std::atomic<uint64_t> adaptive_direct_samples{0};
-    std::atomic<uint64_t> adaptive_buffered_samples{0};
-    std::atomic<uint64_t> adaptive_direct_bytes{0};
-    std::atomic<uint64_t> adaptive_buffered_bytes{0};
-    std::atomic<uint64_t> adaptive_direct_nanoseconds{0};
-    std::atomic<uint64_t> adaptive_buffered_nanoseconds{0};
-    std::atomic<uint64_t> direct_read_ranges{0};
-    std::atomic<uint64_t> direct_read_bytes{0};
-    std::atomic<uint64_t> direct_read_fallbacks{0};
-    std::atomic<uint64_t> buffered_read_ranges{0};
-    std::atomic<uint64_t> buffered_read_bytes{0};
+    AtomicInt32 adaptive_read_policy;
+    AtomicUint64 adaptive_sample_ticket;
+    AtomicUint64 adaptive_direct_samples;
+    AtomicUint64 adaptive_buffered_samples;
+    AtomicUint64 adaptive_direct_bytes;
+    AtomicUint64 adaptive_buffered_bytes;
+    AtomicUint64 adaptive_direct_nanoseconds;
+    AtomicUint64 adaptive_buffered_nanoseconds;
+    AtomicUint64 direct_read_ranges;
+    AtomicUint64 direct_read_bytes;
+    AtomicUint64 direct_read_fallbacks;
+    AtomicUint64 buffered_read_ranges;
+    AtomicUint64 buffered_read_bytes;
 };
 
 ExpertCache::ExpertCache(uint64_t _cache_size,
@@ -941,6 +1054,7 @@ ExpertCache::ExpertCache(uint64_t _cache_size,
       flags(_flags),
       reserve_cpu_packed_weights(_reserve_cpu_packed_weights)
 {
+    dropped_speculative_admissions.init(0);
     if (num_io_threads == 0)
     {
         const uint32_t hardware = std::max(1u, std::thread::hardware_concurrency());
@@ -974,24 +1088,32 @@ void ExpertCache::set_residency_coordinator(std::shared_ptr<ExpertResidencyCoord
     // host lock; the coordinator itself never calls back into either cache.
     if (victim_cache)
         victim_cache->set_residency_coordinator(coordinator);
-    const std::lock_guard<std::mutex> lock(mutex);
-    residency_coordinator = std::move(coordinator);
-    for (const auto& item : entries)
+    mutex.lock();
+    try
     {
-        Entry& entry = *item.second;
-        entry.host_residency.reset();
-        if (residency_coordinator && entry.state == Entry::State::Ready)
-            entry.host_residency = residency_coordinator->register_host(entry.key);
+        residency_coordinator = std::move(coordinator);
+        for (const auto& item : entries)
+        {
+            Entry& entry = *item.second;
+            entry.host_residency.reset();
+            if (residency_coordinator && entry.state == Entry::State::Ready)
+                entry.host_residency = residency_coordinator->register_host(entry.key);
+        }
     }
+    catch (...)
+    {
+        mutex.unlock();
+        throw;
+    }
+    mutex.unlock();
 }
 
 void ExpertCache::stop_workers()
 {
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        stopping = true;
-        low_priority.clear();
-    }
+    mutex.lock();
+    stopping = true;
+    low_priority.clear();
+    mutex.unlock();
     work_available.notify_all();
     for (std::thread& worker : workers)
     {
@@ -1002,42 +1124,51 @@ void ExpertCache::stop_workers()
 
 void ExpertCache::resolve_predictions(uint32_t residency_group, std::span<const std::string_view> demanded_keys)
 {
-    std::lock_guard<std::mutex> lock(mutex);
-    for (auto iterator = entries.begin(); iterator != entries.end();)
+    mutex.lock();
+    try
     {
-        const std::shared_ptr<Entry>& entry = iterator->second;
-        if (!entry || entry->residency_group != residency_group || !has_flag(entry->flags, Entry::Speculative))
+        for (auto iterator = entries.begin(); iterator != entries.end();)
         {
-            ++iterator;
-            continue;
+            const std::shared_ptr<Entry>& entry = iterator->second;
+            if (!entry || entry->residency_group != residency_group || !has_flag(entry->flags, Entry::Speculative))
+            {
+                ++iterator;
+                continue;
+            }
+            const bool demanded = std::find(demanded_keys.begin(), demanded_keys.end(), std::string_view(entry->key)) != demanded_keys.end();
+            if (demanded)
+            {
+                ++iterator;
+                continue;
+            }
+            if (entry->state == Entry::State::Loading)
+            {
+                entry->flags |= Entry::DiscardWhenReady;
+                ++iterator;
+                continue;
+            }
+            if (entry->state == Entry::State::Queued)
+            {
+                entry->state = Entry::State::Failed;
+                entry->error = Error{ErrorCode::InternalError, "speculative Expert read was cancelled"};
+                ++cancelled_speculative_reads;
+            }
+            else if (entry->state == Entry::State::Ready)
+            {
+                ++unused_speculative_reads;
+            }
+            remove_resident_locked(*entry, false);
+            iterator = entries.erase(iterator);
         }
-        const bool demanded = std::find(demanded_keys.begin(), demanded_keys.end(), std::string_view(entry->key)) != demanded_keys.end();
-        if (demanded)
-        {
-            ++iterator;
-            continue;
-        }
-        if (entry->state == Entry::State::Loading)
-        {
-            entry->flags |= Entry::DiscardWhenReady;
-            ++iterator;
-            continue;
-        }
-        if (entry->state == Entry::State::Queued)
-        {
-            entry->state = Entry::State::Failed;
-            entry->error = Error{ErrorCode::InternalError, "speculative Expert read was cancelled"};
-            ++cancelled_speculative_reads;
-        }
-        else if (entry->state == Entry::State::Ready)
-        {
-            ++unused_speculative_reads;
-        }
-        remove_resident_locked(*entry, false);
-        iterator = entries.erase(iterator);
+        if (high_priority.empty() && active_jobs == 0)
+            idle.notify_all();
     }
-    if (high_priority.empty() && active_jobs == 0)
-        idle.notify_all();
+    catch (...)
+    {
+        mutex.unlock();
+        throw;
+    }
+    mutex.unlock();
 }
 
 void ExpertCache::wait_for_background_work()
@@ -1492,14 +1623,8 @@ Result<ExpertVictimPair> ExpertCache::load_gguf_pair(const TensorData& gate_up, 
     if (io_mode == ExpertIoMode::Direct
         || (io_mode == ExpertIoMode::Auto && reader->selected_read_policy() == FileRangeReader::ReadPolicyDirect))
     {
-        struct RowTarget
-        {
-            const TensorData* source = nullptr;
-            TensorData* destination = nullptr;
-            size_t range = 0;
-        };
         std::array<FileRangeReader::DirectRange, 4> ranges{};
-        std::array<RowTarget, 4> targets{};
+        std::array<ExpertRowTarget, 4> targets{};
         size_t count = 0;
         const auto append = [&](const TensorData& source, TensorData& destination) {
             const auto& file = *source.mxfp4_file_storage;
@@ -1513,18 +1638,12 @@ Result<ExpertVictimPair> ExpertCache::load_gguf_pair(const TensorData& gate_up, 
         };
         append(gate_up, *pair.gate_up);
         append(down, *pair.down);
-        using RowConverter = Result<void> (*)(const TensorData&, TensorData&, size_t, std::span<const uint8_t>);
-        struct ConversionContext
-        {
-            const RowTarget* targets;
-            RowConverter convert;
-        };
-        const ConversionContext conversion{targets.data(), convert_rows};
+        const ExpertConversionContext conversion{targets.data(), convert_rows};
         auto read = reader->load_direct_ranges({ranges.data(), count}, io_mode, scratch, scratch_limit,
                                                &conversion,
                                                [](const void* context, size_t index, std::span<const uint8_t> raw) {
-                                                   const auto& conversion = *static_cast<const ConversionContext*>(context);
-                                                   const RowTarget& target = conversion.targets[index];
+                                                   const auto& conversion = *static_cast<const ExpertConversionContext*>(context);
+                                                   const ExpertRowTarget& target = conversion.targets[index];
                                                    return conversion.convert(*target.source, *target.destination, target.range, raw);
                                                });
         if (!read)
@@ -1809,14 +1928,7 @@ Result<ExpertVictimPair> ExpertCache::load_interleaved_pair(const TensorData& ga
     if (!one_file)
         return load_independent_pair(gate_up, down, mapped_range_count, mapped_size);
 
-    struct Range
-    {
-        uint64_t offset = 0;
-        uint64_t size = 0;
-        uint32_t destination = 0;
-        uint32_t cluster = 0;
-    };
-    std::array<Range, 6> ranges{{
+    std::array<InterleavedRange, 6> ranges{{
         {gate.blocks_offset, gate.blocks_size, 0, 0},
         {gate.scales_offset, gate.scales_size, 1, 0},
         {gate.secondary_blocks_offset, gate.secondary_blocks_size, 2, 0},
@@ -1824,19 +1936,13 @@ Result<ExpertVictimPair> ExpertCache::load_interleaved_pair(const TensorData& ga
         {projection.blocks_offset, projection.blocks_size, 4, 0},
         {projection.scales_offset, projection.scales_size, 5, 0},
     }};
-    std::sort(ranges.begin(), ranges.end(), [](const Range& first, const Range& second) {
+    std::sort(ranges.begin(), ranges.end(), [](const InterleavedRange& first, const InterleavedRange& second) {
         return first.offset < second.offset;
     });
 
-    struct Cluster
-    {
-        uint64_t offset = 0;
-        uint64_t size = 0;
-        FileRangeReader::LoadedRange loaded;
-    };
-    std::array<Cluster, 6> clusters;
+    std::array<InterleavedCluster, 6> clusters;
     size_t cluster_count = 0;
-    for (Range& range : ranges)
+    for (InterleavedRange& range : ranges)
     {
         if (range.size == 0
             || range.size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())
@@ -1875,7 +1981,7 @@ Result<ExpertVictimPair> ExpertCache::load_interleaved_pair(const TensorData& ga
 
     for (size_t cluster_index = 0; cluster_index < cluster_count; ++cluster_index)
     {
-        Cluster& cluster = clusters[cluster_index];
+        InterleavedCluster& cluster = clusters[cluster_index];
         auto loaded = reader->load(gate.blocks_path, cluster.offset, cluster.size, io_mode);
         if (!loaded)
             return loaded.error();
@@ -1888,9 +1994,9 @@ Result<ExpertVictimPair> ExpertCache::load_interleaved_pair(const TensorData& ga
     }
 
     std::array<MxFp4ByteBuffer, 6> sources;
-    for (const Range& range : ranges)
+    for (const InterleavedRange& range : ranges)
     {
-        const Cluster& cluster = clusters[range.cluster];
+        const InterleavedCluster& cluster = clusters[range.cluster];
         const std::shared_ptr<uint8_t> owner = cluster.loaded.data.storage;
         std::shared_ptr<uint8_t> view(owner, owner.get() + static_cast<size_t>(range.offset - cluster.offset));
         sources[range.destination] = MxFp4ByteBuffer(std::move(view), static_cast<size_t>(range.size));
@@ -1968,13 +2074,7 @@ Result<ExpertVictimPair> ExpertCache::load_pair(const TensorData& gate_up, const
         return load_independent_pair(gate_up, down, mapped_range_count, mapped_size);
     if (gate.interleave_rows)
         return load_interleaved_pair(gate_up, down, mapped_range_count, mapped_size);
-    struct Range
-    {
-        uint64_t offset = 0;
-        uint64_t size = 0;
-        uint32_t destination = 0;
-    };
-    std::array<Range, 4> ranges{{
+    std::array<ContiguousPairRange, 4> ranges{{
         {gate.blocks_offset, gate.blocks_size, 0},
         {gate.scales_offset, gate.scales_size, 1},
         {projection.blocks_offset, projection.blocks_size, 2},
@@ -1985,12 +2085,12 @@ Result<ExpertVictimPair> ExpertCache::load_pair(const TensorData& gate_up, const
                       && gate.blocks_path == projection.scales_path;
     if (contiguous)
     {
-        std::sort(ranges.begin(), ranges.end(), [](const Range& first, const Range& second) {
+        std::sort(ranges.begin(), ranges.end(), [](const ContiguousPairRange& first, const ContiguousPairRange& second) {
             return first.offset < second.offset;
         });
         for (size_t index = 0; index < ranges.size(); ++index)
         {
-            const Range& range = ranges[index];
+            const ContiguousPairRange& range = ranges[index];
             if (range.size == 0 || range.offset > std::numeric_limits<uint64_t>::max() - range.size)
             {
                 contiguous = false;
@@ -1998,7 +2098,7 @@ Result<ExpertVictimPair> ExpertCache::load_pair(const TensorData& gate_up, const
             }
             if (index != 0)
             {
-                const Range& previous = ranges[index - 1];
+                const ContiguousPairRange& previous = ranges[index - 1];
                 if (previous.offset + previous.size != range.offset)
                 {
                     contiguous = false;
@@ -2012,7 +2112,7 @@ Result<ExpertVictimPair> ExpertCache::load_pair(const TensorData& gate_up, const
         return load_independent_pair(gate_up, down, mapped_range_count, mapped_size);
 
     const uint64_t first_offset = ranges.front().offset;
-    const Range& last = ranges.back();
+    const ContiguousPairRange& last = ranges.back();
     const uint64_t span_size = last.offset + last.size - first_offset;
     auto combined = reader->load(gate.blocks_path, first_offset, span_size, io_mode);
     if (!combined)
@@ -2030,7 +2130,7 @@ Result<ExpertVictimPair> ExpertCache::load_pair(const TensorData& gate_up, const
     loaded_down->dtype = DType::MxFp4;
     loaded_down->shape = down.shape;
     const std::shared_ptr<uint8_t> owner = combined.value().data.storage;
-    for (const Range& range : ranges)
+    for (const ContiguousPairRange& range : ranges)
     {
         std::shared_ptr<uint8_t> view(owner, owner.get() + static_cast<size_t>(range.offset - first_offset));
         MxFp4ByteBuffer data(std::move(view), static_cast<size_t>(range.size));
@@ -2060,22 +2160,6 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(std::spa
                                                                         bool& coalesced)
 {
     static constexpr uint64_t maximum_cluster_size = UINT64_C(64) * 1024 * 1024;
-    struct Range
-    {
-        const std::string* path = nullptr;
-        uint64_t offset = 0;
-        uint64_t size = 0;
-        uint32_t entry = 0;
-        uint32_t destination = 0;
-        uint32_t cluster = 0;
-    };
-    struct Cluster
-    {
-        const std::string* path = nullptr;
-        uint64_t offset = 0;
-        uint64_t size = 0;
-        FileRangeReader::LoadedRange loaded;
-    };
 
     coalesced = false;
     saved_range_count = 0;
@@ -2094,7 +2178,7 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(std::spa
         }
     }
 
-    std::vector<Range> ranges;
+    std::vector<CoalescedRange> ranges;
     ranges.reserve(batch.size() * 6);
 #if !defined(_WIN32) && (!defined(__APPLE__) || __MAC_OS_X_VERSION_MIN_REQUIRED >= 110000)
     bool scatter_to_resident = true;
@@ -2129,7 +2213,7 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(std::spa
         if (!gguf_down)
             ranges.push_back({&down.scales_path, down.scales_offset, down.scales_size, static_cast<uint32_t>(entry_index), 5, 0});
     }
-    for (const Range& range : ranges)
+    for (const CoalescedRange& range : ranges)
     {
         if (!range.path
             || range.path->empty()
@@ -2145,22 +2229,22 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(std::spa
     size_t range_cursor = 0;
     for (uint32_t entry_index = 0; entry_index < batch.size(); ++entry_index)
     {
-        std::array<const Range*, 6> entry_ranges{};
+        std::array<const CoalescedRange*, 6> entry_ranges{};
         size_t entry_range_count = 0;
         while (range_cursor < ranges.size() && ranges[range_cursor].entry == entry_index)
         {
             entry_ranges[entry_range_count++] = &ranges[range_cursor++];
         }
-        std::sort(entry_ranges.begin(), entry_ranges.begin() + entry_range_count, [](const Range* first, const Range* second) {
+        std::sort(entry_ranges.begin(), entry_ranges.begin() + entry_range_count, [](const CoalescedRange* first, const CoalescedRange* second) {
             if (*first->path != *second->path)
                 return *first->path < *second->path;
             return first->offset < second->offset;
         });
-        const Range* previous = nullptr;
+        const CoalescedRange* previous = nullptr;
         uint64_t cluster_size = 0;
         for (size_t range_index = 0; range_index < entry_range_count; ++range_index)
         {
-            const Range* range = entry_ranges[range_index];
+            const CoalescedRange* range = entry_ranges[range_index];
             const bool adjacent = previous
                                   && *previous->path == *range->path
                                   && previous->offset + previous->size == range->offset
@@ -2178,15 +2262,15 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(std::spa
             previous = range;
         }
     }
-    std::sort(ranges.begin(), ranges.end(), [](const Range& first, const Range& second) {
+    std::sort(ranges.begin(), ranges.end(), [](const CoalescedRange& first, const CoalescedRange& second) {
         if (*first.path != *second.path)
             return *first.path < *second.path;
         return first.offset < second.offset;
     });
 
-    std::vector<Cluster> clusters;
+    std::vector<CoalescedCluster> clusters;
     clusters.reserve(ranges.size());
-    for (Range& range : ranges)
+    for (CoalescedRange& range : ranges)
     {
         const bool adjacent = !clusters.empty()
                               && *clusters.back().path == *range.path
@@ -2277,7 +2361,7 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(std::spa
             destinations.clear();
             while (range_index < ranges.size() && ranges[range_index].cluster == cluster_index)
             {
-                const Range& range = ranges[range_index++];
+                const CoalescedRange& range = ranges[range_index++];
                 ExpertVictimPair& pair = loaded_pairs[range.entry];
                 MxFp4ByteBuffer* destination = nullptr;
                 switch (range.destination)
@@ -2313,7 +2397,7 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(std::spa
 #endif
 
     std::vector<std::array<MxFp4ByteBuffer, 6>> sources(batch.size());
-    for (Cluster& cluster : clusters)
+    for (CoalescedCluster& cluster : clusters)
     {
         auto loaded = reader->load(*cluster.path, cluster.offset, cluster.size, io_mode);
         if (!loaded)
@@ -2325,9 +2409,9 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(std::spa
             mapped_size += cluster.size;
         }
     }
-    for (const Range& range : ranges)
+    for (const CoalescedRange& range : ranges)
     {
-        const Cluster& cluster = clusters[range.cluster];
+        const CoalescedCluster& cluster = clusters[range.cluster];
         const std::shared_ptr<uint8_t> owner = cluster.loaded.data.storage;
         std::shared_ptr<uint8_t> view(owner, owner.get() + static_cast<size_t>(range.offset - cluster.offset));
         sources[range.entry][range.destination] = MxFp4ByteBuffer(std::move(view), static_cast<size_t>(range.size));
@@ -2764,8 +2848,7 @@ Result<std::shared_ptr<ExpertCache::Entry>> ExpertCache::enqueue_pair(const Tens
     {
         if (speculative)
         {
-            const std::lock_guard<std::mutex> lock(mutex);
-            ++dropped_speculative_admissions;
+            dropped_speculative_admissions.fetch_add(1);
             return std::shared_ptr<Entry>();
         }
         return Error{
@@ -2777,96 +2860,108 @@ Result<std::shared_ptr<ExpertCache::Entry>> ExpertCache::enqueue_pair(const Tens
     if (prepared_key.empty())
         generated_key = make_pair_key(gate_up, down);
     const std::string_view key = prepared_key.empty() ? std::string_view(generated_key) : prepared_key;
-    std::lock_guard<std::mutex> lock(mutex);
-    const auto existing = entries.find(key);
-    if (existing != entries.end())
+    mutex.lock();
+    try
     {
-        const std::shared_ptr<Entry>& entry = existing->second;
-        if (already_ready)
+        const auto existing = entries.find(key);
+        if (existing != entries.end())
         {
-            *already_ready = entry->state == Entry::State::Ready;
+            const std::shared_ptr<Entry>& entry = existing->second;
+            if (already_ready)
+            {
+                *already_ready = entry->state == Entry::State::Ready;
+            }
+            if (victim_execution.enabled)
+                entry->victim_execution = victim_execution;
+            bool frequent = false;
+            bool from_frequent_ghost = false;
+            if (!speculative
+                && !entry->has_exact_access
+                && consume_ghost_locked(key, required_size, frequent, from_frequent_ghost)
+                && frequent
+                && entry->arc_list == Entry::ArcList::Recent)
+            {
+                touch_resident_locked(*entry, true);
+            }
+            if (!speculative
+                && has_flag(entry->flags, Entry::Speculative)
+                && (entry->state == Entry::State::Queued || entry->state == Entry::State::Loading))
+            {
+                entry->flags &= ~Entry::Speculative;
+                entry->flags &= ~Entry::DiscardWhenReady;
+                entry->flags |= Entry::FirstExactMiss;
+                ++misses;
+                if (entry->state == Entry::State::Queued)
+                    high_priority.push_back(entry);
+                // Adaptive worker throttling is keyed by worker index.  Wake all
+                // workers so an inactive worker cannot consume the only signal
+                // while every eligible worker remains asleep.
+                work_available.notify_all();
+            }
+            mutex.unlock();
+            return entry;
         }
-        if (victim_execution.enabled)
-            entry->victim_execution = victim_execution;
-        bool frequent = false;
-        bool from_frequent_ghost = false;
-        if (!speculative
-            && !entry->has_exact_access
-            && consume_ghost_locked(key, required_size, frequent, from_frequent_ghost)
-            && frequent
-            && entry->arc_list == Entry::ArcList::Recent)
+
+        bool insert_frequent = false;
+        bool incoming_from_frequent_ghost = false;
+        if (!speculative)
         {
-            touch_resident_locked(*entry, true);
+            if (consume_ghost_locked(key, required_size, insert_frequent, incoming_from_frequent_ghost))
+                ++short_term_reloads;
         }
-        if (!speculative
-            && has_flag(entry->flags, Entry::Speculative)
-            && (entry->state == Entry::State::Queued || entry->state == Entry::State::Loading))
+        while (resident_size > cache_size - required_size)
         {
-            entry->flags &= ~Entry::Speculative;
-            entry->flags &= ~Entry::DiscardWhenReady;
+            if (!evict_one_locked(incoming_from_frequent_ghost, speculative, residency_group, required_size))
+            {
+                if (speculative)
+                {
+                    dropped_speculative_admissions.fetch_add(1);
+                    mutex.unlock();
+                    return std::shared_ptr<Entry>();
+                }
+                if (temporarily_exhausted)
+                    *temporarily_exhausted = true;
+                mutex.unlock();
+                return Error{
+                    ErrorCode::InvalidArgument,
+                    "expert cache capacity is exhausted by active expert leases or reads"};
+            }
+        }
+
+        auto entry = std::make_shared<Entry>();
+        entry->key.assign(key);
+        entry->resident_size = required_size;
+        entry->stored_size = stored_size;
+        entry->residency_group = residency_group;
+        if (speculative)
+            entry->flags |= Entry::Speculative;
+        else
             entry->flags |= Entry::FirstExactMiss;
-            ++misses;
-            if (entry->state == Entry::State::Queued)
-                high_priority.push_back(entry);
-            // Adaptive worker throttling is keyed by worker index.  Wake all
-            // workers so an inactive worker cannot consume the only signal
-            // while every eligible worker remains asleep.
-            work_available.notify_all();
+        entry->gate_up_source = gate_up;
+        entry->down_source = down;
+        entry->victim_execution = victim_execution;
+        insert_resident_locked(*entry, insert_frequent);
+        entries.emplace(entry->key, entry);
+        ++queued_reads;
+        if (speculative)
+        {
+            ++speculative_reads;
+            low_priority.push_back(entry);
         }
+        else
+        {
+            ++misses;
+            high_priority.push_back(entry);
+        }
+        work_available.notify_all();
+        mutex.unlock();
         return entry;
     }
-
-    bool insert_frequent = false;
-    bool incoming_from_frequent_ghost = false;
-    if (!speculative)
+    catch (...)
     {
-        if (consume_ghost_locked(key, required_size, insert_frequent, incoming_from_frequent_ghost))
-            ++short_term_reloads;
+        mutex.unlock();
+        throw;
     }
-    while (resident_size > cache_size - required_size)
-    {
-        if (!evict_one_locked(incoming_from_frequent_ghost, speculative, residency_group, required_size))
-        {
-            if (speculative)
-            {
-                ++dropped_speculative_admissions;
-                return std::shared_ptr<Entry>();
-            }
-            if (temporarily_exhausted)
-                *temporarily_exhausted = true;
-            return Error{
-                ErrorCode::InvalidArgument,
-                "expert cache capacity is exhausted by active expert leases or reads"};
-        }
-    }
-
-    auto entry = std::make_shared<Entry>();
-    entry->key.assign(key);
-    entry->resident_size = required_size;
-    entry->stored_size = stored_size;
-    entry->residency_group = residency_group;
-    if (speculative)
-        entry->flags |= Entry::Speculative;
-    else
-        entry->flags |= Entry::FirstExactMiss;
-    entry->gate_up_source = gate_up;
-    entry->down_source = down;
-    entry->victim_execution = victim_execution;
-    insert_resident_locked(*entry, insert_frequent);
-    entries.emplace(entry->key, entry);
-    ++queued_reads;
-    if (speculative)
-    {
-        ++speculative_reads;
-        low_priority.push_back(entry);
-    }
-    else
-    {
-        ++misses;
-        high_priority.push_back(entry);
-    }
-    work_available.notify_all();
-    return entry;
 }
 
 Result<bool> ExpertCache::request_pair(const TensorData& gate_up,
@@ -2944,13 +3039,7 @@ Result<bool> ExpertCache::prefetch_pair(const TensorData& gate_up,
 void ExpertCache::worker_loop()
 {
     static constexpr size_t maximum_batch_size = 8;
-    struct PhysicalRange
-    {
-        const std::string* path = nullptr;
-        uint64_t offset = 0;
-        uint64_t size = 0;
-    };
-    const auto collect_ranges = [](const Entry& entry, std::array<PhysicalRange, 8>& ranges) {
+    const auto collect_ranges = [](const Entry& entry, std::array<ExpertPhysicalRange, 8>& ranges) {
         size_t count = 0;
         const auto append = [&ranges, &count](const std::string& path, uint64_t offset, uint64_t size) {
             if (!path.empty() && size != 0)
@@ -2984,16 +3073,16 @@ void ExpertCache::worker_loop()
         {
             return false;
         }
-        std::array<PhysicalRange, 8> first_ranges;
-        std::array<PhysicalRange, 8> second_ranges;
+        std::array<ExpertPhysicalRange, 8> first_ranges;
+        std::array<ExpertPhysicalRange, 8> second_ranges;
         const size_t first_count = collect_ranges(first, first_ranges);
         const size_t second_count = collect_ranges(second, second_ranges);
         for (size_t first_index = 0; first_index < first_count; ++first_index)
         {
-            const PhysicalRange& left = first_ranges[first_index];
+            const ExpertPhysicalRange& left = first_ranges[first_index];
             for (size_t second_index = 0; second_index < second_count; ++second_index)
             {
-                const PhysicalRange& right = second_ranges[second_index];
+                const ExpertPhysicalRange& right = second_ranges[second_index];
                 if (*left.path != *right.path)
                     continue;
                 if (left.offset <= std::numeric_limits<uint64_t>::max() - left.size
@@ -3165,8 +3254,9 @@ void ExpertCache::worker_loop()
         }
 
         const uint32_t completed_jobs = static_cast<uint32_t>(batch.size());
+        mutex.lock();
+        try
         {
-            std::lock_guard<std::mutex> lock(mutex);
             if (coalesced)
             {
                 ++coalesced_read_batches;
@@ -3224,6 +3314,12 @@ void ExpertCache::worker_loop()
                 }
             }
         }
+        catch (...)
+        {
+            mutex.unlock();
+            throw;
+        }
+        mutex.unlock();
         // Releasing a batch may destroy failed/discarded payloads and residency
         // tokens, so keep cleanup outside the cache lock. Its Entry pins must
         // disappear before idle observers can immediately evict a ready entry.
@@ -3235,12 +3331,11 @@ void ExpertCache::worker_loop()
         entry_mapped_sizes.clear();
         disk_entries.clear();
         disk_slots.clear();
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            active_jobs -= completed_jobs;
-            if (high_priority.empty() && low_priority.empty() && active_jobs == 0)
-                idle.notify_all();
-        }
+        mutex.lock();
+        active_jobs -= completed_jobs;
+        if (high_priority.empty() && low_priority.empty() && active_jobs == 0)
+            idle.notify_all();
+        mutex.unlock();
         ready.notify_all();
     }
 }
@@ -3345,39 +3440,49 @@ Result<bool> ExpertCache::try_acquire_ready_pairs(std::span<const ExpertCachePai
         ready_entries = overflow_entries.data();
     }
 
-    std::lock_guard<std::mutex> lock(mutex);
-    for (size_t index = 0; index < requests.size(); ++index)
+    mutex.lock();
+    try
     {
-        const ExpertCachePairRequest& request = requests[index];
-        const auto existing = entries.find(request.prepared_key);
-        if (existing == entries.end() || existing->second->state != Entry::State::Ready)
+        for (size_t index = 0; index < requests.size(); ++index)
         {
-            return false;
+            const ExpertCachePairRequest& request = requests[index];
+            const auto existing = entries.find(request.prepared_key);
+            if (existing == entries.end() || existing->second->state != Entry::State::Ready)
+            {
+                mutex.unlock();
+                return false;
+            }
+            ready_entries[index] = &existing->second;
         }
-        ready_entries[index] = &existing->second;
-    }
 
-    for (size_t index = 0; index < requests.size(); ++index)
+        for (size_t index = 0; index < requests.size(); ++index)
+        {
+            const std::shared_ptr<Entry>& entry = *ready_entries[index];
+            if (requests[index].victim_execution.enabled)
+            {
+                entry->victim_execution = requests[index].victim_execution;
+            }
+            touch_resident_locked(*entry, entry->has_exact_access);
+            entry->has_exact_access = true;
+            entry->flags &= ~Entry::Speculative;
+            const bool cache_hit = !has_flag(entry->flags, Entry::FirstExactMiss);
+            if (cache_hit)
+                ++hits;
+            entry->flags &= ~Entry::FirstExactMiss;
+
+            ExpertCacheLease& lease = leases[index];
+            lease.gate_up = std::shared_ptr<const TensorData>(entry, entry->gate_up.get());
+            lease.down = std::shared_ptr<const TensorData>(entry, entry->down.get());
+            lease.gate_up_operator = &entry->gate_up_operator;
+            lease.down_operator = &entry->down_operator;
+        }
+    }
+    catch (...)
     {
-        const std::shared_ptr<Entry>& entry = *ready_entries[index];
-        if (requests[index].victim_execution.enabled)
-        {
-            entry->victim_execution = requests[index].victim_execution;
-        }
-        touch_resident_locked(*entry, entry->has_exact_access);
-        entry->has_exact_access = true;
-        entry->flags &= ~Entry::Speculative;
-        const bool cache_hit = !has_flag(entry->flags, Entry::FirstExactMiss);
-        if (cache_hit)
-            ++hits;
-        entry->flags &= ~Entry::FirstExactMiss;
-
-        ExpertCacheLease& lease = leases[index];
-        lease.gate_up = std::shared_ptr<const TensorData>(entry, entry->gate_up.get());
-        lease.down = std::shared_ptr<const TensorData>(entry, entry->down.get());
-        lease.gate_up_operator = &entry->gate_up_operator;
-        lease.down_operator = &entry->down_operator;
+        mutex.unlock();
+        throw;
     }
+    mutex.unlock();
     return true;
 }
 
@@ -3549,17 +3654,20 @@ bool ExpertCache::is_ready(const TensorData& gate_up, const TensorData& down, st
     if (prepared_key.empty())
         generated_key = make_pair_key(gate_up, down);
     const std::string_view key = prepared_key.empty() ? std::string_view(generated_key) : prepared_key;
-    std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     const auto existing = entries.find(key);
-    return existing != entries.end() && existing->second->state == Entry::State::Ready;
+    const bool ready_now = existing != entries.end() && existing->second->state == Entry::State::Ready;
+    mutex.unlock();
+    return ready_now;
 }
 
 ExpertCacheStatistics ExpertCache::statistics() const
 {
     ExpertCacheStatistics result;
     std::shared_ptr<ExpertVictimCache> victim;
+    mutex.lock();
+    try
     {
-        std::lock_guard<std::mutex> lock(mutex);
         result.hits = hits;
         result.misses = misses;
         result.evictions = evictions;
@@ -3568,7 +3676,7 @@ ExpertCacheStatistics ExpertCache::statistics() const
         result.queued_reads = queued_reads;
         result.speculative_reads = speculative_reads;
         result.cancelled_speculative_reads = cancelled_speculative_reads;
-        result.dropped_speculative_admissions = dropped_speculative_admissions;
+        result.dropped_speculative_admissions = dropped_speculative_admissions.load();
         result.unused_speculative_reads = unused_speculative_reads;
         result.short_term_reloads = short_term_reloads;
         result.coalesced_read_batches = coalesced_read_batches;
@@ -3586,6 +3694,12 @@ ExpertCacheStatistics ExpertCache::statistics() const
         result.num_io_threads = static_cast<uint32_t>(workers.size());
         victim = victim_cache;
     }
+    catch (...)
+    {
+        mutex.unlock();
+        throw;
+    }
+    mutex.unlock();
     reader->populate_statistics(result);
     if (io_mode == ExpertIoMode::Mmap)
         result.adaptive_read_policy = 3;

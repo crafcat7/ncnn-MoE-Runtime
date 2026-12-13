@@ -11,6 +11,81 @@
 #include <cstring>
 #include <immintrin.h>
 
+#define NCNN_MOE_DOT32_LOOP(call)                          \
+    for (uint32_t block = 0; block < block_count; ++block) \
+    {                                                      \
+        sum += call;                                       \
+    }                                                      \
+    return sum
+
+#define NCNN_MOE_Q8_ROW_LOOP(DECODE_EXPR, SIGNED)                                                     \
+    for (uint32_t block = 0; block < block_count; ++block)                                            \
+    {                                                                                                 \
+        const uint8_t* encoded = weights + static_cast<size_t>(block) * block_stride;                 \
+        const int8_t* block_input = input + static_cast<size_t>(block) * 32;                          \
+        QnKQ8BlockCodes codes;                                                                        \
+        DECODE_EXPR;                                                                                  \
+        __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input));                  \
+        __m128i i1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input + 16));             \
+        if (SIGNED)                                                                                   \
+        {                                                                                             \
+            i0 = _mm_sign_epi8(i0, codes.sign_first);                                                 \
+            i1 = _mm_sign_epi8(i1, codes.sign_second);                                                \
+        }                                                                                             \
+        const __m128i p0 = _mm_maddubs_epi16(codes.first, i0);                                        \
+        const __m128i p1 = _mm_maddubs_epi16(codes.second, i1);                                       \
+        const __m256i isum = _mm256_set_m128i(_mm_madd_epi16(p1, unit), _mm_madd_epi16(p0, unit));    \
+        const float iscale = input_scales[block];                                                     \
+        accumulator = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum), _mm256_set1_ps(codes.scale * iscale), \
+                                      accumulator);                                                   \
+        if (!SIGNED)                                                                                  \
+        {                                                                                             \
+            correction += (codes.additive - codes.scale * codes.bias) * iscale                        \
+                          * static_cast<float>(input_sums[block]);                                    \
+        }                                                                                             \
+    }                                                                                                 \
+    return horizontal_sum(accumulator) + correction
+
+#define NCNN_MOE_Q8_MULTI_LOOP(DECODE_EXPR, SIGNED)                                                           \
+    for (uint32_t block = 0; block < block_count; ++block)                                                    \
+    {                                                                                                         \
+        const uint8_t* encoded = weights + static_cast<size_t>(block) * block_stride;                         \
+        QnKQ8BlockCodes codes;                                                                                \
+        DECODE_EXPR;                                                                                          \
+        for (size_t token = 0; token < token_count; ++token)                                                  \
+        {                                                                                                     \
+            const int8_t* block_input = input_rows[token] + static_cast<size_t>(block) * 32;                  \
+            __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input));                      \
+            __m128i i1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input + 16));                 \
+            if (SIGNED)                                                                                       \
+            {                                                                                                 \
+                i0 = _mm_sign_epi8(i0, codes.sign_first);                                                     \
+                i1 = _mm_sign_epi8(i1, codes.sign_second);                                                    \
+            }                                                                                                 \
+            const __m128i p0 = _mm_maddubs_epi16(codes.first, i0);                                            \
+            const __m128i p1 = _mm_maddubs_epi16(codes.second, i1);                                           \
+            const __m256i isum = _mm256_set_m128i(_mm_madd_epi16(p1, unit), _mm_madd_epi16(p0, unit));        \
+            const float iscale = input_scales[token * block_count + block];                                   \
+            accumulators[token] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum),                                   \
+                                                  _mm256_set1_ps(codes.scale * iscale),                       \
+                                                  accumulators[token]);                                       \
+            if (!SIGNED)                                                                                      \
+            {                                                                                                 \
+                corrections[token] += (codes.additive - codes.scale * codes.bias)                             \
+                                      * iscale * static_cast<float>(input_sums[token * block_count + block]); \
+            }                                                                                                 \
+        }                                                                                                     \
+    }                                                                                                         \
+    for (size_t token = 0; token < token_count; ++token)                                                      \
+        output[token * output_stride] = horizontal_sum(accumulators[token]) + corrections[token];             \
+    return
+
+#define NCNN_MOE_Q8K_LOOP(fn)                                                \
+    for (uint32_t block = 0; block < block_count; ++block)                   \
+        sum += fn(weights + static_cast<size_t>(block) * block_stride,       \
+                  q8_blocks + static_cast<size_t>(block) * q8k_block_bytes); \
+    return sum
+
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("avx2,fma"))), apply_to = function)
 #elif defined(__GNUC__)
@@ -547,12 +622,6 @@ float avx2_qnk_dot_row(DType dtype,
     if (!weights || !input || block_count == 0)
         return 0.0f;
     float sum = 0.0f;
-#define NCNN_MOE_DOT32_LOOP(call)                          \
-    for (uint32_t block = 0; block < block_count; ++block) \
-    {                                                      \
-        sum += call;                                       \
-    }                                                      \
-    return sum
     switch (dtype)
     {
     case DType::Q4_0:
@@ -570,7 +639,6 @@ float avx2_qnk_dot_row(DType dtype,
     default:
         return 0.0f;
     }
-#undef NCNN_MOE_DOT32_LOOP
 }
 
 // Quantizes 16 floats in [src, src+16) into 16 int8 bytes at dst and returns their sum.
@@ -734,34 +802,6 @@ float avx2_qnk_q8_row(DType dtype,
     __m256 accumulator = _mm256_setzero_ps();
     float correction = 0.0f;
 
-#define NCNN_MOE_Q8_ROW_LOOP(DECODE_EXPR, SIGNED)                                                     \
-    for (uint32_t block = 0; block < block_count; ++block)                                            \
-    {                                                                                                 \
-        const uint8_t* encoded = weights + static_cast<size_t>(block) * block_stride;                 \
-        const int8_t* block_input = input + static_cast<size_t>(block) * 32;                          \
-        QnKQ8BlockCodes codes;                                                                        \
-        DECODE_EXPR;                                                                                  \
-        __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input));                  \
-        __m128i i1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input + 16));             \
-        if (SIGNED)                                                                                   \
-        {                                                                                             \
-            i0 = _mm_sign_epi8(i0, codes.sign_first);                                                 \
-            i1 = _mm_sign_epi8(i1, codes.sign_second);                                                \
-        }                                                                                             \
-        const __m128i p0 = _mm_maddubs_epi16(codes.first, i0);                                        \
-        const __m128i p1 = _mm_maddubs_epi16(codes.second, i1);                                       \
-        const __m256i isum = _mm256_set_m128i(_mm_madd_epi16(p1, unit), _mm_madd_epi16(p0, unit));    \
-        const float iscale = input_scales[block];                                                     \
-        accumulator = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum), _mm256_set1_ps(codes.scale * iscale), \
-                                      accumulator);                                                   \
-        if (!SIGNED)                                                                                  \
-        {                                                                                             \
-            correction += (codes.additive - codes.scale * codes.bias) * iscale                        \
-                          * static_cast<float>(input_sums[block]);                                    \
-        }                                                                                             \
-    }                                                                                                 \
-    return horizontal_sum(accumulator) + correction
-
     switch (dtype)
     {
     case DType::Q4_0: NCNN_MOE_Q8_ROW_LOOP(decode_q4_q8(encoded, false, codes), false);
@@ -772,7 +812,6 @@ float avx2_qnk_q8_row(DType dtype,
     case DType::IQ4NL: NCNN_MOE_Q8_ROW_LOOP(decode_iq4nl_q8(encoded, iq4_table, codes), true);
     default: return 0.0f;
     }
-#undef NCNN_MOE_Q8_ROW_LOOP
 }
 
 void avx2_qnk_q8_row_multi(DType dtype,
@@ -828,40 +867,6 @@ void avx2_qnk_q8_row_multi(DType dtype,
         return;
     }
 
-#define NCNN_MOE_Q8_MULTI_LOOP(DECODE_EXPR, SIGNED)                                                           \
-    for (uint32_t block = 0; block < block_count; ++block)                                                    \
-    {                                                                                                         \
-        const uint8_t* encoded = weights + static_cast<size_t>(block) * block_stride;                         \
-        QnKQ8BlockCodes codes;                                                                                \
-        DECODE_EXPR;                                                                                          \
-        for (size_t token = 0; token < token_count; ++token)                                                  \
-        {                                                                                                     \
-            const int8_t* block_input = input_rows[token] + static_cast<size_t>(block) * 32;                  \
-            __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input));                      \
-            __m128i i1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input + 16));                 \
-            if (SIGNED)                                                                                       \
-            {                                                                                                 \
-                i0 = _mm_sign_epi8(i0, codes.sign_first);                                                     \
-                i1 = _mm_sign_epi8(i1, codes.sign_second);                                                    \
-            }                                                                                                 \
-            const __m128i p0 = _mm_maddubs_epi16(codes.first, i0);                                            \
-            const __m128i p1 = _mm_maddubs_epi16(codes.second, i1);                                           \
-            const __m256i isum = _mm256_set_m128i(_mm_madd_epi16(p1, unit), _mm_madd_epi16(p0, unit));        \
-            const float iscale = input_scales[token * block_count + block];                                   \
-            accumulators[token] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum),                                   \
-                                                  _mm256_set1_ps(codes.scale * iscale),                       \
-                                                  accumulators[token]);                                       \
-            if (!SIGNED)                                                                                      \
-            {                                                                                                 \
-                corrections[token] += (codes.additive - codes.scale * codes.bias)                             \
-                                      * iscale * static_cast<float>(input_sums[token * block_count + block]); \
-            }                                                                                                 \
-        }                                                                                                     \
-    }                                                                                                         \
-    for (size_t token = 0; token < token_count; ++token)                                                      \
-        output[token * output_stride] = horizontal_sum(accumulators[token]) + corrections[token];             \
-    return
-
     switch (dtype)
     {
     case DType::Q4_0: NCNN_MOE_Q8_MULTI_LOOP(decode_q4_q8(encoded, false, codes), false);
@@ -872,7 +877,6 @@ void avx2_qnk_q8_row_multi(DType dtype,
     case DType::IQ4NL: NCNN_MOE_Q8_MULTI_LOOP(decode_iq4nl_q8(encoded, iq4_table, codes), true);
     default: return;
     }
-#undef NCNN_MOE_Q8_MULTI_LOOP
 }
 
 // --- AVX2 256-value K-quant & IQ/TQ dequantization ---------------------------
@@ -1915,11 +1919,6 @@ float avx2_qnk_q8k_row(DType dtype,
     if (!weights || !q8_blocks || block_count == 0)
         return 0.0f;
     float sum = 0.0f;
-#define NCNN_MOE_Q8K_LOOP(fn)                                                \
-    for (uint32_t block = 0; block < block_count; ++block)                   \
-        sum += fn(weights + static_cast<size_t>(block) * block_stride,       \
-                  q8_blocks + static_cast<size_t>(block) * q8k_block_bytes); \
-    return sum
     switch (dtype)
     {
     case DType::Q2K: NCNN_MOE_Q8K_LOOP(dot_q2k_q8k);
@@ -1936,11 +1935,15 @@ float avx2_qnk_q8k_row(DType dtype,
     case DType::IQ3S: NCNN_MOE_Q8K_LOOP(dot_iq3s_q8k);
     default: return 0.0f;
     }
-#undef NCNN_MOE_Q8K_LOOP
 }
 
 } // namespace moe
 } // namespace ncnn
+
+#undef NCNN_MOE_Q8K_LOOP
+#undef NCNN_MOE_Q8_MULTI_LOOP
+#undef NCNN_MOE_Q8_ROW_LOOP
+#undef NCNN_MOE_DOT32_LOOP
 
 #if defined(__clang__)
 #pragma clang attribute pop

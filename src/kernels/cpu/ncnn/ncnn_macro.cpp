@@ -36,6 +36,18 @@
 namespace ncnn {
 namespace moe {
 
+// Configures a per-thread ncnn workspace allocator for transient GEMM buffers.
+struct ConfiguredPool
+{
+    ncnn::PoolAllocator pool;
+    ConfiguredPool()
+    {
+        // Trim oversized peak buffers instead of pinning prefill allocations.
+        pool.set_size_compare_ratio(0.75f);
+        pool.set_size_drop_threshold(4);
+    }
+};
+
 static int ncnn_max_threads() noexcept
 {
     const int limit = static_cast<int>(cpu_openmp_thread_limit());
@@ -54,16 +66,6 @@ static int ncnn_threads() noexcept
 
 static ncnn::PoolAllocator* ncnn_linear_pool() noexcept
 {
-    struct ConfiguredPool
-    {
-        ncnn::PoolAllocator pool;
-        ConfiguredPool()
-        {
-            // Trim oversized peak buffers instead of pinning prefill allocations.
-            pool.set_size_compare_ratio(0.75f);
-            pool.set_size_drop_threshold(4);
-        }
-    };
     static thread_local ConfiguredPool holder;
     return &holder.pool;
 }
@@ -151,73 +153,101 @@ static std::shared_ptr<const LinearPack> get_linear_pack(const float* w,
     // Shard build mutexes by weight address to serialize only the cold pack.
     static std::mutex build_locks[64];
     const uintptr_t addr = reinterpret_cast<uintptr_t>(w);
-    const std::lock_guard<std::mutex> lock(build_locks[(addr >> 6) & 63u]);
-    if (slot != nullptr)
+    std::mutex& build_mutex = build_locks[(addr >> 6) & 63u];
+    build_mutex.lock();
+    try
     {
-        const std::shared_ptr<const CpuPack> cached = std::atomic_load_explicit(slot, std::memory_order_acquire);
-        if (cached)
+        if (slot != nullptr)
         {
-            const auto* pack = static_cast<const LinearPack*>(cached.get());
-            if (pack->out_cols == out_cols && pack->in_cols == in_cols && pack->layer != nullptr)
-                return std::static_pointer_cast<const LinearPack>(cached);
+            const std::shared_ptr<const CpuPack> cached = std::atomic_load_explicit(slot, std::memory_order_acquire);
+            if (cached)
+            {
+                const auto* pack = static_cast<const LinearPack*>(cached.get());
+                if (pack->out_cols == out_cols && pack->in_cols == in_cols && pack->layer != nullptr)
+                {
+                    build_mutex.unlock();
+                    return std::static_pointer_cast<const LinearPack>(cached);
+                }
+            }
         }
-    }
 
-    // Always pack using canonical host threads so an OpenMP worker never pins nt = 1.
-    const int nt = (static_cast<uint64_t>(out_cols) * in_cols >= 512ull * 1024)
-                       ? ncnn_max_threads()
-                       : 1;
-    auto built = std::make_shared<LinearPack>();
-    built->out_cols = out_cols;
-    built->in_cols = in_cols;
-    built->nt = nt;
+        // Always pack using canonical host threads so an OpenMP worker never pins nt = 1.
+        const int nt = (static_cast<uint64_t>(out_cols) * in_cols >= 512ull * 1024)
+                           ? ncnn_max_threads()
+                           : 1;
+        auto built = std::make_shared<LinearPack>();
+        built->out_cols = out_cols;
+        built->in_cols = in_cols;
+        built->nt = nt;
 
-    ncnn::ParamDict pd;
+        ncnn::ParamDict pd;
 #if defined(__aarch64__) || defined(_M_ARM64)
-    auto* raw = static_cast<ncnn::Gemm*>(ncnn::create_layer_cpu(ncnn::LayerType::Gemm));
-    if (raw == nullptr)
-        return {};
-    built->layer = raw;
-    pd.set(0, 1.0f);
-    pd.set(1, 1.0f);
-    pd.set(2, 0);
-    pd.set(3, 1);
-    pd.set(4, 0);
-    pd.set(5, 1);
-    pd.set(6, 1);
-    pd.set(7, 0);
-    pd.set(8, static_cast<int>(out_cols));
-    pd.set(9, static_cast<int>(in_cols));
-    pd.set(10, -1);
-    pd.set(12, 1);
-    pd.set(13, 1);
-    if (raw->load_param(pd) != 0)
-        return {};
-    // Weight storage is immutable for the model lifetime; wrap without copy.
-    raw->B_data = mat_view(w, out_cols, in_cols);
+        auto* raw = static_cast<ncnn::Gemm*>(ncnn::create_layer_cpu(ncnn::LayerType::Gemm));
+        if (raw == nullptr)
+        {
+            build_mutex.unlock();
+            return {};
+        }
+        built->layer = raw;
+        pd.set(0, 1.0f);
+        pd.set(1, 1.0f);
+        pd.set(2, 0);
+        pd.set(3, 1);
+        pd.set(4, 0);
+        pd.set(5, 1);
+        pd.set(6, 1);
+        pd.set(7, 0);
+        pd.set(8, static_cast<int>(out_cols));
+        pd.set(9, static_cast<int>(in_cols));
+        pd.set(10, -1);
+        pd.set(12, 1);
+        pd.set(13, 1);
+        if (raw->load_param(pd) != 0)
+        {
+            build_mutex.unlock();
+            return {};
+        }
+        // Weight storage is immutable for the model lifetime; wrap without copy.
+        raw->B_data = mat_view(w, out_cols, in_cols);
 #else
-    auto* raw = static_cast<ncnn::InnerProduct*>(ncnn::create_layer_cpu(ncnn::LayerType::InnerProduct));
-    if (raw == nullptr)
-        return {};
-    built->layer = raw;
-    const int weight_size = static_cast<int>(static_cast<uint64_t>(out_cols) * in_cols);
-    pd.set(0, static_cast<int>(out_cols));
-    pd.set(1, 0);
-    pd.set(2, weight_size);
-    if (raw->load_param(pd) != 0)
-        return {};
-    // Weight storage is immutable for the model lifetime; wrap without copy.
-    raw->weight_data = mat_view_1d(w, static_cast<size_t>(weight_size));
+        auto* raw = static_cast<ncnn::InnerProduct*>(ncnn::create_layer_cpu(ncnn::LayerType::InnerProduct));
+        if (raw == nullptr)
+        {
+            build_mutex.unlock();
+            return {};
+        }
+        built->layer = raw;
+        const int weight_size = static_cast<int>(static_cast<uint64_t>(out_cols) * in_cols);
+        pd.set(0, static_cast<int>(out_cols));
+        pd.set(1, 0);
+        pd.set(2, weight_size);
+        if (raw->load_param(pd) != 0)
+        {
+            build_mutex.unlock();
+            return {};
+        }
+        // Weight storage is immutable for the model lifetime; wrap without copy.
+        raw->weight_data = mat_view_1d(w, static_cast<size_t>(weight_size));
 #endif
 
-    const ncnn::Option opt = make_opt(nt);
-    if (raw->create_pipeline(opt) != 0)
-        return {};
+        const ncnn::Option opt = make_opt(nt);
+        if (raw->create_pipeline(opt) != 0)
+        {
+            build_mutex.unlock();
+            return {};
+        }
 
-    built->pack_bytes = static_cast<uint64_t>(out_cols) * in_cols * sizeof(float);
-    if (slot != nullptr)
-        std::atomic_store_explicit(slot, std::shared_ptr<const CpuPack>(built), std::memory_order_release);
-    return built;
+        built->pack_bytes = static_cast<uint64_t>(out_cols) * in_cols * sizeof(float);
+        if (slot != nullptr)
+            std::atomic_store_explicit(slot, std::shared_ptr<const CpuPack>(built), std::memory_order_release);
+        build_mutex.unlock();
+        return built;
+    }
+    catch (...)
+    {
+        build_mutex.unlock();
+        throw;
+    }
 }
 
 static bool f32_linear(const float* w,

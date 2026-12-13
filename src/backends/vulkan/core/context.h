@@ -3,6 +3,7 @@
 
 #include "backends/vulkan/vulkan.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
 
 #if NCNN_MOE_WITH_VULKAN
 #include <allocator.h>
@@ -13,7 +14,6 @@
 #include <pipeline.h>
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -97,29 +97,32 @@ struct VulkanContextKeyHash
 class AtomicCounter
 {
 public:
-    AtomicCounter() noexcept = default;
+    AtomicCounter() noexcept
+    {
+        value.init(0);
+    }
     AtomicCounter(const AtomicCounter&) = delete;
     AtomicCounter& operator=(const AtomicCounter&) = delete;
 
     AtomicCounter& operator++() noexcept
     {
-        value.fetch_add(1, std::memory_order_relaxed);
+        value.fetch_add(1);
         return *this;
     }
 
     AtomicCounter& operator+=(uint64_t amount) noexcept
     {
-        value.fetch_add(amount, std::memory_order_relaxed);
+        value.fetch_add(amount);
         return *this;
     }
 
     [[nodiscard]] uint64_t load() const noexcept
     {
-        return value.load(std::memory_order_relaxed);
+        return value.load();
     }
 
 private:
-    std::atomic<uint64_t> value{0};
+    AtomicUint64 value;
 };
 
 struct VulkanRuntimeState
@@ -149,15 +152,17 @@ struct VulkanRuntimeState
 class VulkanRuntime
 {
 public:
-    VulkanRuntime() noexcept = default;
+    VulkanRuntime() noexcept
+    {
+        init_state.init(0);
+    }
 
 private:
     friend class VulkanContext;
     friend VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr& runtime) noexcept;
 
     mutable std::mutex init_mutex;
-    bool init_attempted = false;
-    bool instance_ready = false;
+    AtomicInt32 init_state;
     VulkanRuntimeState state;
     mutable std::mutex ctx_mutex;
     std::unordered_map<VulkanContextKey, std::weak_ptr<VulkanContext>, VulkanContextKeyHash> contexts;
@@ -305,6 +310,8 @@ private:
         }
     };
 
+    struct RetiredCallbackNode;
+
     friend class VkComputeBatch;
     friend std::shared_ptr<ncnn::Layer> own_vk_layer(const std::shared_ptr<VulkanContext>& ctx,
                                                      ncnn::Layer* layer,
@@ -335,16 +342,14 @@ private:
     std::mutex command_lock;
     std::shared_ptr<void> host_offload_pool;
     std::array<VkTransferSlot, 2> transfer_slots;
-    std::atomic<size_t> next_transfer_slot{0};
+    AtomicUint64 next_transfer_slot;
     std::unique_ptr<VkTransferPool> weight_transfer_pool;
 
     mutable std::mutex pipeline_cache_mutex;
     std::unordered_map<ShaderKey, std::shared_ptr<const std::vector<uint32_t>>, ShaderKeyHash> shader_binaries;
     std::unordered_map<ShaderKey, std::shared_ptr<ncnn::Pipeline>, ShaderKeyHash> pipelines;
 
-    std::mutex retire_lock;
-    std::atomic<bool> has_retired{false};
-    std::vector<std::function<void()>> retired;
+    AtomicPtr retired_head;
 };
 
 // --- Common inline primitives ------------------------------------------------

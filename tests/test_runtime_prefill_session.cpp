@@ -2765,5 +2765,128 @@ void test_host_layer_expert_execution()
         check(device_host_statistics.expert_gpu_routes == 0);
 }
 
+void test_layered_prefill_decode_roles()
+{
+    TemporaryModelPackage package;
+    TestRuntime runtime;
+    Option cpu_options;
+    cpu_options.hybrid_mode = HybridMode::CpuOnly;
+    auto model = runtime.load_model(package.path(), cpu_options);
+    check(static_cast<bool>(model));
+
+    auto ref_session_res = runtime.create_session(model.value());
+    auto role_session_res = runtime.create_session(model.value());
+    check(static_cast<bool>(ref_session_res) && static_cast<bool>(role_session_res));
+    Session& ref_session = *ref_session_res.value();
+    Session& role_session = *role_session_res.value();
+
+    const std::array<int32_t, 2> prefix = {0, 1};
+    const std::array<int32_t, 2> suffix = {2, 3};
+    const std::array<int32_t, 4> full_prompt = {0, 1, 2, 3};
+
+    auto ref_prefill = ref_session.prefill(full_prompt);
+    check(static_cast<bool>(ref_prefill));
+    check(ref_session.sequence_length() == 4);
+
+    Prefill prefill = role_session.create_prefill();
+    check(prefill.run(prefix.data(), prefix.size(), 0) == NCNN_MOE_OK);
+    check(prefill.processed_tokens() == 2);
+    check(prefill.logits() == 0);
+    check(prefill.logits_size() == 0);
+    check(role_session.sequence_length() == 2);
+
+    check(prefill.run(suffix.data(), suffix.size(), 1) == NCNN_MOE_OK);
+    check(prefill.processed_tokens() == 2);
+    check(role_session.sequence_length() == 4);
+    check(prefill.logits() != 0);
+    check(prefill.logits_size() == ref_prefill.value().logits.size());
+
+    std::vector<float> extracted_prefill(prefill.logits_size());
+    check(prefill.extract_logits(extracted_prefill.data(), extracted_prefill.size()) == NCNN_MOE_OK);
+    for (size_t i = 0; i < extracted_prefill.size(); ++i)
+    {
+        check_near(prefill.logits()[i], ref_prefill.value().logits[i], 1e-5f);
+        check_near(extracted_prefill[i], ref_prefill.value().logits[i], 1e-5f);
+    }
+
+    auto ref_decode_1 = ref_session.decode(1);
+    auto ref_decode_2 = ref_session.decode(2);
+    check(static_cast<bool>(ref_decode_1) && static_cast<bool>(ref_decode_2));
+    check(ref_session.sequence_length() == 6);
+
+    Decode decode = role_session.create_decode();
+    check(decode.step(1, 0) == NCNN_MOE_OK);
+    check(decode.logits() == 0);
+    check(decode.logits_size() == 0);
+    check(decode.sequence_length() == 5);
+    check(role_session.sequence_length() == 5);
+
+    check(decode.step(2, 1) == NCNN_MOE_OK);
+    check(decode.sequence_length() == 6);
+    check(decode.logits() != 0);
+    check(decode.logits_size() == ref_decode_2.value().logits.size());
+
+    std::vector<float> extracted_decode(decode.logits_size());
+    check(decode.extract_logits(extracted_decode.data(), extracted_decode.size()) == NCNN_MOE_OK);
+    for (size_t i = 0; i < extracted_decode.size(); ++i)
+    {
+        check_near(decode.logits()[i], ref_decode_2.value().logits[i], 1e-5f);
+        check_near(extracted_decode[i], ref_decode_2.value().logits[i], 1e-5f);
+    }
+
+    prefill.clear();
+    decode.clear();
+}
+
+void test_non_raii_runtime_model_session_flow()
+{
+    TemporaryModelPackage package;
+    TestRuntime runtime;
+    LoadOption cpu_options;
+    cpu_options.hybrid_mode = HybridMode::CpuOnly;
+
+    const std::string model_path = package.path().string();
+    Model model;
+    Session session;
+    check(model.empty());
+    check(session.empty());
+    check(runtime.load_model(model_path.c_str(), &model, cpu_options) == NCNN_MOE_OK);
+    check(!model.empty());
+    check(runtime.create_session(&model, &session) == NCNN_MOE_OK);
+    check(!session.empty());
+
+    Prefill prefill = session.create_prefill();
+    const int32_t prompt[3] = {0, 1, 2};
+    check(prefill.run(prompt, 3, 1) == NCNN_MOE_OK);
+    check(prefill.processed_tokens() == 3);
+    check(session.sequence_length() == 3);
+    check(prefill.logits() != 0);
+    check(prefill.logits_size() == model.descriptor().vocabulary_size);
+
+    SamplingOptions sampling_opt;
+    sampling_opt.temperature = 0.0f;
+    SampledToken sampled;
+    check(session.sample_token(prefill.logits(), prefill.logits_size(), sampling_opt, &sampled) == NCNN_MOE_OK);
+    check(sampled.token_id >= 0 && sampled.token_id < 4);
+
+    Decode decode = session.create_decode();
+    check(decode.step(sampled.token_id, 1) == NCNN_MOE_OK);
+    check(decode.sequence_length() == 4);
+    check(session.sequence_length() == 4);
+    check(decode.logits() != 0);
+    check(decode.logits_size() == model.descriptor().vocabulary_size);
+
+    check(session.reset_state() == NCNN_MOE_OK);
+    check(session.sequence_length() == 0);
+    check(runtime.synchronize_model_caches(&model) == NCNN_MOE_OK);
+
+    decode.clear();
+    prefill.clear();
+    session.clear();
+    model.clear();
+    check(session.empty());
+    check(model.empty());
+}
+
 } // namespace moe
 } // namespace ncnn

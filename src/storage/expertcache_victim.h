@@ -1,9 +1,9 @@
 #ifndef NCNN_MOE_EXPERTCACHE_VICTIM_H
 #define NCNN_MOE_EXPERTCACHE_VICTIM_H
 
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/types.h"
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -116,10 +116,10 @@ private:
     std::list<ExpertKeySize> history;
     std::unordered_map<std::string, std::list<ExpertKeySize>::iterator> history_index;
     uint64_t history_size = 0;
-    std::atomic<uint64_t> reuse_probe_ticket{0};
-    std::atomic<uint64_t> filtered_admissions{0};
-    std::atomic<uint64_t> reused_admissions{0};
-    std::atomic<uint64_t> probe_admissions{0};
+    AtomicUint64 reuse_probe_ticket;
+    AtomicUint64 filtered_admissions;
+    AtomicUint64 reused_admissions;
+    AtomicUint64 probe_admissions;
 };
 
 class ShardedExpertVictimCache final : public ExpertVictimCache

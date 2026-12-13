@@ -50,6 +50,57 @@
 namespace ncnn {
 namespace moe {
 
+// Holds device staging and intermediate tensors prepared for one decode attention entry.
+struct PreparedAttentionEntry
+{
+    const AttentionBatchEntry_vulkan* entry = nullptr;
+    ncnn::VkMat upload;
+    ncnn::VkMat download;
+    ncnn::VkMat rope_cosine;
+    ncnn::VkMat rope_sine;
+    ncnn::VkMat attention_mask;
+    ncnn::VkMat input_gpu;
+    ncnn::VkMat cosine_gpu;
+    ncnn::VkMat sine_gpu;
+    ncnn::VkMat mask_gpu;
+    ncnn::VkMat normalized_gpu;
+    ncnn::VkMat normalized_unpacked_gpu;
+    ncnn::VkMat fused_gpu;
+    ncnn::VkMat fused_qkv_unpacked_gpu;
+    std::vector<ncnn::VkMat> qkv;
+    ncnn::VkMat query_shaped_gpu;
+    ncnn::VkMat key_shaped_gpu;
+    ncnn::VkMat value_shaped_gpu;
+    ncnn::VkMat query_heads_gpu;
+    ncnn::VkMat key_heads_gpu;
+    ncnn::VkMat query_rope;
+    ncnn::VkMat key_rope;
+    ncnn::VkMat value_heads;
+    ncnn::VkMat output_gate;
+    std::vector<ncnn::VkMat> query_rope_output;
+    std::vector<ncnn::VkMat> key_rope_output;
+    ncnn::VkMat combined_key;
+    ncnn::VkMat combined_value;
+    ncnn::VkMat attention_matrix;
+    std::vector<ncnn::VkMat> sdpa_output;
+    ncnn::VkMat attention_token_major;
+    ncnn::VkMat projected_gpu;
+    std::vector<ncnn::VkMat> add_output;
+    ncnn::VkMat download_gpu;
+    std::vector<ncnn::VkMat> retained_gpu;
+    std::vector<ncnn::VkMat> projection_workspace;
+    std::shared_ptr<AttentionCache_vulkan> next_cache;
+    uint64_t actual_token_count = 0;
+    uint64_t destination_count = 0;
+    uint64_t retained_tokens = 0;
+    uint64_t dropped_tokens = 0;
+    uint64_t ring_first_slot = 0;
+    uint64_t next_first_slot = 0;
+    uint64_t allocated_cache_size = 0;
+    bool use_decode_sdpa = false;
+    bool device_rope = false;
+};
+
 // Longest cache the single-workgroup mask-free decode kernel scans without a
 // split. Above split_min_tokens record_decode can split the scan across
 // workgroups; neither path needs the additive mask plane.
@@ -222,12 +273,14 @@ public:
             cm2_merge[1].reset();
             ring_append_pipeline.reset();
             ring_zero_pipeline.reset();
-            const std::lock_guard<std::mutex> lock(vulkan_context->command_mutex());
+            std::mutex& cmd_mutex = vulkan_context->command_mutex();
+            cmd_mutex.lock();
             for (ncnn::Layer* layer : layers)
             {
                 layer->destroy_pipeline(option);
                 delete layer;
             }
+            cmd_mutex.unlock();
         }
         layers.clear();
         attention_sinks = ncnn::VkMat();
@@ -1914,29 +1967,44 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
         std::copy(implementation.sinks.begin(), implementation.sinks.end(), sink_values);
 
     {
-        const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
-        ncnn::VkTransfer command(vkdev);
-        ncnn::Option upload_option = implementation.option;
-        upload_option.blob_vkallocator = implementation.weight_allocator.get();
-        upload_option.workspace_vkallocator = implementation.weight_allocator.get();
-        upload_option.staging_vkallocator = implementation.weight_staging_allocator.get();
-        if (query_key_norm)
+        std::mutex& cmd_mutex = implementation.vulkan_context->command_mutex();
+        cmd_mutex.lock();
+        bool upload_ok = false;
+        try
         {
-            command.record_upload(query_norm_model, implementation.query_norm_weight, upload_option);
-            command.record_upload(key_norm_model, implementation.key_norm_weight, upload_option);
+            ncnn::VkTransfer command(vkdev);
+            ncnn::Option upload_option = implementation.option;
+            upload_option.blob_vkallocator = implementation.weight_allocator.get();
+            upload_option.workspace_vkallocator = implementation.weight_allocator.get();
+            upload_option.staging_vkallocator = implementation.weight_staging_allocator.get();
+            if (query_key_norm)
+            {
+                command.record_upload(query_norm_model, implementation.query_norm_weight, upload_option);
+                command.record_upload(key_norm_model, implementation.key_norm_weight, upload_option);
+            }
+            command.record_upload(rope_inverse_model, implementation.rope_inverse_frequencies_gpu, upload_option);
+            command.record_upload(sink_model, implementation.attention_sinks, upload_option);
+            if ((!query_key_norm
+                 || (!implementation.query_norm_weight.empty() && !implementation.key_norm_weight.empty()))
+                && !implementation.rope_inverse_frequencies_gpu.empty()
+                && !implementation.attention_sinks.empty()
+                && command.submit_and_wait() == 0)
+            {
+                rearm_read(implementation.query_norm_weight);
+                rearm_read(implementation.key_norm_weight);
+                rearm_read(implementation.rope_inverse_frequencies_gpu);
+                rearm_read(implementation.attention_sinks);
+                upload_ok = true;
+            }
         }
-        command.record_upload(rope_inverse_model, implementation.rope_inverse_frequencies_gpu, upload_option);
-        command.record_upload(sink_model, implementation.attention_sinks, upload_option);
-        if ((query_key_norm
-             && (implementation.query_norm_weight.empty() || implementation.key_norm_weight.empty()))
-            || implementation.rope_inverse_frequencies_gpu.empty()
-            || implementation.attention_sinks.empty()
-            || command.submit_and_wait() != 0)
+        catch (...)
+        {
+            cmd_mutex.unlock();
+            throw;
+        }
+        cmd_mutex.unlock();
+        if (!upload_ok)
             return {};
-        rearm_read(implementation.query_norm_weight);
-        rearm_read(implementation.key_norm_weight);
-        rearm_read(implementation.rope_inverse_frequencies_gpu);
-        rearm_read(implementation.attention_sinks);
     }
     implementation.weight_staging_allocator.reset();
     return attention;
@@ -2783,67 +2851,83 @@ bool Attention_vulkan::forward(uint64_t position_offset, LayerCache& cache,
         || !prepare_staging_batch(slot.download, input.rows(), input.columns(), slot.staging_allocator))
         return false;
 
-    const std::lock_guard<std::mutex> lock(context->command_mutex());
+    std::mutex& cmd_mutex = context->command_mutex();
+    cmd_mutex.lock();
     auto& command = *slot.command;
-    if (slot.command_used && command.reset() != 0)
-        return false;
-    slot.command_used = true;
-
     AttentionWork_vulkan work;
-    ncnn::VkMat input_gpu;
-    ncnn::VkMat packed_input;
-    ncnn::VkMat output_gpu;
     bool attempted = false;
     bool successful = false;
-    const auto cleanup = [&](void*) {
+    try
+    {
+        if (!slot.command_used || command.reset() == 0)
+        {
+            slot.command_used = true;
+
+            ncnn::VkMat input_gpu;
+            ncnn::VkMat packed_input;
+            ncnn::VkMat output_gpu;
+            const bool direct_host_input = input.rows() == 1 && activation_variant(implementation.option) == 0
+                                           && context->support_direct_host_buffer(static_cast<size_t>(input.columns()) * sizeof(float),
+                                                                                  input.dtype());
+            bool input_ok = true;
+            if (direct_host_input)
+                input_gpu = bind_host_in(slot.upload);
+            else if (!record_mapped_act_upload(slot.upload, input_gpu, command, context->device(),
+                                               implementation.option, input.dtype()))
+                input_ok = false;
+
+            // Public recorder expects unpacked FP32; legacy host upload may pick pack4.
+            if (input_ok && input_gpu.elempack != 1)
+            {
+                packed_input = input_gpu;
+                context->device()->convert_packing(packed_input, input_gpu, 1, command, implementation.option);
+                if (input_gpu.empty())
+                    input_ok = false;
+            }
+            if (input_ok
+                && record_forward(position_offset, cache, input_gpu, output_gpu, command, work)
+                && record_staging_download(output_gpu, input.rows(), input.columns(), slot.download,
+                                           command, context->device(), implementation.option))
+            {
+                attempted = true;
+                if (submit_wait(command, context->device()) == 0)
+                {
+                    ActivationBuffer completed(input.rows(), input.columns());
+                    if (copy_staging_to_cpu_batch(slot.download, completed)
+                        && !std::any_of(completed.values().begin(), completed.values().end(),
+                                        [](float value) { return !std::isfinite(value); })
+                        && work.commit())
+                    {
+                        output.swap(completed);
+                        auto& counters = context->runtime_state();
+                        ++counters.compute_submissions;
+                        ++counters.batch_uploads;
+                        ++counters.batch_downloads;
+                        successful = true;
+                    }
+                }
+            }
+        }
+    }
+    catch (...)
+    {
         if (!successful)
         {
             if (attempted)
                 work.mark_submit_failed();
             (void)command.reset();
         }
-    };
-    std::unique_ptr<void, decltype(cleanup)> guard(reinterpret_cast<void*>(1), cleanup);
-
-    const bool direct_host_input = input.rows() == 1 && activation_variant(implementation.option) == 0
-                                   && context->support_direct_host_buffer(static_cast<size_t>(input.columns()) * sizeof(float),
-                                                                          input.dtype());
-    if (direct_host_input)
-        input_gpu = bind_host_in(slot.upload);
-    else if (!record_mapped_act_upload(slot.upload, input_gpu, command, context->device(),
-                                       implementation.option, input.dtype()))
-        return false;
-
-    // Public recorder expects unpacked FP32; legacy host upload may pick pack4.
-    if (input_gpu.elempack != 1)
-    {
-        packed_input = input_gpu;
-        context->device()->convert_packing(packed_input, input_gpu, 1, command, implementation.option);
-        if (input_gpu.empty())
-            return false;
+        cmd_mutex.unlock();
+        throw;
     }
-    if (!record_forward(position_offset, cache, input_gpu, output_gpu, command, work)
-        || !record_staging_download(output_gpu, input.rows(), input.columns(), slot.download,
-                                    command, context->device(), implementation.option))
-        return false;
-    attempted = true;
-    if (submit_wait(command, context->device()) != 0)
-        return false;
-
-    ActivationBuffer completed(input.rows(), input.columns());
-    if (!copy_staging_to_cpu_batch(slot.download, completed)
-        || std::any_of(completed.values().begin(), completed.values().end(),
-                       [](float value) { return !std::isfinite(value); })
-        || !work.commit())
-        return false;
-
-    output.swap(completed);
-    auto& counters = context->runtime_state();
-    ++counters.compute_submissions;
-    ++counters.batch_uploads;
-    ++counters.batch_downloads;
-    successful = true;
-    return true;
+    if (!successful)
+    {
+        if (attempted)
+            work.mark_submit_failed();
+        (void)command.reset();
+    }
+    cmd_mutex.unlock();
+    return successful;
 }
 
 bool Attention_vulkan::materialize_device_cache(LayerCache& cache) const
@@ -3061,56 +3145,6 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const Atte
     const bool direct_host_input = activation_variant(implementation.option) == 0
                                    && implementation.vulkan_context->support_direct_host_buffer(static_cast<size_t>(config.hidden_size) * sizeof(float),
                                                                                                 DType::Float32);
-
-    struct PreparedAttentionEntry
-    {
-        const AttentionBatchEntry_vulkan* entry = nullptr;
-        ncnn::VkMat upload;
-        ncnn::VkMat download;
-        ncnn::VkMat rope_cosine;
-        ncnn::VkMat rope_sine;
-        ncnn::VkMat attention_mask;
-        ncnn::VkMat input_gpu;
-        ncnn::VkMat cosine_gpu;
-        ncnn::VkMat sine_gpu;
-        ncnn::VkMat mask_gpu;
-        ncnn::VkMat normalized_gpu;
-        ncnn::VkMat normalized_unpacked_gpu;
-        ncnn::VkMat fused_gpu;
-        ncnn::VkMat fused_qkv_unpacked_gpu;
-        std::vector<ncnn::VkMat> qkv;
-        ncnn::VkMat query_shaped_gpu;
-        ncnn::VkMat key_shaped_gpu;
-        ncnn::VkMat value_shaped_gpu;
-        ncnn::VkMat query_heads_gpu;
-        ncnn::VkMat key_heads_gpu;
-        ncnn::VkMat query_rope;
-        ncnn::VkMat key_rope;
-        ncnn::VkMat value_heads;
-        ncnn::VkMat output_gate;
-        std::vector<ncnn::VkMat> query_rope_output;
-        std::vector<ncnn::VkMat> key_rope_output;
-        ncnn::VkMat combined_key;
-        ncnn::VkMat combined_value;
-        ncnn::VkMat attention_matrix;
-        std::vector<ncnn::VkMat> sdpa_output;
-        ncnn::VkMat attention_token_major;
-        ncnn::VkMat projected_gpu;
-        std::vector<ncnn::VkMat> add_output;
-        ncnn::VkMat download_gpu;
-        std::vector<ncnn::VkMat> retained_gpu;
-        std::vector<ncnn::VkMat> projection_workspace;
-        std::shared_ptr<AttentionCache_vulkan> next_cache;
-        uint64_t actual_token_count = 0;
-        uint64_t destination_count = 0;
-        uint64_t retained_tokens = 0;
-        uint64_t dropped_tokens = 0;
-        uint64_t ring_first_slot = 0;
-        uint64_t next_first_slot = 0;
-        uint64_t allocated_cache_size = 0;
-        bool use_decode_sdpa = false;
-        bool device_rope = false;
-    };
 
     std::vector<PreparedAttentionEntry> prepared;
     prepared.reserve(entries.size());

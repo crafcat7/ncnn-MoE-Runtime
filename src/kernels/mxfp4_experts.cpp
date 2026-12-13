@@ -171,25 +171,6 @@ static void clear_mxfp4_packed_weights(Mxfp4Scratch& scratch) noexcept
         packed.reset();
 }
 
-class ScopedMxfp4PackedWeights
-{
-public:
-    explicit ScopedMxfp4PackedWeights(Mxfp4Scratch& scratch)
-        : buffers(scratch)
-    {
-        clear_mxfp4_packed_weights(buffers);
-    }
-
-    ~ScopedMxfp4PackedWeights()
-    {
-        // Keep vector capacity for reuse while releasing packed-weight ownership.
-        clear_mxfp4_packed_weights(buffers);
-    }
-
-private:
-    Mxfp4Scratch& buffers;
-};
-
 std::shared_ptr<const Mxfp4Q8PackedMatrix>
 get_mxfp4_q8_packed_weights(const TensorData& matrix,
                             std::shared_ptr<const Mxfp4Q8PackedMatrix>* sidecar,
@@ -206,32 +187,44 @@ get_mxfp4_q8_packed_weights(const TensorData& matrix,
     // Protect the first immutable sidecar build.
     static std::mutex build_locks[64];
     const uintptr_t storage_key = reinterpret_cast<uintptr_t>(matrix.mxfp4_blocks.data());
-    std::lock_guard<std::mutex> build_lock(build_locks[(storage_key >> 6) & 63u]);
-    std::shared_ptr<const Mxfp4Q8PackedMatrix> cached = sidecar ? std::atomic_load_explicit(sidecar, std::memory_order_acquire) : nullptr;
-    if (cached && cached->valid() && cached->rows == row_count && cached->block_count == block_count)
-        return cached;
-
-    auto packed = std::make_shared<Mxfp4Q8PackedMatrix>();
-    if (!mxfp4_q8_pack_weights(matrix.mxfp4_blocks.data(),
-                               matrix.mxfp4_scales.data(),
-                               block_count,
-                               row_count,
-                               *packed))
+    std::mutex& build_mutex = build_locks[(storage_key >> 6) & 63u];
+    build_mutex.lock();
+    std::shared_ptr<const Mxfp4Q8PackedMatrix> result;
+    try
     {
-        return {};
+        std::shared_ptr<const Mxfp4Q8PackedMatrix> cached = sidecar ? std::atomic_load_explicit(sidecar, std::memory_order_acquire) : nullptr;
+        if (cached && cached->valid() && cached->rows == row_count && cached->block_count == block_count)
+        {
+            result = cached;
+        }
+        else
+        {
+            auto packed = std::make_shared<Mxfp4Q8PackedMatrix>();
+            if (mxfp4_q8_pack_weights(matrix.mxfp4_blocks.data(),
+                                      matrix.mxfp4_scales.data(),
+                                      block_count,
+                                      row_count,
+                                      *packed))
+            {
+                if (sidecar)
+                    std::atomic_store_explicit(sidecar, std::shared_ptr<const Mxfp4Q8PackedMatrix>(packed), std::memory_order_release);
+                result = std::move(packed);
+            }
+        }
     }
-    if (sidecar)
-        std::atomic_store_explicit(sidecar, std::shared_ptr<const Mxfp4Q8PackedMatrix>(packed), std::memory_order_release);
-    return packed;
+    catch (...)
+    {
+        build_mutex.unlock();
+        throw;
+    }
+    build_mutex.unlock();
+    return result;
 }
 
-static bool forward_mxfp4_decode(std::span<const Mxfp4Task> tasks,
-                                 Mxfp4Scratch* scratch,
-                                 uint64_t optimization_flags)
+static bool forward_mxfp4_decode_impl(std::span<const Mxfp4Task> tasks,
+                                      Mxfp4Scratch& buffers,
+                                      uint64_t optimization_flags)
 {
-    Mxfp4Scratch local_scratch;
-    Mxfp4Scratch& buffers = scratch ? *scratch : local_scratch;
-    ScopedMxfp4PackedWeights packed_weights_scope(buffers);
     if (buffers.activated.size() < tasks.size())
         buffers.activated.resize(tasks.size());
     if (buffers.packed_gate_up.size() < tasks.size())
@@ -589,6 +582,27 @@ static bool forward_mxfp4_decode(std::span<const Mxfp4Task> tasks,
         }
     }
     return true;
+}
+
+static bool forward_mxfp4_decode(std::span<const Mxfp4Task> tasks,
+                                 Mxfp4Scratch* scratch,
+                                 uint64_t optimization_flags)
+{
+    Mxfp4Scratch local_scratch;
+    Mxfp4Scratch& buffers = scratch ? *scratch : local_scratch;
+    clear_mxfp4_packed_weights(buffers);
+    bool status = false;
+    try
+    {
+        status = forward_mxfp4_decode_impl(tasks, buffers, optimization_flags);
+    }
+    catch (...)
+    {
+        clear_mxfp4_packed_weights(buffers);
+        throw;
+    }
+    clear_mxfp4_packed_weights(buffers);
+    return status;
 }
 
 static uint64_t exact_row_hash(const float* values, uint32_t count) noexcept

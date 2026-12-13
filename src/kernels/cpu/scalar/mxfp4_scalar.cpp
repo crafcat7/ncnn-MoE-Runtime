@@ -10,6 +10,22 @@
 #include <immintrin.h>
 #endif
 
+#define NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(function_name, row_pair_function)                                                                     \
+    static void function_name(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, uint32_t row_pair_count, const float* input,      \
+                              size_t input_stride, size_t token_count, float* first_output, size_t first_pair_stride, size_t first_token_stride,    \
+                              float* second_output, size_t second_pair_stride, size_t second_token_stride) noexcept                                 \
+    {                                                                                                                                               \
+        const size_t packed_row_bytes = static_cast<size_t>(block_count) * 16;                                                                      \
+        for (uint32_t pair = 0; pair < row_pair_count; ++pair)                                                                                      \
+        {                                                                                                                                           \
+            const size_t first_row = static_cast<size_t>(pair) * 2;                                                                                 \
+            row_pair_function(packed + first_row * packed_row_bytes, scales + first_row * block_count, packed + (first_row + 1) * packed_row_bytes, \
+                              scales + (first_row + 1) * block_count, block_count, input, input_stride, token_count,                                \
+                              first_output + static_cast<size_t>(pair) * first_pair_stride, first_token_stride,                                     \
+                              second_output + static_cast<size_t>(pair) * second_pair_stride, second_token_stride);                                 \
+        }                                                                                                                                           \
+    }
+
 namespace ncnn {
 namespace moe {
 
@@ -404,22 +420,6 @@ void scalar_mxfp4_q8_packed_gemm(const uint8_t* packed,
     }
 }
 
-#define NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(function_name, row_pair_function)                                                                     \
-    static void function_name(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, uint32_t row_pair_count, const float* input,      \
-                              size_t input_stride, size_t token_count, float* first_output, size_t first_pair_stride, size_t first_token_stride,    \
-                              float* second_output, size_t second_pair_stride, size_t second_token_stride) noexcept                                 \
-    {                                                                                                                                               \
-        const size_t packed_row_bytes = static_cast<size_t>(block_count) * 16;                                                                      \
-        for (uint32_t pair = 0; pair < row_pair_count; ++pair)                                                                                      \
-        {                                                                                                                                           \
-            const size_t first_row = static_cast<size_t>(pair) * 2;                                                                                 \
-            row_pair_function(packed + first_row * packed_row_bytes, scales + first_row * block_count, packed + (first_row + 1) * packed_row_bytes, \
-                              scales + (first_row + 1) * block_count, block_count, input, input_stride, token_count,                                \
-                              first_output + static_cast<size_t>(pair) * first_pair_stride, first_token_stride,                                     \
-                              second_output + static_cast<size_t>(pair) * second_pair_stride, second_token_stride);                                 \
-        }                                                                                                                                           \
-    }
-
 NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(scalar_matmul_row_pairs, scalar_matmul_rows2)
 
 void register_scalar_mxfp4_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept
@@ -447,3 +447,5 @@ void register_scalar_mxfp4_macro_ops(CpuMacroOps& macro_ops) noexcept
 
 } // namespace moe
 } // namespace ncnn
+
+#undef NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL

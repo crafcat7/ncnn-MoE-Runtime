@@ -117,8 +117,10 @@ GatedResidual_vulkan::~GatedResidual_vulkan()
 {
     if (d->context)
     {
-        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        std::mutex& cmd_mutex = d->context->command_mutex();
+        cmd_mutex.lock();
         d->norm.release();
+        cmd_mutex.unlock();
     }
 }
 
@@ -163,14 +165,29 @@ std::shared_ptr<GatedResidual_vulkan> GatedResidual_vulkan::create(const WeightS
     impl.epsilon = descriptor.norm_epsilon;
     impl.offset = descriptor.norm_weight_offset;
 
-    const std::lock_guard<std::mutex> lock(impl.context->command_mutex());
-    impl.pipeline = residual_pipeline(impl.context, impl.opt, 0xfffffffeU);
-    if (!impl.pipeline)
-        return {};
-
-    ncnn::VkCompute cmd(impl.context->device());
-    if (!residual_float_weight(weights.at(plan.norm_weight), impl.norm, cmd, impl.opt)
-        || submit_wait(cmd, impl.context->device()) != 0)
+    std::mutex& cmd_mutex = impl.context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
+    {
+        impl.pipeline = residual_pipeline(impl.context, impl.opt, 0xfffffffeU);
+        if (impl.pipeline)
+        {
+            ncnn::VkCompute cmd(impl.context->device());
+            if (residual_float_weight(weights.at(plan.norm_weight), impl.norm, cmd, impl.opt)
+                && submit_wait(cmd, impl.context->device()) == 0)
+            {
+                ok = true;
+            }
+        }
+    }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    if (!ok)
         return {};
 
     return result;

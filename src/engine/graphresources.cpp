@@ -22,6 +22,13 @@
 namespace ncnn {
 namespace moe {
 
+// Retains file-backed expert cache leases for a resident Vulkan expert bank.
+struct BankExpertLeases
+{
+    ExpertCacheLease gate;
+    ExpertCacheLease up;
+};
+
 static std::map<uint32_t, GpuResourceRequest> graph_resource_requests(const ModelGraphMemoryPlan& graph, uint32_t sessions)
 {
     std::map<uint32_t, GpuResourceRequest> requests;
@@ -196,12 +203,7 @@ static Result<ExpertBankWeights_vulkan> load_bank_expert(const CompiledModel& mo
 {
     ExpertBankWeights_vulkan result = bank_expert_weights(model, expert);
     if (!deferred_bank_weight(result.gate_up) && !deferred_bank_weight(result.up) && !deferred_bank_weight(result.down)) return result;
-    struct Leases
-    {
-        ExpertCacheLease gate;
-        ExpertCacheLease up;
-    };
-    auto owner = std::make_shared<Leases>();
+    auto owner = std::make_shared<BankExpertLeases>();
     auto gate = cache.acquire_pair(*result.gate_up, *result.down);
     if (!gate) return gate.error();
     owner->gate = std::move(gate).value();
@@ -483,21 +485,16 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
     return prepare_graph(model, prefill_rows);
 }
 
-Result<uint64_t> ensure_graph(const CompiledModel& model, uint64_t rows, uint64_t context_tokens, uint32_t sequence_count)
+static Result<uint64_t> ensure_graph_locked(const CompiledModel& model,
+                                            GraphResources& resources,
+                                            uint64_t rows,
+                                            uint64_t context_tokens,
+                                            uint32_t sequence_count)
 {
-    // Direct compiler clients may manage allocation themselves. Runtime loads
-    // always initialize the shared graph resource domain before publishing.
-    if (!model.graph_resources)
-        return uint64_t{0};
-    GraphResources& resources = *model.graph_resources;
     if (model.memory_plan.gpu_devices.empty())
-    {
-        const std::lock_guard<std::mutex> lock(resources.mutex);
         return resources.plan.host_output_slot_size;
-    }
     // The row count may decrease when context grows. Read the shape under one
     // lock so concurrent Sessions cannot combine dimensions from two plans.
-    const std::lock_guard<std::mutex> lock(resources.mutex);
     if (rows <= resources.plan.prefill_rows && context_tokens <= resources.plan.context_tokens
         && sequence_count <= resources.plan.sequence_count)
         return resources.plan.host_output_slot_size;
@@ -552,6 +549,28 @@ Result<uint64_t> ensure_graph(const CompiledModel& model, uint64_t rows, uint64_
                          + ", context=" + std::to_string(next_context)
                          + ", submission_rows=" + std::to_string(candidate_sub_rows) + ")"};
     }
+}
+
+Result<uint64_t> ensure_graph(const CompiledModel& model, uint64_t rows, uint64_t context_tokens, uint32_t sequence_count)
+{
+    // Direct compiler clients may manage allocation themselves. Runtime loads
+    // always initialize the shared graph resource domain before publishing.
+    if (!model.graph_resources)
+        return uint64_t{0};
+    GraphResources& resources = *model.graph_resources;
+    resources.mutex.lock();
+    Result<uint64_t> result = Error{ErrorCode::InternalError, "ensure_graph failed"};
+    try
+    {
+        result = ensure_graph_locked(model, resources, rows, context_tokens, sequence_count);
+    }
+    catch (...)
+    {
+        resources.mutex.unlock();
+        throw;
+    }
+    resources.mutex.unlock();
+    return result;
 }
 
 Result<size_t> admit_prefill_chunk(const CompiledModel& model,

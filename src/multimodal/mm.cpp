@@ -771,7 +771,27 @@ Result<VisOut> MmEngine::enc_patches(std::span<const float> patches,
                                      uint32_t h,
                                      uint32_t w)
 {
-    const std::lock_guard<std::mutex> lock(m_mu);
+    m_mu.lock();
+    Result<VisOut> result = Error{ErrorCode::InternalError, "Vision forward failed"};
+    try
+    {
+        result = enc_patches_locked(patches, pos, t, h, w);
+    }
+    catch (...)
+    {
+        m_mu.unlock();
+        throw;
+    }
+    m_mu.unlock();
+    return result;
+}
+
+Result<VisOut> MmEngine::enc_patches_locked(std::span<const float> patches,
+                                            std::span<const int32_t> pos,
+                                            uint32_t t,
+                                            uint32_t h,
+                                            uint32_t w)
+{
     auto st = load_vis_enc();
     if (!st)
         return st.error();
@@ -1477,7 +1497,23 @@ Result<VisOut> MmEngine::enc_bmp_l24sq(const std::vector<BmpImg>& images)
 
 Result<std::vector<uint8_t>> MmEngine::dec_bmp(std::span<const int32_t> codes, uint32_t height, uint32_t width)
 {
-    const std::lock_guard<std::mutex> lock(m_mu);
+    m_mu.lock();
+    Result<std::vector<uint8_t>> result = Error{ErrorCode::InternalError, "L24SQ decode failed"};
+    try
+    {
+        result = dec_bmp_locked(codes, height, width);
+    }
+    catch (...)
+    {
+        m_mu.unlock();
+        throw;
+    }
+    m_mu.unlock();
+    return result;
+}
+
+Result<std::vector<uint8_t>> MmEngine::dec_bmp_locked(std::span<const int32_t> codes, uint32_t height, uint32_t width)
+{
     auto st = load_vis_dec();
     if (!st)
         return st.error();

@@ -46,8 +46,10 @@ ExpertBank_vulkan::~ExpertBank_vulkan()
         const auto gate_up = d->gate_up;
         const auto down = d->down;
         const auto combine = d->combine;
-        const std::lock_guard<std::mutex> lock(context->command_mutex());
+        std::mutex& cmd_mutex = context->command_mutex();
+        cmd_mutex.lock();
         d.reset();
+        cmd_mutex.unlock();
     }
 }
 

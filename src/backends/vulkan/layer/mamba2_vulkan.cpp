@@ -188,19 +188,29 @@ std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloa
     impl.norm_constants[2].f = norm_epsilon;
 
     {
-        const std::lock_guard<std::mutex> lock(impl.vulkan_context->command_mutex());
-        if (!create_pipeline(impl.vulkan_context, mamba2_conv_shader,
-                             static_cast<int>(sizeof(mamba2_conv_shader) - 1),
-                             impl.opt, 0, 0, 64, impl.conv_pipe)
-            || !create_pipeline(impl.vulkan_context, mamba2_ssm_shader,
-                                static_cast<int>(sizeof(mamba2_ssm_shader) - 1),
-                                impl.opt, 0, 0, 64, impl.ssm_pipe)
-            || !create_pipeline(impl.vulkan_context, mamba2_group_norm_shader,
-                                static_cast<int>(sizeof(mamba2_group_norm_shader) - 1),
-                                impl.opt, 0, 0, 64, impl.norm_pipe))
+        std::mutex& cmd_mutex = impl.vulkan_context->command_mutex();
+        cmd_mutex.lock();
+        bool pipelines_ok = false;
+        try
         {
-            return {};
+            pipelines_ok = create_pipeline(impl.vulkan_context, mamba2_conv_shader,
+                                           static_cast<int>(sizeof(mamba2_conv_shader) - 1),
+                                           impl.opt, 0, 0, 64, impl.conv_pipe)
+                           && create_pipeline(impl.vulkan_context, mamba2_ssm_shader,
+                                              static_cast<int>(sizeof(mamba2_ssm_shader) - 1),
+                                              impl.opt, 0, 0, 64, impl.ssm_pipe)
+                           && create_pipeline(impl.vulkan_context, mamba2_group_norm_shader,
+                                              static_cast<int>(sizeof(mamba2_group_norm_shader) - 1),
+                                              impl.opt, 0, 0, 64, impl.norm_pipe);
         }
+        catch (...)
+        {
+            cmd_mutex.unlock();
+            throw;
+        }
+        cmd_mutex.unlock();
+        if (!pipelines_ok)
+            return {};
     }
 
     impl.weight_allocator.reset(new ncnn::VkWeightAllocator(impl.vulkan_context->device(),
@@ -239,20 +249,30 @@ std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloa
     upload_option.workspace_vkallocator = impl.weight_allocator.get();
     upload_option.staging_vkallocator = impl.weight_staging_allocator.get();
     {
-        const std::lock_guard<std::mutex> lock(impl.vulkan_context->command_mutex());
-        ncnn::VkTransfer cmd(impl.vulkan_context->device());
-        cmd.record_upload(conv_model, impl.conv_weight, upload_option);
-        cmd.record_upload(conv_bias_model, impl.conv_bias, upload_option);
-        cmd.record_upload(a_model, impl.a_log, upload_option);
-        cmd.record_upload(d_model, impl.d_param, upload_option);
-        cmd.record_upload(dt_model, impl.dt_bias, upload_option);
-        cmd.record_upload(norm_model, impl.norm_weight, upload_option);
-        if (impl.conv_weight.empty() || impl.conv_bias.empty() || impl.a_log.empty()
-            || impl.d_param.empty() || impl.dt_bias.empty() || impl.norm_weight.empty()
-            || cmd.submit_and_wait() != 0)
+        std::mutex& cmd_mutex = impl.vulkan_context->command_mutex();
+        cmd_mutex.lock();
+        bool upload_ok = false;
+        try
         {
-            return {};
+            ncnn::VkTransfer cmd(impl.vulkan_context->device());
+            cmd.record_upload(conv_model, impl.conv_weight, upload_option);
+            cmd.record_upload(conv_bias_model, impl.conv_bias, upload_option);
+            cmd.record_upload(a_model, impl.a_log, upload_option);
+            cmd.record_upload(d_model, impl.d_param, upload_option);
+            cmd.record_upload(dt_model, impl.dt_bias, upload_option);
+            cmd.record_upload(norm_model, impl.norm_weight, upload_option);
+            upload_ok = !impl.conv_weight.empty() && !impl.conv_bias.empty() && !impl.a_log.empty()
+                        && !impl.d_param.empty() && !impl.dt_bias.empty() && !impl.norm_weight.empty()
+                        && cmd.submit_and_wait() == 0;
         }
+        catch (...)
+        {
+            cmd_mutex.unlock();
+            throw;
+        }
+        cmd_mutex.unlock();
+        if (!upload_ok)
+            return {};
     }
     rearm_read(impl.conv_weight);
     rearm_read(impl.conv_bias);

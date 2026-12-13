@@ -36,6 +36,50 @@
 namespace ncnn {
 namespace moe {
 
+// Describes a shader source blob and destination pipeline handle to initialize.
+struct LatentPipelineSpec
+{
+    const char* src;
+    int len;
+    std::shared_ptr<ncnn::Pipeline>* dst;
+};
+
+// Holds per-row device staging buffers and RoPE tables during latent forward.
+struct LatentRowWork
+{
+    std::shared_ptr<LatentCache_vulkan> state;
+    ncnn::VkMat window_staging;
+    ncnn::VkMat compressed_staging;
+    ncnn::VkMat index_staging;
+    ncnn::VkMat rope_staging;
+    ncnn::VkMat uploaded_window;
+    ncnn::VkMat uploaded_compressed;
+    ncnn::VkMat indices;
+    ncnn::VkMat rope;
+    ncnn::VkMat previous_compressed;
+    std::vector<float> coefficients;
+};
+
+// Tracks packed shadow slice offsets within a shared recording download buffer.
+struct LatentShadowView
+{
+    ncnn::VkMat* value;
+    uint64_t offset;
+    uint32_t count;
+};
+
+static void rollback_latent_mirror(std::span<LayerCache* const> caches,
+                                   VulkanRuntimeState* runtime_state) noexcept
+{
+    if (runtime_state)
+        runtime_state->attention_cpu_fallbacks += caches.size();
+    for (LayerCache* cache : caches)
+    {
+        cache->latent_device_state.reset();
+        cache->device_allocated_size = 0;
+    }
+}
+
 std::vector<uint64_t> LatentAttention_vulkan::scratch_elements(const AttentionBlockPlan& plan, uint32_t hidden,
                                                                uint32_t rows, uint32_t context_tokens)
 {
@@ -247,6 +291,24 @@ public:
     ncnn::VkMat index_compressor_norm;
     ncnn::VkMat index_compressor_position;
     bool prepared = false;
+
+    bool forward_batch_locked(std::span<const uint64_t> positions,
+                              std::span<LayerCache* const> caches,
+                              std::span<const LatentAttentionRowContext> contexts,
+                              const ActivationBuffer& query,
+                              const DeviceTensor_vulkan* device_query,
+                              ActivationBuffer& output,
+                              std::vector<LatentRowWork>& work,
+                              VkTransferSlot& transfer_slot,
+                              VulkanRuntimeState& runtime_state);
+
+    bool forward_value_batch_locked(std::span<const uint64_t> positions,
+                                    std::span<LayerCache* const> caches,
+                                    const ActivationBuffer& query,
+                                    const ActivationBuffer& key_value,
+                                    const ActivationBuffer& gate,
+                                    ActivationBuffer& output,
+                                    VkTransferSlot& transfer_slot);
 };
 
 uint64_t LatentCache_vulkan::allocated_bytes() const noexcept
@@ -305,133 +367,61 @@ std::shared_ptr<LatentAttention_vulkan> LatentAttention_vulkan::create(const Att
         implementation.host_sinks.assign(plan.head_count, -1.0e30f);
 
     {
-        const std::lock_guard<std::mutex> lock(implementation.context->command_mutex());
-        struct PipelineSpec
-        {
-            const char* src;
-            int len;
-            std::shared_ptr<ncnn::Pipeline>* dst;
-        };
-        const PipelineSpec required[] = {
+        std::mutex& cmd_mutex = implementation.context->command_mutex();
+        cmd_mutex.lock();
+        const LatentPipelineSpec required[] = {
             {latent_attention_query_shader, static_cast<int>(sizeof(latent_attention_query_shader) - 1), &implementation.query_pipeline},
             {latent_attention_cache_append_shader, static_cast<int>(sizeof(latent_attention_cache_append_shader) - 1), &implementation.append_pipeline},
             {latent_attention_core_shader, static_cast<int>(sizeof(latent_attention_core_shader) - 1), &implementation.attention_pipeline},
         };
-        for (const PipelineSpec& entry : required)
+        try
         {
-            if (!create_pipeline(implementation.context, entry.src, entry.len,
-                                 implementation.opt, 0, 0, 128, *entry.dst))
+            for (const LatentPipelineSpec& entry : required)
             {
-                return {};
+                if (!create_pipeline(implementation.context, entry.src, entry.len,
+                                     implementation.opt, 0, 0, 128, *entry.dst))
+                {
+                    cmd_mutex.unlock();
+                    return {};
+                }
+            }
+            // Parallel scoring is optional; expanded-value MLA records its core directly.
+            if (!latent_value)
+            {
+                (void)create_pipeline(implementation.context, latent_attention_score_shader,
+                                      static_cast<int>(sizeof(latent_attention_score_shader) - 1),
+                                      implementation.opt, 0, 0, 128, implementation.score_pipeline);
+                (void)create_pipeline(implementation.context, latent_attention_scored_core_shader,
+                                      static_cast<int>(sizeof(latent_attention_scored_core_shader) - 1),
+                                      implementation.opt, 0, 0, 128, implementation.scored_attention_pipeline);
             }
         }
-        // Parallel scoring is optional; expanded-value MLA records its core directly.
-        if (!latent_value)
+        catch (...)
         {
-            (void)create_pipeline(implementation.context, latent_attention_score_shader,
-                                  static_cast<int>(sizeof(latent_attention_score_shader) - 1),
-                                  implementation.opt, 0, 0, 128, implementation.score_pipeline);
-            (void)create_pipeline(implementation.context, latent_attention_scored_core_shader,
-                                  static_cast<int>(sizeof(latent_attention_scored_core_shader) - 1),
-                                  implementation.opt, 0, 0, 128, implementation.scored_attention_pipeline);
+            cmd_mutex.unlock();
+            throw;
         }
+        cmd_mutex.unlock();
     }
     return result;
 }
 
-bool LatentAttention_vulkan::forward_batch(std::span<const uint64_t> positions,
-                                           std::span<LayerCache* const> caches,
-                                           std::span<const LatentAttentionRowContext> contexts,
-                                           const ActivationBuffer& query,
-                                           const DeviceTensor_vulkan* device_query,
-                                           ActivationBuffer& output) const
+bool LatentAttention_vulkan::Implementation::forward_batch_locked(std::span<const uint64_t> positions,
+                                                                  std::span<LayerCache* const> caches,
+                                                                  std::span<const LatentAttentionRowContext> contexts,
+                                                                  const ActivationBuffer& query,
+                                                                  const DeviceTensor_vulkan* device_query,
+                                                                  ActivationBuffer& output,
+                                                                  std::vector<LatentRowWork>& work,
+                                                                  VkTransferSlot& transfer_slot,
+                                                                  VulkanRuntimeState& runtime_state)
 {
-    Implementation& implementation = *d;
-    const AttentionBlockPlan& plan = implementation.plan;
-    if (has_flag(plan.flags, AttentionBlockLatentValue))
-        return false;
-
+    Implementation& implementation = *this;
     const size_t rows = positions.size();
     const uint32_t query_columns = plan.head_count * plan.head_dimension;
-    if (rows == 0 || rows != caches.size() || rows != contexts.size()
-        || rows > static_cast<size_t>(std::numeric_limits<int>::max()))
-    {
-        return false;
-    }
-
     const ncnn::VkMat* retained_query = device_query ? device_query->value() : nullptr;
     const uint64_t window_elements = static_cast<uint64_t>(plan.sliding_window) * plan.head_dimension;
 
-    for (size_t row = 0; row < rows; ++row)
-    {
-        const LayerCache* cache = caches[row];
-        const LatentAttentionRowContext& context = contexts[row];
-        if (!cache || positions[row] == std::numeric_limits<uint64_t>::max()
-            || cache->latent_token_count != positions[row] + 1
-            || cache->latent_window.size() != window_elements
-            || cache->latent_compressed.size() % plan.head_dimension != 0
-            || cache->latent_compressed.size() / plan.head_dimension != context.compressed_count
-            || context.window_count == 0 || context.window_count > plan.sliding_window
-            || context.window_begin > positions[row]
-            || positions[row] + 1 - context.window_begin != context.window_count)
-        {
-            return false;
-        }
-        for (size_t previous = 0; previous < row; ++previous)
-        {
-            if (caches[previous] == cache)
-                return false;
-        }
-        if (context.selected_compressed_indices)
-        {
-            if (context.compressed_indices.size() > std::numeric_limits<uint32_t>::max())
-                return false;
-            for (uint32_t index : context.compressed_indices)
-            {
-                if (index >= context.compressed_count)
-                    return false;
-            }
-        }
-    }
-
-    struct RowWork
-    {
-        std::shared_ptr<LatentCache_vulkan> state;
-        ncnn::VkMat window_staging;
-        ncnn::VkMat compressed_staging;
-        ncnn::VkMat index_staging;
-        ncnn::VkMat rope_staging;
-        ncnn::VkMat uploaded_window;
-        ncnn::VkMat uploaded_compressed;
-        ncnn::VkMat indices;
-        ncnn::VkMat rope;
-        ncnn::VkMat previous_compressed;
-        std::vector<float> coefficients;
-    };
-    std::vector<RowWork> work(rows);
-    VulkanRuntimeState& runtime_state = implementation.context->runtime_state();
-    struct MirrorGuard
-    {
-        std::span<LayerCache* const> caches;
-        VulkanRuntimeState& runtime_state;
-        bool committed = false;
-
-        ~MirrorGuard()
-        {
-            if (committed)
-                return;
-            runtime_state.attention_cpu_fallbacks += caches.size();
-            for (LayerCache* cache : caches)
-            {
-                cache->latent_device_state.reset();
-                cache->device_allocated_size = 0;
-            }
-        }
-    } mirror_guard{caches, runtime_state};
-
-    VkTransferLease transfer_lease = implementation.context->acquire_transfer_slot();
-    VkTransferSlot& transfer_slot = transfer_lease.slot();
-    const std::lock_guard<std::mutex> lock(implementation.context->command_mutex());
     ncnn::VkCompute& cmd = *transfer_slot.command;
     if (transfer_slot.command_used && cmd.reset() != 0)
         return false;
@@ -478,7 +468,7 @@ bool LatentAttention_vulkan::forward_batch(std::span<const uint64_t> positions,
 
     for (size_t row = 0; row < rows; ++row)
     {
-        RowWork& current = work[row];
+        LatentRowWork& current = work[row];
         LayerCache& cache = *caches[row];
         const LatentAttentionRowContext& context = contexts[row];
         const bool shared_state = cache.latent_device_state && cache.latent_device_state.use_count() != 1;
@@ -620,8 +610,8 @@ bool LatentAttention_vulkan::forward_batch(std::span<const uint64_t> positions,
     std::vector<ncnn::VkMat> projection_storage;
     const uint32_t output_columns = implementation.output_b.output_columns();
     const DType output_dtype = output.dtype();
-    if (!implementation.output_a.record(attention, output_rank, cmd, d->opt, projection_storage)
-        || !implementation.output_b.record(output_rank, final_output, cmd, d->opt, projection_storage)
+    if (!implementation.output_a.record(attention, output_rank, cmd, opt, projection_storage)
+        || !implementation.output_b.record(output_rank, final_output, cmd, opt, projection_storage)
         || !prepare_staging_batch(transfer_slot.download, rows, output_columns,
                                   transfer_slot.staging_allocator, output.element_size())
         || !record_staging_download(final_output, rows, output_columns, transfer_slot.download, cmd,
@@ -646,12 +636,89 @@ bool LatentAttention_vulkan::forward_batch(std::span<const uint64_t> positions,
         work[row].state->complete_state = false;
         caches[row]->device_allocated_size = work[row].state->allocated_bytes();
     }
-    mirror_guard.committed = true;
     ++runtime_state.compute_submissions;
     runtime_state.batch_uploads += uploads;
     ++runtime_state.batch_downloads;
     runtime_state.attention_blocks += rows;
     return true;
+}
+
+bool LatentAttention_vulkan::forward_batch(std::span<const uint64_t> positions,
+                                           std::span<LayerCache* const> caches,
+                                           std::span<const LatentAttentionRowContext> contexts,
+                                           const ActivationBuffer& query,
+                                           const DeviceTensor_vulkan* device_query,
+                                           ActivationBuffer& output) const
+{
+    Implementation& implementation = *d;
+    const AttentionBlockPlan& plan = implementation.plan;
+    if (has_flag(plan.flags, AttentionBlockLatentValue))
+        return false;
+
+    const size_t rows = positions.size();
+    const uint32_t query_columns = plan.head_count * plan.head_dimension;
+    if (rows == 0 || rows != caches.size() || rows != contexts.size()
+        || rows > static_cast<size_t>(std::numeric_limits<int>::max()))
+    {
+        return false;
+    }
+
+    const ncnn::VkMat* retained_query = device_query ? device_query->value() : nullptr;
+    const uint64_t window_elements = static_cast<uint64_t>(plan.sliding_window) * plan.head_dimension;
+
+    for (size_t row = 0; row < rows; ++row)
+    {
+        const LayerCache* cache = caches[row];
+        const LatentAttentionRowContext& context = contexts[row];
+        if (!cache || positions[row] == std::numeric_limits<uint64_t>::max()
+            || cache->latent_token_count != positions[row] + 1
+            || cache->latent_window.size() != window_elements
+            || cache->latent_compressed.size() % plan.head_dimension != 0
+            || cache->latent_compressed.size() / plan.head_dimension != context.compressed_count
+            || context.window_count == 0 || context.window_count > plan.sliding_window
+            || context.window_begin > positions[row]
+            || positions[row] + 1 - context.window_begin != context.window_count)
+        {
+            return false;
+        }
+        for (size_t previous = 0; previous < row; ++previous)
+        {
+            if (caches[previous] == cache)
+                return false;
+        }
+        if (context.selected_compressed_indices)
+        {
+            if (context.compressed_indices.size() > std::numeric_limits<uint32_t>::max())
+                return false;
+            for (uint32_t index : context.compressed_indices)
+            {
+                if (index >= context.compressed_count)
+                    return false;
+            }
+        }
+    }
+
+    std::vector<LatentRowWork> work(rows);
+    VulkanRuntimeState& runtime_state = implementation.context->runtime_state();
+    VkTransferLease transfer_lease = implementation.context->acquire_transfer_slot();
+    VkTransferSlot& transfer_slot = transfer_lease.slot();
+    std::mutex& cmd_mutex = implementation.context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
+    {
+        ok = implementation.forward_batch_locked(positions, caches, contexts, query, device_query, output, work, transfer_slot, runtime_state);
+    }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        rollback_latent_mirror(caches, &runtime_state);
+        throw;
+    }
+    cmd_mutex.unlock();
+    if (!ok)
+        rollback_latent_mirror(caches, &runtime_state);
+    return ok;
 }
 
 struct LatentRecordedRow_vulkan
@@ -950,58 +1017,18 @@ bool LatentAttentionWork_vulkan::commit()
     return true;
 }
 
-bool LatentAttention_vulkan::forward_value_batch(std::span<const uint64_t> positions,
-                                                 std::span<LayerCache* const> caches,
-                                                 const ActivationBuffer& query,
-                                                 const ActivationBuffer& key_value,
-                                                 const ActivationBuffer& gate,
-                                                 ActivationBuffer& output) const
+bool LatentAttention_vulkan::Implementation::forward_value_batch_locked(std::span<const uint64_t> positions,
+                                                                        std::span<LayerCache* const> caches,
+                                                                        const ActivationBuffer& query,
+                                                                        const ActivationBuffer& key_value,
+                                                                        const ActivationBuffer& gate,
+                                                                        ActivationBuffer& output,
+                                                                        VkTransferSlot& transfer_slot)
 {
-    Implementation& implementation = *d;
-    const AttentionBlockPlan& plan = implementation.plan;
+    Implementation& implementation = *this;
     const size_t rows = positions.size();
     const uint32_t width = plan.head_dimension;
     const uint32_t query_columns = plan.head_count * width;
-    if (!has_flag(plan.flags, AttentionBlockLatentValue) || rows == 0 || rows != caches.size()
-        || rows > static_cast<size_t>(std::numeric_limits<int>::max())
-        || width > 640 || plan.rope_head_dimension > width)
-    {
-        return false;
-    }
-
-    for (size_t row = 0; row < rows; ++row)
-    {
-        const LayerCache* cache = caches[row];
-        if (!cache || cache->transaction.latent_active
-            || positions[row] == std::numeric_limits<uint64_t>::max()
-            || cache->latent_token_count < positions[row] + 1
-            || cache->latent_window.size() < static_cast<size_t>(positions[row] + 1) * width
-            || positions[row] + 1 > std::numeric_limits<uint32_t>::max())
-        {
-            return false;
-        }
-    }
-
-    struct MirrorGuard
-    {
-        std::span<LayerCache* const> caches;
-        bool committed = false;
-
-        ~MirrorGuard()
-        {
-            if (committed)
-                return;
-            for (LayerCache* cache : caches)
-            {
-                cache->latent_device_state.reset();
-                cache->device_allocated_size = 0;
-            }
-        }
-    } mirror_guard{caches};
-
-    VkTransferLease transfer_lease = implementation.context->acquire_transfer_slot();
-    VkTransferSlot& transfer_slot = transfer_lease.slot();
-    const std::lock_guard<std::mutex> lock(implementation.context->command_mutex());
     ncnn::VkCompute& cmd = *transfer_slot.command;
     if (transfer_slot.command_used && cmd.reset() != 0)
         return false;
@@ -1158,8 +1185,8 @@ bool LatentAttention_vulkan::forward_value_batch(std::span<const uint64_t> posit
     std::vector<ncnn::VkMat> projection_storage;
     const uint32_t output_columns = implementation.output_b.output_columns();
     const DType output_dtype = output.dtype();
-    if (!implementation.output_a.record(attention, output_rank, cmd, d->opt, projection_storage)
-        || !implementation.output_b.record(output_rank, final_output, cmd, d->opt, projection_storage)
+    if (!implementation.output_a.record(attention, output_rank, cmd, opt, projection_storage)
+        || !implementation.output_b.record(output_rank, final_output, cmd, opt, projection_storage)
         || !prepare_staging_batch(transfer_slot.download, rows, output_columns,
                                   transfer_slot.staging_allocator, output.element_size())
         || !record_staging_download(final_output, rows, output_columns, transfer_slot.download, cmd,
@@ -1185,8 +1212,59 @@ bool LatentAttention_vulkan::forward_value_batch(std::span<const uint64_t> posit
     runtime_state.batch_uploads += uploads;
     runtime_state.batch_downloads += 1;
     runtime_state.attention_blocks += rows;
-    mirror_guard.committed = true;
     return true;
+}
+
+bool LatentAttention_vulkan::forward_value_batch(std::span<const uint64_t> positions,
+                                                 std::span<LayerCache* const> caches,
+                                                 const ActivationBuffer& query,
+                                                 const ActivationBuffer& key_value,
+                                                 const ActivationBuffer& gate,
+                                                 ActivationBuffer& output) const
+{
+    Implementation& implementation = *d;
+    const AttentionBlockPlan& plan = implementation.plan;
+    const size_t rows = positions.size();
+    const uint32_t width = plan.head_dimension;
+    if (!has_flag(plan.flags, AttentionBlockLatentValue) || rows == 0 || rows != caches.size()
+        || rows > static_cast<size_t>(std::numeric_limits<int>::max())
+        || width > 640 || plan.rope_head_dimension > width)
+    {
+        return false;
+    }
+
+    for (size_t row = 0; row < rows; ++row)
+    {
+        const LayerCache* cache = caches[row];
+        if (!cache || cache->transaction.latent_active
+            || positions[row] == std::numeric_limits<uint64_t>::max()
+            || cache->latent_token_count < positions[row] + 1
+            || cache->latent_window.size() < static_cast<size_t>(positions[row] + 1) * width
+            || positions[row] + 1 > std::numeric_limits<uint32_t>::max())
+        {
+            return false;
+        }
+    }
+
+    VkTransferLease transfer_lease = implementation.context->acquire_transfer_slot();
+    VkTransferSlot& transfer_slot = transfer_lease.slot();
+    std::mutex& cmd_mutex = implementation.context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
+    {
+        ok = implementation.forward_value_batch_locked(positions, caches, query, key_value, gate, output, transfer_slot);
+    }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        rollback_latent_mirror(caches, nullptr);
+        throw;
+    }
+    cmd_mutex.unlock();
+    if (!ok)
+        rollback_latent_mirror(caches, nullptr);
+    return ok;
 }
 
 bool LatentAttention_vulkan::forward_projected_batch(const ActivationBuffer& input,
@@ -1194,36 +1272,45 @@ bool LatentAttention_vulkan::forward_projected_batch(const ActivationBuffer& inp
                                                      std::span<LayerCache* const> caches,
                                                      ActivationBuffer& output) const
 {
-    const std::lock_guard<std::mutex> lock(d->context->command_mutex());
-    ncnn::VkCompute cmd(d->context->device());
-    ncnn::VkMat input_staging;
-    ncnn::VkMat device_input;
-    ncnn::VkMat device_output;
-    ncnn::VkMat output_staging;
-    LatentAttentionWork_vulkan work;
-    VulkanRuntimeState& state = d->context->runtime_state();
-    if (!fill_staging_upload(input, input_staging, d->context->staging_allocator())
-        || !record_mapped_act_upload(input_staging, device_input, cmd, d->context->device(), d->opt, input.dtype())
-        || !record_batch(device_input, positions, caches, device_output, cmd, work)
-        || !prepare_staging_batch(output_staging, input.rows(), static_cast<uint32_t>(device_output.w),
-                                  d->context->staging_allocator(), output.element_size())
-        || !record_staging_download(device_output, input.rows(), static_cast<uint32_t>(device_output.w), output_staging,
-                                    cmd, d->context->device(), d->opt, output.dtype()))
+    std::mutex& cmd_mutex = d->context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
     {
-        return false;
+        ncnn::VkCompute cmd(d->context->device());
+        ncnn::VkMat input_staging;
+        ncnn::VkMat device_input;
+        ncnn::VkMat device_output;
+        ncnn::VkMat output_staging;
+        LatentAttentionWork_vulkan work;
+        VulkanRuntimeState& state = d->context->runtime_state();
+        if (fill_staging_upload(input, input_staging, d->context->staging_allocator())
+            && record_mapped_act_upload(input_staging, device_input, cmd, d->context->device(), d->opt, input.dtype())
+            && record_batch(device_input, positions, caches, device_output, cmd, work)
+            && prepare_staging_batch(output_staging, input.rows(), static_cast<uint32_t>(device_output.w),
+                                     d->context->staging_allocator(), output.element_size())
+            && record_staging_download(device_output, input.rows(), static_cast<uint32_t>(device_output.w), output_staging,
+                                       cmd, d->context->device(), d->opt, output.dtype())
+            && submit_wait(cmd, d->context->device()) == 0)
+        {
+            ActivationBuffer completed(input.rows(), static_cast<uint32_t>(device_output.w), output.dtype());
+            if (copy_staging_to_cpu_batch(output_staging, completed) && work.commit())
+            {
+                output.swap(completed);
+                ++state.compute_submissions;
+                ++state.batch_uploads;
+                ++state.batch_downloads;
+                ok = true;
+            }
+        }
     }
-    if (submit_wait(cmd, d->context->device()) != 0)
-        return false;
-
-    ActivationBuffer completed(input.rows(), static_cast<uint32_t>(device_output.w), output.dtype());
-    if (!copy_staging_to_cpu_batch(output_staging, completed) || !work.commit())
-        return false;
-
-    output.swap(completed);
-    ++state.compute_submissions;
-    ++state.batch_uploads;
-    ++state.batch_downloads;
-    return true;
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    return ok;
 }
 
 bool LatentAttention_vulkan::prepare(const WeightStore& weights, const CompiledOperatorTable& operators, uint64_t optimization_flags)
@@ -1316,82 +1403,95 @@ bool LatentAttention_vulkan::prepare(const WeightStore& weights, const CompiledO
         }
     }
 
-    const std::lock_guard<std::mutex> lock(implementation.context->command_mutex());
-    struct PipelineSpec
+    std::mutex& cmd_mutex = implementation.context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
     {
-        const char* src;
-        int len;
-        std::shared_ptr<ncnn::Pipeline>* dst;
-    };
-    const PipelineSpec required[] = {
-        {latent_attention_transform_shader, static_cast<int>(sizeof(latent_attention_transform_shader) - 1), &implementation.transform_pipeline},
-        {latent_attention_compress_shader, static_cast<int>(sizeof(latent_attention_compress_shader) - 1), &implementation.compressor_pipeline},
-        {latent_attention_index_score_shader, static_cast<int>(sizeof(latent_attention_index_score_shader) - 1), &implementation.index_score_pipeline},
-        {latent_attention_index_topk_shader, static_cast<int>(sizeof(latent_attention_index_topk_shader) - 1), &implementation.index_topk_pipeline},
-    };
-    for (const PipelineSpec& entry : required)
-    {
-        if (!create_pipeline(implementation.context, entry.src, entry.len,
-                             implementation.opt, 0, 0, 128, *entry.dst))
+        const LatentPipelineSpec required[] = {
+            {latent_attention_transform_shader, static_cast<int>(sizeof(latent_attention_transform_shader) - 1), &implementation.transform_pipeline},
+            {latent_attention_compress_shader, static_cast<int>(sizeof(latent_attention_compress_shader) - 1), &implementation.compressor_pipeline},
+            {latent_attention_index_score_shader, static_cast<int>(sizeof(latent_attention_index_score_shader) - 1), &implementation.index_score_pipeline},
+            {latent_attention_index_topk_shader, static_cast<int>(sizeof(latent_attention_index_topk_shader) - 1), &implementation.index_topk_pipeline},
+        };
+        for (const LatentPipelineSpec& entry : required)
         {
+            if (!create_pipeline(implementation.context, entry.src, entry.len,
+                                 implementation.opt, 0, 0, 128, *entry.dst))
+            {
+                cmd_mutex.unlock();
+                return false;
+            }
+        }
+
+        // Parallel selection is optional: unusual K or small shared memory falls back to GPU heap top-k.
+        if (plan.index_top_k > 0 && plan.index_top_k <= 1024
+            && implementation.context->device()->info.max_shared_memory_size() >= 8192)
+        {
+            (void)create_pipeline(implementation.context, latent_attention_index_sort_shader,
+                                  static_cast<int>(sizeof(latent_attention_index_sort_shader) - 1),
+                                  implementation.opt, 0, 0, 128, implementation.index_sort_pipeline);
+            (void)create_pipeline(implementation.context, latent_attention_index_merge_shader,
+                                  static_cast<int>(sizeof(latent_attention_index_merge_shader) - 1),
+                                  implementation.opt, 0, 0, 128, implementation.index_merge_pipeline);
+        }
+
+        ncnn::VkCompute cmd(implementation.context->device());
+        std::vector<ncnn::VkMat> staging;
+        const auto upload_constant = [&](const TensorData& tensor, uint64_t count, ncnn::VkMat& destination) {
+            ncnn::Mat host;
+            if (tensor.element_count() != count || !prepare_float_upload(tensor, host))
+                return false;
+            staging.emplace_back();
+            return fill_staging_values(host.data, count, sizeof(float), staging.back(), implementation.context->staging_allocator())
+                   && record_mapped_upload(staging.back(), destination, cmd, implementation.opt);
+        };
+        if (!upload_constant(weights.at(plan.key_value_norm_weight), plan.head_dimension, implementation.key_norm)
+            || !upload_constant(weights.at(plan.sinks), plan.head_count, implementation.sinks))
+        {
+            cmd_mutex.unlock();
             return false;
         }
-    }
-
-    // Parallel selection is optional: unusual K or small shared memory falls back to GPU heap top-k.
-    if (plan.index_top_k > 0 && plan.index_top_k <= 1024
-        && implementation.context->device()->info.max_shared_memory_size() >= 8192)
-    {
-        (void)create_pipeline(implementation.context, latent_attention_index_sort_shader,
-                              static_cast<int>(sizeof(latent_attention_index_sort_shader) - 1),
-                              implementation.opt, 0, 0, 128, implementation.index_sort_pipeline);
-        (void)create_pipeline(implementation.context, latent_attention_index_merge_shader,
-                              static_cast<int>(sizeof(latent_attention_index_merge_shader) - 1),
-                              implementation.opt, 0, 0, 128, implementation.index_merge_pipeline);
-    }
-
-    ncnn::VkCompute cmd(implementation.context->device());
-    std::vector<ncnn::VkMat> staging;
-    const auto upload_constant = [&](const TensorData& tensor, uint64_t count, ncnn::VkMat& destination) {
-        ncnn::Mat host;
-        if (tensor.element_count() != count || !prepare_float_upload(tensor, host))
-            return false;
-        staging.emplace_back();
-        return fill_staging_values(host.data, count, sizeof(float), staging.back(), implementation.context->staging_allocator())
-               && record_mapped_upload(staging.back(), destination, cmd, implementation.opt);
-    };
-    if (!upload_constant(weights.at(plan.key_value_norm_weight), plan.head_dimension, implementation.key_norm)
-        || !upload_constant(weights.at(plan.sinks), plan.head_count, implementation.sinks))
-    {
-        return false;
-    }
-    if (plan.compression_ratio != 0)
-    {
-        const uint32_t multiplier = plan.compression_ratio == 4 ? 2 : 1;
-        if (!upload_constant(weights.at(plan.compressor_norm_weight), plan.head_dimension, implementation.compressor_norm)
-            || !upload_constant(weights.at(plan.compressor_position),
-                                static_cast<uint64_t>(plan.compression_ratio) * multiplier * plan.head_dimension,
-                                implementation.compressor_position))
+        if (plan.compression_ratio != 0)
         {
+            const uint32_t multiplier = plan.compression_ratio == 4 ? 2 : 1;
+            if (!upload_constant(weights.at(plan.compressor_norm_weight), plan.head_dimension, implementation.compressor_norm)
+                || !upload_constant(weights.at(plan.compressor_position),
+                                    static_cast<uint64_t>(plan.compression_ratio) * multiplier * plan.head_dimension,
+                                    implementation.compressor_position))
+            {
+                cmd_mutex.unlock();
+                return false;
+            }
+            if (plan.compression_ratio == 4
+                && (!upload_constant(weights.at(plan.indexer_compressor_norm_weight), plan.index_head_dimension,
+                                     implementation.index_compressor_norm)
+                    || !upload_constant(weights.at(plan.indexer_compressor_position),
+                                        static_cast<uint64_t>(plan.compression_ratio) * 2 * plan.index_head_dimension,
+                                        implementation.index_compressor_position)))
+            {
+                cmd_mutex.unlock();
+                return false;
+            }
+        }
+        if (submit_wait(cmd, implementation.context->device()) != 0)
+        {
+            cmd_mutex.unlock();
             return false;
         }
-        if (plan.compression_ratio == 4
-            && (!upload_constant(weights.at(plan.indexer_compressor_norm_weight), plan.index_head_dimension,
-                                 implementation.index_compressor_norm)
-                || !upload_constant(weights.at(plan.indexer_compressor_position),
-                                    static_cast<uint64_t>(plan.compression_ratio) * 2 * plan.index_head_dimension,
-                                    implementation.index_compressor_position)))
-        {
-            return false;
-        }
-    }
-    if (submit_wait(cmd, implementation.context->device()) != 0)
-        return false;
 
-    implementation.context->runtime_state().compute_submissions += 1;
-    implementation.context->runtime_state().batch_uploads += staging.size();
-    implementation.prepared = true;
-    return true;
+        implementation.context->runtime_state().compute_submissions += 1;
+        implementation.context->runtime_state().batch_uploads += staging.size();
+        implementation.prepared = true;
+        ok = true;
+    }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    return ok;
 }
 
 bool LatentAttention_vulkan::prepare_value(const WeightStore& weights,
@@ -1439,33 +1539,39 @@ bool LatentAttention_vulkan::prepare_value(const WeightStore& weights,
         return false;
     }
 
-    const std::lock_guard<std::mutex> lock(implementation.context->command_mutex());
-    ncnn::VkCompute cmd(implementation.context->device());
-    std::vector<ncnn::VkMat> staging;
-    const auto upload = [&](const void* values, size_t count, ncnn::VkMat& destination) {
-        staging.emplace_back();
-        return fill_staging_values(values, count, sizeof(float), staging.back(),
-                                   implementation.context->staging_allocator())
-               && record_mapped_upload(staging.back(), destination, cmd, implementation.opt);
-    };
-    if (!upload(norm_values.data, static_cast<size_t>(norm_values.w), implementation.key_norm)
-        || !upload(implementation.host_sinks.data(), implementation.host_sinks.size(), implementation.sinks))
+    std::mutex& cmd_mutex = implementation.context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
     {
-        return false;
+        ncnn::VkCompute cmd(implementation.context->device());
+        std::vector<ncnn::VkMat> staging;
+        const auto upload = [&](const void* values, size_t count, ncnn::VkMat& destination) {
+            staging.emplace_back();
+            return fill_staging_values(values, count, sizeof(float), staging.back(),
+                                       implementation.context->staging_allocator())
+                   && record_mapped_upload(staging.back(), destination, cmd, implementation.opt);
+        };
+        if (upload(norm_values.data, static_cast<size_t>(norm_values.w), implementation.key_norm)
+            && upload(implementation.host_sinks.data(), implementation.host_sinks.size(), implementation.sinks)
+            && create_pipeline(implementation.context, latent_attention_transform_shader,
+                               static_cast<int>(sizeof(latent_attention_transform_shader) - 1),
+                               implementation.opt, 0, 0, 128, implementation.transform_pipeline)
+            && submit_wait(cmd, implementation.context->device()) == 0)
+        {
+            implementation.context->runtime_state().compute_submissions += 1;
+            implementation.context->runtime_state().batch_uploads += staging.size();
+            implementation.prepared = true;
+            ok = true;
+        }
     }
-    if (!create_pipeline(implementation.context, latent_attention_transform_shader,
-                         static_cast<int>(sizeof(latent_attention_transform_shader) - 1),
-                         implementation.opt, 0, 0, 128, implementation.transform_pipeline))
+    catch (...)
     {
-        return false;
+        cmd_mutex.unlock();
+        throw;
     }
-    if (submit_wait(cmd, implementation.context->device()) != 0)
-        return false;
-
-    implementation.context->runtime_state().compute_submissions += 1;
-    implementation.context->runtime_state().batch_uploads += staging.size();
-    implementation.prepared = true;
-    return true;
+    cmd_mutex.unlock();
+    return ok;
 }
 
 bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
@@ -2200,13 +2306,7 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     recording.storage.push_back(output_rank);
     recording.storage.push_back(output);
 
-    struct ShadowView
-    {
-        ncnn::VkMat* value;
-        uint64_t offset;
-        uint32_t count;
-    };
-    std::vector<ShadowView> shadow_views;
+    std::vector<LatentShadowView> shadow_views;
     uint64_t shadow_count = 0;
     for (LatentRecordedRow_vulkan& row : recording.rows)
     {
@@ -2229,7 +2329,7 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     ncnn::VkMat packed_shadow;
     if (!allocate(packed_shadow, shadow_count))
         return false;
-    for (const ShadowView& view : shadow_views)
+    for (const LatentShadowView& view : shadow_views)
     {
         if (!record_latent_copy(implementation.append_pipeline.get(), *view.value, packed_shadow,
                                 view.count, view.offset, cmd))
@@ -2245,7 +2345,7 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     {
         return false;
     }
-    for (const ShadowView& view : shadow_views)
+    for (const LatentShadowView& view : shadow_views)
         *view.value = latent_flat_view(recording.shadow_staging, view.offset, view.count);
     recording.storage.push_back(packed_shadow);
     ++recording.downloads;

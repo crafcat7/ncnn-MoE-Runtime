@@ -79,23 +79,37 @@ std::shared_ptr<MoeCombine_vulkan> MoeCombine_vulkan::create(std::shared_ptr<Vul
     impl.context = std::move(context);
     impl.opt = make_vk_opt(*impl.context);
 
-    const std::lock_guard<std::mutex> lock(impl.context->command_mutex());
-    if (!create_pipeline(impl.context, moe_combine_shader,
-                         static_cast<int>(sizeof(moe_combine_shader) - 1),
-                         impl.opt, 0, 0, 128, impl.pipeline))
-        return {};
-
-    // The compact shader binds four sources and one output. Limits are cached
-    // device properties; unsupported devices retain the existing GPU CSR plan.
-    const auto& limits = impl.context->device()->info.physicalDeviceProperties().limits;
-    if (limits.maxPerStageDescriptorStorageBuffers >= 5
-        && limits.maxDescriptorSetStorageBuffers >= 5)
+    std::mutex& cmd_mutex = impl.context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
     {
-        if (!create_pipeline(impl.context, moe_combine_single_row_shader,
-                             static_cast<int>(sizeof(moe_combine_single_row_shader) - 1),
-                             impl.opt, 0, 0, 128, impl.single_row_pipeline))
-            return {};
+        if (create_pipeline(impl.context, moe_combine_shader,
+                            static_cast<int>(sizeof(moe_combine_shader) - 1),
+                            impl.opt, 0, 0, 128, impl.pipeline))
+        {
+            ok = true;
+            // The compact shader binds four sources and one output. Limits are cached
+            // device properties; unsupported devices retain the existing GPU CSR plan.
+            const auto& limits = impl.context->device()->info.physicalDeviceProperties().limits;
+            if (limits.maxPerStageDescriptorStorageBuffers >= 5
+                && limits.maxDescriptorSetStorageBuffers >= 5)
+            {
+                if (!create_pipeline(impl.context, moe_combine_single_row_shader,
+                                     static_cast<int>(sizeof(moe_combine_single_row_shader) - 1),
+                                     impl.opt, 0, 0, 128, impl.single_row_pipeline))
+                    ok = false;
+            }
+        }
     }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    if (!ok)
+        return {};
 
     return result;
 }
@@ -387,31 +401,41 @@ bool MoeCombine_vulkan::combine(std::span<const MoeCombineInput_vulkan> inputs,
     VkTransferLease lease = d->context->acquire_transfer_slot();
     VkTransferSlot& slot = lease.slot();
     VulkanRuntimeState& state = d->context->runtime_state();
-    const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+    std::mutex& cmd_mutex = d->context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
+    {
+        if (!slot.command_used || slot.command->reset() == 0)
+        {
+            slot.command_used = true;
 
-    if (slot.command_used && slot.command->reset() != 0)
-        return false;
-    slot.command_used = true;
-
-    ncnn::VkCompute& cmd = *slot.command;
-    ncnn::VkMat combined;
-    std::vector<ncnn::VkMat> storage;
-    uint64_t uploads = 0;
-    if (!record_inputs(inputs, rows, columns, shared_host, shared_device,
-                       combined, cmd, storage, uploads))
-        return false;
-
-    if (submit_wait(cmd, d->context->device()) != 0)
-        return false;
-
-    auto completed = std::make_shared<DeviceTensor_vulkan>();
-    if (!completed->assign_completed(combined, d->context))
-        return false;
-
-    ++state.compute_submissions;
-    state.batch_uploads += uploads;
-    output = std::move(completed);
-    return true;
+            ncnn::VkCompute& cmd = *slot.command;
+            ncnn::VkMat combined;
+            std::vector<ncnn::VkMat> storage;
+            uint64_t uploads = 0;
+            if (record_inputs(inputs, rows, columns, shared_host, shared_device,
+                              combined, cmd, storage, uploads)
+                && submit_wait(cmd, d->context->device()) == 0)
+            {
+                auto completed = std::make_shared<DeviceTensor_vulkan>();
+                if (completed->assign_completed(combined, d->context))
+                {
+                    ++state.compute_submissions;
+                    state.batch_uploads += uploads;
+                    output = std::move(completed);
+                    ok = true;
+                }
+            }
+        }
+    }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    return ok;
 }
 
 bool MoeCombine_vulkan::materialize(const DeviceTensor_vulkan& input, ActivationBuffer& output)

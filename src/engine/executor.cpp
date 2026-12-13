@@ -71,19 +71,15 @@ void record_vulkan_delta(SessionStatistics& stats,
     stats.vulkan_recurrent_submissions += after.recurrent_submissions - before.recurrent_submissions;
 }
 
-struct ScopedResidentContinuation
+static void cleanup_resident_continuation(std::shared_ptr<GpuSegmentContinuation_vulkan>& pending,
+                                          std::shared_ptr<ResidentFfnRegion_vulkan>& region) noexcept
 {
-    std::shared_ptr<GpuSegmentContinuation_vulkan>& pending;
-    std::shared_ptr<ResidentFfnRegion_vulkan>& region;
-
-    ~ScopedResidentContinuation()
-    {
-        // Region/worker owners may outlive this local reference. Invalidate
-        // submitted, unpublished state now, before another Session operation.
-        if (pending) pending->abort();
-        region.reset();
-    }
-};
+    // Region/worker owners may outlive this local reference. Invalidate
+    // submitted, unpublished state now, before another Session operation.
+    if (pending)
+        pending->abort();
+    region.reset();
+}
 
 static Result<void> open_region(const CompiledModel& model, LayerState& state,
                                 ExecutionBackend backend)
@@ -127,47 +123,24 @@ struct PendingRouterPrediction
     std::future<Result<RouterPredictionOutcome>> result;
 };
 
-struct ScopedLatentLayerWorkspace
+static void begin_latent_layer_workspace(LatentLayerWorkspace_vulkan& workspace,
+                                         std::vector<MoeCombineInput_vulkan>& combine_inputs) noexcept
 {
-    explicit ScopedLatentLayerWorkspace(LatentLayerWorkspace_vulkan& _workspace,
-                                        std::vector<MoeCombineInput_vulkan>& _combine_inputs)
-        : workspace(_workspace),
-          combine_inputs(_combine_inputs)
-    {
-        combine_inputs.clear();
-        workspace.reset();
-    }
-    ~ScopedLatentLayerWorkspace()
-    {
-        combine_inputs.clear();
-        workspace.reset();
-        // Bound inactive publication storage after a large prefill. Normal
-        // decode/batch capacities remain reusable for the next execution.
-        static constexpr uint64_t maximum_retained_host_size = 64 * 1024 * 1024;
-        if (workspace.allocated_bytes() > maximum_retained_host_size)
-            workspace.release();
-    }
-    LatentLayerWorkspace_vulkan& workspace;
-    std::vector<MoeCombineInput_vulkan>& combine_inputs;
-};
+    combine_inputs.clear();
+    workspace.reset();
+}
 
-struct ScopedGatedResidualWorkspace
+static void end_latent_layer_workspace(LatentLayerWorkspace_vulkan& workspace,
+                                       std::vector<MoeCombineInput_vulkan>& combine_inputs) noexcept
 {
-    GatedResidualWorkspace_vulkan& workspace;
-    explicit ScopedGatedResidualWorkspace(GatedResidualWorkspace_vulkan& value) : workspace(value)
-    { workspace.reset(); }
-    ~ScopedGatedResidualWorkspace()
-    { workspace.reset(); }
-};
-
-struct ScopedGpuSegmentWorkspace
-{
-    GpuSegmentWorkspace_vulkan& workspace;
-    explicit ScopedGpuSegmentWorkspace(GpuSegmentWorkspace_vulkan& value) : workspace(value)
-    { workspace.reset(); }
-    ~ScopedGpuSegmentWorkspace()
-    { workspace.reset(); }
-};
+    combine_inputs.clear();
+    workspace.reset();
+    // Bound inactive publication storage after a large prefill. Normal
+    // decode/batch capacities remain reusable for the next execution.
+    static const uint64_t maximum_retained_host_size = 64 * 1024 * 1024;
+    if (workspace.allocated_bytes() > maximum_retained_host_size)
+        workspace.release();
+}
 
 static void resolve_routes(const CompiledModel& model,
                            const CompiledLayerPlan& layer,
@@ -748,17 +721,17 @@ static void norm_fwd(const CompiledModel& model,
     return {};
 }
 
-Result<void> forward_model(const CompiledModel& model,
-                           std::span<const int32_t> input_ids,
-                           SessionStatistics& statistics,
-                           SessionState& state,
-                           uint64_t position_offset,
-                           LogitsOutput logits_output,
-                           std::span<const EmbeddingOverride> embedding_overrides,
-                           std::span<const int64_t> mrope_positions)
+static Result<void> forward_model_impl(const CompiledModel& model,
+                                       std::span<const int32_t> input_ids,
+                                       SessionStatistics& statistics,
+                                       SessionState& state,
+                                       uint64_t position_offset,
+                                       LogitsOutput logits_output,
+                                       std::span<const EmbeddingOverride> embedding_overrides,
+                                       std::span<const int64_t> mrope_positions,
+                                       std::shared_ptr<GpuSegmentContinuation_vulkan>& pending_continuation,
+                                       std::shared_ptr<ResidentFfnRegion_vulkan>& continuation_region)
 {
-    const CpuOpenMpThreadLimitScope openmp_scope;
-    const ScopedExpertBackendForeground backend_fg(model.expert_backend);
     const WeightStore& weights = model.weights;
     const std::vector<Layer>& layers = model.net.layers;
     if (attn_state_unknown(state))
@@ -852,10 +825,9 @@ Result<void> forward_model(const CompiledModel& model,
     bool norm_deferred = false;
     bool logits_done = false;
     LatentLayerWorkspace_vulkan& layer_workspace = state.latent_layer;
-    const ScopedLatentLayerWorkspace latent_workspace_scope(layer_workspace,
-                                                            state.expert_scratch.combine_inputs);
-    const ScopedGatedResidualWorkspace gated_residual_scope(state.gated_residual_layer);
-    const ScopedGpuSegmentWorkspace gpu_workspace_scope(state.gpu_segment);
+    begin_latent_layer_workspace(layer_workspace, state.expert_scratch.combine_inputs);
+    state.gated_residual_layer.reset();
+    state.gpu_segment.reset();
     bool resident_head_finished = false;
     if (gpu_chain && ((use_speculative_context && model.speculative.kind != SpeculativeModelKind::Mtp) || has_flag(model.opt.flags, OptionRouterPrediction)))
         return Error{ErrorCode::InvalidArgument, "continuous gated residual Vulkan execution does not support non-MTP speculative cache transactions or router prediction"};
@@ -864,9 +836,6 @@ Result<void> forward_model(const CompiledModel& model,
     const bool use_layer_fusion = !use_speculative_context
                                   && !has_flag(model.opt.flags, OptionRouterPrediction);
     const auto& gpu_head = model.operators.at_weight(model.hyper_head_function).layer_head;
-    std::shared_ptr<GpuSegmentContinuation_vulkan> pending_continuation;
-    std::shared_ptr<ResidentFfnRegion_vulkan> continuation_region;
-    const ScopedResidentContinuation continuation_scope{pending_continuation, continuation_region};
     LayerId continuation_target = invalid_layer_id;
     bool resident_chain_finished = false;
     uint32_t resident_prefix_layers = 0;
@@ -1757,41 +1726,80 @@ Result<void> forward_model(const CompiledModel& model,
     return {};
 }
 
-struct ScopedBatchWorkspace
+Result<void> forward_model(const CompiledModel& model,
+                           std::span<const int32_t> input_ids,
+                           SessionStatistics& statistics,
+                           SessionState& state,
+                           uint64_t position_offset,
+                           LogitsOutput logits_output,
+                           std::span<const EmbeddingOverride> embedding_overrides,
+                           std::span<const int64_t> mrope_positions)
 {
-    BatchWorkspace& workspace;
-
-    ~ScopedBatchWorkspace()
+    const CpuOpenMpThreadLimitScope openmp_scope;
+    expert_backend_enter_foreground(model.expert_backend);
+    std::shared_ptr<GpuSegmentContinuation_vulkan> pending_continuation;
+    std::shared_ptr<ResidentFfnRegion_vulkan> continuation_region;
+    Result<void> status = Error{ErrorCode::InternalError, "forward_model failed"};
+    try
     {
-        ExpertScratch& expert = workspace.expert;
-        workspace.staged_state.reset();
-
-        expert.cache_requests.clear();
-        expert.cache_leases.clear();
-        expert.combine_inputs.clear();
-        expert.backend_requests.clear();
-        expert.decode_tasks.clear();
-        expert.kernels.effective_tasks.clear();
-        for (std::shared_ptr<const Mxfp4Q8PackedMatrix>& packed : expert.kernels.q8_down_packed)
-            packed.reset();
-        expert.backend_aggregated_output_valid = false;
-        workspace.gated_delta_entries.clear();
-        workspace.gated_delta_device_entries.clear();
-        workspace.staged_attention_caches.clear();
-        workspace.attention_batch_entries.clear();
-
-        workspace.attention.latent_row_contexts.clear();
-        workspace.attention.latent_projected_compressed_counts.clear();
-        workspace.attention.latent_caches.clear();
+        status = forward_model_impl(model,
+                                    input_ids,
+                                    statistics,
+                                    state,
+                                    position_offset,
+                                    logits_output,
+                                    embedding_overrides,
+                                    mrope_positions,
+                                    pending_continuation,
+                                    continuation_region);
     }
-};
+    catch (...)
+    {
+        cleanup_resident_continuation(pending_continuation, continuation_region);
+        state.gpu_segment.reset();
+        state.gated_residual_layer.reset();
+        end_latent_layer_workspace(state.latent_layer, state.expert_scratch.combine_inputs);
+        expert_backend_leave_foreground(model.expert_backend);
+        throw;
+    }
+    cleanup_resident_continuation(pending_continuation, continuation_region);
+    state.gpu_segment.reset();
+    state.gated_residual_layer.reset();
+    end_latent_layer_workspace(state.latent_layer, state.expert_scratch.combine_inputs);
+    expert_backend_leave_foreground(model.expert_backend);
+    return status;
+}
 
-Result<void> forward_decode_batch(const CompiledModel& model,
-                                  std::span<const DecodeBatchEntry> entries,
-                                  BatchWorkspace& workspace)
+static void cleanup_batch_workspace(BatchWorkspace& workspace) noexcept
 {
-    const ScopedExpertBackendForeground backend_fg(model.expert_backend);
-    ScopedBatchWorkspace workspace_scope{workspace};
+    ExpertScratch& expert = workspace.expert;
+    workspace.staged_state.reset();
+
+    expert.cache_requests.clear();
+    expert.cache_leases.clear();
+    expert.combine_inputs.clear();
+    expert.backend_requests.clear();
+    expert.decode_tasks.clear();
+    expert.kernels.effective_tasks.clear();
+    for (std::shared_ptr<const Mxfp4Q8PackedMatrix>& packed : expert.kernels.q8_down_packed)
+        packed.reset();
+    expert.backend_aggregated_output_valid = false;
+    workspace.gated_delta_entries.clear();
+    workspace.gated_delta_device_entries.clear();
+    workspace.staged_attention_caches.clear();
+    workspace.attention_batch_entries.clear();
+
+    workspace.attention.latent_row_contexts.clear();
+    workspace.attention.latent_projected_compressed_counts.clear();
+    workspace.attention.latent_caches.clear();
+}
+
+static Result<void> forward_decode_batch_impl(const CompiledModel& model,
+                                              std::span<const DecodeBatchEntry> entries,
+                                              BatchWorkspace& workspace,
+                                              std::shared_ptr<GpuSegmentContinuation_vulkan>& pending_continuation,
+                                              std::shared_ptr<ResidentFfnRegion_vulkan>& continuation_region)
+{
     workspace.expert.staged_logits_ready = false;
     workspace.expert.staged_logits_full_rows = false;
     if (entries.empty())
@@ -1924,18 +1932,14 @@ Result<void> forward_decode_batch(const CompiledModel& model,
     bool head_deferred = false;
     bool router_fused = false;
     LatentLayerWorkspace_vulkan& layer_workspace = workspace.latent_layer;
-    const ScopedLatentLayerWorkspace latent_workspace_scope(layer_workspace,
-                                                            workspace.expert.combine_inputs);
-    const ScopedGpuSegmentWorkspace gpu_workspace_scope(workspace.gpu_segment);
+    begin_latent_layer_workspace(layer_workspace, workspace.expert.combine_inputs);
+    workspace.gpu_segment.reset();
     bool resident_router_ready = false;
     bool resident_head_finished = false;
     ExpertDispatchPlan& fused_routes = workspace.latent_routes;
     const auto& gpu_head = model.operators.at_weight(model.hyper_head_function).layer_head;
     const bool use_layer_fusion = (!model.speculative.enabled() || !use_speculative_context)
                                   && !has_flag(model.opt.flags, OptionRouterPrediction);
-    std::shared_ptr<GpuSegmentContinuation_vulkan> pending_continuation;
-    std::shared_ptr<ResidentFfnRegion_vulkan> continuation_region;
-    const ScopedResidentContinuation continuation_scope{pending_continuation, continuation_region};
     LayerId continuation_target = invalid_layer_id;
     bool resident_chain_finished = false;
 
@@ -2925,6 +2929,39 @@ Result<void> forward_decode_batch(const CompiledModel& model,
             record_vulkan_delta(*entry.statistics, batch_vulkan_before, batch_vulkan_after);
     }
     return {};
+}
+
+Result<void> forward_decode_batch(const CompiledModel& model,
+                                  std::span<const DecodeBatchEntry> entries,
+                                  BatchWorkspace& workspace)
+{
+    expert_backend_enter_foreground(model.expert_backend);
+    std::shared_ptr<GpuSegmentContinuation_vulkan> pending_continuation;
+    std::shared_ptr<ResidentFfnRegion_vulkan> continuation_region;
+    Result<void> status = Error{ErrorCode::InternalError, "forward_decode_batch failed"};
+    try
+    {
+        status = forward_decode_batch_impl(model,
+                                           entries,
+                                           workspace,
+                                           pending_continuation,
+                                           continuation_region);
+    }
+    catch (...)
+    {
+        cleanup_resident_continuation(pending_continuation, continuation_region);
+        workspace.gpu_segment.reset();
+        end_latent_layer_workspace(workspace.latent_layer, workspace.expert.combine_inputs);
+        cleanup_batch_workspace(workspace);
+        expert_backend_leave_foreground(model.expert_backend);
+        throw;
+    }
+    cleanup_resident_continuation(pending_continuation, continuation_region);
+    workspace.gpu_segment.reset();
+    end_latent_layer_workspace(workspace.latent_layer, workspace.expert.combine_inputs);
+    cleanup_batch_workspace(workspace);
+    expert_backend_leave_foreground(model.expert_backend);
+    return status;
 }
 
 static void rank_experts(const ExpertDispatchPlan& plan,

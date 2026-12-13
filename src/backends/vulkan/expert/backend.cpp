@@ -435,7 +435,7 @@ VulkanExpertVictimCache::~VulkanExpertVictimCache()
         reclaim_id = 0;
     }
     {
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         stopping = true;
         while (!pending.empty())
         {
@@ -444,16 +444,18 @@ VulkanExpertVictimCache::~VulkanExpertVictimCache()
             pending.pop_front();
             ++dropped_admissions;
         }
+        mutex.unlock();
     }
     work_available.notify_all();
     if (worker.joinable())
         worker.join();
 
     {
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         for (auto& [key, entry] : entries)
             entry->residency_token.reset();
         entries.clear();
+        mutex.unlock();
     }
     context->device()->reclaim_staging_allocator(upload_staging_allocator);
     for (DownloadSlot& slot : download_slots)
@@ -539,9 +541,12 @@ void VulkanExpertVictimCache::admit(std::string key, std::shared_ptr<const Tenso
     if (size == 0 || size > cache_size || size > static_cast<uint64_t>(std::numeric_limits<int>::max()))
         return;
 
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     if (stopping || entries.find(key) != entries.end() || pending_keys.find(key) != pending_keys.end())
+    {
+        mutex.unlock();
         return;
+    }
 
     while (!pending.empty() && pending_size > cache_size - size)
     {
@@ -553,6 +558,7 @@ void VulkanExpertVictimCache::admit(std::string key, std::shared_ptr<const Tenso
     if (pending_size > cache_size - size)
     {
         ++dropped_admissions;
+        mutex.unlock();
         return;
     }
 
@@ -574,7 +580,10 @@ void VulkanExpertVictimCache::admit(std::string key, std::shared_ptr<const Tenso
     {
         const auto [pending_key, inserted] = pending_keys.insert(admission.key);
         if (!inserted)
+        {
+            mutex.unlock();
             return;
+        }
         try
         {
             pending.push_back(std::move(admission));
@@ -588,10 +597,12 @@ void VulkanExpertVictimCache::admit(std::string key, std::shared_ptr<const Tenso
     catch (...)
     {
         ++dropped_admissions;
+        mutex.unlock();
         return;
     }
     pending_size += size;
     ++admissions;
+    mutex.unlock();
     work_available.notify_one();
 }
 
@@ -599,28 +610,34 @@ std::optional<VulkanExpertVictimCache::DeviceOperationLease> VulkanExpertVictimC
 {
     std::shared_ptr<DeviceEntry> entry;
     {
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         const auto existing = entries.find(key);
-        if (existing == entries.end() || !existing->second->execution.enabled)
+        if (existing == entries.end() || !existing->second->execution.enabled
+            || existing->second->dtype != DType::MxFp4)
+        {
+            mutex.unlock();
             return std::nullopt;
-        // Only the MXFP4 device matrix view is aliased; Qn_K and BF16 restore
-        // through the host payload path below.
-        if (existing->second->dtype != DType::MxFp4)
-            return std::nullopt;
+        }
 
         entry = existing->second;
         if (entry->operation)
         {
             // The returned operator itself retains the entry's allocator,
             // even when a caller keeps it after releasing the explicit pin.
+            std::shared_ptr<Mxfp4Expert_vulkan> op_ptr(entry, entry->operation.get());
+            mutex.unlock();
             return DeviceOperationLease{
-                std::shared_ptr<Mxfp4Expert_vulkan>(entry, entry->operation.get()),
-                entry,
+                std::move(op_ptr),
+                std::move(entry),
             };
         }
         if (entry->operation_attempted)
+        {
+            mutex.unlock();
             return std::nullopt;
+        }
         entry->operation_attempted = true;
+        mutex.unlock();
     }
 
     const Mxfp4DeviceMatrixView_vulkan gate_up{
@@ -649,8 +666,9 @@ std::optional<VulkanExpertVictimCache::DeviceOperationLease> VulkanExpertVictimC
         return std::nullopt;
 
     {
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         entry->operation = operation;
+        mutex.unlock();
     }
     return DeviceOperationLease{
         std::shared_ptr<Mxfp4Expert_vulkan>(entry, operation.get()),
@@ -660,13 +678,14 @@ std::optional<VulkanExpertVictimCache::DeviceOperationLease> VulkanExpertVictimC
 
 void VulkanExpertVictimCache::touch_device_operations(std::span<const std::string_view> keys)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     for (std::string_view key : keys)
     {
         const auto existing = entries.find(key);
         if (existing != entries.end())
             existing->second->used_at = ++clock;
     }
+    mutex.unlock();
 }
 
 std::optional<ExpertVictimPair> VulkanExpertVictimCache::restore(const std::string& key,
@@ -675,22 +694,24 @@ std::optional<ExpertVictimPair> VulkanExpertVictimCache::restore(const std::stri
 {
     std::shared_ptr<DeviceEntry> entry;
     {
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         const auto existing = entries.find(key);
         if (existing == entries.end())
         {
             ++misses;
+            mutex.unlock();
             return std::nullopt;
         }
         entry = existing->second;
         entry->used_at = ++clock;
+        mutex.unlock();
     }
 
     ExpertVictimPair restored;
     const bool mapped_restore = entry->data.mapped_ptr() != nullptr;
     if (!download(*entry, gate_up_source, down_source, restored))
     {
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         ++restore_failures;
         const auto existing = entries.find(key);
         if (existing != entries.end() && existing->second == entry)
@@ -699,22 +720,24 @@ std::optional<ExpertVictimPair> VulkanExpertVictimCache::restore(const std::stri
             entry->residency_token.reset();
             entries.erase(existing);
         }
+        mutex.unlock();
         return std::nullopt;
     }
 
     {
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         ++hits;
         bytes_downloaded += entry->size;
         if (mapped_restore)
             ++mapped_restores;
+        mutex.unlock();
     }
     return restored;
 }
 
 void VulkanExpertVictimCache::set_residency_coordinator(std::shared_ptr<ExpertResidencyCoordinator> coordinator)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     residency_coordinator = std::move(coordinator);
     for (auto& [key, entry] : entries)
     {
@@ -722,6 +745,7 @@ void VulkanExpertVictimCache::set_residency_coordinator(std::shared_ptr<ExpertRe
         if (residency_coordinator)
             entry->residency_token = residency_coordinator->register_device(key);
     }
+    mutex.unlock();
 }
 
 void VulkanExpertVictimCache::wait_for_background_work()
@@ -732,23 +756,25 @@ void VulkanExpertVictimCache::wait_for_background_work()
 
 ExpertVictimCacheStatistics VulkanExpertVictimCache::statistics() const
 {
-    const std::lock_guard<std::mutex> lock(mutex);
-    return {hits,
-            misses,
-            admissions,
-            0,
-            0,
-            0,
-            stores,
-            evictions,
-            dropped_admissions,
-            restore_failures,
-            bytes_uploaded,
-            bytes_downloaded,
-            mapped_stores,
-            mapped_restores,
-            resident_size,
-            pending_size};
+    mutex.lock();
+    const ExpertVictimCacheStatistics stats{hits,
+                                            misses,
+                                            admissions,
+                                            0,
+                                            0,
+                                            0,
+                                            stores,
+                                            evictions,
+                                            dropped_admissions,
+                                            restore_failures,
+                                            bytes_uploaded,
+                                            bytes_downloaded,
+                                            mapped_stores,
+                                            mapped_restores,
+                                            resident_size,
+                                            pending_size};
+    mutex.unlock();
+    return stats;
 }
 
 uint64_t VulkanExpertVictimCache::capacity() const noexcept
@@ -764,9 +790,12 @@ uint64_t VulkanExpertVictimCache::reclaim_vram(uint64_t target)
                             std::array<std::shared_ptr<DeviceEntry>, 8> evicted;
                             size_t count = 0;
                             {
-                                const std::lock_guard<std::mutex> lock(self->mutex);
+                                self->mutex.lock();
                                 if (self->stopping || self->entries.empty())
+                                {
+                                    self->mutex.unlock();
                                     return false;
+                                }
 
                                 for (; count < evicted.size(); ++count)
                                 {
@@ -785,6 +814,7 @@ uint64_t VulkanExpertVictimCache::reclaim_vram(uint64_t target)
                                     self->entries.erase(victim);
                                     ++self->evictions;
                                 }
+                                self->mutex.unlock();
                             }
                             return count > 0; }, this);
 }
@@ -1038,27 +1068,37 @@ bool VulkanExpertVictimCache::download(const DeviceEntry& entry, const TensorDat
     }
 
     DownloadSlot& slot = download_slots[next_download_slot.fetch_add(1, std::memory_order_relaxed) % download_slots.size()];
-    const std::lock_guard<std::mutex> slot_lock(slot.mutex);
+    slot.mutex.lock();
     slot.staging.create(static_cast<int>(entry.size), sizeof(uint8_t), slot.staging_allocator);
     if (slot.staging.empty() || !slot.staging.mapped_ptr())
+    {
+        slot.mutex.unlock();
         return false;
+    }
 
     {
-        const std::lock_guard<std::mutex> command_lock(context->command_mutex());
+        std::mutex& command_mutex = context->command_mutex();
+        command_mutex.lock();
         ncnn::Option option = make_vk_opt(*context);
         option.blob_vkallocator = slot.staging_allocator;
         option.workspace_vkallocator = slot.staging_allocator;
         option.staging_vkallocator = slot.staging_allocator;
         ncnn::VkCompute command(context->device());
         command.record_clone(entry.data, slot.staging, option);
-        if (slot.staging.empty() || submit_wait(command, context->device()) != 0)
+        const bool ok = !slot.staging.empty() && submit_wait(command, context->device()) == 0;
+        command_mutex.unlock();
+        if (!ok)
+        {
+            slot.mutex.unlock();
             return false;
+        }
     }
     slot.staging.allocator->invalidate(slot.staging.data);
     const uint8_t* source = static_cast<const uint8_t*>(slot.staging.mapped_ptr());
     materialize(entry, gate_up_source, down_source, source, restored);
     slot.staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
     slot.staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+    slot.mutex.unlock();
     return true;
 }
 
@@ -1087,7 +1127,7 @@ void VulkanExpertVictimCache::worker_loop()
             entry.reset();
         }
         {
-            const std::lock_guard<std::mutex> lock(mutex);
+            mutex.lock();
             pending_size -= admission.size;
             pending_keys.erase(admission.key);
             if (entry)
@@ -1148,6 +1188,7 @@ void VulkanExpertVictimCache::worker_loop()
             --active_admissions;
             if (pending.empty() && active_admissions == 0)
                 idle.notify_all();
+            mutex.unlock();
         }
     }
 }
@@ -1226,13 +1267,14 @@ void VulkanExpertBackend::stop_workers()
         reclaim_id = 0;
     }
     {
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         stopping = true;
         dropped_admissions += pending.size();
         for (const PendingAdmission& admission : pending)
             pending_size -= admission.size;
         pending.clear();
         pending_keys.clear();
+        mutex.unlock();
         // Active uploads retain their own reservation until they finish;
         // remove only queued references from pending_size.
     }
@@ -1250,7 +1292,8 @@ void VulkanExpertBackend::stop_workers()
 
 void VulkanExpertBackend::set_foreground_active(bool active) noexcept
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
+    bool notify_worker = false;
     if (active)
     {
         // Background staging uses a distinct command/allocator domain. Stop
@@ -1261,8 +1304,11 @@ void VulkanExpertBackend::set_foreground_active(bool active) noexcept
     else if (foreground_depth != 0)
     {
         if (--foreground_depth == 0)
-            work_available.notify_all();
+            notify_worker = true;
     }
+    mutex.unlock();
+    if (notify_worker)
+        work_available.notify_all();
 }
 
 bool VulkanExpertBackend::make_admission(const ExpertDemandRequest& request,
@@ -1304,8 +1350,10 @@ bool VulkanExpertBackend::make_admission(const ExpertDemandRequest& request,
 void VulkanExpertBackend::admit(const ExpertDemandRequest& request)
 {
     {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (stopping || entries.contains(request.key) || pending_keys.contains(request.key))
+        mutex.lock();
+        const bool skip = stopping || entries.contains(request.key) || pending_keys.contains(request.key);
+        mutex.unlock();
+        if (skip)
             return;
     }
     PendingAdmission admission;
@@ -1317,9 +1365,12 @@ void VulkanExpertBackend::admit(const ExpertDemandRequest& request)
 void VulkanExpertBackend::enqueue_admission(PendingAdmission admission)
 {
     const uint64_t size = admission.size;
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     if (stopping || entries.find(admission.key) != entries.end() || pending_keys.find(admission.key) != pending_keys.end())
+    {
+        mutex.unlock();
         return;
+    }
 
     while (!pending.empty() && pending_size > cache_size - size)
     {
@@ -1331,12 +1382,14 @@ void VulkanExpertBackend::enqueue_admission(PendingAdmission admission)
     if (pending_size > cache_size - size)
     {
         ++dropped_admissions;
+        mutex.unlock();
         return;
     }
     pending_size += size;
     pending_keys.insert(admission.key);
     pending.push_back(std::move(admission));
     ++admissions;
+    mutex.unlock();
     work_available.notify_one();
 }
 
@@ -1361,137 +1414,185 @@ bool VulkanExpertBackend::prepare_admission(PendingAdmission admission,
                                             std::shared_ptr<const void>& pin)
 {
     {
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         const auto existing = entries.find(admission.key);
         if (!stopping && existing != entries.end())
             pin = existing->second;
+        mutex.unlock();
     }
     if (pin)
         return true;
 
     // Never wait for the background queue: foreground execution may suspend
     // that queue. Lock order: admission_mutex must always precede mutex.
-    const std::unique_lock<std::mutex> admission_lock(admission_mutex);
-    std::vector<std::shared_ptr<Entry>> retired;
-    bool reserved = false;
-    size_t maximum_physical_evictions = 0;
+    admission_mutex.lock();
+    bool success = false;
+    try
     {
-        const std::lock_guard<std::mutex> lock(mutex);
-        const auto existing = entries.find(admission.key);
-        if (!stopping && existing != entries.end())
+        std::vector<std::shared_ptr<Entry>> retired;
+        bool reserved = false;
+        size_t maximum_physical_evictions = 0;
         {
-            pin = existing->second;
-        }
-        else if (!stopping)
-        {
-            bool already_queued = false;
-            for (auto queued = pending.begin(); queued != pending.end(); ++queued)
+            mutex.lock();
+            try
             {
-                if (queued->key != admission.key)
-                    continue;
-                pending_size -= queued->size;
-                pending_keys.erase(queued->key);
-                pending.erase(queued);
-                already_queued = true;
-                break;
+                const auto existing = entries.find(admission.key);
+                if (!stopping && existing != entries.end())
+                {
+                    pin = existing->second;
+                }
+                else if (!stopping)
+                {
+                    bool already_queued = false;
+                    for (auto queued = pending.begin(); queued != pending.end(); ++queued)
+                    {
+                        if (queued->key != admission.key)
+                            continue;
+                        pending_size -= queued->size;
+                        pending_keys.erase(queued->key);
+                        pending.erase(queued);
+                        already_queued = true;
+                        break;
+                    }
+                    // The demand's host references share the same bound as queued
+                    // uploads. Discard older background work before exceeding it.
+                    while (!pending.empty() && pending_size > cache_size - admission.size)
+                    {
+                        pending_size -= pending.front().size;
+                        pending_keys.erase(pending.front().key);
+                        pending.pop_front();
+                        ++dropped_admissions;
+                    }
+                    bool capacity_available = pending_size <= cache_size - admission.size;
+                    const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
+                    while (capacity_available && resident_size > cache_size - admission.size)
+                        capacity_available = evict_one_locked(from_frequent, admission.residency_group, admission.size);
+                    if (capacity_available)
+                    {
+                        // Swap retired Vulkan resources out under mutex and free them outside it;
+                        // an upload cannot transiently double a full cache.
+                        retired.swap(retired_entries);
+                        pending_size += admission.size;
+                        pending_keys.insert(admission.key);
+                        ++active_admissions;
+                        if (!already_queued)
+                            ++admissions;
+                        reserved = true;
+                        maximum_physical_evictions = entries.size();
+                    }
+                    else if (already_queued)
+                    {
+                        ++dropped_admissions;
+                    }
+                }
             }
-            // The demand's host references share the same bound as queued
-            // uploads. Discard older background work before exceeding it.
-            while (!pending.empty() && pending_size > cache_size - admission.size)
+            catch (...)
             {
-                pending_size -= pending.front().size;
-                pending_keys.erase(pending.front().key);
-                pending.pop_front();
-                ++dropped_admissions;
+                mutex.unlock();
+                throw;
             }
-            bool capacity_available = pending_size <= cache_size - admission.size;
-            const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
-            while (capacity_available && resident_size > cache_size - admission.size)
-                capacity_available = evict_one_locked(from_frequent, admission.residency_group, admission.size);
-            if (capacity_available)
-            {
-                // Swap retired Vulkan resources out under mutex and free them outside it;
-                // an upload cannot transiently double a full cache.
-                retired.swap(retired_entries);
-                pending_size += admission.size;
-                pending_keys.insert(admission.key);
-                ++active_admissions;
-                if (!already_queued)
-                    ++admissions;
-                reserved = true;
-                maximum_physical_evictions = entries.size();
-            }
-            else if (already_queued)
-            {
-                ++dropped_admissions;
-            }
+            mutex.unlock();
         }
-    }
-    if (pin)
-        return true;
-    if (!reserved)
-        return false;
-    retired.clear();
-
-    std::shared_ptr<Entry> loaded;
-    auto* allocator = static_cast<VkWeightAllocator*>(expert_weight_allocator.get());
-    for (size_t attempt = 0;; ++attempt)
-    {
-        const uint64_t rejections_before = allocator->physical_limit_rejections();
-        bool upload_succeeded = true;
-        try
+        if (pin)
         {
-            VkWeightBatch upload_batch(vulkan_context, admission_staging_allocator.get(), &admission_upload_scratch);
-            loaded = create_entry(admission, &upload_batch);
-            if (loaded)
-                upload_succeeded = upload_batch.submit();
+            admission_mutex.unlock();
+            return true;
         }
-        catch (...)
+        if (!reserved)
         {
-            upload_succeeded = false;
-        }
-        if (loaded && upload_succeeded)
-            break;
-
-        // Drop every temporary owner after the upload command is destroyed.
-        // Clear staging cache before retrying so transient staging buffers do
-        // not starve device memory or staging allocations.
-        loaded.reset();
-        if (admission_staging_allocator)
-            admission_staging_allocator->clear();
-        if (attempt >= maximum_physical_evictions || allocator->physical_limit_rejections() == rejections_before)
-            break;
-        try
-        {
-            const std::lock_guard<std::mutex> lock(mutex);
-            const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
-            if (stopping || !evict_one_locked(from_frequent, admission.residency_group, admission.size))
-                break;
-            retired.swap(retired_entries);
-        }
-        catch (...)
-        {
-            break;
+            admission_mutex.unlock();
+            return false;
         }
         retired.clear();
-    }
 
-    bool success = false;
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        pending_size -= admission.size;
-        pending_keys.erase(admission.key);
-        if (!stopping && install_entry_locked(loaded))
+        std::shared_ptr<Entry> loaded;
+        auto* allocator = static_cast<VkWeightAllocator*>(expert_weight_allocator.get());
+        for (size_t attempt = 0;; ++attempt)
         {
-            pin = entries.find(admission.key)->second;
-            success = true;
+            const uint64_t rejections_before = allocator->physical_limit_rejections();
+            bool upload_succeeded = true;
+            try
+            {
+                VkWeightBatch upload_batch(vulkan_context, admission_staging_allocator.get(), &admission_upload_scratch);
+                loaded = create_entry(admission, &upload_batch);
+                if (loaded)
+                    upload_succeeded = upload_batch.submit();
+            }
+            catch (...)
+            {
+                upload_succeeded = false;
+            }
+            if (loaded && upload_succeeded)
+                break;
+
+            // Drop every temporary owner after the upload command is destroyed.
+            // Clear staging cache before retrying so transient staging buffers do
+            // not starve device memory or staging allocations.
+            loaded.reset();
+            if (admission_staging_allocator)
+                admission_staging_allocator->clear();
+            if (attempt >= maximum_physical_evictions || allocator->physical_limit_rejections() == rejections_before)
+                break;
+            try
+            {
+                mutex.lock();
+                bool evicted = false;
+                try
+                {
+                    const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
+                    if (!stopping && evict_one_locked(from_frequent, admission.residency_group, admission.size))
+                    {
+                        retired.swap(retired_entries);
+                        evicted = true;
+                    }
+                }
+                catch (...)
+                {
+                    mutex.unlock();
+                    throw;
+                }
+                mutex.unlock();
+                if (!evicted)
+                    break;
+            }
+            catch (...)
+            {
+                break;
+            }
+            retired.clear();
         }
-        else
+
         {
-            ++dropped_admissions;
+            mutex.lock();
+            try
+            {
+                pending_size -= admission.size;
+                pending_keys.erase(admission.key);
+                if (!stopping && install_entry_locked(loaded))
+                {
+                    pin = entries.find(admission.key)->second;
+                    success = true;
+                }
+                else
+                {
+                    ++dropped_admissions;
+                }
+                finish_admission_locked();
+            }
+            catch (...)
+            {
+                mutex.unlock();
+                throw;
+            }
+            mutex.unlock();
         }
-        finish_admission_locked();
     }
+    catch (...)
+    {
+        admission_mutex.unlock();
+        throw;
+    }
+    admission_mutex.unlock();
     work_available.notify_all();
     return success;
 }
@@ -1530,263 +1631,301 @@ size_t VulkanExpertBackend::prepare_demand_batch(std::span<const ExpertDemandReq
     }
 
     std::vector<std::shared_ptr<Entry>> loaded(candidates.size());
-    const std::unique_lock<std::mutex> admission_lock(admission_mutex);
-    std::vector<std::shared_ptr<Entry>> retired;
-    std::vector<size_t> new_indices;
-    std::vector<size_t> duplicate_of(candidates.size(), candidates.size());
-    new_indices.reserve(candidates.size());
-    size_t maximum_physical_evictions = 0;
-
-    uint64_t reserved_bytes = 0;
-    uint64_t transfer_bytes = 0;
-    size_t prefix = 0;
+    admission_mutex.lock();
+    size_t completed = 0;
+    try
     {
-        const std::lock_guard<std::mutex> lock(mutex);
-        // Protect this round's cache hits while choosing victims. On a tiny
-        // cache, release later hits only if they block the current prefix.
-        if (!stopping)
+        std::vector<std::shared_ptr<Entry>> retired;
+        std::vector<size_t> new_indices;
+        std::vector<size_t> duplicate_of(candidates.size(), candidates.size());
+        new_indices.reserve(candidates.size());
+        size_t maximum_physical_evictions = 0;
+
+        uint64_t reserved_bytes = 0;
+        uint64_t transfer_bytes = 0;
+        size_t prefix = 0;
         {
-            for (size_t index = 0; index < candidates.size(); ++index)
-            {
-                const auto existing = entries.find(candidates[index].key);
-                if (existing != entries.end())
-                    pins[index] = existing->second;
-            }
-        }
-        for (; prefix < candidates.size(); ++prefix)
-        {
-            auto& admission = candidates[prefix];
-            if (stopping)
-                break;
-
-            // A previous reservation may have released later hit pins to
-            // reclaim capacity. Some of those entries can still be resident.
-            if (!pins[prefix])
-            {
-                const auto existing = entries.find(admission.key);
-                if (existing != entries.end())
-                    pins[prefix] = existing->second;
-            }
-            if (pins[prefix])
-                continue;
-
-            for (size_t index : new_indices)
-            {
-                if (candidates[index].key == admission.key)
-                {
-                    duplicate_of[prefix] = index;
-                    break;
-                }
-            }
-            if (duplicate_of[prefix] != candidates.size())
-                continue;
-
-            const uint64_t current_transfer_bytes = admission.size;
-            // A legal pair larger than the batching cap retains the original
-            // single-demand path; it is never joined by a second upload.
-            if (!new_indices.empty()
-                && (transfer_bytes > maximum_upload_bytes
-                    || current_transfer_bytes > maximum_upload_bytes - transfer_bytes))
-                break;
-
-            bool already_queued = false;
-            for (auto queued = pending.begin(); queued != pending.end(); ++queued)
-            {
-                if (queued->key != admission.key)
-                    continue;
-                pending_size -= queued->size;
-                pending_keys.erase(queued->key);
-                pending.erase(queued);
-                already_queued = true;
-                break;
-            }
-            while (!pending.empty() && pending_size > cache_size - admission.size)
-            {
-                pending_size -= pending.front().size;
-                pending_keys.erase(pending.front().key);
-                pending.pop_front();
-                ++dropped_admissions;
-            }
-
-            bool capacity_available = pending_size <= cache_size - admission.size
-                                      && reserved_bytes <= cache_size - admission.size;
-            const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
-            if (capacity_available)
-            {
-                const uint64_t available_resident = cache_size - reserved_bytes - admission.size;
-                while (resident_size > available_resident)
-                {
-                    if (evict_one_locked(from_frequent, admission.residency_group, admission.size))
-                        continue;
-                    for (size_t index = prefix + 1; index < candidates.size(); ++index)
-                        pins[index].reset();
-                    if (!evict_one_locked(from_frequent, admission.residency_group, admission.size))
-                    {
-                        capacity_available = false;
-                        break;
-                    }
-                }
-            }
-            if (!capacity_available)
-            {
-                if (already_queued)
-                    ++dropped_admissions;
-                break;
-            }
-
-            // A failure in a later key allocation still completes the
-            // earlier reservations through the normal prefix upload path.
+            mutex.lock();
             try
             {
-                pending_keys.insert(admission.key);
+                // Protect this round's cache hits while choosing victims. On a tiny
+                // cache, release later hits only if they block the current prefix.
+                if (!stopping)
+                {
+                    for (size_t index = 0; index < candidates.size(); ++index)
+                    {
+                        const auto existing = entries.find(candidates[index].key);
+                        if (existing != entries.end())
+                            pins[index] = existing->second;
+                    }
+                }
+                for (; prefix < candidates.size(); ++prefix)
+                {
+                    auto& admission = candidates[prefix];
+                    if (stopping)
+                        break;
+
+                    // A previous reservation may have released later hit pins to
+                    // reclaim capacity. Some of those entries can still be resident.
+                    if (!pins[prefix])
+                    {
+                        const auto existing = entries.find(admission.key);
+                        if (existing != entries.end())
+                            pins[prefix] = existing->second;
+                    }
+                    if (pins[prefix])
+                        continue;
+
+                    for (size_t index : new_indices)
+                    {
+                        if (candidates[index].key == admission.key)
+                        {
+                            duplicate_of[prefix] = index;
+                            break;
+                        }
+                    }
+                    if (duplicate_of[prefix] != candidates.size())
+                        continue;
+
+                    const uint64_t current_transfer_bytes = admission.size;
+                    // A legal pair larger than the batching cap retains the original
+                    // single-demand path; it is never joined by a second upload.
+                    if (!new_indices.empty()
+                        && (transfer_bytes > maximum_upload_bytes
+                            || current_transfer_bytes > maximum_upload_bytes - transfer_bytes))
+                        break;
+
+                    bool already_queued = false;
+                    for (auto queued = pending.begin(); queued != pending.end(); ++queued)
+                    {
+                        if (queued->key != admission.key)
+                            continue;
+                        pending_size -= queued->size;
+                        pending_keys.erase(queued->key);
+                        pending.erase(queued);
+                        already_queued = true;
+                        break;
+                    }
+                    while (!pending.empty() && pending_size > cache_size - admission.size)
+                    {
+                        pending_size -= pending.front().size;
+                        pending_keys.erase(pending.front().key);
+                        pending.pop_front();
+                        ++dropped_admissions;
+                    }
+
+                    bool capacity_available = pending_size <= cache_size - admission.size
+                                              && reserved_bytes <= cache_size - admission.size;
+                    const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
+                    if (capacity_available)
+                    {
+                        const uint64_t available_resident = cache_size - reserved_bytes - admission.size;
+                        while (resident_size > available_resident)
+                        {
+                            if (evict_one_locked(from_frequent, admission.residency_group, admission.size))
+                                continue;
+                            for (size_t index = prefix + 1; index < candidates.size(); ++index)
+                                pins[index].reset();
+                            if (!evict_one_locked(from_frequent, admission.residency_group, admission.size))
+                            {
+                                capacity_available = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!capacity_available)
+                    {
+                        if (already_queued)
+                            ++dropped_admissions;
+                        break;
+                    }
+
+                    // A failure in a later key allocation still completes the
+                    // earlier reservations through the normal prefix upload path.
+                    try
+                    {
+                        pending_keys.insert(admission.key);
+                    }
+                    catch (...)
+                    {
+                        if (already_queued)
+                            ++dropped_admissions;
+                        break;
+                    }
+                    pending_size += admission.size;
+                    ++active_admissions;
+                    if (!already_queued)
+                        ++admissions;
+                    reserved_bytes += admission.size;
+                    transfer_bytes += current_transfer_bytes;
+                    new_indices.push_back(prefix);
+                }
+                for (size_t index = prefix; index < pins.size(); ++index)
+                    pins[index].reset();
+                retired.swap(retired_entries);
+                maximum_physical_evictions = entries.size();
             }
             catch (...)
             {
-                if (already_queued)
-                    ++dropped_admissions;
-                break;
+                mutex.unlock();
+                throw;
             }
-            pending_size += admission.size;
-            ++active_admissions;
-            if (!already_queued)
-                ++admissions;
-            reserved_bytes += admission.size;
-            transfer_bytes += current_transfer_bytes;
-            new_indices.push_back(prefix);
+            mutex.unlock();
         }
-        for (size_t index = prefix; index < pins.size(); ++index)
-            pins[index].reset();
-        retired.swap(retired_entries);
-        maximum_physical_evictions = entries.size();
-    }
-    retired.clear();
+        retired.clear();
 
-    bool upload_succeeded = true;
-    if (!new_indices.empty())
-    {
-        auto* allocator = static_cast<VkWeightAllocator*>(expert_weight_allocator.get());
-        bool shrunk = false;
-        for (size_t attempt = 0;;)
+        bool upload_succeeded = true;
+        if (!new_indices.empty())
         {
-            const uint64_t rejections_before = allocator->physical_limit_rejections();
-            upload_succeeded = true;
-            try
+            auto* allocator = static_cast<VkWeightAllocator*>(expert_weight_allocator.get());
+            bool shrunk = false;
+            for (size_t attempt = 0;;)
             {
-                VkWeightBatch upload_batch(vulkan_context, admission_staging_allocator.get(), &admission_upload_scratch);
-                for (size_t index = 0; index < new_indices.size(); ++index)
+                const uint64_t rejections_before = allocator->physical_limit_rejections();
+                upload_succeeded = true;
+                try
                 {
-                    loaded[index] = create_entry(candidates[new_indices[index]], &upload_batch);
-                    if (!loaded[index])
+                    VkWeightBatch upload_batch(vulkan_context, admission_staging_allocator.get(), &admission_upload_scratch);
+                    for (size_t index = 0; index < new_indices.size(); ++index)
                     {
-                        upload_succeeded = false;
-                        break;
+                        loaded[index] = create_entry(candidates[new_indices[index]], &upload_batch);
+                        if (!loaded[index])
+                        {
+                            upload_succeeded = false;
+                            break;
+                        }
                     }
+                    if (upload_succeeded)
+                        upload_succeeded = upload_batch.submit();
+                }
+                catch (...)
+                {
+                    upload_succeeded = false;
                 }
                 if (upload_succeeded)
-                    upload_succeeded = upload_batch.submit();
-            }
-            catch (...)
-            {
-                upload_succeeded = false;
-            }
-            if (upload_succeeded)
-                break;
+                    break;
 
-            // Drop failed command/staging buffers before evicting or shrinking.
-            std::fill(loaded.begin(), loaded.end(), std::shared_ptr<Entry>());
-            if (admission_staging_allocator)
-                admission_staging_allocator->clear();
+                // Drop failed command/staging buffers before evicting or shrinking.
+                std::fill(loaded.begin(), loaded.end(), std::shared_ptr<Entry>());
+                if (admission_staging_allocator)
+                    admission_staging_allocator->clear();
 
-            const bool limit_hit = allocator->physical_limit_rejections() != rejections_before;
-            if ((!limit_hit || attempt >= maximum_physical_evictions) && !shrunk)
-            {
-                shrunk = true;
-                if (new_indices.size() > 1)
+                const bool limit_hit = allocator->physical_limit_rejections() != rejections_before;
+                if ((!limit_hit || attempt >= maximum_physical_evictions) && !shrunk)
                 {
-                    const std::lock_guard<std::mutex> lock(mutex);
-                    for (size_t index = 1; index < new_indices.size(); ++index)
+                    shrunk = true;
+                    if (new_indices.size() > 1)
                     {
-                        const auto& dropped = candidates[new_indices[index]];
-                        pending_size -= dropped.size;
-                        pending_keys.erase(dropped.key);
-                        ++dropped_admissions;
-                        finish_admission_locked();
+                        mutex.lock();
+                        for (size_t index = 1; index < new_indices.size(); ++index)
+                        {
+                            const auto& dropped = candidates[new_indices[index]];
+                            pending_size -= dropped.size;
+                            pending_keys.erase(dropped.key);
+                            ++dropped_admissions;
+                            finish_admission_locked();
+                        }
+                        retired.swap(retired_entries);
+                        maximum_physical_evictions = entries.size();
+                        prefix = new_indices.front() + 1;
+                        new_indices.resize(1);
+                        loaded.resize(1);
+                        mutex.unlock();
                     }
-                    retired.swap(retired_entries);
-                    maximum_physical_evictions = entries.size();
-                    prefix = new_indices.front() + 1;
-                    new_indices.resize(1);
-                    loaded.resize(1);
+                    retired.clear();
+                    for (size_t index = new_indices.front() + 1; index < pins.size(); ++index)
+                        pins[index].reset();
+                    attempt = 0;
+                    continue;
+                }
+                if (!limit_hit || attempt >= maximum_physical_evictions)
+                    break;
+
+                bool evicted = false;
+                try
+                {
+                    mutex.lock();
+                    try
+                    {
+                        const auto& admission = candidates[new_indices.front()];
+                        const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
+                        if (!stopping)
+                            evicted = evict_one_locked(from_frequent, admission.residency_group, admission.size);
+                        retired.swap(retired_entries);
+                    }
+                    catch (...)
+                    {
+                        mutex.unlock();
+                        throw;
+                    }
+                    mutex.unlock();
+                }
+                catch (...)
+                {
+                    evicted = false;
                 }
                 retired.clear();
-                for (size_t index = new_indices.front() + 1; index < pins.size(); ++index)
+                if (!evicted)
+                    break;
+                ++attempt;
+            }
+        }
+
+        completed = prefix;
+        {
+            mutex.lock();
+            try
+            {
+                for (size_t index = 0; index < new_indices.size(); ++index)
+                {
+                    const size_t request_index = new_indices[index];
+                    auto& admission = candidates[request_index];
+                    bool installed = false;
+                    try
+                    {
+                        installed = upload_succeeded && !stopping && install_entry_locked(loaded[index]);
+                    }
+                    catch (...)
+                    {
+                        // Installation keeps list/map/size accounting unchanged
+                        // when its allocation fails. Release this reservation below.
+                    }
+                    pending_size -= admission.size;
+                    pending_keys.erase(admission.key);
+                    if (installed)
+                    {
+                        pins[request_index] = entries.find(admission.key)->second;
+                    }
+                    else
+                    {
+                        ++dropped_admissions;
+                        completed = std::min(completed, request_index);
+                    }
+                    admission = {};
+                    finish_admission_locked();
+                }
+                for (size_t index = 0; index < completed; ++index)
+                {
+                    if (duplicate_of[index] != candidates.size())
+                        pins[index] = pins[duplicate_of[index]];
+                }
+                for (size_t index = completed; index < pins.size(); ++index)
                     pins[index].reset();
-                attempt = 0;
-                continue;
-            }
-            if (!limit_hit || attempt >= maximum_physical_evictions)
-                break;
-
-            bool evicted = false;
-            try
-            {
-                const std::lock_guard<std::mutex> lock(mutex);
-                const auto& admission = candidates[new_indices.front()];
-                const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
-                if (!stopping)
-                    evicted = evict_one_locked(from_frequent, admission.residency_group, admission.size);
-                retired.swap(retired_entries);
             }
             catch (...)
             {
-                evicted = false;
+                mutex.unlock();
+                throw;
             }
-            retired.clear();
-            if (!evicted)
-                break;
-            ++attempt;
+            mutex.unlock();
         }
     }
-
-    size_t completed = prefix;
+    catch (...)
     {
-        const std::lock_guard<std::mutex> lock(mutex);
-        for (size_t index = 0; index < new_indices.size(); ++index)
-        {
-            const size_t request_index = new_indices[index];
-            auto& admission = candidates[request_index];
-            bool installed = false;
-            try
-            {
-                installed = upload_succeeded && !stopping && install_entry_locked(loaded[index]);
-            }
-            catch (...)
-            {
-                // Installation keeps list/map/size accounting unchanged
-                // when its allocation fails. Release this reservation below.
-            }
-            pending_size -= admission.size;
-            pending_keys.erase(admission.key);
-            if (installed)
-            {
-                pins[request_index] = entries.find(admission.key)->second;
-            }
-            else
-            {
-                ++dropped_admissions;
-                completed = std::min(completed, request_index);
-            }
-            admission = {};
-            finish_admission_locked();
-        }
-        for (size_t index = 0; index < completed; ++index)
-        {
-            if (duplicate_of[index] != candidates.size())
-                pins[index] = pins[duplicate_of[index]];
-        }
-        for (size_t index = completed; index < pins.size(); ++index)
-            pins[index].reset();
+        admission_mutex.unlock();
+        throw;
     }
+    admission_mutex.unlock();
     work_available.notify_all();
     return completed;
 }
@@ -1826,10 +1965,11 @@ void VulkanExpertBackend::DemandSubmission::abort() noexcept
 {
     if (!work)
         return;
-    const std::lock_guard<std::mutex> lock(work->mutex);
+    work->mutex.lock();
     work->aborted = true;
     if (work->done)
         work->pins.clear();
+    work->mutex.unlock();
 }
 
 std::unique_ptr<ExpertDemandSubmission> VulkanExpertBackend::begin_demand_batch(std::span<const ExpertDemandRequest> requests)
@@ -1905,8 +2045,9 @@ void VulkanExpertBackend::demand_loop()
         }
         bool cancelled = false;
         {
-            const std::lock_guard<std::mutex> lock(work->mutex);
+            work->mutex.lock();
             cancelled = work->aborted;
+            work->mutex.unlock();
         }
         size_t prefix = 0;
         if (!stopped && !cancelled)
@@ -1922,7 +2063,7 @@ void VulkanExpertBackend::demand_loop()
             }
         }
         {
-            const std::lock_guard<std::mutex> lock(work->mutex);
+            work->mutex.lock();
             work->prefix = prefix;
             if (work->aborted)
                 work->pins.clear();
@@ -1930,12 +2071,15 @@ void VulkanExpertBackend::demand_loop()
             work->keys.clear();
             work->biases.clear();
             work->done = true;
+            work->mutex.unlock();
         }
         work->completed.notify_all();
         {
-            const std::lock_guard<std::mutex> lock(mutex);
+            mutex.lock();
             --demand_active;
-            if (demand_pending.empty() && demand_active == 0)
+            const bool is_idle = demand_pending.empty() && demand_active == 0;
+            mutex.unlock();
+            if (is_idle)
                 admission_idle.notify_all();
         }
     }
@@ -1943,7 +2087,7 @@ void VulkanExpertBackend::demand_loop()
 
 void VulkanExpertBackend::set_residency_coordinator(std::shared_ptr<ExpertResidencyCoordinator> coordinator)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     residency_coordinator = std::move(coordinator);
     for (auto& [key, entry] : entries)
     {
@@ -1951,6 +2095,7 @@ void VulkanExpertBackend::set_residency_coordinator(std::shared_ptr<ExpertReside
         if (residency_coordinator)
             entry->residency_token = residency_coordinator->register_device(key);
     }
+    mutex.unlock();
 }
 
 std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::create_entry(const PendingAdmission& admission,
@@ -2189,16 +2334,21 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
 
 std::shared_ptr<VulkanExpertBackend::WorkItem> VulkanExpertBackend::acquire_work_item()
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     for (const auto& work : execution_scratch)
     {
         if (work.use_count() == 1)
-            return work;
+        {
+            std::shared_ptr<WorkItem> reused = work;
+            mutex.unlock();
+            return reused;
+        }
     }
     auto work = std::make_shared<WorkItem>();
     static constexpr size_t maximum_scratch_count = 4;
     if (execution_scratch.size() < maximum_scratch_count)
         execution_scratch.push_back(work);
+    mutex.unlock();
     return work;
 }
 
@@ -2333,8 +2483,9 @@ std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(std::span<co
         {
             work->clear_references();
             {
-                const std::lock_guard<std::mutex> lock(work->mutex);
+                work->mutex.lock();
                 work->done = true;
+                work->mutex.unlock();
             }
             work->completed.notify_all();
         }
@@ -2358,7 +2509,7 @@ void VulkanExpertBackend::wait_for_background_work()
 
 ExpertBackendStatistics VulkanExpertBackend::statistics() const
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     ExpertBackendStatistics result;
     result.hits = hits;
     result.misses = misses;
@@ -2383,6 +2534,7 @@ ExpertBackendStatistics VulkanExpertBackend::statistics() const
     result.route_aggregation_batches = route_aggregation_batches;
     result.route_aggregation_routes = route_aggregation_routes;
     result.route_aggregation_bytes_saved = route_aggregation_bytes_saved;
+    mutex.unlock();
     return result;
 }
 
@@ -2403,8 +2555,9 @@ uint64_t VulkanExpertBackend::reclaim_vram(uint64_t target)
     {
         std::vector<std::shared_ptr<Entry>> released;
         {
-            const std::lock_guard<std::mutex> lock(mutex);
+            mutex.lock();
             released.swap(retired_entries);
+            mutex.unlock();
         }
     }
     auto* allocator = static_cast<VkWeightAllocator*>(expert_weight_allocator.get());
@@ -2413,9 +2566,12 @@ uint64_t VulkanExpertBackend::reclaim_vram(uint64_t target)
                             std::vector<std::shared_ptr<Entry>> evicted;
                             bool evicted_any = false;
                             {
-                                const std::lock_guard<std::mutex> lock(self->mutex);
+                                self->mutex.lock();
                                 if (self->stopping || self->entries.empty())
+                                {
+                                    self->mutex.unlock();
                                     return false;
+                                }
 
                                 for (size_t i = 0; i < 8; ++i)
                                 {
@@ -2424,6 +2580,7 @@ uint64_t VulkanExpertBackend::reclaim_vram(uint64_t target)
                                     evicted_any = true;
                                 }
                                 evicted.swap(self->retired_entries);
+                                self->mutex.unlock();
                             }
                             return evicted_any; }, this);
 }
@@ -2989,7 +3146,7 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
     work->final.assign(work->planned.begin(), work->planned.end());
     auto& final = work->final;
     {
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         if (!executed)
         {
             execution_failures += work->selected.size();
@@ -3011,6 +3168,7 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
                 route_aggregation_bytes_saved += saved_transfer_size;
             }
         }
+        mutex.unlock();
     }
 
     if (executed && device_weight_source)
@@ -3034,7 +3192,7 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
     }
 
     {
-        const std::lock_guard<std::mutex> lock(work->mutex);
+        work->mutex.lock();
         work->selected.clear();
         work->dispatch.clear();
         work->bfloat16_experts.clear();
@@ -3043,6 +3201,7 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
         work->inputs.clear();
         work->outputs.clear();
         work->done = true;
+        work->mutex.unlock();
     }
     work->completed.notify_all();
 }
@@ -3082,13 +3241,15 @@ void VulkanExpertBackend::worker_loop()
     while (true)
     {
         {
-            const std::unique_lock<std::mutex> admission_lock(admission_mutex);
+            admission_mutex.lock();
             std::vector<std::shared_ptr<Entry>> retired;
             {
-                const std::lock_guard<std::mutex> lock(mutex);
+                mutex.lock();
                 retired.swap(retired_entries);
+                mutex.unlock();
             }
             retired.clear();
+            admission_mutex.unlock();
         }
         {
             std::unique_lock<std::mutex> lock(mutex);
@@ -3101,26 +3262,46 @@ void VulkanExpertBackend::worker_loop()
 
         // Acquire admission_mutex before mutex. A foreground demand can remove
         // a queued pair while the worker waits, so recheck the queue.
-        const std::unique_lock<std::mutex> admission_lock(admission_mutex);
+        admission_mutex.lock();
         std::vector<PendingAdmission> batch;
+        bool exit_worker = false;
+        bool retry_wait = false;
         {
-            const std::lock_guard<std::mutex> lock(mutex);
+            mutex.lock();
             if (stopping)
-                return;
-            if ((foreground_depth != 0 && admission_drain_waiters == 0) || pending.empty())
-                continue;
-            batch.push_back(std::move(pending.front()));
-            pending.pop_front();
-            ++active_admissions;
-            uint64_t upload_bytes = batch.front().size;
-            while (batch.size() < maximum_upload_batch && !pending.empty()
-                   && upload_bytes <= maximum_upload_bytes && pending.front().size <= maximum_upload_bytes - upload_bytes)
             {
-                upload_bytes += pending.front().size;
+                exit_worker = true;
+            }
+            else if ((foreground_depth != 0 && admission_drain_waiters == 0) || pending.empty())
+            {
+                retry_wait = true;
+            }
+            else
+            {
                 batch.push_back(std::move(pending.front()));
                 pending.pop_front();
                 ++active_admissions;
+                uint64_t upload_bytes = batch.front().size;
+                while (batch.size() < maximum_upload_batch && !pending.empty()
+                       && upload_bytes <= maximum_upload_bytes && pending.front().size <= maximum_upload_bytes - upload_bytes)
+                {
+                    upload_bytes += pending.front().size;
+                    batch.push_back(std::move(pending.front()));
+                    pending.pop_front();
+                    ++active_admissions;
+                }
             }
+            mutex.unlock();
+        }
+        if (exit_worker)
+        {
+            admission_mutex.unlock();
+            return;
+        }
+        if (retry_wait)
+        {
+            admission_mutex.unlock();
+            continue;
         }
 
         std::vector<std::shared_ptr<Entry>> loaded(batch.size());
@@ -3139,7 +3320,7 @@ void VulkanExpertBackend::worker_loop()
         if (!upload_succeeded)
             std::fill(loaded.begin(), loaded.end(), std::shared_ptr<Entry>());
 
-        const std::lock_guard<std::mutex> lock(mutex);
+        mutex.lock();
         for (size_t index = 0; index < batch.size(); ++index)
         {
             pending_size -= batch[index].size;
@@ -3149,6 +3330,8 @@ void VulkanExpertBackend::worker_loop()
             batch[index] = {};
             finish_admission_locked();
         }
+        mutex.unlock();
+        admission_mutex.unlock();
     }
 }
 

@@ -916,8 +916,13 @@ void test_shared_expert_descriptor()
         {
             const SessionStatistics& statistics = *entries[session_index].statistics;
             expert_batches_before[session_index] = statistics.expert_batches;
-            rank_demands_before[session_index] = statistics.routing.expert_route_rank_demands;
-            queue_times_before[session_index] = statistics.routing.expert_route_rank_demand_queue_time_microseconds;
+            rank_demands_before[session_index].fill(0);
+            queue_times_before[session_index].fill(0);
+            for (size_t rank = 0; rank < maximum_expert_route_ranks; ++rank)
+            {
+                rank_demands_before[session_index][rank] = statistics.routing.expert_route_rank_demands[rank];
+                queue_times_before[session_index][rank] = statistics.routing.expert_route_rank_demand_queue_time_microseconds[rank];
+            }
         }
         auto staged_status = forward_decode_batch(nonzero_shared_model, entries, shared_batch_workspace);
         check(static_cast<bool>(staged_status));
@@ -2059,7 +2064,7 @@ void test_backend_capabilities_and_hybrid_execution()
 {
     TemporaryModelPackage package;
     TestRuntime runtime;
-    auto null_cache_sync = runtime.synchronize_model_caches({});
+    auto null_cache_sync = runtime.synchronize_model_caches(ModelPtr{});
     check(static_cast<bool>(!null_cache_sync));
     check(static_cast<bool>(null_cache_sync.error().code == ErrorCode::InvalidArgument));
     check(static_cast<bool>(has_flag(runtime.info().flags, RuntimeCpu)));

@@ -34,6 +34,10 @@ ReuseFilteredExpertVictimCache::ReuseFilteredExpertVictimCache(std::shared_ptr<E
     : inner(std::move(_inner)),
       reuse_probe_interval(std::max(1u, _reuse_probe_interval))
 {
+    reuse_probe_ticket.init(0);
+    filtered_admissions.init(0);
+    reused_admissions.init(0);
+    probe_admissions.init(0);
 }
 
 void ReuseFilteredExpertVictimCache::set_residency_coordinator(std::shared_ptr<ExpertResidencyCoordinator> coordinator)
@@ -50,39 +54,48 @@ void ReuseFilteredExpertVictimCache::admit(std::string key,
     if (reuse_probe_interval > 1)
     {
         const uint64_t size = payload_size(gate_up, down);
-        const std::lock_guard<std::mutex> lock(history_mutex);
-        const auto existing = history_index.find(key);
-        if (existing != history_index.end())
+        history_mutex.lock();
+        try
         {
-            reused = true;
-            history.splice(history.end(), history, existing->second);
-            existing->second = std::prev(history.end());
+            const auto existing = history_index.find(key);
+            if (existing != history_index.end())
+            {
+                reused = true;
+                history.splice(history.end(), history, existing->second);
+                existing->second = std::prev(history.end());
+            }
+            else if (size != 0 && size <= inner->capacity())
+            {
+                history.push_back({key, size});
+                const auto position = std::prev(history.end());
+                history_index[position->key] = position;
+                history_size += size;
+                trim_history_locked();
+            }
         }
-        else if (size != 0 && size <= inner->capacity())
+        catch (...)
         {
-            history.push_back({key, size});
-            const auto position = std::prev(history.end());
-            history_index[position->key] = position;
-            history_size += size;
-            trim_history_locked();
+            history_mutex.unlock();
+            throw;
         }
+        history_mutex.unlock();
     }
     if (!reused && reuse_probe_interval > 1)
     {
-        const uint64_t ticket = reuse_probe_ticket.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t ticket = reuse_probe_ticket.fetch_add(1);
         if (ticket % reuse_probe_interval != 0)
         {
-            filtered_admissions.fetch_add(1, std::memory_order_relaxed);
+            filtered_admissions.fetch_add(1);
             return;
         }
     }
     if (reused)
     {
-        reused_admissions.fetch_add(1, std::memory_order_relaxed);
+        reused_admissions.fetch_add(1);
     }
     else
     {
-        probe_admissions.fetch_add(1, std::memory_order_relaxed);
+        probe_admissions.fetch_add(1);
     }
     inner->admit(std::move(key), std::move(gate_up), std::move(down), execution);
 }
@@ -102,9 +115,9 @@ void ReuseFilteredExpertVictimCache::wait_for_background_work()
 ExpertVictimCacheStatistics ReuseFilteredExpertVictimCache::statistics() const
 {
     ExpertVictimCacheStatistics result = inner->statistics();
-    result.filtered_admissions += filtered_admissions.load(std::memory_order_relaxed);
-    result.reused_admissions += reused_admissions.load(std::memory_order_relaxed);
-    result.probe_admissions += probe_admissions.load(std::memory_order_relaxed);
+    result.filtered_admissions += filtered_admissions.load();
+    result.reused_admissions += reused_admissions.load();
+    result.probe_admissions += probe_admissions.load();
     return result;
 }
 

@@ -12,6 +12,11 @@
 #include <string>
 #include <vector>
 
+#define NCNN_MOE_BACKEND_CPU_BIT           0
+#define NCNN_MOE_BACKEND_VULKAN_BIT        1
+#define NCNN_MOE_LAYER_CPU_PREFETCH_BIT    0
+#define NCNN_MOE_LAYER_REQUEST_EXPERTS_BIT 1
+
 namespace ncnn {
 namespace moe {
 
@@ -37,17 +42,11 @@ enum class LayerKind
     LmHead
 };
 
-#define NCNN_MOE_BACKEND_CPU_BIT    0
-#define NCNN_MOE_BACKEND_VULKAN_BIT 1
-
 enum ExecutionBackendMask : uint32_t
 {
     ExecutionBackendCpu = UINT32_C(1) << NCNN_MOE_BACKEND_CPU_BIT,
     ExecutionBackendVulkan = UINT32_C(1) << NCNN_MOE_BACKEND_VULKAN_BIT
 };
-
-#define NCNN_MOE_LAYER_CPU_PREFETCH_BIT    0
-#define NCNN_MOE_LAYER_REQUEST_EXPERTS_BIT 1
 
 enum LayerFlag : uint32_t
 {

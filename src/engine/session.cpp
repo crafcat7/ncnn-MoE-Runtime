@@ -1,15 +1,16 @@
 #include "ncnn/moe/session.h"
 
 #include "executor.h"
-#include "graphresources.h"
-#include "sessionstate.h"
 #include "expertbackend.h"
-#include "storage/expertcache.h"
 #include "graph/compiledmodel.h"
+#include "graphresources.h"
 #include "kernels/fastmath.h"
 #include "kernels/latentattention.h"
 #include "kernels/statecache.h"
 #include "kernels/vector.h"
+#include "session_private.h"
+#include "sessionstate.h"
+#include "storage/expertcache.h"
 
 #include <algorithm>
 #include <array>
@@ -18,11 +19,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <mutex>
-#include <numeric>
-#include <random>
 #include <span>
 #include <utility>
 #include <vector>
@@ -30,25 +30,59 @@
 namespace ncnn {
 namespace moe {
 
-[[nodiscard]] static Result<void> validate_sampling_options(const SamplingOptions& opt);
-
-[[nodiscard]] static Result<float> sampling_distribution_into(std::span<const float> logits,
-                                                              const SamplingOptions& opt,
-                                                              std::vector<SampledToken>& candidates,
-                                                              std::vector<int32_t>& token_ids,
-                                                              std::vector<float>& exp_values);
-
-[[nodiscard]] static float candidate_probability(std::span<const SampledToken> candidates,
-                                                 int32_t token_id) noexcept;
-
-[[nodiscard]] static Result<SampledToken> sample_residual_distribution(std::span<const SampledToken> target,
-                                                                       std::span<const SampledToken> draft,
-                                                                       size_t vocabulary_size,
-                                                                       std::vector<float>& residual,
-                                                                       std::mt19937_64& random_generator);
-
 static constexpr const char* token_id_error_message = "token id is outside the model vocabulary";
 static constexpr const char* execution_failure_error_message = "session is unavailable after an execution failure; reset is required";
+
+static void copy_session_error(char* dst, size_t capacity, const char* src)
+{
+    if (!dst || capacity == 0)
+        return;
+    if (!src)
+    {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = std::strlen(src);
+    if (len >= capacity)
+        len = capacity - 1;
+    std::memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static int error_to_status_code(ErrorCode code)
+{
+    switch (code)
+    {
+    case ErrorCode::InvalidArgument:
+        return NCNN_MOE_ERR_INVALID_ARG;
+    case ErrorCode::IoError:
+        return NCNN_MOE_ERR_IO;
+    case ErrorCode::InvalidModel:
+        return NCNN_MOE_ERR_INVALID_MODEL;
+    case ErrorCode::UnsupportedModel:
+        return NCNN_MOE_ERR_UNSUPPORTED;
+    case ErrorCode::InternalError:
+    default:
+        return NCNN_MOE_ERR_INTERNAL;
+    }
+}
+
+static ErrorCode status_code_to_error_code(int status)
+{
+    switch (status)
+    {
+    case NCNN_MOE_ERR_INVALID_ARG:
+        return ErrorCode::InvalidArgument;
+    case NCNN_MOE_ERR_IO:
+        return ErrorCode::IoError;
+    case NCNN_MOE_ERR_INVALID_MODEL:
+        return ErrorCode::InvalidModel;
+    case NCNN_MOE_ERR_UNSUPPORTED:
+        return ErrorCode::UnsupportedModel;
+    default:
+        return ErrorCode::InternalError;
+    }
+}
 
 [[nodiscard]] static Result<void> validate_token_ids(const MoeModelDescriptor& descriptor,
                                                      std::span<const int32_t> input_ids)
@@ -68,7 +102,65 @@ static constexpr const char* execution_failure_error_message = "session is unava
     return {};
 }
 
-uint32_t Session::context_limit(const MoeModelDescriptor& descriptor) noexcept
+SessionPrivate::SessionPrivate()
+    : token_count(0),
+      state(0),
+      prefill_chunk_size(512),
+      use_speculative_context(true),
+      mrope_active(false),
+      mrope_next_position(0),
+      metrics_valid(false),
+      generation_active(false),
+      generation_input_tokens(0),
+      generation_output_tokens(0),
+      generation_elapsed_microseconds(0)
+{
+    atomic_token_count.init(0);
+}
+
+SessionPrivate::~SessionPrivate()
+{
+    clear();
+}
+
+void SessionPrivate::init(std::shared_ptr<const CompiledModel> _compiled, const SessionOptions& opt)
+{
+    clear();
+    compiled = std::move(_compiled);
+    state = new SessionState;
+    prefill_chunk_size = opt.prefill_chunk_size;
+    use_speculative_context = opt.use_speculative_context;
+    state->use_speculative_context = use_speculative_context;
+    sampler.init(opt.sampling_seed);
+}
+
+void SessionPrivate::clear()
+{
+    delete state;
+    state = 0;
+    compiled.reset();
+    token_count = 0;
+    atomic_token_count.store(0);
+    stats = SessionStatistics();
+    stats_scratch = SessionStatistics();
+    sampler.clear();
+    prefill_chunk_size = 512;
+    use_speculative_context = true;
+    mrope_active = false;
+    mrope_next_position = 0;
+    metrics_base = RuntimeMetricCounters();
+    metrics_valid = false;
+    generation_active = false;
+    generation_input_tokens = 0;
+    generation_output_tokens = 0;
+    generation_elapsed_microseconds = 0;
+    generation_start_time = {};
+    generation_first_token_time = {};
+    speculative_target_candidates.clear();
+    speculative_draft_candidates.clear();
+}
+
+uint32_t SessionPrivate::context_limit(const MoeModelDescriptor& descriptor) noexcept
 {
     if (descriptor.layers.empty())
         return 0;
@@ -76,17 +168,327 @@ uint32_t Session::context_limit(const MoeModelDescriptor& descriptor) noexcept
     return attention.kind == AttentionKind::None ? 0 : attention.max_context_length;
 }
 
-Session::Session(ModelPtr _model, const SessionOptions& opt)
-    : model(std::move(_model)),
-      state(new SessionState),
-      random_generator(opt.sampling_seed),
-      prefill_chunk_size(opt.prefill_chunk_size),
-      use_speculative_context(opt.use_speculative_context)
+Session::Session()
+    : d(new SessionPrivate)
 {
-    state->use_speculative_context = use_speculative_context;
 }
 
-Session::~Session() = default;
+Session::Session(std::shared_ptr<const CompiledModel> _compiled, const SessionOptions& opt)
+    : d(new SessionPrivate)
+{
+    d->init(std::move(_compiled), opt);
+}
+
+Session::~Session()
+{
+    clear();
+    delete d;
+}
+
+void Session::init_compiled(const std::shared_ptr<const CompiledModel>& _compiled, const SessionOptions& opt)
+{
+    d->mutex.lock();
+    d->init(_compiled, opt);
+    d->mutex.unlock();
+}
+
+bool Session::empty() const
+{
+    return !d || !d->compiled || !d->state;
+}
+
+void Session::clear()
+{
+    if (!d)
+        return;
+    d->mutex.lock();
+    d->clear();
+    d->mutex.unlock();
+}
+
+int Session::reset_state()
+{
+    if (empty())
+        return NCNN_MOE_ERR_INVALID_ARG;
+    char err_buf[NCNN_MOE_SESSION_ERROR_CAPACITY];
+    err_buf[0] = '\0';
+    d->mutex.lock();
+    const int status = d->reset_unlocked(err_buf, sizeof(err_buf));
+    d->mutex.unlock();
+    return status;
+}
+
+int Session::sample_token(const float* logits, size_t vocab_size, const SamplingOptions& opt, SampledToken* out)
+{
+    if (!d)
+        return NCNN_MOE_ERR_INVALID_ARG;
+    d->mutex.lock();
+    int status = NCNN_MOE_OK;
+    try
+    {
+        status = d->sampler.sample(logits, vocab_size, opt, out);
+    }
+    catch (...)
+    {
+        status = NCNN_MOE_ERR_INTERNAL;
+    }
+    d->mutex.unlock();
+    return status;
+}
+
+uint64_t Session::sequence_length() const noexcept
+{
+    return d ? d->atomic_token_count.load() : 0;
+}
+
+Prefill Session::create_prefill()
+{
+    Prefill role;
+    role.init(this);
+    return role;
+}
+
+Decode Session::create_decode()
+{
+    Decode role;
+    role.init(this);
+    return role;
+}
+
+const float* Session::logits() const
+{
+    if (!d || !d->state || d->state->logits.rows() == 0 || d->state->logits.columns() == 0)
+        return 0;
+    return d->state->logits.row(0);
+}
+
+size_t Session::logits_size() const
+{
+    if (!d || !d->state || d->state->logits.rows() == 0 || d->state->logits.columns() == 0)
+        return 0;
+    return d->state->logits.rows() * static_cast<size_t>(d->state->logits.columns());
+}
+
+Prefill::Prefill()
+    : session(0),
+      last_processed_tokens(0),
+      last_has_logits(0)
+{
+    error_message[0] = '\0';
+}
+
+void Prefill::init(Session* target_session)
+{
+    session = target_session;
+    last_processed_tokens = 0;
+    last_has_logits = 0;
+    error_message[0] = '\0';
+}
+
+void Prefill::clear()
+{
+    session = 0;
+    last_processed_tokens = 0;
+    last_has_logits = 0;
+    error_message[0] = '\0';
+}
+
+int Prefill::run(const int32_t* input_ids,
+                 size_t count,
+                 int compute_logits,
+                 const MultimodalPrefill* multimodal)
+{
+    if (!session || session->empty())
+    {
+        copy_session_error(error_message, sizeof(error_message), "prefill session is null or empty");
+        return NCNN_MOE_ERR_INVALID_ARG;
+    }
+    if (!input_ids && count > 0)
+    {
+        copy_session_error(error_message, sizeof(error_message), "prefill input_ids cannot be null");
+        return NCNN_MOE_ERR_INVALID_ARG;
+    }
+
+    int status = NCNN_MOE_OK;
+    session->d->mutex.lock();
+    try
+    {
+        const std::span<const int32_t> tokens(input_ids, count);
+        auto executed = session->d->prefill_unlocked(tokens, multimodal, compute_logits);
+        if (!executed)
+        {
+            copy_session_error(error_message, sizeof(error_message), executed.error().message.c_str());
+            status = error_to_status_code(executed.error().code);
+        }
+        else
+        {
+            last_processed_tokens = static_cast<uint32_t>(count);
+            last_has_logits = compute_logits ? 1 : 0;
+            session->d->metrics_valid = false;
+            error_message[0] = '\0';
+        }
+    }
+    catch (const std::exception& error)
+    {
+        copy_session_error(error_message, sizeof(error_message), error.what());
+        status = NCNN_MOE_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        copy_session_error(error_message, sizeof(error_message), "prefill failed");
+        status = NCNN_MOE_ERR_INTERNAL;
+    }
+    session->d->mutex.unlock();
+    return status;
+}
+
+const float* Prefill::logits() const
+{
+    if (!session || !last_has_logits)
+        return 0;
+    return session->logits();
+}
+
+size_t Prefill::logits_size() const
+{
+    if (!session || !last_has_logits)
+        return 0;
+    return session->logits_size();
+}
+
+int Prefill::extract_logits(float* out, size_t capacity) const
+{
+    if (!session || !last_has_logits || !out)
+        return NCNN_MOE_ERR_INVALID_ARG;
+
+    int status = NCNN_MOE_OK;
+    session->d->mutex.lock();
+    const float* src = session->logits();
+    const size_t count = session->logits_size();
+    if (!src || count == 0)
+        status = NCNN_MOE_ERR_INTERNAL;
+    else if (capacity < count)
+        status = NCNN_MOE_ERR_INVALID_ARG;
+    else
+        std::memcpy(out, src, count * sizeof(float));
+    session->d->mutex.unlock();
+    return status;
+}
+
+uint32_t Prefill::processed_tokens() const
+{
+    return last_processed_tokens;
+}
+
+const char* Prefill::last_error() const
+{
+    return error_message;
+}
+
+Decode::Decode()
+    : session(0),
+      last_has_logits(0)
+{
+    error_message[0] = '\0';
+}
+
+void Decode::init(Session* target_session)
+{
+    session = target_session;
+    last_has_logits = 0;
+    error_message[0] = '\0';
+}
+
+void Decode::clear()
+{
+    session = 0;
+    last_has_logits = 0;
+    error_message[0] = '\0';
+}
+
+int Decode::step(int32_t input_id, int compute_logits)
+{
+    if (!session || session->empty())
+    {
+        copy_session_error(error_message, sizeof(error_message), "decode session is null or empty");
+        return NCNN_MOE_ERR_INVALID_ARG;
+    }
+
+    int status = NCNN_MOE_OK;
+    session->d->mutex.lock();
+    try
+    {
+        auto executed = session->d->decode_unlocked(input_id, compute_logits);
+        if (!executed)
+        {
+            copy_session_error(error_message, sizeof(error_message), executed.error().message.c_str());
+            status = error_to_status_code(executed.error().code);
+        }
+        else
+        {
+            last_has_logits = compute_logits ? 1 : 0;
+            session->d->metrics_valid = false;
+            error_message[0] = '\0';
+        }
+    }
+    catch (const std::exception& error)
+    {
+        copy_session_error(error_message, sizeof(error_message), error.what());
+        status = NCNN_MOE_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        copy_session_error(error_message, sizeof(error_message), "decode failed");
+        status = NCNN_MOE_ERR_INTERNAL;
+    }
+    session->d->mutex.unlock();
+    return status;
+}
+
+const float* Decode::logits() const
+{
+    if (!session || !last_has_logits)
+        return 0;
+    return session->logits();
+}
+
+size_t Decode::logits_size() const
+{
+    if (!session || !last_has_logits)
+        return 0;
+    return session->logits_size();
+}
+
+int Decode::extract_logits(float* out, size_t capacity) const
+{
+    if (!session || !last_has_logits || !out)
+        return NCNN_MOE_ERR_INVALID_ARG;
+
+    int status = NCNN_MOE_OK;
+    session->d->mutex.lock();
+    const float* src = session->logits();
+    const size_t count = session->logits_size();
+    if (!src || count == 0)
+        status = NCNN_MOE_ERR_INTERNAL;
+    else if (capacity < count)
+        status = NCNN_MOE_ERR_INVALID_ARG;
+    else
+        std::memcpy(out, src, count * sizeof(float));
+    session->d->mutex.unlock();
+    return status;
+}
+
+uint64_t Decode::sequence_length() const
+{
+    if (!session)
+        return 0;
+    return session->sequence_length();
+}
+
+const char* Decode::last_error() const
+{
+    return error_message;
+}
 
 static uint64_t counter_delta(uint64_t current, uint64_t baseline) noexcept
 {
@@ -163,29 +565,33 @@ static void apply_backend_stats(SessionStatistics& stats, const ExpertBackendSta
     stats.expert_gpu_execution_failures = backend.execution_failures;
 }
 
-SessionStatistics Session::snapshot_stats() const
+SessionStatistics SessionPrivate::snapshot_stats() const
 {
     SessionStatistics result = stats;
-    const CompiledModel& compiled = model_compiled(*model);
-    if (compiled.expert_cache)
-        apply_cache_stats(result, compiled.expert_cache->statistics());
-    if (compiled.expert_backend)
-        apply_backend_stats(result, compiled.expert_backend->statistics());
+    if (compiled->expert_cache)
+        apply_cache_stats(result, compiled->expert_cache->statistics());
+    if (compiled->expert_backend)
+        apply_backend_stats(result, compiled->expert_backend->statistics());
     return result;
 }
 
 SessionStatistics Session::statistics() const
 {
-    const std::lock_guard<std::mutex> lock(mutex);
-    return snapshot_stats();
+    if (empty())
+        return SessionStatistics();
+    d->mutex.lock();
+    const SessionStatistics snapshot = d->snapshot_stats();
+    d->mutex.unlock();
+    return snapshot;
 }
 
-void Session::commit_execution(uint64_t prefill_tokens, uint64_t decode_tokens)
+void SessionPrivate::commit_execution(uint64_t prefill_tokens, uint64_t decode_tokens)
 {
     stats = stats_scratch;
     stats.prefill_tokens += prefill_tokens;
     stats.decode_tokens += decode_tokens;
     token_count += prefill_tokens + decode_tokens;
+    atomic_token_count.store(token_count);
     uint64_t kv_cache_logical_size = 0;
     uint64_t kv_cache_allocated_size = 0;
     for (const LayerCache& layer : state->layers)
@@ -198,7 +604,9 @@ void Session::commit_execution(uint64_t prefill_tokens, uint64_t decode_tokens)
     state->execution_failed = false;
 }
 
-Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids, const MultimodalPrefill* multimodal)
+Result<void> SessionPrivate::prefill_unlocked(std::span<const int32_t> input_ids,
+                                              const MultimodalPrefill* multimodal,
+                                              int compute_logits)
 {
     auto valid_state = validate_execution_state(*state);
     if (!valid_state)
@@ -207,14 +615,14 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids, const
         return Error{ErrorCode::InvalidArgument, "prefill requires at least one token"};
     if (input_ids.size() > std::numeric_limits<uint32_t>::max())
         return Error{ErrorCode::InvalidArgument, "prefill token count exceeds uint32 range"};
-    const uint32_t max_context_length = context_limit(model->descriptor());
+    const uint32_t max_context_length = context_limit(compiled->descriptor);
     if (max_context_length > 0 && input_ids.size() > max_context_length - std::min<uint64_t>(token_count, max_context_length))
         return Error{ErrorCode::InvalidArgument, "prefill exceeds the model context length"};
-    auto valid_tokens = validate_token_ids(model->descriptor(), input_ids);
+    auto valid_tokens = validate_token_ids(compiled->descriptor, input_ids);
     if (!valid_tokens)
         return valid_tokens.error();
 
-    const uint32_t hidden_size = model->descriptor().hidden_size;
+    const uint32_t hidden_size = compiled->descriptor.hidden_size;
     if (multimodal != nullptr)
     {
         for (const MultimodalEmbeddingSpan& span : multimodal->embedding_spans)
@@ -237,7 +645,7 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids, const
         state->use_speculative_context = false;
     }
 
-    const CompiledModel& compiled = model_compiled(*model);
+    const CompiledModel& model = *compiled;
     state->planned_context = std::max<uint64_t>(state->planned_context, token_count + input_ids.size());
     state->execution_failed = true;
     stats_scratch = stats;
@@ -247,16 +655,16 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids, const
     // default_prefill_rows; never run a larger default prefill chunk than the
     // plan anticipates on Vulkan sessions. An explicit chunk size still wins.
     size_t chunk_cap = prefill_chunk_size;
-    if (chunk_cap == 0 && !compiled.memory_plan.gpu_devices.empty())
+    if (chunk_cap == 0 && !model.memory_plan.gpu_devices.empty())
         chunk_cap = default_prefill_rows;
     while (processed_tokens < input_ids.size())
     {
         const size_t remaining_tokens = input_ids.size() - processed_tokens;
         size_t chunk_size = chunk_cap == 0 ? remaining_tokens
                                            : std::min<size_t>(remaining_tokens, chunk_cap);
-        if (compiled.graph_resources && !compiled.memory_plan.gpu_devices.empty())
+        if (model.graph_resources && !model.memory_plan.gpu_devices.empty())
         {
-            auto admitted = admit_prefill_chunk(compiled, chunk_size, state->planned_context);
+            auto admitted = admit_prefill_chunk(model, chunk_size, state->planned_context);
             if (!admitted)
                 return admitted.error();
             if (admitted.value() < chunk_size)
@@ -296,10 +704,10 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids, const
             chunk_positions = multimodal->mrope_positions.subspan(processed_tokens * 3,
                                                                   chunk_size * 3);
         }
-        const LogitsOutput logits_output = processed_tokens + chunk_size == input_ids.size()
+        const LogitsOutput logits_output = (compute_logits && processed_tokens + chunk_size == input_ids.size())
                                                ? LogitsOutput::Last
                                                : LogitsOutput::None;
-        auto executed = forward_model(compiled,
+        auto executed = forward_model(model,
                                       chunk,
                                       updated_statistics,
                                       *state,
@@ -309,7 +717,7 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids, const
                                       chunk_positions);
         if (!executed)
             return executed.error();
-        auto speculative_context = update_speculative_context(compiled,
+        auto speculative_context = update_speculative_context(model,
                                                               updated_statistics,
                                                               *state);
         if (!speculative_context)
@@ -317,7 +725,7 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids, const
         if (logits_output == LogitsOutput::Last)
         {
             if (state->logits.rows() != 1
-                || state->logits.columns() != model->descriptor().vocabulary_size)
+                || state->logits.columns() != model.descriptor.vocabulary_size)
                 return Error{ErrorCode::InternalError, "final prefill chunk produced an invalid logits row count"};
         }
         else if (state->logits.rows() != 0)
@@ -342,19 +750,26 @@ Result<void> Session::prefill_unlocked(std::span<const int32_t> input_ids, const
 
 Result<PrefillResult> Session::prefill(std::span<const int32_t> input_ids, const MultimodalPrefill* multimodal)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    if (empty())
+        return Error{ErrorCode::InvalidArgument, "session is empty"};
     try
     {
         PrefillResult result;
         // Reserve the public result before execution arms the failure marker.
-        result.logits.reserve(model->descriptor().vocabulary_size);
-        auto executed = prefill_unlocked(input_ids, multimodal);
-        if (!executed)
-            return executed.error();
-        const std::span<const float> logits = state->logits.values();
-        result.logits.assign(logits.begin(), logits.end());
-        result.processed_tokens = static_cast<uint32_t>(input_ids.size());
-        metrics_valid = false;
+        result.logits.reserve(d->compiled->descriptor.vocabulary_size);
+        Prefill role = create_prefill();
+        const int status = role.run(input_ids.data(), input_ids.size(), 1, multimodal);
+        if (status != NCNN_MOE_OK)
+            return Error{status_code_to_error_code(status), role.last_error()};
+        const size_t count = role.logits_size();
+        result.logits.resize(count);
+        if (count > 0)
+        {
+            const int extract_status = role.extract_logits(result.logits.data(), count);
+            if (extract_status != NCNN_MOE_OK)
+                return Error{ErrorCode::InternalError, "failed to extract prefill logits"};
+        }
+        result.processed_tokens = role.processed_tokens();
         return result;
     }
     catch (const std::exception& error)
@@ -367,19 +782,19 @@ Result<PrefillResult> Session::prefill(std::span<const int32_t> input_ids, const
     }
 }
 
-Result<void> Session::decode_unlocked(int32_t input_id)
+Result<void> SessionPrivate::decode_unlocked(int32_t input_id, int compute_logits)
 {
     auto valid_state = validate_execution_state(*state);
     if (!valid_state)
         return valid_state.error();
-    const uint32_t max_context_length = context_limit(model->descriptor());
+    const uint32_t max_context_length = context_limit(compiled->descriptor);
     if (max_context_length > 0 && token_count >= max_context_length)
         return Error{ErrorCode::InvalidArgument, "decode exceeds the model context length"};
     const std::array<int32_t, 1> input = {input_id};
-    auto valid_tokens = validate_token_ids(model->descriptor(), input);
+    auto valid_tokens = validate_token_ids(compiled->descriptor, input);
     if (!valid_tokens)
         return valid_tokens.error();
-    const CompiledModel& compiled = model_compiled(*model);
+    const CompiledModel& model = *compiled;
     state->execution_failed = true;
     stats_scratch = stats;
     SessionStatistics& updated_statistics = stats_scratch;
@@ -390,18 +805,26 @@ Result<void> Session::decode_unlocked(int32_t input_id)
         decode_position = {mrope_next_position, mrope_next_position, mrope_next_position};
         decode_positions = decode_position;
     }
-    auto executed = forward_model(compiled, input, updated_statistics, *state, token_count,
-                                  LogitsOutput::All,
+    const LogitsOutput logits_output = compute_logits ? LogitsOutput::All : LogitsOutput::None;
+    auto executed = forward_model(model, input, updated_statistics, *state, token_count,
+                                  logits_output,
                                   std::span<const EmbeddingOverride>{},
                                   decode_positions);
     if (!executed)
         return executed.error();
-    if (state->logits.rows() != 1
-        || state->logits.columns() != model->descriptor().vocabulary_size)
+    if (compute_logits)
     {
-        return Error{ErrorCode::InternalError, "decode produced an invalid logits row"};
+        if (state->logits.rows() != 1
+            || state->logits.columns() != model.descriptor.vocabulary_size)
+        {
+            return Error{ErrorCode::InternalError, "decode produced an invalid logits row"};
+        }
     }
-    auto speculative_context = update_speculative_context(compiled,
+    else if (state->logits.rows() != 0)
+    {
+        return Error{ErrorCode::InternalError, "decode produced unexpected logits"};
+    }
+    auto speculative_context = update_speculative_context(model,
                                                           updated_statistics,
                                                           *state);
     if (!speculative_context)
@@ -416,19 +839,26 @@ Result<void> Session::decode_unlocked(int32_t input_id)
 
 Result<DecodeResult> Session::decode(int32_t input_id)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    if (empty())
+        return Error{ErrorCode::InvalidArgument, "session is empty"};
     try
     {
         DecodeResult result;
         // Reserve the public result before execution arms the failure marker.
-        result.logits.reserve(model->descriptor().vocabulary_size);
-        auto executed = decode_unlocked(input_id);
-        if (!executed)
-            return executed.error();
-        const std::span<const float> logits = state->logits.values();
-        result.logits.assign(logits.begin(), logits.end());
-        result.sequence_length = token_count;
-        metrics_valid = false;
+        result.logits.reserve(d->compiled->descriptor.vocabulary_size);
+        Decode role = create_decode();
+        const int status = role.step(input_id, 1);
+        if (status != NCNN_MOE_OK)
+            return Error{status_code_to_error_code(status), role.last_error()};
+        const size_t count = role.logits_size();
+        result.logits.resize(count);
+        if (count > 0)
+        {
+            const int extract_status = role.extract_logits(result.logits.data(), count);
+            if (extract_status != NCNN_MOE_OK)
+                return Error{ErrorCode::InternalError, "failed to extract decode logits"};
+        }
+        result.sequence_length = role.sequence_length();
         return result;
     }
     catch (const std::exception& error)
@@ -441,19 +871,19 @@ Result<DecodeResult> Session::decode(int32_t input_id)
     }
 }
 
-Result<void> Session::reset()
+int SessionPrivate::reset_unlocked(char* err_buf, size_t err_cap)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
     try
     {
         // Allocate before touching the live state so a failed reset leaves the
         // session usable instead of half-cleared.
-        std::unique_ptr<SessionState> next(new SessionState);
+        SessionState* next = new SessionState;
         token_count = 0;
+        atomic_token_count.store(0);
         mrope_active = false;
         mrope_next_position = 0;
-        stats = {};
-        stats_scratch = {};
+        stats = SessionStatistics();
+        stats_scratch = SessionStatistics();
         if (!generation_active)
         {
             next->expert_scratch.expert_workspaces = std::move(state->expert_scratch.expert_workspaces);
@@ -470,9 +900,10 @@ Result<void> Session::reset()
             next->lm_head_input.swap(state->lm_head_input);
             next->lm_head_input.clear();
         }
-        state = std::move(next);
+        delete state;
+        state = next;
         state->use_speculative_context = use_speculative_context;
-        metrics_base = {};
+        metrics_base = RuntimeMetricCounters();
         metrics_valid = false;
         generation_active = false;
         generation_input_tokens = 0;
@@ -480,16 +911,32 @@ Result<void> Session::reset()
         generation_elapsed_microseconds = 0;
         generation_start_time = {};
         generation_first_token_time = {};
-        return {};
+        return NCNN_MOE_OK;
     }
     catch (const std::exception& error)
     {
-        return Error{ErrorCode::InternalError, error.what()};
+        copy_session_error(err_buf, err_cap, error.what());
+        return NCNN_MOE_ERR_INTERNAL;
     }
     catch (...)
     {
-        return Error{ErrorCode::InternalError, "session reset failed"};
+        copy_session_error(err_buf, err_cap, "session reset failed");
+        return NCNN_MOE_ERR_INTERNAL;
     }
+}
+
+Result<void> Session::reset()
+{
+    if (empty())
+        return Error{ErrorCode::InvalidArgument, "session is empty"};
+    char err_buf[NCNN_MOE_SESSION_ERROR_CAPACITY];
+    err_buf[0] = '\0';
+    d->mutex.lock();
+    const int status = d->reset_unlocked(err_buf, sizeof(err_buf));
+    d->mutex.unlock();
+    if (status != NCNN_MOE_OK)
+        return Error{ErrorCode::InternalError, err_buf};
+    return {};
 }
 
 static bool contains_token(const std::vector<int32_t>& tokens, int32_t token)
@@ -499,8 +946,10 @@ static bool contains_token(const std::vector<int32_t>& tokens, int32_t token)
 
 Result<GenerationResult> Session::generate(std::span<const int32_t> input_ids, const GenerationOptions& opt, TokenStreamCallback on_token, TokenTextDecoder decode_text, const MultimodalPrefill* multimodal)
 {
-    std::unique_lock<std::mutex> lock(mutex);
-    auto valid_state = validate_execution_state(*state);
+    if (empty())
+        return Error{ErrorCode::InvalidArgument, "session is empty"};
+    std::unique_lock<std::mutex> lock(d->mutex);
+    auto valid_state = validate_execution_state(*d->state);
     if (!valid_state)
         return valid_state.error();
     if (opt.max_new_tokens == 0)
@@ -513,38 +962,41 @@ Result<GenerationResult> Session::generate(std::span<const int32_t> input_ids, c
             ErrorCode::InvalidArgument,
             "speculative_confidence_threshold must be in the range [0, 1]"};
     }
-    auto valid_sampling = validate_sampling_options(opt.sampling);
-    if (!valid_sampling)
-        return valid_sampling.error();
+    auto valid_sampling = Sampler::validate_options_error(opt.sampling);
+    if (valid_sampling != 0)
+        return Error{ErrorCode::InvalidArgument, valid_sampling};
 
-    const CompiledModel& compiled = model_compiled(*model);
+    const CompiledModel& compiled = *d->compiled;
     // Keep device-weight admission out of the foreground generation path.
-    const ScopedExpertBackendForeground expert_backend_foreground(compiled.expert_backend);
+    expert_backend_enter_foreground(compiled.expert_backend);
 
     try
     {
-        begin_generation(input_ids.size());
-        auto ret = generate_unlocked(input_ids, opt, on_token, decode_text, lock, multimodal);
-        finish_generation();
+        d->begin_generation(input_ids.size());
+        auto ret = d->generate_unlocked(input_ids, opt, on_token, decode_text, lock, multimodal);
+        d->finish_generation();
+        expert_backend_leave_foreground(compiled.expert_backend);
         return ret;
     }
     catch (const std::exception& error)
     {
         if (!lock.owns_lock())
             lock.lock();
-        finish_generation();
+        d->finish_generation();
+        expert_backend_leave_foreground(compiled.expert_backend);
         return Error{ErrorCode::InternalError, error.what()};
     }
     catch (...)
     {
         if (!lock.owns_lock())
             lock.lock();
-        finish_generation();
+        d->finish_generation();
+        expert_backend_leave_foreground(compiled.expert_backend);
         return Error{ErrorCode::InternalError, "generation failed"};
     }
 }
 
-Result<bool> Session::emit_token(StreamToken& token, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock)
+Result<bool> SessionPrivate::emit_token(StreamToken& token, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock)
 {
     const uint64_t expected_token_count = token_count;
     if (generation_output_tokens == 0)
@@ -570,12 +1022,12 @@ Result<bool> Session::emit_token(StreamToken& token, const TokenStreamCallback& 
     return continue_generation;
 }
 
-Result<GenerationResult> Session::generate_unlocked(std::span<const int32_t> input_ids, const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock, const MultimodalPrefill* multimodal)
+Result<GenerationResult> SessionPrivate::generate_unlocked(std::span<const int32_t> input_ids, const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock, const MultimodalPrefill* multimodal)
 {
-    const CompiledModel& compiled = model_compiled(*model);
+    const CompiledModel& model = *compiled;
     const bool use_speculative = use_speculative_context
                                  && opt.use_speculative
-                                 && compiled.speculative.enabled();
+                                 && model.speculative.enabled();
     if (use_speculative
         && !state->use_speculative_context
         && token_count != 0)
@@ -630,9 +1082,9 @@ Result<GenerationResult> Session::generate_unlocked(std::span<const int32_t> inp
     return result;
 }
 
-Result<GenerationResult> Session::generate_speculative(const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock)
+Result<GenerationResult> SessionPrivate::generate_speculative(const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock)
 {
-    const CompiledModel& compiled = model_compiled(*model);
+    const CompiledModel& compiled = *this->compiled;
     GenerationResult result;
     result.tokens.reserve(opt.max_new_tokens);
     const bool use_mtp = compiled.speculative.kind
@@ -949,37 +1401,39 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
                 }
                 else
                 {
-                    auto target_distribution = sampling_distribution_into(target_row_at(accepted),
-                                                                          opt.sampling,
-                                                                          sampling_candidates[0],
-                                                                          sampling_token_ids,
-                                                                          sampling_residual);
-                    auto draft_distribution = sampling_distribution_into(proposal.logits[accepted].values(),
-                                                                         opt.sampling,
-                                                                         sampling_candidates[1],
-                                                                         sampling_token_ids,
-                                                                         sampling_residual);
-                    if (!target_distribution || !draft_distribution)
+                    float target_normalizer = 0.0f;
+                    float draft_normalizer = 0.0f;
+                    const std::span<const float> target_row = target_row_at(accepted);
+                    const std::span<const float> draft_row = proposal.logits[accepted].values();
+                    const int target_rc = sampler.build_distribution(target_row.data(),
+                                                                     target_row.size(),
+                                                                     opt.sampling,
+                                                                     speculative_target_candidates,
+                                                                     &target_normalizer);
+                    const int draft_rc = sampler.build_distribution(draft_row.data(),
+                                                                    draft_row.size(),
+                                                                    opt.sampling,
+                                                                    speculative_draft_candidates,
+                                                                    &draft_normalizer);
+                    if (target_rc != NCNN_MOE_OK || draft_rc != NCNN_MOE_OK)
                     {
                         auto rolled_back = finish_cache(state->layers,
                                                         0);
                         if (!rolled_back)
                             return rolled_back.error();
-                        return !target_distribution
-                                   ? target_distribution.error()
-                                   : draft_distribution.error();
+                        return Error{ErrorCode::InvalidArgument, sampler.last_error()};
                     }
-                    const float target_normalizer = target_distribution.value();
-                    for (SampledToken& candidate : sampling_candidates[0])
-                        candidate.probability /= target_normalizer;
-                    const float draft_normalizer = draft_distribution.value();
-                    for (SampledToken& candidate : sampling_candidates[1])
-                        candidate.probability /= draft_normalizer;
+                    for (size_t ci = 0; ci < speculative_target_candidates.size(); ++ci)
+                        speculative_target_candidates[ci].probability /= target_normalizer;
+                    for (size_t ci = 0; ci < speculative_draft_candidates.size(); ++ci)
+                        speculative_draft_candidates[ci].probability /= draft_normalizer;
                     const int32_t token_id = proposal.token_ids[accepted];
-                    const float target_probability = candidate_probability(sampling_candidates[0],
-                                                                           token_id);
-                    const float draft_probability = candidate_probability(sampling_candidates[1],
-                                                                          token_id);
+                    const float target_probability = Sampler::candidate_probability(speculative_target_candidates.data(),
+                                                                                    speculative_target_candidates.size(),
+                                                                                    token_id);
+                    const float draft_probability = Sampler::candidate_probability(speculative_draft_candidates.data(),
+                                                                                   speculative_draft_candidates.size(),
+                                                                                   token_id);
                     if (draft_probability <= 0.0f)
                     {
                         auto rolled_back = finish_cache(state->layers,
@@ -992,9 +1446,7 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
                     }
                     const float acceptance_probability = std::min(1.0f,
                                                                   target_probability / draft_probability);
-                    std::uniform_real_distribution<float> distribution(0.0f,
-                                                                       1.0f);
-                    if (distribution(random_generator)
+                    if (sampler.next_unit_float()
                         >= acceptance_probability)
                     {
                         break;
@@ -1026,11 +1478,16 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
                 if (accepted < draft_count
                     && opt.sampling.temperature > 0.0f)
                 {
-                    return sample_residual_distribution(sampling_candidates[0],
-                                                        sampling_candidates[1],
-                                                        compiled.descriptor.vocabulary_size,
-                                                        sampling_residual,
-                                                        random_generator);
+                    SampledToken residual_token;
+                    const int residual_rc = sampler.sample_residual(speculative_target_candidates.data(),
+                                                                    speculative_target_candidates.size(),
+                                                                    speculative_draft_candidates.data(),
+                                                                    speculative_draft_candidates.size(),
+                                                                    compiled.descriptor.vocabulary_size,
+                                                                    &residual_token);
+                    if (residual_rc != NCNN_MOE_OK)
+                        return Error{status_code_to_error_code(residual_rc), sampler.last_error()};
+                    return residual_token;
                 }
                 std::span<const float> target_row;
                 if (use_mtp && !window_verify)
@@ -1172,313 +1629,40 @@ Result<GenerationResult> Session::generate_speculative(const GenerationOptions& 
     }
 }
 
-static Result<void> validate_sampling_options(const SamplingOptions& opt)
+Result<SampledToken> SessionPrivate::sample_unlocked(std::span<const float> logits,
+                                                     const SamplingOptions& opt)
 {
-    if (!std::isfinite(opt.temperature) || opt.temperature < 0.0f)
-        return Error{ErrorCode::InvalidArgument, "temperature must be finite and non-negative"};
-    if (!std::isfinite(opt.top_p) || opt.top_p <= 0.0f || opt.top_p > 1.0f)
-        return Error{ErrorCode::InvalidArgument, "top_p must be in the range (0, 1]"};
-    if (!std::isfinite(opt.min_p) || opt.min_p < 0.0f || opt.min_p > 1.0f)
-        return Error{ErrorCode::InvalidArgument, "min_p must be in the range [0, 1]"};
-    return {};
-}
-
-// Top-p truncation starts from a bounded candidate set that doubles while the
-// unselected tokens could still carry top_p mass; flat distributions fall back to
-// the full vocabulary. Ranked ids exist only for a strict subset or for ordering,
-// so selection is one logits scan and its softmax maximum comes from that set.
-static Result<float> sampling_distribution_into(std::span<const float> logits,
-                                                const SamplingOptions& opt,
-                                                std::vector<SampledToken>& candidates,
-                                                std::vector<int32_t>& token_ids,
-                                                std::vector<float>& exp_values)
-{
-    candidates.clear();
-
-    const auto logit_order = [logits](int32_t left, int32_t right) {
-        const bool left_finite = std::isfinite(logits[left]);
-        const bool right_finite = std::isfinite(logits[right]);
-        if (left_finite != right_finite)
-            return left_finite;
-        if (!left_finite)
-            return left < right;
-        if (logits[left] == logits[right])
-            return left < right;
-        return logits[left] > logits[right];
-    };
-
-    const bool has_top_k = opt.top_k > 0 && opt.top_k < logits.size();
-    const bool needs_order = opt.top_p < 1.0f;
-    size_t keep = logits.size();
-    if (has_top_k)
-        keep = opt.top_k;
-    else if (needs_order)
-        keep = std::min(logits.size(), size_t{64});
-    const bool indexed = needs_order || keep < logits.size();
-    const auto id_at = [&](size_t index) {
-        return indexed ? token_ids[index] : static_cast<int32_t>(index);
-    };
-
-    float maximum_logit = -std::numeric_limits<float>::infinity();
-    if (!indexed)
-    {
-        for (float logit : logits)
-        {
-            if (std::isfinite(logit))
-                maximum_logit = std::max(maximum_logit, logit);
-        }
-    }
-
-    float normalizer = 0.0f;
-    for (;;)
-    {
-        if (indexed)
-        {
-            token_ids.resize(keep);
-            std::iota(token_ids.begin(), token_ids.end(), 0);
-            if (keep < logits.size())
-            {
-                std::make_heap(token_ids.begin(), token_ids.end(), logit_order);
-                for (size_t token_id = keep; token_id < logits.size(); ++token_id)
-                {
-                    const int32_t candidate = static_cast<int32_t>(token_id);
-                    if (logit_order(candidate, token_ids.front()))
-                    {
-                        std::pop_heap(token_ids.begin(), token_ids.end(), logit_order);
-                        token_ids.back() = candidate;
-                        std::push_heap(token_ids.begin(), token_ids.end(), logit_order);
-                    }
-                }
-            }
-            if (needs_order)
-                std::sort(token_ids.begin(), token_ids.end(), logit_order);
-            // The best finite logit always survives selection, so the softmax
-            // maximum does not need a separate full-vocabulary scan.
-            maximum_logit = -std::numeric_limits<float>::infinity();
-            for (const int32_t token_id : token_ids)
-            {
-                const float logit = logits[token_id];
-                if (std::isfinite(logit))
-                    maximum_logit = std::max(maximum_logit, logit);
-            }
-        }
-        if (!std::isfinite(maximum_logit))
-            return Error{ErrorCode::InvalidArgument, "sampling requires at least one finite logit"};
-
-        const size_t token_count = indexed ? keep : logits.size();
-        const float maximum = maximum_logit / opt.temperature;
-        exp_values.resize(token_count);
-        for (size_t token_index = 0; token_index < token_count; ++token_index)
-        {
-            const int32_t token_id = id_at(token_index);
-            const float logit = logits[token_id];
-            exp_values[token_index] = std::isfinite(logit)
-                                          ? logit / opt.temperature - maximum
-                                          : 0.0f;
-        }
-        const size_t max_exp_count = static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 16u);
-        for (size_t offset = 0; offset < exp_values.size();)
-        {
-            const size_t count = std::min(exp_values.size() - offset, max_exp_count);
-            // Leave room for the 16-wide kernel's index + width checks.
-            float_exp_inplace(exp_values.data() + offset, static_cast<uint32_t>(count));
-            offset += count;
-        }
-
-        candidates.reserve(token_count);
-        normalizer = 0.0f;
-        for (size_t token_index = 0; token_index < token_count; ++token_index)
-        {
-            const int32_t token_id = id_at(token_index);
-            if (!std::isfinite(logits[token_id]))
-                continue;
-            const float probability = exp_values[token_index];
-            candidates.push_back(SampledToken{token_id, probability});
-            normalizer += probability;
-        }
-        if (candidates.empty() || !std::isfinite(normalizer) || normalizer <= 0.0f)
-            return Error{ErrorCode::InvalidArgument, "sampling distribution is invalid"};
-
-        if (!needs_order || has_top_k || keep >= logits.size())
-            break;
-        // Unselected tokens are bounded by the weakest selected logit, so their
-        // total mass cannot exceed (V - K) * exp(worst - best). Grow the set
-        // only when that bound could still contain top_p mass.
-        const float tail = static_cast<float>(logits.size() - keep) * candidates.back().probability;
-        if (tail <= (1.0f - opt.top_p) * normalizer)
-            break;
-        keep = std::min(logits.size(), keep * 2);
-    }
-
-    for (SampledToken& candidate : candidates)
-        candidate.probability /= normalizer;
-
-    if (opt.min_p > 0.0f)
-    {
-        float maximum_probability = 0.0f;
-        for (const SampledToken& candidate : candidates)
-            maximum_probability = std::max(maximum_probability, candidate.probability);
-        const float threshold = maximum_probability * opt.min_p;
-        size_t kept = 0;
-        for (const SampledToken& candidate : candidates)
-        {
-            if (candidate.probability >= threshold)
-                candidates[kept++] = candidate;
-        }
-        candidates.resize(kept);
-    }
-
-    if (opt.top_p < 1.0f)
-    {
-        float cumulative_probability = 0.0f;
-        size_t top_p_count = 0;
-        for (const SampledToken& candidate : candidates)
-        {
-            cumulative_probability += candidate.probability;
-            ++top_p_count;
-            if (cumulative_probability >= opt.top_p)
-                break;
-        }
-        candidates.resize(top_p_count);
-    }
-
-    normalizer = 0.0f;
-    for (const SampledToken& candidate : candidates)
-        normalizer += candidate.probability;
-    if (!std::isfinite(normalizer) || normalizer <= 0.0f)
-        return Error{ErrorCode::InvalidArgument, "sampling distribution is invalid"};
-    return normalizer;
-}
-
-static float candidate_probability(std::span<const SampledToken> candidates,
-                                   int32_t token_id) noexcept
-{
-    for (const SampledToken& candidate : candidates)
-    {
-        if (candidate.token_id == token_id)
-            return candidate.probability;
-    }
-    return 0.0f;
-}
-
-static Result<SampledToken> sample_residual_distribution(std::span<const SampledToken> target,
-                                                         std::span<const SampledToken> draft,
-                                                         size_t vocabulary_size,
-                                                         std::vector<float>& residual,
-                                                         std::mt19937_64& random_generator)
-{
-    residual.assign(vocabulary_size, 0.0f);
-    for (const SampledToken& candidate : target)
-        residual[candidate.token_id] = candidate.probability;
-    for (const SampledToken& candidate : draft)
-    {
-        residual[candidate.token_id] = std::max(0.0f,
-                                                residual[candidate.token_id] - candidate.probability);
-    }
-    float normalizer = std::accumulate(residual.begin(),
-                                       residual.end(),
-                                       0.0f);
-    if (!std::isfinite(normalizer) || normalizer <= 0.0f)
-    {
-        return Error{
-            ErrorCode::InternalError,
-            "speculative residual distribution is empty"};
-    }
-    std::uniform_real_distribution<float> distribution(0.0f,
-                                                       normalizer);
-    const float sample_value = distribution(random_generator);
-    float cumulative = 0.0f;
-    for (size_t token_id = 0; token_id < residual.size(); ++token_id)
-    {
-        cumulative += residual[token_id];
-        if (sample_value < cumulative)
-        {
-            return SampledToken{
-                static_cast<int32_t>(token_id),
-                residual[token_id] / normalizer};
-        }
-    }
-    for (size_t token_id = residual.size(); token_id != 0; --token_id)
-    {
-        if (residual[token_id - 1] > 0.0f)
-        {
-            return SampledToken{
-                static_cast<int32_t>(token_id - 1),
-                residual[token_id - 1] / normalizer};
-        }
-    }
-    return Error{
-        ErrorCode::InternalError,
-        "speculative residual sampling failed"};
-}
-
-Result<SampledToken> Session::sample_unlocked(std::span<const float> logits,
-                                              const SamplingOptions& opt)
-{
-    if (logits.empty())
-    {
-        return Error{ErrorCode::InvalidArgument, "cannot sample empty logits"};
-    }
-    auto valid_options = validate_sampling_options(opt);
-    if (!valid_options)
-        return valid_options.error();
-    if (opt.temperature == 0.0f)
-    {
-        const size_t selected_token = float_argmax(logits.data(), logits.size());
-        if (selected_token == logits.size())
-        {
-            return Error{ErrorCode::InvalidArgument, "sampling requires at least one finite logit"};
-        }
-        if (selected_token > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
-            return Error{ErrorCode::InvalidArgument, "sampling requires at least one finite logit"};
-        return SampledToken{static_cast<int32_t>(selected_token), 1.0f};
-    }
-    auto distribution_result = sampling_distribution_into(logits,
-                                                          opt,
-                                                          sampling_candidates[0],
-                                                          sampling_token_ids,
-                                                          sampling_residual);
-    if (!distribution_result)
-        return distribution_result.error();
-    const float normalizer = distribution_result.value();
-    const std::vector<SampledToken>& candidates = sampling_candidates[0];
-
-    if (candidates.size() == 1)
-        return SampledToken{candidates.front().token_id, 1.0f};
-
-    std::uniform_real_distribution<float> distribution(0.0f, 1.0f);
-    const float sample_value = distribution(random_generator);
-    float cumulative_probability = 0.0f;
-    for (const SampledToken& candidate : candidates)
-    {
-        const float probability = candidate.probability / normalizer;
-        cumulative_probability += probability;
-        if (sample_value < cumulative_probability)
-            return SampledToken{candidate.token_id, probability};
-    }
-    const SampledToken& final_candidate = candidates.back();
-    return SampledToken{final_candidate.token_id,
-                        final_candidate.probability / normalizer};
+    SampledToken selected;
+    const int status = sampler.sample(logits.data(), logits.size(), opt, &selected);
+    if (status != NCNN_MOE_OK)
+        return Error{status_code_to_error_code(status), sampler.last_error()};
+    return selected;
 }
 
 Result<SampledToken> Session::sample(std::span<const float> logits, const SamplingOptions& opt)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    if (!d)
+        return Error{ErrorCode::InvalidArgument, "session is empty"};
+    d->mutex.lock();
     try
     {
-        return sample_unlocked(logits, opt);
+        auto sampled = d->sample_unlocked(logits, opt);
+        d->mutex.unlock();
+        return sampled;
     }
     catch (const std::exception& error)
     {
+        d->mutex.unlock();
         return Error{ErrorCode::InternalError, error.what()};
     }
     catch (...)
     {
+        d->mutex.unlock();
         return Error{ErrorCode::InternalError, "sampling failed"};
     }
 }
 
-void Session::begin_generation(uint64_t input_tokens)
+void SessionPrivate::begin_generation(uint64_t input_tokens)
 {
     generation_active = true;
     generation_input_tokens = input_tokens;
@@ -1490,7 +1674,7 @@ void Session::begin_generation(uint64_t input_tokens)
     metrics_valid = true;
 }
 
-void Session::finish_generation() noexcept
+void SessionPrivate::finish_generation() noexcept
 {
     if (!generation_active)
         return;
@@ -1501,51 +1685,61 @@ void Session::finish_generation() noexcept
 
 SessionMetrics Session::metrics() const
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    if (empty())
+        return SessionMetrics();
+    d->mutex.lock();
     SessionMetrics result;
-    const SessionStatistics current = snapshot_stats();
+    const SessionStatistics current = d->snapshot_stats();
     result.cumulative = metric_counters(current, nullptr);
-    const RuntimeMetricCounters& baseline = metrics_valid ? metrics_base : result.cumulative;
+    const RuntimeMetricCounters& baseline = d->metrics_valid ? d->metrics_base : result.cumulative;
     result.generation = metric_counters(current, &baseline);
-    result.gpu_available = uses_vulkan(model->hybrid_mode());
-    result.timing.active = generation_active;
-    result.timing.input_tokens = generation_input_tokens;
-    result.timing.output_tokens = generation_output_tokens;
+    result.gpu_available = uses_vulkan(d->compiled->opt.hybrid_mode);
+    result.timing.active = d->generation_active;
+    result.timing.input_tokens = d->generation_input_tokens;
+    result.timing.output_tokens = d->generation_output_tokens;
 
-    uint64_t elapsed_microseconds = generation_elapsed_microseconds;
-    if (generation_active)
+    uint64_t elapsed_microseconds = d->generation_elapsed_microseconds;
+    if (d->generation_active)
     {
-        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - generation_start_time);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - d->generation_start_time);
         elapsed_microseconds = static_cast<uint64_t>(elapsed.count());
     }
     result.timing.elapsed_microseconds = elapsed_microseconds;
 
     uint64_t ttft_microseconds = 0;
-    if (generation_output_tokens != 0)
+    if (d->generation_output_tokens != 0)
     {
-        const auto ttft = std::chrono::duration_cast<std::chrono::microseconds>(generation_first_token_time - generation_start_time);
+        const auto ttft = std::chrono::duration_cast<std::chrono::microseconds>(d->generation_first_token_time - d->generation_start_time);
         ttft_microseconds = static_cast<uint64_t>(ttft.count());
+        result.timing.has_prompt_elapsed = true;
         result.timing.prompt_elapsed_microseconds = ttft_microseconds;
+        result.timing.has_ttft = true;
         result.timing.ttft_microseconds = ttft_microseconds;
-        if (generation_input_tokens != 0 && ttft_microseconds != 0)
+        if (d->generation_input_tokens != 0 && ttft_microseconds != 0)
         {
-            result.timing.prompt_tokens_per_second = static_cast<double>(generation_input_tokens) * 1000000.0
+            result.timing.has_prompt_tokens_per_second = true;
+            result.timing.prompt_tokens_per_second = static_cast<double>(d->generation_input_tokens) * 1000000.0
                                                      / static_cast<double>(ttft_microseconds);
         }
     }
 
-    if (generation_output_tokens != 0 && elapsed_microseconds >= ttft_microseconds)
+    if (d->generation_output_tokens != 0 && elapsed_microseconds >= ttft_microseconds)
     {
         const uint64_t decode_elapsed_microseconds = elapsed_microseconds - ttft_microseconds;
+        result.timing.has_generation_elapsed = true;
         result.timing.generation_elapsed_microseconds = decode_elapsed_microseconds;
-        if (generation_output_tokens > 1 && decode_elapsed_microseconds != 0)
+        if (d->generation_output_tokens > 1 && decode_elapsed_microseconds != 0)
         {
-            const uint64_t decode_tokens = generation_output_tokens - 1;
+            const uint64_t decode_tokens = d->generation_output_tokens - 1;
+            result.timing.has_tpot = true;
             result.timing.tpot_microseconds = static_cast<double>(decode_elapsed_microseconds) / static_cast<double>(decode_tokens);
+            result.timing.has_generation_tokens_per_second = true;
             result.timing.generation_tokens_per_second = static_cast<double>(decode_tokens) * 1000000.0 / static_cast<double>(decode_elapsed_microseconds);
+            result.timing.has_decode_tokens_per_second = true;
             result.timing.decode_tokens_per_second = result.timing.generation_tokens_per_second;
         }
     }
+    d->mutex.unlock();
     return result;
 }
 

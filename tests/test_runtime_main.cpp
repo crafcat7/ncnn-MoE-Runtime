@@ -81,6 +81,8 @@ static const TestCase k_test_cases[] = {
     {"storage_cache", "expert_host_layer_placement", test_expert_host_layer_placement},
 
     {"prefill_session", "prefill_decode_and_reset", test_prefill_decode_and_reset},
+    {"prefill_session", "layered_prefill_decode_roles", test_layered_prefill_decode_roles},
+    {"prefill_session", "non_raii_runtime_model_session_flow", test_non_raii_runtime_model_session_flow},
     {"prefill_session", "cross_session_batch_scheduler", test_cross_session_batch_scheduler},
     {"prefill_session", "batch_scheduler_submission_contract", test_batch_scheduler_submission_contract},
     {"prefill_session", "independent_batch_scheduler", test_independent_batch_scheduler},

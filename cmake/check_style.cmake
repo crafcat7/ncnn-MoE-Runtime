@@ -116,6 +116,30 @@ foreach(SOURCE_FILE IN LISTS NCNN_MOE_STYLE_FILES)
     if(NOT RELATIVE_FILE STREQUAL "include/ncnn/moe/result.h" AND TEMPLATE_CHECK_TEXT MATCHES "template[ \t]*<")
         string(APPEND NCNN_MOE_STYLE_ERRORS "${RELATIVE_FILE}: avoid templates when a concrete implementation is sufficient\n")
     endif()
+
+    string(FIND "${SOURCE_TEXT}" "namespace ncnn" NCNN_MOE_NS_POS)
+    if(NOT NCNN_MOE_NS_POS EQUAL -1)
+        string(SUBSTRING "${SOURCE_TEXT}" ${NCNN_MOE_NS_POS} -1 NCNN_MOE_AFTER_NS_TEXT)
+        if(NCNN_MOE_AFTER_NS_TEXT MATCHES "(^|\n)[ \t]*#[ \t]*define[ \t]+")
+            string(APPEND NCNN_MOE_STYLE_ERRORS
+                "${RELATIVE_FILE}: #define directives must appear before namespace ncnn\n")
+        endif()
+    endif()
+
+    if(RELATIVE_FILE MATCHES "^src/")
+        if(SOURCE_TEXT MATCHES "std::lock_guard[ \t]*<")
+            string(APPEND NCNN_MOE_STYLE_ERRORS
+                "${RELATIVE_FILE}: use explicit lock()/unlock() instead of std::lock_guard\n")
+        endif()
+        if(SOURCE_TEXT MATCHES "(^|\n)[ \t]*(class|struct)[ \t]+(Scoped[A-Z]|[A-Za-z0-9_]*Guard)([^A-Za-z0-9_]|$)")
+            string(APPEND NCNN_MOE_STYLE_ERRORS
+                "${RELATIVE_FILE}: avoid Scoped* / *Guard RAII classes; use explicit cleanup\n")
+        endif()
+        if(SOURCE_TEXT MATCHES "unique_ptr[ \t]*<[ \t]*void")
+            string(APPEND NCNN_MOE_STYLE_ERRORS
+                "${RELATIVE_FILE}: avoid unique_ptr<void> scope guards; use explicit cleanup\n")
+        endif()
+    endif()
 endforeach()
 
 # --- Formatting ---------------------------------------------------------------

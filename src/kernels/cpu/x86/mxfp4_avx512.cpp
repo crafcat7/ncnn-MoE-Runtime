@@ -20,6 +20,17 @@
 #define NCNN_MOE_FORCE_INLINE inline
 #endif
 
+#define NCNN_MOE_AVX512_PACKED_ROW_LANE(lane)                                                 \
+    {                                                                                         \
+        const __m128i even_values = _mm512_extracti32x4_epi32(even_rows, lane);               \
+        const __m128i odd_values = _mm512_extracti32x4_epi32(odd_rows, lane);                 \
+        const __m256i values = _mm256_set_m128i(odd_values, even_values);                     \
+        const __m512i products = _mm512_madd_epi16(_mm512_cvtepi8_epi16(values),              \
+                                                   input_values);                             \
+        dots[(lane) * 2] = avx512_reduce_8_epi32(_mm512_castsi512_si256(products));           \
+        dots[(lane) * 2 + 1] = avx512_reduce_8_epi32(_mm512_extracti64x4_epi64(products, 1)); \
+    }
+
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512vl"))), apply_to = function)
 #elif defined(__GNUC__)
@@ -201,21 +212,10 @@ static NCNN_MOE_FORCE_INLINE void avx512_mxfp4_q8_packed_chunk_dot(const uint8_t
     const __m128i input_values_128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(input));
     const __m512i input_values = _mm512_cvtepi8_epi16(_mm256_set_m128i(input_values_128, input_values_128));
 
-#define NCNN_MOE_AVX512_PACKED_ROW_LANE(lane)                                                 \
-    {                                                                                         \
-        const __m128i even_values = _mm512_extracti32x4_epi32(even_rows, lane);               \
-        const __m128i odd_values = _mm512_extracti32x4_epi32(odd_rows, lane);                 \
-        const __m256i values = _mm256_set_m128i(odd_values, even_values);                     \
-        const __m512i products = _mm512_madd_epi16(_mm512_cvtepi8_epi16(values),              \
-                                                   input_values);                             \
-        dots[(lane) * 2] = avx512_reduce_8_epi32(_mm512_castsi512_si256(products));           \
-        dots[(lane) * 2 + 1] = avx512_reduce_8_epi32(_mm512_extracti64x4_epi64(products, 1)); \
-    }
     NCNN_MOE_AVX512_PACKED_ROW_LANE(0);
     NCNN_MOE_AVX512_PACKED_ROW_LANE(1);
     NCNN_MOE_AVX512_PACKED_ROW_LANE(2);
     NCNN_MOE_AVX512_PACKED_ROW_LANE(3);
-#undef NCNN_MOE_AVX512_PACKED_ROW_LANE
 }
 
 float avx512_mxfp4_dot(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input) noexcept
@@ -497,6 +497,8 @@ void avx512_mxfp4_matmul_row_pairs(const uint8_t* packed, const uint8_t* scales,
 
 } // namespace moe
 } // namespace ncnn
+
+#undef NCNN_MOE_AVX512_PACKED_ROW_LANE
 
 #if defined(__clang__)
 #pragma clang attribute pop

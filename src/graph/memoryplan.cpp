@@ -22,6 +22,21 @@
 namespace ncnn {
 namespace moe {
 
+// Tracks mapped storage footprint and retention across shared host owners.
+struct MappedOwner
+{
+    uint64_t bytes = 0;
+    bool retained = false;
+};
+
+// Aggregates total, raw, and metadata bytes belonging to one routed expert.
+struct MappedExpertSize
+{
+    uint64_t total = 0;
+    uint64_t raw = 0;
+    uint64_t metadata = 0;
+};
+
 Result<uint64_t> plan_host_output_slot_size(uint64_t rows, uint32_t columns)
 {
     constexpr uint64_t alignment = 64;
@@ -1073,11 +1088,6 @@ static Result<uint64_t> gr_release_size(const MoeModelDescriptor& descriptor,
         }
     }
 
-    struct MappedOwner
-    {
-        uint64_t bytes = 0;
-        bool retained = false;
-    };
     std::map<std::shared_ptr<const uint8_t>, MappedOwner, std::owner_less<std::shared_ptr<const uint8_t>>> owners;
     uint64_t released = 0;
     for (const auto& [name, tensor] : weights)
@@ -1128,12 +1138,6 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
                                         uint64_t& max_cache_pair_size)
 {
     const uint32_t expert_host_layers = plan.expert_host_layers;
-    struct MappedExpertSize
-    {
-        uint64_t total = 0;
-        uint64_t raw = 0;
-        uint64_t metadata = 0;
-    };
     // WeightMapping owns these names for the lifetime of this local aggregation.
     std::map<std::string_view, MappedExpertSize> expert_sizes;
     for (const auto& [name, tensor] : weights)

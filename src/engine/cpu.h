@@ -1,6 +1,8 @@
 #ifndef NCNN_MOE_CPU_H
 #define NCNN_MOE_CPU_H
 
+#include "ncnn/moe/platform.h"
+
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -140,21 +142,23 @@ public:
         return thread_budget;
     }
 
-    // Workers use the base capacity; staged teams can also use extra capacity.
+    // Acquires up to requested compute threads, blocking until at least one is available.
     [[nodiscard]] Lease acquire_compute(uint32_t requested, bool use_extra_threads = true);
+
+    // Attempts a lock-free non-blocking acquisition of up to requested compute threads.
     [[nodiscard]] Lease try_acquire_compute(uint32_t requested, bool use_extra_threads = true) noexcept;
+
+    // Returns the number of currently available compute threads without locking.
     [[nodiscard]] uint32_t available(bool use_extra_threads = true) const noexcept;
 
 private:
-    [[nodiscard]] uint32_t available_locked(bool use_extra_threads) const noexcept;
-    [[nodiscard]] Lease acquire_locked(uint32_t requested, bool use_extra_threads) noexcept;
     void release(const Lease& lease) noexcept;
 
     CpuThreadBudget thread_budget;
-    mutable std::mutex mutex;
+    AtomicUint64 packed_state;
+    AtomicInt32 waiters;
+    mutable std::mutex wait_mutex;
     std::condition_variable changed;
-    uint32_t active_threads = 0;
-    uint32_t active_base_threads = 0;
 };
 
 // Pin the calling OpenMP worker to a distinct physical CPU core.  On Windows

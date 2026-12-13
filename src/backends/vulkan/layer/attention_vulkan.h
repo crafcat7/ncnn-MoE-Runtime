@@ -20,6 +20,13 @@
 #include <span>
 #include <vector>
 
+#define NCNN_MOE_VULKAN_ATTN_SINK_BIT        0
+#define NCNN_MOE_VULKAN_ATTN_QK_NORM_BIT     1
+#define NCNN_MOE_VULKAN_ATTN_OUTPUT_GATE_BIT 2
+#define NCNN_MOE_VULKAN_ATTN_VALUE_NORM_BIT  3
+#define NCNN_MOE_VULKAN_ATTN_POST_NORM_BIT   4
+#define NCNN_MOE_VULKAN_ATTN_NO_ROPE_BIT     5
+
 namespace ncnn {
 #if NCNN_MOE_WITH_VULKAN
 class VkCompute;
@@ -77,13 +84,6 @@ public:
 #else
 class AttentionCache_vulkan;
 #endif
-
-#define NCNN_MOE_VULKAN_ATTN_SINK_BIT        0
-#define NCNN_MOE_VULKAN_ATTN_QK_NORM_BIT     1
-#define NCNN_MOE_VULKAN_ATTN_OUTPUT_GATE_BIT 2
-#define NCNN_MOE_VULKAN_ATTN_VALUE_NORM_BIT  3
-#define NCNN_MOE_VULKAN_ATTN_POST_NORM_BIT   4
-#define NCNN_MOE_VULKAN_ATTN_NO_ROPE_BIT     5
 
 enum AttentionFlag : uint32_t
 {

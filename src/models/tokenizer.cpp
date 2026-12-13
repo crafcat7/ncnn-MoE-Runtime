@@ -22,6 +22,30 @@
 namespace ncnn {
 namespace moe {
 
+// Holds one tokenizer special or added token entry parsed from JSON.
+struct TokenizerAddedToken
+{
+    std::string content;
+    uint32_t id;
+};
+
+// Holds one added token entry parsed from a Qwen4 added_tokens_decoder object.
+struct Qwen4AddedToken
+{
+    std::string content;
+    uint32_t id;
+};
+
+// Represents one parsed role/content/reasoning turn for chat formatting.
+struct ChatMessage
+{
+    std::string role;
+    std::string content;
+    std::string reasoning;
+    bool reasoning_is_string = false;
+    std::string_view text{};
+};
+
 static uint32_t unicode_props(uint32_t cp) noexcept
 {
     if (cp < 128)
@@ -2013,12 +2037,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     std::unordered_map<uint64_t, Merge> new_merges;
     std::unordered_map<std::string, uint32_t> new_raw_piece_ids;
     std::unordered_map<std::string, uint32_t> vocab;
-    struct AddedToken
-    {
-        std::string content;
-        uint32_t id;
-    };
-    std::vector<AddedToken> new_added_tokens;
+    std::vector<TokenizerAddedToken> new_added_tokens;
     std::unordered_map<uint32_t, std::string> added_by_id;
     std::unordered_map<std::string, uint32_t> added_by_content;
     std::unordered_map<uint32_t, std::pair<bool, bool>> added_flags_by_id;
@@ -2539,7 +2558,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
             store(id, spelling, true, true);
             new_added_tokens.push_back({spelling, id});
         }
-        new_added_tokens.erase(std::remove_if(new_added_tokens.begin(), new_added_tokens.end(), [](const AddedToken& token) {
+        new_added_tokens.erase(std::remove_if(new_added_tokens.begin(), new_added_tokens.end(), [](const TokenizerAddedToken& token) {
                                    return token.content == "<|endofprompt|>";
                                }),
                                new_added_tokens.end());
@@ -2743,7 +2762,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     }
 
     std::vector<AddedTokenNode> new_added_token_trie(1);
-    for (const AddedToken& token : new_added_tokens)
+    for (const TokenizerAddedToken& token : new_added_tokens)
     {
         if (!add_added_token(new_added_token_trie, token.content, token.id))
             return false;
@@ -2876,11 +2895,6 @@ bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary
     const std::optional<std::string_view> added_decoder = find_manifest_member(config, "added_tokens_decoder");
     if (!added_decoder)
         return false;
-    struct Qwen4AddedToken
-    {
-        std::string content;
-        uint32_t id;
-    };
     std::vector<Qwen4AddedToken> new_added_tokens;
     std::unordered_map<std::string, uint32_t> added_by_content;
     size_t pos = skip_space(*added_decoder, 0);
@@ -3981,15 +3995,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
     if (index.empty())
         throw std::runtime_error("tokenizer is not loaded");
     EncodeScratch scratch;
-    struct Message
-    {
-        std::string role;
-        std::string content;
-        std::string reasoning;
-        bool reasoning_is_string = false;
-        std::string_view text{};
-    };
-    std::vector<Message> messages;
+    std::vector<ChatMessage> messages;
     size_t position = skip_space(messages_json, 0);
     if (position >= messages_json.size() || messages_json[position++] != '[')
         throw std::invalid_argument("messages must be a JSON array");
@@ -4007,7 +4013,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         }
         if (messages_json[position++] != '{')
             throw std::invalid_argument("each message must be an object");
-        Message message;
+        ChatMessage message;
         bool has_role = false;
         bool has_content = false;
         bool has_reasoning = false;
@@ -4129,7 +4135,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         };
         bool has_system = false;
         std::string system_content;
-        for (const Message& message : messages)
+        for (const ChatMessage& message : messages)
         {
             if (role_name(message.role) == "system")
             {
@@ -4149,7 +4155,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
             content += system_content;
             append_turn("system", content);
         }
-        for (const Message& message : messages)
+        for (const ChatMessage& message : messages)
         {
             const std::string role = role_name(message.role);
             if (role == "system")
@@ -4204,7 +4210,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
                                      + date + "\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. Channel must be included for every message.");
         for (size_t index = 0; index < messages.size(); ++index)
         {
-            const Message& message = messages[index];
+            const ChatMessage& message = messages[index];
             std::string role = message.role;
             for (char& character : role)
             {
@@ -4239,7 +4245,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         size_t count = 0;
         for (size_t i = 0; i < messages.size(); ++i)
         {
-            Message& message = messages[i];
+            ChatMessage& message = messages[i];
             if (message.role != "system" && message.role != "developer" && message.role != "user" && message.role != "assistant" && message.role != "tool")
                 throw std::invalid_argument("Unknown DeepSeek-V4 role");
             if (message.role == "tool")
@@ -4298,7 +4304,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         std::string prompt = "<｜begin▁of▁sentence｜>";
         for (size_t i = 0; i < messages.size(); ++i)
         {
-            const Message& message = messages[i];
+            const ChatMessage& message = messages[i];
             if (message.role == "system")
                 prompt += message.content;
             else if (message.role == "developer")
@@ -4375,7 +4381,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         };
         for (size_t index = 0; index < messages.size(); ++index)
         {
-            const Message& message = messages[index];
+            const ChatMessage& message = messages[index];
             if (message.role == "user")
             {
                 prompt += "<role>HUMAN</role>";
@@ -4433,7 +4439,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         if (messages.empty())
             throw std::invalid_argument("No messages provided.");
         std::string prompt;
-        for (const Message& message : messages)
+        for (const ChatMessage& message : messages)
         {
             if (message.role != "system" && message.role != "developer" && message.role != "user" && message.role != "assistant")
                 throw std::invalid_argument("Unknown PhiMoE role");
@@ -4462,7 +4468,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         prompt += "<|im_end|>\n";
         for (size_t i = start_index; i < messages.size(); ++i)
         {
-            const Message& message = messages[i];
+            const ChatMessage& message = messages[i];
             if (message.role != "user" && message.role != "assistant" && message.role != "tool")
                 throw std::invalid_argument("Unexpected message role.");
             prompt += "<|im_start|>";
@@ -4610,7 +4616,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
 
         for (size_t i = 0; i < messages.size(); ++i)
         {
-            const Message& message = messages[i];
+            const ChatMessage& message = messages[i];
             const std::string_view role = message.role == "developer" ? std::string_view("system")
                                                                       : std::string_view(message.role);
             if (role == "system" || role == "user")
@@ -4682,7 +4688,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
     // Qwen templates share the message framing, but Qwen3 preserves content
     // whitespace and lets the model generate the opening thinking tag.
     const bool qwen3 = family == Family::Qwen3;
-    for (Message& message : messages)
+    for (ChatMessage& message : messages)
         message.text = qwen3 ? std::string_view(message.content) : trim(message.content);
 
     static constexpr std::string_view reasoning_instruction = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
@@ -4695,7 +4701,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         std::string_view content;
         if (merge_leading_system_messages)
         {
-            for (const Message& message : messages)
+            for (const ChatMessage& message : messages)
             {
                 if (message.role != "system" && message.role != "developer")
                     break;
@@ -4750,7 +4756,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
 
     for (size_t i = leading_system_count; i < messages.size(); ++i)
     {
-        const Message& message = messages[i];
+        const ChatMessage& message = messages[i];
         const std::string_view content = message.text;
         if (!qwen3 && (message.role == "system" || (merge_leading_system_messages && message.role == "developer")))
         {

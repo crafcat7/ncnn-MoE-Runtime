@@ -4,6 +4,7 @@
 #include "expertcache_victim.h"
 
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 
@@ -19,6 +20,10 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#define NCNN_MOE_EXPERT_CACHE_FORWARD_ARC_BIT       0
+#define NCNN_MOE_EXPERT_CACHE_READ_MERGE_BIT        1
+#define NCNN_MOE_EXPERT_CACHE_SPECULATIVE_EVICT_BIT 2
 
 namespace ncnn {
 namespace moe {
@@ -81,10 +86,6 @@ struct ExpertCachePairRequest
     std::string_view prepared_key;
     ExpertVictimExecutionMetadata victim_execution;
 };
-
-#define NCNN_MOE_EXPERT_CACHE_FORWARD_ARC_BIT       0
-#define NCNN_MOE_EXPERT_CACHE_READ_MERGE_BIT        1
-#define NCNN_MOE_EXPERT_CACHE_SPECULATIVE_EVICT_BIT 2
 
 enum ExpertCacheOptionFlag : uint32_t
 {
@@ -239,7 +240,7 @@ private:
     uint64_t queued_reads = 0;
     uint64_t speculative_reads = 0;
     uint64_t cancelled_speculative_reads = 0;
-    uint64_t dropped_speculative_admissions = 0;
+    AtomicUint64 dropped_speculative_admissions;
     uint64_t unused_speculative_reads = 0;
     uint64_t short_term_reloads = 0;
     uint64_t coalesced_read_batches = 0;

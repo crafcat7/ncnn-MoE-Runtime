@@ -10,6 +10,19 @@
 #include <string>
 #include <vector>
 
+#define NCNN_MOE_ATTN_PLAN_SINK_BIT       0
+#define NCNN_MOE_ATTN_PLAN_QK_NORM_BIT    1
+#define NCNN_MOE_ATTN_PLAN_GATE_BIT       2
+#define NCNN_MOE_ATTN_PLAN_QSA_BIT        3
+#define NCNN_MOE_ATTN_PLAN_EXTERNAL_BIT   4
+#define NCNN_MOE_ATTN_PLAN_SIGMOID_BIT    5
+#define NCNN_MOE_ATTN_PLAN_LATENT_BIT     6
+#define NCNN_MOE_ATTN_PLAN_DELTA_BIT      7
+#define NCNN_MOE_ATTN_PLAN_VALUE_NORM_BIT 8
+#define NCNN_MOE_ATTN_PLAN_POST_NORM_BIT  9
+#define NCNN_MOE_ATTN_PLAN_NO_ROPE_BIT    10
+#define NCNN_MOE_ATTN_PLAN_MROPE_BIT      11
+
 namespace ncnn {
 namespace moe {
 
@@ -68,19 +81,6 @@ struct ExpertPlan
         return ffn.gate_up_weight;
     return ffn.gate_weight == invalid_tensor_handle ? ffn.up_weight : invalid_tensor_handle;
 }
-
-#define NCNN_MOE_ATTN_PLAN_SINK_BIT       0
-#define NCNN_MOE_ATTN_PLAN_QK_NORM_BIT    1
-#define NCNN_MOE_ATTN_PLAN_GATE_BIT       2
-#define NCNN_MOE_ATTN_PLAN_QSA_BIT        3
-#define NCNN_MOE_ATTN_PLAN_EXTERNAL_BIT   4
-#define NCNN_MOE_ATTN_PLAN_SIGMOID_BIT    5
-#define NCNN_MOE_ATTN_PLAN_LATENT_BIT     6
-#define NCNN_MOE_ATTN_PLAN_DELTA_BIT      7
-#define NCNN_MOE_ATTN_PLAN_VALUE_NORM_BIT 8
-#define NCNN_MOE_ATTN_PLAN_POST_NORM_BIT  9
-#define NCNN_MOE_ATTN_PLAN_NO_ROPE_BIT    10
-#define NCNN_MOE_ATTN_PLAN_MROPE_BIT      11
 
 enum AttentionBlockFlag : uint32_t
 {
