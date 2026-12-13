@@ -63,6 +63,9 @@ struct QwenGgufConfig
     uint32_t experts = 0;
     uint32_t top_k = 0;
     uint32_t context = 0;
+    uint32_t mtp_layers = 0;
+    uint32_t hyper_count = 0;
+    uint32_t hyper_low_rank = 0;
     std::vector<bool> recurrent;
 };
 
@@ -122,7 +125,17 @@ static Result<QwenGgufConfig> qwen_gguf_config(const GgufArchive& archive)
         || config.linear_values % config.linear_keys != 0 || config.linear_inner % config.linear_values != 0)
         return Error{ErrorCode::InvalidModel, "invalid Qwen GGUF layer or GDN head dimensions"};
     config.layers = config.source_layers - mtp;
+    config.mtp_layers = mtp;
     config.linear_value_dimension = config.linear_inner / config.linear_values;
+    if (config.architecture == "qwen4exp" || config.architecture == "qwen4moe")
+    {
+        auto count = qwen_gguf_integer(archive, prefix + "hyper_connection.count");
+        auto low_rank = qwen_gguf_integer(archive, prefix + "hyper_connection.low_rank");
+        if (!count || !low_rank || count.value() == 0 || low_rank.value() == 0)
+            return Error{ErrorCode::InvalidModel, "invalid Qwen4 GGUF hyper-connection metadata"};
+        config.hyper_count = count.value();
+        config.hyper_low_rank = low_rank.value();
+    }
     const uint64_t key_rows = static_cast<uint64_t>(config.linear_keys) * config.linear_key_dimension;
     if (key_rows > (static_cast<uint64_t>(UINT32_MAX) - config.linear_inner) / 2)
         return Error{ErrorCode::InvalidModel, "Qwen GGUF GDN projection dimensions overflow"};
@@ -141,11 +154,50 @@ static Result<QwenGgufConfig> qwen_gguf_config(const GgufArchive& archive)
             return Error{ErrorCode::InvalidModel, "Qwen GGUF layer must contain exactly one attention kind: " + block};
         if (linear)
         {
+            // Exporters may fuse the projections sharing one input into a
+            // single [a | b] tensor. Accept either the fused or the
+            // split layout, but require exactly one consistent form.
+            const auto* qkv = archive.find(block + "attn_qkv.weight");
+            const auto* gate = archive.find(block + "attn_gate.weight");
+            const auto* qkv_gate = archive.find(block + "attn_qkv_gate.weight");
+            const bool split_qkv = qkv != nullptr || gate != nullptr;
+            const bool fused_qkv = qkv_gate != nullptr;
+            if (split_qkv == fused_qkv)
+                return Error{ErrorCode::InvalidModel, "Qwen GGUF GDN qkv/gate layout is ambiguous: " + block};
+            if (fused_qkv)
+            {
+                if (qkv_gate->shape.size() != 2 || qkv_gate->shape[1] != config.hidden
+                    || qkv_gate->shape[0] != static_cast<uint32_t>(qkv_rows) + config.linear_inner)
+                {
+                    return Error{ErrorCode::InvalidModel, "Qwen GGUF GDN metadata disagree with tensor shape: " + block + "attn_qkv_gate.weight"};
+                }
+            }
+            else if (!qkv || !gate || qkv->shape != std::vector<uint32_t>{static_cast<uint32_t>(qkv_rows), config.hidden}
+                     || gate->shape != std::vector<uint32_t>{config.linear_inner, config.hidden})
+            {
+                return Error{ErrorCode::InvalidModel, "Qwen GGUF GDN metadata disagree with tensor shape: " + block + "attn_qkv.weight"};
+            }
+            const auto* beta = archive.find(block + "ssm_beta.weight");
+            const auto* alpha = archive.find(block + "ssm_alpha.weight");
+            const auto* beta_alpha = archive.find(block + "ssm_beta_alpha.weight");
+            const bool split_beta_alpha = beta != nullptr || alpha != nullptr;
+            const bool fused_beta_alpha = beta_alpha != nullptr;
+            if (split_beta_alpha == fused_beta_alpha)
+                return Error{ErrorCode::InvalidModel, "Qwen GGUF GDN beta/alpha layout is ambiguous: " + block};
+            if (fused_beta_alpha)
+            {
+                if (beta_alpha->shape.size() != 2 || beta_alpha->shape[1] != config.hidden
+                    || beta_alpha->shape[0] != config.linear_values * 2)
+                {
+                    return Error{ErrorCode::InvalidModel, "Qwen GGUF GDN metadata disagree with tensor shape: " + block + "ssm_beta_alpha.weight"};
+                }
+            }
+            else if (!beta || !alpha || beta->shape != std::vector<uint32_t>{config.linear_values, config.hidden}
+                     || alpha->shape != std::vector<uint32_t>{config.linear_values, config.hidden})
+            {
+                return Error{ErrorCode::InvalidModel, "Qwen GGUF GDN metadata disagree with tensor shape: " + block + "ssm_beta.weight"};
+            }
             const std::pair<const char*, std::vector<uint32_t>> shapes[] = {
-                {"attn_qkv.weight", {static_cast<uint32_t>(qkv_rows), config.hidden}},
-                {"attn_gate.weight", {config.linear_inner, config.hidden}},
-                {"ssm_alpha.weight", {config.linear_values, config.hidden}},
-                {"ssm_beta.weight", {config.linear_values, config.hidden}},
                 {"ssm_out.weight", {config.hidden, config.linear_inner}},
                 {"ssm_conv1d.weight", {static_cast<uint32_t>(qkv_rows), config.convolution}}};
             for (const auto& [name, shape] : shapes)
@@ -235,8 +287,11 @@ Result<std::string> gguf_qwen_manifest(const GgufArchive& archive)
         text.add_uint("num_experts_per_tok", config.top_k);
         text.add_uint("shared_expert_intermediate_size", config.shared_intermediate);
     }
-    text.add_uint("mtp_num_hidden_layers", 0);
+    text.add_uint("mtp_num_hidden_layers", config.mtp_layers);
     text.add_bool("mtp_use_dedicated_embeddings", false);
+    if (config.mtp_layers != 0)
+        text.add_raw("mtp", "{\"num_hidden_layers\":" + std::to_string(config.mtp_layers)
+                                + ",\"layer_types\":[\"full_attention\"]}");
     text.add_string("hidden_act", "silu");
     text.add_string("dtype", "bfloat16");
     text.add_string("mamba_ssm_dtype", "float32");
@@ -409,6 +464,46 @@ static Result<std::string> qwen_tensor_name(const std::string& name, bool extend
     return Error{ErrorCode::UnsupportedModel, "unsupported Qwen GGUF tensor: " + name};
 }
 
+// The MTP draft block is a full-attention Qwen4 layer plus four NextN
+// projections. Map its GGUF suffixes into the canonical `mtp.*` names the
+// Qwen adapter expects.
+static Result<std::string> qwen_mtp_tensor_name(const std::string& name, std::string_view suffix)
+{
+    static const std::unordered_map<std::string, std::string> fields = {
+        {"attn_q.weight", "mtp.layers.0.self_attn.q_proj.weight"},
+        {"attn_k.weight", "mtp.layers.0.self_attn.k_proj.weight"},
+        {"attn_v.weight", "mtp.layers.0.self_attn.v_proj.weight"},
+        {"attn_output.weight", "mtp.layers.0.self_attn.o_proj.weight"},
+        {"attn_q_norm.weight", "mtp.layers.0.self_attn.q_norm.weight"},
+        {"attn_k_norm.weight", "mtp.layers.0.self_attn.k_norm.weight"},
+        {"indexer.q_norm.weight", "mtp.layers.0.self_attn.indexer.q_layernorm.weight"},
+        {"indexer.k_norm.weight", "mtp.layers.0.self_attn.indexer.k_layernorm.weight"},
+        {"ffn_gate_inp.weight", "mtp.layers.0.mlp.gate.weight"},
+        {"ffn_gate_inp_shexp.weight", "mtp.layers.0.mlp.shared_expert_gate.weight"},
+        {"ffn_gate_shexp.weight", "mtp.layers.0.mlp.shared_expert.gate_proj.weight"},
+        {"ffn_up_shexp.weight", "mtp.layers.0.mlp.shared_expert.up_proj.weight"},
+        {"ffn_down_shexp.weight", "mtp.layers.0.mlp.shared_expert.down_proj.weight"},
+        {"hc_attn_norm.weight", "mtp.layers.0.attn_hyper_connection.hc_norm.weight"},
+        {"hc_attn_down.weight", "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight"},
+        {"hc_attn_up.weight", "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight"},
+        {"hc_attn_inject.weight", "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight"},
+        {"hc_ffn_norm.weight", "mtp.layers.0.mlp_hyper_connection.hc_norm.weight"},
+        {"hc_ffn_down.weight", "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight"},
+        {"hc_ffn_up.weight", "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight"},
+        {"hc_ffn_inject.weight", "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight"},
+        {"nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight"},
+        {"nextn.hnorm.weight", "mtp.pre_fc_norm_hidden.weight"},
+        {"nextn.eh_proj.weight", "mtp.fused_input_projection.weight"},
+        {"nextn.hc_head_norm.weight", "mtp.hyper_connection_mixer.hc_norm.weight"},
+        {"nextn.hc_head_down.weight", "mtp.hyper_connection_mixer.input_mix_weight_down.weight"},
+        {"nextn.hc_head_up.weight", "mtp.hyper_connection_mixer.input_mix_weight_up.weight"},
+    };
+    const auto found = fields.find(std::string(suffix));
+    if (found == fields.end())
+        return Error{ErrorCode::UnsupportedModel, "unsupported Qwen MTP GGUF tensor: " + name};
+    return found->second;
+}
+
 Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const GgufArchive& archive)
 {
     auto parsed = qwen_gguf_config(archive);
@@ -423,6 +518,32 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
             return Error{ErrorCode::InvalidModel, "duplicate or excessive Qwen GGUF tensor aliases: " + name};
         return {};
     };
+    // Expose a row range of a fused GGUF projection as its own logical matrix,
+    // applying the same grouped-to-tiled head permutation the split tensors use.
+    const auto add_row_slice = [&add](const std::string& target, const GgufTensorInfo& tensor,
+                                      uint32_t first_row, uint32_t row_count,
+                                      std::vector<uint32_t> row_indices) -> Result<void> {
+        if (tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[1] == 0
+            || tensor.size == 0 || tensor.size % tensor.shape[0] != 0
+            || first_row > tensor.shape[0] || row_count == 0 || row_count > tensor.shape[0] - first_row
+            || (!row_indices.empty() && row_indices.size() != row_count))
+        {
+            return Error{ErrorCode::InvalidModel, "invalid Qwen GGUF fused projection slice: " + target};
+        }
+        const uint64_t row_bytes = tensor.size / tensor.shape[0];
+        SafetensorInfo info = qwen_gguf_info(tensor);
+        info.shape = {row_count, tensor.shape[1]};
+        info.offset += static_cast<uint64_t>(first_row) * row_bytes;
+        info.size = static_cast<uint64_t>(row_count) * row_bytes;
+        if (!row_indices.empty())
+        {
+            auto transform = std::make_shared<GgufTensorTransform>();
+            transform->sources = {info};
+            transform->row_indices = std::move(row_indices);
+            info.transform = std::move(transform);
+        }
+        return add(target, std::move(info));
+    };
     for (const auto& [name, tensor] : archive.tensor_infos())
     {
         if (consumed.contains(name) || name == "per_layer_token_embd.weight")
@@ -430,14 +551,19 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
         std::string_view number;
         std::string_view suffix;
         const bool block_tensor = gguf_layer_name(name, number, suffix);
+        bool mtp_layer = false;
+        std::string layer_target;
         if (block_tensor)
         {
             uint32_t layer = 0;
             const auto conversion = std::from_chars(number.data(), number.data() + number.size(), layer);
             if (conversion.ec != std::errc() || conversion.ptr != number.data() + number.size() || layer >= config.source_layers)
                 return Error{ErrorCode::InvalidModel, "Qwen GGUF tensor exceeds source layer count: " + name};
-            if (layer >= config.layers)
+            mtp_layer = layer == config.layers && config.mtp_layers != 0;
+            if (layer >= config.layers && !mtp_layer)
                 continue;
+            layer_target = mtp_layer ? "mtp.layers.0."
+                                     : "model.language_model.layers." + std::string(number) + ".";
             std::string_view role;
             if (suffix == "ffn_gate_exps.weight")
                 role = "gate";
@@ -459,7 +585,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
                     info.offset += static_cast<uint64_t>(index) * expert_size;
                     info.size = expert_size;
                     info.shape.erase(info.shape.begin());
-                    const std::string target = "model.language_model.layers." + std::string(number) + ".mlp.experts." + std::to_string(index) + ".";
+                    const std::string target = layer_target + "mlp.experts." + std::to_string(index) + ".";
                     if (role == "gate_up")
                     {
                         if (info.shape[0] != config.intermediate * 2 || info.size % 2 != 0)
@@ -483,7 +609,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
                 }
                 continue;
             }
-            if (extended && (suffix == "indexer.q_proj.weight" || suffix == "indexer.k_proj.weight"))
+            if ((extended || mtp_layer) && (suffix == "indexer.q_proj.weight" || suffix == "indexer.k_proj.weight"))
             {
                 const std::string base = "blk." + std::string(number) + ".indexer.";
                 const auto* query = archive.find(base + "q_proj.weight");
@@ -498,15 +624,67 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
                 info.shape[0] += key->shape[0];
                 info.size += key->size;
                 info.transform = std::move(transform);
-                auto status = add("model.language_model.layers." + std::string(number) + ".self_attn.indexer.index_qk_proj.weight", std::move(info));
+                auto status = add(layer_target + "self_attn.indexer.index_qk_proj.weight", std::move(info));
                 if (!status)
                     return status.error();
                 consumed.insert(base + "q_proj.weight");
                 consumed.insert(base + "k_proj.weight");
                 continue;
             }
+            if (suffix == "attn_qkv_gate.weight")
+            {
+                const uint32_t key_rows = config.linear_keys * config.linear_key_dimension;
+                const uint32_t qkv_rows = key_rows * 2 + config.linear_inner;
+                const std::string target = "model.language_model.layers." + std::string(number) + ".linear_attn.";
+                const bool reorder = config.linear_keys != config.linear_values;
+                auto status = add_row_slice(target + "in_proj_qkv.weight", tensor, 0, qkv_rows,
+                                            reorder ? qwen_grouped_rows(config.linear_keys, config.linear_values,
+                                                                        config.linear_value_dimension, key_rows * 2)
+                                                    : std::vector<uint32_t>{});
+                if (!status)
+                    return status.error();
+                status = add_row_slice(target + "in_proj_z.weight", tensor, qkv_rows, config.linear_inner,
+                                       reorder ? qwen_grouped_rows(config.linear_keys, config.linear_values,
+                                                                   config.linear_value_dimension)
+                                               : std::vector<uint32_t>{});
+                if (!status)
+                    return status.error();
+                continue;
+            }
+            if (suffix == "ssm_beta_alpha.weight")
+            {
+                const std::string target = "model.language_model.layers." + std::string(number) + ".linear_attn.";
+                const bool reorder = config.linear_keys != config.linear_values;
+                auto status = add_row_slice(target + "in_proj_b.weight", tensor, 0, config.linear_values,
+                                            reorder ? qwen_grouped_rows(config.linear_keys, config.linear_values, 1)
+                                                    : std::vector<uint32_t>{});
+                if (!status)
+                    return status.error();
+                status = add_row_slice(target + "in_proj_a.weight", tensor, config.linear_values,
+                                       config.linear_values,
+                                       reorder ? qwen_grouped_rows(config.linear_keys, config.linear_values, 1)
+                                               : std::vector<uint32_t>{});
+                if (!status)
+                    return status.error();
+                continue;
+            }
+            if ((extended || mtp_layer) && (suffix == "hc_attn_down_inject.weight" || suffix == "hc_ffn_down_inject.weight"))
+            {
+                const bool attention = suffix.starts_with("hc_attn_");
+                const std::string target = layer_target + (attention ? "attn" : "mlp") + "_hyper_connection.";
+                auto status = add_row_slice(target + "input_mix_weight_down.weight", tensor, 0,
+                                            config.hyper_low_rank, {});
+                if (!status)
+                    return status.error();
+                status = add_row_slice(target + "block_inject_weight.weight", tensor,
+                                       config.hyper_low_rank, config.hyper_count, {});
+                if (!status)
+                    return status.error();
+                continue;
+            }
         }
-        auto target = qwen_tensor_name(name, extended, number, suffix);
+        auto target = mtp_layer ? qwen_mtp_tensor_name(name, suffix)
+                                : qwen_tensor_name(name, extended, number, suffix);
         if (!target)
             return target.error();
         SafetensorInfo info = qwen_gguf_info(tensor);
@@ -521,7 +699,14 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
             else if (info.shape != std::vector<uint32_t>{1, config.hidden})
                 return Error{ErrorCode::InvalidModel, "invalid Qwen GGUF shared Expert gate shape: " + name};
         }
-        if ((canonical.ends_with("norm.weight") || canonical.ends_with(".ple.norm_key.weight")
+        // The converter folds zero-centred gammas to (1 + w) for every norm it
+        // writes, including the MTP pre-FC input norms whose canonical names do
+        // not end in `norm.weight`. The runtime adds the offset back, so strip it
+        // here or those two gammas would be applied as (1 + w) + 1.
+        const bool mtp_input_norm = canonical == "mtp.pre_fc_norm_embedding.weight"
+                                    || canonical == "mtp.pre_fc_norm_hidden.weight";
+        if ((canonical.ends_with("norm.weight") || mtp_input_norm
+             || canonical.ends_with(".ple.norm_key.weight")
              || canonical.ends_with(".ple.norm_query.weight") || canonical.ends_with(".ple.norm_conv.weight"))
             && !canonical.ends_with("linear_attn.norm.weight"))
             transform.value_transform = GgufValueTransform::SubtractOne;

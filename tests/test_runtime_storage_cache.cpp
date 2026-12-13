@@ -210,8 +210,8 @@ void test_adaptive_cache_wait_policy()
             check(value == 0.0f);
         const bool use_adaptive_wait = has_flag(flags, OptionRouterPrediction)
                                        && has_flag(flags, OptionRankAdaptivePrefetch);
-        check(statistics.expert_route_rank_demands[2] == (use_adaptive_wait ? 1 : 0));
-        return statistics.expert_route_rank_demand_queue_time_microseconds[2];
+        check(statistics.routing.expert_route_rank_demands[2] == (use_adaptive_wait ? 1 : 0));
+        return statistics.routing.expert_route_rank_demand_queue_time_microseconds[2];
     };
     check(run(OptionRouterPrediction | OptionRankAdaptivePrefetch) >= 2000);
     check(run(OptionRouterPrediction) == 0);
@@ -293,6 +293,133 @@ void test_sharded_expert_victim_cache()
     check(static_cast<bool>(filtered->restore("weak.1", *gate_up, *down)));
     check(static_cast<bool>(filtered->restore("weak.2", *gate_up, *down)));
     check(static_cast<bool>(!filtered->restore("weak.3", *gate_up, *down)));
+
+    // The sharded checks above use MxFp4 payloads. The Vulkan victim cache
+    // additionally validates the payload dtype and materializes restored tensors
+    // from metadata-only deferred sources, so exercise that contract for the Q4K
+    // and BF16 payload codecs through the same admit/restore/reject sequence.
+#if NCNN_MOE_WITH_NCNN
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    if (get_gpu_count() == 0)
+    {
+        std::cout << "SKIP Vulkan victim cache quantized dtypes: no Vulkan device is available\n";
+    }
+    else
+    {
+        const uint32_t rows = 8;
+        const uint32_t columns = 256;
+        const auto make_q4k = [](uint32_t row_count, uint32_t column_count, uint32_t seed) {
+            TensorData tensor;
+            tensor.dtype = DType::Q4K;
+            tensor.shape = {row_count, column_count};
+            tensor.quantized_data.resize(static_cast<size_t>(qnk_storage_bytes(DType::Q4K, row_count, column_count)));
+            const size_t block_bytes = qnk_block_bytes(DType::Q4K);
+            const uint32_t block_count = column_count / qnk_block_elements;
+            for (uint32_t row = 0; row < row_count; ++row)
+            {
+                for (uint32_t block = 0; block < block_count; ++block)
+                {
+                    uint8_t* encoded = tensor.quantized_data.data()
+                                       + (static_cast<size_t>(row) * block_count + block) * block_bytes;
+                    for (size_t index = 0; index < block_bytes; ++index)
+                        encoded[index] = static_cast<uint8_t>((seed + row * 29 + block * 17 + index * 7) % 251);
+                }
+            }
+            return tensor;
+        };
+        const auto make_bf16 = [](uint32_t row_count, uint32_t column_count, uint32_t seed) {
+            TensorData tensor;
+            tensor.dtype = DType::BFloat16;
+            tensor.shape = {row_count, column_count};
+            tensor.bfloat16_data.resize(static_cast<size_t>(row_count) * column_count);
+            for (size_t index = 0; index < tensor.bfloat16_data.size(); ++index)
+                tensor.bfloat16_data[index] = static_cast<uint16_t>((seed + index * 13) & 0x3fffu);
+            return tensor;
+        };
+        const auto metadata_only = [](const TensorData& tensor) {
+            TensorData source;
+            source.dtype = tensor.dtype;
+            source.shape = tensor.shape;
+            return source;
+        };
+
+        const TensorData qnk_gate = make_q4k(2 * rows, columns, 3);
+        const TensorData qnk_down = make_q4k(rows, columns, 5);
+        const TensorData bf16_gate = make_bf16(2 * rows, columns, 9);
+        const TensorData bf16_down = make_bf16(rows, columns, 11);
+        struct QuantizedVictimCase
+        {
+            const char* key;
+            const TensorData* expected_gate_up;
+            const TensorData* expected_down;
+            TensorData gate_up_source;
+            TensorData down_source;
+        };
+        // Deferred sources carry metadata only; the victim validates dtype/shape
+        // and materializes the restored payload without touching disk.
+        const QuantizedVictimCase cases[] = {
+            {"victim-qnk", &qnk_gate, &qnk_down, metadata_only(qnk_gate), metadata_only(qnk_down)},
+            {"victim-bf16", &bf16_gate, &bf16_down, metadata_only(bf16_gate), metadata_only(bf16_down)},
+        };
+
+        const uint64_t qnk_pair_bytes = qnk_gate.qnk_values().size() + qnk_down.qnk_values().size();
+        const uint64_t bf16_pair_bytes = bf16_gate.element_count() * sizeof(uint16_t)
+                                         + bf16_down.element_count() * sizeof(uint16_t);
+        auto victim = create_vulkan_victim_cache(qnk_pair_bytes + bf16_pair_bytes + 4096,
+                                                 automatic_vulkan_device_index,
+                                                 vulkan_runtime,
+                                                 g_test_optimization_flags);
+        check(static_cast<bool>(victim));
+        if (victim)
+        {
+            for (const QuantizedVictimCase& item : cases)
+            {
+                victim->admit(item.key,
+                              std::make_shared<const TensorData>(*item.expected_gate_up),
+                              std::make_shared<const TensorData>(*item.expected_down));
+            }
+            victim->wait_for_background_work();
+            check(static_cast<bool>(victim->statistics().stores == 2));
+
+            for (const QuantizedVictimCase& item : cases)
+            {
+                const auto restored = victim->restore(item.key, item.gate_up_source, item.down_source);
+                check(static_cast<bool>(restored));
+                if (!restored)
+                    continue;
+                check(static_cast<bool>(restored->gate_up->dtype == item.expected_gate_up->dtype));
+                if (item.expected_gate_up->dtype == DType::Q4K)
+                {
+                    check(static_cast<bool>(restored->gate_up->qnk_interleave_rows
+                                            == item.expected_gate_up->qnk_interleave_rows));
+                    check(static_cast<bool>(restored->gate_up->qnk_values().size()
+                                            == item.expected_gate_up->qnk_values().size()));
+                    check(std::equal(restored->gate_up->qnk_values().begin(),
+                                     restored->gate_up->qnk_values().end(),
+                                     item.expected_gate_up->qnk_values().begin()));
+                    check(std::equal(restored->down->qnk_values().begin(),
+                                     restored->down->qnk_values().end(),
+                                     item.expected_down->qnk_values().begin()));
+                }
+                else
+                {
+                    check(static_cast<bool>(restored->gate_up->bfloat16_values().size()
+                                            == item.expected_gate_up->bfloat16_values().size()));
+                    check(std::equal(restored->gate_up->bfloat16_values().begin(),
+                                     restored->gate_up->bfloat16_values().end(),
+                                     item.expected_gate_up->bfloat16_values().begin()));
+                }
+            }
+
+            // A mismatched dtype is rejected and evicts the stale device copy.
+            TensorData wrong_source = cases[0].gate_up_source;
+            wrong_source.dtype = DType::Q5K;
+            check(!victim->restore(cases[0].key, wrong_source, cases[0].down_source));
+            check(static_cast<bool>(victim->statistics().restore_failures == 1));
+            victim.reset();
+        }
+    }
+#endif
 }
 
 void test_mapped_file_range_and_shared_buffer(bool low_fd)
@@ -2635,5 +2762,80 @@ void test_file_backed_mxfp4_expert_cache()
     std::filesystem::remove_all(directory, ignored);
 }
 
+// Static host/GPU Expert placement: only layers at or after
+// Option::expert_host_layers count against the device cache working set, while
+// the host Expert cache target keeps covering the complete routed payload.
+void test_expert_host_layer_placement()
+{
+    MoeModelDescriptor descriptor;
+    descriptor.model_type = "host-layer-placement-test";
+    descriptor.vocabulary_size = 256;
+    descriptor.hidden_size = 128;
+    descriptor.intermediate_size = 64;
+    descriptor.expert_count = 4;
+    descriptor.experts_per_token = 2;
+    descriptor.activation_dtype = DType::Float32;
+    descriptor.final_norm = NormType::None;
+    for (uint32_t layer = 0; layer < 2; ++layer)
+    {
+        LayerDescriptor layer_descriptor;
+        layer_descriptor.pre_ffn_norm = NormType::None;
+        layer_descriptor.moe.expert_count = descriptor.expert_count;
+        layer_descriptor.moe.top_k = descriptor.experts_per_token;
+        layer_descriptor.moe.intermediate_size = descriptor.intermediate_size;
+        layer_descriptor.moe.layout = ExpertLayout::GateUpDown;
+        layer_descriptor.moe.expert_weight_dtype = DType::MxFp4;
+        layer_descriptor.moe.flags = MoeDescriptorFileBackedExperts;
+        descriptor.layers.push_back(layer_descriptor);
+    }
+
+    Option opt;
+    opt.hybrid_mode = HybridMode::CpuOnly;
+    opt.expert_memory_mode = ExpertMemoryMode::OnDemand;
+
+    auto baseline = plan_model_memory(descriptor, opt, 0);
+    check(static_cast<bool>(baseline));
+    if (!baseline)
+        return;
+    check(baseline.value().selected_mode == ExpertMemoryMode::OnDemand);
+    const uint64_t pair_size = baseline.value().expert_pair_size;
+    check(pair_size != 0);
+    const uint64_t layer_expert_size = pair_size * descriptor.expert_count;
+    check(baseline.value().expert_host_layers == 0);
+    check(baseline.value().expert_gpu_layers == 2);
+    check(baseline.value().estimated_expert_size == layer_expert_size * 2);
+    check(baseline.value().estimated_gpu_expert_size == baseline.value().estimated_expert_size);
+    check(baseline.value().estimated_host_expert_size == 0);
+    const uint64_t host_cache_target = baseline.value().expert_cache_size;
+    check(host_cache_target != 0);
+
+    // One host layer moves exactly one layer's payload out of the device
+    // working set without changing the host cache target.
+    Option split = opt;
+    split.expert_host_layers = 1;
+    auto split_plan = plan_model_memory(descriptor, split, 0);
+    check(static_cast<bool>(split_plan));
+    if (!split_plan)
+        return;
+    check(split_plan.value().expert_host_layers == 1);
+    check(split_plan.value().expert_gpu_layers == 1);
+    check(split_plan.value().estimated_host_expert_size == layer_expert_size);
+    check(split_plan.value().estimated_gpu_expert_size == layer_expert_size);
+    check(split_plan.value().estimated_expert_size == baseline.value().estimated_expert_size);
+    check(split_plan.value().expert_cache_size == host_cache_target);
+
+    // An out-of-range request is clamped to the layer count, which leaves no
+    // device Expert payload and therefore no device working set.
+    Option all_host = opt;
+    all_host.expert_host_layers = 99;
+    auto all_host_plan = plan_model_memory(descriptor, all_host, 0);
+    check(static_cast<bool>(all_host_plan));
+    if (!all_host_plan)
+        return;
+    check(all_host_plan.value().expert_host_layers == descriptor.layers.size());
+    check(all_host_plan.value().expert_gpu_layers == 0);
+    check(all_host_plan.value().estimated_gpu_expert_size == 0);
+    check(all_host_plan.value().estimated_host_expert_size == all_host_plan.value().estimated_expert_size);
+}
 } // namespace moe
 } // namespace ncnn

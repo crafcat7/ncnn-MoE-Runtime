@@ -12,12 +12,12 @@ namespace moe {
 
 bool has_vulkan_linear_operator(const CompiledOperator* op) noexcept
 {
-    return op != nullptr && (op->linear || op->bfloat16 || op->float8 || op->qnk);
+    return op != nullptr && (op->command_graph_linear || op->bfloat16 || op->float8 || op->qnk);
 }
 
 bool has_vulkan_float8_or_linear_operator(const CompiledOperator* op) noexcept
 {
-    return op != nullptr && (op->float8 || op->linear);
+    return op != nullptr && (op->float8 || op->command_graph_linear);
 }
 
 bool dispatch_vulkan_linear(const CompiledOperator* op,
@@ -36,8 +36,8 @@ bool dispatch_vulkan_linear(const CompiledOperator* op,
         executed = op->float8->forward(input, output);
     else if (op->qnk)
         executed = op->qnk->forward(input, output);
-    else if (op->linear)
-        executed = op->linear->forward(input, output);
+    else if (op->command_graph_linear)
+        executed = op->command_graph_linear->forward(input, output);
     else
         throw std::runtime_error("Vulkan linear was selected without a device operator");
 

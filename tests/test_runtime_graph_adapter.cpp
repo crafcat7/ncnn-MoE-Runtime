@@ -46,7 +46,7 @@ void test_attention_graph_without_bias_or_sink()
     const CompiledOperator& query_operator = compiled.operators.at_weight(attention.query_weight);
     check(compiled.operators.size() == compiled.weights.size());
     check(compiled.operators.find_weight(attention.query_weight) != nullptr);
-    check(!query_operator.linear);
+    check(!query_operator.command_graph_linear);
     check(!support_vulkan_attention(compiled.operators, compiled.net.layer_plans.front().attention));
 
     // Hybrid models can keep QSA or gated-residual attention on the CPU.
@@ -916,8 +916,8 @@ void test_shared_expert_descriptor()
         {
             const SessionStatistics& statistics = *entries[session_index].statistics;
             expert_batches_before[session_index] = statistics.expert_batches;
-            rank_demands_before[session_index] = statistics.expert_route_rank_demands;
-            queue_times_before[session_index] = statistics.expert_route_rank_demand_queue_time_microseconds;
+            rank_demands_before[session_index] = statistics.routing.expert_route_rank_demands;
+            queue_times_before[session_index] = statistics.routing.expert_route_rank_demand_queue_time_microseconds;
         }
         auto staged_status = forward_decode_batch(nonzero_shared_model, entries, shared_batch_workspace);
         check(static_cast<bool>(staged_status));
@@ -940,10 +940,10 @@ void test_shared_expert_descriptor()
                   == reference_statistics.expert_batches);
             for (size_t rank = 0; rank < maximum_expert_route_ranks; ++rank)
             {
-                check(actual_statistics.expert_route_rank_demands[rank]
+                check(actual_statistics.routing.expert_route_rank_demands[rank]
                           - rank_demands_before[session_index][rank]
-                      == reference_statistics.expert_route_rank_demands[rank]);
-                check(actual_statistics.expert_route_rank_demand_queue_time_microseconds[rank]
+                      == reference_statistics.routing.expert_route_rank_demands[rank]);
+                check(actual_statistics.routing.expert_route_rank_demand_queue_time_microseconds[rank]
                       == queue_times_before[session_index][rank]);
             }
             check(entries[session_index].state->execution_state.shared_expert_output.rows() == 0);
@@ -1987,7 +1987,7 @@ void test_loader_reports_adapter_and_weight_errors()
         TemporaryModelPackage package;
         TestRuntime runtime;
         Option options;
-        options.expert_gpu_victim_reuse_probe_interval = 0;
+        options.num_concurrent_sessions = 0;
         auto model = runtime.load_model(package.path(), options);
         check(static_cast<bool>(!model));
         check(static_cast<bool>(model.error().code == ErrorCode::InvalidArgument));
@@ -2002,12 +2002,6 @@ void test_loader_reports_adapter_and_weight_errors()
         auto hybrid_model = runtime.load_model(package.path(), invalid_hybrid);
         check(static_cast<bool>(!hybrid_model));
         check(static_cast<bool>(hybrid_model.error().code == ErrorCode::InvalidArgument));
-
-        Option invalid_packed_weights;
-        invalid_packed_weights.cpu_packed_weight_mode = static_cast<CpuPackedWeightMode>(255);
-        auto packed_model = runtime.load_model(package.path(), invalid_packed_weights);
-        check(static_cast<bool>(!packed_model));
-        check(static_cast<bool>(packed_model.error().code == ErrorCode::InvalidArgument));
 
         Option invalid_expert_io;
         invalid_expert_io.expert_io_mode = static_cast<ExpertIoMode>(255);
@@ -2806,6 +2800,10 @@ void test_flag_defaults()
                                      OptimizationCpuFlashAttentionF16)));
     check(static_cast<bool>(!has_flag(OptimizationOptionalFlags,
                                       OptimizationCpuFlashAttentionF16)));
+    check(static_cast<bool>(has_flag(OptimizationDefaultFlags,
+                                     OptimizationCpuInt8Activation)));
+    check(static_cast<bool>(!has_flag(OptimizationOptionalFlags,
+                                      OptimizationCpuInt8Activation)));
     check(static_cast<bool>(!has_flag(OptimizationDefaultFlags,
                                       OptimizationCpuPackedWeights)));
     // The load-time planner cannot see a Session, so it must use the shared
@@ -2814,7 +2812,7 @@ void test_flag_defaults()
     check(static_cast<bool>(SessionOptions{}.prefill_chunk_size == 512));
     Option runtime;
     check(static_cast<bool>(runtime.optimization_flags == OptimizationDefaultFlags));
-    check(static_cast<bool>(runtime.cpu_packed_weight_mode == CpuPackedWeightMode::Disabled));
+    check(static_cast<bool>(!has_flag(runtime.optimization_flags, OptimizationCpuPackedWeights)));
     check(static_cast<bool>(runtime.expert_io_mode == ExpertIoMode::Auto));
     check(static_cast<bool>(!has_flag(runtime.flags, OptionRouterPrediction)));
     check(static_cast<bool>(!has_flag(runtime.flags, OptionForwardAwareCache)));

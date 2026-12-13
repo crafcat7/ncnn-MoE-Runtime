@@ -2,6 +2,7 @@
 #define NCNN_MOE_COMPILEDOPERATOR_H
 
 #include "layerplan.h"
+#include "denseoperator.h"
 #include "kernels/cpu/cpu_macro_ops.h"
 
 #include <cstddef>
@@ -14,6 +15,7 @@ namespace ncnn {
 namespace moe {
 
 class Linear;
+class DenseOperator;
 class Bfloat16Linear_vulkan;
 class Float8Linear_vulkan;
 class QnkLinear_vulkan;
@@ -29,7 +31,6 @@ class GatedResidualLayer_vulkan;
 
 struct CompiledOperator
 {
-    std::shared_ptr<Linear> linear;
     std::shared_ptr<Bfloat16Linear_vulkan> bfloat16;
     std::shared_ptr<Float8Linear_vulkan> float8;
     std::shared_ptr<QnkLinear_vulkan> qnk;
@@ -42,6 +43,22 @@ struct CompiledOperator
     std::shared_ptr<Mamba2_vulkan> mamba2;
     std::shared_ptr<QsaAttention_vulkan> qsa_attention;
     std::shared_ptr<GatedResidualLayer_vulkan> gated_residual_layer;
+
+    // Capability queries keep callers from probing individual backend members.
+    [[nodiscard]] bool has_dense() const noexcept
+    {
+        return dense || command_graph_linear || bfloat16 || float8 || qnk;
+    }
+
+    [[nodiscard]] bool has_device_dense() const noexcept
+    {
+        return bfloat16 || float8 || qnk;
+    }
+
+    // Backend-neutral dense surface, bound once after model preparation.
+    std::shared_ptr<DenseOperator> dense;
+    // Typed InnerProduct view required by CommandGraph_vulkan fusion chains.
+    std::shared_ptr<Linear> command_graph_linear;
 
     // Created lazily when the explicit CPU packed-weight option is enabled
     // and host residency allows CPU artifacts.

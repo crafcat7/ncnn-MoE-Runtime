@@ -271,6 +271,9 @@ struct CpuMicroOps
 
     // QnK kernels
     void (*qnk_dequantize_block_32)(DType dtype, const uint8_t* block, float* output) noexcept = nullptr;
+    // Native 256-value blocks (Q2_K..Q8_K) decoded with SIMD. Returns false
+    // when the dtype is not handled so the caller can use the scalar decoder.
+    bool (*qnk_dequantize_block_256)(DType dtype, const uint8_t* block, float* output) noexcept = nullptr;
     float (*qnk_dot_block)(DType dtype, const uint8_t* block, const float* input) noexcept = nullptr;
     float (*qnk_dot_row)(DType dtype,
                          const uint8_t* weights,
@@ -290,11 +293,65 @@ struct CpuMicroOps
                         const int8_t* input,
                         const float* input_scales,
                         const int32_t* input_sums) noexcept = nullptr;
+    // Token-batched Q8_0 activation dot for the native 32-value formats and
+    // NVFP4: one weight block unpack feeds up to four activation rows.
+    // `input_scales`/`input_sums` are [token_count][block_count] row-major.
+    void (*qnk_q8_row_multi)(DType dtype,
+                             const uint8_t* weights,
+                             size_t block_stride,
+                             uint32_t block_count,
+                             const int8_t* const* input_rows,
+                             const float* input_scales,
+                             const int32_t* input_sums,
+                             size_t token_count,
+                             float* output,
+                             size_t output_stride) noexcept = nullptr;
+    // Q8_K activation dot for native 256-value K-quant weights. `q8_blocks`
+    // points at one row of encoded block_q8_K blocks (d + int8 qs + int16
+    // bsums, 292 bytes per 256 values). Returns 0 when the dtype is not
+    // handled so the caller can fall back to the float activation path.
+    float (*qnk_q8k_row)(DType dtype,
+                         const uint8_t* weights,
+                         size_t block_stride,
+                         uint32_t block_count,
+                         const uint8_t* q8_blocks) noexcept = nullptr;
+    // Token-batched variant: one weight block unpack feeds up to four Q8_K
+    // activation rows, writing token_count results at output_stride apart.
+    // q8_rows[token] points at the first block of that token's activation row;
+    // q8_block_stride is the distance between two consecutive 292-byte blocks
+    // (NOT the distance between token rows). Null on targets without a batched
+    // kernel; the caller then uses qnk_q8k_row per token.
+    void (*qnk_q8k_row_multi)(DType dtype,
+                              const uint8_t* weights,
+                              size_t block_stride,
+                              uint32_t block_count,
+                              const uint8_t* const* q8_rows,
+                              size_t q8_block_stride,
+                              size_t token_count,
+                              float* output,
+                              size_t output_stride) noexcept = nullptr;
     void (*qnk_q8_quant_pack4)(const float* source,
                                size_t tokens,
                                uint32_t columns,
                                int8_t* pack,
                                float* scales) noexcept = nullptr;
+    // x8-repacked K-quant prefill tile: 16 output rows (two 8-row interleaved
+    // blocks) against up to four Q8_Kx4 activation rows. `weights` points at
+    // the first 8-row block, the second block is `tile_stride` bytes away and
+    // consecutive K blocks are `block_stride` apart. The final 16-row tile may
+    // hold fewer rows (valid_rows) and the final token group fewer rows
+    // (valid_tokens); the kernel masks those stores. Null on targets without
+    // an AVX2 (or better) repacked kernel.
+    void (*qnk_repack_tile16x4)(DType dtype,
+                                const uint8_t* weights,
+                                size_t block_stride,
+                                size_t tile_stride,
+                                uint32_t block_count,
+                                const uint8_t* q8k_x4,
+                                uint32_t valid_tokens,
+                                uint32_t valid_rows,
+                                float* output,
+                                size_t output_stride) noexcept = nullptr;
 };
 
 [[nodiscard]] const CpuMicroOps& cpu_micro_ops() noexcept;

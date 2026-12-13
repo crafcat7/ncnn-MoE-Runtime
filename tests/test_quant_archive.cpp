@@ -528,6 +528,111 @@ static void test_native_float_scales()
     }
 }
 
+static void test_per_tensor_float8_scales()
+{
+    QuantArchiveTestDirectory directory;
+    const std::vector<uint8_t> one_codes(257 * 128, 0x38);
+    const std::vector<uint8_t> projection_codes(129 * 131, 0x38);
+    const std::vector<uint8_t> two_codes(2 * 128, 0x40);
+    const std::array<uint16_t, 1> half_scale = {0x3f00};
+    const std::array<float, 1> quarter_scale = {0.25f};
+    const std::array<uint16_t, 1> zero_scale = {0x0000};
+    QuantArchiveTestFile file;
+    // The PLE ngram table shards its rows but keeps one dequantization scale on
+    // the parent module, named weight_scale and stored as BF16.
+    file.add("table.shard_0.weight", "F8_E4M3", {257, 128}, one_codes.data(), one_codes.size());
+    file.add("table.shard_1.weight", "F8_E4M3", {2, 128}, two_codes.data(), two_codes.size());
+    file.add("table.weight_scale", "BF16", {1}, half_scale.data(), sizeof(half_scale));
+    // An unsharded compressed-tensors projection keeps a one-element F32 scale.
+    file.add("projection.weight", "F8_E4M3", {129, 131}, projection_codes.data(), projection_codes.size());
+    file.add("projection.weight_scale", "F32", {1}, quarter_scale.data(), sizeof(quarter_scale));
+    file.add("zero.weight", "F8_E4M3", {2, 128}, two_codes.data(), two_codes.size());
+    file.add("zero.weight_scale", "BF16", {1}, zero_scale.data(), sizeof(zero_scale));
+    file.add("missing.weight", "F8_E4M3", {2, 128}, two_codes.data(), two_codes.size());
+    file.write(directory.path / "model.safetensors");
+    auto archive = SafetensorsArchive::open_file(directory.path / "model.safetensors");
+    quant_archive_check(static_cast<bool>(archive), "open per-tensor FP8 scale archive");
+
+    auto sharded = archive.value().load_tensor("table.shard_0.weight");
+    quant_archive_check(sharded && sharded.value().dtype == DType::Float8E4M3
+                            && sharded.value().float8_scale_row_size == 128
+                            && sharded.value().quantization_scales.size() == 3
+                            && std::all_of(sharded.value().quantization_scales.begin(),
+                                           sharded.value().quantization_scales.end(),
+                                           [](float scale) { return scale == 0.5f; }),
+                        "expand a sharded per-tensor FP8 scale to the blockwise layout");
+    ActivationBuffer table_rows;
+    const std::array<int32_t, 3> row_ids = {0, 128, 256};
+    forward_embedding(sharded.value(), row_ids, table_rows);
+    for (const float* row : {table_rows.row(0), table_rows.row(1), table_rows.row(2)})
+    {
+        for (uint32_t column = 0; column < table_rows.columns(); ++column)
+            quant_archive_check(row[column] == 0.5f, "apply the per-tensor FP8 scale to embedding rows");
+    }
+
+    auto projection = archive.value().load_tensor("projection.weight");
+    quant_archive_check(projection && projection.value().quantization_scales.size() == 4
+                            && std::all_of(projection.value().quantization_scales.begin(),
+                                           projection.value().quantization_scales.end(),
+                                           [](float scale) { return scale == 0.25f; }),
+                        "expand a per-tensor F32 FP8 scale for every 128x128 block");
+
+    auto zero = archive.value().load_tensor("zero.weight");
+    quant_archive_check(!zero && zero.error().code == ErrorCode::InvalidModel,
+                        "reject a nonpositive per-tensor FP8 scale");
+    auto missing = archive.value().load_tensor("missing.weight");
+    quant_archive_check(!missing && missing.error().code == ErrorCode::InvalidModel,
+                        "report a missing FP8 scale instead of a malformed tensor");
+}
+
+static void test_fused_expert_gate_up_rows()
+{
+    const auto make_qnk = [](DType dtype, uint8_t fill) {
+        TensorData tensor;
+        tensor.dtype = dtype;
+        tensor.shape = {512, 2048};
+        const uint64_t bytes = qnk_storage_bytes(dtype, 512, 2048);
+        quant_archive_check(bytes != 0, "size Qn_K fusion fixture");
+        tensor.quantized_data.assign(static_cast<size_t>(bytes), fill);
+        return tensor;
+    };
+    for (const DType dtype : {DType::Q2K, DType::Q4K, DType::Q6K, DType::Q8_0})
+    {
+        const TensorData gate = make_qnk(dtype, 0x11);
+        const TensorData up = make_qnk(dtype, 0x22);
+        auto fused = fuse_expert_gate_up_rows(gate, up);
+        quant_archive_check(static_cast<bool>(fused), "fuse Qn_K MTP gate/up rows");
+        const uint64_t expected = qnk_storage_bytes(dtype, 1024, 2048);
+        quant_archive_check(fused.value().dtype == dtype
+                                && fused.value().shape == std::vector<uint32_t>{1024, 2048}
+                                && fused.value().quantized_data.size() == expected
+                                && std::equal(gate.quantized_data.begin(), gate.quantized_data.end(),
+                                              fused.value().quantized_data.begin())
+                                && std::equal(up.quantized_data.begin(), up.quantized_data.end(),
+                                              fused.value().quantized_data.begin() + gate.quantized_data.size()),
+                            "fused Qn_K gate/up preserves both row blocks");
+    }
+    {
+        TensorData gate;
+        gate.dtype = DType::Float8E4M3;
+        gate.shape = {512, 2048};
+        gate.quantized_data.assign(512 * 2048, 0x38);
+        gate.quantization_scales.assign(4 * 16, 0.5f);
+        TensorData up = gate;
+        up.quantized_data.assign(512 * 2048, 0x40);
+        up.quantization_scales.assign(4 * 16, 2.0f);
+        auto fused = fuse_expert_gate_up_rows(gate, up);
+        quant_archive_check(fused && fused.value().dtype == DType::Float8E4M3
+                                && fused.value().shape == std::vector<uint32_t>{1024, 2048}
+                                && fused.value().float8_scale_row_size == 128
+                                && fused.value().quantized_data.size() == 1024 * 2048
+                                && fused.value().quantization_scales.size() == 8 * 16,
+                            "fuse blockwise FP8 MTP gate/up rows and scale blocks");
+    }
+    quant_archive_check(!fuse_expert_gate_up_rows(make_qnk(DType::Q4K, 0), make_qnk(DType::Q8_0, 0)),
+                        "reject mixing Qn_K encodings in one fused gate/up matrix");
+}
+
 static void test_float8_row_selection()
 {
     constexpr uint32_t source_rows = 257;
@@ -630,6 +735,8 @@ static void test_float8_row_selection()
 void test_quant_archive()
 {
     test_native_float_scales();
+    test_per_tensor_float8_scales();
+    test_fused_expert_gate_up_rows();
     test_float8_row_selection();
     test_int4_archive();
     test_qnk_archive();

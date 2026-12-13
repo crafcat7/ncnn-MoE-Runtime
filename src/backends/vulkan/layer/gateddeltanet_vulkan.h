@@ -1,8 +1,10 @@
 #ifndef NCNN_MOE_GATEDDELTANET_VULKAN_H
 #define NCNN_MOE_GATEDDELTANET_VULKAN_H
 
+#include "backends/vulkan/linear/dense_projection.h"
 #include "backends/vulkan/vulkan.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -20,7 +22,6 @@ class ActivationBuffer;
 class Bfloat16Linear_vulkan;
 class RecurrentWork_vulkan;
 class Mamba2_vulkan;
-class QnkLinear_vulkan;
 class VulkanContext;
 struct LayerCache;
 struct TensorData;
@@ -56,6 +57,7 @@ public:
     [[nodiscard]] bool prepare_transaction_finish(size_t committed_rows,
                                                   size_t recorded_rows) noexcept;
     void complete_transaction() noexcept;
+    [[nodiscard]] bool has_active_transaction() const noexcept;
     [[nodiscard]] bool prepare_cpu_state(const std::vector<float>& convolution,
                                          const std::vector<float>& recurrent);
     [[nodiscard]] bool download(std::vector<float>& convolution,
@@ -80,6 +82,7 @@ private:
                                                 uint32_t head_dimension,
                                                 uint32_t value_head_dimension,
                                                 size_t token_count,
+                                                bool window_mode,
                                                 ncnn::VkCompute& cmd,
                                                 RecurrentWork_vulkan& work,
                                                 ncnn::VkMat& convolution_mat,
@@ -135,6 +138,15 @@ using RecurrentRecord_vulkan = bool (*)(const void* layer,
                                      const void* layer);
 #endif
 
+// One resolved projection per DeltaNet input matrix plus the output projection.
+// Each slot independently selects the FP8 macro operator or the Qn_K projection
+// operator, so a layer may mix blockwise FP8 with Qn_K/BF16/F32/INT4 weights.
+struct GatedDeltaProjectionSet_vulkan
+{
+    std::array<DenseProjection, 4> inputs;
+    DenseProjection output;
+};
+
 class GatedDeltaNet_vulkan
 {
 public:
@@ -158,24 +170,26 @@ public:
                                                                       uint32_t vulkan_device_index,
                                                                       const VulkanRuntimePtr& vulkan_runtime,
                                                                       uint64_t optimization_flags);
-    [[nodiscard]] static std::shared_ptr<GatedDeltaNet_vulkan> create_quantized(std::span<const std::shared_ptr<QnkLinear_vulkan>> inputs,
-                                                                                const TensorData& convolution_weight,
-                                                                                const TensorData& time_bias,
-                                                                                const TensorData& decay_log,
-                                                                                const TensorData& norm_weight,
-                                                                                const std::shared_ptr<QnkLinear_vulkan>& output_projection,
-                                                                                uint32_t head_count,
-                                                                                uint32_t kv_head_count,
-                                                                                uint32_t head_dimension,
-                                                                                uint32_t value_head_dimension,
-                                                                                uint32_t convolution_kernel_size,
-                                                                                float norm_epsilon,
-                                                                                bool sigmoid_gate,
-                                                                                uint32_t gate_channels,
-                                                                                float lower_bound,
-                                                                                uint32_t vulkan_device_index,
-                                                                                const VulkanRuntimePtr& vulkan_runtime,
-                                                                                uint64_t optimization_flags);
+    // Per-weight dtype selection. Any mix of blockwise FP8 and native dense
+    // (Qn_K/BF16/F32/INT4) projections is accepted; a projection whose dtype has
+    // no dense operator makes the instance invalid and the layer stays on CPU.
+    [[nodiscard]] static std::shared_ptr<GatedDeltaNet_vulkan> create_projections(const GatedDeltaProjectionSet_vulkan& projections,
+                                                                                  const TensorData& convolution_weight,
+                                                                                  const TensorData& time_bias,
+                                                                                  const TensorData& decay_log,
+                                                                                  const TensorData& norm_weight,
+                                                                                  uint32_t head_count,
+                                                                                  uint32_t kv_head_count,
+                                                                                  uint32_t head_dimension,
+                                                                                  uint32_t value_head_dimension,
+                                                                                  uint32_t convolution_kernel_size,
+                                                                                  float norm_epsilon,
+                                                                                  bool sigmoid_gate,
+                                                                                  uint32_t gate_channels,
+                                                                                  float lower_bound,
+                                                                                  uint32_t vulkan_device_index,
+                                                                                  const VulkanRuntimePtr& vulkan_runtime,
+                                                                                  uint64_t optimization_flags);
 
     [[nodiscard]] bool forward(const ActivationBuffer& normalized,
                                LayerCache& cache,
@@ -184,6 +198,9 @@ public:
                                               LayerCache& cache,
                                               ActivationBuffer& projected) const;
     [[nodiscard]] bool has_input_rms_norm() const noexcept;
+    // Batch verification commit: advances the live conv/recurrent state by
+    // replaying the first `rows` retained window rows through the decode path.
+    [[nodiscard]] bool replay_window(LayerCache& cache, size_t rows) const;
     [[nodiscard]] GatedDeltaBatchResult_vulkan forward_batch(std::span<const GatedDeltaBatchEntry_vulkan> entries) const;
     [[nodiscard]] static std::vector<uint64_t> scratch_elements(uint32_t head_count,
                                                                 uint32_t kv_head_count,
@@ -194,10 +211,14 @@ public:
 #if NCNN_MOE_WITH_VULKAN
     // The caller holds the context command lock and retains work through submit/wait.
     // Discarding an unsubmitted recording leaves logical cache metadata unchanged.
+    // window_mode leaves the live conv/recurrent state untouched for a batch
+    // verification window, keeps the input rows for replay_window() and skips the
+    // single-row transaction snapshot.
     [[nodiscard]] bool record_forward(const ncnn::VkMat& input, LayerCache& cache,
                                       size_t token_count, ncnn::VkMat& projected,
                                       ncnn::VkCompute& command, RecurrentWork_vulkan& work,
-                                      bool apply_input_rms_norm = false) const;
+                                      bool apply_input_rms_norm = false,
+                                      bool window_mode = false) const;
     [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
     [[nodiscard]] const ncnn::Option& option() const noexcept;
 #endif
@@ -206,13 +227,12 @@ private:
     class Implementation;
 
     [[nodiscard]] static std::shared_ptr<GatedDeltaNet_vulkan> create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& fused_input,
-                                                                           std::span<const std::shared_ptr<QnkLinear_vulkan>> quantized_inputs,
+                                                                           const std::shared_ptr<Bfloat16Linear_vulkan>& output_projection,
+                                                                           const GatedDeltaProjectionSet_vulkan* projections,
                                                                            const TensorData& convolution_weight,
                                                                            const TensorData& time_bias,
                                                                            const TensorData& decay_log,
                                                                            const TensorData& norm_weight,
-                                                                           const std::shared_ptr<Bfloat16Linear_vulkan>& output_projection,
-                                                                           const std::shared_ptr<QnkLinear_vulkan>& quantized_output,
                                                                            uint32_t head_count,
                                                                            uint32_t kv_head_count,
                                                                            uint32_t head_dimension,
@@ -225,11 +245,13 @@ private:
                                                                            uint32_t vulkan_device_index,
                                                                            const VulkanRuntimePtr& vulkan_runtime,
                                                                            uint64_t optimization_flags);
-    void record_input_projection(const ncnn::VkMat& input, ncnn::VkMat& output,
-                                 ncnn::VkCompute& command, bool normalize,
-                                 ncnn::VkMat* row_scale_workspace = nullptr) const;
-    void record_output_projection(const ncnn::VkMat& input, ncnn::VkMat& output,
-                                  ncnn::VkCompute& command) const;
+    [[nodiscard]] bool record_input_projection(const ncnn::VkMat& input, ncnn::VkMat& output,
+                                               ncnn::VkCompute& command, bool normalize,
+                                               ncnn::VkMat* row_scale_workspace,
+                                               std::vector<ncnn::VkMat>& float8_workspace) const;
+    [[nodiscard]] bool record_output_projection(const ncnn::VkMat& input, ncnn::VkMat& output,
+                                                ncnn::VkCompute& command,
+                                                std::vector<ncnn::VkMat>& float8_workspace) const;
 
     [[nodiscard]] bool forward_impl(const ActivationBuffer& input,
                                     LayerCache& cache,

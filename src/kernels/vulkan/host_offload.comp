@@ -1,0 +1,650 @@
+#version 450
+
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint WEIGHT_TYPE_A = 0u;
+layout(constant_id = 1) const uint WEIGHT_TYPE_B = 0u;
+layout(constant_id = 2) const uint LAYOUT_MODE = 0u;
+layout(constant_id = 3) const uint ACTIVATION = 1u;
+layout(constant_id = 4) const uint HAS_LIMIT = 0u;
+layout(constant_id = 5) const uint INPUT_DTYPE = 0u;
+// PASS_MODE: 0 = gate_up + activation, 1 = down projection.
+layout(constant_id = 6) const uint PASS_MODE = 0u;
+
+layout(binding = 0) readonly buffer input_blob
+{ uint input_words[]; };
+layout(binding = 1) readonly buffer weights_blob
+{ uint weights_words[]; };
+layout(binding = 2) readonly buffer tiles_blob
+{ uvec4 tiles[]; };
+layout(binding = 3) readonly buffer routes_blob
+{ uvec2 routes[]; };
+layout(binding = 4) readonly buffer iq_grid_blob
+{ uint iq_grid_words[]; };
+layout(binding = 5) writeonly buffer output_blob
+{ float output_data[]; };
+
+layout(push_constant) uniform parameter
+{
+    uint input_columns;
+    uint output_columns;
+    uint block_count;
+    uint block_bytes_a;
+    uint block_bytes_b;
+    uint tile_count;
+    float activation_limit;
+}
+p;
+
+shared float s_act[8][257];
+shared float s_weights[8];
+shared uint s_tokens[8];
+shared vec4 partial0[128];
+shared vec4 partial1[128];
+
+uint qnk_byte(uint index)
+{
+    const uint word = weights_words[index >> 2u];
+    return (word >> ((index & 3u) * 8u)) & 255u;
+}
+
+uint qnk_u16(uint index)
+{
+    const uint shift = (index & 3u) * 8u;
+    const uint first = weights_words[index >> 2u] >> shift;
+    return (shift <= 16u ? first : first | (weights_words[(index >> 2u) + 1u] << 8u)) & 65535u;
+}
+
+uint qnk_u32(uint index)
+{
+    const uint shift = (index & 3u) * 8u;
+    const uint first = weights_words[index >> 2u];
+    return shift == 0u ? first : (first >> shift) | (weights_words[(index >> 2u) + 1u] << (32u - shift));
+}
+
+float qnk_f16(uint index)
+{
+    return unpackHalf2x16(qnk_u16(index)).x;
+}
+
+const int iq4_nl_values[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
+                                      1, 13, 25, 38, 53, 69, 89, 113);
+const int fp4_values_doubled[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12,
+                                           0, -1, -2, -3, -4, -6, -8, -12);
+
+float qnk_ue4m3_to_fp32(uint value)
+{
+    if (value == 0u || value == 0x7fu)
+        return 0.0;
+    const uint exponent = (value >> 3u) & 15u;
+    const uint mantissa = value & 7u;
+    if (exponent == 0u)
+        return float(mantissa) * (1.0 / 1024.0);
+    const float scale = uintBitsToFloat((exponent + 119u) << 23u);
+    return scale * (1.0 + float(mantissa) * 0.125);
+}
+
+int qnk_signed_byte(uint value)
+{
+    return value < 128u ? int(value) : int(value) - 256;
+}
+
+void qnk_scale_min_k4(uint block, int index, out uint scale, out uint minimum)
+{
+    const uint scales = block + 4u;
+    if (index < 4)
+    {
+        scale = qnk_byte(scales + uint(index)) & 63u;
+        minimum = qnk_byte(scales + uint(index + 4)) & 63u;
+    }
+    else
+    {
+        scale = (qnk_byte(scales + uint(index + 4)) & 15u)
+                | ((qnk_byte(scales + uint(index - 4)) >> 6u) << 4u);
+        minimum = (qnk_byte(scales + uint(index + 4)) >> 4u)
+                  | ((qnk_byte(scales + uint(index)) >> 6u) << 4u);
+    }
+}
+
+int qnk_q3_scale(uint block, uint index)
+{
+    const uint low = (qnk_byte(block + 96u + (index & 7u)) >> (index < 8u ? 0u : 4u)) & 15u;
+    const uint high = (qnk_byte(block + 104u + (index & 3u)) >> ((index >> 2u) * 2u)) & 3u;
+    return int(low | (high << 4u));
+}
+
+#define QNK_IQ2XXS_GRID_OFFSET 1024u
+#define QNK_IQ2XS_GRID_OFFSET  1536u
+#define QNK_IQ2S_GRID_OFFSET   2560u
+#define QNK_IQ3XXS_GRID_OFFSET 4608u
+#define QNK_IQ3S_GRID_OFFSET   4864u
+
+uint qnk_grid_word(uint base, uint index)
+{
+    return iq_grid_words[base + index];
+}
+
+uint qnk_grid_u64(uint base, uint index, uint upper)
+{
+    return iq_grid_words[base + index * 2u + upper];
+}
+
+vec4 qnk_grid_bytes(uint word)
+{
+    return vec4(float(word & 255u), float((word >> 8u) & 255u),
+                float((word >> 16u) & 255u), float(word >> 24u));
+}
+
+vec4 qnk_grid_signs(vec4 magnitude, uint signs, uint first_bit)
+{
+    return vec4((signs & (1u << (first_bit + 0u))) != 0u ? -magnitude.x : magnitude.x,
+                (signs & (1u << (first_bit + 1u))) != 0u ? -magnitude.y : magnitude.y,
+                (signs & (1u << (first_bit + 2u))) != 0u ? -magnitude.z : magnitude.z,
+                (signs & (1u << (first_bit + 3u))) != 0u ? -magnitude.w : magnitude.w);
+}
+
+uint qnk_iq2_signs(uint sign7)
+{
+    return sign7 | (uint(bitCount(sign7)) << 7u);
+}
+
+void qnk_decode_iq8(uint block, uint type, uint lane, out vec4 low, out vec4 high)
+{
+    const uint group = lane >> 2u;
+    const uint within = lane & 3u;
+    if (type == 18u)
+    {
+        const uint base = block + 2u + group * 8u;
+        const uint signscale = qnk_u32(base + 4u);
+        const float db = qnk_f16(block) * (0.5 + float(signscale >> 28u)) * 0.25;
+        const uint signs = qnk_iq2_signs((signscale >> (7u * within)) & 127u);
+        const uint index = qnk_byte(base + within);
+        low = qnk_grid_signs(qnk_grid_bytes(qnk_grid_u64(QNK_IQ2XXS_GRID_OFFSET, index, 0u)) * db, signs, 0u);
+        high = qnk_grid_signs(qnk_grid_bytes(qnk_grid_u64(QNK_IQ2XXS_GRID_OFFSET, index, 1u)) * db, signs, 4u);
+        return;
+    }
+    if (type == 19u)
+    {
+        const uint code = qnk_u16(block + 2u + (4u * group + within) * 2u);
+        const float db = qnk_f16(block)
+                         * (0.5 + float((qnk_byte(block + 66u + group) >> (4u * (within >> 1u))) & 15u)) * 0.25;
+        const uint signs = qnk_iq2_signs(code >> 9u);
+        const uint index = code & 511u;
+        low = qnk_grid_signs(qnk_grid_bytes(qnk_grid_u64(QNK_IQ2XS_GRID_OFFSET, index, 0u)) * db, signs, 0u);
+        high = qnk_grid_signs(qnk_grid_bytes(qnk_grid_u64(QNK_IQ2XS_GRID_OFFSET, index, 1u)) * db, signs, 4u);
+        return;
+    }
+    if (type == 20u)
+    {
+        const uint qh = qnk_byte(block + 66u + group);
+        const uint code = qnk_byte(block + 2u + 4u * group + within) | ((qh << (8u - 2u * within)) & 0x300u);
+        const float db = qnk_f16(block)
+                         * (0.5 + float((qnk_byte(block + 74u + group) >> (4u * (within >> 1u))) & 15u)) * 0.25;
+        const uint signs = qnk_byte(block + 34u + 4u * group + within);
+        low = qnk_grid_signs(qnk_grid_bytes(qnk_grid_u64(QNK_IQ2S_GRID_OFFSET, code, 0u)) * db, signs, 0u);
+        high = qnk_grid_signs(qnk_grid_bytes(qnk_grid_u64(QNK_IQ2S_GRID_OFFSET, code, 1u)) * db, signs, 4u);
+        return;
+    }
+    if (type == 21u)
+    {
+        const uint packed = qnk_u32(block + 66u + 4u * group);
+        const float db = qnk_f16(block) * (0.5 + float(packed >> 28u)) * 0.5;
+        const uint signs = qnk_iq2_signs((packed >> (7u * within)) & 127u);
+        low = qnk_grid_signs(qnk_grid_bytes(qnk_grid_word(QNK_IQ3XXS_GRID_OFFSET, qnk_byte(block + 2u + 8u * group + 2u * within))) * db, signs, 0u);
+        high = qnk_grid_signs(qnk_grid_bytes(qnk_grid_word(QNK_IQ3XXS_GRID_OFFSET, qnk_byte(block + 3u + 8u * group + 2u * within))) * db, signs, 4u);
+        return;
+    }
+    const uint pair = group >> 1u;
+    const uint subblock = group & 1u;
+    const uint qh = qnk_byte(block + 66u + group);
+    const uint offsets = block + 2u + pair * 16u + subblock * 8u + 2u * within;
+    const uint code0 = qnk_byte(offsets) | ((qh << (8u - 2u * within)) & 0x100u);
+    const uint code1 = qnk_byte(offsets + 1u) | ((qh << (7u - 2u * within)) & 0x100u);
+    const uint signs = qnk_byte(block + 74u + pair * 8u + subblock * 4u + within);
+    const float db = qnk_f16(block)
+                     * (1.0 + 2.0 * float((qnk_byte(block + 106u + pair) >> (4u * subblock)) & 15u));
+    low = qnk_grid_signs(qnk_grid_bytes(qnk_grid_word(QNK_IQ3S_GRID_OFFSET, code0)) * db, signs, 0u);
+    high = qnk_grid_signs(qnk_grid_bytes(qnk_grid_word(QNK_IQ3S_GRID_OFFSET, code1)) * db, signs, 4u);
+}
+
+// Unused routes [route_count..7] have s_act pre-zeroed before the k0 loop,
+// keeping the first four routes branchless and guarding the upper four once.
+void accum_shared(float weight, uint local_col, uint route_count, inout vec4 sums0, inout vec4 sums1)
+{
+    sums0 += weight * vec4(s_act[0][local_col], s_act[1][local_col], s_act[2][local_col], s_act[3][local_col]);
+    if (route_count > 4u)
+        sums1 += weight * vec4(s_act[4][local_col], s_act[5][local_col], s_act[6][local_col], s_act[7][local_col]);
+}
+
+void accum_shared8(vec4 low, vec4 high, uint local_col, uint route_count, inout vec4 sums0, inout vec4 sums1)
+{
+    accum_shared(low.x, local_col + 0u, route_count, sums0, sums1);
+    accum_shared(low.y, local_col + 1u, route_count, sums0, sums1);
+    accum_shared(low.z, local_col + 2u, route_count, sums0, sums1);
+    accum_shared(low.w, local_col + 3u, route_count, sums0, sums1);
+    accum_shared(high.x, local_col + 4u, route_count, sums0, sums1);
+    accum_shared(high.y, local_col + 5u, route_count, sums0, sums1);
+    accum_shared(high.z, local_col + 6u, route_count, sums0, sums1);
+    accum_shared(high.w, local_col + 7u, route_count, sums0, sums1);
+}
+
+void dot_k256_chunk(uint row_byte_base, uint type, uint k0, uint lane, uint block_bytes, uint route_count,
+                    inout vec4 sums0, inout vec4 sums1)
+{
+    if (type == 7u || type == 8u)
+    {
+        for (uint sub = 0u; sub < 8u; ++sub)
+        {
+            const uint col = k0 + sub * 32u + lane;
+            if (col < p.input_columns)
+            {
+                const float w = type == 7u ? uintBitsToFloat(qnk_u16(row_byte_base + col * 2u) << 16u)
+                                           : uintBitsToFloat(qnk_u32(row_byte_base + col * 4u));
+                accum_shared(w, sub * 32u + lane, route_count, sums0, sums1);
+            }
+        }
+        return;
+    }
+    if (type >= 9u && type <= 14u)
+    {
+        const uint first_block = k0 >> 5u;
+        for (uint sub = 0u; sub < 8u; ++sub)
+        {
+            const uint blk = first_block + sub;
+            if (blk < p.block_count)
+            {
+                const uint bo = row_byte_base + blk * block_bytes;
+                float w = 0.0;
+                if (type == 9u)
+                {
+                    w = qnk_f16(bo) * float(qnk_signed_byte(qnk_byte(bo + 2u + lane)));
+                }
+                else if (type == 10u)
+                {
+                    const uint packed = qnk_byte(bo + 2u + (lane & 15u));
+                    const uint code = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
+                    w = qnk_f16(bo) * float(iq4_nl_values[code]);
+                }
+                else if (type == 11u)
+                {
+                    const uint packed = qnk_byte(bo + 8u + (lane & 15u));
+                    const uint low = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
+                    const uint high = (qnk_byte(bo + 4u + (lane >> 3u)) >> (lane & 7u)) & 1u;
+                    w = qnk_f16(bo) * float(low | (high << 4u)) + qnk_f16(bo + 2u);
+                }
+                else if (type == 12u || type == 13u)
+                {
+                    const uint qoff = type == 12u ? 2u : 4u;
+                    const uint packed = qnk_byte(bo + qoff + (lane & 15u));
+                    const uint code = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
+                    const float sc = qnk_f16(bo);
+                    w = type == 12u ? sc * float(int(code) - 8) : sc * float(code) + qnk_f16(bo + 2u);
+                }
+                else
+                {
+                    const uint packed = qnk_byte(bo + 6u + (lane & 15u));
+                    const uint low = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
+                    const uint high = (qnk_byte(bo + 2u + (lane >> 3u)) >> (lane & 7u)) & 1u;
+                    w = qnk_f16(bo) * float(int(low | (high << 4u)) - 16);
+                }
+                accum_shared(w, sub * 32u + lane, route_count, sums0, sums1);
+            }
+        }
+        return;
+    }
+    if (type == 16u)
+    {
+        const uint first_block = k0 >> 6u;
+        for (uint sub = 0u; sub < 4u; ++sub)
+        {
+            const uint blk = first_block + sub;
+            if (blk < p.block_count)
+            {
+                const uint bo = row_byte_base + blk * block_bytes;
+                for (uint part = 0u; part < 2u; ++part)
+                {
+                    const uint within = part * 32u + lane;
+                    const uint subblock = within >> 4u;
+                    const uint sublane = within & 15u;
+                    const uint packed = qnk_byte(bo + 4u + subblock * 8u + (sublane & 7u));
+                    const uint code = (packed >> (sublane < 8u ? 0u : 4u)) & 15u;
+                    const float sc = qnk_ue4m3_to_fp32(qnk_byte(bo + subblock));
+                    accum_shared(sc * float(fp4_values_doubled[code]), sub * 64u + within, route_count, sums0, sums1);
+                }
+            }
+        }
+        return;
+    }
+
+    const uint blk = k0 >> 8u;
+    if (blk >= p.block_count)
+        return;
+    const uint base = row_byte_base + blk * block_bytes;
+    const uint local_base = lane * 8u;
+
+    if (type == 0u)
+    {
+        const uint q_lane_off = (lane >> 4u) * 32u + ((lane & 2u) != 0u ? 16u : 0u) + (lane & 1u) * 8u;
+        const uint chunk_shift = ((lane >> 2u) & 3u) * 2u;
+        const uint scale_min = qnk_byte(base + (lane >> 1u));
+        const float scale = qnk_f16(base + 80u) * float(scale_min & 15u);
+        const float min_val = qnk_f16(base + 82u) * float(scale_min >> 4u);
+        const uint q_base = base + 16u + q_lane_off;
+        const uint qw0 = qnk_u32(q_base);
+        const uint qw1 = qnk_u32(q_base + 4u);
+        for (uint offset = 0u; offset < 8u; ++offset)
+        {
+            const uint qbyte = ((offset < 4u ? qw0 : qw1) >> ((offset & 3u) * 8u)) & 255u;
+            const float w = scale * float((qbyte >> chunk_shift) & 3u) - min_val;
+            accum_shared(w, local_base + offset, route_count, sums0, sums1);
+        }
+    }
+    else if (type == 1u)
+    {
+        const float scale = qnk_f16(base + 108u);
+        const int subscale = qnk_q3_scale(base, lane >> 1u) - 32;
+        const uint low_base = base + 32u + (lane >> 4u) * 32u + (lane & 3u) * 8u;
+        const uint high_base = base + (lane & 3u) * 8u;
+        const uint lw0 = qnk_u32(low_base);
+        const uint lw1 = qnk_u32(low_base + 4u);
+        const uint hw0 = qnk_u32(high_base);
+        const uint hw1 = qnk_u32(high_base + 4u);
+        for (uint offset = 0u; offset < 8u; ++offset)
+        {
+            const uint shift = (offset & 3u) * 8u;
+            const uint code = ((offset < 4u ? lw0 : lw1) >> (shift + ((lane & 15u) >> 2u) * 2u)) & 3u;
+            const uint high_bit = ((offset < 4u ? hw0 : hw1) >> (shift + (lane >> 2u))) & 1u;
+            const int value = int(code) - (high_bit != 0u ? 0 : 4);
+            accum_shared(scale * float(subscale * value), local_base + offset, route_count, sums0, sums1);
+        }
+    }
+    else if (type == 2u || type == 3u)
+    {
+        const uint group_id = lane >> 3u;
+        const uint part_id = (lane >> 2u) & 1u;
+        const uint sublane_base = (lane & 3u) * 8u;
+        const uint scale_index = lane >> 2u;
+        const uint nibble_shift = part_id * 4u;
+        const uint high_bit_shift = scale_index;
+        const uint q_lane_off = (type == 2u ? 16u : 48u) + group_id * 32u + sublane_base;
+        uint sc = 0u;
+        uint mn = 0u;
+        qnk_scale_min_k4(base, int(scale_index), sc, mn);
+        const float scale = qnk_f16(base) * float(sc);
+        const float min_val = qnk_f16(base + 2u) * float(mn);
+        const uint qw0 = qnk_u32(base + q_lane_off);
+        const uint qw1 = qnk_u32(base + q_lane_off + 4u);
+        uint hw0 = 0u;
+        uint hw1 = 0u;
+        if (type == 3u)
+        {
+            const uint h_base = base + 16u + sublane_base;
+            hw0 = qnk_u32(h_base);
+            hw1 = qnk_u32(h_base + 4u);
+        }
+        for (uint offset = 0u; offset < 8u; ++offset)
+        {
+            const uint shift = (offset & 3u) * 8u;
+            const uint qbyte = ((offset < 4u ? qw0 : qw1) >> shift) & 255u;
+            uint value = (qbyte >> nibble_shift) & 15u;
+            if (type == 3u)
+            {
+                const uint hbyte = ((offset < 4u ? hw0 : hw1) >> shift) & 255u;
+                value += ((hbyte >> high_bit_shift) & 1u) << 4u;
+            }
+            accum_shared(scale * float(value) - min_val, local_base + offset, route_count, sums0, sums1);
+        }
+    }
+    else if (type == 4u)
+    {
+        const uint super_id = lane >> 4u;
+        const uint group_id = (lane >> 2u) & 3u;
+        const uint sublane_base = (lane & 3u) * 8u;
+        const uint low_off = super_id * 64u + ((group_id & 1u) != 0u ? 32u : 0u) + sublane_base;
+        const uint high_off = 128u + super_id * 32u + sublane_base;
+        const uint low_shift = group_id >= 2u ? 4u : 0u;
+        const uint high_shift = group_id * 2u;
+        const uint scale_off = 192u + (lane >> 1u);
+        const float scale = qnk_f16(base + 208u) * float(qnk_signed_byte(qnk_byte(base + scale_off)));
+        const uint lw0 = qnk_u32(base + low_off);
+        const uint lw1 = qnk_u32(base + low_off + 4u);
+        const uint hw0 = qnk_u32(base + high_off);
+        const uint hw1 = qnk_u32(base + high_off + 4u);
+        for (uint offset = 0u; offset < 8u; ++offset)
+        {
+            const uint shift = (offset & 3u) * 8u;
+            const uint low_b = ((offset < 4u ? lw0 : lw1) >> shift) & 255u;
+            const uint high_b = ((offset < 4u ? hw0 : hw1) >> shift) & 255u;
+            const uint val = ((low_b >> low_shift) & 15u) | (((high_b >> high_shift) & 3u) << 4u);
+            accum_shared(scale * float(int(val) - 32), local_base + offset, route_count, sums0, sums1);
+        }
+    }
+    else if (type == 5u)
+    {
+        const float scale = uintBitsToFloat(qnk_u32(base));
+        const uint qw0 = qnk_u32(base + 4u + local_base);
+        const uint qw1 = qnk_u32(base + 8u + local_base);
+        for (uint offset = 0u; offset < 8u; ++offset)
+        {
+            const uint qbyte = ((offset < 4u ? qw0 : qw1) >> ((offset & 3u) * 8u)) & 255u;
+            accum_shared(scale * float(qnk_signed_byte(qbyte)), local_base + offset, route_count, sums0, sums1);
+        }
+    }
+    else if (type == 15u)
+    {
+        const uint subblock = lane >> 2u;
+        const uint nibble_shift = ((lane >> 1u) & 1u) * 4u;
+        const uint q_off = 8u + subblock * 16u + (lane & 1u) * 8u;
+        const uint scale_low = (qnk_byte(base + 4u + (subblock >> 1u)) >> ((subblock & 1u) * 4u)) & 15u;
+        const uint scale_high = (qnk_u16(base + 2u) >> (subblock * 2u)) & 3u;
+        const float scale = qnk_f16(base) * float(int(scale_low | (scale_high << 4u)) - 32);
+        const uint qw0 = qnk_u32(base + q_off);
+        const uint qw1 = qnk_u32(base + q_off + 4u);
+        for (uint offset = 0u; offset < 8u; ++offset)
+        {
+            const uint qbyte = ((offset < 4u ? qw0 : qw1) >> ((offset & 3u) * 8u)) & 255u;
+            const uint code = (qbyte >> nibble_shift) & 15u;
+            accum_shared(scale * float(iq4_nl_values[code]), local_base + offset, route_count, sums0, sums1);
+        }
+    }
+    else if (type >= 18u && type <= 22u)
+    {
+        vec4 low;
+        vec4 high;
+        qnk_decode_iq8(base, type, lane, low, high);
+        accum_shared8(low, high, local_base, route_count, sums0, sums1);
+    }
+}
+
+float read_input_element(uint token, uint column)
+{
+    const uint idx = token * p.input_columns + column;
+    if (INPUT_DTYPE == 0u)
+        return uintBitsToFloat(input_words[idx]);
+    const uint packed = input_words[idx >> 1u];
+    const uint bits = (packed >> ((idx & 1u) * 16u)) & 0xffffu;
+    if (INPUT_DTYPE == 1u)
+        return unpackHalf2x16(bits).x;
+    return uintBitsToFloat(bits << 16u);
+}
+
+float gelu_tanh(float x)
+{
+    return 0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+}
+
+float eval_activation(float gate, float up)
+{
+    if (ACTIVATION == 4u)
+    {
+        const float v = max(gate, 0.0);
+        return v * v;
+    }
+    if (HAS_LIMIT != 0u)
+    {
+        gate = min(gate, p.activation_limit);
+        up = clamp(up, -p.activation_limit, p.activation_limit);
+    }
+    if (ACTIVATION == 0u)
+        return (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0);
+    if (ACTIVATION == 3u)
+        return gelu_tanh(gate) * up;
+    return (gate / (1.0 + exp(-gate))) * up;
+}
+
+void reduce32(uint lane, uint route_count, vec4 sums0, vec4 sums1, out vec4 out0, out vec4 out1)
+{
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    if (gl_SubgroupSize == 32u)
+    {
+        out0 = subgroupAdd(sums0);
+        out1 = route_count > 4u ? subgroupAdd(sums1) : vec4(0.0);
+        return;
+    }
+#endif
+    const uint local_id = gl_LocalInvocationID.x;
+    partial0[local_id] = sums0;
+    if (route_count > 4u)
+        partial1[local_id] = sums1;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u)
+    {
+        if (lane < stride)
+        {
+            partial0[local_id] += partial0[local_id + stride];
+            if (route_count > 4u)
+                partial1[local_id] += partial1[local_id + stride];
+        }
+        barrier();
+    }
+    out0 = partial0[local_id];
+    out1 = route_count > 4u ? partial1[local_id] : vec4(0.0);
+}
+
+void main()
+{
+    const uint tile_id = gl_WorkGroupID.y;
+    if (tile_id >= p.tile_count)
+        return;
+
+    const uint local_id = gl_LocalInvocationID.x;
+    const uint lane = local_id & 31u;
+    const uint col = (gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x) * 4u + (local_id >> 5u);
+    const uvec4 tile = tiles[tile_id];
+    const uint route_offset = tile.x;
+    const uint route_count = tile.y;
+
+    if (local_id < route_count)
+    {
+        if (PASS_MODE == 0u)
+            s_tokens[local_id] = routes[route_offset + local_id].x;
+        else
+            s_weights[local_id] = uintBitsToFloat(routes[route_offset + local_id].y);
+    }
+    for (uint r = route_count; r < 8u; ++r)
+    {
+        s_act[r][local_id] = 0.0;
+        s_act[r][local_id + 128u] = 0.0;
+    }
+    barrier();
+
+    const bool valid = col < p.output_columns;
+    uint row_byte_a = 0u;
+    uint row_byte_b = 0u;
+    if (valid)
+    {
+        const uint stride_a = (WEIGHT_TYPE_A == 7u || WEIGHT_TYPE_A == 8u) ? p.block_bytes_a : p.block_count * p.block_bytes_a;
+        if (PASS_MODE == 1u)
+        {
+            row_byte_a = (tile.z << 2u) + col * stride_a;
+        }
+        else if (LAYOUT_MODE == 0u)
+        {
+            const uint stride_b = (WEIGHT_TYPE_B == 7u || WEIGHT_TYPE_B == 8u) ? p.block_bytes_b : p.block_count * p.block_bytes_b;
+            row_byte_a = (tile.z << 2u) + col * stride_a;
+            row_byte_b = (tile.w << 2u) + col * stride_b;
+        }
+        else if (LAYOUT_MODE == 1u)
+        {
+            row_byte_a = (tile.z << 2u) + col * stride_a;
+            row_byte_b = (tile.z << 2u) + (p.output_columns + col) * stride_a;
+        }
+        else if (LAYOUT_MODE == 2u)
+        {
+            row_byte_a = (tile.z << 2u) + (col * 2u) * stride_a;
+            row_byte_b = (tile.z << 2u) + (col * 2u + 1u) * stride_a;
+        }
+        else
+        {
+            row_byte_a = (tile.z << 2u) + col * stride_a;
+        }
+    }
+
+    vec4 g0 = vec4(0.0);
+    vec4 g1 = vec4(0.0);
+    vec4 u0 = vec4(0.0);
+    vec4 u1 = vec4(0.0);
+
+    for (uint k0 = 0u; k0 < p.input_columns; k0 += 256u)
+    {
+        const uint c0 = local_id;
+        const uint c1 = local_id + 128u;
+        for (uint r = 0u; r < route_count; ++r)
+        {
+            if (PASS_MODE == 0u)
+            {
+                const uint tok = s_tokens[r];
+                s_act[r][c0] = (k0 + c0 < p.input_columns) ? read_input_element(tok, k0 + c0) : 0.0;
+                s_act[r][c1] = (k0 + c1 < p.input_columns) ? read_input_element(tok, k0 + c1) : 0.0;
+            }
+            else
+            {
+                const uint row_base = (route_offset + r) * p.input_columns;
+                s_act[r][c0] = (k0 + c0 < p.input_columns) ? uintBitsToFloat(input_words[row_base + k0 + c0]) : 0.0;
+                s_act[r][c1] = (k0 + c1 < p.input_columns) ? uintBitsToFloat(input_words[row_base + k0 + c1]) : 0.0;
+            }
+        }
+        barrier();
+
+        if (valid)
+        {
+            dot_k256_chunk(row_byte_a, WEIGHT_TYPE_A, k0, lane, p.block_bytes_a, route_count, g0, g1);
+            if (PASS_MODE == 0u && LAYOUT_MODE != 3u)
+                dot_k256_chunk(row_byte_b, WEIGHT_TYPE_B, k0, lane, LAYOUT_MODE == 0u ? p.block_bytes_b : p.block_bytes_a,
+                               route_count, u0, u1);
+        }
+        barrier();
+    }
+
+    vec4 rg0, rg1, ru0, ru1;
+    reduce32(lane, route_count, g0, g1, rg0, rg1);
+    if (PASS_MODE == 0u && LAYOUT_MODE != 3u)
+        reduce32(lane, route_count, u0, u1, ru0, ru1);
+    else
+    {
+        ru0 = vec4(0.0);
+        ru1 = vec4(0.0);
+    }
+
+    if (valid && lane == 0u)
+    {
+        for (uint r = 0u; r < route_count; ++r)
+        {
+            const float gate_v = r < 4u ? rg0[r] : rg1[r - 4u];
+            if (PASS_MODE == 0u)
+            {
+                const float up_v = r < 4u ? ru0[r] : ru1[r - 4u];
+                output_data[(route_offset + r) * p.output_columns + col] = eval_activation(gate_v, up_v);
+            }
+            else
+            {
+                output_data[(route_offset + r) * p.output_columns + col] = gate_v * s_weights[r];
+            }
+        }
+    }
+}

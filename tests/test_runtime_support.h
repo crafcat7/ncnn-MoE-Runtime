@@ -233,7 +233,7 @@ static float bfloat16_storage_tolerance(float value) noexcept
                       std::max(std::ilogb(std::abs(value)) - 7, -133));
 }
 
-inline uint64_t g_test_optimization_flags = OptimizationDefaultFlags;
+inline uint64_t g_test_optimization_flags = OptimizationDefaultFlags & ~OptimizationCpuInt8Activation;
 
 static bool has_usable_vulkan_device(const RuntimeInfo& info, uint32_t capability_flag) noexcept
 {

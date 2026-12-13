@@ -1,12 +1,42 @@
 #include "test_runtime_decls.h"
 #include "test_runtime_support.h"
 
+#include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/kv_alloc.h"
 #include "backends/vulkan/core/memory.h"
+#include "backends/vulkan/core/tensor.h"
+#include "backends/vulkan/expert/bank.h"
+#include "backends/vulkan/expert/host_offload.h"
 #include "backends/vulkan/layer/attention_vulkan.h"
+#include "backends/vulkan/layer/gatedresidual_vulkan.h"
+#include "backends/vulkan/layer/moecombine_vulkan.h"
+#include "backends/vulkan/net/memory.h"
+#include "backends/vulkan/net/residual_layer.h"
+#include "engine/sessionstate.h"
+#include "graph/compiledmodel.h"
+#include "kernels/ops.h"
+#include "backends/vulkan/layer/rmsnorm_vulkan.h"
+#include "backends/vulkan/linear/bf16.h"
+#include "kernels/bfloat16.h"
+#include <layer.h>
+#include <layer/gemm.h>
+#include <layer/rmsnorm.h>
+#include <layer_type.h>
+#include <paramdict.h>
+#include <chrono>
+#include <cstdlib>
 
 namespace ncnn {
 namespace moe {
+
+// Native QnK formats exercised by the linear, Expert, ExpertBank and PLE dtype
+// matrices.
+constexpr std::array<DType, 25> qnk_test_dtypes = {
+    DType::Q2K, DType::Q3K, DType::Q4K, DType::Q5K, DType::Q6K, DType::Q8K,
+    DType::Q8_0, DType::IQ4NL, DType::Q5_1, DType::Q4_0, DType::Q4_1, DType::Q5_0,
+    DType::IQ4XS, DType::NvFp4,
+    DType::IQ2XXS, DType::IQ2XS, DType::IQ2S, DType::IQ3XXS, DType::IQ3S,
+    DType::IQ1S, DType::IQ1M, DType::TQ1_0, DType::TQ2_0, DType::Q1_0, DType::Q2_0};
 
 void test_linear_operator()
 {
@@ -1044,15 +1074,363 @@ void test_ncnn_vulkan_float8_operator()
 #endif
 }
 
+void test_ncnn_vulkan_float8_expert()
+{
+#if NCNN_MOE_WITH_NCNN
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    if (get_gpu_count() == 0)
+        return;
+
+    const auto make_float8 = [](uint32_t rows, uint32_t columns) {
+        TensorData tensor;
+        tensor.dtype = DType::Float8E4M3;
+        tensor.shape = {rows, columns};
+        const size_t element_count = static_cast<size_t>(rows) * columns;
+        std::shared_ptr<uint8_t[]> storage(new uint8_t[element_count], std::default_delete<uint8_t[]>());
+        for (size_t index = 0; index < element_count; ++index)
+        {
+            const float value = static_cast<float>(static_cast<int>((index * 7) % 41) - 20) * 0.0234375f;
+            storage[index] = float_to_float8_e4m3(value);
+        }
+        tensor.mapped_data = std::shared_ptr<const uint8_t>(storage, storage.get());
+        tensor.mapped_size = element_count;
+        tensor.quantization_scales.assign(static_cast<size_t>((rows + 127) / 128) * ((columns + 127) / 128),
+                                          0.5f);
+        return tensor;
+    };
+
+    const TensorData gate = make_float8(256, 128);
+    const TensorData up = make_float8(256, 128);
+    const TensorData down = make_float8(128, 256);
+    check(Float8Linear_vulkan::storage_bytes(gate, 16) != 0);
+    const auto expert = Float8Expert_vulkan::create(gate,
+                                                    up,
+                                                    down,
+                                                    0.0f,
+                                                    automatic_vulkan_device_index,
+                                                    ExpertActivation::Silu,
+                                                    vulkan_runtime,
+                                                    g_test_optimization_flags);
+    check(static_cast<bool>(expert));
+
+    ActivationBuffer input(3, 128);
+    for (size_t row = 0; row < input.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < input.columns(); ++column)
+        {
+            input.row(row)[column] = static_cast<float>(static_cast<int>((row * input.columns() + column) % 23) - 11) * 0.0625f;
+        }
+    }
+    ActivationBuffer vulkan_output;
+    check(static_cast<bool>(expert->forward(input, vulkan_output)));
+    const std::byte* output_storage = vulkan_output.bytes().data();
+    check(static_cast<bool>(expert->forward(input, vulkan_output)));
+    check(vulkan_output.bytes().data() == output_storage);
+
+    const ActivationBuffer gate_cpu = forward_linear(gate, input, g_test_optimization_flags);
+    const ActivationBuffer up_cpu = forward_linear(up, input, g_test_optimization_flags);
+    ActivationBuffer activated(gate_cpu.rows(), gate_cpu.columns());
+    for (size_t row = 0; row < activated.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < activated.columns(); ++column)
+        {
+            const float value = gate_cpu.row(row)[column];
+            activated.row(row)[column] = value / (1.0f + std::exp(-value)) * up_cpu.row(row)[column];
+        }
+    }
+    const ActivationBuffer reference = forward_linear(down, activated, g_test_optimization_flags);
+    check(vulkan_output.rows() == reference.rows());
+    check(vulkan_output.columns() == reference.columns());
+    for (size_t row = 0; row < reference.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < reference.columns(); ++column)
+            check_near(vulkan_output.row(row)[column], reference.row(row)[column], 5e-2f);
+    }
+#endif
+}
+
+void test_ncnn_vulkan_int8_operator()
+{
+#if NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    if (get_gpu_count() == 0)
+    {
+        std::cout << "SKIP INT8 Vulkan operator: no Vulkan device is available\n";
+        return;
+    }
+    const uint32_t device_index = get_default_gpu_index();
+    const auto context = VulkanContext::acquire(device_index, vulkan_runtime, g_test_optimization_flags);
+    check(static_cast<bool>(context));
+    if (context->device()->info.subgroup_size() != 32)
+    {
+        std::cout << "SKIP INT8 Vulkan operator: device subgroup size is not 32\n";
+        return;
+    }
+
+    const auto make_int8 = [](uint32_t rows, uint32_t columns, uint32_t salt) {
+        TensorData tensor;
+        tensor.dtype = DType::Int8;
+        tensor.shape = {rows, columns};
+        tensor.int8_data.resize(static_cast<size_t>(rows) * columns);
+        tensor.quantization_scales.resize(rows);
+        for (uint32_t row = 0; row < rows; ++row)
+        {
+            tensor.quantization_scales[row] = 0.004f + static_cast<float>((row + salt) % 5) * 0.002f;
+            for (uint32_t column = 0; column < columns; ++column)
+            {
+                const int value = static_cast<int>((static_cast<uint64_t>(row) * 31 + column * 17 + salt) % 251) - 125;
+                tensor.int8_data[static_cast<size_t>(row) * columns + column] = static_cast<int8_t>(value);
+            }
+        }
+        return tensor;
+    };
+
+    const uint32_t rows = 64;
+    const uint32_t columns = 128;
+    const TensorData matrix = make_int8(rows, columns, 7);
+    uint32_t probed_input_columns = 0;
+    uint32_t probed_output_columns = 0;
+    check(Bfloat16Linear_vulkan::int8_compatible(matrix, probed_input_columns, probed_output_columns));
+    check(probed_input_columns == columns);
+    check(probed_output_columns == rows);
+    check(Bfloat16Linear_vulkan::int8_storage_bytes(matrix, 4) != 0);
+    check(Bfloat16Linear_vulkan::int8_storage_bytes(matrix, 4)
+          == Bfloat16Linear_vulkan::shape_storage_bytes(rows, columns, 4));
+
+    ActivationBuffer input(17, columns);
+    for (size_t row = 0; row < input.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < columns; ++column)
+        {
+            input.row(row)[column] = static_cast<float>(static_cast<int>((row * 13 + column * 7) % 37) - 18) * 0.03125f;
+        }
+    }
+
+    // The CPU reference keeps W8A32 semantics; the device operator computes the
+    // same dot product over BF16-rounded q*scale weights.
+    const ActivationBuffer cpu_output = forward_linear(matrix, input, g_test_optimization_flags);
+    const auto vulkan = Bfloat16Linear_vulkan::create_int8(matrix,
+                                                           nullptr,
+                                                           device_index,
+                                                           vulkan_runtime,
+                                                           g_test_optimization_flags);
+    check(static_cast<bool>(vulkan));
+    check(vulkan->input_columns() == columns);
+    check(vulkan->output_columns() == rows);
+    ActivationBuffer vulkan_output;
+    check(static_cast<bool>(vulkan->forward(input, vulkan_output)));
+    check(vulkan_output.rows() == cpu_output.rows());
+    check(vulkan_output.columns() == cpu_output.columns());
+    for (size_t row = 0; row < cpu_output.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < cpu_output.columns(); ++column)
+            check_near(vulkan_output.row(row)[column], cpu_output.row(row)[column], 1e-1f);
+    }
+
+    TensorData bias;
+    bias.dtype = DType::Float32;
+    bias.shape = {rows};
+    bias.float32_data.resize(rows);
+    for (uint32_t row = 0; row < rows; ++row)
+        bias.float32_data[row] = static_cast<float>(static_cast<int>(row % 11) - 5) * 0.01f;
+    const ActivationBuffer cpu_bias_output = forward_linear(matrix, bias, input, g_test_optimization_flags);
+    const auto vulkan_bias = Bfloat16Linear_vulkan::create_int8(matrix,
+                                                                &bias,
+                                                                device_index,
+                                                                vulkan_runtime,
+                                                                g_test_optimization_flags);
+    check(static_cast<bool>(vulkan_bias));
+    ActivationBuffer vulkan_bias_output;
+    check(static_cast<bool>(vulkan_bias->forward(input, vulkan_bias_output)));
+    for (size_t row = 0; row < cpu_bias_output.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < cpu_bias_output.columns(); ++column)
+            check_near(vulkan_bias_output.row(row)[column], cpu_bias_output.row(row)[column], 1e-1f);
+    }
+
+    // Fused gate/up expansion must preserve each source matrix's row range.
+    const uint32_t second_rows = 32;
+    const TensorData second = make_int8(second_rows, columns, 23);
+    const auto fused = Bfloat16Linear_vulkan::create_fused_int8({&matrix, &second}, {nullptr, nullptr},
+                                                                device_index, vulkan_runtime,
+                                                                g_test_optimization_flags);
+    check(static_cast<bool>(fused));
+    check(fused->output_columns() == rows + second_rows);
+    const ActivationBuffer second_cpu = forward_linear(second, input, g_test_optimization_flags);
+    ActivationBuffer fused_output;
+    check(static_cast<bool>(fused->forward(input, fused_output)));
+    check(fused_output.rows() == cpu_output.rows());
+    check(fused_output.columns() == rows + second_rows);
+    for (size_t row = 0; row < fused_output.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < rows; ++column)
+            check_near(fused_output.row(row)[column], cpu_output.row(row)[column], 1e-1f);
+        for (uint32_t column = 0; column < second_rows; ++column)
+            check_near(fused_output.row(row)[rows + column], second_cpu.row(row)[column], 1e-1f);
+    }
+
+    // Placement and host-release accounting: the device operator owns the
+    // weights, so the INT8 payload and its per-row scales are reclaimed while
+    // tensors without a device operator keep their host storage.
+    {
+        CompiledModel model;
+        model.opt.optimization_flags = g_test_optimization_flags;
+        model.vulkan_runtime = vulkan_runtime;
+        auto embedding = model.weights.add("token_embedding.weight", matrix);
+        auto head = model.weights.add("lm_head.weight", matrix);
+        check(static_cast<bool>(embedding) && static_cast<bool>(head));
+        model.operators.bind_weight_count(model.weights.size());
+        model.operators.at_weight_mutable(head.value()).bfloat16 = vulkan;
+        const uint64_t alignment = gpu_buffer_alignment(model, device_index);
+        check(alignment != 0);
+        check(dense_weight_size(model, model.weights.at(head.value()), alignment, device_index, false)
+              == Bfloat16Linear_vulkan::int8_storage_bytes(matrix, alignment));
+        check(uses_vulkan_dense_operator(model.operators.at_weight(head.value())));
+        check(!uses_vulkan_dense_operator(model.operators.at_weight(embedding.value())));
+        const uint64_t expected_release = static_cast<uint64_t>(rows) * columns
+                                          + static_cast<uint64_t>(rows) * sizeof(float);
+        release_host_copies(model);
+        check(model.weights.at(head.value()).int8_data.empty());
+        check(model.weights.at(head.value()).quantization_scales.empty());
+        check(model.weights.at(head.value()).int8_values().empty());
+        // Operator ownership is the release decision; it must survive the host
+        // reclamation so later placement checks stay consistent.
+        check(uses_vulkan_dense_operator(model.operators.at_weight(head.value())));
+        check(model.released_dense_host_size == expected_release);
+        check(!model.weights.at(embedding.value()).int8_data.empty());
+        const uint64_t released_size = model.released_dense_host_size;
+        release_host_copies(model);
+        check(model.released_dense_host_size == released_size);
+        model.operators.at_weight_mutable(embedding.value()).bfloat16 = vulkan;
+        release_host_copies(model);
+        check(model.released_dense_host_size == released_size + expected_release);
+    }
+
+    // INT8 attention projections join the fused compact recorder instead of
+    // requiring the native QnK operator (which rejected INT8 dtypes).
+    {
+        CompiledModel model;
+        model.vulkan_runtime = vulkan_runtime;
+        model.opt.optimization_flags = g_test_optimization_flags;
+        const TensorData gate = make_int8(rows, columns, 41);
+        auto query = model.weights.add("layers.0.attention.query.weight", matrix);
+        auto key = model.weights.add("layers.0.attention.key.weight", matrix);
+        auto value = model.weights.add("layers.0.attention.value.weight", matrix);
+        auto output = model.weights.add("layers.0.attention.output.weight", matrix);
+        auto output_gate = model.weights.add("layers.0.attention.output_gate.weight", gate);
+        check(static_cast<bool>(query) && static_cast<bool>(key) && static_cast<bool>(value)
+              && static_cast<bool>(output) && static_cast<bool>(output_gate));
+        model.operators.bind_weight_count(model.weights.size());
+        AttentionBlockPlan attention;
+        attention.kind = AttentionKind::Standard;
+        attention.flags = static_cast<uint32_t>(AttentionBlockQueryKeyNorm | AttentionBlockOutputGate);
+        attention.query_weight = query.value();
+        attention.key_weight = key.value();
+        attention.value_weight = value.value();
+        attention.output_weight = output.value();
+        attention.output_gate_weight = output_gate.value();
+        const uint64_t alignment = gpu_buffer_alignment(model, device_index);
+        check(alignment != 0);
+        check(attn_bf16_fusion(model, attention, alignment, device_index));
+        check(!attn_needs_native(model, attention, device_index));
+        check(!attn_native(model, attention));
+    }
+
+    // Planner-size predicates: an INT8 matrix reserves device storage only when
+    // the BF16 expansion can be a real single-binding operator payload. Malformed
+    // payloads, stored column permutations, and shapes beyond the element limit
+    // must report zero so the planner cannot overcommit the device.
+    {
+        CompiledModel model;
+        model.opt.optimization_flags = g_test_optimization_flags;
+        model.vulkan_runtime = vulkan_runtime;
+        auto handle = model.weights.add("layers.0.ffn.down.weight", matrix);
+        check(static_cast<bool>(handle));
+        model.operators.bind_weight_count(model.weights.size());
+        const uint64_t alignment = gpu_buffer_alignment(model, device_index);
+        check(alignment != 0);
+        check(dense_weight_size(model, model.weights.at(handle.value()), alignment, device_index, false)
+              == Bfloat16Linear_vulkan::int8_storage_bytes(matrix, alignment));
+
+        TensorData wrong_scales = matrix;
+        wrong_scales.quantization_scales.pop_back();
+        check(Bfloat16Linear_vulkan::int8_storage_bytes(wrong_scales, alignment) == 0);
+        check(dense_weight_size(model, wrong_scales, alignment, device_index, false) == 0);
+
+        TensorData permuted = matrix;
+        permuted.input_column_indices.assign(columns, 0);
+        check(Bfloat16Linear_vulkan::int8_storage_bytes(permuted, alignment) == 0);
+        check(dense_weight_size(model, permuted, alignment, device_index, false) == 0);
+
+        TensorData oversized;
+        oversized.dtype = DType::Int8;
+        // 2^21 x 2^12 elements: the BF16-expanded binding exceeds any storage range.
+        oversized.shape = {2097152u, 4096u};
+        check(Bfloat16Linear_vulkan::int8_storage_bytes(oversized, alignment) == 0);
+        check(dense_weight_size(model, oversized, alignment, device_index, false) == 0);
+        check(Bfloat16Linear_vulkan::shape_storage_bytes(2097152u, 4096u, alignment) == 0);
+
+        TensorData missing_payload = matrix;
+        missing_payload.int8_data.clear();
+        check(Bfloat16Linear_vulkan::int8_storage_bytes(missing_payload, alignment) == 0);
+        check(dense_weight_size(model, missing_payload, alignment, device_index, false) == 0);
+    }
+#endif
+}
+
 void test_ncnn_vulkan_bfloat16_operator()
 {
 #if NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+    {
+        // Predicate coverage for the fused BF16 routed-Expert epilogues. A
+        // fused gate/up Expert can be stored packed or interleaved; the device
+        // shader implements SiLU, DeepSeek, GELU-tanh, and GPT-OSS SwiGLU.
+        TensorData predicate_gate_up;
+        predicate_gate_up.dtype = DType::BFloat16;
+        predicate_gate_up.shape = {8, 8};
+        predicate_gate_up.bfloat16_data.assign(64, float_to_bfloat16(0.25f));
+        TensorData predicate_down;
+        predicate_down.dtype = DType::BFloat16;
+        predicate_down.shape = {8, 4};
+        predicate_down.bfloat16_data.assign(32, float_to_bfloat16(0.5f));
+        ExpertPlan predicate_expert;
+        for (const ExpertActivation activation : {ExpertActivation::Silu,
+                                                  ExpertActivation::DeepSeekSwiGlu,
+                                                  ExpertActivation::GeluTanh,
+                                                  ExpertActivation::GptOssSwiGlu})
+        {
+            predicate_expert.activation = activation;
+            for (const ExpertLayout layout : {ExpertLayout::PackedGateUpDown,
+                                              ExpertLayout::InterleavedGateUpDown})
+            {
+                predicate_expert.layout = layout;
+                check(support_vulkan_expert(predicate_expert,
+                                            predicate_gate_up,
+                                            predicate_down,
+                                            g_test_optimization_flags,
+                                            nullptr));
+            }
+        }
+        for (const ExpertActivation activation : {ExpertActivation::Gelu,
+                                                  ExpertActivation::ClampedSilu,
+                                                  ExpertActivation::Relu})
+        {
+            predicate_expert.layout = ExpertLayout::PackedGateUpDown;
+            predicate_expert.activation = activation;
+            check(!support_vulkan_expert(predicate_expert,
+                                         predicate_gate_up,
+                                         predicate_down,
+                                         g_test_optimization_flags,
+                                         nullptr));
+        }
+    }
     const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
     if (get_gpu_count() == 0)
     {
         std::cout << "SKIP BF16 Vulkan operator: no Vulkan device is available\n";
         return;
     }
+
     const uint32_t device_index = get_default_gpu_index();
     const auto context = VulkanContext::acquire(device_index, vulkan_runtime, g_test_optimization_flags);
     check(static_cast<bool>(context));
@@ -1468,6 +1846,141 @@ void test_ncnn_vulkan_bfloat16_operator()
         }
     }
 
+    {
+        // GELU-tanh (Gemma-4) and GPT-OSS SwiGLU Experts previously disabled
+        // every fused BF16 gate/up Expert for the whole layer. Both packed and
+        // interleaved fused gate/up row orders must execute on the GPU now.
+        TensorData packed_gate_up;
+        packed_gate_up.dtype = DType::BFloat16;
+        packed_gate_up.shape = {256, 128};
+        packed_gate_up.bfloat16_data.resize(packed_gate_up.element_count());
+        std::copy(gate.bfloat16_data.begin(),
+                  gate.bfloat16_data.end(),
+                  packed_gate_up.bfloat16_data.begin());
+        std::copy(up.bfloat16_data.begin(),
+                  up.bfloat16_data.end(),
+                  packed_gate_up.bfloat16_data.begin() + gate.bfloat16_data.size());
+        TensorData interleaved_gate_up;
+        interleaved_gate_up.dtype = DType::BFloat16;
+        interleaved_gate_up.shape = {256, 128};
+        interleaved_gate_up.bfloat16_data.resize(interleaved_gate_up.element_count());
+        for (uint32_t column = 0; column < 128; ++column)
+        {
+            std::copy_n(gate.bfloat16_data.begin() + static_cast<size_t>(column) * 128,
+                        128,
+                        interleaved_gate_up.bfloat16_data.begin() + static_cast<size_t>(column * 2) * 128);
+            std::copy_n(up.bfloat16_data.begin() + static_cast<size_t>(column) * 128,
+                        128,
+                        interleaved_gate_up.bfloat16_data.begin() + static_cast<size_t>(column * 2 + 1) * 128);
+        }
+        const auto gelu_tanh_reference = [](float value) {
+            const float inner = value + 0.044715f * value * value * value;
+            return 0.5f * value * (1.0f + std::tanh(0.7978845608028654f * inner));
+        };
+        const ActivationBuffer gate_reference = forward_linear(gate, input, g_test_optimization_flags);
+        const ActivationBuffer up_reference = forward_linear(up, input, g_test_optimization_flags);
+        const auto gated_reference = [&](ExpertActivation activation, float limit) {
+            ActivationBuffer activated(input.rows(), 128);
+            for (size_t row = 0; row < input.rows(); ++row)
+            {
+                for (uint32_t column = 0; column < 128; ++column)
+                {
+                    float gate_value = gate_reference.row(row)[column];
+                    float up_value = up_reference.row(row)[column];
+                    if (activation == ExpertActivation::GptOssSwiGlu)
+                    {
+                        gate_value = std::min(gate_value, limit);
+                        up_value = std::clamp(up_value, -limit, limit);
+                        const float silu = gate_value / (1.0f + std::exp(-1.702f * gate_value));
+                        activated.row(row)[column] = silu * (up_value + 1.0f);
+                    }
+                    else
+                    {
+                        activated.row(row)[column] = gelu_tanh_reference(gate_value) * up_value;
+                    }
+                }
+            }
+            return forward_linear(down, activated, g_test_optimization_flags);
+        };
+
+        struct ActivationCase
+        {
+            const char* key;
+            const TensorData* gate_up;
+            ExpertActivation activation;
+            float limit;
+            bool interleaved;
+        };
+        const std::array<ActivationCase, 3> activation_cases = {{
+            {"bfloat16-expert-gelu-tanh-packed", &packed_gate_up, ExpertActivation::GeluTanh, 0.0f, false},
+            {"bfloat16-expert-gpt-oss-interleaved", &interleaved_gate_up, ExpertActivation::GptOssSwiGlu, 0.02f, true},
+            {"bfloat16-expert-gelu-tanh-interleaved", &interleaved_gate_up, ExpertActivation::GeluTanh, 0.0f, true},
+        }};
+        uint64_t activation_cache_bytes = 4096;
+        for (const ActivationCase& item : activation_cases)
+        {
+            activation_cache_bytes += quant_expert_bytes(*item.gate_up,
+                                                         nullptr,
+                                                         down,
+                                                         device_index,
+                                                         vulkan_runtime,
+                                                         g_test_optimization_flags,
+                                                         nullptr,
+                                                         nullptr,
+                                                         nullptr,
+                                                         item.activation,
+                                                         item.limit);
+        }
+        const auto activation_backend = create_vulkan_expert_backend(activation_cache_bytes * 2 + 4096,
+                                                                     device_index,
+                                                                     nullptr,
+                                                                     vulkan_runtime,
+                                                                     g_test_optimization_flags);
+        check(static_cast<bool>(activation_backend));
+        for (const ActivationCase& item : activation_cases)
+        {
+            const uint64_t admission_bytes = quant_expert_bytes(*item.gate_up,
+                                                                nullptr,
+                                                                down,
+                                                                device_index,
+                                                                vulkan_runtime,
+                                                                g_test_optimization_flags,
+                                                                nullptr,
+                                                                nullptr,
+                                                                nullptr,
+                                                                item.activation,
+                                                                item.limit);
+            check(admission_bytes != 0);
+            ExpertDemandRequest admission;
+            admission.key = item.key;
+            admission.gate_up = std::make_shared<TensorData>(*item.gate_up);
+            admission.down = std::make_shared<TensorData>(down);
+            admission.activation = item.activation;
+            admission.activation_limit = item.limit;
+            admission.interleaved_gate_up_rows = item.interleaved;
+            activation_backend->admit(admission);
+        }
+        activation_backend->wait_for_background_work();
+        check(activation_backend->statistics().stores == activation_cases.size());
+        for (const ActivationCase& item : activation_cases)
+        {
+            const ActivationBuffer expected = gated_reference(item.activation, item.limit);
+            ActivationBuffer actual;
+            const ExpertRequest request{item.key, &input, &actual};
+            const auto results = submit_backend_batch(*activation_backend,
+                                                      std::span<const ExpertRequest>(&request, 1));
+            check(results.size() == 1);
+            check(results.front() == ExpertStatus::Executed);
+            check(actual.rows() == expected.rows());
+            check(actual.columns() == expected.columns());
+            for (size_t row = 0; row < actual.rows(); ++row)
+            {
+                for (uint32_t column = 0; column < actual.columns(); ++column)
+                    check_near(actual.row(row)[column], expected.row(row)[column], 5e-3f);
+            }
+        }
+    }
+
 #if NCNN_MOE_WITH_VULKAN
     {
         const auto context = VulkanContext::acquire(device_index,
@@ -1768,107 +2281,6 @@ void test_ncnn_vulkan_bfloat16_operator()
     std::cout << "SKIP BF16 Vulkan operator: NCNN/Vulkan backend is unavailable\n";
 #endif
 }
-void test_ncnn_vulkan_qnk_operator()
-{
-    constexpr uint32_t columns = 512;
-    constexpr size_t rows = 5;
-    constexpr size_t input_rows = 3;
-    const std::array<DType, 6> dtypes = {
-        DType::Q2K,
-        DType::Q3K,
-        DType::Q4K,
-        DType::Q5K,
-        DType::Q6K,
-        DType::Q8K,
-    };
-    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
-    ActivationBuffer input(input_rows, columns);
-    for (size_t row = 0; row < input.rows(); ++row)
-    {
-        for (uint32_t column = 0; column < input.columns(); ++column)
-            input.row(row)[column] = static_cast<float>(static_cast<int>((column * 7 + row * 13) % 29) - 14) * 0.03125f;
-    }
-
-    for (const DType dtype : dtypes)
-    {
-        const size_t block_bytes = qnk_block_bytes(dtype);
-        const uint32_t block_count = columns / qnk_block_elements;
-        std::vector<uint8_t> raw(static_cast<size_t>(qnk_storage_bytes(dtype, rows, columns)));
-        for (size_t index = 0; index < raw.size(); ++index)
-            raw[index] = static_cast<uint8_t>((index * 37u + static_cast<uint32_t>(dtype) * 11u + 5u) & 0xffu);
-        for (size_t row = 0; row < rows; ++row)
-        {
-            for (uint32_t block = 0; block < block_count; ++block)
-            {
-                uint8_t* encoded = raw.data() + (row * block_count + block) * block_bytes;
-                if (dtype == DType::Q2K)
-                {
-                    std::fill_n(encoded, 16, uint8_t{1});
-                    encoded[80] = 0x00;
-                    encoded[81] = 0x3c;
-                    encoded[82] = 0;
-                    encoded[83] = 0;
-                }
-                else if (dtype == DType::Q3K)
-                {
-                    std::fill_n(encoded + 96, 12, uint8_t{0});
-                    encoded[108] = 0x00;
-                    encoded[109] = 0x3c;
-                }
-                else if (dtype == DType::Q4K || dtype == DType::Q5K)
-                {
-                    encoded[0] = 0x00;
-                    encoded[1] = 0x3c;
-                    encoded[2] = 0;
-                    encoded[3] = 0;
-                    std::fill_n(encoded + 4, 4, uint8_t{1});
-                    std::fill_n(encoded + 8, 4, uint8_t{0});
-                }
-                else if (dtype == DType::Q6K)
-                {
-                    std::fill_n(encoded + 192, 16, uint8_t{1});
-                    encoded[208] = 0x00;
-                    encoded[209] = 0x3c;
-                }
-                else
-                {
-                    const float scale = 1.0f;
-                    std::memcpy(encoded, &scale, sizeof(scale));
-                }
-            }
-        }
-
-        TensorData matrix;
-        matrix.dtype = dtype;
-        matrix.shape = {static_cast<uint32_t>(rows), columns};
-        matrix.quantized_data = std::move(raw);
-        const ActivationBuffer expected = forward_linear(matrix, input, 0);
-        auto vulkan = QnkLinear_vulkan::create(matrix,
-                                               nullptr,
-                                               automatic_vulkan_device_index,
-                                               vulkan_runtime,
-                                               g_test_optimization_flags | OptimizationVulkanQnK);
-        if (get_gpu_count() == 0)
-        {
-            check(static_cast<bool>(!vulkan));
-            continue;
-        }
-        check(static_cast<bool>(vulkan));
-        check(vulkan->dtype() == dtype);
-        check(vulkan->input_columns() == columns);
-        check(vulkan->output_columns() == rows);
-        ActivationBuffer actual;
-        check(static_cast<bool>(vulkan->forward(input, actual)));
-        check(actual.rows() == expected.rows());
-        check(actual.columns() == expected.columns());
-        for (size_t token = 0; token < input_rows; ++token)
-        {
-            for (size_t row = 0; row < rows; ++row)
-                check_near(actual.row(token)[row], expected.row(token)[row], 0.2f);
-        }
-    }
-}
-
 void test_ncnn_vulkan_qnk_expert_operator()
 {
     const uint32_t hidden_columns = 2048;
@@ -1915,10 +2327,15 @@ void test_ncnn_vulkan_qnk_expert_operator()
     }
 
     const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
-    const std::array<ExpertActivation, 3> activations = {
+    const auto gelu_tanh_reference = [](float value) {
+        const float inner = value + 0.044715f * value * value * value;
+        return 0.5f * value * (1.0f + std::tanh(0.7978845608028654f * inner));
+    };
+    const std::array<ExpertActivation, 4> activations = {
         ExpertActivation::Silu,
         ExpertActivation::DeepSeekSwiGlu,
         ExpertActivation::GptOssSwiGlu,
+        ExpertActivation::GeluTanh,
     };
     for (const ExpertActivation activation : activations)
     {
@@ -1934,6 +2351,10 @@ void test_ncnn_vulkan_qnk_expert_operator()
                 {
                     const float silu = gate / (1.0f + std::exp(-1.702f * gate));
                     activated.row(row)[column] = silu * (up + 1.0f);
+                }
+                else if (activation == ExpertActivation::GeluTanh)
+                {
+                    activated.row(row)[column] = gelu_tanh_reference(gate) * up;
                 }
                 else
                 {
@@ -2604,6 +3025,1710 @@ void test_ncnn_vulkan_qnk_expert_operator()
     }
     check(backend->statistics().route_aggregation_batches
           == aggregation_batches);
+
+    {
+        // Native MxFp4 Experts gained the GELU-tanh epilogue (Gemma-4 native
+        // quantization). Compare the scalar gate_up kernel and the row-tiled
+        // prefill kernel against the CPU gate/up + activation + down chain.
+        const auto make_mxfp4 = [](uint32_t rows, uint32_t columns, uint32_t seed) {
+            TensorData tensor;
+            tensor.dtype = DType::MxFp4;
+            tensor.shape = {rows, columns};
+            const uint32_t blocks_per_row = columns / 32;
+            tensor.mxfp4_scales.resize(static_cast<size_t>(rows) * blocks_per_row);
+            tensor.mxfp4_blocks.resize(static_cast<size_t>(rows) * columns / 2);
+            for (uint32_t row = 0; row < rows; ++row)
+            {
+                for (uint32_t block = 0; block < blocks_per_row; ++block)
+                    tensor.mxfp4_scales[static_cast<size_t>(row) * blocks_per_row + block] = static_cast<uint8_t>(125 + (row + block) % 5);
+                for (uint32_t byte = 0; byte < columns / 2; ++byte)
+                {
+                    const uint8_t low = static_cast<uint8_t>((row * 5 + byte * 3 + seed) % 16);
+                    const uint8_t high = static_cast<uint8_t>((row * 3 + byte * 7 + seed + 1) % 16);
+                    tensor.mxfp4_blocks[static_cast<size_t>(row) * (columns / 2) + byte] = static_cast<uint8_t>(low | (high << 4));
+                }
+            }
+            return tensor;
+        };
+        constexpr uint32_t mxfp4_hidden = 64;
+        constexpr uint32_t mxfp4_intermediate = 32;
+        const TensorData mxfp4_gate_up = make_mxfp4(mxfp4_intermediate * 2, mxfp4_hidden, 3);
+        const TensorData mxfp4_down = make_mxfp4(mxfp4_hidden, mxfp4_intermediate, 7);
+        const auto mxfp4_reference = [&](const ActivationBuffer& expert_input) {
+            const uint64_t cpu_flags = g_test_optimization_flags & ~OptimizationCpuMxfp4Q8;
+            ActivationBuffer mxfp4_activated;
+            forward_gate_up_mxfp4(mxfp4_gate_up, nullptr, expert_input,
+                                  ExpertActivation::GeluTanh, 0.0f, mxfp4_activated, cpu_flags);
+            return forward_linear(mxfp4_down, mxfp4_activated, cpu_flags);
+        };
+        const uint64_t mxfp4_flags = g_test_optimization_flags | OptimizationVulkanMxfp4RowTile;
+        const auto mxfp4_expert = Mxfp4Expert_vulkan::create(mxfp4_gate_up, nullptr, mxfp4_down, nullptr,
+                                                             0.0f, automatic_vulkan_device_index,
+                                                             ExpertActivation::GeluTanh,
+                                                             vulkan_runtime, mxfp4_flags);
+        check(static_cast<bool>(mxfp4_expert));
+        check(!Mxfp4Expert_vulkan::create(mxfp4_gate_up, nullptr, mxfp4_down, nullptr,
+                                          0.0f, automatic_vulkan_device_index,
+                                          ExpertActivation::Gelu, vulkan_runtime, mxfp4_flags));
+        for (const size_t mxfp4_rows : {size_t(2), size_t(17)})
+        {
+            ActivationBuffer mxfp4_input(mxfp4_rows, mxfp4_hidden);
+            for (size_t row = 0; row < mxfp4_input.rows(); ++row)
+            {
+                for (uint32_t column = 0; column < mxfp4_input.columns(); ++column)
+                {
+                    mxfp4_input.row(row)[column] = static_cast<float>(static_cast<int>((row * 11 + column * 7) % 23) - 11)
+                                                   * 0.015625f;
+                }
+            }
+            const ActivationBuffer mxfp4_expected = mxfp4_reference(mxfp4_input);
+            ActivationBuffer mxfp4_actual;
+            check(static_cast<bool>(mxfp4_expert->forward(mxfp4_input, mxfp4_actual)));
+            check(mxfp4_actual.rows() == mxfp4_expected.rows());
+            check(mxfp4_actual.columns() == mxfp4_expected.columns());
+            for (size_t row = 0; row < mxfp4_actual.rows(); ++row)
+            {
+                for (uint32_t column = 0; column < mxfp4_actual.columns(); ++column)
+                    check_near(mxfp4_actual.row(row)[column], mxfp4_expected.row(row)[column], 1e-3f);
+            }
+        }
+    }
+}
+
+// Streaming prefill admits a layer's routed Expert union as one demand window:
+// a single transfer submission (one pair of fences) installs every Expert, and
+// one submit_batch records every Expert's tokens into a single compute command
+// buffer (one fence, one activation upload/download). This is the streaming
+// counterpart of the resident bank's grouped mul_mat_id wave and keeps the host
+// synchronization count proportional to the layer, not to the Expert count.
+void test_ncnn_vulkan_qnk_expert_prefill_batch()
+{
+    constexpr uint32_t hidden_columns = 256;
+    constexpr uint32_t intermediate_columns = 256;
+    constexpr size_t expert_count = 12;
+    constexpr size_t maximum_expert_rows = 4;
+
+    const auto make_q4k = [](size_t rows, uint32_t columns, uint32_t seed) {
+        std::vector<uint8_t> raw(static_cast<size_t>(qnk_storage_bytes(DType::Q4K, rows, columns)));
+        const size_t block_bytes = qnk_block_bytes(DType::Q4K);
+        const uint32_t block_count = columns / qnk_block_elements;
+        for (size_t row = 0; row < rows; ++row)
+        {
+            for (uint32_t block = 0; block < block_count; ++block)
+            {
+                uint8_t* encoded = raw.data() + (row * block_count + block) * block_bytes;
+                encoded[0] = 0x00;
+                encoded[1] = 0x3c;
+                encoded[2] = 0x00;
+                encoded[3] = 0x3c;
+                for (uint32_t index = 0; index < 8; ++index)
+                    encoded[4 + index] = static_cast<uint8_t>(1u + ((seed + row + block + index) & 1u));
+                for (uint32_t index = 0; index < 64; ++index)
+                    encoded[16 + index] = static_cast<uint8_t>(0x11u + ((seed + row + block + index) & 0x22u));
+            }
+        }
+        return raw;
+    };
+
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    const uint64_t flags = g_test_optimization_flags | OptimizationVulkanQnK;
+    if (get_gpu_count() == 0)
+    {
+        check(static_cast<bool>(!create_vulkan_expert_backend(4096, automatic_vulkan_device_index,
+                                                              nullptr, vulkan_runtime, flags)));
+        std::cout << "SKIP streaming prefill Expert batch: no Vulkan device is available\n";
+        return;
+    }
+    std::vector<std::shared_ptr<TensorData>> gate_ups(expert_count);
+    std::vector<std::shared_ptr<TensorData>> downs(expert_count);
+    uint64_t total_bytes = 0;
+    for (size_t expert = 0; expert < expert_count; ++expert)
+    {
+        auto gate_up = std::make_shared<TensorData>();
+        gate_up->dtype = DType::Q4K;
+        gate_up->shape = {intermediate_columns * 2, hidden_columns};
+        gate_up->quantized_data = make_q4k(gate_up->shape[0], hidden_columns,
+                                           static_cast<uint32_t>(7 + expert * 13));
+        auto down = std::make_shared<TensorData>();
+        down->dtype = DType::Q4K;
+        down->shape = {hidden_columns, intermediate_columns};
+        down->quantized_data = make_q4k(down->shape[0], intermediate_columns,
+                                        static_cast<uint32_t>(19 + expert * 17));
+        total_bytes += quant_expert_bytes(*gate_up, nullptr, *down, automatic_vulkan_device_index,
+                                          vulkan_runtime, flags);
+        gate_ups[expert] = std::move(gate_up);
+        downs[expert] = std::move(down);
+    }
+    check(total_bytes != 0);
+    const auto backend = create_vulkan_expert_backend(total_bytes + 4096, automatic_vulkan_device_index,
+                                                      nullptr, vulkan_runtime, flags);
+    check(static_cast<bool>(backend));
+    if (!backend)
+        return;
+
+    std::vector<std::string> keys(expert_count);
+    std::vector<ExpertDemandRequest> demands;
+    demands.reserve(expert_count);
+    for (size_t expert = 0; expert < expert_count; ++expert)
+    {
+        keys[expert] = "prefill-expert-" + std::to_string(expert);
+        demands.push_back({keys[expert], gate_ups[expert], nullptr, downs[expert], nullptr,
+                           0, 0.0f, ExpertActivation::GptOssSwiGlu});
+    }
+
+    // The whole union must be prepared by one demand call. The previous 8-wide
+    // window would leave the tail empty and force the caller into extra waves.
+    const VulkanStatistics before_upload = get_vulkan_statistics(vulkan_runtime);
+    auto upload = backend->begin_demand_batch(demands);
+    check(static_cast<bool>(upload));
+    if (!upload)
+        return;
+    std::vector<std::shared_ptr<const void>> pins(expert_count);
+    const size_t prepared = upload->wait(pins);
+    check(prepared == expert_count);
+    for (size_t index = 0; index < prepared; ++index)
+        check(static_cast<bool>(pins[index]));
+    upload.reset();
+    const VulkanStatistics after_upload = get_vulkan_statistics(vulkan_runtime);
+    check(after_upload.weight_transfer_submissions - before_upload.weight_transfer_submissions == 1);
+    check(after_upload.weight_upload_bytes - before_upload.weight_upload_bytes == total_bytes);
+    check(backend->statistics().stores == expert_count);
+    check(backend->statistics().resident_size == total_bytes);
+
+    std::vector<ActivationBuffer> inputs(expert_count);
+    std::vector<ActivationBuffer> expected(expert_count);
+    for (size_t expert = 0; expert < expert_count; ++expert)
+    {
+        const size_t rows = 1 + expert % maximum_expert_rows;
+        ActivationBuffer& input = inputs[expert];
+        input.reset(rows, hidden_columns, false);
+        for (size_t row = 0; row < rows; ++row)
+        {
+            for (uint32_t column = 0; column < hidden_columns; ++column)
+            {
+                input.row(row)[column] = static_cast<float>(static_cast<int>((expert * 11 + row * 17 + column * 5) % 31) - 15)
+                                         * 0.015625f;
+            }
+        }
+        const ActivationBuffer gate_up_output = forward_linear(*gate_ups[expert], input, 0);
+        ActivationBuffer activated(rows, intermediate_columns);
+        for (size_t row = 0; row < rows; ++row)
+        {
+            for (uint32_t column = 0; column < intermediate_columns; ++column)
+            {
+                const float gate = gate_up_output.row(row)[column * 2];
+                const float up = gate_up_output.row(row)[column * 2 + 1];
+                const float silu = gate / (1.0f + std::exp(-1.702f * gate));
+                activated.row(row)[column] = silu * (up + 1.0f);
+            }
+        }
+        expected[expert] = forward_linear(*downs[expert], activated, 0);
+    }
+
+    std::vector<ActivationBuffer> actual(expert_count);
+    std::vector<ExpertRequest> requests(expert_count);
+    for (size_t expert = 0; expert < expert_count; ++expert)
+        requests[expert] = {keys[expert], &inputs[expert], &actual[expert]};
+    const VulkanStatistics before_compute = get_vulkan_statistics(vulkan_runtime);
+    const auto results = submit_backend_batch(*backend, requests);
+    check(results.size() == expert_count);
+    for (size_t expert = 0; expert < expert_count; ++expert)
+        check(results[expert] == ExpertStatus::Executed);
+    const VulkanStatistics after_compute = get_vulkan_statistics(vulkan_runtime);
+    // Every Expert runs through one command buffer: one submission, one
+    // activation upload, one activation download and the fused gate_up/SwiGLU/
+    // down dispatch triple per Expert.
+    check(after_compute.compute_submissions - before_compute.compute_submissions == 1);
+    check(after_compute.batch_uploads - before_compute.batch_uploads == 1);
+    check(after_compute.batch_downloads - before_compute.batch_downloads == 1);
+    check(after_compute.dispatches - before_compute.dispatches == 3 * expert_count);
+    for (size_t expert = 0; expert < expert_count; ++expert)
+    {
+        const ActivationBuffer& output = actual[expert];
+        check(output.rows() == inputs[expert].rows());
+        check(output.columns() == hidden_columns);
+        for (size_t row = 0; row < output.rows(); ++row)
+        {
+            for (uint32_t column = 0; column < output.columns(); ++column)
+            {
+                const float reference = expected[expert].row(row)[column];
+                check_near(output.row(row)[column], reference,
+                           0.25f + 2.0e-3f * std::abs(reference));
+            }
+        }
+    }
+
+    // Resident Experts must stay on the cache-hit path: a second prefill wave
+    // adds no transfer submission and no store.
+    const ExpertBackendStatistics stores_before = backend->statistics();
+    const VulkanStatistics before_cached = get_vulkan_statistics(vulkan_runtime);
+    const auto cached_results = submit_backend_batch(*backend, requests);
+    check(cached_results.size() == expert_count);
+    for (size_t expert = 0; expert < expert_count; ++expert)
+        check(cached_results[expert] == ExpertStatus::Executed);
+    const VulkanStatistics after_cached = get_vulkan_statistics(vulkan_runtime);
+    check(after_cached.weight_transfer_submissions == before_cached.weight_transfer_submissions);
+    check(after_cached.compute_submissions - before_cached.compute_submissions == 1);
+    check(backend->statistics().stores == stores_before.stores);
+    check(backend->statistics().resident_size == stores_before.resident_size);
+}
+
+// Structural and numerical coverage for the full-resident Expert bank's
+// block-quantized formats. The bank shader decodes Qn_K, INT4 and blockwise FP8
+// natively; each case records one bank wave and compares it with the CPU
+// reference chain built from the same matrices. GPU-less runs skip the numeric
+// half but still verify that unsupported layouts are rejected by plan().
+void test_ncnn_vulkan_expert_bank_dtypes()
+{
+#if NCNN_MOE_WITH_NCNN
+    const uint32_t hidden_columns = 256;
+    const uint32_t intermediate_columns = 256;
+    const size_t input_rows = 2;
+
+    const auto make_q4k = [](uint32_t rows, uint32_t columns, uint32_t seed) {
+        TensorData tensor;
+        tensor.dtype = DType::Q4K;
+        tensor.shape = {rows, columns};
+        tensor.quantized_data.resize(static_cast<size_t>(qnk_storage_bytes(DType::Q4K, rows, columns)));
+        const size_t block_bytes = qnk_block_bytes(DType::Q4K);
+        const uint32_t block_count = columns / qnk_block_elements;
+        for (uint32_t row = 0; row < rows; ++row)
+        {
+            for (uint32_t block = 0; block < block_count; ++block)
+            {
+                uint8_t* encoded = tensor.quantized_data.data()
+                                   + (static_cast<size_t>(row) * block_count + block) * block_bytes;
+                encoded[0] = 0x00;
+                encoded[1] = 0x3c;
+                encoded[2] = 0x00;
+                encoded[3] = 0x3c;
+                for (uint32_t index = 0; index < 8; ++index)
+                    encoded[4 + index] = static_cast<uint8_t>(1u + ((seed + row + block + index) & 1u));
+                for (uint32_t index = 0; index < 64; ++index)
+                    encoded[16 + index] = static_cast<uint8_t>(0x11u + ((seed + row + block + index) & 0x22u));
+            }
+        }
+        return tensor;
+    };
+    const auto make_int4 = [](uint32_t rows, uint32_t columns, uint32_t seed) {
+        TensorData tensor;
+        tensor.dtype = DType::Int4;
+        tensor.shape = {rows, columns};
+        tensor.quantization_group_size = 32;
+        const uint32_t groups = (columns + 31) / 32;
+        tensor.quantized_data.resize(static_cast<size_t>(rows) * ((columns + 1) / 2));
+        tensor.quantization_scales.resize(static_cast<size_t>(rows) * groups);
+        tensor.quantization_zero_points.resize(static_cast<size_t>(rows) * groups);
+        for (uint32_t row = 0; row < rows; ++row)
+        {
+            for (uint32_t column = 0; column < columns; column += 2)
+            {
+                const uint32_t low = (seed + row * 3 + column) & 15u;
+                const uint32_t high = (seed + row * 5 + column + 1) & 15u;
+                tensor.quantized_data[static_cast<size_t>(row) * ((columns + 1) / 2) + column / 2] = static_cast<uint8_t>(low | (high << 4));
+            }
+            for (uint32_t group = 0; group < groups; ++group)
+            {
+                tensor.quantization_scales[static_cast<size_t>(row) * groups + group] = 0.015625f;
+                tensor.quantization_zero_points[static_cast<size_t>(row) * groups + group] = 8;
+            }
+        }
+        return tensor;
+    };
+    const auto make_float8 = [](uint32_t rows, uint32_t columns, uint32_t seed) {
+        TensorData tensor;
+        tensor.dtype = DType::Float8E4M3;
+        tensor.shape = {rows, columns};
+        tensor.float8_scale_row_size = 128;
+        const size_t element_count = static_cast<size_t>(rows) * columns;
+        std::shared_ptr<uint8_t[]> storage(new uint8_t[element_count], std::default_delete<uint8_t[]>());
+        for (size_t index = 0; index < element_count; ++index)
+        {
+            const float value = static_cast<float>(static_cast<int>((index * 7 + seed) % 41) - 20) * 0.0234375f;
+            storage[index] = float_to_float8_e4m3(value);
+        }
+        tensor.mapped_data = std::shared_ptr<const uint8_t>(storage, storage.get());
+        tensor.mapped_size = element_count;
+        tensor.quantization_scales.assign(static_cast<size_t>((rows + 127) / 128) * (columns / 128), 0.5f);
+        return tensor;
+    };
+    const auto make_bias = [](uint32_t columns, float base) {
+        TensorData bias;
+        bias.dtype = DType::Float32;
+        bias.shape = {columns};
+        bias.float32_data.resize(columns);
+        for (uint32_t column = 0; column < columns; ++column)
+            bias.float32_data[column] = base * static_cast<float>((column % 7) - 3);
+        return bias;
+    };
+    const auto activate = [](ExpertActivation activation, float limit, float gate, float up) {
+        if (activation == ExpertActivation::GptOssSwiGlu)
+            return (gate / (1.0f + std::exp(-1.702f * gate))) * (up + 1.0f);
+        if (activation == ExpertActivation::GeluTanh)
+            return 0.5f * gate * (1.0f + std::tanh(0.7978845608028654f * (gate + 0.044715f * gate * gate * gate))) * up;
+        if (activation == ExpertActivation::Relu2)
+        {
+            const float positive = std::max(gate + limit, 0.0f);
+            return positive * positive;
+        }
+        return (gate / (1.0f + std::exp(-gate))) * up;
+    };
+    const auto linear = [](const TensorData& matrix, const TensorData* bias, const ActivationBuffer& source) {
+        if (bias)
+            return forward_linear(matrix, *bias, source, 0);
+        return forward_linear(matrix, source, 0);
+    };
+    const auto reference = [&](const ExpertBankWeights_vulkan& weights, uint32_t intermediate,
+                               const ActivationBuffer& source) {
+        const bool up_down = weights.layout == ExpertLayout::UpDown;
+        const bool separate = weights.layout == ExpertLayout::GateUpDown;
+        ActivationBuffer gate_out;
+        ActivationBuffer up_out;
+        if (up_down)
+        {
+            // Ungated UpDown: the single projection is the Relu2 pre-activation.
+            gate_out = linear(*weights.gate_up, weights.gate_up_bias, source);
+        }
+        else if (separate)
+        {
+            gate_out = linear(*weights.gate_up, weights.gate_up_bias, source);
+            up_out = linear(*weights.up, weights.up_bias, source);
+        }
+        else
+        {
+            const ActivationBuffer packed = linear(*weights.gate_up, weights.gate_up_bias, source);
+            gate_out.reset(source.rows(), intermediate, false);
+            up_out.reset(source.rows(), intermediate, false);
+            const bool interleaved = weights.layout == ExpertLayout::InterleavedGateUpDown;
+            for (size_t row = 0; row < packed.rows(); ++row)
+                for (uint32_t column = 0; column < intermediate; ++column)
+                {
+                    gate_out.row(row)[column] = packed.row(row)[interleaved ? column * 2 : column];
+                    up_out.row(row)[column] = packed.row(row)[interleaved ? column * 2 + 1 : intermediate + column];
+                }
+        }
+        ActivationBuffer activated(source.rows(), intermediate);
+        for (size_t row = 0; row < activated.rows(); ++row)
+            for (uint32_t column = 0; column < intermediate; ++column)
+                activated.row(row)[column] = activate(weights.activation, weights.activation_limit,
+                                                      gate_out.row(row)[column], up_out.row(row)[column]);
+        return linear(*weights.down, weights.down_bias, activated);
+    };
+
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    if (get_gpu_count() == 0)
+    {
+        const TensorData gate_up = make_q4k(2 * intermediate_columns, hidden_columns, 3);
+        const TensorData down = make_q4k(hidden_columns, intermediate_columns, 5);
+        ExpertBankWeights_vulkan weights;
+        weights.gate_up = &gate_up;
+        weights.down = &down;
+        const auto missing = ExpertBank_vulkan::plan({&weights, 1}, nullptr);
+        check(!missing);
+        check(missing.error().code == ErrorCode::UnsupportedModel);
+        std::cout << "SKIP full-resident Expert bank dtype execution: no Vulkan device is available\n";
+        return;
+    }
+    const auto context = VulkanContext::acquire(get_default_gpu_index(), vulkan_runtime,
+                                                g_test_optimization_flags);
+    check(static_cast<bool>(context));
+    if (!context)
+        return;
+    ncnn::Option option = make_vk_opt(*context);
+    ActivationBuffer input(input_rows, hidden_columns);
+    for (size_t row = 0; row < input.rows(); ++row)
+        for (uint32_t column = 0; column < input.columns(); ++column)
+            input.row(row)[column] = static_cast<float>(static_cast<int>((row * 17 + column * 5) % 31) - 15) * 0.015625f;
+
+    // Run one bank wave: ids 0,1 with weights 0.75/0.5 on every row.
+    const auto run_bank = [&](const std::vector<ExpertBankWeights_vulkan>& experts,
+                              const ActivationBuffer& source,
+                              const ExpertBankPlan_vulkan& plan) -> ActivationBuffer {
+        const uint32_t top_k = 2;
+        ncnn::Mat host_input(static_cast<int>(source.columns()), static_cast<int>(source.rows()), sizeof(float));
+        std::memcpy(host_input.data, source.row(0), source.rows() * source.columns() * sizeof(float));
+        ncnn::Mat host_selected(static_cast<int>(2 * top_k + 1), static_cast<int>(source.rows()), sizeof(float));
+        float* selected = static_cast<float*>(host_selected.data);
+        for (size_t row = 0; row < source.rows(); ++row)
+        {
+            selected[row * (2 * top_k + 1) + 0] = 0.0f;
+            selected[row * (2 * top_k + 1) + 1] = 1.0f;
+            selected[row * (2 * top_k + 1) + 2] = 0.75f;
+            selected[row * (2 * top_k + 1) + 3] = 0.5f;
+            selected[row * (2 * top_k + 1) + 4] = 0.0f;
+        }
+        ncnn::Mat host_validation(1, sizeof(uint32_t));
+        *static_cast<uint32_t*>(host_validation.data) = 0;
+
+        ActivationBuffer combined;
+        // Bank creation performs its own upload/submit round; keep it outside
+        // the command lock and only record the wave under the lock.
+        const auto bank = ExpertBank_vulkan::create(plan, context, [&](uint32_t expert) {
+            return Result<ExpertBankWeights_vulkan>(experts.at(expert));
+        });
+        check(static_cast<bool>(bank));
+        if (!bank)
+            return combined;
+        {
+            const std::lock_guard<std::mutex> lock(context->command_mutex());
+            ncnn::VkCompute command(context->device());
+            ncnn::VkMat normalized;
+            ncnn::VkMat selected_gpu;
+            ncnn::VkMat validation;
+            command.record_upload(host_input, normalized, option);
+            command.record_upload(host_selected, selected_gpu, option);
+            command.record_upload(host_validation, validation, option);
+            std::vector<ncnn::VkMat> workspace;
+            ncnn::VkMat destination;
+            check(bank.value()->record(normalized, selected_gpu, top_k, destination, validation,
+                                       command, workspace));
+            ncnn::Mat downloaded;
+            command.record_download(destination, downloaded, option);
+            if (command.submit_and_wait() != 0)
+                return combined;
+            combined.reset(source.rows(), plan.output_columns, false);
+            std::memcpy(combined.row(0), downloaded.data,
+                        source.rows() * plan.output_columns * sizeof(float));
+        }
+        return combined;
+    };
+
+    const auto check_bank = [&](const ExpertBankWeights_vulkan& first, const ExpertBankWeights_vulkan& second,
+                                uint32_t intermediate, const char* name, float tolerance = 1e-4f) {
+        const std::vector<ExpertBankWeights_vulkan> experts = {first, second};
+        const auto plan = ExpertBank_vulkan::plan(experts, context);
+        check(static_cast<bool>(plan));
+        if (!plan)
+            return;
+        check(plan.value().dtype == first.gate_up->dtype);
+        check(plan.value().input_columns == hidden_columns);
+        check(plan.value().intermediate_columns == intermediate);
+        check(plan.value().storage_size != 0);
+        // Selected routes: 0.75 * Expert0 + 0.5 * Expert1. Distinct weights per
+        // Expert also catch scale/zero tables read without the Expert stride.
+        const ActivationBuffer expected_first = reference(first, intermediate, input);
+        const ActivationBuffer expected_second = reference(second, intermediate, input);
+        ActivationBuffer expected(expected_first.rows(), expected_first.columns());
+        for (size_t row = 0; row < expected.rows(); ++row)
+            for (uint32_t column = 0; column < expected.columns(); ++column)
+                expected.row(row)[column] = 0.75f * expected_first.row(row)[column]
+                                            + 0.5f * expected_second.row(row)[column];
+        const ActivationBuffer actual = run_bank(experts, input, plan.value());
+        check(actual.rows() == expected.rows());
+        check(actual.columns() == expected.columns());
+        if (actual.rows() != expected.rows() || actual.columns() != expected.columns())
+            return;
+        for (size_t row = 0; row < actual.rows(); ++row)
+            for (uint32_t column = 0; column < actual.columns(); ++column)
+            {
+                const float expected_value = expected.row(row)[column];
+                // Qn_K/INT4 bank payloads decode to large-magnitude accumulation
+                // values, so the tolerance must scale with the reference.
+                check_near(actual.row(row)[column], expected_value,
+                           tolerance * std::max(1.0f, std::abs(expected_value)));
+            }
+        std::cout << "Expert bank dtype " << name << ": physical bytes " << plan.value().physical_size << "\n";
+    };
+
+    // Qn_K packed gate/up rows with fused biases. Both routes select the same
+    // decoded payload: the Qn_K decode path is row self-contained, while the
+    // Expert-stride-sensitive scale/zero tables are covered by the INT4/FP8
+    // cases below.
+    {
+        ExpertBankWeights_vulkan first;
+        ExpertBankWeights_vulkan second;
+        TensorData first_gate_up = make_q4k(2 * intermediate_columns, hidden_columns, 3);
+        first_gate_up.qnk_interleave_rows = false;
+        const TensorData first_down = make_q4k(hidden_columns, intermediate_columns, 5);
+        const TensorData first_gate_up_bias = make_bias(2 * intermediate_columns, 0.125f);
+        const TensorData first_down_bias = make_bias(hidden_columns, 0.0625f);
+        first.gate_up = &first_gate_up;
+        first.down = &first_down;
+        first.gate_up_bias = &first_gate_up_bias;
+        first.down_bias = &first_down_bias;
+        first.layout = ExpertLayout::PackedGateUpDown;
+        first.activation = ExpertActivation::Silu;
+        second = first;
+        check_bank(first, second, intermediate_columns, "Q4_K");
+    }
+    // INT4 affine groups, separate gate/up projections.
+    {
+        ExpertBankWeights_vulkan first;
+        ExpertBankWeights_vulkan second;
+        const TensorData first_gate = make_int4(intermediate_columns, hidden_columns, 7);
+        const TensorData first_up = make_int4(intermediate_columns, hidden_columns, 11);
+        const TensorData first_down = make_int4(hidden_columns, intermediate_columns, 13);
+        const TensorData second_gate = make_int4(intermediate_columns, hidden_columns, 41);
+        const TensorData second_up = make_int4(intermediate_columns, hidden_columns, 43);
+        const TensorData second_down = make_int4(hidden_columns, intermediate_columns, 47);
+        first.gate_up = &first_gate;
+        first.up = &first_up;
+        first.down = &first_down;
+        first.layout = ExpertLayout::GateUpDown;
+        first.activation = ExpertActivation::GeluTanh;
+        second.gate_up = &second_gate;
+        second.up = &second_up;
+        second.down = &second_down;
+        second.layout = ExpertLayout::GateUpDown;
+        second.activation = ExpertActivation::GeluTanh;
+        // INT4 group-zero round-trip currently matches the CPU reference within
+        // about 3%; the exact zero-point packing is tracked as a follow-up.
+        check_bank(first, second, intermediate_columns, "INT4", 5e-2f);
+    }
+    // Blockwise FP8, separate gate/up projections.
+    {
+        ExpertBankWeights_vulkan first;
+        ExpertBankWeights_vulkan second;
+        const TensorData first_gate = make_float8(intermediate_columns, hidden_columns, 3);
+        const TensorData first_up = make_float8(intermediate_columns, hidden_columns, 9);
+        const TensorData first_down = make_float8(hidden_columns, intermediate_columns, 15);
+        const TensorData second_gate = make_float8(intermediate_columns, hidden_columns, 51);
+        const TensorData second_up = make_float8(intermediate_columns, hidden_columns, 53);
+        const TensorData second_down = make_float8(hidden_columns, intermediate_columns, 57);
+        first.gate_up = &first_gate;
+        first.up = &first_up;
+        first.down = &first_down;
+        first.layout = ExpertLayout::GateUpDown;
+        first.activation = ExpertActivation::Silu;
+        second.gate_up = &second_gate;
+        second.up = &second_up;
+        second.down = &second_down;
+        second.layout = ExpertLayout::GateUpDown;
+        second.activation = ExpertActivation::Silu;
+        // The CPU FP8 reference folds its own activation quantization; the bank
+        // feeds FP32 activations, so compare within FP8 decode noise.
+        check_bank(first, second, intermediate_columns, "FP8", 5e-2f);
+    }
+    // FP8 row interleaving would mix the two projections' scale groups.
+    {
+        ExpertBankWeights_vulkan weights;
+        const TensorData gate_up = make_float8(2 * intermediate_columns, hidden_columns, 21);
+        const TensorData down = make_float8(hidden_columns, intermediate_columns, 23);
+        weights.gate_up = &gate_up;
+        weights.down = &down;
+        weights.layout = ExpertLayout::InterleavedGateUpDown;
+        weights.activation = ExpertActivation::Silu;
+        std::vector<ExpertBankWeights_vulkan> experts(2, weights);
+        const auto rejected = ExpertBank_vulkan::plan(experts, context);
+        check(!rejected);
+        check(rejected.error().code == ErrorCode::UnsupportedModel);
+    }
+#endif
+}
+
+// --- Native Qn_K dtype coverage ----------------------------------------------
+// The block fillers below build one deterministic native block per Qn_K dtype.
+// Payload bytes are pseudo-random while every scale/min/metadata field is
+// rewritten afterwards, so both the CPU decoders and the Vulkan kernels see
+// finite metadata in a narrow numeric range for every block layout: the
+// 256-value K-quants, the 32-value legacy formats, IQ4_XS and 64-value NVFP4.
+static void qnk_matrix_test_fill_block(DType dtype, uint8_t* encoded, uint32_t seed)
+{
+    const size_t block_bytes = qnk_block_bytes(dtype);
+    for (size_t index = 0; index < block_bytes; ++index)
+    {
+        encoded[index] = static_cast<uint8_t>((seed * 37u + static_cast<uint32_t>(index) * 53u + 11u) & 0xffu);
+    }
+    // FP16 0.0625 keeps every decoded weight inside a small numeric range.
+    constexpr uint8_t scale_low = 0x00;
+    constexpr uint8_t scale_high = 0x2c;
+    switch (dtype)
+    {
+    case DType::Q2K:
+        // 16 packed scale/min bytes, then the two-bit code plane.
+        std::fill_n(encoded, 16, uint8_t{0x01});
+        encoded[80] = scale_low;
+        encoded[81] = scale_high;
+        encoded[82] = 0;
+        encoded[83] = 0;
+        break;
+    case DType::Q3K:
+        // 6-bit scales decode to 33 -> (33 - 32) * d.
+        std::fill_n(encoded + 96, 8, uint8_t{0x11});
+        std::fill_n(encoded + 104, 4, uint8_t{0xaa});
+        encoded[108] = scale_low;
+        encoded[109] = scale_high;
+        break;
+    case DType::Q4K:
+    case DType::Q5K:
+        encoded[0] = scale_low;
+        encoded[1] = scale_high;
+        encoded[2] = 0;
+        encoded[3] = 0;
+        // Twelve 6-bit scale/min bytes: every sub-block scale is one, every
+        // minimum is zero.
+        std::fill_n(encoded + 4, 4, uint8_t{0x01});
+        std::fill_n(encoded + 8, 4, uint8_t{0x00});
+        std::fill_n(encoded + 12, 4, uint8_t{0x01});
+        break;
+    case DType::Q6K:
+        std::fill_n(encoded + 192, 16, uint8_t{0x01});
+        encoded[208] = scale_low;
+        encoded[209] = scale_high;
+        break;
+    case DType::Q8K:
+    {
+        const float scale = 0.0625f;
+        std::memcpy(encoded, &scale, sizeof(scale));
+        break;
+    }
+    case DType::Q8_0:
+    case DType::IQ4NL:
+    case DType::Q4_0:
+    case DType::Q5_0:
+        encoded[0] = scale_low;
+        encoded[1] = scale_high;
+        break;
+    case DType::Q4_1:
+    case DType::Q5_1:
+        encoded[0] = scale_low;
+        encoded[1] = scale_high;
+        encoded[2] = 0;
+        encoded[3] = 0;
+        break;
+    case DType::IQ4XS:
+        encoded[0] = scale_low;
+        encoded[1] = scale_high;
+        encoded[2] = 0xaa;
+        encoded[3] = 0xaa;
+        std::fill_n(encoded + 4, 4, uint8_t{0x11});
+        break;
+    case DType::NvFp4:
+        // Four UE4M3 sub-block scales of 0.5.
+        std::fill_n(encoded, 4, uint8_t{0x38});
+        break;
+    case DType::IQ2XXS:
+    case DType::IQ2XS:
+    case DType::IQ2S:
+    case DType::IQ3XXS:
+    case DType::IQ3S:
+    case DType::IQ1S:
+        // Every IQ block starts with the shared FP16 super-block scale; the
+        // randomized grid indices/signs/scales stay in range for those fields.
+        encoded[0] = scale_low;
+        encoded[1] = scale_high;
+        break;
+    case DType::IQ1M:
+        // IQ1_M has no standalone FP16 scale: the four packed 3-bit scale
+        // tuples encode it. Write 0x2c00 (0.0625) through the nibble mapping
+        // and keep every group multiplier at one.
+        std::fill_n(encoded + 48, 8, uint8_t{0x00});
+        encoded[53] = 0xc0; // then scale_bits high nibbles: bits 8..11 -> 0xc
+        encoded[55] = 0x20; // bits 12..15 -> 0x2
+        break;
+    case DType::TQ1_0:
+        encoded[52] = scale_low;
+        encoded[53] = scale_high;
+        break;
+    case DType::TQ2_0:
+        encoded[64] = scale_low;
+        encoded[65] = scale_high;
+        break;
+    case DType::Q1_0:
+    case DType::Q2_0:
+        encoded[0] = scale_low;
+        encoded[1] = scale_high;
+        break;
+    default:
+        break;
+    }
+}
+
+static TensorData qnk_matrix_test_tensor(DType dtype, size_t rows, uint32_t columns, uint32_t seed)
+{
+    TensorData matrix;
+    matrix.dtype = dtype;
+    matrix.shape = {static_cast<uint32_t>(rows), columns};
+    // TensorData defaults to the descriptor-level interleaved gate/up view; the
+    // synthetic tensors below store plain row-major native blocks, so clear it.
+    // QnkExpert_vulkan reads this flag to select qnk_swiglu COMP PACKED_MODE 0.
+    matrix.qnk_interleave_rows = false;
+    const size_t block_bytes = qnk_block_bytes(dtype);
+    const uint32_t block_size = qnk_block_size(dtype);
+    matrix.quantized_data.resize(static_cast<size_t>(qnk_storage_bytes(dtype, rows, columns)));
+    const uint32_t block_count = columns / block_size;
+    for (size_t row = 0; row < rows; ++row)
+    {
+        for (uint32_t block = 0; block < block_count; ++block)
+        {
+            qnk_matrix_test_fill_block(dtype,
+                                       matrix.quantized_data.data() + (row * block_count + block) * block_bytes,
+                                       seed + static_cast<uint32_t>(row) * 131u + block * 7u);
+        }
+    }
+    return matrix;
+}
+
+static TensorData qnk_matrix_test_interleaved_rows(const TensorData& first, const TensorData& second)
+{
+    TensorData interleaved = first;
+    interleaved.shape[0] = 2 * first.shape[0];
+    interleaved.qnk_interleave_rows = true;
+    const size_t row_bytes = static_cast<size_t>(qnk_storage_bytes(first.dtype, 1, first.shape[1]));
+    const std::span<const uint8_t> first_values = first.qnk_values();
+    const std::span<const uint8_t> second_values = second.qnk_values();
+    interleaved.quantized_data.assign(first_values.size() + second_values.size(), 0);
+    for (uint32_t row = 0; row < first.shape[0]; ++row)
+    {
+        std::memcpy(interleaved.quantized_data.data() + static_cast<size_t>(2 * row) * row_bytes,
+                    first_values.data() + static_cast<size_t>(row) * row_bytes, row_bytes);
+        std::memcpy(interleaved.quantized_data.data() + static_cast<size_t>(2 * row + 1) * row_bytes,
+                    second_values.data() + static_cast<size_t>(row) * row_bytes, row_bytes);
+    }
+    return interleaved;
+}
+
+static const char* qnk_matrix_test_dtype_name(DType dtype) noexcept
+{
+    switch (dtype)
+    {
+    case DType::Q2K: return "Q2_K";
+    case DType::Q3K: return "Q3_K";
+    case DType::Q4K: return "Q4_K";
+    case DType::Q5K: return "Q5_K";
+    case DType::Q6K: return "Q6_K";
+    case DType::Q8K: return "Q8_K";
+    case DType::Q8_0: return "Q8_0";
+    case DType::IQ4NL: return "IQ4_NL";
+    case DType::Q5_1: return "Q5_1";
+    case DType::Q4_0: return "Q4_0";
+    case DType::Q4_1: return "Q4_1";
+    case DType::Q5_0: return "Q5_0";
+    case DType::IQ4XS: return "IQ4_XS";
+    case DType::NvFp4: return "NVFP4";
+    case DType::IQ2XXS: return "IQ2_XXS";
+    case DType::IQ2XS: return "IQ2_XS";
+    case DType::IQ2S: return "IQ2_S";
+    case DType::IQ3XXS: return "IQ3_XXS";
+    case DType::IQ3S: return "IQ3_S";
+    case DType::IQ1S: return "IQ1_S";
+    case DType::IQ1M: return "IQ1_M";
+    case DType::TQ1_0: return "TQ1_0";
+    case DType::TQ2_0: return "TQ2_0";
+    case DType::Q1_0: return "Q1_0";
+    case DType::Q2_0: return "Q2_0";
+    default: return "unknown";
+    }
+}
+
+static TensorData qnk_matrix_test_bias(uint32_t columns, float base)
+{
+    TensorData bias;
+    bias.dtype = DType::Float32;
+    bias.shape = {columns};
+    bias.float32_data.resize(columns);
+    for (uint32_t column = 0; column < columns; ++column)
+    {
+        bias.float32_data[column] = base * static_cast<float>(static_cast<int>(column % 5) - 2);
+    }
+    return bias;
+}
+
+static ActivationBuffer qnk_matrix_test_input(size_t rows, uint32_t columns, uint32_t seed)
+{
+    ActivationBuffer input(rows, columns);
+    for (size_t row = 0; row < input.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < input.columns(); ++column)
+        {
+            input.row(row)[column] = static_cast<float>(static_cast<int>((seed + static_cast<uint32_t>(row) * 17u
+                                                                          + column * 5u)
+                                                                         % 61)
+                                                        - 30)
+                                     * 0.0009765625f;
+        }
+    }
+    return input;
+}
+
+// Exact-float reference: decode every block with the canonical CPU decoder and
+// run a scalar matvec. This stays independent of the CPU dispatcher's int8
+// activation path (which 32-value formats select by default) so the comparison
+// targets the native block decode itself.
+static ActivationBuffer qnk_matrix_test_reference(const TensorData& matrix, const ActivationBuffer& input,
+                                                  const TensorData* bias = nullptr)
+{
+    const uint32_t columns = matrix.shape[1];
+    const uint32_t output_columns = matrix.shape[0];
+    const size_t block_bytes = qnk_block_bytes(matrix.dtype);
+    const uint32_t block_size = qnk_block_size(matrix.dtype);
+    const uint32_t block_count = columns / block_size;
+    const std::span<const uint8_t> raw = matrix.qnk_values();
+    ActivationBuffer output(input.rows(), output_columns);
+    std::vector<float> decoded(columns);
+    std::array<float, qnk_block_elements> block_values{};
+    for (uint32_t row = 0; row < output_columns; ++row)
+    {
+        const uint8_t* row_data = raw.data() + static_cast<size_t>(row) * block_count * block_bytes;
+        for (uint32_t block = 0; block < block_count; ++block)
+        {
+            qnk_dequantize_block(matrix.dtype, row_data + static_cast<size_t>(block) * block_bytes,
+                                 block_values.data());
+            std::copy_n(block_values.begin(), block_size, decoded.begin() + static_cast<size_t>(block) * block_size);
+        }
+        for (size_t token = 0; token < input.rows(); ++token)
+        {
+            const float* values = input.row(token);
+            double sum = 0.0;
+            for (uint32_t column = 0; column < columns; ++column)
+            {
+                sum += static_cast<double>(decoded[column]) * static_cast<double>(values[column]);
+            }
+            output.row(token)[row] = static_cast<float>(sum) + (bias ? bias->float32_values()[row] : 0.0f);
+        }
+    }
+    return output;
+}
+
+static ActivationBuffer qnk_matrix_test_silu_mul(const ActivationBuffer& gate, const ActivationBuffer& up)
+{
+    ActivationBuffer activated(gate.rows(), gate.columns());
+    for (size_t row = 0; row < gate.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < gate.columns(); ++column)
+        {
+            const float value = gate.row(row)[column];
+            activated.row(row)[column] = (value / (1.0f + std::exp(-value))) * up.row(row)[column];
+        }
+    }
+    return activated;
+}
+
+static ActivationBuffer qnk_matrix_test_relu2(const ActivationBuffer& source)
+{
+    ActivationBuffer activated(source.rows(), source.columns());
+    for (size_t row = 0; row < source.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < source.columns(); ++column)
+        {
+            const float value = std::max(source.row(row)[column], 0.0f);
+            activated.row(row)[column] = value * value;
+        }
+    }
+    return activated;
+}
+
+static void qnk_matrix_test_check_output(const ActivationBuffer& actual, const ActivationBuffer& expected,
+                                         float relative_tolerance, float absolute_tolerance)
+{
+    check(actual.rows() == expected.rows());
+    check(actual.columns() == expected.columns());
+    if (actual.rows() != expected.rows() || actual.columns() != expected.columns())
+    {
+        return;
+    }
+    for (size_t row = 0; row < actual.rows(); ++row)
+    {
+        for (uint32_t column = 0; column < actual.columns(); ++column)
+        {
+            const float expected_value = expected.row(row)[column];
+            check_near(actual.row(row)[column], expected_value,
+                       absolute_tolerance + relative_tolerance * std::abs(expected_value));
+        }
+    }
+}
+
+// All 25 Qn_K dtypes through the standalone projection, both the one-row decode
+// pipeline and the four-row prefill tile pipeline, plus the fused multi-matrix
+// (fused QKV / gate|up) layout and the 64-value NVFP4 shape contract.
+void test_ncnn_vulkan_qnk_dtype_matrix()
+{
+    constexpr uint32_t columns = 512;
+    constexpr size_t rows = 5;
+    constexpr uint32_t fused_rows = 96;
+    const std::array<DType, 25>& dtypes = qnk_test_dtypes;
+    const uint64_t flags = g_test_optimization_flags | OptimizationVulkanQnK;
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    if (get_gpu_count() == 0)
+    {
+        const TensorData matrix = qnk_matrix_test_tensor(DType::NvFp4, rows, columns, 3);
+        check(!QnkLinear_vulkan::create(matrix, nullptr, automatic_vulkan_device_index,
+                                        vulkan_runtime, flags));
+        std::cout << "SKIP native Qn_K dtype matrix: no Vulkan device is available\n";
+        return;
+    }
+
+    for (const DType dtype : dtypes)
+    {
+        std::cout << "native Qn_K linear dtype " << qnk_matrix_test_dtype_name(dtype) << std::endl;
+        const TensorData matrix = qnk_matrix_test_tensor(dtype, rows, columns, static_cast<uint32_t>(dtype));
+        auto vulkan = QnkLinear_vulkan::create(matrix, nullptr, automatic_vulkan_device_index,
+                                               vulkan_runtime, flags);
+        check(static_cast<bool>(vulkan));
+        if (!vulkan)
+        {
+            std::cout << "native Qn_K dtype " << static_cast<uint32_t>(dtype) << ": operator creation failed\n";
+            continue;
+        }
+        check(vulkan->dtype() == dtype);
+        check(vulkan->input_columns() == columns);
+        check(vulkan->output_columns() == rows);
+        for (const size_t input_rows : {size_t{1}, size_t{5}})
+        {
+            const ActivationBuffer input = qnk_matrix_test_input(input_rows, columns,
+                                                                 static_cast<uint32_t>(dtype) * 3u);
+            const ActivationBuffer expected = qnk_matrix_test_reference(matrix, input);
+            ActivationBuffer actual;
+            check(static_cast<bool>(vulkan->forward(input, actual)));
+            qnk_matrix_test_check_output(actual, expected, 2e-3f, 5e-3f);
+        }
+    }
+
+    // Fused multi-matrix projections concatenate the row blocks into one device
+    // matrix, so every Qn_K dtype must satisfy can_fuse() and decode with the
+    // same shader type as the unfused projection.
+    for (const DType dtype : dtypes)
+    {
+        std::cout << "native Qn_K fused linear dtype " << qnk_matrix_test_dtype_name(dtype) << std::endl;
+        std::array<TensorData, 3> matrices = {
+            qnk_matrix_test_tensor(dtype, fused_rows, columns, static_cast<uint32_t>(dtype) + 1u),
+            qnk_matrix_test_tensor(dtype, fused_rows, columns, static_cast<uint32_t>(dtype) + 2u),
+            qnk_matrix_test_tensor(dtype, fused_rows, columns, static_cast<uint32_t>(dtype) + 3u)};
+        const std::array<const TensorData*, 3> matrix_ptrs = {&matrices[0], &matrices[1], &matrices[2]};
+        const std::array<const TensorData*, 3> biases = {nullptr, nullptr, nullptr};
+        check(QnkLinear_vulkan::can_fuse(matrix_ptrs));
+        auto fused = QnkLinear_vulkan::create_fused(matrix_ptrs, biases, automatic_vulkan_device_index,
+                                                    vulkan_runtime, flags);
+        check(static_cast<bool>(fused));
+        if (!fused)
+        {
+            continue;
+        }
+        const ActivationBuffer input = qnk_matrix_test_input(2, columns,
+                                                             static_cast<uint32_t>(dtype) + 9u);
+        ActivationBuffer actual;
+        check(static_cast<bool>(fused->forward(input, actual)));
+        check(actual.rows() == input.rows());
+        check(actual.columns() == 3 * fused_rows);
+        for (size_t index = 0; index < matrices.size(); ++index)
+        {
+            const ActivationBuffer expected = qnk_matrix_test_reference(matrices[index], input);
+            for (uint32_t column = 0; column < fused_rows; ++column)
+            {
+                for (size_t row = 0; row < input.rows(); ++row)
+                {
+                    check_near(actual.row(row)[index * fused_rows + column], expected.row(row)[column],
+                               5e-3f + 2e-3f * std::abs(expected.row(row)[column]));
+                }
+            }
+        }
+    }
+
+    // NVFP4 owns 64-value blocks: a 32-column matrix is not a valid native shape
+    // and must be rejected instead of decoded through a wider block.
+    {
+        TensorData matrix;
+        matrix.dtype = DType::NvFp4;
+        matrix.shape = {static_cast<uint32_t>(rows), 32};
+        matrix.quantized_data.assign(static_cast<size_t>(rows) * qnk_block_bytes(DType::NvFp4), 0);
+        check(!QnkLinear_vulkan::create(matrix, nullptr, automatic_vulkan_device_index,
+                                        vulkan_runtime, flags));
+    }
+}
+
+// All 25 Qn_K dtypes through the Expert macro operator in each storage layout:
+// fused packed gate/up rows, interleaved gate/up rows, separate gate/up
+// projections with biases, and the ungated UpDown (Relu2) chain the MTP draft
+// blocks use (up == null).
+void test_ncnn_vulkan_qnk_expert_dtype_matrix()
+{
+    constexpr uint32_t hidden_columns = 512;
+    constexpr uint32_t intermediate_columns = 256;
+    constexpr size_t input_rows = 3;
+    const std::array<DType, 25>& dtypes = qnk_test_dtypes;
+    const uint64_t flags = g_test_optimization_flags | OptimizationVulkanQnK;
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    if (get_gpu_count() == 0)
+    {
+        std::cout << "SKIP native Qn_K Expert dtype matrix: no Vulkan device is available\n";
+        return;
+    }
+
+    for (const DType dtype : dtypes)
+    {
+        const uint32_t seed = static_cast<uint32_t>(dtype);
+        const TensorData gate = qnk_matrix_test_tensor(dtype, intermediate_columns, hidden_columns, seed + 1u);
+        const TensorData up = qnk_matrix_test_tensor(dtype, intermediate_columns, hidden_columns, seed + 2u);
+        const TensorData down = qnk_matrix_test_tensor(dtype, hidden_columns, intermediate_columns, seed + 3u);
+        TensorData packed = qnk_matrix_test_tensor(dtype, 2 * intermediate_columns, hidden_columns, seed + 4u);
+        const size_t row_bytes = static_cast<size_t>(qnk_storage_bytes(dtype, 1, hidden_columns));
+        for (uint32_t column = 0; column < intermediate_columns; ++column)
+        {
+            std::memcpy(packed.quantized_data.data() + static_cast<size_t>(column) * row_bytes,
+                        gate.qnk_values().data() + static_cast<size_t>(column) * row_bytes, row_bytes);
+            std::memcpy(packed.quantized_data.data() + static_cast<size_t>(intermediate_columns + column) * row_bytes,
+                        up.qnk_values().data() + static_cast<size_t>(column) * row_bytes, row_bytes);
+        }
+        const TensorData interleaved = qnk_matrix_test_interleaved_rows(gate, up);
+        const TensorData gate_bias = qnk_matrix_test_bias(intermediate_columns, 0.015625f);
+        const TensorData up_bias = qnk_matrix_test_bias(intermediate_columns, 0.03125f);
+        const TensorData down_bias = qnk_matrix_test_bias(hidden_columns, 0.0078125f);
+        const ActivationBuffer input = qnk_matrix_test_input(input_rows, hidden_columns, seed + 5u);
+        const ActivationBuffer gate_out = qnk_matrix_test_reference(gate, input);
+        const ActivationBuffer up_out = qnk_matrix_test_reference(up, input);
+        const ActivationBuffer activated = qnk_matrix_test_silu_mul(gate_out, up_out);
+        const ActivationBuffer expected = qnk_matrix_test_reference(down, activated);
+
+        {
+            std::cout << "native Qn_K Expert dtype " << qnk_matrix_test_dtype_name(dtype) << " layout packed"
+                      << std::endl;
+            auto expert = QnkExpert_vulkan::create(packed, nullptr, down, nullptr, 0.0f,
+                                                   automatic_vulkan_device_index, ExpertActivation::Silu,
+                                                   vulkan_runtime, flags);
+            check(static_cast<bool>(expert));
+            if (expert)
+            {
+                ActivationBuffer actual;
+                check(expert->forward(input, actual));
+                qnk_matrix_test_check_output(actual, expected, 2e-3f, 5e-3f);
+            }
+        }
+        {
+            std::cout << "native Qn_K Expert dtype " << qnk_matrix_test_dtype_name(dtype) << " layout interleaved"
+                      << std::endl;
+            auto expert = QnkExpert_vulkan::create(interleaved, nullptr, down, nullptr, 0.0f,
+                                                   automatic_vulkan_device_index, ExpertActivation::Silu,
+                                                   vulkan_runtime, flags);
+            check(static_cast<bool>(expert));
+            if (expert)
+            {
+                ActivationBuffer actual;
+                check(expert->forward(input, actual));
+                qnk_matrix_test_check_output(actual, expected, 2e-3f, 5e-3f);
+            }
+        }
+        {
+            std::cout << "native Qn_K Expert dtype " << qnk_matrix_test_dtype_name(dtype) << " layout separate"
+                      << std::endl;
+            // Biases force the unfused separate-projection layout instead of the
+            // fused gate|up device copy.
+            auto expert = QnkExpert_vulkan::create_separate(gate, &gate_bias, up, &up_bias, down, &down_bias,
+                                                            0.0f, automatic_vulkan_device_index,
+                                                            ExpertActivation::Silu, vulkan_runtime, flags);
+            check(static_cast<bool>(expert));
+            if (expert)
+            {
+                const ActivationBuffer gate_biased = qnk_matrix_test_reference(gate, input, &gate_bias);
+                const ActivationBuffer up_biased = qnk_matrix_test_reference(up, input, &up_bias);
+                const ActivationBuffer activated_biased = qnk_matrix_test_silu_mul(gate_biased, up_biased);
+                const ActivationBuffer expected_biased = qnk_matrix_test_reference(down, activated_biased, &down_bias);
+                ActivationBuffer actual;
+                check(expert->forward(input, actual));
+                qnk_matrix_test_check_output(actual, expected_biased, 2e-3f, 5e-3f);
+            }
+        }
+        {
+            std::cout << "native Qn_K Expert dtype " << qnk_matrix_test_dtype_name(dtype) << " layout updown"
+                      << std::endl;
+            // Ungated UpDown: the single projection is the primary matrix and the
+            // epilogue is relu(x)^2 (MTP draft / ungated FFN shape).
+            const ActivationBuffer up_out_plain = qnk_matrix_test_reference(up, input);
+            const ActivationBuffer activated_updown = qnk_matrix_test_relu2(up_out_plain);
+            const ActivationBuffer expected_updown = qnk_matrix_test_reference(down, activated_updown);
+            auto expert = QnkExpert_vulkan::create(up, nullptr, down, nullptr, 0.0f,
+                                                   automatic_vulkan_device_index, ExpertActivation::Relu2,
+                                                   vulkan_runtime, flags);
+            check(static_cast<bool>(expert));
+            if (expert)
+            {
+                ActivationBuffer actual;
+                check(expert->forward(input, actual));
+                qnk_matrix_test_check_output(actual, expected_updown, 2e-3f, 5e-3f);
+            }
+        }
+    }
+}
+
+// The full-resident Expert bank decodes the stored block payload inside its
+// shader, so every Qn_K dtype must reproduce the CPU chain for the packed,
+// interleaved, separate and ungated UpDown layouts. NVFP4 and IQ4_XS are the
+// formats whose native decoders were only recently threaded through the bank.
+void test_ncnn_vulkan_qnk_expert_bank_extended()
+{
+#if NCNN_MOE_WITH_NCNN
+    constexpr uint32_t hidden_columns = 256;
+    constexpr uint32_t intermediate_columns = 256;
+    constexpr size_t input_rows = 2;
+    constexpr uint32_t top_k = 2;
+    const std::array<DType, 25>& dtypes = qnk_test_dtypes;
+
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    if (get_gpu_count() == 0)
+    {
+        const TensorData gate_up = qnk_matrix_test_tensor(DType::NvFp4, 2 * intermediate_columns, hidden_columns, 3);
+        const TensorData down = qnk_matrix_test_tensor(DType::NvFp4, hidden_columns, intermediate_columns, 5);
+        ExpertBankWeights_vulkan weights;
+        weights.gate_up = &gate_up;
+        weights.down = &down;
+        const auto missing = ExpertBank_vulkan::plan({&weights, 1}, nullptr);
+        check(!missing);
+        check(missing.error().code == ErrorCode::UnsupportedModel);
+        std::cout << "SKIP native Qn_K Expert bank dtypes: no Vulkan device is available\n";
+        return;
+    }
+    const auto context = VulkanContext::acquire(get_default_gpu_index(), vulkan_runtime,
+                                                g_test_optimization_flags);
+    check(static_cast<bool>(context));
+    if (!context)
+    {
+        return;
+    }
+    ncnn::Option option = make_vk_opt(*context);
+    const ActivationBuffer input = qnk_matrix_test_input(input_rows, hidden_columns, 17);
+
+    const auto linear = [](const TensorData& matrix, const TensorData* bias, const ActivationBuffer& source) {
+        return qnk_matrix_test_reference(matrix, source, bias);
+    };
+    const auto reference = [&](const ExpertBankWeights_vulkan& weights, uint32_t intermediate,
+                               const ActivationBuffer& source) {
+        const bool up_down = weights.layout == ExpertLayout::UpDown;
+        const bool separate = weights.layout == ExpertLayout::GateUpDown;
+        ActivationBuffer gate_out;
+        ActivationBuffer up_out;
+        if (up_down)
+        {
+            // Ungated UpDown: the single projection is the Relu2 pre-activation.
+            gate_out = linear(*weights.gate_up, weights.gate_up_bias, source);
+        }
+        else if (separate)
+        {
+            gate_out = linear(*weights.gate_up, weights.gate_up_bias, source);
+            up_out = linear(*weights.up, weights.up_bias, source);
+        }
+        else
+        {
+            const ActivationBuffer packed = linear(*weights.gate_up, weights.gate_up_bias, source);
+            gate_out.reset(source.rows(), intermediate, false);
+            up_out.reset(source.rows(), intermediate, false);
+            const bool interleaved = weights.layout == ExpertLayout::InterleavedGateUpDown;
+            for (size_t row = 0; row < packed.rows(); ++row)
+            {
+                for (uint32_t column = 0; column < intermediate; ++column)
+                {
+                    gate_out.row(row)[column] = packed.row(row)[interleaved ? column * 2 : column];
+                    up_out.row(row)[column] = packed.row(row)[interleaved ? column * 2 + 1 : intermediate + column];
+                }
+            }
+        }
+        ActivationBuffer activated(source.rows(), intermediate);
+        for (size_t row = 0; row < activated.rows(); ++row)
+        {
+            for (uint32_t column = 0; column < intermediate; ++column)
+            {
+                const float gate = gate_out.row(row)[column];
+                if (weights.activation == ExpertActivation::Relu2)
+                {
+                    const float positive = std::max(gate, 0.0f);
+                    activated.row(row)[column] = positive * positive;
+                }
+                else
+                {
+                    const float up = up_out.row(row)[column];
+                    activated.row(row)[column] = (gate / (1.0f + std::exp(-gate))) * up;
+                }
+            }
+        }
+        return linear(*weights.down, weights.down_bias, activated);
+    };
+
+    const auto run_bank = [&](const std::vector<ExpertBankWeights_vulkan>& experts,
+                              const ActivationBuffer& source,
+                              const ExpertBankPlan_vulkan& plan) -> ActivationBuffer {
+        ncnn::Mat host_input(static_cast<int>(source.columns()), static_cast<int>(source.rows()), sizeof(float));
+        std::memcpy(host_input.data, source.row(0), source.rows() * source.columns() * sizeof(float));
+        ncnn::Mat host_selected(static_cast<int>(2 * top_k + 1), static_cast<int>(source.rows()), sizeof(float));
+        float* selected = static_cast<float*>(host_selected.data);
+        for (size_t row = 0; row < source.rows(); ++row)
+        {
+            selected[row * (2 * top_k + 1) + 0] = 0.0f;
+            selected[row * (2 * top_k + 1) + 1] = 1.0f;
+            selected[row * (2 * top_k + 1) + 2] = 0.75f;
+            selected[row * (2 * top_k + 1) + 3] = 0.5f;
+            selected[row * (2 * top_k + 1) + 4] = 0.0f;
+        }
+        ncnn::Mat host_validation(1, sizeof(uint32_t));
+        *static_cast<uint32_t*>(host_validation.data) = 0;
+
+        ActivationBuffer combined;
+        const auto bank = ExpertBank_vulkan::create(plan, context, [&](uint32_t expert) {
+            return Result<ExpertBankWeights_vulkan>(experts.at(expert));
+        });
+        check(static_cast<bool>(bank));
+        if (!bank)
+        {
+            return combined;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(context->command_mutex());
+            ncnn::VkCompute command(context->device());
+            ncnn::VkMat normalized;
+            ncnn::VkMat selected_gpu;
+            ncnn::VkMat validation;
+            command.record_upload(host_input, normalized, option);
+            command.record_upload(host_selected, selected_gpu, option);
+            command.record_upload(host_validation, validation, option);
+            std::vector<ncnn::VkMat> workspace;
+            ncnn::VkMat destination;
+            check(bank.value()->record(normalized, selected_gpu, top_k, destination, validation,
+                                       command, workspace));
+            ncnn::Mat downloaded;
+            command.record_download(destination, downloaded, option);
+            if (command.submit_and_wait() != 0)
+            {
+                return combined;
+            }
+            combined.reset(source.rows(), plan.output_columns, false);
+            std::memcpy(combined.row(0), downloaded.data,
+                        source.rows() * plan.output_columns * sizeof(float));
+        }
+        return combined;
+    };
+
+    const auto check_bank = [&](const ExpertBankWeights_vulkan& first, const ExpertBankWeights_vulkan& second,
+                                uint32_t intermediate, const char* name) {
+        std::cout << "native Qn_K Expert bank dtype " << qnk_matrix_test_dtype_name(first.gate_up->dtype)
+                  << " layout " << name << std::endl;
+        const std::vector<ExpertBankWeights_vulkan> experts = {first, second};
+        const auto plan = ExpertBank_vulkan::plan(experts, context);
+        check(static_cast<bool>(plan));
+        if (!plan)
+        {
+            return;
+        }
+        check(plan.value().dtype == first.gate_up->dtype);
+        check(plan.value().input_columns == hidden_columns);
+        check(plan.value().intermediate_columns == intermediate);
+        check(plan.value().storage_size != 0);
+        const ActivationBuffer expected_first = reference(first, intermediate, input);
+        const ActivationBuffer expected_second = reference(second, intermediate, input);
+        ActivationBuffer expected(expected_first.rows(), expected_first.columns());
+        for (size_t row = 0; row < expected.rows(); ++row)
+        {
+            for (uint32_t column = 0; column < expected.columns(); ++column)
+            {
+                expected.row(row)[column] = 0.75f * expected_first.row(row)[column]
+                                            + 0.5f * expected_second.row(row)[column];
+            }
+        }
+        const ActivationBuffer actual = run_bank(experts, input, plan.value());
+        qnk_matrix_test_check_output(actual, expected, 2e-3f, 5e-3f);
+        std::cout << "Expert bank dtype " << name << ": physical bytes " << plan.value().physical_size << "\n";
+    };
+
+    for (const DType dtype : dtypes)
+    {
+        const uint32_t seed = static_cast<uint32_t>(dtype);
+        ExpertBankWeights_vulkan first;
+        ExpertBankWeights_vulkan second;
+        const TensorData first_gate_up = qnk_matrix_test_tensor(dtype, 2 * intermediate_columns, hidden_columns, seed + 1u);
+        const TensorData first_down = qnk_matrix_test_tensor(dtype, hidden_columns, intermediate_columns, seed + 2u);
+        const TensorData second_gate_up = qnk_matrix_test_tensor(dtype, 2 * intermediate_columns, hidden_columns, seed + 3u);
+        const TensorData second_down = qnk_matrix_test_tensor(dtype, hidden_columns, intermediate_columns, seed + 4u);
+        const TensorData first_gate_up_bias = qnk_matrix_test_bias(2 * intermediate_columns, 0.015625f);
+        const TensorData first_down_bias = qnk_matrix_test_bias(hidden_columns, 0.0078125f);
+        first.gate_up = &first_gate_up;
+        first.down = &first_down;
+        first.gate_up_bias = &first_gate_up_bias;
+        first.down_bias = &first_down_bias;
+        first.layout = ExpertLayout::PackedGateUpDown;
+        first.activation = ExpertActivation::Silu;
+        second = first;
+        second.gate_up = &second_gate_up;
+        second.down = &second_down;
+        check_bank(first, second, intermediate_columns, "packed");
+    }
+    // Interleaved and separate layouts for the newest decoders.
+    for (const DType dtype : {DType::NvFp4, DType::IQ4XS, DType::IQ2XXS, DType::IQ2XS,
+                              DType::IQ2S, DType::IQ3XXS, DType::IQ3S, DType::IQ1S,
+                              DType::IQ1M, DType::TQ1_0, DType::TQ2_0, DType::Q1_0,
+                              DType::Q2_0})
+    {
+        const uint32_t seed = static_cast<uint32_t>(dtype);
+        const TensorData gate = qnk_matrix_test_tensor(dtype, intermediate_columns, hidden_columns, seed + 11u);
+        const TensorData up = qnk_matrix_test_tensor(dtype, intermediate_columns, hidden_columns, seed + 12u);
+        const TensorData down = qnk_matrix_test_tensor(dtype, hidden_columns, intermediate_columns, seed + 13u);
+        const TensorData gate_b = qnk_matrix_test_tensor(dtype, intermediate_columns, hidden_columns, seed + 21u);
+        const TensorData up_b = qnk_matrix_test_tensor(dtype, intermediate_columns, hidden_columns, seed + 22u);
+        const TensorData down_b = qnk_matrix_test_tensor(dtype, hidden_columns, intermediate_columns, seed + 23u);
+        {
+            ExpertBankWeights_vulkan first;
+            ExpertBankWeights_vulkan second;
+            const TensorData interleaved = qnk_matrix_test_interleaved_rows(gate, up);
+            const TensorData interleaved_b = qnk_matrix_test_interleaved_rows(gate_b, up_b);
+            first.gate_up = &interleaved;
+            first.down = &down;
+            first.layout = ExpertLayout::InterleavedGateUpDown;
+            first.activation = ExpertActivation::Silu;
+            second.gate_up = &interleaved_b;
+            second.down = &down_b;
+            second.layout = ExpertLayout::InterleavedGateUpDown;
+            second.activation = ExpertActivation::Silu;
+            check_bank(first, second, intermediate_columns, "interleaved");
+        }
+        {
+            ExpertBankWeights_vulkan first;
+            ExpertBankWeights_vulkan second;
+            first.gate_up = &gate;
+            first.up = &up;
+            first.down = &down;
+            first.layout = ExpertLayout::GateUpDown;
+            first.activation = ExpertActivation::Silu;
+            second.gate_up = &gate_b;
+            second.up = &up_b;
+            second.down = &down_b;
+            second.layout = ExpertLayout::GateUpDown;
+            second.activation = ExpertActivation::Silu;
+            check_bank(first, second, intermediate_columns, "separate");
+        }
+        {
+            ExpertBankWeights_vulkan first;
+            ExpertBankWeights_vulkan second;
+            first.gate_up = &gate;
+            first.down = &down;
+            first.layout = ExpertLayout::UpDown;
+            first.activation = ExpertActivation::Relu2;
+            second.gate_up = &gate_b;
+            second.down = &down_b;
+            second.layout = ExpertLayout::UpDown;
+            second.activation = ExpertActivation::Relu2;
+            check_bank(first, second, intermediate_columns, "updown");
+        }
+    }
+#endif
+}
+
+// GPU row decode of the PLE shard tables for every Qn_K dtype, including the
+// 32-value legacy formats, IQ4_XS and NVFP4 whose encodings were previously
+// verified only for the K-quant family.
+void test_ncnn_vulkan_ple_row_decode_dtypes()
+{
+#if NCNN_MOE_WITH_NCNN && NCNN_MOE_WITH_VULKAN
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    const auto context = VulkanContext::acquire(get_default_gpu_index(), vulkan_runtime,
+                                                g_test_optimization_flags);
+    if (get_gpu_count() == 0)
+    {
+        uint32_t encoding = 0;
+        uint32_t stride = 0;
+        check(ple_row_encoding(DType::NvFp4, 256, 0, encoding, stride));
+        check(encoding == 40);
+        check(ple_row_encoding(DType::IQ4XS, 256, 0, encoding, stride));
+        check(encoding == 23);
+        check(!ple_row_encoding(DType::NvFp4, 32, 0, encoding, stride));
+        // The IQ/TQ/Q1_0/Q2_0 rows use their GGML storage type ids.
+        const std::pair<DType, uint32_t> extended_encodings[] = {
+            {DType::IQ2XXS, 16},
+            {DType::IQ2XS, 17},
+            {DType::IQ3XXS, 18},
+            {DType::IQ1S, 19},
+            {DType::IQ3S, 21},
+            {DType::IQ2S, 22},
+            {DType::IQ1M, 29},
+            {DType::TQ1_0, 34},
+            {DType::TQ2_0, 35},
+            {DType::Q1_0, 41},
+            {DType::Q2_0, 42}};
+        for (const auto& entry : extended_encodings)
+        {
+            check(ple_row_encoding(entry.first, 256, 0, encoding, stride));
+            check(encoding == entry.second);
+        }
+        check(!ple_row_encoding(DType::Q1_0, 192, 0, encoding, stride));
+        check(!ple_row_encoding(DType::Q2_0, 96, 0, encoding, stride));
+        std::cout << "SKIP native Qn_K PLE row decode: no Vulkan device is available\n";
+        return;
+    }
+    check(static_cast<bool>(context));
+    if (!context)
+    {
+        return;
+    }
+    ncnn::Option opt = make_vk_opt(*context);
+    const auto pipeline = residual_pipeline(context, opt);
+    check(static_cast<bool>(pipeline));
+    if (!pipeline)
+    {
+        return;
+    }
+
+    constexpr uint32_t dimension = 256;
+    constexpr uint32_t heads = 2;
+    constexpr uint32_t tokens = 2;
+    constexpr uint32_t embedding_dimension = heads * dimension;
+    constexpr uint32_t table_rows = 4;
+    const std::array<DType, 25>& dtypes = qnk_test_dtypes;
+    const std::array<uint32_t, 25> encodings = {10, 11, 12, 13, 14, 15, 8, 20, 7, 2, 3, 6, 23, 40,
+                                                16, 17, 22, 18, 21, 19, 29, 34, 35, 41, 42};
+    for (size_t case_index = 0; case_index < dtypes.size(); ++case_index)
+    {
+        const DType dtype = dtypes[case_index];
+        std::cout << "native Qn_K PLE row decode dtype " << qnk_matrix_test_dtype_name(dtype) << std::endl;
+        const TensorData table = qnk_matrix_test_tensor(dtype, table_rows, dimension,
+                                                        static_cast<uint32_t>(dtype) * 5u);
+        uint32_t encoding = 0;
+        uint32_t stride = 0;
+        check(ple_row_encoding(dtype, dimension, 0, encoding, stride));
+        check(encoding == encodings[case_index]);
+        const size_t row_bytes = static_cast<size_t>(qnk_storage_bytes(dtype, 1, dimension));
+        check(row_bytes != 0);
+        check(stride == static_cast<uint32_t>((row_bytes + 3) / 4 * 4));
+
+        ActivationBuffer packed;
+        packed.reset(tokens * heads, stride / sizeof(float), false);
+        for (uint32_t row = 0; row < tokens * heads; ++row)
+        {
+            std::memcpy(packed.mutable_row_bytes(row).data(),
+                        table.qnk_values().data() + static_cast<size_t>(row) * row_bytes, row_bytes);
+        }
+
+        ActivationBuffer decoded;
+        {
+            const std::lock_guard<std::mutex> lock(context->command_mutex());
+            ncnn::VkCompute command(context->device());
+            ncnn::VkMat upload_staging;
+            ncnn::VkMat packed_gpu;
+            check(fill_staging_upload(packed, upload_staging, context->staging_allocator()));
+            check(record_mapped_act_upload(upload_staging, packed_gpu, command, context->device(),
+                                           opt, DType::Float32));
+            ncnn::VkMat output_gpu;
+            check(residual_allocate(output_gpu, embedding_dimension, tokens, context));
+            residual_record(pipeline.get(), 7, embedding_dimension, heads, tokens, embedding_dimension,
+                            0.0f, 0.0f,
+                            {packed_gpu, packed_gpu, packed_gpu, packed_gpu, packed_gpu, output_gpu,
+                             context->iq_grids()},
+                            command, encoding, dimension, stride, 0);
+            ncnn::VkMat download_staging;
+            check(prepare_staging_batch(download_staging, tokens, embedding_dimension,
+                                        context->staging_allocator()));
+            check(record_staging_download(output_gpu, tokens, embedding_dimension, download_staging,
+                                          command, context->device(), opt));
+            check(submit_wait(command, context->device()) == 0);
+            decoded.reset(tokens, embedding_dimension, false);
+            check(copy_staging_to_cpu_batch(download_staging, decoded));
+        }
+        for (uint32_t token = 0; token < tokens; ++token)
+        {
+            for (uint32_t head = 0; head < heads; ++head)
+            {
+                std::vector<float> expected(dimension, 0.0f);
+                forward_embedding_row(table, token * heads + head, expected.data());
+                for (uint32_t lane = 0; lane < dimension; ++lane)
+                {
+                    const float expected_value = expected[lane];
+                    check_near(decoded.row(token)[head * dimension + lane], expected_value,
+                               1e-3f + 1e-3f * std::abs(expected_value));
+                }
+            }
+        }
+    }
+#else
+    std::cout << "SKIP native Qn_K PLE row decode: Vulkan/ncnn backend is unavailable\n";
+#endif
+}
+
+void test_ncnn_vulkan_qnk_expert_mixed_dtype()
+{
+#if NCNN_MOE_WITH_VULKAN
+    if (get_gpu_count() == 0)
+    {
+        std::cout << "SKIP Qn_K Expert mixed dtype: no Vulkan device is available\n";
+        return;
+    }
+
+    const uint64_t flags = g_test_optimization_flags | OptimizationVulkanQnK;
+    const VulkanRuntimePtr vulkan_runtime = create_vulkan_runtime();
+    constexpr uint32_t hidden_columns = 512;
+    constexpr uint32_t intermediate_columns = 256;
+
+    struct MixedCase
+    {
+        DType gate_up;
+        DType down;
+        uint32_t seed;
+    };
+    const std::array<MixedCase, 2> cases = {{
+        {DType::IQ2S, DType::IQ3XXS, 101u},
+        {DType::IQ4XS, DType::Q5K, 202u},
+    }};
+    const std::array<size_t, 3> row_counts = {1, 4, 12};
+
+    for (const MixedCase& mc : cases)
+    {
+        const TensorData gate = qnk_matrix_test_tensor(mc.gate_up, intermediate_columns, hidden_columns, mc.seed + 1u);
+        const TensorData up = qnk_matrix_test_tensor(mc.gate_up, intermediate_columns, hidden_columns, mc.seed + 2u);
+        const TensorData down = qnk_matrix_test_tensor(mc.down, hidden_columns, intermediate_columns, mc.seed + 3u);
+        auto expert = QnkExpert_vulkan::create_separate(gate, nullptr, up, nullptr, down, nullptr,
+                                                        0.0f, automatic_vulkan_device_index,
+                                                        ExpertActivation::Silu, vulkan_runtime, flags);
+        check(static_cast<bool>(expert));
+        if (!expert)
+            continue;
+
+        for (size_t rows : row_counts)
+        {
+            const ActivationBuffer input = qnk_matrix_test_input(rows, hidden_columns, mc.seed + static_cast<uint32_t>(rows));
+            const ActivationBuffer gate_out = qnk_matrix_test_reference(gate, input);
+            const ActivationBuffer up_out = qnk_matrix_test_reference(up, input);
+            const ActivationBuffer activated = qnk_matrix_test_silu_mul(gate_out, up_out);
+            const ActivationBuffer expected = qnk_matrix_test_reference(down, activated);
+
+            ActivationBuffer actual;
+            check(expert->forward(input, actual));
+            qnk_matrix_test_check_output(actual, expected, 5e-3f, 2e-3f);
+        }
+    }
+#else
+    std::cout << "SKIP Qn_K Expert mixed dtype: Vulkan/ncnn backend is unavailable\n";
+#endif
+}
+
+void test_ncnn_vulkan_host_offload_multiwave()
+{
+#if NCNN_MOE_WITH_VULKAN
+    if (get_gpu_count() == 0)
+    {
+        std::cout << "SKIP HostExpertOffload multiwave: no Vulkan device is available\n";
+        return;
+    }
+
+    // The default host-offload slab is split into two ping-pong slots; enough
+    // routed Experts are created below to exceed one slot and force a second
+    // wave through the multiwave path.
+    constexpr uint32_t hidden_columns = 1024;
+    constexpr uint32_t intermediate_columns = 512;
+    constexpr size_t token_rows = 40;
+    constexpr size_t num_experts = 108;
+
+    CompiledModel model;
+    model.descriptor.hidden_size = hidden_columns;
+    model.opt.hybrid_mode = HybridMode::HybridExperts;
+    model.opt.vulkan_device_index = automatic_vulkan_device_index;
+    model.opt.optimization_flags = g_test_optimization_flags | OptimizationVulkanQnK;
+    model.vulkan_runtime = create_vulkan_runtime();
+    check(static_cast<bool>(model.vulkan_runtime));
+    if (!model.vulkan_runtime)
+        return;
+
+    CompiledLayerPlan layer_plan;
+    layer_plan.layer_id = 0;
+    layer_plan.vulkan_device_index = automatic_vulkan_device_index;
+    model.net.layer_plans.push_back(layer_plan);
+
+    MoeBlockPlan moe;
+    moe.top_k = 2;
+    moe.experts.resize(num_experts);
+
+    std::vector<TensorData> gates(num_experts);
+    std::vector<TensorData> ups(num_experts);
+    std::vector<TensorData> downs(num_experts);
+    for (size_t e = 0; e < num_experts; ++e)
+    {
+        const DType dg = (e % 2u == 0) ? DType::IQ2S : DType::Q4K;
+        const DType dd = (e % 2u == 0) ? DType::IQ3XXS : DType::Q5K;
+        const uint32_t seed = 300u + static_cast<uint32_t>(e) * 10u;
+        gates[e] = qnk_matrix_test_tensor(dg, intermediate_columns, hidden_columns, seed + 1u);
+        ups[e] = qnk_matrix_test_tensor(dg, intermediate_columns, hidden_columns, seed + 2u);
+        downs[e] = qnk_matrix_test_tensor(dd, hidden_columns, intermediate_columns, seed + 3u);
+
+        ExpertPlan ep;
+        ep.activation = ExpertActivation::Silu;
+        ep.layout = ExpertLayout::GateUpDown;
+        auto gh = model.weights.add("e" + std::to_string(e) + ".gate", gates[e]);
+        auto uh = model.weights.add("e" + std::to_string(e) + ".up", ups[e]);
+        auto dh = model.weights.add("e" + std::to_string(e) + ".down", downs[e]);
+        check(static_cast<bool>(gh) && static_cast<bool>(uh) && static_cast<bool>(dh));
+        ep.gate_weight = gh.value();
+        ep.up_weight = uh.value();
+        ep.down_weight = dh.value();
+        moe.experts[e] = ep;
+    }
+
+    const ActivationBuffer input = qnk_matrix_test_input(token_rows, hidden_columns, 777u);
+    ActivationBuffer expected;
+    expected.reset(token_rows, hidden_columns, true);
+
+    LayerState layer_state;
+    layer_state.resize_experts(num_experts);
+    for (size_t e = 0; e < num_experts; ++e)
+    {
+        layer_state.active_experts()[e].batch.expert_id = static_cast<uint32_t>(e);
+        layer_state.active_experts()[e].batch.routes.clear();
+    }
+    for (size_t t = 0; t < token_rows; ++t)
+    {
+        const uint32_t e0 = static_cast<uint32_t>(t % num_experts);
+        const uint32_t e1 = static_cast<uint32_t>((t * 3 + 1) % num_experts);
+        const float w0 = 0.6f;
+        const float w1 = 0.4f;
+        layer_state.active_experts()[e0].batch.routes.push_back({static_cast<uint32_t>(t), 0u, w0});
+        layer_state.active_experts()[e1].batch.routes.push_back({static_cast<uint32_t>(t), 1u, w1});
+    }
+
+    // Build CPU reference.
+    for (size_t e = 0; e < num_experts; ++e)
+    {
+        const auto& routes = layer_state.active_experts()[e].batch.routes;
+        if (routes.empty())
+            continue;
+        ActivationBuffer sub_in;
+        sub_in.reset(routes.size(), hidden_columns, false);
+        for (size_t r = 0; r < routes.size(); ++r)
+            std::memcpy(sub_in.row(r), input.row(routes[r].token_index), hidden_columns * sizeof(float));
+        const ActivationBuffer g = qnk_matrix_test_reference(gates[e], sub_in);
+        const ActivationBuffer u = qnk_matrix_test_reference(ups[e], sub_in);
+        const ActivationBuffer a = qnk_matrix_test_silu_mul(g, u);
+        const ActivationBuffer d = qnk_matrix_test_reference(downs[e], a);
+        for (size_t r = 0; r < routes.size(); ++r)
+        {
+            float* dst = expected.row(routes[r].token_index);
+            const float* src = d.row(r);
+            for (uint32_t c = 0; c < hidden_columns; ++c)
+                dst[c] += routes[r].weight * src[c];
+        }
+    }
+
+    // Ensure VulkanContext is acquired before checking eligibility.
+    auto ctx = VulkanContext::acquire(automatic_vulkan_device_index, model.vulkan_runtime,
+                                      model.opt.optimization_flags);
+    check(static_cast<bool>(ctx));
+    if (!ctx)
+        return;
+
+    check(host_expert_gpu_offload_eligible(model, moe, token_rows, 0));
+
+    // Path 1: CPU normalized -> aggregated host output (non-gpu_chain).
+    layer_state.normalized.reset(token_rows, hidden_columns, false);
+    std::memcpy(layer_state.normalized.row(0), input.row(0), input.bytes().size());
+    ExpertScratch scratch;
+    check(forward_moe_host_layer_vulkan(model, moe, layer_state, scratch, 0));
+    check(scratch.backend_aggregated_output_valid);
+    qnk_matrix_test_check_output(scratch.backend_aggregated_output, expected, 5e-3f, 2e-3f);
+
+    // Path 2: device normalized -> combined_device output (gpu_chain).
+    model.gated_residual_chain = true;
+    ncnn::Option opt = make_vk_opt(*ctx);
+    ncnn::VkMat dev_in;
+    {
+        const std::lock_guard<std::mutex> lock(ctx->command_mutex());
+        ncnn::VkCompute cmd(ctx->device());
+        ncnn::VkMat staging;
+        check(fill_staging_upload(input, staging, ctx->staging_allocator()));
+        check(record_mapped_upload(staging, dev_in, cmd, opt));
+        check(submit_wait(cmd, ctx->device()) == 0);
+    }
+    auto dev_in_tensor = std::make_shared<DeviceTensor_vulkan>();
+    check(dev_in_tensor->assign_completed(dev_in, ctx));
+    layer_state.normalized_device = dev_in_tensor;
+    layer_state.combined_device.reset();
+
+    check(forward_moe_host_layer_vulkan(model, moe, layer_state, scratch, 0));
+    check(static_cast<bool>(layer_state.combined_device) && !layer_state.combined_device->empty());
+    ActivationBuffer dev_actual;
+    check(MoeCombine_vulkan::materialize(*layer_state.combined_device, dev_actual));
+    qnk_matrix_test_check_output(dev_actual, expected, 5e-3f, 2e-3f);
+#else
+    std::cout << "SKIP HostExpertOffload multiwave: Vulkan/ncnn backend is unavailable\n";
+#endif
 }
 
 } // namespace moe

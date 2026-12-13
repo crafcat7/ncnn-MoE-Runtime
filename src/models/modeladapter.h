@@ -65,6 +65,11 @@ float optional_manifest_float(const std::string& json, const std::string& key, f
 [[nodiscard]] Result<TensorData> select_tensor_rows(const TensorData& source,
                                                     const std::vector<uint32_t>& rows);
 
+// Concatenate two gated projections into one packed gate/up matrix without
+// dequantizing blockwise FP8 or Qn_K (Q2_K/Q4_K/Q8_0/...) weights.
+[[nodiscard]] Result<TensorData> fuse_expert_gate_up_rows(const TensorData& gate,
+                                                          const TensorData& up);
+
 [[nodiscard]] Result<void> add_bfloat16_slice(WeightMapping& mapping,
                                               const SafetensorsArchive& archive,
                                               const std::string& target_name,

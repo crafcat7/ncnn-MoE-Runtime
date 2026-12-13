@@ -330,7 +330,9 @@ Result<void> finalize_expert(WeightStore& weights,
     }
     if (expert.cache_key.empty())
     {
-        const auto quantized = [](DType dtype) { return dtype == DType::Int4 || is_qnk_dtype(dtype); };
+        const auto quantized = [](DType dtype) {
+            return dtype == DType::Int4 || dtype == DType::Float8E4M3 || is_qnk_dtype(dtype);
+        };
         if ((gate_up_weight && quantized(gate_up_weight->dtype))
             || (down_weight && quantized(down_weight->dtype))
             || (expert.up_weight != invalid_tensor_handle

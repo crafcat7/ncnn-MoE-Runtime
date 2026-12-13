@@ -137,9 +137,10 @@ static float scalar_qnk_dot_block(DType dtype, const uint8_t* block, const float
         return sum;
     }
     alignas(64) float decoded[qnk_block_elements];
+    const uint32_t block_size = qnk_block_size(dtype);
     qnk_dequantize_block(dtype, block, decoded);
     float sum = 0.0f;
-    for (uint32_t index = 0; index < qnk_block_elements; ++index)
+    for (uint32_t index = 0; index < block_size; ++index)
         sum += decoded[index] * input[index];
     return sum;
 }
@@ -155,27 +156,6 @@ static float scalar_qnk_dot_row(DType dtype,
     for (uint32_t block = 0; block < block_count; ++block)
         sum += qnk_dot_block(dtype, weights + static_cast<size_t>(block) * block_stride, input + static_cast<size_t>(block) * block_size);
     return sum;
-}
-
-static void scalar_qnk_gemm(const QnKPack& weights,
-                            const float* input,
-                            size_t input_stride,
-                            size_t token_count,
-                            float* output,
-                            size_t output_stride) noexcept
-{
-    const uint32_t block_size = qnk_block_size(weights.dtype);
-    for (size_t row = 0; row < weights.rows; ++row)
-    {
-        for (size_t token = 0; token < token_count; ++token)
-        {
-            const float* token_input = input + token * input_stride;
-            float sum = 0.0f;
-            for (uint32_t block = 0; block < weights.block_count; ++block)
-                sum += qnk_dot_block(weights.dtype, qnk_packed_block(weights, row, block), token_input + static_cast<size_t>(block) * block_size);
-            output[token * output_stride + row] = sum;
-        }
-    }
 }
 
 static void scalar_qnk_q8k_quantize(const float* source, uint8_t* output, uint32_t columns) noexcept
@@ -240,11 +220,6 @@ void register_scalar_qnk_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept
     ops.qnk_q8_row = scalar_qnk_q8_row;
     caps.qnk_q8_supported = false;
     caps.qnk_i8mm_supported = false;
-}
-
-void register_scalar_qnk_macro_ops(CpuMacroOps& ops) noexcept
-{
-    ops.qnk_gemm = scalar_qnk_gemm;
 }
 
 } // namespace moe

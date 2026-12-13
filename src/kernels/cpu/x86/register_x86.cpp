@@ -2,6 +2,7 @@
 
 #include "kernels/cpu/x86/vector_x86_internal.h"
 #include "kernels/cpu/x86/x86_internal.h"
+#include "kernels/qnk.h"
 #include "ncnn/moe/runtime.h"
 
 namespace ncnn {
@@ -56,11 +57,18 @@ void register_x86_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t ena
         ops.mxfp4_q8_quantize = avx2_mxfp4_q8_quantize;
 
         ops.qnk_dequantize_block_32 = avx2_qnk_deq32;
+        ops.qnk_dequantize_block_256 = avx2_qnk_dequantize_block_256;
         ops.qnk_dot_block = avx2_qnk_dot_block;
         ops.qnk_dot_row = avx2_qnk_dot_row;
         ops.qnk_q8k_quantize = avx2_qnk_q8k_quantize;
         ops.qnk_q8_quant = avx2_qnk_q8_quant;
         ops.qnk_q8_row = avx2_qnk_q8_row;
+        ops.qnk_q8_row_multi = avx2_qnk_q8_row_multi;
+        ops.qnk_q8k_row = avx2_qnk_q8k_row;
+        // The 256-bit x8-repacked tile kernels are not admitted: cross-ISA
+        // validation against the per-block int8 dot shows the AVX2 fallbacks
+        // misread the Q4_K/Q5_K 12-byte scale groups and the signed Q6_K
+        // scales. AVX2 targets keep the correct per-row q8_K/float tile paths.
 
         caps.active_isa_flags |= CpuIsaX86Avx2Fma;
         caps.arch_name = "x86-avx2";
@@ -121,7 +129,29 @@ void register_x86_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t ena
         ops.mxfp4_q8_quantize = avx512_mxfp4_q8_quantize;
 
         ops.qnk_dot_block = avx512_qnk_dot_block;
+        ops.qnk_dequantize_block_256 = avx512_qnk_dequantize_block_256;
         ops.qnk_q8k_quantize = avx512_qnk_q8k_quantize;
+        if ((enabled_isa & CpuIsaX86Avx512Vnni) != 0)
+        {
+            ops.qnk_q8k_row = avx512_qnk_q8k_row;
+            ops.qnk_q8k_row_multi = avx512_qnk_q8k_row_multi;
+            ops.qnk_repack_tile16x4 = avx512_qnk_repack_tile16x4;
+        }
+        else if (ops.qnk_q8k_row == nullptr)
+        {
+            ops.qnk_q8k_row = avx2_qnk_q8k_row;
+        }
+        if (ops.qnk_dequantize_block_32 == nullptr)
+            ops.qnk_dequantize_block_32 = avx2_qnk_deq32;
+        if (ops.qnk_dot_row == nullptr)
+            ops.qnk_dot_row = avx2_qnk_dot_row;
+        if (ops.qnk_q8_quant == nullptr)
+            ops.qnk_q8_quant = avx2_qnk_q8_quant;
+        if (ops.qnk_q8_row == nullptr)
+            ops.qnk_q8_row = avx2_qnk_q8_row;
+        if (ops.qnk_q8_row_multi == nullptr)
+            ops.qnk_q8_row_multi = avx2_qnk_q8_row_multi;
+        caps.qnk_q8_supported = true;
 
         caps.active_isa_flags |= CpuIsaX86Avx512;
         caps.arch_name = "x86-avx512";
@@ -172,7 +202,6 @@ void register_x86_macro_ops(CpuMacroOps& ops, uint64_t enabled_isa) noexcept
         ops.mxfp4_q8_matmul_rows2 = avx2_mxfp4_q8_matmul_rows2;
         ops.mxfp4_q8_matmul_row_pairs = avx2_mxfp4_q8_matmul_row_pairs;
         ops.mxfp4_q8_packed_gemm = avx2_mxfp4_q8_packed_gemm;
-        ops.qnk_gemm = avx2_qnk_gemm;
     }
     if ((enabled_isa & CpuIsaX86Avx512) != 0)
     {
@@ -183,7 +212,6 @@ void register_x86_macro_ops(CpuMacroOps& ops, uint64_t enabled_isa) noexcept
         ops.mxfp4_matmul_rows2 = avx512_mxfp4_matmul_rows2;
         ops.mxfp4_matmul_row_pairs = avx512_mxfp4_matmul_row_pairs;
         ops.mxfp4_q8_packed_gemm = avx512_mxfp4_q8_packed_gemm;
-        ops.qnk_gemm = avx512_qnk_gemm;
     }
     if ((enabled_isa & CpuIsaX86Avx512) != 0
         && (enabled_isa & CpuIsaX86Avx512Bf16) != 0)

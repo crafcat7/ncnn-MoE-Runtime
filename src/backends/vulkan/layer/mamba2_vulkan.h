@@ -18,7 +18,9 @@ namespace moe {
 
 class ActivationBuffer;
 class Bfloat16Linear_vulkan;
+class Float8Linear_vulkan;
 class Linear;
+class QnkLinear_vulkan;
 class VulkanContext;
 struct LayerCache;
 struct TensorData;
@@ -28,10 +30,16 @@ class Mamba2_vulkan
 public:
     ~Mamba2_vulkan();
 
+    // in/out projection operators are selected mutually exclusively: BF16 fast
+    // path, native Qn_K/INT4/MXFP4 decode chain, blockwise FP8, or FP32.
     [[nodiscard]] static std::shared_ptr<Mamba2_vulkan> create(const std::shared_ptr<Bfloat16Linear_vulkan>& bf16_in,
                                                                const std::shared_ptr<Bfloat16Linear_vulkan>& bf16_out,
                                                                const std::shared_ptr<Linear>& fp32_in,
                                                                const std::shared_ptr<Linear>& fp32_out,
+                                                               const std::shared_ptr<QnkLinear_vulkan>& qnk_in,
+                                                               const std::shared_ptr<QnkLinear_vulkan>& qnk_out,
+                                                               const std::shared_ptr<Float8Linear_vulkan>& fp8_in,
+                                                               const std::shared_ptr<Float8Linear_vulkan>& fp8_out,
                                                                const TensorData& conv_weight,
                                                                const TensorData* conv_bias,
                                                                const TensorData& a_log,

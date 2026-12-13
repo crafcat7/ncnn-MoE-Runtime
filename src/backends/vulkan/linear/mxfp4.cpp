@@ -25,6 +25,18 @@
 namespace ncnn {
 namespace moe {
 
+// Must stay in sync with the gated epilogues implemented by
+// mxfp4_gate_up.comp / mxfp4_row_tile.comp / mxfp4_indexed.comp /
+// expertbank.comp (plus the ungated UpDown ReLU^2 variant).
+static bool mxfp4_expert_activation_supported(ExpertActivation activation) noexcept
+{
+    return activation == ExpertActivation::Silu
+           || activation == ExpertActivation::DeepSeekSwiGlu
+           || activation == ExpertActivation::GeluTanh
+           || activation == ExpertActivation::GptOssSwiGlu
+           || activation == ExpertActivation::Relu2;
+}
+
 // --- MXFP4 pipeline & layout helpers -----------------------------------------
 
 static bool create_mxfp4_pipeline(const std::shared_ptr<VulkanContext>& context,
@@ -191,8 +203,7 @@ std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create_with_allocator(co
         return {};
 
     const bool direct_staging = upload_batch
-                                && dynamic_cast<VkWeightAllocator*>(weight_allocator)
-                                && has_flag(optimization_flags, OptimizationVulkanExpertDirectStaging);
+                                && dynamic_cast<VkWeightAllocator*>(weight_allocator) != nullptr;
     ncnn::Mat combined;
     std::span<uint8_t> packed_storage;
     if (direct_staging)
@@ -404,6 +415,7 @@ std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create_with_allocator(co
         || (!up_down && gate_up.shape[0] % 2 != 0)
         || down.shape[1] != (up_down ? gate_up.shape[0] : gate_up.shape[0] / 2)
         || activation_limit < 0.0f
+        || !mxfp4_expert_activation_supported(activation)
         || !gate_up.input_column_indices.empty() || !down.input_column_indices.empty())
         return {};
 
@@ -456,7 +468,8 @@ std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create_from_device_stora
         || (!up_down && gate_up.output_columns % 2 != 0)
         || gate_up.input_columns == 0 || down.output_columns == 0
         || down.input_columns != (up_down ? gate_up.output_columns : gate_up.output_columns / 2)
-        || activation_limit < 0.0f)
+        || activation_limit < 0.0f
+        || !mxfp4_expert_activation_supported(activation))
         return {};
 
     const auto create_projection = [&](const Mxfp4DeviceMatrixView_vulkan& matrix,
@@ -641,6 +654,7 @@ void Mxfp4Expert_vulkan::record(const ncnn::VkMat& input,
     const uint32_t intermediate_columns = down.input_columns;
     const uint32_t rows = static_cast<uint32_t>(input.h);
     const uint32_t act_mode = impl.activation == ExpertActivation::Relu2            ? 3
+                              : impl.activation == ExpertActivation::GeluTanh       ? 4
                               : impl.activation == ExpertActivation::Silu           ? 2
                               : impl.activation == ExpertActivation::DeepSeekSwiGlu ? 1
                                                                                     : 0;

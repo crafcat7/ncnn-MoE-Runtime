@@ -1,0 +1,1153 @@
+#version 450
+
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint weight_format = 2u;
+// PASS_MODE: 0 = gate_up + activation, 1 = down projection.
+layout(constant_id = 1) const uint PASS_MODE = 0u;
+
+layout(binding = 0) readonly buffer input_blob
+{ float input_data[]; };
+layout(binding = 0) readonly buffer input_blob_v4
+{ vec4 input_data_v4[]; };
+layout(binding = 1) readonly buffer weight_blob
+{ uint weights[]; };
+layout(binding = 1) readonly buffer weight_blob_v4
+{ uvec4 weights_v4[]; };
+layout(binding = 2) readonly buffer selected_blob
+{ float selected[]; };
+layout(binding = 3) writeonly buffer output_blob
+{ float output_data[]; };
+layout(binding = 4) readonly buffer iq_grid_blob
+{ uint iq_grid_words[]; };
+
+layout(push_constant) uniform parameter
+{
+    uint input_columns;
+    uint intermediate_columns;
+    uint output_columns;
+    uint expert_count;
+    uint top_k;
+    uint rows;
+    uint gate_stride;
+    uint gate_scales;
+    uint gate_bias;
+    uint down_weights;
+    uint down_stride;
+    uint down_scales;
+    uint down_bias;
+    // 0 = GptOss SwiGLU, 1 = gated SiLU/SwiGLU, 2 = ungated ReLU^2, 3 = GELU-tanh.
+    uint activation;
+    float activation_limit;
+    uint scale_row_size;
+    uint group_size;
+}
+p;
+
+float gelu_tanh(float value)
+{
+    const float coefficient = 0.7978845608028654;
+    const float cubic = 0.044715;
+    return 0.5 * value * (1.0 + tanh(coefficient * (value + cubic * value * value * value)));
+}
+
+float bank_gated_result(float gate, float up)
+{
+    if (p.activation == 3u)
+        return gelu_tanh(gate) * up;
+    if (p.activation == 0u)
+        return (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0);
+    return (gate / (1.0 + exp(-gate))) * up;
+}
+
+float eval_relu2(float value)
+{
+    const float r = max(value, 0.0);
+    return r * r;
+}
+
+uint weight_byte(uint base, uint index)
+{
+    return (weights[base + (index >> 2)] >> ((index & 3u) * 8u)) & 255u;
+}
+
+float native_weight(uint base, uint index)
+{
+    if (weight_format == 0u) return uintBitsToFloat(weights[base + index]);
+    return uintBitsToFloat(((weights[base + (index >> 1)] >> ((index & 1u) * 16u)) & 65535u) << 16);
+}
+
+vec4 bf16_first(uvec4 word)
+{
+    return vec4(uintBitsToFloat((word.x & 0xffffu) << 16u),
+                uintBitsToFloat(word.x & 0xffff0000u),
+                uintBitsToFloat((word.y & 0xffffu) << 16u),
+                uintBitsToFloat(word.y & 0xffff0000u));
+}
+
+vec4 bf16_second(uvec4 word)
+{
+    return vec4(uintBitsToFloat((word.z & 0xffffu) << 16u),
+                uintBitsToFloat(word.z & 0xffff0000u),
+                uintBitsToFloat((word.w & 0xffffu) << 16u),
+                uintBitsToFloat(word.w & 0xffff0000u));
+}
+
+uint bank_byte(uint index)
+{
+    return (weights[index >> 2] >> ((index & 3u) * 8u)) & 255u;
+}
+
+uint bank_u16(uint index)
+{
+    const uint shift = (index & 3u) * 8u;
+    const uint first = weights[index >> 2u] >> shift;
+    return (shift <= 16u ? first : first | (weights[(index >> 2u) + 1u] << 8u)) & 65535u;
+}
+
+uint bank_u32(uint index)
+{
+    const uint shift = (index & 3u) * 8u;
+    const uint first = weights[index >> 2u];
+    return shift == 0u ? first : (first >> shift) | (weights[(index >> 2u) + 1u] << (32u - shift));
+}
+
+float bank_f16(uint index)
+{
+    return unpackHalf2x16(bank_u16(index)).x;
+}
+
+const int bank_iq4_nl_values[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
+                                           1, 13, 25, 38, 53, 69, 89, 113);
+const int bank_fp4_values_doubled[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12,
+                                                0, -1, -2, -3, -4, -6, -8, -12);
+
+float bank_ue4m3_to_fp32(uint value)
+{
+    if (value == 0u || value == 0x7fu)
+        return 0.0;
+    const uint exponent = (value >> 3u) & 15u;
+    const uint mantissa = value & 7u;
+    if (exponent == 0u)
+        return float(mantissa) * (1.0 / 1024.0);
+    const float scale = uintBitsToFloat((exponent + 119u) << 23u);
+    return scale * (1.0 + float(mantissa) * 0.125);
+}
+
+float bank_float8_e4m3(uint value)
+{
+    const uint magnitude = value & 127u;
+    const uint exponent = magnitude >> 3u;
+    const uint mantissa = magnitude & 7u;
+    float decoded = exponent == 0u ? float(mantissa) * 0.001953125
+                                   : uintBitsToFloat(((exponent + 120u) << 23u) | (mantissa << 20u));
+    return (value & 128u) == 0u ? decoded : -decoded;
+}
+
+int bank_signed_byte(uint value)
+{
+    return value < 128u ? int(value) : int(value) - 256;
+}
+
+void bank_scale_min_k4(uint block, int index, out uint scale, out uint minimum)
+{
+    const uint scales = block + 4u;
+    if (index < 4)
+    {
+        scale = bank_byte(scales + uint(index)) & 63u;
+        minimum = bank_byte(scales + uint(index + 4)) & 63u;
+    }
+    else
+    {
+        scale = (bank_byte(scales + uint(index + 4)) & 15u)
+                | ((bank_byte(scales + uint(index - 4)) >> 6u) << 4u);
+        minimum = (bank_byte(scales + uint(index + 4)) >> 4u)
+                  | ((bank_byte(scales + uint(index)) >> 6u) << 4u);
+    }
+}
+
+int bank_q3_scale(uint block, uint index)
+{
+    const uint low = (bank_byte(block + 96u + (index & 7u)) >> (index < 8u ? 0u : 4u)) & 15u;
+    const uint high = (bank_byte(block + 104u + (index & 3u)) >> ((index >> 2u) * 2u)) & 3u;
+    return int(low | (high << 4u));
+}
+
+uint bank_qnk_block_size(uint type)
+{
+    if (type == 27u)
+        return 128u;
+    if (type == 28u)
+        return 64u;
+    return (type >= 9u && type <= 14u) ? 32u : (type == 16u ? 64u : 256u);
+}
+
+uint bank_qnk_block_bytes(uint type)
+{
+    if (type == 0u) return 84u;
+    if (type == 1u) return 110u;
+    if (type == 2u) return 144u;
+    if (type == 3u) return 176u;
+    if (type == 4u) return 210u;
+    if (type == 5u) return 292u;
+    if (type == 9u) return 34u;
+    if (type == 10u) return 18u;
+    if (type == 11u) return 24u;
+    if (type == 12u) return 18u;
+    if (type == 13u) return 20u;
+    if (type == 14u) return 22u;
+    if (type == 15u) return 136u;
+    if (type == 18u) return 66u;
+    if (type == 19u) return 74u;
+    if (type == 20u) return 82u;
+    if (type == 21u) return 98u;
+    if (type == 22u) return 110u;
+    if (type == 23u) return 50u;
+    if (type == 24u) return 56u;
+    if (type == 25u) return 54u;
+    if (type == 26u) return 66u;
+    if (type == 27u) return 18u;
+    if (type == 28u) return 18u;
+    return 36u;
+}
+
+uint bank_qnk_row_bytes(uint type, uint columns)
+{
+    return (columns / bank_qnk_block_size(type)) * bank_qnk_block_bytes(type);
+}
+
+#define BANK_IQ1S_GRID_OFFSET   0u
+#define BANK_IQ2XXS_GRID_OFFSET 1024u
+#define BANK_IQ2XS_GRID_OFFSET  1536u
+#define BANK_IQ2S_GRID_OFFSET   2560u
+#define BANK_IQ3XXS_GRID_OFFSET 4608u
+#define BANK_IQ3S_GRID_OFFSET   4864u
+
+uint bank_grid_word(uint base, uint index)
+{
+    return iq_grid_words[base + index];
+}
+
+uint bank_grid_u64(uint base, uint index, uint upper)
+{
+    return iq_grid_words[base + index * 2u + upper];
+}
+
+uint bank_grid_u16(uint base, uint index)
+{
+    const uint word = iq_grid_words[base + (index >> 1u)];
+    return (word >> ((index & 1u) * 16u)) & 0xffffu;
+}
+
+vec4 bank_grid_bytes(uint word)
+{
+    return vec4(float(word & 255u), float((word >> 8u) & 255u),
+                float((word >> 16u) & 255u), float(word >> 24u));
+}
+
+float bank_grid_ternary(uint packed, uint index)
+{
+    const uint bits = (packed >> (2u * index)) & 3u;
+    return float(int(bits) - int((bits & 2u) << 1u));
+}
+
+vec4 bank_grid_ternary4(uint packed, uint first)
+{
+    return vec4(bank_grid_ternary(packed, first + 0u), bank_grid_ternary(packed, first + 1u),
+                bank_grid_ternary(packed, first + 2u), bank_grid_ternary(packed, first + 3u));
+}
+
+vec4 bank_grid_signs(vec4 magnitude, uint signs, uint first_bit)
+{
+    return vec4((signs & (1u << (first_bit + 0u))) != 0u ? -magnitude.x : magnitude.x,
+                (signs & (1u << (first_bit + 1u))) != 0u ? -magnitude.y : magnitude.y,
+                (signs & (1u << (first_bit + 2u))) != 0u ? -magnitude.z : magnitude.z,
+                (signs & (1u << (first_bit + 3u))) != 0u ? -magnitude.w : magnitude.w);
+}
+
+uint bank_iq2_signs(uint sign7)
+{
+    return sign7 | (uint(bitCount(sign7)) << 7u);
+}
+
+void bank_decode_iq8(uint block, uint type, uint lane, out vec4 low, out vec4 high)
+{
+    const uint group = lane >> 2u;
+    const uint within = lane & 3u;
+    if (type == 18u)
+    {
+        const uint base = block + 2u + group * 8u;
+        const uint signscale = bank_u32(base + 4u);
+        const float db = bank_f16(block) * (0.5 + float(signscale >> 28u)) * 0.25;
+        const uint signs = bank_iq2_signs((signscale >> (7u * within)) & 127u);
+        const uint index = bank_byte(base + within);
+        low = bank_grid_signs(bank_grid_bytes(bank_grid_u64(BANK_IQ2XXS_GRID_OFFSET, index, 0u)) * db, signs, 0u);
+        high = bank_grid_signs(bank_grid_bytes(bank_grid_u64(BANK_IQ2XXS_GRID_OFFSET, index, 1u)) * db, signs, 4u);
+        return;
+    }
+    if (type == 19u)
+    {
+        const uint code = bank_u16(block + 2u + (4u * group + within) * 2u);
+        const float db = bank_f16(block)
+                         * (0.5 + float((bank_byte(block + 66u + group) >> (4u * (within >> 1u))) & 15u)) * 0.25;
+        const uint signs = bank_iq2_signs(code >> 9u);
+        const uint index = code & 511u;
+        low = bank_grid_signs(bank_grid_bytes(bank_grid_u64(BANK_IQ2XS_GRID_OFFSET, index, 0u)) * db, signs, 0u);
+        high = bank_grid_signs(bank_grid_bytes(bank_grid_u64(BANK_IQ2XS_GRID_OFFSET, index, 1u)) * db, signs, 4u);
+        return;
+    }
+    if (type == 20u)
+    {
+        const uint qh = bank_byte(block + 66u + group);
+        const uint code = bank_byte(block + 2u + 4u * group + within) | ((qh << (8u - 2u * within)) & 0x300u);
+        const float db = bank_f16(block)
+                         * (0.5 + float((bank_byte(block + 74u + group) >> (4u * (within >> 1u))) & 15u)) * 0.25;
+        const uint signs = bank_byte(block + 34u + 4u * group + within);
+        low = bank_grid_signs(bank_grid_bytes(bank_grid_u64(BANK_IQ2S_GRID_OFFSET, code, 0u)) * db, signs, 0u);
+        high = bank_grid_signs(bank_grid_bytes(bank_grid_u64(BANK_IQ2S_GRID_OFFSET, code, 1u)) * db, signs, 4u);
+        return;
+    }
+    if (type == 21u)
+    {
+        const uint packed = bank_u32(block + 66u + 4u * group);
+        const float db = bank_f16(block) * (0.5 + float(packed >> 28u)) * 0.5;
+        const uint signs = bank_iq2_signs((packed >> (7u * within)) & 127u);
+        low = bank_grid_signs(bank_grid_bytes(bank_grid_word(BANK_IQ3XXS_GRID_OFFSET, bank_byte(block + 2u + 8u * group + 2u * within))) * db, signs, 0u);
+        high = bank_grid_signs(bank_grid_bytes(bank_grid_word(BANK_IQ3XXS_GRID_OFFSET, bank_byte(block + 3u + 8u * group + 2u * within))) * db, signs, 4u);
+        return;
+    }
+    if (type == 22u)
+    {
+        const uint pair = group >> 1u;
+        const uint subblock = group & 1u;
+        const uint qh = bank_byte(block + 66u + group);
+        const uint offsets = block + 2u + pair * 16u + subblock * 8u + 2u * within;
+        const uint code0 = bank_byte(offsets) | ((qh << (8u - 2u * within)) & 0x100u);
+        const uint code1 = bank_byte(offsets + 1u) | ((qh << (7u - 2u * within)) & 0x100u);
+        const uint signs = bank_byte(block + 74u + pair * 8u + subblock * 4u + within);
+        const float db = bank_f16(block)
+                         * (1.0 + 2.0 * float((bank_byte(block + 106u + pair) >> (4u * subblock)) & 15u));
+        low = bank_grid_signs(bank_grid_bytes(bank_grid_word(BANK_IQ3S_GRID_OFFSET, code0)) * db, signs, 0u);
+        high = bank_grid_signs(bank_grid_bytes(bank_grid_word(BANK_IQ3S_GRID_OFFSET, code1)) * db, signs, 4u);
+        return;
+    }
+    if (type == 23u)
+    {
+        const uint high_bits = bank_u16(block + 34u + group * 2u);
+        const float dl = bank_f16(block) * (2.0 * float((high_bits >> 12u) & 7u) + 1.0);
+        const float delta = (high_bits & 0x8000u) != 0u ? -0.125 : 0.125;
+        const uint code = bank_byte(block + 2u + 4u * group + within) | (((high_bits >> (3u * within)) & 7u) << 8u);
+        const uint packed = bank_grid_u16(BANK_IQ1S_GRID_OFFSET, code);
+        low = dl * (bank_grid_ternary4(packed, 0u) + vec4(delta));
+        high = dl * (bank_grid_ternary4(packed, 4u) + vec4(delta));
+        return;
+    }
+    // IQ1_M (24): four packed 3-bit scale tuples carry the FP16 scale and multipliers.
+    const uint qh = bank_byte(block + 32u + 2u * group + (within >> 1u)) >> (4u * (within & 1u));
+    const uint code = bank_byte(block + 4u * group + within) | ((qh & 7u) << 8u);
+    const uint scale0 = bank_u16(block + 48u);
+    const uint scale1 = bank_u16(block + 50u);
+    const uint scale2 = bank_u16(block + 52u);
+    const uint scale3 = bank_u16(block + 54u);
+    const uint scale_bits = (scale0 >> 12u) | ((scale1 >> 8u) & 0x00f0u)
+                            | ((scale2 >> 4u) & 0x0f00u) | (scale3 & 0xf000u);
+    const uint group_scale = bank_u16(block + 48u + (group >> 1u) * 2u);
+    const uint shift = (group & 1u) * 6u + (within >= 2u ? 3u : 0u);
+    const float dl = unpackHalf2x16(scale_bits).x * (2.0 * float((group_scale >> shift) & 7u) + 1.0);
+    const float delta = (qh & 8u) != 0u ? -0.125 : 0.125;
+    const uint packed = bank_grid_u16(BANK_IQ1S_GRID_OFFSET, code);
+    low = dl * (bank_grid_ternary4(packed, 0u) + vec4(delta));
+    high = dl * (bank_grid_ternary4(packed, 4u) + vec4(delta));
+}
+
+uint bank_pow3(uint digit)
+{
+    return digit == 0u ? 1u : (digit == 1u ? 3u : (digit == 2u ? 9u : (digit == 3u ? 27u : 81u)));
+}
+
+float bank_tq1_value(uint block, uint index)
+{
+    uint qbyte;
+    uint digit;
+    if (index < 160u)
+    {
+        qbyte = bank_byte(block + index % 32u);
+        digit = index / 32u;
+    }
+    else if (index < 240u)
+    {
+        qbyte = bank_byte(block + 32u + (index - 160u) % 16u);
+        digit = (index - 160u) / 16u;
+    }
+    else
+    {
+        qbyte = bank_byte(block + 48u + (index - 240u) % 4u);
+        digit = (index - 240u) / 4u;
+    }
+    const uint code = (qbyte * bank_pow3(digit)) & 255u;
+    const uint trit = (code * 3u) >> 8u;
+    return bank_f16(block + 52u) * float(int(trit) - 1);
+}
+
+float bank_tq2_value(uint block, uint index)
+{
+    const uint chunk = index >> 7u;
+    const uint level = (index >> 5u) & 3u;
+    const uint code = (bank_byte(block + chunk * 32u + (index & 31u)) >> (level * 2u)) & 3u;
+    return bank_f16(block + 64u) * float(int(code) - 1);
+}
+
+float bank_qnk_dot(uint row_bytes, uint type, uint input_base, uint columns, uint lane)
+{
+    float sum = 0.0;
+    const uint block_size = bank_qnk_block_size(type);
+    const uint block_bytes = bank_qnk_block_bytes(type);
+    const uint block_count = columns / block_size;
+    if (type == 0u)
+    {
+        const uint q_lane_off = (lane >> 4u) * 32u + ((lane & 2u) != 0u ? 16u : 0u) + (lane & 1u) * 8u;
+        const uint chunk_shift = ((lane >> 2u) & 3u) * 2u;
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const uint scale_min = bank_byte(base + (lane >> 1u));
+            const float scale = bank_f16(base + 80u) * float(scale_min & 15u);
+            const float min_val = bank_f16(base + 82u) * float(scale_min >> 4u);
+            const uint q_base = base + 16u + q_lane_off;
+            const uint qw0 = bank_u32(q_base);
+            const uint qw1 = bank_u32(q_base + 4u);
+            const uint first_col = block * 256u + lane * 8u;
+            for (uint offset = 0u; offset < 8u; ++offset)
+            {
+                const uint qbyte = ((offset < 4u ? qw0 : qw1) >> ((offset & 3u) * 8u)) & 255u;
+                sum += (scale * float((qbyte >> chunk_shift) & 3u) - min_val)
+                       * input_data[input_base + first_col + offset];
+            }
+        }
+    }
+    else if (type == 1u)
+    {
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const float scale = bank_f16(base + 108u);
+            const int subscale = bank_q3_scale(base, lane >> 1u) - 32;
+            const uint low_base = base + 32u + (lane >> 4u) * 32u + (lane & 3u) * 8u;
+            const uint high_base = base + (lane & 3u) * 8u;
+            const uint lw0 = bank_u32(low_base);
+            const uint lw1 = bank_u32(low_base + 4u);
+            const uint hw0 = bank_u32(high_base);
+            const uint hw1 = bank_u32(high_base + 4u);
+            const uint first_column = block * 256u + lane * 8u;
+            for (uint offset = 0u; offset < 8u; ++offset)
+            {
+                const uint shift = (offset & 3u) * 8u;
+                const uint code = ((offset < 4u ? lw0 : lw1) >> (shift + ((lane & 15u) >> 2u) * 2u)) & 3u;
+                const uint high_bit = ((offset < 4u ? hw0 : hw1) >> (shift + (lane >> 2u))) & 1u;
+                const int value = int(code) - (high_bit != 0u ? 0 : 4);
+                sum += scale * float(subscale * value) * input_data[input_base + first_column + offset];
+            }
+        }
+    }
+    else if (type == 2u || type == 3u)
+    {
+        const uint group_id = lane >> 3u;
+        const uint part_id = (lane >> 2u) & 1u;
+        const uint sublane_base = (lane & 3u) * 8u;
+        const uint scale_index = lane >> 2u;
+        const uint nibble_shift = part_id * 4u;
+        const uint high_bit_shift = scale_index;
+        const uint q_lane_off = (type == 2u ? 16u : 48u) + group_id * 32u + sublane_base;
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            uint sc = 0u;
+            uint mn = 0u;
+            bank_scale_min_k4(base, int(scale_index), sc, mn);
+            const float d = bank_f16(base);
+            const float min_val = bank_f16(base + 2u) * float(mn);
+            const uint qw0 = bank_u32(base + q_lane_off);
+            const uint qw1 = bank_u32(base + q_lane_off + 4u);
+            uint hw0 = 0u;
+            uint hw1 = 0u;
+            if (type == 3u)
+            {
+                const uint h_base = base + 16u + sublane_base;
+                hw0 = bank_u32(h_base);
+                hw1 = bank_u32(h_base + 4u);
+            }
+            const uint first_col = block * 256u + lane * 8u;
+            for (uint offset = 0u; offset < 8u; ++offset)
+            {
+                const uint shift = (offset & 3u) * 8u;
+                const uint qbyte = ((offset < 4u ? qw0 : qw1) >> shift) & 255u;
+                uint value = (qbyte >> nibble_shift) & 15u;
+                if (type == 3u)
+                {
+                    const uint hbyte = ((offset < 4u ? hw0 : hw1) >> shift) & 255u;
+                    value += ((hbyte >> high_bit_shift) & 1u) << 4u;
+                }
+                sum += (d * float(sc * value) - min_val) * input_data[input_base + first_col + offset];
+            }
+        }
+    }
+    else if (type == 4u)
+    {
+        const uint super_id = lane >> 4u;
+        const uint group_id = (lane >> 2u) & 3u;
+        const uint sublane_base = (lane & 3u) * 8u;
+        const uint low_off = super_id * 64u + ((group_id & 1u) != 0u ? 32u : 0u) + sublane_base;
+        const uint high_off = 128u + super_id * 32u + sublane_base;
+        const uint low_shift = group_id >= 2u ? 4u : 0u;
+        const uint high_shift = group_id * 2u;
+        const uint scale_off = 192u + (lane >> 1u);
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const float d = bank_f16(base + 208u);
+            const int sc = bank_signed_byte(bank_byte(base + scale_off));
+            const uint lw0 = bank_u32(base + low_off);
+            const uint lw1 = bank_u32(base + low_off + 4u);
+            const uint hw0 = bank_u32(base + high_off);
+            const uint hw1 = bank_u32(base + high_off + 4u);
+            const uint first_col = block * 256u + lane * 8u;
+            for (uint offset = 0u; offset < 8u; ++offset)
+            {
+                const uint shift = (offset & 3u) * 8u;
+                const uint low_b = ((offset < 4u ? lw0 : lw1) >> shift) & 255u;
+                const uint high_b = ((offset < 4u ? hw0 : hw1) >> shift) & 255u;
+                const uint val = ((low_b >> low_shift) & 15u) | (((high_b >> high_shift) & 3u) << 4u);
+                sum += d * float(sc * (int(val) - 32)) * input_data[input_base + first_col + offset];
+            }
+        }
+    }
+    else if (type == 5u)
+    {
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const float scale = uintBitsToFloat(bank_u32(base));
+            const uint first_col = block * 256u + lane * 8u;
+            const uint qw0 = bank_u32(base + 4u + lane * 8u);
+            const uint qw1 = bank_u32(base + 8u + lane * 8u);
+            for (uint offset = 0u; offset < 8u; ++offset)
+            {
+                const uint qbyte = ((offset < 4u ? qw0 : qw1) >> ((offset & 3u) * 8u)) & 255u;
+                sum += scale * float(bank_signed_byte(qbyte)) * input_data[input_base + first_col + offset];
+            }
+        }
+    }
+    else if (type == 15u)
+    {
+        const uint subblock = lane >> 2u;
+        const uint nibble_shift = ((lane >> 1u) & 1u) * 4u;
+        const uint q_off = 8u + subblock * 16u + (lane & 1u) * 8u;
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const uint scale_low = (bank_byte(base + 4u + (subblock >> 1u)) >> ((subblock & 1u) * 4u)) & 15u;
+            const uint scale_high = (bank_u16(base + 2u) >> (subblock * 2u)) & 3u;
+            const float scale = bank_f16(base) * float(int(scale_low | (scale_high << 4u)) - 32);
+            const uint qw0 = bank_u32(base + q_off);
+            const uint qw1 = bank_u32(base + q_off + 4u);
+            const uint first_col = block * 256u + lane * 8u;
+            for (uint offset = 0u; offset < 8u; ++offset)
+            {
+                const uint qbyte = ((offset < 4u ? qw0 : qw1) >> ((offset & 3u) * 8u)) & 255u;
+                const uint code = (qbyte >> nibble_shift) & 15u;
+                sum += scale * float(bank_iq4_nl_values[code]) * input_data[input_base + first_col + offset];
+            }
+        }
+    }
+    else if (type == 9u)
+    {
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const float weight = bank_f16(base) * float(bank_signed_byte(bank_byte(base + 2u + lane)));
+            sum += weight * input_data[input_base + block * 32u + lane];
+        }
+    }
+    else if (type >= 10u && type <= 14u)
+    {
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const float d = bank_f16(base);
+            float weight = 0.0;
+            if (type == 10u)
+            {
+                const uint packed = bank_byte(base + 2u + (lane & 15u));
+                const uint code = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
+                weight = d * float(bank_iq4_nl_values[code]);
+            }
+            else if (type == 11u)
+            {
+                const uint packed = bank_byte(base + 8u + (lane & 15u));
+                const uint low = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
+                const uint high = (bank_byte(base + 4u + (lane >> 3u)) >> (lane & 7u)) & 1u;
+                weight = d * float(low | (high << 4u)) + bank_f16(base + 2u);
+            }
+            else
+            {
+                const uint quant_offset = type == 12u ? 2u : (type == 13u ? 4u : 6u);
+                const uint packed = bank_byte(base + quant_offset + (lane & 15u));
+                const uint code = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
+                if (type == 12u)
+                    weight = d * float(int(code) - 8);
+                else if (type == 13u)
+                    weight = d * float(code) + bank_f16(base + 2u);
+                else
+                {
+                    const uint high = (bank_byte(base + 2u + (lane >> 3u)) >> (lane & 7u)) & 1u;
+                    weight = d * float(int(code | (high << 4u)) - 16);
+                }
+            }
+            sum += weight * input_data[input_base + block * 32u + lane];
+        }
+    }
+    else if (type == 16u)
+    {
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            for (uint part = 0u; part < 2u; ++part)
+            {
+                const uint within = part * 32u + lane;
+                const uint subblock = within >> 4u;
+                const uint sublane = within & 15u;
+                const uint packed = bank_byte(base + 4u + subblock * 8u + (sublane & 7u));
+                const uint code = (packed >> (sublane < 8u ? 0u : 4u)) & 15u;
+                const float scale = bank_ue4m3_to_fp32(bank_byte(base + subblock));
+                sum += scale * float(bank_fp4_values_doubled[code]) * input_data[input_base + block * 64u + within];
+            }
+        }
+    }
+    else if (type >= 18u && type <= 24u)
+    {
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const uint first_column = block * 256u + lane * 8u;
+            vec4 low;
+            vec4 high;
+            bank_decode_iq8(base, type, lane, low, high);
+            const uint word = (input_base + first_column) >> 2u;
+            sum += dot(low, input_data_v4[word]) + dot(high, input_data_v4[word + 1u]);
+        }
+    }
+    else if (type == 25u || type == 26u)
+    {
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const uint first_column = block * 256u + lane * 8u;
+            for (uint offset = 0u; offset < 8u; ++offset)
+            {
+                const float weight = type == 25u
+                                         ? bank_tq1_value(base, lane * 8u + offset)
+                                         : bank_tq2_value(base, lane * 8u + offset);
+                sum += weight * input_data[input_base + first_column + offset];
+            }
+        }
+    }
+    else if (type == 27u)
+    {
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const float scale = bank_f16(base);
+            const uint first_column = block * 128u + lane * 4u;
+            for (uint offset = 0u; offset < 4u; ++offset)
+            {
+                const uint index = lane * 4u + offset;
+                const uint bit = (bank_byte(base + 2u + (index >> 3u)) >> (index & 7u)) & 1u;
+                sum += (bit != 0u ? scale : -scale) * input_data[input_base + first_column + offset];
+            }
+        }
+    }
+    else if (type == 28u)
+    {
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint base = row_bytes + block * block_bytes;
+            const float scale = bank_f16(base);
+            const uint first_column = block * 64u + lane * 2u;
+            for (uint offset = 0u; offset < 2u; ++offset)
+            {
+                const uint index = lane * 2u + offset;
+                const uint code = (bank_byte(base + 2u + (index >> 2u)) >> ((index & 3u) * 2u)) & 3u;
+                sum += scale * float(int(code) - 1) * input_data[input_base + first_column + offset];
+            }
+        }
+    }
+    return sum;
+}
+
+float bank_float8_dot(uint row_bytes, uint scale_word, uint input_base, uint columns, uint lane)
+{
+    float sum = 0.0;
+    const uint block_count = columns / 128u;
+    for (uint block = 0u; block < block_count; ++block)
+    {
+        const float scale = uintBitsToFloat(weights[scale_word + block]);
+        const uint col0 = block * 128u + lane * 4u;
+        const uint packed = bank_u32(row_bytes + col0);
+        const vec4 w = vec4(bank_float8_e4m3(packed & 255u),
+                            bank_float8_e4m3((packed >> 8u) & 255u),
+                            bank_float8_e4m3((packed >> 16u) & 255u),
+                            bank_float8_e4m3(packed >> 24u));
+        sum += dot(w, input_data_v4[(input_base + col0) >> 2u]) * scale;
+    }
+    return sum;
+}
+
+float bank_int4_dot(uint row_bytes, uint scale_word, uint zero_byte,
+                    uint input_base, uint columns, uint lane)
+{
+    float sum = 0.0;
+    const bool pow2 = (p.group_size & (p.group_size - 1u)) == 0u;
+    const uint group_shift = uint(findLSB(p.group_size));
+    for (uint column = lane; column < columns; column += 32u)
+    {
+        const uint group = pow2 ? (column >> group_shift) : (column / p.group_size);
+        const float scale = uintBitsToFloat(weights[scale_word + group]);
+        const float zero = float(bank_byte(zero_byte + group));
+        const uint packed = bank_byte(row_bytes + (column >> 1u));
+        const uint code = (column & 1u) != 0u ? packed >> 4u : packed & 15u;
+        sum += (float(code) - zero) * scale * input_data[input_base + column];
+    }
+    return sum;
+}
+
+shared float fp4_lut[16];
+shared float gate_partial[128];
+shared float up_partial[128];
+shared vec4 gate_mxfp4_partial[128];
+shared vec4 up_mxfp4_partial[128];
+
+void init_mxfp4_lut()
+{
+    const uint code = gl_LocalInvocationIndex;
+    if (code < 16u)
+    {
+        const uint magnitude = code & 7u;
+        uint bits = (((magnitude >> 1u) + 126u) << 23u) | ((magnitude & 1u) << 22u);
+        if (magnitude == 1u) bits = 0x3f000000u;
+        if (magnitude == 0u) bits = 0u;
+        fp4_lut[code] = uintBitsToFloat(bits | ((code & 8u) << 28u));
+    }
+    barrier();
+}
+
+vec4 fp4_word(uint packed)
+{
+    return vec4(fp4_lut[packed & 15u], fp4_lut[(packed >> 4u) & 15u],
+                fp4_lut[(packed >> 8u) & 15u], fp4_lut[(packed >> 12u) & 15u]);
+}
+
+bool dot8_input_range(vec4 value)
+{
+    const vec4 magnitude = abs(value);
+    const vec4 nonzero = mix(magnitude, vec4(1.0), equal(magnitude, vec4(0.0)));
+    return all(lessThanEqual(magnitude, vec4(4294967296.0)))
+           && all(greaterThanEqual(nonzero, vec4(2.3283064365386962890625e-10)));
+}
+
+float mxfp4_dot8(uint base, uint scale_offset, uint matrix_row, uint blocks, uint k,
+                 vec4 x0, vec4 x1, bool safe_input)
+{
+    const uint packed = weights[base + matrix_row * blocks * 4u + k / 8u];
+    const vec4 w0 = fp4_word(packed);
+    const vec4 w1 = fp4_word(packed >> 16u);
+    const uint scale_byte = weight_byte(base + scale_offset, matrix_row * blocks + k / 32u);
+    const float scale = uintBitsToFloat(max(scale_byte, 1u) << 23u);
+    if (safe_input && scale_byte >= 64u && scale_byte <= 190u)
+        return (dot(w0, x0) + dot(w1, x1)) * scale;
+    precise vec4 product0 = (w0 * x0) * scale;
+    precise vec4 product1 = (w1 * x1) * scale;
+    if (scale_byte == 0u)
+    {
+        product0 *= 0.5;
+        product1 *= 0.5;
+    }
+    precise float sum = product0.x;
+    sum += product0.y;
+    sum += product0.z;
+    sum += product0.w;
+    sum += product1.x;
+    sum += product1.y;
+    sum += product1.z;
+    sum += product1.w;
+    return sum;
+}
+
+float bank_reduce_gate(float value, uint local_index, uint lane)
+{
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    if (gl_SubgroupSize == 32u)
+        return subgroupAdd(value);
+#endif
+    gate_partial[local_index] = value;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u)
+    {
+        if (lane < stride)
+            gate_partial[local_index] += gate_partial[local_index + stride];
+        barrier();
+    }
+    return gate_partial[local_index - lane];
+}
+
+float bank_reduce_up(float value, uint local_index, uint lane)
+{
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    if (gl_SubgroupSize == 32u)
+        return subgroupAdd(value);
+#endif
+    up_partial[local_index] = value;
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u)
+    {
+        if (lane < stride)
+            up_partial[local_index] += up_partial[local_index + stride];
+        barrier();
+    }
+    return up_partial[local_index - lane];
+}
+
+void run_mxfp4()
+{
+    const uint tid = gl_LocalInvocationIndex;
+    const uint column = gl_WorkGroupID.x * 4u;
+    const uint route = gl_WorkGroupID.y;
+    const uint row = gl_WorkGroupID.z;
+    const uint selected_base = row * (2u * p.top_k + 1u);
+    const float id_value = selected[selected_base + route];
+    const float weight = selected[selected_base + p.top_k + route];
+    const uint out_cols = PASS_MODE == 0u ? p.intermediate_columns : p.output_columns;
+    const uint in_cols = PASS_MODE == 0u ? p.input_columns : p.intermediate_columns;
+    const bool up_down = p.activation == 2u;
+    const bool valid = route < p.top_k && row < p.rows && column < out_cols
+                       && selected[selected_base + 2u * p.top_k] == 0.0
+                       && !isnan(id_value) && !isinf(id_value) && id_value >= 0.0
+                       && id_value < float(p.expert_count) && floor(id_value) == id_value
+                       && !isnan(weight) && !isinf(weight) && weight >= 0.0;
+    vec4 gate_sum = vec4(0.0);
+    vec4 up_sum = vec4(0.0);
+    if (valid)
+    {
+        const uint base = PASS_MODE == 0u ? uint(id_value) * p.gate_stride
+                                          : p.down_weights + uint(id_value) * p.down_stride;
+        const uint scale_off = PASS_MODE == 0u ? p.gate_scales : p.down_scales;
+        const uint input_base = PASS_MODE == 0u ? row * p.input_columns
+                                                : (row * p.top_k + route) * p.intermediate_columns;
+        const uint blocks = in_cols / 32u;
+        for (uint k = tid * 8u; k < in_cols; k += 1024u)
+        {
+            const vec4 x0 = input_data_v4[(input_base + k) / 4u];
+            const vec4 x1 = input_data_v4[(input_base + k) / 4u + 1u];
+            const bool safe_input = dot8_input_range(x0) && dot8_input_range(x1);
+            if (PASS_MODE == 1u || up_down)
+            {
+                up_sum.x += mxfp4_dot8(base, scale_off, column, blocks, k, x0, x1, safe_input);
+                if (column + 1u < out_cols)
+                    up_sum.y += mxfp4_dot8(base, scale_off, column + 1u, blocks, k, x0, x1, safe_input);
+                if (column + 2u < out_cols)
+                    up_sum.z += mxfp4_dot8(base, scale_off, column + 2u, blocks, k, x0, x1, safe_input);
+                if (column + 3u < out_cols)
+                    up_sum.w += mxfp4_dot8(base, scale_off, column + 3u, blocks, k, x0, x1, safe_input);
+            }
+            else
+            {
+                gate_sum.x += mxfp4_dot8(base, scale_off, column * 2u, blocks, k, x0, x1, safe_input);
+                up_sum.x += mxfp4_dot8(base, scale_off, column * 2u + 1u, blocks, k, x0, x1, safe_input);
+                if (column + 1u < out_cols)
+                {
+                    gate_sum.y += mxfp4_dot8(base, scale_off, column * 2u + 2u, blocks, k, x0, x1, safe_input);
+                    up_sum.y += mxfp4_dot8(base, scale_off, column * 2u + 3u, blocks, k, x0, x1, safe_input);
+                }
+                if (column + 2u < out_cols)
+                {
+                    gate_sum.z += mxfp4_dot8(base, scale_off, column * 2u + 4u, blocks, k, x0, x1, safe_input);
+                    up_sum.z += mxfp4_dot8(base, scale_off, column * 2u + 5u, blocks, k, x0, x1, safe_input);
+                }
+                if (column + 3u < out_cols)
+                {
+                    gate_sum.w += mxfp4_dot8(base, scale_off, column * 2u + 6u, blocks, k, x0, x1, safe_input);
+                    up_sum.w += mxfp4_dot8(base, scale_off, column * 2u + 7u, blocks, k, x0, x1, safe_input);
+                }
+            }
+        }
+    }
+    float gate_reduced = 0.0;
+    float up_reduced = 0.0;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    const vec4 gate_subgroup = (PASS_MODE == 0u && !up_down) ? subgroupAdd(gate_sum) : vec4(0.0);
+    const vec4 up_subgroup = subgroupAdd(up_sum);
+    if (gl_SubgroupInvocationID == 0u)
+    {
+        if (PASS_MODE == 0u && !up_down)
+            gate_mxfp4_partial[gl_SubgroupID] = gate_subgroup;
+        up_mxfp4_partial[gl_SubgroupID] = up_subgroup;
+    }
+    barrier();
+    if (tid < 4u)
+    {
+        for (uint group = 0u; group < gl_NumSubgroups; ++group)
+        {
+            if (PASS_MODE == 0u && !up_down)
+                gate_reduced += gate_mxfp4_partial[group][tid];
+            up_reduced += up_mxfp4_partial[group][tid];
+        }
+    }
+#else
+    if (PASS_MODE == 0u && !up_down)
+        gate_mxfp4_partial[tid] = gate_sum;
+    up_mxfp4_partial[tid] = up_sum;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u)
+    {
+        if (tid < stride)
+        {
+            if (PASS_MODE == 0u && !up_down)
+                gate_mxfp4_partial[tid] += gate_mxfp4_partial[tid + stride];
+            up_mxfp4_partial[tid] += up_mxfp4_partial[tid + stride];
+        }
+        barrier();
+    }
+    if (tid < 4u)
+    {
+        if (PASS_MODE == 0u && !up_down)
+            gate_reduced = gate_mxfp4_partial[0][tid];
+        up_reduced = up_mxfp4_partial[0][tid];
+    }
+#endif
+    if (tid < 4u && column + tid < out_cols)
+    {
+        const uint output_column = column + tid;
+        float result = 0.0;
+        if (valid)
+        {
+            if (PASS_MODE == 1u)
+            {
+                const uint bias = p.down_weights + uint(id_value) * p.down_stride + p.down_bias + output_column;
+                result = up_reduced + uintBitsToFloat(weights[bias]);
+            }
+            else if (up_down)
+            {
+                const uint bias = uint(id_value) * p.gate_stride + p.gate_bias + output_column;
+                result = eval_relu2(up_reduced + uintBitsToFloat(weights[bias]));
+            }
+            else
+            {
+                const uint bias = uint(id_value) * p.gate_stride + p.gate_bias + output_column * 2u;
+                float gate = gate_reduced + uintBitsToFloat(weights[bias]);
+                float up = up_reduced + uintBitsToFloat(weights[bias + 1u]);
+                if (p.activation_limit > 0.0)
+                {
+                    gate = min(gate, p.activation_limit);
+                    up = clamp(up, -p.activation_limit, p.activation_limit);
+                }
+                result = bank_gated_result(gate, up);
+            }
+        }
+        output_data[(row * p.top_k + route) * out_cols + output_column] = result;
+    }
+}
+
+void main()
+{
+    if (weight_format == 2u)
+    {
+        init_mxfp4_lut();
+        run_mxfp4();
+        return;
+    }
+
+    const uint local_index = gl_LocalInvocationIndex;
+    uint column_group = local_index >> 5u;
+    uint lane = local_index & 31u;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    if (gl_SubgroupSize == 32u)
+    {
+        column_group = gl_SubgroupID;
+        lane = gl_SubgroupInvocationID;
+    }
+#endif
+    const uint column = gl_WorkGroupID.x * 4u + column_group;
+    const uint route = gl_WorkGroupID.y;
+    const uint row = gl_WorkGroupID.z;
+    const uint selected_base = row * (2u * p.top_k + 1u);
+    const float id_value = selected[selected_base + route];
+    const float weight = selected[selected_base + p.top_k + route];
+    const uint out_cols = PASS_MODE == 0u ? p.intermediate_columns : p.output_columns;
+    const uint in_cols = PASS_MODE == 0u ? p.input_columns : p.intermediate_columns;
+    const bool up_down = p.activation == 2u;
+    const bool valid = column < out_cols && route < p.top_k && row < p.rows
+                       && selected[selected_base + 2u * p.top_k] == 0.0
+                       && !isnan(id_value) && !isinf(id_value) && id_value >= 0.0
+                       && id_value < float(p.expert_count) && floor(id_value) == id_value
+                       && !isnan(weight) && !isinf(weight) && weight >= 0.0;
+    float gate_sum = 0.0;
+    float up_sum = 0.0;
+    if (valid)
+    {
+        const uint expert_words = PASS_MODE == 0u ? uint(id_value) * p.gate_stride
+                                                  : p.down_weights + uint(id_value) * p.down_stride;
+        const uint input_base = PASS_MODE == 0u ? row * p.input_columns
+                                                : (row * p.top_k + route) * p.intermediate_columns;
+        const uint gate_row = (PASS_MODE == 1u || up_down) ? column : column * 2u;
+        const uint up_row = (PASS_MODE == 1u || up_down) ? column : column * 2u + 1u;
+
+        if (weight_format >= 3u)
+        {
+            const uint expert_base = expert_words * 4u;
+            if (weight_format == 3u)
+            {
+                const uint input_blocks = in_cols / 128u;
+                const uint scale_off = PASS_MODE == 0u ? p.gate_scales : p.down_scales;
+                const uint scale_row0 = column / p.scale_row_size;
+                if (PASS_MODE == 1u || up_down)
+                {
+                    up_sum = bank_float8_dot(expert_base + up_row * in_cols,
+                                             expert_words + scale_off + scale_row0 * input_blocks,
+                                             input_base, in_cols, lane);
+                }
+                else
+                {
+                    const uint scale_blocks = (p.intermediate_columns + p.scale_row_size - 1u) / p.scale_row_size;
+                    const uint scale_row1 = scale_blocks + scale_row0;
+                    gate_sum = bank_float8_dot(expert_base + gate_row * in_cols,
+                                               expert_words + scale_off + scale_row0 * input_blocks,
+                                               input_base, in_cols, lane);
+                    up_sum = bank_float8_dot(expert_base + up_row * in_cols,
+                                             expert_words + scale_off + scale_row1 * input_blocks,
+                                             input_base, in_cols, lane);
+                }
+            }
+            else if (weight_format == 4u)
+            {
+                const uint groups = (in_cols + p.group_size - 1u) / p.group_size;
+                const uint scale_off = PASS_MODE == 0u ? p.gate_scales : p.down_scales;
+                const uint rows_total = (PASS_MODE == 1u) ? p.output_columns
+                                                          : (up_down ? p.intermediate_columns : p.intermediate_columns * 2u);
+                const uint zero_base_words = expert_words + scale_off + rows_total * groups;
+                if (PASS_MODE == 1u || up_down)
+                {
+                    up_sum = bank_int4_dot(expert_base + up_row * ((in_cols + 1u) / 2u),
+                                           expert_words + scale_off + up_row * groups,
+                                           zero_base_words * 4u + up_row * groups,
+                                           input_base, in_cols, lane);
+                }
+                else
+                {
+                    gate_sum = bank_int4_dot(expert_base + gate_row * ((in_cols + 1u) / 2u),
+                                             expert_words + scale_off + gate_row * groups,
+                                             zero_base_words * 4u + gate_row * groups,
+                                             input_base, in_cols, lane);
+                    up_sum = bank_int4_dot(expert_base + up_row * ((in_cols + 1u) / 2u),
+                                           expert_words + scale_off + up_row * groups,
+                                           zero_base_words * 4u + up_row * groups,
+                                           input_base, in_cols, lane);
+                }
+            }
+            else
+            {
+                const uint type = weight_format - 10u;
+                const uint row_bytes = bank_qnk_row_bytes(type, in_cols);
+                if (PASS_MODE == 1u || up_down)
+                {
+                    up_sum = bank_qnk_dot(expert_base + up_row * row_bytes, type,
+                                          input_base, in_cols, lane);
+                }
+                else
+                {
+                    gate_sum = bank_qnk_dot(expert_base + gate_row * row_bytes, type,
+                                            input_base, in_cols, lane);
+                    up_sum = bank_qnk_dot(expert_base + up_row * row_bytes, type,
+                                          input_base, in_cols, lane);
+                }
+            }
+        }
+        else if (PASS_MODE == 1u || up_down)
+        {
+            if (weight_format == 1u && (in_cols & 7u) == 0u)
+            {
+                for (uint k = lane * 8u; k < in_cols; k += 256u)
+                {
+                    const vec4 x0 = input_data_v4[(input_base + k) / 4u];
+                    const vec4 x1 = input_data_v4[(input_base + k) / 4u + 1u];
+                    const uvec4 up_word = weights_v4[(2u * expert_words + up_row * in_cols + k) / 8u];
+                    up_sum += dot(bf16_first(up_word), x0) + dot(bf16_second(up_word), x1);
+                }
+            }
+            else
+            {
+                for (uint k = lane; k < in_cols; k += 32u)
+                    up_sum += native_weight(expert_words, up_row * in_cols + k) * input_data[input_base + k];
+            }
+        }
+        else
+        {
+            if (weight_format == 1u && (in_cols & 7u) == 0u)
+            {
+                for (uint k = lane * 8u; k < in_cols; k += 256u)
+                {
+                    const vec4 x0 = input_data_v4[(input_base + k) / 4u];
+                    const vec4 x1 = input_data_v4[(input_base + k) / 4u + 1u];
+                    const uvec4 gate_word = weights_v4[(2u * expert_words + gate_row * in_cols + k) / 8u];
+                    const uvec4 up_word = weights_v4[(2u * expert_words + up_row * in_cols + k) / 8u];
+                    gate_sum += dot(bf16_first(gate_word), x0) + dot(bf16_second(gate_word), x1);
+                    up_sum += dot(bf16_first(up_word), x0) + dot(bf16_second(up_word), x1);
+                }
+            }
+            else
+            {
+                for (uint k = lane; k < in_cols; k += 32u)
+                {
+                    const float x = input_data[input_base + k];
+                    gate_sum += native_weight(expert_words, gate_row * in_cols + k) * x;
+                    up_sum += native_weight(expert_words, up_row * in_cols + k) * x;
+                }
+            }
+        }
+    }
+
+    const float gate = (PASS_MODE == 0u && !up_down) ? bank_reduce_gate(gate_sum, local_index, lane) : 0.0;
+    const float up = bank_reduce_up(up_sum, local_index, lane);
+    if (lane == 0u && column < out_cols)
+    {
+        float result = 0.0;
+        if (valid)
+        {
+            if (PASS_MODE == 1u)
+            {
+                const uint bias = p.down_weights + uint(id_value) * p.down_stride + p.down_bias + column;
+                result = up + uintBitsToFloat(weights[bias]);
+            }
+            else if (up_down)
+            {
+                const uint bias = uint(id_value) * p.gate_stride + p.gate_bias + column;
+                result = eval_relu2(up + uintBitsToFloat(weights[bias]));
+            }
+            else
+            {
+                const uint bias = uint(id_value) * p.gate_stride + p.gate_bias + column * 2u;
+                float g = gate + uintBitsToFloat(weights[bias]);
+                float u = up + uintBitsToFloat(weights[bias + 1u]);
+                if (p.activation_limit > 0.0)
+                {
+                    g = min(g, p.activation_limit);
+                    u = clamp(u, -p.activation_limit, p.activation_limit);
+                }
+                result = bank_gated_result(g, u);
+            }
+        }
+        output_data[(row * p.top_k + route) * out_cols + column] = result;
+    }
+}

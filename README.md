@@ -28,6 +28,28 @@ Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K,
 Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, IQ4_XS
 ```
 
+FP8 checkpoints may mix blockwise (`weight_scale_inv`) and per-tensor
+(`weight_scale`) scales; per-tensor scales also cover one scale shared by all
+shards of a sharded embedding table. Routed FP8 Experts execute on Vulkan as a
+whole-Expert gate/up/SwiGLU/down macro chain over the blockwise FP8 weights, so
+`--backend hybrid` keeps attention, shared Experts, routed Experts, and the
+dense chain on the GPU (mixed BF16/FP8 checkpoints degrade to the CPU Expert
+waves only when the Expert GPU cache cannot be created). FP8 QSA/GatedDeltaNet
+and PLE projections plus the gated-residual LM head run through the same FP8
+chain; INT8 dense weights (per-output-row scale) execute on Vulkan as BF16
+device copies built at operator-construction time, keeping the INT8 payload for
+CPU. PLE embedding shards support native Qn_K row decoding on the GPU, and
+INT4/INT8 PLE rows decode from their self-contained group scales. QSA,
+GatedDeltaNet, PLE key/value, shared-Expert, and LM-head projections select
+their Vulkan operator per projection, so BF16, FP8, Qn_K, and INT8 weights may
+be mixed inside one layer. Qwen4 GGUF packages expose their `nextn` block as the
+MTP draft layer; MTP speculative decoding is opt-in (`--speculative`). The
+verification window batches all draft rows in one target forward and replays the
+accepted prefix through Gated DeltaNet, draft acceptance is reported
+(`Spec accepted/draft`) and
+drafting stops after repeated rejections. Full-resident Expert banks accept
+Qn_K/INT4/FP8 weights next to the MXFP4/BF16 layouts.
+
 Optional package tools:
 
 ```text
@@ -77,8 +99,26 @@ Common options:
 --expert-memory auto|eager|on-demand
 --expert-cache-mb N
 --gpu-cache-mb N
+--expert-host-layers N
 --io-threads N
 ```
+
+### Static host/GPU expert placement (`--expert-host-layers`)
+
+`--expert-host-layers N` keeps the routed Experts of the first `N` main layers
+in file-backed host storage on the CPU, while the remaining layers use the GPU
+Expert cache/upload path (`0` = automatic all-device placement; speculative/MTP
+draft Experts always stay device-side).
+
+The option is a load-time placement decision, so it is a runtime-process option
+of the worker (`--expert-host-layers`), not a per-generation request field:
+
+```bash
+# 12 of 40 layers' Experts on the GPU, the other 28 layers' Experts on the host CPU
+python tools/ncnn_moe.py run --model PATH/TO/QWEN4 --backend hybrid \
+    --expert-host-layers 28 --gpu-cache-mb 8700 --prompt "Hello"
+```
+
 
 ### Multimodal input and output
 

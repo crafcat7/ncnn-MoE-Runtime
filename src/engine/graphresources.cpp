@@ -6,6 +6,7 @@
 #include "backends/vulkan/vulkan.h"
 #include "backends/vulkan/core/context.h"
 #include "graph/compiledmodel.h"
+#include "kernels/qnk.h"
 #include "storage/expertcache.h"
 
 #if NCNN_MOE_WITH_VULKAN
@@ -181,6 +182,10 @@ static bool deferred_bank_weight(const TensorData* tensor)
     if (!tensor)
         return false;
     if (is_deferred_f32_bf16(*tensor))
+        return true;
+    if (tensor->mxfp4_file_storage && is_qnk_dtype(tensor->dtype)
+        && tensor->qnk_values().size()
+               != qnk_storage_bytes(tensor->dtype, tensor->shape[0], tensor->shape[1]))
         return true;
     return tensor->dtype == DType::MxFp4
            && (tensor->mxfp4_blocks.size() != tensor->element_count() / 2

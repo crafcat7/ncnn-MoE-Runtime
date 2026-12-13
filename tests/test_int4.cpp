@@ -306,20 +306,34 @@ static void test_qnk_paired_linear()
     }
 #else
     {
+        // x86 runs the paired Qn_K forward through the same block decoder as the
+        // serial projection, so both outputs must match.
         TensorData first = qnk_test_matrix(DType::Q8K, 9, 256);
         TensorData second = qnk_test_matrix(DType::Q8K, 17, 256);
         ActivationBuffer input(1, 256);
-        ActivationBuffer first_output(1, 1);
-        ActivationBuffer second_output(1, 2);
-        first_output.row(0)[0] = 17.0f;
-        second_output.row(0)[0] = 23.0f;
-        second_output.row(0)[1] = 29.0f;
-        int4_check(!forward_linear({&first, &second}, input, {&first_output, &second_output}, 0),
-                   "paired Qn_K forward unexpectedly ran outside ARM");
-        int4_check(first_output.rows() == 1 && first_output.columns() == 1 && first_output.row(0)[0] == 17.0f
-                       && second_output.rows() == 1 && second_output.columns() == 2
-                       && second_output.row(0)[0] == 23.0f && second_output.row(0)[1] == 29.0f,
-                   "unsupported paired Qn_K forward changed outputs");
+        for (uint32_t column = 0; column < input.columns(); ++column)
+            input.row(0)[column] = static_cast<float>(static_cast<int>(column % 17) - 8) / 16.0f;
+        ActivationBuffer first_output;
+        ActivationBuffer second_output;
+        int4_check(forward_linear({&first, &second}, input, {&first_output, &second_output}, 0),
+                   "paired Qn_K forward did not run on x86");
+        ActivationBuffer expected_first;
+        ActivationBuffer expected_second;
+        forward_linear(first, input, expected_first, 0);
+        forward_linear(second, input, expected_second, 0);
+        int4_check(first_output.rows() == expected_first.rows()
+                       && first_output.columns() == expected_first.columns()
+                       && second_output.rows() == expected_second.rows()
+                       && second_output.columns() == expected_second.columns(),
+                   "paired Qn_K forward changed the output shape");
+        for (size_t row = 0; row < expected_first.rows(); ++row)
+            for (uint32_t column = 0; column < expected_first.columns(); ++column)
+                int4_check(std::fabs(first_output.row(row)[column] - expected_first.row(row)[column]) <= 1e-4f,
+                           "paired Qn_K forward differs from the serial projection");
+        for (size_t row = 0; row < expected_second.rows(); ++row)
+            for (uint32_t column = 0; column < expected_second.columns(); ++column)
+                int4_check(std::fabs(second_output.row(row)[column] - expected_second.row(row)[column]) <= 1e-4f,
+                           "paired Qn_K forward differs from the serial projection");
     }
 #endif
 

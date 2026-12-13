@@ -655,7 +655,7 @@ static Fixture fixture(const std::string& architecture, bool qwen38 = false, boo
         for (uint32_t offset = 0; offset < added.size(); ++offset)
         {
             result.tokens[result.base + offset] = added[offset];
-            // llama.cpp's exporter can promote <|fim_*|> from USER_DEFINED to
+            // The GGUF exporter can promote <|fim_*|> from USER_DEFINED to
             // CONTROL. This must not change native HF-compatible visibility.
             result.types[result.base + offset] = 3;
         }

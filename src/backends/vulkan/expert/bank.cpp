@@ -3,10 +3,11 @@
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/memory.h"
 #include "backends/vulkan/core/transfer.h"
+#include "kernels/int4.h"
 #include "kernels/ops.h"
+#include "kernels/qnk.h"
+#include "kernels/vulkan/expertbank.comp.hex.h"
 #include "kernels/vulkan/expertbank_combine.comp.hex.h"
-#include "kernels/vulkan/expertbank_down.comp.hex.h"
-#include "kernels/vulkan/expertbank_gate_up.comp.hex.h"
 #include "ncnn/moe/option.h"
 
 #include <algorithm>
@@ -112,41 +113,185 @@ std::vector<uint64_t> ExpertBank_vulkan::scratch_elements(const ExpertBankPlan_v
     return result;
 }
 
+// Shader specialization key. 0/1/2/3/4 are the dense scalar formats plus FP8
+// and INT4; Qn_K uses 10 + its native decode type.
+static uint32_t bank_weight_format(DType dtype) noexcept
+{
+    if (dtype == DType::Float32)
+        return 0;
+    if (dtype == DType::BFloat16)
+        return 1;
+    if (dtype == DType::MxFp4)
+        return 2;
+    if (dtype == DType::Float8E4M3)
+        return 3;
+    if (dtype == DType::Int4)
+        return 4;
+    return 10 + qnk_shader_type(dtype);
+}
+
+static bool bank_matrix_dtype(DType dtype) noexcept
+{
+    return dtype == DType::Float32 || dtype == DType::BFloat16 || dtype == DType::MxFp4
+           || dtype == DType::Float8E4M3 || dtype == DType::Int4 || is_qnk_dtype(dtype);
+}
+
+// Payload and per-row metadata bytes of one stored row. Scale/zero bytes are
+// counted per row; FP8 scale rows are packed separately by output-row group.
+static bool bank_row_bytes(DType dtype, uint32_t columns, uint64_t& payload_bytes,
+                           uint64_t& scale_bytes, uint64_t& zero_bytes) noexcept
+{
+    payload_bytes = 0;
+    scale_bytes = 0;
+    zero_bytes = 0;
+    switch (dtype)
+    {
+    case DType::Float32:
+        payload_bytes = static_cast<uint64_t>(columns) * 4;
+        return true;
+    case DType::BFloat16:
+        payload_bytes = static_cast<uint64_t>(columns) * 2;
+        return true;
+    case DType::MxFp4:
+        if (columns % 32 != 0)
+            return false;
+        payload_bytes = columns / 2;
+        // E8M0 block scales stay a byte stream, as in the streaming kernels.
+        scale_bytes = columns / 32;
+        return true;
+    case DType::Float8E4M3:
+        if (columns % 128 != 0)
+            return false;
+        payload_bytes = columns;
+        return true;
+    case DType::Int4:
+        payload_bytes = (static_cast<uint64_t>(columns) + 1) / 2;
+        return true;
+    default:
+        if (!is_qnk_dtype(dtype) || !qnk_shape_supported(dtype, 1, columns))
+            return false;
+        payload_bytes = qnk_storage_bytes(dtype, 1, columns);
+        return payload_bytes != 0;
+    }
+}
+
+static uint64_t bank_groups(uint64_t columns, uint32_t group_size) noexcept
+{
+    return group_size == 0 ? 0 : (columns + group_size - 1) / group_size;
+}
+
+static uint64_t bank_float8_block_count(uint64_t rows, uint32_t scale_row_size) noexcept
+{
+    return scale_row_size == 0 ? 0 : (rows + scale_row_size - 1) / scale_row_size;
+}
+
 static bool bank_bias_metadata(const TensorData* bias, uint32_t columns)
 {
     return !bias || (bias->shape.size() == 1 && bias->shape[0] == columns && (bias->dtype == DType::Float32 || bias->dtype == DType::BFloat16));
 }
 
+static bool bank_matrix_metadata(const TensorData& matrix, DType dtype)
+{
+    if (matrix.dtype != dtype || matrix.shape.size() != 2 || matrix.shape[0] == 0 || matrix.shape[1] == 0
+        || !matrix.input_column_indices.empty())
+        return false;
+    if (dtype == DType::Float8E4M3)
+        return matrix.float8_scale_row_size != 0 && matrix.shape[1] % 128 == 0;
+    if (dtype == DType::Int4)
+        return matrix.quantization_group_size != 0 && matrix.quantization_group_indices.empty();
+    return !is_qnk_dtype(dtype) || qnk_shape_supported(dtype, matrix.shape[0], matrix.shape[1]);
+}
+
+// Resolve the bank row of one Expert projection to its source matrix row.
+static bool bank_row_source(const ExpertBankPlan_vulkan& plan, const ExpertBankWeights_vulkan& weights,
+                            uint32_t bank_row, const TensorData*& matrix, uint32_t& source_row) noexcept
+{
+    if (plan.layout == ExpertLayout::UpDown)
+    {
+        if (bank_row >= plan.intermediate_columns || !weights.gate_up)
+            return false;
+        matrix = weights.gate_up;
+        source_row = bank_row;
+        return true;
+    }
+    const uint32_t column = bank_row / 2u;
+    const bool up = (bank_row & 1u) != 0;
+    if (column >= plan.intermediate_columns)
+        return false;
+    if (plan.layout == ExpertLayout::GateUpDown)
+    {
+        matrix = up ? weights.up : weights.gate_up;
+        source_row = column;
+        return matrix != nullptr;
+    }
+    matrix = weights.gate_up;
+    if (!matrix)
+        return false;
+    // Qn_K experts carry an explicit row-interleave flag (the streaming
+    // operator prefers it over the layout); honour it so bank hits decode the
+    // same rows.
+    const bool interleaved = plan.layout == ExpertLayout::InterleavedGateUpDown
+                             || (is_qnk_dtype(plan.dtype) && weights.gate_up->qnk_interleave_rows);
+    source_row = interleaved ? 2u * column + (up ? 1u : 0u)
+                             : (up ? plan.intermediate_columns + column : column);
+    return true;
+}
+
 static bool bank_metadata(const ExpertBankWeights_vulkan& weights, ExpertBankPlan_vulkan& plan)
 {
     if (!weights.gate_up || !weights.down || weights.gate_up->shape.size() != 2 || weights.down->shape.size() != 2
-        || (weights.gate_up->dtype != DType::MxFp4 && weights.gate_up->dtype != DType::BFloat16
-            && weights.gate_up->dtype != DType::Float32)
-        || weights.down->dtype != weights.gate_up->dtype || !weights.gate_up->input_column_indices.empty()
-        || !weights.down->input_column_indices.empty() || !std::isfinite(weights.activation_limit)
+        || !bank_matrix_dtype(weights.gate_up->dtype) || weights.down->dtype != weights.gate_up->dtype
+        || !weights.gate_up->input_column_indices.empty() || !weights.down->input_column_indices.empty()
+        || !std::isfinite(weights.activation_limit)
         || (weights.activation != ExpertActivation::Silu && weights.activation != ExpertActivation::GptOssSwiGlu
+            && weights.activation != ExpertActivation::GeluTanh
             && !(weights.activation == ExpertActivation::DeepSeekSwiGlu && weights.activation_limit <= 0.0f)
             && !(weights.activation == ExpertActivation::Relu2 && weights.layout == ExpertLayout::UpDown)))
         return false;
 
+    const DType dtype = weights.gate_up->dtype;
+    // Blockwise FP8 scales only exist for row-packed projections; row
+    // interleaving would mix the two projections' scale groups. Every other
+    // bank format stores row-self-contained payloads, so the interleaved fused
+    // layout can be packed by bank_row_source() like the packed layout.
+    if (dtype == DType::Float8E4M3 && weights.layout == ExpertLayout::InterleavedGateUpDown)
+        return false;
+
     const bool up_down = weights.layout == ExpertLayout::UpDown;
     const bool separate = weights.layout == ExpertLayout::GateUpDown;
+    // Bank rows are always emitted gate/up interleaved, which is exactly the
+    // interleaved fused layout's row order. Accept it so full-resident banks no
+    // longer reject GPT-OSS/DeepSeek style interleaved experts (Qn_K, INT4,
+    // MXFP4, BF16 and F32 all keep one self-contained block payload per row).
     if (!up_down && !separate && weights.layout != ExpertLayout::PackedGateUpDown
         && weights.layout != ExpertLayout::InterleavedGateUpDown)
         return false;
 
-    if ((weights.gate_up->mxfp4_file_storage && weights.gate_up->mxfp4_file_storage->interleave_rows
-         && weights.layout != ExpertLayout::InterleavedGateUpDown)
-        || (weights.up && weights.up->mxfp4_file_storage && weights.up->mxfp4_file_storage->interleave_rows)
-        || (weights.down->mxfp4_file_storage && weights.down->mxfp4_file_storage->interleave_rows))
+    // A fused matrix's row order is explicit in the layout: interleaved keeps
+    // gate/up pairs adjacent, packed keeps the gate half before the up half.
+    if (!up_down && !separate)
+    {
+        const bool interleaved_layout = weights.layout == ExpertLayout::InterleavedGateUpDown;
+        if ((weights.gate_up->mxfp4_file_storage
+             && weights.gate_up->mxfp4_file_storage->interleave_rows != interleaved_layout)
+            || (!interleaved_layout && weights.gate_up->qnk_interleave_rows)
+            || (interleaved_layout && is_qnk_dtype(dtype) && !weights.gate_up->qnk_interleave_rows))
+            return false;
+    }
+    else if (weights.gate_up->mxfp4_file_storage && weights.gate_up->mxfp4_file_storage->interleave_rows)
+    {
+        return false;
+    }
+    if ((weights.up && weights.up->mxfp4_file_storage && weights.up->mxfp4_file_storage->interleave_rows)
+        || (weights.down && weights.down->mxfp4_file_storage && weights.down->mxfp4_file_storage->interleave_rows))
         return false;
 
-    if ((separate && (!weights.up || weights.up->dtype != weights.gate_up->dtype || weights.up->shape != weights.gate_up->shape || !weights.up->input_column_indices.empty()))
+    if ((separate && (!weights.up || weights.up->dtype != dtype || weights.up->shape != weights.gate_up->shape))
         || (up_down && (weights.up || weights.up_bias || weights.activation != ExpertActivation::Relu2))
         || (!separate && !up_down && (weights.up || weights.up_bias || weights.gate_up->shape[0] % 2 != 0)))
         return false;
 
-    plan.dtype = weights.gate_up->dtype;
+    plan.dtype = dtype;
     plan.layout = weights.layout;
     plan.activation = weights.activation;
     plan.activation_limit = weights.activation_limit;
@@ -161,39 +306,126 @@ static bool bank_metadata(const ExpertBankWeights_vulkan& weights, ExpertBankPla
         || !bank_bias_metadata(weights.down_bias, plan.output_columns))
         return false;
 
-    return plan.dtype != DType::MxFp4 || (plan.input_columns % 32 == 0 && plan.intermediate_columns % 32 == 0);
+    if (!bank_matrix_metadata(*weights.gate_up, dtype) || !bank_matrix_metadata(*weights.down, dtype)
+        || (weights.up && !bank_matrix_metadata(*weights.up, dtype)))
+        return false;
+
+    if (dtype == DType::Float8E4M3)
+    {
+        plan.scale_row_size = weights.gate_up->float8_scale_row_size;
+        // A fused gate/up matrix keeps the gate scale blocks followed by the up
+        // blocks; that split is only exact while one projection spans whole
+        // scale rows.
+        const bool fused = !separate && !up_down;
+        if (plan.intermediate_columns % 128 != 0
+            || (fused && plan.intermediate_columns % plan.scale_row_size != 0)
+            || (weights.up && weights.up->float8_scale_row_size != plan.scale_row_size))
+            return false;
+    }
+    else if (dtype == DType::Int4)
+    {
+        plan.group_size = weights.gate_up->quantization_group_size;
+        if (weights.up && weights.up->quantization_group_size != plan.group_size)
+            return false;
+    }
+    else if (is_qnk_dtype(dtype))
+    {
+        // Both projections of a separate layout keep one row each; packed and
+        // interleaved layouts keep the gate/up halves in the fused matrix.
+        const uint64_t up_projection_rows = up_down || separate ? plan.intermediate_columns : 2u * plan.intermediate_columns;
+        if (!qnk_shape_supported(dtype, up_projection_rows, plan.input_columns)
+            || !qnk_shape_supported(dtype, plan.output_columns, plan.intermediate_columns))
+            return false;
+    }
+    return dtype != DType::MxFp4 || (plan.input_columns % 32 == 0 && plan.intermediate_columns % 32 == 0);
 }
 
 static bool same_bank_shape(const ExpertBankPlan_vulkan& a, const ExpertBankPlan_vulkan& b)
 {
     return a.dtype == b.dtype && a.layout == b.layout && a.activation == b.activation
            && a.activation_limit == b.activation_limit && a.input_columns == b.input_columns
-           && a.intermediate_columns == b.intermediate_columns && a.output_columns == b.output_columns;
+           && a.intermediate_columns == b.intermediate_columns && a.output_columns == b.output_columns
+           && a.scale_row_size == b.scale_row_size && a.group_size == b.group_size;
 }
 
 static bool bank_storage_layout(ExpertBankPlan_vulkan& plan)
 {
     const uint64_t row_mult = plan.layout == ExpertLayout::UpDown ? 1u : 2u;
-    const uint64_t gate_elements = static_cast<uint64_t>(plan.intermediate_columns) * row_mult * plan.input_columns;
-    const uint64_t down_elements = static_cast<uint64_t>(plan.output_columns) * plan.intermediate_columns;
-    const uint64_t scalar_size = plan.dtype == DType::Float32 ? 4 : 2;
+    const uint64_t gate_rows = static_cast<uint64_t>(plan.intermediate_columns) * row_mult;
+    const uint64_t input = plan.input_columns;
+    const uint64_t intermediate = plan.intermediate_columns;
+    const uint64_t output = plan.output_columns;
     const uint64_t maximum = static_cast<uint64_t>(std::numeric_limits<int>::max());
-    if (plan.dtype != DType::MxFp4 && (gate_elements > maximum / scalar_size || down_elements > maximum / scalar_size))
-        return false;
 
-    const uint64_t gate_bytes = plan.dtype == DType::MxFp4 ? gate_elements / 2 : gate_elements * scalar_size;
-    const uint64_t down_bytes = plan.dtype == DType::MxFp4 ? down_elements / 2 : down_elements * scalar_size;
-    const uint64_t gate_scales = plan.dtype == DType::MxFp4 ? gate_elements / 32 : 0;
-    const uint64_t down_scales = plan.dtype == DType::MxFp4 ? down_elements / 32 : 0;
-    if (gate_bytes > maximum || down_bytes > maximum)
-        return false;
+    uint64_t gate_payload = 0, gate_scales = 0, gate_zeros = 0;
+    uint64_t down_payload = 0, down_scales = 0, down_zeros = 0;
+    switch (plan.dtype)
+    {
+    case DType::Float32:
+    case DType::BFloat16:
+    {
+        const uint64_t element_size = plan.dtype == DType::Float32 ? 4 : 2;
+        gate_payload = gate_rows * input * element_size;
+        down_payload = output * intermediate * element_size;
+        break;
+    }
+    case DType::MxFp4:
+        if (input % 32 != 0 || intermediate % 32 != 0)
+            return false;
+        gate_payload = gate_rows * input / 2;
+        gate_scales = gate_rows * input / 32;
+        down_payload = output * intermediate / 2;
+        down_scales = output * intermediate / 32;
+        break;
+    case DType::Float8E4M3:
+    {
+        const uint64_t input_blocks = input / 128;
+        const uint64_t down_blocks = intermediate / 128;
+        const uint64_t gate_blocks = bank_float8_block_count(intermediate, plan.scale_row_size);
+        const uint64_t down_row_blocks = bank_float8_block_count(output, plan.scale_row_size);
+        const uint64_t projection_count = plan.layout == ExpertLayout::UpDown ? 1 : 2;
+        gate_payload = gate_rows * input;
+        gate_scales = gate_blocks * input_blocks * projection_count * sizeof(float);
+        down_payload = output * intermediate;
+        down_scales = down_row_blocks * down_blocks * sizeof(float);
+        break;
+    }
+    case DType::Int4:
+    {
+        const uint64_t gate_groups = bank_groups(input, plan.group_size);
+        const uint64_t down_groups = bank_groups(intermediate, plan.group_size);
+        gate_payload = gate_rows * ((input + 1) / 2);
+        gate_scales = gate_rows * gate_groups * sizeof(float);
+        gate_zeros = gate_rows * gate_groups;
+        down_payload = output * ((intermediate + 1) / 2);
+        down_scales = output * down_groups * sizeof(float);
+        down_zeros = output * down_groups;
+        break;
+    }
+    default:
+    {
+        if (!is_qnk_dtype(plan.dtype)
+            || !qnk_shape_supported(plan.dtype, gate_rows, static_cast<uint32_t>(input))
+            || !qnk_shape_supported(plan.dtype, output, static_cast<uint32_t>(intermediate)))
+            return false;
+        gate_payload = qnk_storage_bytes(plan.dtype, gate_rows, static_cast<uint32_t>(input));
+        down_payload = qnk_storage_bytes(plan.dtype, output, static_cast<uint32_t>(intermediate));
+        break;
+    }
+    }
 
-    plan.gate_scales = bank_aligned(gate_bytes, 4);
-    plan.gate_bias = bank_aligned(plan.gate_scales + gate_scales, 4);
-    plan.gate_stride = bank_aligned(plan.gate_bias + static_cast<uint64_t>(plan.intermediate_columns) * row_mult * sizeof(float), 4);
-    plan.down_scales = bank_aligned(down_bytes, 4);
-    plan.down_bias = bank_aligned(plan.down_scales + down_scales, 4);
-    plan.down_stride = bank_aligned(plan.down_bias + static_cast<uint64_t>(plan.output_columns) * sizeof(float), 4);
+    if (gate_payload > maximum || down_payload > maximum)
+        return false;
+    plan.gate_scales = bank_aligned(gate_payload, 4);
+    plan.gate_bias = bank_aligned(plan.gate_scales + gate_scales + gate_zeros, 4);
+    plan.gate_stride = bank_aligned(plan.gate_bias + gate_rows * sizeof(float), 4);
+    plan.down_scales = bank_aligned(down_payload, 4);
+    plan.down_bias = bank_aligned(plan.down_scales + down_scales + down_zeros, 4);
+    plan.down_stride = bank_aligned(plan.down_bias + output * sizeof(float), 4);
+    // Qn_K blocks are byte-aligned rather than word-aligned; keep four bytes of
+    // slack past the final row for the decoder's shifted word reads.
+    if (is_qnk_dtype(plan.dtype) && plan.down_stride <= maximum - 4)
+        plan.down_stride += 4;
     if (!plan.gate_stride || !plan.down_stride || plan.gate_stride > maximum / plan.expert_count
         || plan.down_stride > maximum / plan.expert_count)
         return false;
@@ -203,7 +435,10 @@ static bool bank_storage_layout(ExpertBankPlan_vulkan& plan)
     if (plan.down_weights > maximum - down_bank)
         return false;
 
-    plan.storage_size = bank_aligned(plan.down_weights + down_bank, plan.alignment);
+    const uint64_t tail = is_qnk_dtype(plan.dtype) ? 4 : 0;
+    if (plan.down_weights > maximum - down_bank - tail)
+        return false;
+    plan.storage_size = bank_aligned(plan.down_weights + down_bank + tail, plan.alignment);
     return plan.storage_size != 0 && plan.storage_size <= maximum;
 }
 
@@ -241,8 +476,25 @@ static bool bank_payload(const TensorData& matrix)
         return matrix.float32_values().size() == matrix.element_count();
     if (matrix.dtype == DType::BFloat16)
         return matrix.bfloat16_values().size() == matrix.element_count();
-    return matrix.dtype == DType::MxFp4 && matrix.mxfp4_blocks.size() == matrix.element_count() / 2
-           && matrix.mxfp4_scales.size() == matrix.element_count() / 32;
+    if (matrix.dtype == DType::MxFp4)
+        return matrix.mxfp4_blocks.size() == matrix.element_count() / 2
+               && matrix.mxfp4_scales.size() == matrix.element_count() / 32;
+    if (matrix.dtype == DType::Float8E4M3)
+    {
+        const uint64_t rows = matrix.shape[0];
+        const uint64_t columns = matrix.shape[1];
+        const uint64_t blocks = columns / 128;
+        const uint64_t row_blocks = matrix.float8_scale_row_size == 0
+                                        ? 0
+                                        : (rows + matrix.float8_scale_row_size - 1) / matrix.float8_scale_row_size;
+        return blocks != 0 && matrix.float8_values().size() == matrix.element_count()
+               && matrix.quantization_scales.size() == row_blocks * blocks;
+    }
+    if (matrix.dtype == DType::Int4)
+        return static_cast<bool>(validate_int4_tensor(matrix));
+    if (!is_qnk_dtype(matrix.dtype) || matrix.shape.size() != 2)
+        return false;
+    return matrix.qnk_values().size() == qnk_storage_bytes(matrix.dtype, matrix.shape[0], matrix.shape[1]);
 }
 
 static bool bank_bias_payload(const TensorData* bias)
@@ -265,6 +517,25 @@ static const uint8_t* bank_native_values(const TensorData& matrix)
                : reinterpret_cast<const uint8_t*>(matrix.bfloat16_values().data());
 }
 
+// First byte of the packed row payload for every supported bank format.
+static const uint8_t* bank_row_values(const TensorData& matrix, DType dtype) noexcept
+{
+    switch (dtype)
+    {
+    case DType::Float32:
+    case DType::BFloat16:
+        return bank_native_values(matrix);
+    case DType::MxFp4:
+        return matrix.mxfp4_blocks.data();
+    case DType::Float8E4M3:
+        return matrix.float8_values().data();
+    case DType::Int4:
+        return matrix.int4_values().data();
+    default:
+        return matrix.qnk_values().data();
+    }
+}
+
 static bool pack_bank_expert(const ExpertBankWeights_vulkan& weights, const ExpertBankPlan_vulkan& plan,
                              uint32_t expert, std::span<uint8_t> storage)
 {
@@ -279,105 +550,135 @@ static bool pack_bank_expert(const ExpertBankWeights_vulkan& weights, const Expe
 
     uint8_t* gate = storage.data() + expert * plan.gate_stride;
     uint8_t* down = storage.data() + plan.down_weights + expert * plan.down_stride;
+    const auto zero_range = [](uint8_t* base, uint64_t begin, uint64_t end) noexcept {
+        if (end > begin)
+            std::memset(base + begin, 0, static_cast<size_t>(end - begin));
+    };
+
+    const DType dtype = plan.dtype;
     const bool up_down = plan.layout == ExpertLayout::UpDown;
     const bool separate = plan.layout == ExpertLayout::GateUpDown;
-    const bool interleaved = plan.layout == ExpertLayout::InterleavedGateUpDown;
-    const size_t row_bytes = plan.dtype == DType::MxFp4
-                                 ? plan.input_columns / 2
-                                 : static_cast<size_t>(plan.input_columns) * (plan.dtype == DType::Float32 ? 4 : 2);
-    const size_t row_scales = plan.dtype == DType::MxFp4 ? plan.input_columns / 32 : 0;
-    const size_t gate_row_mult = up_down ? 1u : 2u;
+    const uint64_t gate_rows = up_down ? plan.intermediate_columns : 2u * plan.intermediate_columns;
+    const uint32_t input = plan.input_columns;
+    const uint32_t intermediate = plan.intermediate_columns;
+    const uint32_t output = plan.output_columns;
+    uint64_t gate_row_bytes = 0, gate_row_scales = 0, gate_row_zeros = 0;
+    uint64_t down_row_bytes = 0, down_row_scales = 0, down_row_zeros = 0;
+    if (!bank_row_bytes(dtype, input, gate_row_bytes, gate_row_scales, gate_row_zeros)
+        || !bank_row_bytes(dtype, intermediate, down_row_bytes, down_row_scales, down_row_zeros))
+        return false;
+    zero_range(gate, gate_rows * gate_row_bytes, plan.gate_scales);
+    zero_range(gate, plan.gate_bias > 4 ? plan.gate_bias - 4 : plan.gate_scales, plan.gate_bias);
+    zero_range(gate, plan.gate_bias + gate_rows * sizeof(float), plan.gate_stride);
+    zero_range(down, output * down_row_bytes, plan.down_scales);
+    zero_range(down, plan.down_bias > 4 ? plan.down_bias - 4 : plan.down_scales, plan.down_bias);
+    zero_range(down, plan.down_bias + output * sizeof(float), plan.down_stride);
 
-    if (up_down)
+    float* gate_bias = reinterpret_cast<float*>(gate + plan.gate_bias);
+    const uint64_t gate_groups = dtype == DType::Int4 ? bank_groups(input, plan.group_size) : 0;
+    uint8_t* gate_zeros = dtype == DType::Int4
+                              ? gate + plan.gate_scales + static_cast<size_t>(gate_rows * gate_groups * sizeof(float))
+                              : nullptr;
+
+    for (uint32_t bank_row = 0; bank_row < gate_rows; ++bank_row)
     {
-        const size_t up_bytes = static_cast<size_t>(plan.intermediate_columns) * row_bytes;
-        const size_t up_scale_bytes = static_cast<size_t>(plan.intermediate_columns) * row_scales;
-        if (plan.dtype == DType::MxFp4)
+        const TensorData* matrix = nullptr;
+        uint32_t source_row = 0;
+        if (!bank_row_source(plan, weights, bank_row, matrix, source_row))
+            return false;
+        const uint8_t* payload = bank_row_values(*matrix, dtype);
+        if (!payload || matrix->shape[0] <= source_row)
+            return false;
+        std::memcpy(gate + static_cast<size_t>(bank_row) * gate_row_bytes,
+                    payload + static_cast<size_t>(source_row) * gate_row_bytes,
+                    static_cast<size_t>(gate_row_bytes));
+        if (dtype == DType::MxFp4 && gate_row_scales != 0)
         {
-            std::memcpy(gate, weights.gate_up->mxfp4_blocks.data(), up_bytes);
-            if (up_scale_bytes)
-                std::memcpy(gate + plan.gate_scales, weights.gate_up->mxfp4_scales.data(), up_scale_bytes);
+            std::memcpy(gate + plan.gate_scales + static_cast<size_t>(bank_row) * gate_row_scales,
+                        matrix->mxfp4_scales.data() + static_cast<size_t>(source_row) * gate_row_scales,
+                        static_cast<size_t>(gate_row_scales));
+        }
+        else if (dtype == DType::Int4)
+        {
+            std::memcpy(gate + plan.gate_scales + static_cast<size_t>(bank_row) * gate_groups * sizeof(float),
+                        matrix->quantization_scales.data() + static_cast<size_t>(source_row) * gate_groups,
+                        static_cast<size_t>(gate_groups * sizeof(float)));
+            std::memcpy(gate_zeros + static_cast<size_t>(bank_row) * gate_groups,
+                        matrix->quantization_zero_points.data() + static_cast<size_t>(source_row) * gate_groups,
+                        static_cast<size_t>(gate_groups));
+        }
+
+        const bool up_half = (bank_row & 1u) != 0;
+        const TensorData* bias_source = separate && up_half ? weights.up_bias : weights.gate_up_bias;
+        const size_t bias_index = separate ? static_cast<size_t>(bank_row / 2u) : static_cast<size_t>(source_row);
+        gate_bias[bank_row] = bank_bias_value(bias_source, bias_index);
+    }
+
+    if (dtype == DType::Float8E4M3)
+    {
+        const uint64_t input_blocks = input / 128;
+        const uint64_t scale_bytes = bank_float8_block_count(intermediate, plan.scale_row_size) * input_blocks * sizeof(float);
+        if (up_down)
+        {
+            std::memcpy(gate + plan.gate_scales, weights.gate_up->quantization_scales.data(),
+                        static_cast<size_t>(scale_bytes));
         }
         else
         {
-            std::memcpy(gate, bank_native_values(*weights.gate_up), up_bytes);
+            // The bank stores both projections' row-scale blocks back to back:
+            // the gate half first, then the up half.
+            const TensorData& up_matrix = separate ? *weights.up : *weights.gate_up;
+            const size_t up_scale_offset = separate ? 0 : static_cast<size_t>(scale_bytes);
+            std::memcpy(gate + plan.gate_scales, weights.gate_up->quantization_scales.data(),
+                        static_cast<size_t>(scale_bytes));
+            std::memcpy(gate + plan.gate_scales + scale_bytes,
+                        up_matrix.quantization_scales.data() + up_scale_offset,
+                        static_cast<size_t>(scale_bytes));
         }
-        float* bias = reinterpret_cast<float*>(gate + plan.gate_bias);
-        for (uint32_t col = 0; col < plan.intermediate_columns; ++col)
-            bias[col] = bank_bias_value(weights.gate_up_bias, col);
     }
-    else
+
+    const uint8_t* down_payload = bank_row_values(*weights.down, dtype);
+    if (!down_payload || weights.down->shape[0] != output)
+        return false;
+    std::memcpy(down, down_payload, static_cast<size_t>(down_row_bytes) * output);
+    if (dtype == DType::MxFp4)
     {
-        for (uint32_t col = 0; col < plan.intermediate_columns; ++col)
-        {
-            const size_t gate_row = separate ? col : interleaved ? 2 * col
-                                                                 : col;
-            const size_t up_row = separate ? col : interleaved ? 2 * col + 1
-                                                               : col + plan.intermediate_columns;
-            const TensorData& up = separate ? *weights.up : *weights.gate_up;
-
-            if (plan.dtype == DType::MxFp4)
-            {
-                std::memcpy(gate + 2 * col * row_bytes, weights.gate_up->mxfp4_blocks.data() + gate_row * row_bytes, row_bytes);
-                std::memcpy(gate + (2 * col + 1) * row_bytes, up.mxfp4_blocks.data() + up_row * row_bytes, row_bytes);
-                std::memcpy(gate + plan.gate_scales + 2 * col * row_scales,
-                            weights.gate_up->mxfp4_scales.data() + gate_row * row_scales, row_scales);
-                std::memcpy(gate + plan.gate_scales + (2 * col + 1) * row_scales,
-                            up.mxfp4_scales.data() + up_row * row_scales, row_scales);
-            }
-            else
-            {
-                std::memcpy(gate + 2 * col * row_bytes, bank_native_values(*weights.gate_up) + gate_row * row_bytes, row_bytes);
-                std::memcpy(gate + (2 * col + 1) * row_bytes, bank_native_values(up) + up_row * row_bytes, row_bytes);
-            }
-
-            float* bias = reinterpret_cast<float*>(gate + plan.gate_bias);
-            bias[2 * col] = bank_bias_value(weights.gate_up_bias, gate_row);
-            bias[2 * col + 1] = bank_bias_value(separate ? weights.up_bias : weights.gate_up_bias, up_row);
-        }
+        std::memcpy(down + plan.down_scales, weights.down->mxfp4_scales.data(), weights.down->mxfp4_scales.size());
     }
-
-    const size_t gate_bytes = gate_row_mult * plan.intermediate_columns * row_bytes;
-    std::memset(gate + gate_bytes, 0, static_cast<size_t>(plan.gate_scales) - gate_bytes);
-    const size_t gate_scale_end = static_cast<size_t>(plan.gate_scales) + gate_row_mult * plan.intermediate_columns * row_scales;
-    std::memset(gate + gate_scale_end, 0, static_cast<size_t>(plan.gate_bias) - gate_scale_end);
-    const size_t gate_bias_end = static_cast<size_t>(plan.gate_bias) + gate_row_mult * plan.intermediate_columns * sizeof(float);
-    std::memset(gate + gate_bias_end, 0, static_cast<size_t>(plan.gate_stride) - gate_bias_end);
-
-    const size_t down_bytes = plan.dtype == DType::MxFp4
-                                  ? weights.down->mxfp4_blocks.size()
-                                  : weights.down->element_count() * (plan.dtype == DType::Float32 ? 4 : 2);
-    std::memcpy(down, plan.dtype == DType::MxFp4 ? weights.down->mxfp4_blocks.data() : bank_native_values(*weights.down),
-                down_bytes);
-    std::memset(down + down_bytes, 0, static_cast<size_t>(plan.down_scales) - down_bytes);
-
-    const size_t down_scale_bytes = plan.dtype == DType::MxFp4 ? weights.down->mxfp4_scales.size() : 0;
-    if (down_scale_bytes)
-        std::memcpy(down + plan.down_scales, weights.down->mxfp4_scales.data(), down_scale_bytes);
-
-    const size_t down_scale_end = static_cast<size_t>(plan.down_scales) + down_scale_bytes;
-    std::memset(down + down_scale_end, 0, static_cast<size_t>(plan.down_bias) - down_scale_end);
+    else if (dtype == DType::Int4)
+    {
+        const uint64_t down_groups = bank_groups(intermediate, plan.group_size);
+        std::memcpy(down + plan.down_scales, weights.down->quantization_scales.data(),
+                    static_cast<size_t>(down_groups * output * sizeof(float)));
+        std::memcpy(down + plan.down_scales + down_groups * output * sizeof(float),
+                    weights.down->quantization_zero_points.data(),
+                    static_cast<size_t>(down_groups * output));
+    }
+    else if (dtype == DType::Float8E4M3)
+    {
+        std::memcpy(down + plan.down_scales, weights.down->quantization_scales.data(),
+                    weights.down->quantization_scales.size() * sizeof(float));
+    }
 
     float* down_bias = reinterpret_cast<float*>(down + plan.down_bias);
-    for (uint32_t col = 0; col < plan.output_columns; ++col)
-        down_bias[col] = bank_bias_value(weights.down_bias, col);
-
-    const size_t down_bias_end = static_cast<size_t>(plan.down_bias) + plan.output_columns * sizeof(float);
-    std::memset(down + down_bias_end, 0, static_cast<size_t>(plan.down_stride) - down_bias_end);
+    for (uint32_t column = 0; column < output; ++column)
+        down_bias[column] = bank_bias_value(weights.down_bias, column);
     return true;
 }
 
 static bool create_bank_pipeline(const std::shared_ptr<VulkanContext>& context, const ncnn::Option& option,
                                  const char* shader, size_t size, uint32_t group_size, uint32_t weight_format,
-                                 bool specialize_format, std::shared_ptr<ncnn::Pipeline>& output)
+                                 uint32_t pass_mode, bool specialize_format, std::shared_ptr<ncnn::Pipeline>& output)
 {
-    const uint64_t key = weight_format | (static_cast<uint64_t>(option.use_subgroup_ops) << 8)
+    const uint64_t key = weight_format | (static_cast<uint64_t>(pass_mode) << 6)
+                         | (static_cast<uint64_t>(option.use_subgroup_ops) << 8)
                          | (static_cast<uint64_t>(group_size) << 16);
     std::vector<ncnn::vk_specialization_type> specs;
     if (specialize_format)
     {
-        specs.resize(1);
+        specs.resize(2);
         specs[0].u32 = weight_format;
+        specs[1].u32 = pass_mode;
     }
     return create_pipeline(context, shader, static_cast<int>(size), option, 0, key,
                            static_cast<int>(group_size), output, specs, 0, 1, 1, true);
@@ -403,9 +704,13 @@ Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(std::span<const ExpertBank
 
     plan.expert_count = static_cast<uint32_t>(experts.size());
     plan.alignment = std::max<size_t>(4, context->device()->info.buffer_offset_alignment());
+    // The IQ1/IQ2/IQ3 bank decoders read the shared codebook buffer; a context
+    // without it cannot serve those formats.
+    if (qnk_uses_iq_grid(plan.dtype) && !context->has_iq_grids())
+        return Error{ErrorCode::UnsupportedModel, "IQ grid codebooks are unavailable for the full-resident Expert bank"};
     const auto& limits = context->device()->info.physicalDeviceProperties().limits;
     if (limits.maxPerStageDescriptorStorageBuffers < 6 || limits.maxDescriptorSetStorageBuffers < 6
-        || limits.maxPushConstantsSize < 64 || limits.maxComputeWorkGroupInvocations < 128
+        || limits.maxPushConstantsSize < 68 || limits.maxComputeWorkGroupInvocations < 128
         || limits.maxComputeWorkGroupSize[0] < 128
         || limits.maxComputeWorkGroupCount[0] < (static_cast<uint64_t>(std::max(plan.intermediate_columns, plan.output_columns)) + 3) / 4
         || std::max(plan.intermediate_columns, plan.output_columns) > static_cast<uint32_t>((std::numeric_limits<int>::max() / 128) * 4)
@@ -467,14 +772,13 @@ Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const Exper
     const size_t storage_size = static_cast<size_t>(plan.storage_size);
     impl.allocator = std::make_unique<VkWeightAllocator>(context->device(), storage_size, plan.physical_size);
 
-    const uint32_t weight_format = plan.dtype == DType::Float32 ? 0 : plan.dtype == DType::BFloat16 ? 1
-                                                                                                    : 2;
-    if (!create_bank_pipeline(context, option, expertbank_gate_up_shader,
-                              sizeof(expertbank_gate_up_shader) - 1, 128, weight_format, true, impl.gate_up)
-        || !create_bank_pipeline(context, option, expertbank_down_shader,
-                                 sizeof(expertbank_down_shader) - 1, 128, weight_format, true, impl.down)
+    const uint32_t weight_format = bank_weight_format(plan.dtype);
+    if (!create_bank_pipeline(context, option, expertbank_shader,
+                              sizeof(expertbank_shader) - 1, 128, weight_format, 0u, true, impl.gate_up)
+        || !create_bank_pipeline(context, option, expertbank_shader,
+                                 sizeof(expertbank_shader) - 1, 128, weight_format, 1u, true, impl.down)
         || !create_bank_pipeline(context, option, expertbank_combine_shader,
-                                 sizeof(expertbank_combine_shader) - 1, 128, weight_format, false, impl.combine))
+                                 sizeof(expertbank_combine_shader) - 1, 128, weight_format, 0u, false, impl.combine))
         return Error{ErrorCode::InternalError, "selected full-resident Expert bank pipeline preparation failed"};
 
     VkWeightBatch upload(context);
@@ -549,37 +853,39 @@ bool ExpertBank_vulkan::record(const ncnn::VkMat& normalized, const ncnn::VkMat&
         workspace.push_back(outputs);
         workspace.push_back(destination);
 
-        std::vector<ncnn::vk_constant_type> constants(16);
+        std::vector<ncnn::vk_constant_type> constants(17);
         constants[0].u32 = plan.input_columns;
         constants[1].u32 = plan.intermediate_columns;
         constants[2].u32 = plan.output_columns;
         constants[3].u32 = plan.expert_count;
         constants[4].u32 = top_k;
         constants[5].u32 = rows;
-        constants[6].u32 = plan.dtype == DType::Float32 ? 0 : plan.dtype == DType::BFloat16 ? 1
-                                                                                            : 2;
-        constants[7].u32 = static_cast<uint32_t>(plan.gate_stride / 4);
-        constants[8].u32 = static_cast<uint32_t>(plan.gate_scales / 4);
-        constants[9].u32 = static_cast<uint32_t>(plan.gate_bias / 4);
-        constants[10].u32 = static_cast<uint32_t>(plan.down_weights / 4);
-        constants[11].u32 = static_cast<uint32_t>(plan.down_stride / 4);
-        constants[12].u32 = static_cast<uint32_t>(plan.down_scales / 4);
-        constants[13].u32 = static_cast<uint32_t>(plan.down_bias / 4);
-        constants[14].u32 = plan.activation == ExpertActivation::GptOssSwiGlu ? 0u
+        constants[6].u32 = static_cast<uint32_t>(plan.gate_stride / 4);
+        constants[7].u32 = static_cast<uint32_t>(plan.gate_scales / 4);
+        constants[8].u32 = static_cast<uint32_t>(plan.gate_bias / 4);
+        constants[9].u32 = static_cast<uint32_t>(plan.down_weights / 4);
+        constants[10].u32 = static_cast<uint32_t>(plan.down_stride / 4);
+        constants[11].u32 = static_cast<uint32_t>(plan.down_scales / 4);
+        constants[12].u32 = static_cast<uint32_t>(plan.down_bias / 4);
+        constants[13].u32 = plan.activation == ExpertActivation::GptOssSwiGlu ? 0u
                             : plan.activation == ExpertActivation::Relu2      ? 2u
+                            : plan.activation == ExpertActivation::GeluTanh   ? 3u
                                                                               : 1u;
-        constants[15].f = plan.activation_limit;
+        constants[14].f = plan.activation_limit;
+        constants[15].u32 = plan.scale_row_size;
+        constants[16].u32 = plan.group_size;
 
         ncnn::VkMat dispatch;
         dispatch.w = static_cast<int>(((static_cast<uint64_t>(plan.intermediate_columns) + 3) / 4) * 128);
         dispatch.h = static_cast<int>(top_k);
         dispatch.c = normalized.h;
-        command.record_pipeline_readonly(d->gate_up.get(), {normalized, d->weights, selected, intermediate},
-                                         {1, 1, 1, 0}, constants, dispatch);
+        const ncnn::VkMat& iq_grids = qnk_uses_iq_grid(plan.dtype) ? d->context->iq_grids() : normalized;
+        command.record_pipeline_readonly(d->gate_up.get(), {normalized, d->weights, selected, intermediate, iq_grids},
+                                         {1, 1, 1, 0, 1}, constants, dispatch);
 
         dispatch.w = static_cast<int>(((static_cast<uint64_t>(plan.output_columns) + 3) / 4) * 128);
-        command.record_pipeline_readonly(d->down.get(), {intermediate, d->weights, selected, outputs},
-                                         {1, 1, 1, 0}, constants, dispatch);
+        command.record_pipeline_readonly(d->down.get(), {intermediate, d->weights, selected, outputs, iq_grids},
+                                         {1, 1, 1, 0, 1}, constants, dispatch);
 
         constants.resize(6);
         constants[0].u32 = plan.output_columns;

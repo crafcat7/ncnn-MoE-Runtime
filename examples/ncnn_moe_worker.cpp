@@ -493,6 +493,9 @@ static Option parse_options(int argc, char** argv, int first_argument)
             result.expert_memory_mode = parse_expert_memory_mode(require_value(argc, argv, index, "--expert-memory"));
         else if (argument == "--io-threads")
             result.num_expert_io_threads = require_uint32(require_value(argc, argv, index, "--io-threads"), "--io-threads");
+        else if (argument == "--expert-host-layers")
+            result.expert_host_layers = require_uint32(require_value(argc, argv, index, "--expert-host-layers"),
+                                                       "--expert-host-layers");
         else if (argument == "--expert-io-mode")
             result.expert_io_mode = parse_expert_io_mode(require_value(argc, argv, index, "--expert-io-mode"));
         else
@@ -929,6 +932,8 @@ private:
         resources.add_string("expert_memory", expert_memory_mode_name(memory_plan.selected_mode));
         resources.add_uint("host_memory_bytes", memory_plan.host_memory_budget);
         resources.add_uint("expert_cache_bytes", memory_plan.expert_cache_size);
+        resources.add_uint("expert_host_layers", memory_plan.expert_host_layers);
+        resources.add_uint("expert_host_bytes", memory_plan.estimated_host_expert_size);
         resources.add_uint("gpu_cache_bytes", effective.expert_gpu_cache_size);
         resources.add_uint("gpu_bank_bytes", compiled.gpu_expert_bank_size);
         resources.add_uint("io_threads", effective.num_expert_io_threads);
@@ -1656,6 +1661,7 @@ private:
                 multimodal.embedding_spans = spans;
                 multimodal.mrope_positions = request.multimodal->mrope_positions;
             }
+            const SessionStatistics statistics_before = session->statistics();
             Result<GenerationResult> generated = multimodal_request
                                                      ? session->generate(request.prompt_tokens, request.options, stream_callback, {}, &multimodal)
                                                      : session->generate(request.prompt_tokens, request.options, stream_callback);
@@ -1722,6 +1728,12 @@ private:
             done.add_string("stop", stop_reason);
             done.add_raw("timing", compact_timing_json(metrics.timing));
             done.add_raw("cache", compact_cache_json(metrics.generation));
+            JsonObject speculative;
+            const SessionStatistics statistics_after = session->statistics();
+            speculative.add_uint("proposals", statistics_after.speculative_proposals - statistics_before.speculative_proposals);
+            speculative.add_uint("draft_tokens", statistics_after.speculative_draft_tokens - statistics_before.speculative_draft_tokens);
+            speculative.add_uint("accepted_tokens", statistics_after.speculative_accepted_tokens - statistics_before.speculative_accepted_tokens);
+            done.add_raw("speculative", speculative.finish());
             generation_running.store(false);
             emit(done.finish());
         }
@@ -1893,7 +1905,7 @@ private:
     {
         SamplingOptions& sampling = parsed.options.sampling;
         parsed.options.max_new_tokens = request_uint(request, "max_new_tokens", parsed.options.max_new_tokens);
-        parsed.options.use_speculative = request_bool(request, "enable_speculative", true);
+        parsed.options.use_speculative = request_bool(request, "enable_speculative", false);
         if (find_manifest_member(request, "stop_tokens"))
             parsed.options.stop_tokens = request_tokens(request, "stop_tokens", false);
         else if (messages)
@@ -2254,6 +2266,7 @@ static void print_usage(const char* executable)
               << "  --memory-mb N\n"
               << "  --expert-cache-mb N\n"
               << "  --gpu-cache-mb N\n"
+              << "  --expert-host-layers N\n"
               << "  --expert-memory auto|eager|on-demand\n"
               << "  --expert-io-mode auto|mmap|direct|buffered\n"
               << "  --io-threads N\n";

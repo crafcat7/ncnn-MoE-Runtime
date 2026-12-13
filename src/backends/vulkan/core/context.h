@@ -261,6 +261,28 @@ public:
 
     [[nodiscard]] VkTransferLease acquire_transfer_slot();
 
+    // IQ1/IQ2/IQ3 grid codebooks shared by IQ quantized projections.
+    // Lazily uploaded on first access; remains empty when unused.
+    [[nodiscard]] const ncnn::VkMat& iq_grids() const noexcept
+    {
+        std::call_once(iq_grid_once, [this]() { load_iq_grids(); });
+        return iq_grid_buffer;
+    }
+    [[nodiscard]] bool has_iq_grids() const noexcept
+    {
+        return !iq_grids().empty();
+    }
+
+    // Lazily owned grouped host-expert offload state; caller holds command_mutex().
+    [[nodiscard]] const std::shared_ptr<void>& host_offload_state() const noexcept
+    {
+        return host_offload_pool;
+    }
+    void set_host_offload_state(std::shared_ptr<void> state) noexcept
+    {
+        host_offload_pool = std::move(state);
+    }
+
 private:
     struct ShaderKey
     {
@@ -290,6 +312,7 @@ private:
 
     VulkanContext(ncnn::VulkanDevice* device, VulkanRuntimePtr runtime, uint64_t opt_flags);
     void release_resources() noexcept;
+    void load_iq_grids() const noexcept;
     void retire(std::function<void()> fn) noexcept;
     void drain_retired() noexcept;
 
@@ -305,8 +328,12 @@ private:
     // Growable device-local pool for long-lived KV rings and CM2 scratch.
     std::unique_ptr<VkKvAllocator> kv_alloc;
     ncnn::VkMat cm2_scratch_buffer;
+    // Immutable IQ grid codebooks for native quantized decoders.
+    mutable std::once_flag iq_grid_once;
+    mutable ncnn::VkMat iq_grid_buffer;
 
     std::mutex command_lock;
+    std::shared_ptr<void> host_offload_pool;
     std::array<VkTransferSlot, 2> transfer_slots;
     std::atomic<size_t> next_transfer_slot{0};
     std::unique_ptr<VkTransferPool> weight_transfer_pool;

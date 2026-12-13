@@ -1,0 +1,51 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer route_out_blob
+{
+    float route_out_data[];
+};
+layout(binding = 1) readonly buffer token_spans_blob
+{
+    uvec4 token_spans[];
+};
+layout(binding = 2) readonly buffer route_indices_blob
+{
+    uint route_indices[];
+};
+layout(binding = 3) buffer accum_out_blob
+{
+    float accum_out[];
+};
+
+layout(push_constant) uniform parameter
+{
+    uint hidden_columns;
+    uint item_count;
+    uint mode;
+}
+p;
+
+void main()
+{
+    const uint col = gl_GlobalInvocationID.x;
+    const uint item = gl_GlobalInvocationID.y;
+    if (col >= p.hidden_columns || item >= p.item_count)
+        return;
+
+    if (p.mode == 1u)
+    {
+        accum_out[item * p.hidden_columns + col] = 0.0;
+        return;
+    }
+
+    const uvec4 span = token_spans[item];
+    const uint token = span.x;
+    const uint list_offset = span.y;
+    const uint list_count = span.z;
+    float sum = 0.0;
+    for (uint j = 0u; j < list_count; ++j)
+        sum += route_out_data[route_indices[list_offset + j] * p.hidden_columns + col];
+    accum_out[token * p.hidden_columns + col] += sum;
+}

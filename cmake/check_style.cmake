@@ -88,7 +88,7 @@ foreach(SOURCE_FILE IN LISTS NCNN_MOE_STYLE_FILES)
     if(SOURCE_TEXT MATCHES "R[ \t]+\"[A-Za-z0-9_]*\\(")
         string(APPEND NCNN_MOE_STYLE_ERRORS "${RELATIVE_FILE}: malformed raw string literal\n")
     endif()
-    if(SOURCE_TEXT MATCHES "(1[uUlL]*|UINT(32|64)_C\\(1\\))[ \t]*<<[ \t]*[0-9]+")
+    if(SOURCE_TEXT MATCHES "(^|[^A-Za-z0-9_])(1[uUlL]*|UINT(32|64)_C\\(1\\))[ \t]*<<[ \t]*[0-9]+")
         string(APPEND NCNN_MOE_STYLE_ERRORS
             "${RELATIVE_FILE}: name bitmap positions with NCNN_MOE_*_BIT macros\n")
     endif()

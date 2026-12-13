@@ -213,12 +213,6 @@ struct CpuMacroOps
                                  size_t output_stride) noexcept = nullptr;
 
     // QnK whole-operator kernels.
-    void (*qnk_gemm)(const QnKPack& weights,
-                     const float* input,
-                     size_t input_stride,
-                     size_t token_count,
-                     float* output,
-                     size_t output_stride) noexcept = nullptr;
     void (*qnk_prefill_q8_0)(const uint8_t* weights,
                              size_t rows,
                              uint32_t columns,

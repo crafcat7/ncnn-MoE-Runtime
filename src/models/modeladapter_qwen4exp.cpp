@@ -1,6 +1,7 @@
 #include "modeladapter_qwen4exp.h"
 #include "json.h"
 
+#include "kernels/qnk.h"
 #include "tensornames.h"
 #include "modeladapter.h"
 #include "safetensors.h"
@@ -168,6 +169,68 @@ static Result<void> add_gated_residual(WeightMapping& mapping, const Safetensors
     if (has_injection)
         return add_tensor(mapping, archive, target + "inject.weight", source + "block_inject_weight.weight");
     return {};
+}
+
+// The MTP draft layer consumes one fused gate/up projection while checkpoints
+// keep the two blockwise matrices separate. Concatenate their rows without
+// dequantizing: FP8 also keeps its 128-row scale blocks in order, and every
+// Qn_K block format (Q2_K/Q4_K/Q5_K/Q6_K/Q8_0/...) is row self-contained.
+Result<TensorData> fuse_expert_gate_up_rows(const TensorData& gate, const TensorData& up)
+{
+    if (gate.dtype != up.dtype || gate.shape.size() != 2 || up.shape.size() != 2
+        || gate.shape[0] == 0 || up.shape[0] == 0 || gate.shape[1] == 0
+        || gate.shape[1] != up.shape[1] || !gate.input_column_indices.empty()
+        || !up.input_column_indices.empty())
+    {
+        return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp MTP gate/up fusion"};
+    }
+    const uint64_t rows = static_cast<uint64_t>(gate.shape[0]) + up.shape[0];
+    TensorData fused;
+    fused.dtype = gate.dtype;
+    fused.shape = {static_cast<uint32_t>(rows), gate.shape[1]};
+    if (gate.dtype == DType::Float8E4M3)
+    {
+        if (gate.float8_scale_row_size != 128 || up.float8_scale_row_size != 128
+            || gate.shape[0] % 128 != 0 || up.shape[0] % 128 != 0)
+        {
+            return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp MTP FP8 gate/up fusion"};
+        }
+        const std::span<const uint8_t> gate_values = gate.float8_values();
+        const std::span<const uint8_t> up_values = up.float8_values();
+        const uint64_t input_blocks = (gate.shape[1] + 127) / 128;
+        if (gate_values.size() != static_cast<uint64_t>(gate.shape[0]) * gate.shape[1]
+            || up_values.size() != static_cast<uint64_t>(up.shape[0]) * up.shape[1]
+            || gate.quantization_scales.size() != static_cast<uint64_t>(gate.shape[0]) / 128 * input_blocks
+            || up.quantization_scales.size() != static_cast<uint64_t>(up.shape[0]) / 128 * input_blocks)
+        {
+            return Error{ErrorCode::InvalidModel, "invalid Qwen4 Exp MTP FP8 gate/up source"};
+        }
+        fused.float8_scale_row_size = 128;
+        fused.quantized_data.reserve(static_cast<size_t>(gate_values.size() + up_values.size()));
+        fused.quantized_data.insert(fused.quantized_data.end(), gate_values.begin(), gate_values.end());
+        fused.quantized_data.insert(fused.quantized_data.end(), up_values.begin(), up_values.end());
+        fused.quantization_scales = gate.quantization_scales;
+        fused.quantization_scales.insert(fused.quantization_scales.end(),
+                                         up.quantization_scales.begin(), up.quantization_scales.end());
+        return fused;
+    }
+    const bool qnk = is_qnk_dtype(gate.dtype);
+    if (!qnk)
+        return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp MTP gate/up fusion"};
+    const uint64_t expected = qnk_storage_bytes(gate.dtype, fused.shape[0], fused.shape[1]);
+    const uint64_t gate_expected = qnk_storage_bytes(gate.dtype, gate.shape[0], gate.shape[1]);
+    const uint64_t up_expected = qnk_storage_bytes(gate.dtype, up.shape[0], up.shape[1]);
+    const std::span<const uint8_t> gate_values = gate.qnk_values();
+    const std::span<const uint8_t> up_values = up.qnk_values();
+    if (expected == 0 || gate_expected != gate_values.size() || up_expected != up_values.size()
+        || gate_values.size() > expected || up_values.size() != expected - gate_values.size())
+    {
+        return Error{ErrorCode::InvalidModel, "invalid Qwen4 Exp MTP gate/up source"};
+    }
+    fused.quantized_data.reserve(static_cast<size_t>(expected));
+    fused.quantized_data.insert(fused.quantized_data.end(), gate_values.begin(), gate_values.end());
+    fused.quantized_data.insert(fused.quantized_data.end(), up_values.begin(), up_values.end());
+    return fused;
 }
 
 bool Qwen4ExpModelAdapter::can_load(const ModelManifest& manifest) const
@@ -823,17 +886,37 @@ Result<WeightMapping> Qwen4ExpModelAdapter::map_weights(const ModelPackage& pack
     if (descriptor.speculative_kind == SpeculativeModelKind::Mtp
         && descriptor.speculative_layer_count == 1)
     {
-        const std::pair<const char*, const char*> mtp_common[] = {
+        const std::pair<const char*, const char*> mtp_norms[] = {
             {"speculative.mtp.embedding_norm.weight", "mtp.pre_fc_norm_embedding.weight"},
             {"speculative.mtp.hidden_norm.weight", "mtp.pre_fc_norm_hidden.weight"},
-            {"speculative.mtp.fc_embedding.weight", "mtp.fc_embedding.weight"},
-            {"speculative.mtp.fc_hidden.weight", "mtp.fc_hidden.weight"},
         };
-        for (const auto& item : mtp_common)
+        for (const auto& item : mtp_norms)
         {
             status = add_tensor(mapping, archive, item.first, item.second);
             if (!status)
                 return status.error();
+        }
+        // GGUF keeps the two input projections fused as one eh_proj matrix; a
+        // fused linear over [e | h_stream] is mathematically the same sum.
+        if (archive.contains_tensor("mtp.fused_input_projection.weight"))
+        {
+            status = add_tensor(mapping, archive, "speculative.mtp.fused_input_projection.weight",
+                                "mtp.fused_input_projection.weight");
+            if (!status)
+                return status.error();
+        }
+        else
+        {
+            const std::pair<const char*, const char*> mtp_inputs[] = {
+                {"speculative.mtp.fc_embedding.weight", "mtp.fc_embedding.weight"},
+                {"speculative.mtp.fc_hidden.weight", "mtp.fc_hidden.weight"},
+            };
+            for (const auto& item : mtp_inputs)
+            {
+                status = add_tensor(mapping, archive, item.first, item.second);
+                if (!status)
+                    return status.error();
+            }
         }
         status = add_gated_residual(mapping, archive, "mtp.hyper_connection_mixer.", "speculative.gated_residual.head.", false);
         if (!status)
@@ -923,6 +1006,30 @@ Result<WeightMapping> Qwen4ExpModelAdapter::map_weights(const ModelPackage& pack
                                               {descriptor.hidden_size, mtp_moe.intermediate_size});
             if (!status)
                 return status.error();
+        }
+        else if (archive.contains_tensor(mtp_source + "mlp.experts.0.gate_proj.weight"))
+        {
+            for (uint32_t expert_id = 0; expert_id < mtp_moe.expert_count; ++expert_id)
+            {
+                const std::string expert = speculative_expert_prefix(0, expert_id);
+                const std::string expert_source = mtp_source + "mlp.experts." + std::to_string(expert_id) + ".";
+                // The draft layer needs one fused gate/up matrix, so the two
+                // sources are materialized instead of keeping deferred ranges.
+                auto gate = archive.load_tensor(expert_source + "gate_proj.weight");
+                if (!gate)
+                    return gate.error();
+                auto up = archive.load_tensor(expert_source + "up_proj.weight");
+                if (!up)
+                    return up.error();
+                auto gate_up = fuse_expert_gate_up_rows(gate.value(), up.value());
+                if (!gate_up)
+                    return gate_up.error();
+                mapping.emplace(expert + "gate_up.weight", std::move(gate_up).value());
+                status = add_tensor(mapping, archive, expert + "down.weight",
+                                    expert_source + "down_proj.weight");
+                if (!status)
+                    return status.error();
+            }
         }
         else
         {

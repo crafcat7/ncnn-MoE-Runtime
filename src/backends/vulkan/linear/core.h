@@ -14,6 +14,7 @@
 #include <vector>
 
 namespace ncnn {
+class Mat;
 class VkAllocator;
 class VkCompute;
 class VkMat;
@@ -55,6 +56,13 @@ public:
     [[nodiscard]] int forward(const ncnn::VkMat& input, ncnn::VkMat& output,
                               ncnn::VkCompute& cmd, const ncnn::Option& opt) const;
 
+    // Backend metadata used by the shared dense-projection dispatch.
+    [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
+    [[nodiscard]] const ncnn::Option& option() const noexcept;
+    [[nodiscard]] DType dtype() const noexcept;
+    [[nodiscard]] uint32_t input_columns() const noexcept;
+    [[nodiscard]] uint32_t output_columns() const noexcept;
+
 private:
     friend class CommandGraph_vulkan;
     friend class Attention_vulkan;
@@ -64,11 +72,6 @@ private:
     friend class LayerHead_vulkan;
     friend class GpuSegment_vulkan;
     friend class GpuSegmentContinuation_vulkan;
-
-    [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
-    [[nodiscard]] const ncnn::Option& option() const noexcept;
-    [[nodiscard]] uint32_t input_columns() const noexcept;
-    [[nodiscard]] uint32_t output_columns() const noexcept;
 
     class Implementation;
 

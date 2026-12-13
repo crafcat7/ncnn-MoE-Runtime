@@ -42,6 +42,7 @@ class VulkanContext;
 class Mxfp4Expert_vulkan;
 class QnkExpert_vulkan;
 class Bfloat16Expert_vulkan;
+class Float8Expert_vulkan;
 class VkWeightBatch;
 class MoeCombine_vulkan;
 class VkStagingAllocator;
@@ -86,6 +87,9 @@ private:
         std::shared_ptr<const void> residency_token;
         std::shared_ptr<Mxfp4Expert_vulkan> operation;
         uint64_t size = 0;
+        // MXFP4 keeps separate block/scale segments so the device operation can
+        // alias them; Qn_K and BF16 keep one raw payload segment per matrix.
+        DType dtype = DType::MxFp4;
         uint64_t gate_blocks_size = 0;
         uint64_t gate_scales_size = 0;
         uint64_t down_blocks_size = 0;
@@ -98,6 +102,9 @@ private:
         uint32_t gate_input_columns = 0;
         uint32_t down_output_columns = 0;
         uint32_t down_input_columns = 0;
+        bool qnk_interleave_rows = true;
+        std::vector<uint32_t> gate_input_column_indices;
+        std::vector<uint32_t> down_input_column_indices;
         uint64_t used_at = 0;
         ExpertVictimExecutionMetadata execution;
         bool operation_attempted = false;
@@ -108,6 +115,7 @@ private:
         std::string key;
         std::shared_ptr<const TensorData> gate_up;
         std::shared_ptr<const TensorData> down;
+        DType dtype = DType::MxFp4;
         uint64_t size = 0;
         uint64_t gate_blocks_offset = 0;
         uint64_t gate_scales_offset = 0;
@@ -226,6 +234,7 @@ private:
         std::shared_ptr<Mxfp4Expert_vulkan> operation;
         std::shared_ptr<QnkExpert_vulkan> qnk_operation;
         std::shared_ptr<Bfloat16Expert_vulkan> bfloat16_operation;
+        std::shared_ptr<Float8Expert_vulkan> float8_operation;
         std::shared_ptr<const void> device_source_pin;
         std::shared_ptr<const void> residency_token;
         uint64_t size = 0;
@@ -251,6 +260,7 @@ private:
         std::vector<Selection> selected;
         std::vector<Selection> dispatch;
         std::vector<const Bfloat16Expert_vulkan*> bfloat16_experts;
+        std::vector<const Float8Expert_vulkan*> float8_experts;
         std::vector<const QnkExpert_vulkan*> qnk_experts;
         std::vector<const ActivationBuffer*> inputs;
         std::vector<ActivationBuffer*> outputs;
@@ -326,6 +336,7 @@ private:
         std::shared_ptr<const TensorData> up_bias;
         float activation_limit = 0.0f;
         ExpertActivation activation = ExpertActivation::GptOssSwiGlu;
+        bool interleaved_gate_up_rows = false;
         uint32_t residency_group = 0;
         uint64_t size = 0;
     };
@@ -385,6 +396,9 @@ private:
     bool forward_bfloat16_batch(WorkItem& work, std::span<const ExpertRequest> requests,
                                 std::span<const Selection> selected);
 
+    bool forward_float8_batch(WorkItem& work, std::span<const ExpertRequest> requests,
+                              std::span<const Selection> selected);
+
     bool forward_qnk_batch(WorkItem& work, std::span<const ExpertRequest> requests,
                            std::span<const Selection> selected);
     bool forward_device_batch(std::span<const ExpertRequest> requests,
@@ -421,6 +435,8 @@ private:
     std::condition_variable work_available;
     std::condition_variable execution_available;
     std::condition_variable demand_available;
+    // Wakes a demand producer blocked on the bounded in-flight window queue.
+    std::condition_variable demand_slot;
     std::condition_variable admission_idle;
     bool stopping = false;
     uint32_t foreground_depth = 0;

@@ -228,6 +228,17 @@ static Result<std::pair<DType, std::pair<uint64_t, uint64_t>>> tensor_encoding(u
     case 13: return Encoding{DType::Q5K, {256, 176}};
     case 14: return Encoding{DType::Q6K, {256, 210}};
     case 15: return Encoding{DType::Q8K, {256, 292}};
+    case 16: return Encoding{DType::IQ2XXS, {256, 66}};
+    case 17: return Encoding{DType::IQ2XS, {256, 74}};
+    case 18: return Encoding{DType::IQ3XXS, {256, 98}};
+    case 19: return Encoding{DType::IQ1S, {256, 50}};
+    case 21: return Encoding{DType::IQ3S, {256, 110}};
+    case 22: return Encoding{DType::IQ2S, {256, 82}};
+    case 29: return Encoding{DType::IQ1M, {256, 56}};
+    case 34: return Encoding{DType::TQ1_0, {256, 54}};
+    case 35: return Encoding{DType::TQ2_0, {256, 66}};
+    case 41: return Encoding{DType::Q1_0, {128, 18}};
+    case 42: return Encoding{DType::Q2_0, {64, 18}};
     case 20: return Encoding{DType::IQ4NL, {32, 18}};
     case 23: return Encoding{DType::IQ4XS, {256, 136}};
     case 26: return Encoding{DType::Int32, {1, 4}};

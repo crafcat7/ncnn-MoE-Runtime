@@ -149,6 +149,11 @@ struct ExpertDemandRequest
     // When present, gate_up names the independent gate projection.
     std::shared_ptr<const TensorData> up;
     const TensorData* up_bias = nullptr;
+    // A fused gate/up projection stores its rows either packed ([gate block,
+    // up block]) or interleaved ([gate, up, gate, up, ...]). Native quantized
+    // kernels derive it from the weight metadata; alternate backends (BF16)
+    // need the Expert layout because that metadata is not tracked.
+    bool interleaved_gate_up_rows = false;
 };
 
 class ExpertDemandSubmission

@@ -213,7 +213,19 @@ enum class DType
     Q4_1,
     Q5_0,
     IQ4XS,
-    NvFp4
+    NvFp4,
+    // Additional GGUF block families (IQ1/IQ2/IQ3/TQ and 128/64-value legacy types).
+    IQ2XXS,
+    IQ2XS,
+    IQ2S,
+    IQ3XXS,
+    IQ3S,
+    IQ1S,
+    IQ1M,
+    TQ1_0,
+    TQ2_0,
+    Q1_0,
+    Q2_0
 };
 
 // Historical name for the native GGML block-quantized family. K formats and
@@ -224,7 +236,12 @@ enum class DType
            || dtype == DType::Q5K || dtype == DType::Q6K || dtype == DType::Q8K
            || dtype == DType::Q8_0 || dtype == DType::IQ4NL || dtype == DType::Q5_1
            || dtype == DType::Q4_0 || dtype == DType::Q4_1 || dtype == DType::Q5_0
-           || dtype == DType::IQ4XS || dtype == DType::NvFp4;
+           || dtype == DType::IQ4XS || dtype == DType::NvFp4
+           || dtype == DType::IQ2XXS || dtype == DType::IQ2XS || dtype == DType::IQ2S
+           || dtype == DType::IQ3XXS || dtype == DType::IQ3S
+           || dtype == DType::IQ1S || dtype == DType::IQ1M
+           || dtype == DType::TQ1_0 || dtype == DType::TQ2_0
+           || dtype == DType::Q1_0 || dtype == DType::Q2_0;
 }
 
 enum class NormType

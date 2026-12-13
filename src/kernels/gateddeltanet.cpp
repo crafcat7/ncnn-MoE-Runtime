@@ -434,14 +434,9 @@ Result<void> forward_gated_delta(const WeightStore& weights,
     const uint32_t fused_columns = convolution_size + value_size
                                    + plan.head_count * (1 + plan.delta_gate_channels);
     const CompiledOperator& fused_delta_operator = operators.at(plan.fused_delta_input_operator);
-    bool fused_input = (backend == ExecutionBackend::Vulkan
-                        && fused_delta_operator.bfloat16
-                        && fused_delta_operator.bfloat16->forward(*normalized,
-                                                                  scratch.fused_input))
-                       || (backend == ExecutionBackend::Vulkan
-                           && fused_delta_operator.linear
-                           && fused_delta_operator.linear->forward(*normalized,
-                                                                   scratch.fused_input));
+    bool fused_input = backend == ExecutionBackend::Vulkan
+                       && fused_delta_operator.dense
+                       && fused_delta_operator.dense->forward(*normalized, scratch.fused_input);
     if (fused_input)
     {
         fused_input = scratch.fused_input.rows() == hidden.rows()

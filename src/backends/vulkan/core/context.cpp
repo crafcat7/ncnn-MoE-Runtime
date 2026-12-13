@@ -4,6 +4,7 @@
 #include "backends/vulkan/core/memory.h"
 #include "backends/vulkan/core/transfer.h"
 #include "kernels/activationbuffer.h"
+#include "kernels/iq_quants.h"
 
 #include <layer.h>
 
@@ -571,6 +572,7 @@ VulkanContext::~VulkanContext()
 void VulkanContext::release_resources() noexcept
 {
     // Destroy commands before tensors, and tensors before their allocators.
+    host_offload_pool.reset();
     ordered_commands.clear();
     weight_transfer_pool.reset();
 
@@ -620,8 +622,68 @@ void VulkanContext::release_resources() noexcept
 
     blob_alloc = nullptr;
     cm2_scratch_buffer.release();
+    iq_grid_buffer.release();
     kv_alloc.reset();
     graph_allocator.reset();
+}
+
+// One-time lazy upload of the IQ1/IQ2/IQ3 grid codebooks packed from iq_quants.h.
+static uint32_t pack_iq1s_entry(uint64_t grid_entry) noexcept
+{
+    uint32_t packed = 0;
+    for (uint32_t j = 0; j < 8; ++j)
+        packed |= static_cast<uint32_t>((grid_entry >> (j * 8)) & 3u) << (j * 2);
+    return packed;
+}
+
+static void write_u64_words(uint32_t* dst, const uint64_t* src, size_t count) noexcept
+{
+    for (size_t i = 0; i < count; ++i)
+    {
+        dst[i * 2] = static_cast<uint32_t>(src[i]);
+        dst[i * 2 + 1] = static_cast<uint32_t>(src[i] >> 32);
+    }
+}
+
+void VulkanContext::load_iq_grids() const noexcept
+{
+    try
+    {
+        constexpr size_t total_words = 5376;
+        if (!kv_alloc || !staging_alloc)
+            return;
+
+        ncnn::Mat host(static_cast<int>(total_words), sizeof(uint32_t));
+        if (host.empty())
+            return;
+        uint32_t* words = static_cast<uint32_t*>(host.data);
+        for (size_t i = 0; i < 1024; ++i)
+            words[i] = pack_iq1s_entry(iq1s_grid[i * 2]) | (pack_iq1s_entry(iq1s_grid[i * 2 + 1]) << 16);
+        write_u64_words(words + 1024, iq2xxs_grid, 256);
+        write_u64_words(words + 1536, iq2xs_grid, 512);
+        write_u64_words(words + 2560, iq2s_grid, 1024);
+        std::memcpy(words + 4608, iq3xxs_grid, 256 * sizeof(uint32_t));
+        std::memcpy(words + 4864, iq3s_grid, 512 * sizeof(uint32_t));
+
+        ncnn::Option opt = make_vk_opt(*this);
+        opt.blob_vkallocator = kv_alloc.get();
+        opt.workspace_vkallocator = kv_alloc.get();
+        opt.staging_vkallocator = staging_alloc;
+
+        ncnn::VkMat uploaded;
+        ncnn::VkTransfer transfer(vkdev);
+        transfer.record_upload(host, uploaded, opt, false);
+        if (uploaded.empty() || transfer.submit_and_wait() != 0)
+        {
+            uploaded.release();
+            return;
+        }
+        iq_grid_buffer = uploaded;
+    }
+    catch (...)
+    {
+        iq_grid_buffer.release();
+    }
 }
 
 ncnn::VkMat VulkanContext::cm2_scratch(int w, int h, size_t elemsize)

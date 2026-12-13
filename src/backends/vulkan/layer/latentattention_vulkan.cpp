@@ -1,6 +1,7 @@
 #include "backends/vulkan/layer/latentattention_vulkan.h"
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
+#include "backends/vulkan/linear/dense_projection.h"
 #include "backends/vulkan/linear/linear.h"
 
 #include "graph/compiledoperator.h"
@@ -211,8 +212,8 @@ class LatentAttention_vulkan::Implementation
 {
 public:
     AttentionBlockPlan plan;
-    CompiledOperator output_a;
-    CompiledOperator output_b;
+    DenseProjection output_a;
+    DenseProjection output_b;
     std::shared_ptr<VulkanContext> context;
     ncnn::Option opt;
     std::vector<float> host_sinks;
@@ -228,16 +229,16 @@ public:
     std::shared_ptr<ncnn::Pipeline> index_topk_pipeline;
     std::shared_ptr<ncnn::Pipeline> index_sort_pipeline;
     std::shared_ptr<ncnn::Pipeline> index_merge_pipeline;
-    CompiledOperator query_a;
-    CompiledOperator query_b;
-    CompiledOperator key_value;
-    CompiledOperator gate;
-    CompiledOperator index_query;
-    CompiledOperator index_weights;
-    CompiledOperator compressor_value;
-    CompiledOperator compressor_gate;
-    CompiledOperator index_compressor_value;
-    CompiledOperator index_compressor_gate;
+    DenseProjection query_a;
+    DenseProjection query_b;
+    DenseProjection key_value;
+    DenseProjection gate;
+    DenseProjection index_query;
+    DenseProjection index_weights;
+    DenseProjection compressor_value;
+    DenseProjection compressor_gate;
+    DenseProjection index_compressor_value;
+    DenseProjection index_compressor_gate;
     std::shared_ptr<RmsNorm_vulkan> input_norm;
     std::shared_ptr<RmsNorm_vulkan> query_rank_norm;
     ncnn::VkMat key_norm;
@@ -264,75 +265,11 @@ LatentAttention_vulkan::LatentAttention_vulkan()
 
 LatentAttention_vulkan::~LatentAttention_vulkan() = default;
 
-static CompiledOperator latent_projection(const CompiledOperator& op)
+static DenseProjection latent_projection(const CompiledOperator& op)
 {
     // A query entry can already own this MLA operator; retain only projection
     // handles to avoid introducing a shared_ptr cycle.
-    CompiledOperator result;
-    result.float8 = op.float8;
-    result.bfloat16 = op.bfloat16;
-    result.qnk = op.qnk;
-    result.linear = op.linear;
-    return result;
-}
-
-std::shared_ptr<VulkanContext> LatentAttention_vulkan::projection_context(const CompiledOperator& op) noexcept
-{
-    if (op.float8)
-        return op.float8->context();
-    if (op.bfloat16)
-        return op.bfloat16->context();
-    if (op.qnk)
-        return op.qnk->context();
-    return op.linear ? op.linear->context() : nullptr;
-}
-
-const ncnn::Option* LatentAttention_vulkan::projection_option(const CompiledOperator& op) noexcept
-{
-    if (op.float8)
-        return &op.float8->option();
-    if (op.bfloat16)
-        return &op.bfloat16->option();
-    if (op.qnk)
-        return &op.qnk->option();
-    return op.linear ? &op.linear->option() : nullptr;
-}
-
-uint32_t LatentAttention_vulkan::projection_input_columns(const CompiledOperator& op) noexcept
-{
-    if (op.float8)
-        return op.float8->input_columns();
-    if (op.bfloat16)
-        return op.bfloat16->input_columns();
-    if (op.qnk)
-        return op.qnk->input_columns();
-    return op.linear ? op.linear->input_columns() : 0;
-}
-
-uint32_t LatentAttention_vulkan::projection_output_columns(const CompiledOperator& op) noexcept
-{
-    if (op.float8)
-        return op.float8->output_columns();
-    if (op.bfloat16)
-        return op.bfloat16->output_columns();
-    if (op.qnk)
-        return op.qnk->output_columns();
-    return op.linear ? op.linear->output_columns() : 0;
-}
-
-bool LatentAttention_vulkan::record_projection(const CompiledOperator& op,
-                                               const ncnn::VkMat& input,
-                                               ncnn::VkMat& output,
-                                               ncnn::VkCompute& cmd,
-                                               std::vector<ncnn::VkMat>& storage) const
-{
-    if (op.float8)
-        return op.float8->record_forward(input, output, cmd, storage);
-    if (op.bfloat16)
-        return op.bfloat16->forward(input, output, cmd, d->opt) == 0;
-    if (op.qnk)
-        return op.qnk->record_forward(input, output, cmd);
-    return op.linear && op.linear->forward(input, output, cmd, d->opt) == 0;
+    return DenseProjection::from_operator(op);
 }
 
 std::shared_ptr<LatentAttention_vulkan> LatentAttention_vulkan::create(const AttentionBlockPlan& plan,
@@ -358,7 +295,7 @@ std::shared_ptr<LatentAttention_vulkan> LatentAttention_vulkan::create(const Att
     implementation.plan = plan;
     implementation.output_a = latent_projection(output_a);
     implementation.output_b = latent_projection(output_b);
-    implementation.context = projection_context(output_a);
+    implementation.context = dense_context(output_a);
     if (!implementation.context)
         return {};
     implementation.opt = make_vk_opt(*implementation.context);
@@ -681,10 +618,10 @@ bool LatentAttention_vulkan::forward_batch(std::span<const uint64_t> positions,
     ncnn::VkMat output_rank;
     ncnn::VkMat final_output;
     std::vector<ncnn::VkMat> projection_storage;
-    const uint32_t output_columns = projection_output_columns(implementation.output_b);
+    const uint32_t output_columns = implementation.output_b.output_columns();
     const DType output_dtype = output.dtype();
-    if (!record_projection(implementation.output_a, attention, output_rank, cmd, projection_storage)
-        || !record_projection(implementation.output_b, output_rank, final_output, cmd, projection_storage)
+    if (!implementation.output_a.record(attention, output_rank, cmd, d->opt, projection_storage)
+        || !implementation.output_b.record(output_rank, final_output, cmd, d->opt, projection_storage)
         || !prepare_staging_batch(transfer_slot.download, rows, output_columns,
                                   transfer_slot.staging_allocator, output.element_size())
         || !record_staging_download(final_output, rows, output_columns, transfer_slot.download, cmd,
@@ -1219,10 +1156,10 @@ bool LatentAttention_vulkan::forward_value_batch(std::span<const uint64_t> posit
     ncnn::VkMat output_rank;
     ncnn::VkMat final_output;
     std::vector<ncnn::VkMat> projection_storage;
-    const uint32_t output_columns = projection_output_columns(implementation.output_b);
+    const uint32_t output_columns = implementation.output_b.output_columns();
     const DType output_dtype = output.dtype();
-    if (!record_projection(implementation.output_a, attention, output_rank, cmd, projection_storage)
-        || !record_projection(implementation.output_b, output_rank, final_output, cmd, projection_storage)
+    if (!implementation.output_a.record(attention, output_rank, cmd, d->opt, projection_storage)
+        || !implementation.output_b.record(output_rank, final_output, cmd, d->opt, projection_storage)
         || !prepare_staging_batch(transfer_slot.download, rows, output_columns,
                                   transfer_slot.staging_allocator, output.element_size())
         || !record_staging_download(final_output, rows, output_columns, transfer_slot.download, cmd,
@@ -1315,13 +1252,13 @@ bool LatentAttention_vulkan::prepare(const WeightStore& weights, const CompiledO
     {
         return false;
     }
-    if (projection_context(query_a) != implementation.context
-        || projection_context(query_b) != implementation.context
-        || projection_context(key_value) != implementation.context
-        || projection_input_columns(query_a) != projection_input_columns(key_value)
-        || projection_output_columns(query_a) != projection_input_columns(query_b)
-        || projection_output_columns(query_b) != plan.head_count * plan.head_dimension
-        || projection_output_columns(key_value) != plan.head_dimension)
+    if (dense_context(query_a) != implementation.context
+        || dense_context(query_b) != implementation.context
+        || dense_context(key_value) != implementation.context
+        || dense_input_columns(query_a) != dense_input_columns(key_value)
+        || dense_output_columns(query_a) != dense_input_columns(query_b)
+        || dense_output_columns(query_b) != plan.head_count * plan.head_dimension
+        || dense_output_columns(key_value) != plan.head_dimension)
     {
         return false;
     }
@@ -1344,10 +1281,10 @@ bool LatentAttention_vulkan::prepare(const WeightStore& weights, const CompiledO
         implementation.compressor_value = latent_projection(operators.at_weight(plan.compressor_key_value_weight));
         implementation.compressor_gate = latent_projection(operators.at_weight(plan.compressor_gate_weight));
         const uint32_t multiplier = plan.compression_ratio == 4 ? 2 : 1;
-        const auto valid_projection = [&](const CompiledOperator& value, uint32_t columns) {
-            return projection_context(value) == implementation.context
-                   && projection_input_columns(value) == projection_input_columns(query_a)
-                   && projection_output_columns(value) == columns;
+        const auto valid_projection = [&](const DenseProjection& value, uint32_t columns) {
+            return value.context() == implementation.context
+                   && value.input_columns() == dense_input_columns(query_a)
+                   && value.output_columns() == columns;
         };
         if (!valid_projection(implementation.compressor_value, multiplier * plan.head_dimension)
             || !valid_projection(implementation.compressor_gate, multiplier * plan.head_dimension))
@@ -1365,14 +1302,14 @@ bool LatentAttention_vulkan::prepare(const WeightStore& weights, const CompiledO
             }
             implementation.index_query = latent_projection(operators.at_weight(plan.indexer_query_weight));
             implementation.index_weights = latent_projection(operators.at_weight(plan.indexer_weights_weight));
-            const auto valid_index = [&](const CompiledOperator& value, uint32_t input_columns, uint32_t output_columns) {
-                return projection_context(value) == implementation.context
-                       && projection_input_columns(value) == input_columns
-                       && projection_output_columns(value) == output_columns;
+            const auto valid_index = [&](const DenseProjection& value, uint32_t input_columns, uint32_t output_columns) {
+                return value.context() == implementation.context
+                       && value.input_columns() == input_columns
+                       && value.output_columns() == output_columns;
             };
-            if (!valid_index(implementation.index_query, projection_output_columns(query_a),
+            if (!valid_index(implementation.index_query, dense_output_columns(query_a),
                              plan.index_head_count * plan.index_head_dimension)
-                || !valid_index(implementation.index_weights, projection_input_columns(query_a), plan.index_head_count))
+                || !valid_index(implementation.index_weights, dense_input_columns(query_a), plan.index_head_count))
             {
                 return false;
             }
@@ -1469,18 +1406,18 @@ bool LatentAttention_vulkan::prepare_value(const WeightStore& weights,
     const CompiledOperator& query_b = operators.at_weight(plan.query_b_absorbed_weight);
     const CompiledOperator& key_value = operators.at_weight(plan.key_value_weight);
     const CompiledOperator& gate = operators.at_weight(plan.output_gate_weight);
-    if (!projection_context(query_a) || !projection_option(query_a)
-        || projection_context(query_a) != implementation.context
-        || projection_context(query_b) != implementation.context
-        || projection_context(key_value) != implementation.context
-        || projection_context(gate) != implementation.context
-        || projection_input_columns(query_a) != projection_input_columns(key_value)
-        || projection_input_columns(query_a) != projection_input_columns(gate)
-        || projection_output_columns(query_a) != plan.query_lora_rank
-        || projection_input_columns(query_b) != plan.query_lora_rank
-        || projection_output_columns(query_b) != plan.head_count * plan.head_dimension
-        || projection_output_columns(key_value) != plan.head_dimension
-        || projection_output_columns(gate) != plan.head_count)
+    if (!dense_context(query_a) || !dense_option(query_a)
+        || dense_context(query_a) != implementation.context
+        || dense_context(query_b) != implementation.context
+        || dense_context(key_value) != implementation.context
+        || dense_context(gate) != implementation.context
+        || dense_input_columns(query_a) != dense_input_columns(key_value)
+        || dense_input_columns(query_a) != dense_input_columns(gate)
+        || dense_output_columns(query_a) != plan.query_lora_rank
+        || dense_input_columns(query_b) != plan.query_lora_rank
+        || dense_output_columns(query_b) != plan.head_count * plan.head_dimension
+        || dense_output_columns(key_value) != plan.head_dimension
+        || dense_output_columns(gate) != plan.head_count)
     {
         return false;
     }
@@ -1579,11 +1516,11 @@ bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
         return false;
     }
 
-    if (!record_projection(implementation.query_a, input, query_rank, cmd, storage)
+    if (!implementation.query_a.record(input, query_rank, cmd, d->opt, storage)
         || !implementation.query_rank_norm->record(query_rank, query_rank_normed, cmd)
-        || !record_projection(implementation.query_b, query_rank_normed, query, cmd, storage)
-        || !record_projection(implementation.key_value, input, key_value, cmd, storage)
-        || !record_projection(implementation.gate, input, gate, cmd, storage))
+        || !implementation.query_b.record(query_rank_normed, query, cmd, d->opt, storage)
+        || !implementation.key_value.record(input, key_value, cmd, d->opt, storage)
+        || !implementation.gate.record(input, gate, cmd, d->opt, storage))
     {
         return false;
     }
@@ -1709,8 +1646,8 @@ bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
         cmd.record_pipeline(implementation.attention_pipeline.get(), bindings, constants, dispatcher);
     }
 
-    if (!record_projection(implementation.output_a, latent, output_rank, cmd, storage)
-        || !record_projection(implementation.output_b, output_rank, output, cmd, storage))
+    if (!implementation.output_a.record(latent, output_rank, cmd, d->opt, storage)
+        || !implementation.output_b.record(output_rank, output, cmd, d->opt, storage))
     {
         return false;
     }
@@ -1802,10 +1739,10 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     {
         ncnn::VkMat unnormalized_rank;
         projected = implementation.input_norm->record(input, normalized, cmd)
-                    && record_projection(implementation.query_a, normalized, unnormalized_rank, cmd, recording.storage)
+                    && implementation.query_a.record(normalized, unnormalized_rank, cmd, d->opt, recording.storage)
                     && implementation.query_rank_norm->record(unnormalized_rank, query_rank, cmd)
-                    && record_projection(implementation.query_b, query_rank, query, cmd, recording.storage)
-                    && record_projection(implementation.key_value, normalized, key_value, cmd, recording.storage);
+                    && implementation.query_b.record(query_rank, query, cmd, d->opt, recording.storage)
+                    && implementation.key_value.record(normalized, key_value, cmd, d->opt, recording.storage);
         recording.storage.push_back(std::move(unnormalized_rank));
     }
     else
@@ -1837,8 +1774,8 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     bool index_projection_ready = false;
     if (plan.compression_ratio != 0)
     {
-        if (!record_projection(implementation.compressor_value, normalized, compressor_values, cmd, recording.storage)
-            || !record_projection(implementation.compressor_gate, normalized, compressor_scores, cmd, recording.storage))
+        if (!implementation.compressor_value.record(normalized, compressor_values, cmd, d->opt, recording.storage)
+            || !implementation.compressor_gate.record(normalized, compressor_scores, cmd, d->opt, recording.storage))
         {
             return false;
         }
@@ -1846,8 +1783,8 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
         recording.storage.push_back(compressor_scores);
         if (plan.compression_ratio == 4)
         {
-            if (!record_projection(implementation.index_compressor_value, normalized, index_compressor_values, cmd, recording.storage)
-                || !record_projection(implementation.index_compressor_gate, normalized, index_compressor_scores, cmd, recording.storage))
+            if (!implementation.index_compressor_value.record(normalized, index_compressor_values, cmd, d->opt, recording.storage)
+                || !implementation.index_compressor_gate.record(normalized, index_compressor_scores, cmd, d->opt, recording.storage))
             {
                 return false;
             }
@@ -2128,8 +2065,8 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
         {
             if (!index_projection_ready)
             {
-                if (!record_projection(implementation.index_query, query_rank, index_query, cmd, recording.storage)
-                    || !record_projection(implementation.index_weights, normalized, index_weights, cmd, recording.storage))
+                if (!implementation.index_query.record(query_rank, index_query, cmd, d->opt, recording.storage)
+                    || !implementation.index_weights.record(normalized, index_weights, cmd, d->opt, recording.storage))
                 {
                     return false;
                 }
@@ -2255,8 +2192,8 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     }
 
     ncnn::VkMat output_rank;
-    if (!record_projection(implementation.output_a, attention, output_rank, cmd, recording.storage)
-        || !record_projection(implementation.output_b, output_rank, output, cmd, recording.storage))
+    if (!implementation.output_a.record(attention, output_rank, cmd, d->opt, recording.storage)
+        || !implementation.output_b.record(output_rank, output, cmd, d->opt, recording.storage))
     {
         return false;
     }

@@ -12,6 +12,7 @@
 #include "backends/vulkan/layer/qsaattention_vulkan.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/layer/router_vulkan.h"
+#include "backends/vulkan/linear/dense_projection.h"
 #include "backends/vulkan/linear/linear.h"
 #include "engine/graphresources.h"
 #include "graph/compiledmodel.h"
@@ -158,7 +159,7 @@ public:
     std::shared_ptr<SharedFfn_vulkan> shared;
     std::shared_ptr<SharedFfn_vulkan> dense;
     std::shared_ptr<ncnn::Layer> add;
-    CompiledOperator lm_head;
+    DenseProjection lm_head;
     uint32_t hidden = 0;
     bool add_norm = false;
     bool head = false;
@@ -290,10 +291,9 @@ bool GpuSegment_vulkan::supports_head(const CompiledModel& model) noexcept
         return false;
 
     const auto& operation = model.operators.at_weight(model.lm_head_weight);
-    if (operation.qnk) return operation.qnk->context() && activation_variant(operation.qnk->option()) == 0;
-    if (operation.float8) return operation.float8->context() && activation_variant(operation.float8->option()) == 0;
-    if (operation.bfloat16) return operation.bfloat16->context() && activation_variant(operation.bfloat16->option()) == 0;
-    return operation.linear && operation.linear->context() && activation_variant(operation.linear->option()) == 0;
+    const DenseProjection projection = DenseProjection::from_operator(operation);
+    return projection.valid() && projection.context()
+           && activation_variant(projection.option()) == 0;
 }
 
 std::shared_ptr<GpuSegment_vulkan> GpuSegment_vulkan::create(const CompiledModel& model, const CompiledLayerPlan& layer)
@@ -409,27 +409,9 @@ std::shared_ptr<GpuSegment_vulkan> GpuSegment_vulkan::create_head(const Compiled
     auto& impl = *result->d;
     impl.head = true;
     impl.hidden = model.descriptor.hidden_size;
-    impl.lm_head = model.operators.at_weight(model.lm_head_weight);
-    if (impl.lm_head.qnk)
-    {
-        impl.context = impl.lm_head.qnk->context();
-        impl.option = impl.lm_head.qnk->option();
-    }
-    else if (impl.lm_head.float8)
-    {
-        impl.context = impl.lm_head.float8->context();
-        impl.option = impl.lm_head.float8->option();
-    }
-    else if (impl.lm_head.bfloat16)
-    {
-        impl.context = impl.lm_head.bfloat16->context();
-        impl.option = impl.lm_head.bfloat16->option();
-    }
-    else
-    {
-        impl.context = impl.lm_head.linear->context();
-        impl.option = impl.lm_head.linear->option();
-    }
+    impl.lm_head = DenseProjection::from_operator(model.operators.at_weight(model.lm_head_weight));
+    impl.context = impl.lm_head.context();
+    impl.option = impl.lm_head.option();
     impl.option.use_packing_layout = false;
 
     if (model.final_norm_bias != invalid_tensor_handle)
@@ -854,14 +836,7 @@ public:
                     error = "cannot record final Vulkan normalization";
                     return false;
                 }
-                if (d->lm_head.qnk)
-                    recorded_projection = d->lm_head.qnk->record_forward(normalized, output, command);
-                else if (d->lm_head.float8)
-                    recorded_projection = d->lm_head.float8->record_forward(normalized, output, command, storage);
-                else if (d->lm_head.bfloat16)
-                    recorded_projection = d->lm_head.bfloat16->forward(normalized, output, command, d->option) == 0;
-                else if (d->lm_head.linear)
-                    recorded_projection = d->lm_head.linear->forward(normalized, output, command, d->option) == 0;
+                recorded_projection = d->lm_head.record(normalized, output, command, d->option, storage);
             }
             if (!recorded_projection || output.empty())
             {

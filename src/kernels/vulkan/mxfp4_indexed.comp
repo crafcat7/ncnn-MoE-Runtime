@@ -74,7 +74,8 @@ layout(push_constant) uniform parameter
     uint down_scale_word_offset;
     uint down_bias_word_offset;
     uint mode;
-    // Gate pass: 0 = GptOss SwiGLU, 1 = gated SiLU/SwiGLU, 2 = ungated ReLU^2.
+    // Gate pass: 0 = GptOss SwiGLU, 1 = gated SiLU/SwiGLU, 2 = ungated ReLU^2,
+    // 3 = GELU-tanh.
     uint activation;
     float activation_limit;
     uint tile_mode;
@@ -159,6 +160,13 @@ float mxfp4_product(float value, float input_value, float scale)
 #endif
 }
 
+float gelu_tanh(float value)
+{
+    const float coefficient = 0.7978845608028654; // sqrt(2/pi)
+    const float cubic = 0.044715;
+    return 0.5 * value * (1.0 + tanh(coefficient * (value + cubic * value * value * value)));
+}
+
 shared float partial_sum_0[workgroup_size];
 shared float partial_sum_1[workgroup_size];
 shared float partial_sum_2[workgroup_size];
@@ -221,10 +229,14 @@ void store_indexed_result(uint slot, uint row, uint output_column, float sum_0, 
         gate = min(gate, p.activation_limit);
         up = clamp(up, -p.activation_limit, p.activation_limit);
     }
-    const float silu = p.activation == 0u
-                           ? gate / (1.0 + exp(-1.702 * gate))
-                           : gate / (1.0 + exp(-gate));
-    output_data[row * (p.gate_output_columns / 2u) + output_column] = p.activation == 0u ? silu * (up + 1.0) : silu * up;
+    float activated;
+    if (p.activation == 3u)
+        activated = gelu_tanh(gate) * up;
+    else if (p.activation == 0u)
+        activated = (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0);
+    else
+        activated = (gate / (1.0 + exp(-gate))) * up;
+    output_data[row * (p.gate_output_columns / 2u) + output_column] = activated;
 }
 
 void main()

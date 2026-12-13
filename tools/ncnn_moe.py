@@ -61,8 +61,13 @@ def _add_worker_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--memory-mb", type=int, help="Host memory budget in MiB")
     parser.add_argument("--expert-cache-mb", type=int, help="CPU expert cache size in MiB")
     parser.add_argument("--gpu-cache-mb", type=int, help="GPU expert cache size in MiB")
+    parser.add_argument("--expert-host-layers", type=int,
+                        help="Keep routed experts of the first N layers on the host CPU "
+                             "(static host Expert placement; hybrid gated-residual models)")
     parser.add_argument("--expert-memory", choices=("auto", "eager", "on-demand"), default="auto")
     parser.add_argument("--io-threads", type=int, help="Expert async I/O worker threads")
+    parser.add_argument("--expert-io-mode", choices=("auto", "mmap", "direct", "buffered"),
+                        help="Expert weight read path: mmap page cache or explicit reads")
     parser.add_argument("--verbose", action="store_true", help="Show worker stderr logs")
 
 
@@ -81,6 +86,11 @@ def _add_gen_args(parser: argparse.ArgumentParser) -> None:
     stream_group.add_argument("--stream", dest="stream", action="store_true")
     stream_group.add_argument("--no-stream", dest="stream", action="store_false")
     parser.set_defaults(stream=True)
+    speculative_group = parser.add_mutually_exclusive_group()
+    speculative_group.add_argument("--speculative", dest="enable_speculative", action="store_true", default=None,
+                                   help="Enable MTP draft speculative decoding (default: runtime default)")
+    speculative_group.add_argument("--no-speculative", dest="enable_speculative", action="store_false",
+                                   help="Disable MTP draft speculative decoding")
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -208,6 +218,7 @@ def _make_app(
         for name in (
             "stream", "max_new_tokens", "temperature", "top_k", "top_p", "min_p", "seed",
             "prefill_chunk_size", "context_tokens", "metrics_interval_ms", "strict_image_grid",
+            "enable_speculative",
         )
     }
     if profile is None:
@@ -302,6 +313,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         print(f"model      : {info.get('model_type')} (layers={info.get('layer_count')}, vocab={info.get('vocabulary_size')}, ctx={info.get('max_context_tokens')})")
         print(f"vision     : {ModelProfile(model, ready=ready).vision_summary()}")
         print(f"backend    : {resources.get('backend')} · expert_memory={resources.get('expert_memory')}")
+        host_layers = resources.get("expert_host_layers", 0)
+        if host_layers:
+            print(f"placement  : expert_host_layers={host_layers} host_expert_bytes={resources.get('expert_host_bytes')} B")
         print(f"memory     : host={resources.get('host_memory_bytes')} B · expert_cache={resources.get('expert_cache_bytes')} B · gpu_cache={resources.get('gpu_cache_bytes')} B")
         print(f"cpu        : {hardware.get('cpu_cores')} cores / {hardware.get('cpu_threads')} threads ({hardware.get('cpu_isa')})")
         for device in hardware.get("gpus", []):

@@ -43,8 +43,10 @@ RUNTIME_SETTINGS = (
     "memory_mb",
     "expert_cache_mb",
     "gpu_cache_mb",
+    "expert_host_layers",
     "expert_memory",
     "io_threads",
+    "expert_io_mode",
 )
 
 
@@ -374,8 +376,9 @@ def runtime_args_from_settings(settings: dict[str, Any]) -> list[str]:
     elif device is not None:
         args += ["--device", str(device)]
     for key, flag in (("memory_mb", "--memory-mb"), ("expert_cache_mb", "--expert-cache-mb"),
-                      ("gpu_cache_mb", "--gpu-cache-mb"), ("expert_memory", "--expert-memory"),
-                      ("io_threads", "--io-threads")):
+                      ("gpu_cache_mb", "--gpu-cache-mb"), ("expert_host_layers", "--expert-host-layers"),
+                      ("expert_memory", "--expert-memory"), ("io_threads", "--io-threads"),
+                      ("expert_io_mode", "--expert-io-mode")):
         value = settings.get(key)
         if value is not None and value != 0 and value != "auto":
             args += [flag, str(value)]
@@ -463,6 +466,7 @@ class WorkerClient:
         preserve_thinking: bool | None = None, context_tokens: int | None = None, request_id: str = "generate",
         max_new_tokens: int = 0, temperature: float = 0.0, top_k: int = 0, top_p: float = 1.0,
         min_p: float = 0.0, extra_stop_tokens: list[int | str] | None = None,
+        enable_speculative: bool | None = None,
         metrics_interval_ms: int = 0, on_event: EventCallback | None = None,
     ) -> tuple[dict[str, Any], list[int]]:
         payload: dict[str, Any] = {
@@ -474,6 +478,7 @@ class WorkerClient:
             ("assistant_prefix", assistant_prefix), ("enable_thinking", enable_thinking),
             ("reasoning_effort", reasoning_effort), ("preserve_thinking", preserve_thinking),
             ("context_tokens", context_tokens), ("extra_stop_tokens", extra_stop_tokens),
+            ("enable_speculative", enable_speculative),
         ))
 
         self._send(payload)

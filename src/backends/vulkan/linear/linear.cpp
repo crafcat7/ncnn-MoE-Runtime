@@ -1,7 +1,9 @@
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/tensor.h"
 #include "backends/vulkan/linear/core.h"
+#include "backends/vulkan/linear/dense_projection.h"
 #include "backends/vulkan/linear/internal.h"
+#include "graph/compiledoperator.h"
 #include "kernels/ops.h"
 #include "kernels/vulkan/projection_matvec.comp.hex.h"
 
@@ -27,6 +29,69 @@
 
 namespace ncnn {
 namespace moe {
+
+// --- Shared dense projection dispatch ---------------------------------------
+
+#if NCNN_MOE_WITH_VULKAN
+std::shared_ptr<VulkanContext> dense_context(const CompiledOperator& op) noexcept
+{
+    const DenseProjection projection = DenseProjection::from_operator(op);
+    return projection.valid() ? projection.context() : nullptr;
+}
+
+const ncnn::Option* dense_option(const CompiledOperator& op) noexcept
+{
+    const DenseProjection projection = DenseProjection::from_operator(op);
+    return projection.valid() ? &projection.option() : nullptr;
+}
+
+uint32_t dense_input_columns(const CompiledOperator& op) noexcept
+{
+    if (op.dense)
+        return op.dense->input_columns();
+    const DenseProjection projection = DenseProjection::from_operator(op);
+    const DenseOperator& dense = projection;
+    return dense.input_columns();
+}
+
+uint32_t dense_output_columns(const CompiledOperator& op) noexcept
+{
+    if (op.dense)
+        return op.dense->output_columns();
+    const DenseProjection projection = DenseProjection::from_operator(op);
+    const DenseOperator& dense = projection;
+    return dense.output_columns();
+}
+
+bool record_dense(const CompiledOperator& op,
+                  const ncnn::VkMat& input,
+                  ncnn::VkMat& output,
+                  ncnn::VkCompute& command,
+                  const ncnn::Option& opt,
+                  std::vector<ncnn::VkMat>& float8_workspace)
+{
+    if (op.dense)
+        return op.dense->record(input, output, command, opt, float8_workspace);
+    const DenseProjection projection = DenseProjection::from_operator(op);
+    const DenseOperator& dense = projection;
+    return dense.record(input, output, command, opt, float8_workspace);
+}
+
+void bind_dense(CompiledOperator& op)
+{
+    if (op.dense)
+        return;
+    DenseProjection projection = DenseProjection::from_operator(op);
+    if (projection.valid())
+        op.dense = std::make_shared<DenseProjection>(std::move(projection));
+}
+
+void bind_dense_operators(CompiledOperatorTable& table)
+{
+    for (size_t index = 0; index < table.size(); ++index)
+        bind_dense(table.at_mutable(static_cast<CompiledOperatorHandle>(index)));
+}
+#endif
 
 // --- Shared linear projection helpers ----------------------------------------
 
@@ -163,6 +228,7 @@ public:
     std::shared_ptr<ncnn::Pipeline> single_row_pipeline;
     ncnn::Layer* layer = nullptr;
     ncnn::Option option;
+    DType dtype = DType::Float32;
     uint32_t input_columns = 0;
     uint32_t output_columns = 0;
     bool pipeline_created = false;
@@ -183,6 +249,7 @@ std::shared_ptr<Linear> Linear::create(const TensorData& matrix, const TensorDat
 {
     std::shared_ptr<Linear> linear(new Linear);
     Implementation& impl = *linear->d;
+    impl.dtype = matrix.dtype;
     impl.input_columns = matrix.shape[1];
     impl.output_columns = matrix.shape[0];
     impl.has_bias = bias != nullptr;
@@ -402,6 +469,11 @@ const std::shared_ptr<VulkanContext>& Linear::context() const noexcept
 const ncnn::Option& Linear::option() const noexcept
 {
     return d->option;
+}
+
+DType Linear::dtype() const noexcept
+{
+    return d->dtype;
 }
 
 uint32_t Linear::input_columns() const noexcept
@@ -634,6 +706,168 @@ bool CommandGraph_vulkan::wait()
 
     d->state->completed = true;
     return true;
+}
+
+DenseProjection DenseProjection::from_operator(const CompiledOperator& op)
+{
+    DenseProjection result;
+    result.float8 = op.float8;
+    result.qnk = op.qnk;
+    result.bfloat16 = op.bfloat16;
+    result.linear = op.command_graph_linear;
+    return result;
+}
+
+DenseProjection DenseProjection::create(const TensorData& matrix,
+                                        const TensorData* bias,
+                                        uint32_t vulkan_device_index,
+                                        const VulkanRuntimePtr& vulkan_runtime,
+                                        uint64_t optimization_flags)
+{
+    DenseProjection result;
+    if (matrix.dtype == DType::Float8E4M3)
+    {
+        result.float8 = Float8Linear_vulkan::create(matrix, bias, 1, vulkan_device_index,
+                                                    vulkan_runtime, optimization_flags);
+    }
+    else if (matrix.dtype == DType::Int4 || matrix.dtype == DType::BFloat16
+             || matrix.dtype == DType::Float32 || is_qnk_dtype(matrix.dtype))
+    {
+        result.qnk = QnkLinear_vulkan::create(matrix, bias, vulkan_device_index,
+                                              vulkan_runtime, optimization_flags);
+    }
+    return result;
+}
+
+bool DenseProjection::valid() const noexcept
+{
+    return static_cast<bool>(float8) || static_cast<bool>(qnk) || static_cast<bool>(bfloat16)
+           || static_cast<bool>(linear);
+}
+
+bool DenseProjection::forward(const ActivationBuffer& input, ActivationBuffer& output) const
+{
+    if (float8)
+        return float8->forward(input, output);
+    if (qnk)
+        return qnk->forward(input, output);
+    if (bfloat16)
+        return bfloat16->forward(input, output);
+    return linear && linear->forward(input, output);
+}
+
+DType DenseProjection::dtype() const noexcept
+{
+    if (float8)
+        return DType::Float8E4M3;
+    if (qnk)
+        return qnk->dtype();
+    if (bfloat16)
+        return DType::BFloat16;
+    return linear ? linear->dtype() : DType::Float32;
+}
+
+uint32_t DenseProjection::input_columns() const noexcept
+{
+    if (float8)
+        return float8->input_columns();
+    if (qnk)
+        return qnk->input_columns();
+    if (bfloat16)
+        return bfloat16->input_columns();
+    return linear ? linear->input_columns() : 0;
+}
+
+uint32_t DenseProjection::output_columns() const noexcept
+{
+    if (float8)
+        return float8->output_columns();
+    if (qnk)
+        return qnk->output_columns();
+    if (bfloat16)
+        return bfloat16->output_columns();
+    return linear ? linear->output_columns() : 0;
+}
+
+uint32_t DenseProjection::dispatches() const noexcept
+{
+    return float8 ? 2u : 1u;
+}
+
+const std::shared_ptr<VulkanContext>& DenseProjection::context() const
+{
+    if (float8)
+        return float8->context();
+    if (qnk)
+        return qnk->context();
+    if (bfloat16)
+        return bfloat16->context();
+    return linear->context();
+}
+
+const ncnn::Option& DenseProjection::option() const
+{
+    if (float8)
+        return float8->option();
+    if (qnk)
+        return qnk->option();
+    if (bfloat16)
+        return bfloat16->option();
+    return linear->option();
+}
+
+bool DenseProjection::record(const ncnn::VkMat& input, ncnn::VkMat& output,
+                             ncnn::VkCompute& command,
+                             std::vector<ncnn::VkMat>& float8_workspace) const
+{
+    return record(input, output, command, option(), float8_workspace);
+}
+
+bool DenseProjection::record(const ncnn::VkMat& input, ncnn::VkMat& output,
+                             ncnn::VkCompute& command, const ncnn::Option& opt,
+                             std::vector<ncnn::VkMat>& float8_workspace) const
+{
+    if (float8)
+        return float8->record_forward(input, output, command, float8_workspace);
+    if (qnk)
+        return qnk->record_forward(input, output, command);
+    if (bfloat16)
+        return bfloat16->forward(input, output, command, opt) == 0;
+    return linear && linear->forward(input, output, command, opt) == 0;
+}
+
+bool DenseProjection::record(const ncnn::VkMat& input, ncnn::VkMat& output,
+                             ncnn::VkCompute& command, const ncnn::Option& opt,
+                             ncnn::VkAllocator* output_allocator,
+                             std::vector<ncnn::VkMat>& float8_workspace) const
+{
+    if (qnk && output.empty() && output_allocator)
+    {
+        output.create(static_cast<int>(qnk->output_columns()), input.h, sizeof(float), output_allocator);
+        if (output.empty())
+            return false;
+    }
+    return record(input, output, command, opt, float8_workspace);
+}
+
+bool DenseProjection::record_slice(const ncnn::VkMat& input, ncnn::VkMat& output,
+                                   ncnn::VkCompute& command,
+                                   uint32_t output_column_offset, uint32_t output_stride,
+                                   std::vector<ncnn::VkMat>& float8_workspace,
+                                   std::vector<ncnn::VkMat>& bindings,
+                                   std::vector<ncnn::vk_constant_type>& constants) const
+{
+    if (float8)
+    {
+        return float8->record_forward(input, output, command, float8_workspace,
+                                      output_column_offset, output_stride);
+    }
+    if (qnk)
+    {
+        qnk->record(input, output, command, output_column_offset, bindings, constants);
+        return true;
+    }
+    return false;
 }
 
 } // namespace moe

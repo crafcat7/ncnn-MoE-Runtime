@@ -123,7 +123,19 @@ void normalize_expert_storage(MoeModelDescriptor& descriptor, const WeightMappin
         {
             MoeDescriptor speculative = descriptor.layers.back().moe;
             normalize(speculative, speculative_layer_prefix(index));
-            if (!has_flag(speculative.flags, MoeDescriptorFileBackedExperts))
+            if (has_flag(speculative.flags, MoeDescriptorFileBackedExperts))
+                continue;
+            // A fused gate/up draft block is materialized by its adapter (GGUF
+            // MTP or blockwise FP8), so the draft deliberately bypasses the
+            // deferred file-backed path without downgrading the main layers.
+            bool materialized = false;
+            const std::string expert_prefix = speculative_layer_prefix(index) + "experts.";
+            for (uint32_t expert_id = 0; expert_id < speculative.expert_count && !materialized; ++expert_id)
+            {
+                const std::string name = expert_prefix + std::to_string(expert_id) + ".gate_up.weight";
+                materialized = weights.find(name) != weights.end();
+            }
+            if (!materialized)
                 descriptor.layers.back().moe.flags &= ~MoeDescriptorFileBackedExperts;
         }
     }

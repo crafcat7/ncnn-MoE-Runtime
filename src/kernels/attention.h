@@ -5,6 +5,7 @@
 
 #include "graph/layerplan.h"
 #include "graph/graph.h"
+#include "kernels/qnk.h"
 #include "ncnn/moe/result.h"
 #include "storage/weightstore.h"
 
@@ -87,6 +88,7 @@ struct AttentionScratch
     std::vector<std::pair<const LayerCache*, uint32_t>> latent_projected_compressed_counts;
     std::vector<uint64_t> latent_positions;
     std::vector<LayerCache*> latent_caches;
+    QnkQ8Input q8;
 };
 
 struct AttentionBatchEntry

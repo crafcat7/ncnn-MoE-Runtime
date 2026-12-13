@@ -10,8 +10,7 @@
 namespace ncnn {
 namespace moe {
 
-static Result<void> compile_mtp_speculative_model(CompiledModel& compiled,
-                                                  bool use_file_backed_experts)
+static Result<void> compile_mtp_speculative_model(CompiledModel& compiled)
 {
     const bool gated_residual = compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual;
     const uint32_t multiplier = compiled.descriptor.hyper_connection_multiplier;
@@ -63,20 +62,34 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled,
         return status.error();
     if (gated_residual)
     {
-        status = bind_linear_tensor(compiled.weights,
-                                    "speculative.mtp.fc_embedding.weight",
-                                    {hidden_size, hidden_size},
-                                    compiled.descriptor.activation_dtype,
-                                    speculative.mtp_fc_embedding_weight);
-        if (!status)
-            return status.error();
-        status = bind_linear_tensor(compiled.weights,
-                                    "speculative.mtp.fc_hidden.weight",
-                                    {hidden_size, hidden_size},
-                                    compiled.descriptor.activation_dtype,
-                                    speculative.mtp_fc_hidden_weight);
-        if (!status)
-            return status.error();
+        const TensorHandle fused_input = compiled.weights.find_handle("speculative.mtp.fused_input_projection.weight");
+        if (fused_input != invalid_tensor_handle)
+        {
+            status = bind_linear_tensor(compiled.weights,
+                                        "speculative.mtp.fused_input_projection.weight",
+                                        {hidden_size, hidden_size * 2},
+                                        compiled.descriptor.activation_dtype,
+                                        speculative.mtp_fused_input_projection_weight);
+            if (!status)
+                return status.error();
+        }
+        else
+        {
+            status = bind_linear_tensor(compiled.weights,
+                                        "speculative.mtp.fc_embedding.weight",
+                                        {hidden_size, hidden_size},
+                                        compiled.descriptor.activation_dtype,
+                                        speculative.mtp_fc_embedding_weight);
+            if (!status)
+                return status.error();
+            status = bind_linear_tensor(compiled.weights,
+                                        "speculative.mtp.fc_hidden.weight",
+                                        {hidden_size, hidden_size},
+                                        compiled.descriptor.activation_dtype,
+                                        speculative.mtp_fc_hidden_weight);
+            if (!status)
+                return status.error();
+        }
         status = compile_gated_residual_plan(compiled.weights,
                                              "speculative.gated_residual.head.",
                                              compiled.descriptor,
@@ -283,7 +296,9 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled,
                                     expert.down_weight);
         if (!status)
             return status.error();
-        status = finalize_expert(compiled.weights, expert, prefix, moe, use_file_backed_experts);
+        // Draft Experts keep their gate/up fused into one resident matrix, so
+        // they never use the deferred file-backed Expert path.
+        status = finalize_expert(compiled.weights, expert, prefix, moe, false);
         if (!status)
             return status.error();
         compiled_moe.experts.push_back(std::move(expert));
@@ -297,7 +312,10 @@ Result<void> compile_speculative_model(CompiledModel& compiled,
     if (compiled.descriptor.speculative_layer_count == 0)
         return {};
     if (compiled.descriptor.speculative_kind == SpeculativeModelKind::Mtp)
-        return compile_mtp_speculative_model(compiled, use_file_backed_experts);
+    {
+        (void)use_file_backed_experts;
+        return compile_mtp_speculative_model(compiled);
+    }
     if (compiled.descriptor.speculative_target_layer_ids.size() != compiled.descriptor.speculative_layer_count
         || compiled.descriptor.speculative_block_size == 0
         || compiled.descriptor.speculative_noise_token_id >= compiled.descriptor.vocabulary_size
