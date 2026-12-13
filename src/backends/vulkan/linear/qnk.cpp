@@ -1055,9 +1055,13 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input,
     bindings[1] = implementation.quantized;
     bindings[2] = implementation.bias;
     bindings[3] = output;
-    // The IQ grid codebooks are always declared by the projection shader; the
-    // dense and 32-value formats never read the buffer.
-    bindings[4] = implementation.vulkan_context->iq_grids();
+    // The projection shader always declares the IQ codebook binding, but only IQ
+    // formats read it. The first fetch uploads the codebooks, which deadlocks
+    // against the queue this recording already leases; create() has loaded them
+    // for IQ formats, and other formats can bind any valid buffer.
+    bindings[4] = qnk_uses_iq_grid(implementation.dtype)
+                      ? implementation.vulkan_context->iq_grids()
+                      : implementation.quantized;
     constants.resize(14);
     constants[0].u32 = implementation.input_columns;
     constants[1].u32 = implementation.output_columns;

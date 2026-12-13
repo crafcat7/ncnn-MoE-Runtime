@@ -877,7 +877,12 @@ static bool record_grouped_expert_wave(GroupedExpertWave& wave,
     const uint32_t expert_count = static_cast<uint32_t>(wave.gate_slots.size());
     const uint32_t chunk_count = (expert_count + grouped_expert_chunk - 1) / grouped_expert_chunk;
     const uint32_t down_base = (expert_count + grouped_expert_chunk - 1) / grouped_expert_chunk * grouped_expert_chunk;
-    const ncnn::VkMat& iq_grids = context->iq_grids();
+    // Only IQ2/IQ3/IQ1 formats (weight type 18..24) read the shared codebook.
+    // The first fetch uploads it, which deadlocks against the compute queue
+    // this recording already leases; other formats reuse the input buffer.
+    const bool uses_iq_grids = (wave.gate_up.weight_type >= 18u && wave.gate_up.weight_type <= 24u)
+                               || (wave.down.weight_type >= 18u && wave.down.weight_type <= 24u);
+    const ncnn::VkMat& iq_grids = uses_iq_grids ? context->iq_grids() : input_gpu;
 
     std::vector<uint32_t> table;
     build_grouped_row_table(wave, shared_single_row, table);

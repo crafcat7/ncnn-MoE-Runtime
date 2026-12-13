@@ -672,8 +672,17 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
             return false;
         };
 
-        // Avoid triggering lazy IQ upload if this layer doesn't use IQ weights.
-        const ncnn::VkMat& iq_grid_ref = ctx->iq_grids();
+        // Only IQ2/IQ3/IQ1 formats (weight type 18..24) read the shared
+        // codebook. The first fetch uploads it, which deadlocks against the
+        // compute queue this layer already leases; other formats use the dummy
+        // buffer.
+        bool uses_iq_grids = false;
+        for (const ActiveJob& job : jobs)
+            uses_iq_grids = uses_iq_grids
+                            || (job.key.type_a >= 18u && job.key.type_a <= 24u)
+                            || (job.key.type_b >= 18u && job.key.type_b <= 24u)
+                            || (job.key.type_down >= 18u && job.key.type_down <= 24u);
+        const ncnn::VkMat& iq_grid_ref = uses_iq_grids ? ctx->iq_grids() : pool->dummy_buf;
         const ncnn::VkMat iq_grid = iq_grid_ref.empty() ? pool->dummy_buf : iq_grid_ref;
 
         // Issue initial upload (if needed) + clear accum_out on slot 0.
