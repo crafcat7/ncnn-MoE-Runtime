@@ -1,4 +1,5 @@
 #include "graphmemory.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <limits>
@@ -122,8 +123,8 @@ static Result<uint64_t> graph_memory_allocate(DeviceState& state, const GraphMem
     return aligned;
 }
 
-Result<GraphMemoryPlan> plan_graph_memory(std::span<const GraphMemoryBuffer> buffers,
-                                          std::span<const GraphMemorySubmission> submissions)
+Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
+                                          Span<const GraphMemorySubmission> submissions)
 {
     std::set<std::pair<uint32_t, uint32_t>> identities;
     for (const GraphMemoryBuffer& buffer : buffers)
@@ -142,9 +143,11 @@ Result<GraphMemoryPlan> plan_graph_memory(std::span<const GraphMemoryBuffer> buf
             return Error{ErrorCode::InvalidArgument, "graph memory submission ends before it begins on device " + std::to_string(submission.device_index)};
         device_submissions[submission.device_index].push_back(submission);
     }
-    for (auto& [device, ranges] : device_submissions)
+    for (auto& entry : device_submissions)
     {
-        std::sort(ranges.begin(), ranges.end(), [](const auto& left, const auto& right) {
+        const uint32_t device = entry.first;
+        std::vector<GraphMemorySubmission>& ranges = entry.second;
+        std::sort(ranges.begin(), ranges.end(), [](const GraphMemorySubmission& left, const GraphMemorySubmission& right) {
             return left.first_node < right.first_node;
         });
         for (size_t index = 1; index < ranges.size(); ++index)
@@ -160,7 +163,7 @@ Result<GraphMemoryPlan> plan_graph_memory(std::span<const GraphMemoryBuffer> buf
             const auto device = device_submissions.find(buffer.device_index);
             if (device == device_submissions.end()) continue;
             const auto& ranges = device->second;
-            auto range = std::upper_bound(ranges.begin(), ranges.end(), buffer.last_node, [](uint32_t node, const auto& submission) {
+            auto range = std::upper_bound(ranges.begin(), ranges.end(), buffer.last_node, [](uint32_t node, const GraphMemorySubmission& submission) {
                 return node < submission.first_node;
             });
             if (range == ranges.begin()) continue;

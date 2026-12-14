@@ -3,18 +3,17 @@
 #include "json.h"
 #include "gguf.h"
 #include "modeladapter.h"
+#include "ncnn/moe/platform.h"
 #include "storage/mappedfile.h"
 #include "unicodedata.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <charconv>
 #include <ctime>
-#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
 #include <limits>
-#include <span>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -43,7 +42,7 @@ struct ChatMessage
     std::string content;
     std::string reasoning;
     bool reasoning_is_string = false;
-    std::string_view text{};
+    StringView text{};
 };
 
 static uint32_t unicode_props(uint32_t cp) noexcept
@@ -55,7 +54,7 @@ static uint32_t unicode_props(uint32_t cp) noexcept
     return found == std::end(unicode_ranges) ? 0 : found->properties;
 }
 
-static uint32_t read_utf8(std::string_view text, size_t& offset)
+static uint32_t read_utf8(StringView text, size_t& offset)
 {
     const uint8_t lead = static_cast<uint8_t>(text[offset++]);
     if (lead < 0x80)
@@ -104,7 +103,7 @@ static void append_utf8(uint32_t cp, std::string& text)
     }
 }
 
-static bool decode_base64(std::string_view input, std::string& output)
+static bool decode_base64(StringView input, std::string& output)
 {
     output.clear();
     if (input.size() % 4 != 0)
@@ -168,7 +167,7 @@ static bool decode_base64(std::string_view input, std::string& output)
 // Advances position past one JSON string, object, array or scalar token and
 // returns its raw slice. Container nesting is tracked iteratively so large
 // tokenizer metadata cannot overflow the stack.
-static bool take_value(std::string_view text, size_t& position, std::string_view& value)
+static bool take_value(StringView text, size_t& position, StringView& value)
 {
     position = skip_space(text, position);
     if (position >= text.size())
@@ -215,12 +214,12 @@ static bool take_value(std::string_view text, size_t& position, std::string_view
     return true;
 }
 
-static bool is_qwen4_visible_special(std::string_view token) noexcept
+static bool is_qwen4_visible_special(StringView token) noexcept
 {
     return token == "<think>" || token == "</think>" || token == "<tool_call>" || token == "</tool_call>";
 }
 
-static bool is_qwen4_media_special(std::string_view token) noexcept
+static bool is_qwen4_media_special(StringView token) noexcept
 {
     return token == "<|vision_start|>" || token == "<|vision_end|>" || token == "<|vision_pad|>"
            || token == "<|image_pad|>" || token == "<|video_pad|>" || token == "<|audio_start|>"
@@ -420,15 +419,15 @@ static const char qwen3_template[] = R"QWEN3({%- if tools %}
     {%- endif %}
 {%- endif %})QWEN3";
 
-static bool qwen3_chat(std::string_view chat, bool& plain)
+static bool qwen3_chat(StringView chat, bool& plain)
 {
-    if (chat == std::string_view(qwen3_template, sizeof(qwen3_template) - 1))
+    if (chat == StringView(qwen3_template, sizeof(qwen3_template) - 1))
     {
         plain = false;
         return true;
     }
-    if (chat.find("thinking") == std::string_view::npos
-        && chat.find("reasoning_content") == std::string_view::npos)
+    if (chat.find("thinking") == StringView::npos
+        && chat.find("reasoning_content") == StringView::npos)
     {
         plain = true;
         return true;
@@ -1111,12 +1110,12 @@ static const char qwen38_unsloth_template[] = R"QWEN38U({%- set image_count = na
 // history rule, tool-argument serialization, and generation prompt. The native
 // encoder supports only string messages, so identify this revision by its
 // distinguishing fragments instead of embedding another template copy.
-static bool is_qwen35_chat(std::string_view chat)
+static bool is_qwen35_chat(StringView chat)
 {
-    return chat.find("(preserve_thinking is defined and preserve_thinking is true)") == std::string_view::npos
-           && chat.find("loop.index0 > ns.last_query_index") != std::string_view::npos
-           && chat.find("args_value | tojson | safe if args_value is mapping") != std::string_view::npos
-           && chat.find("enable_thinking is defined and enable_thinking is true") != std::string_view::npos;
+    return chat.find("(preserve_thinking is defined and preserve_thinking is true)") == StringView::npos
+           && chat.find("loop.index0 > ns.last_query_index") != StringView::npos
+           && chat.find("args_value | tojson | safe if args_value is mapping") != StringView::npos
+           && chat.find("enable_thinking is defined and enable_thinking is true") != StringView::npos;
 }
 
 struct Tokenizer::EncodeScratch
@@ -1164,33 +1163,34 @@ bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size)
     Tokenizer loaded;
     try
     {
-        const std::filesystem::path path(model_directory);
+        const FilePath path(model_directory);
         bool ok = false;
-        bool gguf_source = std::filesystem::is_regular_file(path);
-        if (!gguf_source && std::filesystem::is_directory(path))
+        bool gguf_source = fs_is_regular_file(path);
+        if (!gguf_source && fs_is_directory(path))
         {
             // A multi-shard GGUF package is addressed by its directory; the
             // archive resolves the standard -00001-of-000NN filenames.
-            std::error_code iterate_error;
-            for (std::filesystem::directory_iterator entry(path, iterate_error), end;
-                 !iterate_error && entry != end; ++entry)
+            std::vector<FilePath> entries;
+            if (fs_list_directory(path, &entries))
             {
-                if (entry->is_regular_file(iterate_error)
-                    && entry->path().extension() == ".gguf")
+                for (size_t i = 0; i < entries.size(); ++i)
                 {
-                    gguf_source = true;
-                    break;
+                    if (fs_is_regular_file(entries[i]) && entries[i].extension().string() == ".gguf")
+                    {
+                        gguf_source = true;
+                        break;
+                    }
                 }
             }
         }
         if (gguf_source)
             ok = loaded.load_gguf_impl(model_directory, vocabulary_size);
-        else if (std::filesystem::is_regular_file(path / "tokenizer.json"))
+        else if (fs_is_regular_file(path / "tokenizer.json"))
             ok = loaded.load_impl(model_directory, model_directory, vocabulary_size);
-        else if (std::filesystem::is_regular_file(path / "tiktoken.model")
-                 && std::filesystem::is_regular_file(path / "tokenizer_config.json"))
+        else if (fs_is_regular_file(path / "tiktoken.model")
+                 && fs_is_regular_file(path / "tokenizer_config.json"))
             ok = loaded.load_qwen4(model_directory, vocabulary_size);
-        else if (std::filesystem::is_regular_file(path / "tokenizer-compat" / "tokenizer.json"))
+        else if (fs_is_regular_file(path / "tokenizer-compat" / "tokenizer.json"))
             ok = loaded.load_impl(model_directory, (path / "tokenizer-compat").string(), vocabulary_size);
         if (!ok)
             return false;
@@ -1217,9 +1217,9 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
         const auto* item = archive.find_metadata(key);
         return item ? item->array() : nullptr;
     };
-    const auto integer_value = [&](const char* key) -> std::optional<uint64_t> {
+    const auto integer_value = [&](const char* key) -> Optional<uint64_t> {
         const auto* item = archive.find_metadata(key);
-        return item ? item->unsigned_integer() : std::nullopt;
+        return item ? item->unsigned_integer() : nullopt;
     };
     const auto optional_id = [&](const char* key, uint64_t expected) {
         return !archive.find_metadata(key) || integer_value(key) == expected;
@@ -1278,16 +1278,16 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
              && chat->find("<|im_start|>assistant\\n<think>") != std::string::npos)
             || (qwen4_pre && chat->find("reasoning_effort") != std::string::npos))
             new_family = Family::Qwen4;
-        else if (*chat == std::string_view(qwen38_template, sizeof(qwen38_template) - 1))
+        else if (*chat == StringView(qwen38_template, sizeof(qwen38_template) - 1))
             new_family = Family::Qwen38;
-        else if (*chat == std::string_view(qwen38_unsloth_template, sizeof(qwen38_unsloth_template) - 1))
+        else if (*chat == StringView(qwen38_unsloth_template, sizeof(qwen38_unsloth_template) - 1))
         {
             new_family = Family::Qwen38;
             new_merge_leading_system_messages = true;
         }
         else if (!qwen4_pre && *architecture != "qwen4exp" && *architecture != "qwen4moe")
         {
-            if (*chat == std::string_view(qwen36_template, sizeof(qwen36_template) - 1)
+            if (*chat == StringView(qwen36_template, sizeof(qwen36_template) - 1)
                 || (*architecture == "qwen35" && is_qwen35_chat(*chat)))
                 new_family = Family::Qwen36;
         }
@@ -1328,20 +1328,20 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
     for (const char* key : {"tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token", "tokenizer.ggml.add_space_prefix"})
     {
         const auto* item = archive.find_metadata(key);
-        if (item && item->boolean() != std::optional<bool>(false))
+        if (item && item->boolean() != Optional<bool>(false))
             return false;
     }
     const bool qwen = new_family == Family::Qwen36 || new_family == Family::Qwen38 || new_family == Family::Qwen4;
     const bool qwen3 = new_family == Family::Qwen3;
     const bool gpt = new_family == Family::GptOss;
     const bool deepseek = new_family == Family::DeepSeekV4;
-    static const std::array<std::string_view, 21> gpt_tokens = {
+    static const std::array<StringView, 21> gpt_tokens = {
         "<|startoftext|>", "<|endoftext|>", "<|reserved_200000|>", "<|reserved_200001|>", "<|return|>",
         "<|constrain|>", "<|reserved_200004|>", "<|channel|>", "<|start|>", "<|end|>", "<|message|>",
         "<|reserved_200009|>", "<|reserved_200010|>", "<|reserved_200011|>", "<|call|>",
         "<|reserved_200013|>", "<|reserved_200014|>", "<|reserved_200015|>", "<|reserved_200016|>",
         "<|reserved_200017|>", "<|endofprompt|>"};
-    static const std::array<std::string_view, 33> qwen_tokens = {
+    static const std::array<StringView, 33> qwen_tokens = {
         "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|object_ref_start|>", "<|object_ref_end|>",
         "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>", "<|vision_start|>", "<|vision_end|>",
         "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<tool_call>", "</tool_call>", "<|fim_prefix|>",
@@ -1350,8 +1350,8 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
         "<tts_text_eod>", "<tts_text_bos_single>", "<|audio_pad|>"};
     if (gpt || qwen || qwen3)
     {
-        const std::span<const std::string_view> expected = gpt ? std::span<const std::string_view>(gpt_tokens)
-                                                               : std::span<const std::string_view>(qwen_tokens);
+        const Span<const StringView> expected = gpt ? Span<const StringView>(gpt_tokens)
+                                                    : Span<const StringView>(qwen_tokens);
         const size_t expected_count = qwen3 ? 26 : expected.size();
         for (size_t i = 0; i < expected_count; ++i)
         {
@@ -1362,7 +1362,7 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
     }
     else
     {
-        static const std::array<std::pair<uint32_t, std::string_view>, 10> required = {{{0, "<｜begin▁of▁sentence｜>"}, {1, "<｜end▁of▁sentence｜>"}, {2, "<｜▁pad▁｜>"}, {128803, "<｜User｜>"}, {128804, "<｜Assistant｜>"}, {128821, "<think>"}, {128822, "</think>"}, {128825, "｜DSML｜"}, {128828, "<｜latest_reminder｜>"}, {129279, "<｜image｜>"}}};
+        static const std::array<std::pair<uint32_t, StringView>, 10> required = {{{0, "<｜begin▁of▁sentence｜>"}, {1, "<｜end▁of▁sentence｜>"}, {2, "<｜▁pad▁｜>"}, {128803, "<｜User｜>"}, {128804, "<｜Assistant｜>"}, {128821, "<think>"}, {128822, "</think>"}, {128825, "｜DSML｜"}, {128828, "<｜latest_reminder｜>"}, {129279, "<｜image｜>"}}};
         for (const auto& item : required)
         {
             const auto* token = (*tokens)[item.first].string();
@@ -1388,20 +1388,20 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
     std::unordered_map<std::string, uint32_t> vocab;
     vocab.reserve(total_vocabulary);
     added_token_trie.emplace_back();
-    const auto add_token = [&](uint32_t id, std::string_view token) {
+    const auto add_token = [&](uint32_t id, StringView token) {
         uint32_t node = 0;
         for (const unsigned char byte : token)
         {
             const auto& edges = added_token_trie[node].edges;
             const auto edge = std::lower_bound(edges.begin(), edges.end(), byte,
-                                               [](const auto& item, uint8_t value) { return item.first < value; });
+                                               [](const std::pair<uint8_t, uint32_t>& item, uint8_t value) { return item.first < value; });
             if (edge == edges.end() || edge->first != byte)
             {
                 const uint32_t child = static_cast<uint32_t>(added_token_trie.size());
                 added_token_trie.emplace_back();
                 auto& parent = added_token_trie[node].edges;
                 const auto at = std::lower_bound(parent.begin(), parent.end(), byte,
-                                                 [](const auto& item, uint8_t value) { return item.first < value; });
+                                                 [](const std::pair<uint8_t, uint32_t>& item, uint8_t value) { return item.first < value; });
                 parent.insert(at, {byte, child});
                 node = child;
             }
@@ -1411,7 +1411,7 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
         added_token_trie[node].token_id = id;
         added_token_trie[node].terminal = true;
     };
-    const auto store = [&](uint32_t id, std::string_view token, bool added, bool special) {
+    const auto store = [&](uint32_t id, StringView token, bool added, bool special) {
         Entry& entry = index[id];
         entry.offset = static_cast<uint32_t>(bytes.size());
         for (size_t offset = 0; offset < token.size();)
@@ -1539,7 +1539,7 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
     return true;
 }
 
-bool Tokenizer::add_added_token(std::vector<AddedTokenNode>& trie, std::string_view content, uint32_t id)
+bool Tokenizer::add_added_token(std::vector<AddedTokenNode>& trie, StringView content, uint32_t id)
 {
     uint32_t node = 0;
     for (const char character : content)
@@ -1547,7 +1547,7 @@ bool Tokenizer::add_added_token(std::vector<AddedTokenNode>& trie, std::string_v
         const uint8_t byte = static_cast<uint8_t>(static_cast<unsigned char>(character));
         auto& edges = trie[node].edges;
         const auto edge = std::lower_bound(edges.begin(), edges.end(), byte,
-                                           [](const auto& item, uint8_t value) { return item.first < value; });
+                                           [](const std::pair<uint8_t, uint32_t>& item, uint8_t value) { return item.first < value; });
         if (edge != edges.end() && edge->first == byte)
         {
             node = edge->second;
@@ -1559,7 +1559,7 @@ bool Tokenizer::add_added_token(std::vector<AddedTokenNode>& trie, std::string_v
         trie.emplace_back();
         auto& parent_edges = trie[node].edges;
         const auto insert_at = std::lower_bound(parent_edges.begin(), parent_edges.end(), byte,
-                                                [](const auto& item, uint8_t value) { return item.first < value; });
+                                                [](const std::pair<uint8_t, uint32_t>& item, uint8_t value) { return item.first < value; });
         parent_edges.insert(insert_at, {byte, child});
         node = child;
     }
@@ -1598,35 +1598,37 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     static constexpr uint32_t max_id = 1000000;
     static constexpr size_t max_bytes = 64 * 1024 * 1024;
 
-    auto tokenizer_path = std::filesystem::path(asset_directory) / "tokenizer.json";
-    const uint64_t tokenizer_size = std::filesystem::file_size(tokenizer_path);
+    FilePath tokenizer_path = FilePath(asset_directory) / "tokenizer.json";
+    uint64_t tokenizer_size = 0;
+    if (!fs_file_size(tokenizer_path, &tokenizer_size))
+        return false;
     auto mapping_result = MappedFileRange::open(tokenizer_path, 0, tokenizer_size);
     if (!mapping_result)
         return false;
     const std::shared_ptr<MappedFileRange> mapping = std::move(mapping_result).value();
-    const std::string_view tokenizer(reinterpret_cast<const char*>(mapping->data()), mapping->size());
+    const StringView tokenizer(reinterpret_cast<const char*>(mapping->data()), mapping->size());
 
-    const std::filesystem::path config_path = std::filesystem::path(asset_directory) / "tokenizer_config.json";
-    std::ifstream config_input(config_path, std::ios::binary);
+    const FilePath config_path = FilePath(asset_directory) / "tokenizer_config.json";
+    std::ifstream config_input = fs_open_ifstream(config_path, std::ios::binary);
     if (!config_input)
         return false;
     const std::string config_text((std::istreambuf_iterator<char>(config_input)), std::istreambuf_iterator<char>());
     if (config_input.bad())
         return false;
-    const std::string_view config(config_text);
+    const StringView config(config_text);
 
-    std::ifstream model_input(std::filesystem::path(model_directory) / "config.json", std::ios::binary);
+    std::ifstream model_input = fs_open_ifstream(FilePath(model_directory) / "config.json", std::ios::binary);
     if (!model_input)
         return false;
     const std::string model_config((std::istreambuf_iterator<char>(model_input)), std::istreambuf_iterator<char>());
     if (model_input.bad())
         return false;
-    const std::optional<std::string> model_type = json_string(model_config, "model_type");
-    const std::optional<int64_t> manifest_vocab = json_integer(model_config, "vocab_size");
-    if (model_type == std::optional<std::string>("phimoe"))
+    const Optional<std::string> model_type = json_string(model_config, "model_type");
+    const Optional<int64_t> manifest_vocab = json_integer(model_config, "vocab_size");
+    if (model_type == Optional<std::string>("phimoe"))
         return load_phi(tokenizer, config_text, model_config, vocabulary_size);
-    if (model_type == std::optional<std::string>("gemma4")
-        || model_type == std::optional<std::string>("gemma4_text"))
+    if (model_type == Optional<std::string>("gemma4")
+        || model_type == Optional<std::string>("gemma4_text"))
         return load_gemma4(tokenizer, config_text, model_config, vocabulary_size);
     Family new_family = Family::None;
     bool new_merge_leading_system_messages = false;
@@ -1710,27 +1712,27 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     const bool deepseek_family = new_family == Family::DeepSeekV4;
     const bool ling_family = new_family == Family::Ling;
     const bool nemotron_family = new_family == Family::NemotronH;
-    std::optional<std::string_view> text_config;
+    Optional<StringView> text_config;
     if (qwen36_family || qwen4_family)
     {
-        text_config = find_manifest_member(std::string_view(model_config), "text_config");
+        text_config = find_manifest_member(StringView(model_config), "text_config");
         const std::string expected_text_type = model_type == "qwen3_5"       ? "qwen3_5_text"
                                                : model_type == "qwen3_5_moe" ? "qwen3_5_moe_text"
                                                : qwen4_family                ? "qwen4_moe_text"
                                                                              : "qwen4_exp_text";
-        if (!text_config || json_integer(*text_config, "vocab_size") != std::optional<int64_t>(248320) || json_string(*text_config, "model_type") != std::optional<std::string>(expected_text_type))
+        if (!text_config || json_integer(*text_config, "vocab_size") != Optional<int64_t>(248320) || json_string(*text_config, "model_type") != Optional<std::string>(expected_text_type))
             return false;
     }
-    else if (manifest_vocab != std::optional<int64_t>(static_cast<int64_t>(total_vocab_size)))
+    else if (manifest_vocab != Optional<int64_t>(static_cast<int64_t>(total_vocab_size)))
         return false;
 
     bool new_plain_chat = false;
     if (new_family == Family::Qwen3)
     {
-        std::optional<std::string> chat_template = json_string(config, "chat_template");
+        Optional<std::string> chat_template = json_string(config, "chat_template");
         if (!chat_template)
         {
-            std::ifstream template_input(std::filesystem::path(model_directory) / "chat_template.jinja", std::ios::binary);
+            std::ifstream template_input = fs_open_ifstream(FilePath(model_directory) / "chat_template.jinja", std::ios::binary);
             if (!template_input)
                 return false;
             chat_template = std::string((std::istreambuf_iterator<char>(template_input)), std::istreambuf_iterator<char>());
@@ -1742,13 +1744,13 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     }
     else if (qwen36_family || qwen4_family)
     {
-        std::ifstream template_input(std::filesystem::path(asset_directory) / "chat_template.jinja", std::ios::binary);
+        std::ifstream template_input = fs_open_ifstream(FilePath(asset_directory) / "chat_template.jinja", std::ios::binary);
         if (!template_input)
             return false;
         const std::string template_file((std::istreambuf_iterator<char>(template_input)), std::istreambuf_iterator<char>());
         if (template_input.bad())
             return false;
-        const std::optional<std::string> config_template = json_string(config, "chat_template");
+        const Optional<std::string> config_template = json_string(config, "chat_template");
         if (qwen4_family)
         {
             const bool supported_qwen4 = template_file.find("Reasoning effort is set to ") != std::string::npos
@@ -1760,12 +1762,12 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
         {
             // Qwen3.8-27B retains the Qwen3.5 architecture and tokenizer assets,
             // but uses the Qwen3.8 chat template and its thinking-history defaults.
-            new_merge_leading_system_messages = template_file == std::string_view(qwen38_unsloth_template, sizeof(qwen38_unsloth_template) - 1);
-            const bool qwen38_chat = new_merge_leading_system_messages || template_file == std::string_view(qwen38_template, sizeof(qwen38_template) - 1);
+            new_merge_leading_system_messages = template_file == StringView(qwen38_unsloth_template, sizeof(qwen38_unsloth_template) - 1);
+            const bool qwen38_chat = new_merge_leading_system_messages || template_file == StringView(qwen38_template, sizeof(qwen38_template) - 1);
             bool supported_template = qwen38_chat
                                       || (new_family == Family::Qwen36
-                                          && (template_file == std::string_view(qwen36_template, sizeof(qwen36_template) - 1)
-                                              || template_file == std::string_view(qwen36_generation_template, sizeof(qwen36_generation_template) - 1)
+                                          && (template_file == StringView(qwen36_template, sizeof(qwen36_template) - 1)
+                                              || template_file == StringView(qwen36_generation_template, sizeof(qwen36_generation_template) - 1)
                                               || (model_type == "qwen3_5" && is_qwen35_chat(template_file))));
             // Recent transformers releases only keep the template in chat_template.jinja
             // and drop it from tokenizer_config.json, so an absent copy is expected.
@@ -1776,7 +1778,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
         }
     }
 
-    auto object_size = [&](std::string_view object, size_t& count) {
+    auto object_size = [&](StringView object, size_t& count) {
         count = 0;
         std::unordered_set<std::string> keys;
         size_t position = skip_space(object, 0);
@@ -1793,7 +1795,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
             position = skip_space(object, position);
             if (position >= object.size() || object[position++] != ':')
                 return false;
-            std::string_view value;
+            StringView value;
             if (!take_value(object, position, value))
                 return false;
             ++count;
@@ -1807,30 +1809,30 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
             position = skip_space(object, position);
         }
     };
-    auto member = [](std::string_view object, std::string_view key) {
-        const std::optional<std::string_view> value = find_manifest_member(object, key);
+    auto member = [](StringView object, StringView key) {
+        const Optional<StringView> value = find_manifest_member(object, key);
         if (!value)
             throw std::runtime_error("missing tokenizer metadata member");
         return *value;
     };
-    auto require_size = [&](std::string_view object, size_t expected) {
+    auto require_size = [&](StringView object, size_t expected) {
         size_t count = 0;
         if (!object_size(object, count) || count != expected)
             throw std::runtime_error("unsupported tokenizer metadata object");
     };
-    auto is_byte_level = [&](std::string_view value, bool add_prefix_space, bool trim_offsets, bool use_regex) {
+    auto is_byte_level = [&](StringView value, bool add_prefix_space, bool trim_offsets, bool use_regex) {
         size_t count = 0;
-        return object_size(value, count) && count == 4 && json_string(value, "type") == std::optional<std::string>("ByteLevel") && json_boolean(value, "add_prefix_space") == std::optional<bool>(add_prefix_space) && json_boolean(value, "trim_offsets") == std::optional<bool>(trim_offsets) && json_boolean(value, "use_regex") == std::optional<bool>(use_regex);
+        return object_size(value, count) && count == 4 && json_string(value, "type") == Optional<std::string>("ByteLevel") && json_boolean(value, "add_prefix_space") == Optional<bool>(add_prefix_space) && json_boolean(value, "trim_offsets") == Optional<bool>(trim_offsets) && json_boolean(value, "use_regex") == Optional<bool>(use_regex);
     };
 
     require_size(tokenizer, 9);
-    if (json_string(tokenizer, "version") != std::optional<std::string>("1.0") || member(tokenizer, "truncation") != "null" || member(tokenizer, "padding") != "null")
+    if (json_string(tokenizer, "version") != Optional<std::string>("1.0") || member(tokenizer, "truncation") != "null" || member(tokenizer, "padding") != "null")
         return false;
-    const std::string_view normalizer = member(tokenizer, "normalizer");
+    const StringView normalizer = member(tokenizer, "normalizer");
     if (has_nfc)
     {
         require_size(normalizer, 1);
-        if (json_string(normalizer, "type") != std::optional<std::string>("NFC"))
+        if (json_string(normalizer, "type") != Optional<std::string>("NFC"))
             return false;
     }
     else if (gpt_oss_family || nemotron_family || qwen4_family)
@@ -1841,15 +1843,15 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     else
     {
         require_size(normalizer, 2);
-        if (json_string(normalizer, "type") != std::optional<std::string>("Sequence") || member(normalizer, "normalizers") != "[]")
+        if (json_string(normalizer, "type") != Optional<std::string>("Sequence") || member(normalizer, "normalizers") != "[]")
             return false;
     }
-    const std::string_view pre = member(tokenizer, "pre_tokenizer");
+    const StringView pre = member(tokenizer, "pre_tokenizer");
     require_size(pre, 2);
-    if (json_string(pre, "type") != std::optional<std::string>("Sequence"))
+    if (json_string(pre, "type") != Optional<std::string>("Sequence"))
         return false;
-    const std::string_view pretokenizers = member(pre, "pretokenizers");
-    std::vector<std::string_view> stages;
+    const StringView pretokenizers = member(pre, "pretokenizers");
+    std::vector<StringView> stages;
     size_t position = skip_space(pretokenizers, 0);
     if (position >= pretokenizers.size() || pretokenizers[position++] != '[')
         return false;
@@ -1863,7 +1865,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
                 return false;
             break;
         }
-        std::string_view stage;
+        StringView stage;
         if (!take_value(pretokenizers, position, stage))
             return false;
         stages.push_back(stage);
@@ -1885,9 +1887,9 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     for (size_t i = 0; i < split_regexes.size(); ++i)
     {
         require_size(stages[i], 4);
-        const std::string_view pattern = member(stages[i], "pattern");
+        const StringView pattern = member(stages[i], "pattern");
         require_size(pattern, 1);
-        if (json_string(stages[i], "type") != std::optional<std::string>("Split") || json_string(stages[i], "behavior") != std::optional<std::string>("Isolated") || json_boolean(stages[i], "invert") != std::optional<bool>(false) || json_string(pattern, "Regex") != std::optional<std::string>(split_regexes[i]))
+        if (json_string(stages[i], "type") != Optional<std::string>("Split") || json_string(stages[i], "behavior") != Optional<std::string>("Isolated") || json_boolean(stages[i], "invert") != Optional<bool>(false) || json_string(pattern, "Regex") != Optional<std::string>(split_regexes[i]))
             return false;
     }
     const bool qwen_bytelevel = qwen3_family || qwen36_family || qwen4_family;
@@ -1899,88 +1901,88 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
 
     if (qwen4_family)
     {
-        const std::optional<std::string> tok_class = json_string(config, "tokenizer_class");
-        if ((tok_class != std::optional<std::string>("Qwen2Tokenizer")
-             && tok_class != std::optional<std::string>("Qwen4Tokenizer"))
-            || json_string(config, "eos_token") != std::optional<std::string>("<|im_end|>")
-            || json_string(config, "pad_token") != std::optional<std::string>("<|endoftext|>")
-            || json_integer(config, "model_max_length") != std::optional<int64_t>(1048576))
+        const Optional<std::string> tok_class = json_string(config, "tokenizer_class");
+        if ((tok_class != Optional<std::string>("Qwen2Tokenizer")
+             && tok_class != Optional<std::string>("Qwen4Tokenizer"))
+            || json_string(config, "eos_token") != Optional<std::string>("<|im_end|>")
+            || json_string(config, "pad_token") != Optional<std::string>("<|endoftext|>")
+            || json_integer(config, "model_max_length") != Optional<int64_t>(1048576))
             return false;
     }
     else if (qwen_bytelevel)
     {
         if (new_family != Family::Qwen3)
             require_size(config, 16);
-        if (json_string(config, "tokenizer_class") != std::optional<std::string>("Qwen2Tokenizer") || json_boolean(config, "clean_up_tokenization_spaces") != std::optional<bool>(false) || json_boolean(config, "add_prefix_space") != std::optional<bool>(false) || json_boolean(config, "split_special_tokens") != std::optional<bool>(false) || json_boolean(config, "add_bos_token") != std::optional<bool>(false) || json_string(config, "errors") != std::optional<std::string>("replace") || member(config, "bos_token") != "null" || member(config, "unk_token") != "null" || json_string(config, "eos_token") != std::optional<std::string>("<|im_end|>") || json_string(config, "pad_token") != std::optional<std::string>("<|endoftext|>") || (new_family != Family::Qwen3 && json_integer(config, "model_max_length") != std::optional<int64_t>(262144)))
+        if (json_string(config, "tokenizer_class") != Optional<std::string>("Qwen2Tokenizer") || json_boolean(config, "clean_up_tokenization_spaces") != Optional<bool>(false) || json_boolean(config, "add_prefix_space") != Optional<bool>(false) || json_boolean(config, "split_special_tokens") != Optional<bool>(false) || json_boolean(config, "add_bos_token") != Optional<bool>(false) || json_string(config, "errors") != Optional<std::string>("replace") || member(config, "bos_token") != "null" || member(config, "unk_token") != "null" || json_string(config, "eos_token") != Optional<std::string>("<|im_end|>") || json_string(config, "pad_token") != Optional<std::string>("<|endoftext|>") || (new_family != Family::Qwen3 && json_integer(config, "model_max_length") != Optional<int64_t>(262144)))
             return false;
-        if (new_family != Family::Qwen3 && json_string(config, "pretokenize_regex") != std::optional<std::string>(qwen_regex))
+        if (new_family != Family::Qwen3 && json_string(config, "pretokenize_regex") != Optional<std::string>(qwen_regex))
             return false;
     }
     else if (new_family == Family::GptOss)
     {
         require_size(config, 9);
-        if (json_string(config, "tokenizer_class") != std::optional<std::string>("PreTrainedTokenizerFast") || json_boolean(config, "clean_up_tokenization_spaces") != std::optional<bool>(false) || json_string(config, "bos_token") != std::optional<std::string>("<|startoftext|>") || json_string(config, "eos_token") != std::optional<std::string>("<|return|>") || json_string(config, "pad_token") != std::optional<std::string>("<|endoftext|>") || member(config, "extra_special_tokens") != "{}")
+        if (json_string(config, "tokenizer_class") != Optional<std::string>("PreTrainedTokenizerFast") || json_boolean(config, "clean_up_tokenization_spaces") != Optional<bool>(false) || json_string(config, "bos_token") != Optional<std::string>("<|startoftext|>") || json_string(config, "eos_token") != Optional<std::string>("<|return|>") || json_string(config, "pad_token") != Optional<std::string>("<|endoftext|>") || member(config, "extra_special_tokens") != "{}")
             return false;
     }
     else if (new_family == Family::Ling)
     {
         require_size(config, 14);
-        if (json_string(config, "tokenizer_class") != std::optional<std::string>("PreTrainedTokenizerFast")
-            || json_boolean(config, "clean_up_tokenization_spaces") != std::optional<bool>(false)
-            || json_boolean(config, "add_bos_token") != std::optional<bool>(false)
-            || json_boolean(config, "add_eos_token") != std::optional<bool>(false)
-            || json_string(config, "bos_token") != std::optional<std::string>("<|startoftext|>")
-            || json_string(config, "eos_token") != std::optional<std::string>("<|role_end|>")
-            || json_string(config, "pad_token") != std::optional<std::string>("<|endoftext|>")
-            || json_string(config, "cls_token") != std::optional<std::string>("[CLS]")
-            || json_string(config, "gmask_token") != std::optional<std::string>("[gMASK]")
-            || json_boolean(config, "trust_remote_code") != std::optional<bool>(true)
-            || json_boolean(config, "fast_tokenizer") != std::optional<bool>(true)
+        if (json_string(config, "tokenizer_class") != Optional<std::string>("PreTrainedTokenizerFast")
+            || json_boolean(config, "clean_up_tokenization_spaces") != Optional<bool>(false)
+            || json_boolean(config, "add_bos_token") != Optional<bool>(false)
+            || json_boolean(config, "add_eos_token") != Optional<bool>(false)
+            || json_string(config, "bos_token") != Optional<std::string>("<|startoftext|>")
+            || json_string(config, "eos_token") != Optional<std::string>("<|role_end|>")
+            || json_string(config, "pad_token") != Optional<std::string>("<|endoftext|>")
+            || json_string(config, "cls_token") != Optional<std::string>("[CLS]")
+            || json_string(config, "gmask_token") != Optional<std::string>("[gMASK]")
+            || json_boolean(config, "trust_remote_code") != Optional<bool>(true)
+            || json_boolean(config, "fast_tokenizer") != Optional<bool>(true)
             || member(config, "merges_file") != "null")
             return false;
     }
     else if (new_family == Family::NemotronH)
     {
-        const std::optional<std::string> tok_class = json_string(config, "tokenizer_class");
-        if ((tok_class != std::optional<std::string>("TokenizersBackend")
-             && tok_class != std::optional<std::string>("PreTrainedTokenizerFast"))
-            || json_boolean(config, "clean_up_tokenization_spaces") != std::optional<bool>(false)
-            || json_boolean(config, "add_prefix_space") == std::optional<bool>(true)
-            || json_string(config, "bos_token") != std::optional<std::string>("<s>")
-            || json_string(config, "eos_token") != std::optional<std::string>("<|im_end|>"))
+        const Optional<std::string> tok_class = json_string(config, "tokenizer_class");
+        if ((tok_class != Optional<std::string>("TokenizersBackend")
+             && tok_class != Optional<std::string>("PreTrainedTokenizerFast"))
+            || json_boolean(config, "clean_up_tokenization_spaces") != Optional<bool>(false)
+            || json_boolean(config, "add_prefix_space") == Optional<bool>(true)
+            || json_string(config, "bos_token") != Optional<std::string>("<s>")
+            || json_string(config, "eos_token") != Optional<std::string>("<|im_end|>"))
             return false;
     }
     else
     {
-        const std::string_view bos = member(config, "bos_token");
-        const std::string_view eos = member(config, "eos_token");
-        const std::string_view pad = member(config, "pad_token");
-        const auto valid_deepseek_token = [&](std::string_view item, std::string_view content) {
+        const StringView bos = member(config, "bos_token");
+        const StringView eos = member(config, "eos_token");
+        const StringView pad = member(config, "pad_token");
+        const auto valid_deepseek_token = [&](StringView item, StringView content) {
             size_t count = 0;
             return object_size(item, count) && count == 6
-                   && json_string(item, "__type") == std::optional<std::string>("AddedToken")
-                   && json_string(item, "content") == std::optional<std::string>(content)
-                   && json_boolean(item, "lstrip") == std::optional<bool>(false)
-                   && json_boolean(item, "normalized") == std::optional<bool>(true)
-                   && json_boolean(item, "rstrip") == std::optional<bool>(false)
-                   && json_boolean(item, "single_word") == std::optional<bool>(false);
+                   && json_string(item, "__type") == Optional<std::string>("AddedToken")
+                   && json_string(item, "content") == Optional<std::string>(content)
+                   && json_boolean(item, "lstrip") == Optional<bool>(false)
+                   && json_boolean(item, "normalized") == Optional<bool>(true)
+                   && json_boolean(item, "rstrip") == Optional<bool>(false)
+                   && json_boolean(item, "single_word") == Optional<bool>(false);
         };
         require_size(config, 11);
-        if (json_string(config, "tokenizer_class") != std::optional<std::string>("PreTrainedTokenizerFast") || json_boolean(config, "clean_up_tokenization_spaces") != std::optional<bool>(false) || json_boolean(config, "add_bos_token") != std::optional<bool>(false) || json_boolean(config, "add_eos_token") != std::optional<bool>(false) || json_boolean(config, "legacy") != std::optional<bool>(true) || json_integer(config, "model_max_length") != std::optional<int64_t>(1048576) || !valid_deepseek_token(bos, "<｜begin▁of▁sentence｜>") || !valid_deepseek_token(eos, "<｜end▁of▁sentence｜>") || !valid_deepseek_token(pad, "<｜end▁of▁sentence｜>") || member(config, "sp_model_kwargs") != "{}" || member(config, "unk_token") != "null")
+        if (json_string(config, "tokenizer_class") != Optional<std::string>("PreTrainedTokenizerFast") || json_boolean(config, "clean_up_tokenization_spaces") != Optional<bool>(false) || json_boolean(config, "add_bos_token") != Optional<bool>(false) || json_boolean(config, "add_eos_token") != Optional<bool>(false) || json_boolean(config, "legacy") != Optional<bool>(true) || json_integer(config, "model_max_length") != Optional<int64_t>(1048576) || !valid_deepseek_token(bos, "<｜begin▁of▁sentence｜>") || !valid_deepseek_token(eos, "<｜end▁of▁sentence｜>") || !valid_deepseek_token(pad, "<｜end▁of▁sentence｜>") || member(config, "sp_model_kwargs") != "{}" || member(config, "unk_token") != "null")
             return false;
     }
-    const std::array<std::string_view, 13> additional_special_tokens = {
+    const std::array<StringView, 13> additional_special_tokens = {
         "<|im_start|>", "<|im_end|>", "<|object_ref_start|>", "<|object_ref_end|>",
         "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>",
         "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>"};
-    const std::array<std::pair<std::string_view, std::string_view>, 7> extra_expected = {{{"audio_bos_token", "<|audio_start|>"}, {"audio_eos_token", "<|audio_end|>"}, {"audio_token", "<|audio_pad|>"}, {"image_token", "<|image_pad|>"}, {"video_token", "<|video_pad|>"}, {"vision_bos_token", "<|vision_start|>"}, {"vision_eos_token", "<|vision_end|>"}}};
+    const std::array<std::pair<StringView, StringView>, 7> extra_expected = {{{"audio_bos_token", "<|audio_start|>"}, {"audio_eos_token", "<|audio_end|>"}, {"audio_token", "<|audio_pad|>"}, {"image_token", "<|image_pad|>"}, {"video_token", "<|video_pad|>"}, {"vision_bos_token", "<|vision_start|>"}, {"vision_eos_token", "<|vision_end|>"}}};
     if (qwen_bytelevel)
     {
-        const std::string_view extra_special_tokens = member(config, "additional_special_tokens");
+        const StringView extra_special_tokens = member(config, "additional_special_tokens");
         position = skip_space(extra_special_tokens, 0);
         if (position >= extra_special_tokens.size() || extra_special_tokens[position++] != '[')
             return false;
-        for (const std::string_view expected : additional_special_tokens)
+        for (const StringView expected : additional_special_tokens)
         {
             position = skip_space(extra_special_tokens, position);
             std::string value;
@@ -1998,27 +2000,27 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
             return false;
         if (new_family != Family::Qwen3)
         {
-            const std::string_view extra_map = member(config, "extra_special_tokens");
+            const StringView extra_map = member(config, "extra_special_tokens");
             require_size(extra_map, 7);
             for (const auto& expected : extra_expected)
             {
-                if (json_string(extra_map, expected.first) != std::optional<std::string>(expected.second))
+                if (json_string(extra_map, expected.first) != Optional<std::string>(expected.second))
                     return false;
             }
         }
     }
 
-    const std::string_view model = member(tokenizer, "model");
+    const StringView model = member(tokenizer, "model");
     require_size(model, new_family == Family::DeepSeekV4 ? 9 : 10);
     const bool profile_ignore_merges = gpt_oss_family || nemotron_family || qwen4_family;
     const bool null_affixes = gpt_oss_family || deepseek_family || ling_family || nemotron_family;
     const bool bad_ignore_merges = new_family == Family::DeepSeekV4
                                        ? find_manifest_member(model, "ignore_merges").has_value()
-                                       : json_boolean(model, "ignore_merges") != std::optional<bool>(profile_ignore_merges);
-    if (json_string(model, "type") != std::optional<std::string>("BPE") || member(model, "dropout") != "null" || member(model, "unk_token") != "null" || (null_affixes ? member(model, "continuing_subword_prefix") != "null" || member(model, "end_of_word_suffix") != "null" : json_string(model, "continuing_subword_prefix") != std::optional<std::string>("") || json_string(model, "end_of_word_suffix") != std::optional<std::string>("")) || json_boolean(model, "fuse_unk") != std::optional<bool>(false) || json_boolean(model, "byte_fallback") != std::optional<bool>(false) || bad_ignore_merges)
+                                       : json_boolean(model, "ignore_merges") != Optional<bool>(profile_ignore_merges);
+    if (json_string(model, "type") != Optional<std::string>("BPE") || member(model, "dropout") != "null" || member(model, "unk_token") != "null" || (null_affixes ? member(model, "continuing_subword_prefix") != "null" || member(model, "end_of_word_suffix") != "null" : json_string(model, "continuing_subword_prefix") != Optional<std::string>("") || json_string(model, "end_of_word_suffix") != Optional<std::string>("")) || json_boolean(model, "fuse_unk") != Optional<bool>(false) || json_boolean(model, "byte_fallback") != Optional<bool>(false) || bad_ignore_merges)
         return false;
-    const std::string_view vocab_json = member(model, "vocab");
-    const std::string_view merges_json = member(model, "merges");
+    const StringView vocab_json = member(model, "vocab");
+    const StringView merges_json = member(model, "merges");
 
     std::array<int16_t, 512> byte_for_symbol;
     byte_for_symbol.fill(-1);
@@ -2041,7 +2043,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     std::unordered_map<uint32_t, std::string> added_by_id;
     std::unordered_map<std::string, uint32_t> added_by_content;
     std::unordered_map<uint32_t, std::pair<bool, bool>> added_flags_by_id;
-    auto store = [&](uint32_t id, std::string_view token, bool is_special, bool raw_utf8 = false) {
+    auto store = [&](uint32_t id, StringView token, bool is_special, bool raw_utf8 = false) {
         if (id > max_id)
             throw std::runtime_error("token ID exceeds supported direct index");
         if (token.size() > max_bytes || new_bytes.size() > max_bytes - token.size())
@@ -2141,8 +2143,8 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
         while (position < vocab_json.size() && vocab_json[position] != ',' && vocab_json[position] != '}' && !is_space(vocab_json[position]))
             ++position;
         uint32_t id = 0;
-        const auto parsed = std::from_chars(vocab_json.data() + begin, vocab_json.data() + position, id);
-        if (parsed.ec != std::errc() || parsed.ptr != vocab_json.data() + position || id >= base_ids.size() || base_ids[id] || !vocab.emplace(piece, id).second)
+        if (!parse_u32(vocab_json.data() + begin, vocab_json.data() + position, &id)
+            || id >= base_ids.size() || base_ids[id] || !vocab.emplace(piece, id).second)
             return false;
         base_ids[id] = true;
         store(id, piece, false);
@@ -2184,7 +2186,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     const bool bytelevel_added = qwen_bytelevel || ling_family;
     const size_t bytelevel_added_count = qwen3_family ? 26 : ling_family ? 262
                                                                          : 33;
-    auto read_added = [&](uint32_t id, std::string_view item, bool id_in_object) {
+    auto read_added = [&](uint32_t id, StringView item, bool id_in_object) {
         if (id >= total_vocab_size
             || (nemotron_family && id >= base_vocab_size)
             || (bytelevel_added && (id < base_vocab_size || id >= base_vocab_size + bytelevel_added_count))
@@ -2193,13 +2195,13 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
         size_t count = 0;
         if (!object_size(item, count) || count != (id_in_object ? 7u : 6u))
             throw std::runtime_error("unsupported AddedToken metadata");
-        const std::optional<std::string> content = json_string(item, "content");
-        const std::optional<bool> single_word = json_boolean(item, "single_word");
-        const std::optional<bool> lstrip = json_boolean(item, "lstrip");
-        const std::optional<bool> rstrip = json_boolean(item, "rstrip");
-        const std::optional<bool> normalized = json_boolean(item, "normalized");
-        const std::optional<bool> is_special = json_boolean(item, "special");
-        if (id_in_object && json_integer(item, "id") != std::optional<int64_t>(id))
+        const Optional<std::string> content = json_string(item, "content");
+        const Optional<bool> single_word = json_boolean(item, "single_word");
+        const Optional<bool> lstrip = json_boolean(item, "lstrip");
+        const Optional<bool> rstrip = json_boolean(item, "rstrip");
+        const Optional<bool> normalized = json_boolean(item, "normalized");
+        const Optional<bool> is_special = json_boolean(item, "special");
+        if (id_in_object && json_integer(item, "id") != Optional<int64_t>(id))
             throw std::runtime_error("AddedToken ID mismatch");
         if (!content || content->empty() || !single_word || *single_word || !lstrip || *lstrip || !rstrip || *rstrip || !normalized || !is_special)
             throw std::runtime_error("unsupported AddedToken matching metadata");
@@ -2224,7 +2226,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
             new_added_tokens.push_back({*content, id});
     };
 
-    const std::string_view added_json = member(tokenizer, "added_tokens");
+    const StringView added_json = member(tokenizer, "added_tokens");
     position = skip_space(added_json, 0);
     if (position >= added_json.size() || added_json[position++] != '[')
         return false;
@@ -2241,10 +2243,10 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
                 return false;
             break;
         }
-        std::string_view item;
+        StringView item;
         if (!take_value(added_json, position, item) || item.empty() || item.front() != '{')
             return false;
-        const std::optional<int64_t> id_value = json_integer(item, "id");
+        const Optional<int64_t> id_value = json_integer(item, "id");
         if (!id_value || *id_value < 0 || static_cast<uint64_t>(*id_value) > max_id)
             return false;
         read_added(static_cast<uint32_t>(*id_value), item, true);
@@ -2295,7 +2297,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     size_t config_added_count = 0;
     if (new_family != Family::DeepSeekV4 && new_family != Family::NemotronH)
     {
-        const std::string_view config_added = member(config, "added_tokens_decoder");
+        const StringView config_added = member(config, "added_tokens_decoder");
         size_t expected_config_added_count = 21;
         if (new_family == Family::Qwen3)
             expected_config_added_count = 26;
@@ -2326,10 +2328,9 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
             if (position >= config_added.size() || config_added[position++] != ':')
                 return false;
             uint32_t id = 0;
-            const auto parsed = std::from_chars(key.data(), key.data() + key.size(), id);
-            if (parsed.ec != std::errc() || parsed.ptr != key.data() + key.size() || id > max_id)
+            if (!parse_u32(key.data(), key.data() + key.size(), &id) || id > max_id)
                 return false;
-            std::string_view item;
+            StringView item;
             if (!take_value(config_added, position, item) || item.empty() || item.front() != '{')
                 return false;
             const bool has_id = find_manifest_member(item, "id").has_value();
@@ -2452,17 +2453,17 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
 
     if (new_family == Family::Qwen36 || new_family == Family::Qwen38)
     {
-        const std::string_view extra = member(config, "extra_special_tokens");
+        const StringView extra = member(config, "extra_special_tokens");
         for (const auto& expected : extra_expected)
         {
-            const std::optional<std::string> content = json_string(extra, expected.first);
+            const Optional<std::string> content = json_string(extra, expected.first);
             if (!content)
                 return false;
             const auto found = added_by_content.find(*content);
             if (*content != expected.second || found == added_by_content.end() || (new_index[found->second].flags & Special) == 0)
                 return false;
         }
-        for (const std::string_view content : additional_special_tokens)
+        for (const StringView content : additional_special_tokens)
         {
             const auto found = added_by_content.find(std::string(content));
             if (found == added_by_content.end() || (new_index[found->second].flags & Special) == 0)
@@ -2471,7 +2472,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     }
     if (new_family == Family::GptOss)
     {
-        static const std::array<std::string_view, 21> expected_contents = {
+        static const std::array<StringView, 21> expected_contents = {
             "<|startoftext|>", "<|endoftext|>", "<|reserved_200000|>", "<|reserved_200001|>", "<|return|>",
             "<|constrain|>", "<|reserved_200004|>", "<|channel|>", "<|start|>", "<|end|>", "<|message|>",
             "<|reserved_200009|>", "<|reserved_200010|>", "<|reserved_200011|>", "<|call|>",
@@ -2487,7 +2488,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     }
     else if (new_family == Family::DeepSeekV4)
     {
-        static const std::array<std::pair<uint32_t, std::string_view>, 10> expected_deepseek_tokens = {{{0, "<｜begin▁of▁sentence｜>"}, {1, "<｜end▁of▁sentence｜>"}, {2, "<｜▁pad▁｜>"}, {128803, "<｜User｜>"}, {128804, "<｜Assistant｜>"}, {128821, "<think>"}, {128822, "</think>"}, {128825, "｜DSML｜"}, {128828, "<｜latest_reminder｜>"}, {129279, "<｜image｜>"}}};
+        static const std::array<std::pair<uint32_t, StringView>, 10> expected_deepseek_tokens = {{{0, "<｜begin▁of▁sentence｜>"}, {1, "<｜end▁of▁sentence｜>"}, {2, "<｜▁pad▁｜>"}, {128803, "<｜User｜>"}, {128804, "<｜Assistant｜>"}, {128821, "<think>"}, {128822, "</think>"}, {128825, "｜DSML｜"}, {128828, "<｜latest_reminder｜>"}, {129279, "<｜image｜>"}}};
         for (const auto& expected : expected_deepseek_tokens)
         {
             const auto found = added_by_id.find(expected.first);
@@ -2500,7 +2501,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     }
     else if (new_family == Family::Ling)
     {
-        static const std::array<std::pair<uint32_t, std::string_view>, 5> expected_ling_tokens = {{{156891, "<|startoftext|>"}, {156892, "<|endoftext|>"}, {156893, "[CLS]"}, {156894, "[gMASK]"}, {156895, "<|role_end|>"}}};
+        static const std::array<std::pair<uint32_t, StringView>, 5> expected_ling_tokens = {{{156891, "<|startoftext|>"}, {156892, "<|endoftext|>"}, {156893, "[CLS]"}, {156894, "[gMASK]"}, {156895, "<|role_end|>"}}};
         for (const auto& expected : expected_ling_tokens)
         {
             const auto found = added_by_id.find(expected.first);
@@ -2511,7 +2512,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     }
     else if (new_family == Family::NemotronH)
     {
-        for (const std::string_view req : {"<|im_start|>", "<|im_end|>", "<s>"})
+        for (const StringView req : {"<|im_start|>", "<|im_end|>", "<s>"})
         {
             if (added_by_content.find(std::string(req)) == added_by_content.end())
                 return false;
@@ -2519,7 +2520,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     }
     else
     {
-        static const std::array<std::string_view, 33> expected_qwen_tokens = {
+        static const std::array<StringView, 33> expected_qwen_tokens = {
             "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|object_ref_start|>", "<|object_ref_end|>",
             "<|box_start|>", "<|box_end|>", "<|quad_start|>", "<|quad_end|>", "<|vision_start|>", "<|vision_end|>",
             "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>", "<tool_call>", "</tool_call>", "<|fim_prefix|>",
@@ -2544,7 +2545,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
     std::vector<int32_t> new_stops;
     if (new_family == Family::GptOss)
     {
-        for (const std::string_view spelling : {"<|return|>", "<|call|>"})
+        for (const StringView spelling : {"<|return|>", "<|call|>"})
         {
             const auto found = added_by_content.find(std::string(spelling));
             if (found == added_by_content.end() || (new_index[found->second].flags & Special) == 0)
@@ -2584,11 +2585,10 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
             return false;
         new_stops.push_back(static_cast<int32_t>(eos_id));
 
-        const std::filesystem::path ext_path = std::filesystem::path(model_directory) / "unitron_extension_manifest.json";
-        std::error_code ext_error;
-        if (std::filesystem::exists(ext_path, ext_error) && !ext_error)
+        const FilePath ext_path = FilePath(model_directory) / "unitron_extension_manifest.json";
+        if (fs_exists(ext_path))
         {
-            std::ifstream ext_input(ext_path, std::ios::binary);
+            std::ifstream ext_input = fs_open_ifstream(ext_path, std::ios::binary);
             if (!ext_input)
                 return false;
             const std::string ext_text((std::istreambuf_iterator<char>(ext_input)), std::istreambuf_iterator<char>());
@@ -2596,10 +2596,10 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
                 return false;
             // Pass a view so the result cannot outlive an owning overload's
             // temporary string.
-            const std::optional<std::string_view> ranges = find_manifest_member(std::string_view(ext_text),
-                                                                                "unitron_token_ranges");
-            const std::string_view range_root = ranges ? *ranges : std::string_view(ext_text);
-            const std::optional<std::string_view> framing = find_manifest_member(range_root, "framing");
+            const Optional<StringView> ranges = find_manifest_member(StringView(ext_text),
+                                                                     "unitron_token_ranges");
+            const StringView range_root = ranges ? *ranges : StringView(ext_text);
+            const Optional<StringView> framing = find_manifest_member(range_root, "framing");
             if (framing)
             {
                 size_t fpos = skip_space(*framing, 0);
@@ -2623,8 +2623,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
                     while (fpos < framing->size() && (*framing)[fpos] >= '0' && (*framing)[fpos] <= '9')
                         ++fpos;
                     uint32_t id = 0;
-                    const auto parsed = std::from_chars(framing->data() + nstart, framing->data() + fpos, id);
-                    if (parsed.ec != std::errc() || parsed.ptr != framing->data() + fpos || id >= total_vocab_size)
+                    if (!parse_u32(framing->data() + nstart, framing->data() + fpos, &id) || id >= total_vocab_size)
                         return false;
                     store(id, tok, true, true);
                     new_added_tokens.push_back({tok, id});
@@ -2633,14 +2632,14 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
                         ++fpos;
                 }
             }
-            const std::optional<std::string_view> vision = find_manifest_member(range_root, "vision");
+            const Optional<StringView> vision = find_manifest_member(range_root, "vision");
             if (vision)
             {
-                std::optional<std::string> prefix = json_string(*vision, "prefix");
-                std::optional<std::string> suffix = json_string(*vision, "suffix");
+                Optional<std::string> prefix = json_string(*vision, "prefix");
+                Optional<std::string> suffix = json_string(*vision, "suffix");
                 if (!prefix || !suffix)
                 {
-                    const std::optional<std::string> token_format = json_string(*vision, "token_format");
+                    const Optional<std::string> token_format = json_string(*vision, "token_format");
                     if (token_format)
                     {
                         const size_t placeholder = token_format->find("{i}");
@@ -2663,10 +2662,6 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
                 new_vision_count = static_cast<uint32_t>(*count);
             }
         }
-        else if (ext_error)
-        {
-            return false;
-        }
     }
     else
     {
@@ -2675,16 +2670,13 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
             return false;
         new_stops.push_back(static_cast<int32_t>(eos->second));
     }
-    const std::filesystem::path generation_path = std::filesystem::path(model_directory) / "generation_config.json";
-    std::error_code generation_error;
-    const bool has_generation_config = std::filesystem::exists(generation_path, generation_error);
-    if (generation_error)
-        return false;
+    const FilePath generation_path = FilePath(model_directory) / "generation_config.json";
+    const bool has_generation_config = fs_exists(generation_path);
     if (qwen_bytelevel)
     {
         if (has_generation_config)
         {
-            std::ifstream generation_input(generation_path, std::ios::binary);
+            std::ifstream generation_input = fs_open_ifstream(generation_path, std::ios::binary);
             if (!generation_input)
                 return false;
             const std::string generation_config((std::istreambuf_iterator<char>(generation_input)),
@@ -2695,7 +2687,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
             if (!object_size(generation_config, generation_member_count))
                 return false;
             (void)generation_member_count;
-            const std::optional<std::string_view> eos_config = find_manifest_member(std::string_view(generation_config), "eos_token_id");
+            const Optional<StringView> eos_config = find_manifest_member(StringView(generation_config), "eos_token_id");
             if (!eos_config)
                 return false;
             std::vector<uint32_t> ids;
@@ -2712,9 +2704,7 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
                     while (position < eos_config->size() && (*eos_config)[position] != ',' && (*eos_config)[position] != ']' && !is_space((*eos_config)[position]))
                         ++position;
                     uint32_t token_id = 0;
-                    const auto parsed = std::from_chars(eos_config->data() + begin,
-                                                        eos_config->data() + position, token_id);
-                    if (parsed.ec != std::errc() || parsed.ptr != eos_config->data() + position)
+                    if (!parse_u32(eos_config->data() + begin, eos_config->data() + position, &token_id))
                         return false;
                     ids.push_back(token_id);
                     position = skip_space(*eos_config, position);
@@ -2740,9 +2730,8 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
                 while (position < eos_config->size() && !is_space((*eos_config)[position]))
                     ++position;
                 uint32_t token_id = 0;
-                const auto parsed = std::from_chars(eos_config->data() + begin,
-                                                    eos_config->data() + position, token_id);
-                if (parsed.ec != std::errc() || parsed.ptr != eos_config->data() + position || skip_space(*eos_config, position) != eos_config->size())
+                if (!parse_u32(eos_config->data() + begin, eos_config->data() + position, &token_id)
+                    || skip_space(*eos_config, position) != eos_config->size())
                     return false;
                 ids.push_back(token_id);
             }
@@ -2795,45 +2784,47 @@ bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary
     if (vocabulary_size != 0 && vocabulary_size != total_vocab_size)
         return false;
 
-    const std::filesystem::path dir(model_directory);
-    std::ifstream model_input(dir / "config.json", std::ios::binary);
+    const FilePath dir(model_directory);
+    std::ifstream model_input = fs_open_ifstream(dir / "config.json", std::ios::binary);
     if (!model_input)
         return false;
     const std::string model_config((std::istreambuf_iterator<char>(model_input)), std::istreambuf_iterator<char>());
     if (model_input.bad())
         return false;
-    if (json_string(model_config, "model_type") != std::optional<std::string>("qwen4_moe"))
+    if (json_string(model_config, "model_type") != Optional<std::string>("qwen4_moe"))
         return false;
     // Keep the view overload: passing std::string would select the owning
-    // overload and leave the optional<std::string_view> dangling.
-    const std::optional<std::string_view> text_config = find_manifest_member(std::string_view(model_config), "text_config");
+    // overload and leave the optional<StringView> dangling.
+    const Optional<StringView> text_config = find_manifest_member(StringView(model_config), "text_config");
     if (!text_config
-        || json_string(*text_config, "model_type") != std::optional<std::string>("qwen4_moe_text")
-        || json_integer(*text_config, "vocab_size") != std::optional<int64_t>(static_cast<int64_t>(total_vocab_size)))
+        || json_string(*text_config, "model_type") != Optional<std::string>("qwen4_moe_text")
+        || json_integer(*text_config, "vocab_size") != Optional<int64_t>(static_cast<int64_t>(total_vocab_size)))
         return false;
 
-    std::ifstream config_input(dir / "tokenizer_config.json", std::ios::binary);
+    std::ifstream config_input = fs_open_ifstream(dir / "tokenizer_config.json", std::ios::binary);
     if (!config_input)
         return false;
     const std::string config_text((std::istreambuf_iterator<char>(config_input)), std::istreambuf_iterator<char>());
     if (config_input.bad())
         return false;
-    const std::string_view config(config_text);
+    const StringView config(config_text);
     if (find_manifest_member(config, "tokenizer_class"))
     {
-        const std::optional<std::string> tok_class = json_string(config, "tokenizer_class");
-        if (tok_class != std::optional<std::string>("Qwen4Tokenizer")
-            && tok_class != std::optional<std::string>("Qwen2Tokenizer"))
+        const Optional<std::string> tok_class = json_string(config, "tokenizer_class");
+        if (tok_class != Optional<std::string>("Qwen4Tokenizer")
+            && tok_class != Optional<std::string>("Qwen2Tokenizer"))
             return false;
     }
 
-    const std::filesystem::path tiktoken_path = dir / "tiktoken.model";
-    const uint64_t tiktoken_size = std::filesystem::file_size(tiktoken_path);
+    const FilePath tiktoken_path = dir / "tiktoken.model";
+    uint64_t tiktoken_size = 0;
+    if (!fs_file_size(tiktoken_path, &tiktoken_size))
+        return false;
     auto mapping_result = MappedFileRange::open(tiktoken_path, 0, tiktoken_size);
     if (!mapping_result)
         return false;
     const std::shared_ptr<MappedFileRange> mapping = std::move(mapping_result).value();
-    const std::string_view tiktoken_data(reinterpret_cast<const char*>(mapping->data()), mapping->size());
+    const StringView tiktoken_data(reinterpret_cast<const char*>(mapping->data()), mapping->size());
 
     std::vector<Entry> new_index(total_vocab_size);
     std::vector<uint8_t> new_bytes;
@@ -2849,22 +2840,21 @@ bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary
     while (line_pos < tiktoken_data.size())
     {
         size_t line_end = tiktoken_data.find('\n', line_pos);
-        if (line_end == std::string_view::npos)
+        if (line_end == StringView::npos)
             line_end = tiktoken_data.size();
-        std::string_view line = tiktoken_data.substr(line_pos, line_end - line_pos);
+        StringView line = tiktoken_data.substr(line_pos, line_end - line_pos);
         line_pos = line_end < tiktoken_data.size() ? line_end + 1 : tiktoken_data.size();
         if (!line.empty() && line.back() == '\r')
             line.remove_suffix(1);
         if (line.empty())
             continue;
         const size_t sep = line.find(' ');
-        if (sep == std::string_view::npos || sep == 0 || sep + 1 >= line.size())
+        if (sep == StringView::npos || sep == 0 || sep + 1 >= line.size())
             return false;
-        const std::string_view b64 = line.substr(0, sep);
-        const std::string_view rank_text = line.substr(sep + 1);
+        const StringView b64 = line.substr(0, sep);
+        const StringView rank_text = line.substr(sep + 1);
         uint32_t rank = 0;
-        const auto parsed = std::from_chars(rank_text.data(), rank_text.data() + rank_text.size(), rank);
-        if (parsed.ec != std::errc() || parsed.ptr != rank_text.data() + rank_text.size()
+        if (!parse_u32(rank_text.data(), rank_text.data() + rank_text.size(), &rank)
             || rank != expected_rank || rank >= base_vocab_size)
             return false;
         if (!decode_base64(b64, piece))
@@ -2892,7 +2882,7 @@ bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary
             return false;
     }
 
-    const std::optional<std::string_view> added_decoder = find_manifest_member(config, "added_tokens_decoder");
+    const Optional<StringView> added_decoder = find_manifest_member(config, "added_tokens_decoder");
     if (!added_decoder)
         return false;
     std::vector<Qwen4AddedToken> new_added_tokens;
@@ -2919,15 +2909,14 @@ bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary
         if (pos >= added_decoder->size() || (*added_decoder)[pos++] != ':')
             return false;
         uint32_t id = 0;
-        const auto parsed = std::from_chars(key.data(), key.data() + key.size(), id);
-        if (parsed.ec != std::errc() || parsed.ptr != key.data() + key.size()
+        if (!parse_u32(key.data(), key.data() + key.size(), &id)
             || id < base_vocab_size || id >= total_vocab_size || id > max_id)
             return false;
-        std::string_view item;
+        StringView item;
         if (!take_value(*added_decoder, pos, item) || item.empty() || item.front() != '{')
             return false;
-        const std::optional<std::string> content = json_string(item, "content");
-        const std::optional<bool> is_special = json_boolean(item, "special");
+        const Optional<std::string> content = json_string(item, "content");
+        const Optional<bool> is_special = json_boolean(item, "special");
         if (!content || content->empty() || !is_special)
             return false;
         if ((new_index[id].flags & Present) != 0 || !added_by_content.emplace(*content, id).second)
@@ -2959,7 +2948,7 @@ bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary
 
     if (new_added_tokens.size() != 33)
         return false;
-    for (const std::string_view required_special : {"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"})
+    for (const StringView required_special : {"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"})
     {
         if (added_by_content.find(std::string(required_special)) == added_by_content.end())
             return false;
@@ -2975,24 +2964,21 @@ bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary
     std::vector<int32_t> new_stops;
     const auto im_end_it = added_by_content.find("<|im_end|>");
     new_stops.push_back(static_cast<int32_t>(im_end_it->second));
-    const std::filesystem::path generation_path = dir / "generation_config.json";
-    std::error_code generation_error;
-    const bool has_generation_config = std::filesystem::exists(generation_path, generation_error);
-    if (generation_error)
-        return false;
+    const FilePath generation_path = dir / "generation_config.json";
+    const bool has_generation_config = fs_exists(generation_path);
     if (has_generation_config)
     {
-        std::ifstream generation_input(generation_path, std::ios::binary);
+        std::ifstream generation_input = fs_open_ifstream(generation_path, std::ios::binary);
         if (!generation_input)
             return false;
         const std::string generation_text((std::istreambuf_iterator<char>(generation_input)), std::istreambuf_iterator<char>());
         if (generation_input.bad())
             return false;
-        const std::optional<std::string_view> eos = find_manifest_member(std::string_view(generation_text), "eos_token_id");
+        const Optional<StringView> eos = find_manifest_member(StringView(generation_text), "eos_token_id");
         if (eos)
         {
             std::vector<uint32_t> ids;
-            const std::optional<int64_t> scalar = json_integer(generation_text, "eos_token_id");
+            const Optional<int64_t> scalar = json_integer(generation_text, "eos_token_id");
             if (scalar)
             {
                 if (*scalar < 0 || static_cast<uint64_t>(*scalar) >= total_vocab_size)
@@ -3010,8 +2996,7 @@ bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary
                     if (begin == p)
                         return false;
                     uint64_t value = 0;
-                    const auto parsed_id = std::from_chars(eos->data() + begin, eos->data() + p, value);
-                    if (parsed_id.ec != std::errc() || parsed_id.ptr != eos->data() + p || value >= total_vocab_size)
+                    if (!parse_u64(eos->data() + begin, eos->data() + p, &value) || value >= total_vocab_size)
                         return false;
                     ids.push_back(static_cast<uint32_t>(value));
                     p = skip_space(*eos, p);
@@ -3067,19 +3052,19 @@ bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary
     return true;
 }
 
-bool Tokenizer::load_phi(std::string_view tokenizer, std::string_view config, std::string_view model_config,
+bool Tokenizer::load_phi(StringView tokenizer, StringView config, StringView model_config,
                          size_t vocabulary_size)
 {
     return load_sentencepiece(tokenizer, config, model_config, vocabulary_size, Family::Phi);
 }
 
-bool Tokenizer::load_gemma4(std::string_view tokenizer, std::string_view config, std::string_view model_config,
+bool Tokenizer::load_gemma4(StringView tokenizer, StringView config, StringView model_config,
                             size_t vocabulary_size)
 {
     return load_sentencepiece(tokenizer, config, model_config, vocabulary_size, Family::Gemma4);
 }
 
-bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view config, std::string_view model_config,
+bool Tokenizer::load_sentencepiece(StringView tokenizer, StringView config, StringView model_config,
                                    size_t vocabulary_size, Family target_family)
 {
     try
@@ -3088,7 +3073,7 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
             return false;
         const bool gemma4 = target_family == Family::Gemma4;
         std::string text_config_storage;
-        std::string_view config_scope = model_config;
+        StringView config_scope = model_config;
         if (gemma4)
         {
             const auto text_config = find_manifest_member(model_config, "text_config");
@@ -3110,14 +3095,14 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
         }
         else
         {
-            if (json_string(model_config, "model_type") != std::optional<std::string>("phimoe"))
+            if (json_string(model_config, "model_type") != Optional<std::string>("phimoe"))
                 return false;
-            if (json_string(config, "tokenizer_class") != std::optional<std::string>("LlamaTokenizer")
-                || json_integer(config, "model_max_length") != std::optional<int64_t>(4096)
-                || json_boolean(config, "add_bos_token") != std::optional<bool>(false)
-                || json_boolean(config, "add_eos_token") != std::optional<bool>(false)
-                || json_string(config, "bos_token") != std::optional<std::string>("<s>")
-                || json_string(config, "eos_token") != std::optional<std::string>("<|endoftext|>"))
+            if (json_string(config, "tokenizer_class") != Optional<std::string>("LlamaTokenizer")
+                || json_integer(config, "model_max_length") != Optional<int64_t>(4096)
+                || json_boolean(config, "add_bos_token") != Optional<bool>(false)
+                || json_boolean(config, "add_eos_token") != Optional<bool>(false)
+                || json_string(config, "bos_token") != Optional<std::string>("<s>")
+                || json_string(config, "eos_token") != Optional<std::string>("<|endoftext|>"))
                 return false;
         }
         uint32_t total_vocabulary = 0;
@@ -3136,30 +3121,30 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
         if (total_vocabulary == 0 || (vocabulary_size != 0 && vocabulary_size != total_vocabulary))
             return false;
 
-        auto raw_member = [](std::string_view json, std::string_view key) -> std::string_view {
+        auto raw_member = [](StringView json, StringView key) -> StringView {
             const auto value = find_manifest_member(json, key);
             if (!value)
                 throw std::runtime_error("missing Phi tokenizer member: " + std::string(key));
             return *value;
         };
-        auto require_array = [&](std::string_view json, std::string_view key) {
+        auto require_array = [&](StringView json, StringView key) {
             const auto value = find_manifest_member(json, key);
             if (!value)
                 throw std::runtime_error("missing Phi tokenizer array: " + std::string(key));
-            const std::string_view array = *value;
+            const StringView array = *value;
             if (array.empty() || array.front() != '[')
                 throw std::runtime_error("invalid Phi tokenizer array: " + std::string(key));
             return array;
         };
 
-        const std::string_view model = raw_member(tokenizer, "model");
-        if (json_string(model, "type") != std::optional<std::string>("BPE"))
+        const StringView model = raw_member(tokenizer, "model");
+        if (json_string(model, "type") != Optional<std::string>("BPE"))
             return false;
-        if (json_boolean(model, "byte_fallback") != std::optional<bool>(true))
+        if (json_boolean(model, "byte_fallback") != Optional<bool>(true))
             return false;
-        if (json_boolean(model, "fuse_unk") != std::optional<bool>(true))
+        if (json_boolean(model, "fuse_unk") != Optional<bool>(true))
             return false;
-        if (json_string(model, "unk_token") != std::optional<std::string>("<unk>"))
+        if (json_string(model, "unk_token") != Optional<std::string>("<unk>"))
             return false;
         const auto continuing_prefix = find_manifest_member(model, "continuing_subword_prefix");
         const auto word_suffix = find_manifest_member(model, "end_of_word_suffix");
@@ -3181,7 +3166,7 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
         std::array<int32_t, 256> phi_byte_ids{};
         phi_byte_ids.fill(-1);
 
-        auto set_entry = [&](uint32_t id, std::string_view token, bool special) {
+        auto set_entry = [&](uint32_t id, StringView token, bool special) {
             if (id >= total_vocabulary)
                 return false;
             Entry& entry = index[id];
@@ -3192,7 +3177,7 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
             entry.flags = static_cast<uint8_t>(Present | (special ? Special : 0));
             return true;
         };
-        auto byte_of = [](std::string_view token) -> int {
+        auto byte_of = [](StringView token) -> int {
             if (token.size() != 6 || token[0] != '<' || token[1] != '0' || token[2] != 'x' || token[5] != '>')
                 return -1;
             auto hex = [](char value) -> int {
@@ -3209,7 +3194,7 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
             return high < 0 || low < 0 ? -1 : high * 16 + low;
         };
 
-        const std::string_view vocab_json = raw_member(model, "vocab");
+        const StringView vocab_json = raw_member(model, "vocab");
         size_t position = skip_space(vocab_json, 0);
         if (position >= vocab_json.size() || vocab_json[position++] != '{')
             return false;
@@ -3234,8 +3219,7 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
             while (position < vocab_json.size() && vocab_json[position] != ',' && vocab_json[position] != '}' && !is_space(vocab_json[position]))
                 ++position;
             uint32_t id = 0;
-            const auto parsed = std::from_chars(vocab_json.data() + begin, vocab_json.data() + position, id);
-            if (parsed.ec != std::errc() || parsed.ptr != vocab_json.data() + position || id >= total_vocabulary)
+            if (!parse_u32(vocab_json.data() + begin, vocab_json.data() + position, &id) || id >= total_vocabulary)
                 return false;
             if (!vocab.emplace(piece, id).second)
                 return false;
@@ -3275,7 +3259,7 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
         if (vocab.empty())
             return false;
 
-        const std::string_view merges_json = raw_member(model, "merges");
+        const StringView merges_json = raw_member(model, "merges");
         position = skip_space(merges_json, 0);
         if (position >= merges_json.size() || merges_json[position++] != '[')
             return false;
@@ -3351,7 +3335,7 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
             return true;
         };
 
-        const std::string_view added_array = require_array(tokenizer, "added_tokens");
+        const StringView added_array = require_array(tokenizer, "added_tokens");
         position = skip_space(added_array, 1);
         if (position < added_array.size() && added_array[position] == ']')
             return false;
@@ -3370,7 +3354,7 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
                 ++position;
                 break;
             }
-            std::string_view item;
+            StringView item;
             if (!take_value(added_array, position, item))
                 return false;
             const auto id = json_integer(item, "id");
@@ -3449,7 +3433,7 @@ bool Tokenizer::load_sentencepiece(std::string_view tokenizer, std::string_view 
     }
 }
 
-void Tokenizer::bpe(std::string_view raw,
+void Tokenizer::bpe(StringView raw,
                     std::vector<int32_t>& ids,
                     EncodeScratch& scratch) const
 {
@@ -3592,7 +3576,7 @@ void Tokenizer::bpe(std::string_view raw,
         ids.push_back(nodes[i].id);
 }
 
-std::vector<int32_t> Tokenizer::encode(std::string_view text) const
+std::vector<int32_t> Tokenizer::encode(StringView text) const
 {
     EncodeScratch scratch;
     std::vector<int32_t> ids;
@@ -3600,7 +3584,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text) const
     return ids;
 }
 
-void Tokenizer::encode_impl(std::string_view text,
+void Tokenizer::encode_impl(StringView text,
                             bool use_added,
                             EncodeScratch& scratch,
                             std::vector<int32_t>& ids) const
@@ -3621,18 +3605,18 @@ void Tokenizer::encode_impl(std::string_view text,
     const bool gpt = family == Family::GptOss;
     const bool nemotron = family == Family::NemotronH;
     const bool deepseek = family == Family::DeepSeekV4;
-    std::string_view input;
+    StringView input;
     auto encode_range = [&](size_t start, size_t end) {
         if (end <= start)
             return;
-        const std::string_view raw = input.substr(scratch.offsets[start], scratch.offsets[end] - scratch.offsets[start]);
+        const StringView raw = input.substr(scratch.offsets[start], scratch.offsets[end] - scratch.offsets[start]);
         if (raw.size() > cache_chunk_bytes)
         {
             bpe(raw, ids, scratch);
             return;
         }
         std::string& chunk = scratch.chunk;
-        chunk.assign(raw);
+        chunk.assign(raw.data(), raw.size());
         const auto found = cache.find(chunk);
         if (found != cache.end())
         {
@@ -3653,7 +3637,7 @@ void Tokenizer::encode_impl(std::string_view text,
         }
     };
 
-    auto encode_segment = [&](std::string_view segment) {
+    auto encode_segment = [&](StringView segment) {
         if (segment.empty())
             return;
         if (family == Family::Phi || family == Family::Gemma4)
@@ -3844,7 +3828,7 @@ void Tokenizer::encode_impl(std::string_view text,
         };
 
         const std::pair<size_t, size_t> root{0, points.size()};
-        std::span<const std::pair<size_t, size_t>> ranges(&root, 1);
+        Span<const std::pair<size_t, size_t>> ranges(&root, 1);
         const size_t stages = deepseek ? 3 : 1;
         for (size_t stage = 0; stage < stages; ++stage)
         {
@@ -3902,7 +3886,7 @@ void Tokenizer::encode_impl(std::string_view text,
     size_t cursor = 0;
     while (cursor < text.size())
     {
-        size_t match_start = std::string_view::npos;
+        size_t match_start = StringView::npos;
         size_t match_end = cursor;
         uint32_t match_id = 0;
         for (size_t start = cursor; start < text.size(); ++start)
@@ -3945,7 +3929,7 @@ void Tokenizer::encode_impl(std::string_view text,
                 const auto& edges = added_token_trie[node_index].edges;
                 const uint8_t byte = static_cast<uint8_t>(static_cast<unsigned char>(text[position]));
                 const auto edge = std::lower_bound(edges.begin(), edges.end(), byte,
-                                                   [](const auto& item, uint8_t value) { return item.first < value; });
+                                                   [](const std::pair<uint8_t, uint32_t>& item, uint8_t value) { return item.first < value; });
                 if (edge == edges.end() || edge->first != byte)
                     break;
                 node_index = edge->second;
@@ -3953,7 +3937,7 @@ void Tokenizer::encode_impl(std::string_view text,
                 if (node.terminal)
                 {
                     const size_t cand_end = position + 1;
-                    if (match_start == std::string_view::npos || start < match_start || cand_end > match_end)
+                    if (match_start == StringView::npos || start < match_start || cand_end > match_end)
                     {
                         match_start = start;
                         match_end = cand_end;
@@ -3961,10 +3945,10 @@ void Tokenizer::encode_impl(std::string_view text,
                     }
                 }
             }
-            if (match_start != std::string_view::npos)
+            if (match_start != StringView::npos)
                 break;
         }
-        if (match_start == std::string_view::npos)
+        if (match_start == StringView::npos)
         {
             encode_segment(text.substr(cursor));
             break;
@@ -3987,9 +3971,9 @@ void Tokenizer::encode_impl(std::string_view text,
     }
 }
 
-std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
+std::vector<int32_t> Tokenizer::encode_chat(StringView messages_json,
                                             bool enable_thinking,
-                                            std::string_view reasoning_effort,
+                                            StringView reasoning_effort,
                                             bool preserve_thinking) const
 {
     if (index.empty())
@@ -4117,7 +4101,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         if (messages.empty())
             throw std::invalid_argument("Gemma4 chat requires at least one message");
         std::string prompt = "<bos>";
-        const auto append_turn = [&](std::string_view role, std::string_view content) {
+        const auto append_turn = [&](StringView role, StringView content) {
             prompt += "<|turn>";
             prompt += role;
             prompt += '\n';
@@ -4179,10 +4163,10 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         if (messages.empty())
             throw std::invalid_argument("GPT-OSS chat requires at least one message");
         std::vector<int32_t> prompt;
-        const auto append_raw = [&](std::string_view text) {
+        const auto append_raw = [&](StringView text) {
             encode_impl(text, false, scratch, prompt);
         };
-        const auto append_message = [&](std::string_view role, std::string_view content, std::string_view channel = {}) {
+        const auto append_message = [&](StringView role, StringView content, StringView channel = {}) {
             prompt.push_back(200006);
             append_raw(role);
             if (!channel.empty())
@@ -4484,7 +4468,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         return ids;
     }
 
-    auto trim = [](std::string_view text) {
+    auto trim = [](StringView text) {
         size_t begin = text.size();
         size_t end = 0;
         for (size_t offset = 0; offset < text.size();)
@@ -4497,7 +4481,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
                 end = offset;
             }
         }
-        return end == 0 ? std::string_view() : text.substr(begin, end - begin);
+        return end == 0 ? StringView() : text.substr(begin, end - begin);
     };
 
     if (family == Family::Qwen4)
@@ -4507,7 +4491,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
             && reasoning_effort != "low" && reasoning_effort != "off")
             throw std::invalid_argument("Unexpected reasoning effort " + std::string(reasoning_effort)
                                         + ". Supported efforts are xhigh, high, low and off.");
-        std::string_view effort;
+        StringView effort;
         if (reasoning_effort.empty())
             effort = enable_thinking ? "high" : "off";
         else
@@ -4520,7 +4504,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
             effort = reasoning_effort;
         }
 
-        auto find_added = [&](std::string_view token) -> int32_t {
+        auto find_added = [&](StringView token) -> int32_t {
             if (added_token_trie.empty() || token.empty())
                 throw std::runtime_error("missing Qwen4 control token");
             uint32_t node_index = 0;
@@ -4529,7 +4513,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
                 const uint8_t byte = static_cast<uint8_t>(static_cast<unsigned char>(ch));
                 const auto& edges = added_token_trie[node_index].edges;
                 const auto edge = std::lower_bound(edges.begin(), edges.end(), byte,
-                                                   [](const auto& item, uint8_t value) { return item.first < value; });
+                                                   [](const std::pair<uint8_t, uint32_t>& item, uint8_t value) { return item.first < value; });
                 if (edge == edges.end() || edge->first != byte)
                     throw std::runtime_error("missing Qwen4 control token: " + std::string(token));
                 node_index = edge->second;
@@ -4545,16 +4529,16 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         const int32_t think_end_id = find_added("</think>");
 
         std::vector<int32_t> ids;
-        auto append_text = [&](std::string_view chunk) {
+        auto append_text = [&](StringView chunk) {
             encode_impl(chunk, false, scratch, ids);
         };
-        auto encode_qwen4_data = [&](std::string_view data) {
+        auto encode_qwen4_data = [&](StringView data) {
             if (data.empty())
                 return;
             size_t cursor = 0;
             while (cursor < data.size())
             {
-                size_t match_start = std::string_view::npos;
+                size_t match_start = StringView::npos;
                 size_t match_end = cursor;
                 uint32_t match_id = 0;
                 for (size_t start = cursor; start < data.size(); ++start)
@@ -4565,18 +4549,18 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
                         const auto& edges = added_token_trie[node_index].edges;
                         const uint8_t byte = static_cast<uint8_t>(static_cast<unsigned char>(data[position]));
                         const auto edge = std::lower_bound(edges.begin(), edges.end(), byte,
-                                                           [](const auto& item, uint8_t value) { return item.first < value; });
+                                                           [](const std::pair<uint8_t, uint32_t>& item, uint8_t value) { return item.first < value; });
                         if (edge == edges.end() || edge->first != byte)
                             break;
                         node_index = edge->second;
                         const AddedTokenNode& node = added_token_trie[node_index];
                         if (node.terminal)
                         {
-                            const std::string_view candidate = data.substr(start, position + 1 - start);
+                            const StringView candidate = data.substr(start, position + 1 - start);
                             if (!is_qwen4_media_special(candidate))
                                 continue;
                             const size_t cand_end = position + 1;
-                            if (match_start == std::string_view::npos || start < match_start || cand_end > match_end)
+                            if (match_start == StringView::npos || start < match_start || cand_end > match_end)
                             {
                                 match_start = start;
                                 match_end = cand_end;
@@ -4584,10 +4568,10 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
                             }
                         }
                     }
-                    if (match_start != std::string_view::npos)
+                    if (match_start != StringView::npos)
                         break;
                 }
-                if (match_start == std::string_view::npos)
+                if (match_start == StringView::npos)
                 {
                     append_text(data.substr(cursor));
                     break;
@@ -4617,8 +4601,8 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         for (size_t i = 0; i < messages.size(); ++i)
         {
             const ChatMessage& message = messages[i];
-            const std::string_view role = message.role == "developer" ? std::string_view("system")
-                                                                      : std::string_view(message.role);
+            const StringView role = message.role == "developer" ? StringView("system")
+                                                                : StringView(message.role);
             if (role == "system" || role == "user")
             {
                 ids.push_back(im_start_id);
@@ -4629,8 +4613,8 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
             }
             else if (role == "assistant")
             {
-                std::string_view reasoning;
-                std::string_view body = message.content;
+                StringView reasoning;
+                StringView body = message.content;
                 if (preserve_thinking || static_cast<int32_t>(i) >= last_user)
                 {
                     if (message.reasoning_is_string)
@@ -4640,11 +4624,11 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
                     else
                     {
                         const size_t first_close = body.find("</think>");
-                        if (first_close != std::string_view::npos)
+                        if (first_close != StringView::npos)
                         {
                             reasoning = body.substr(0, first_close);
                             const size_t open = reasoning.rfind("<think>");
-                            if (open != std::string_view::npos)
+                            if (open != StringView::npos)
                                 reasoning.remove_prefix(open + 7);
                             reasoning = trim(reasoning);
                             body = body.substr(first_close + 8);
@@ -4689,16 +4673,16 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
     // whitespace and lets the model generate the opening thinking tag.
     const bool qwen3 = family == Family::Qwen3;
     for (ChatMessage& message : messages)
-        message.text = qwen3 ? std::string_view(message.content) : trim(message.content);
+        message.text = qwen3 ? StringView(message.content) : trim(message.content);
 
-    static constexpr std::string_view reasoning_instruction = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+    static const StringView reasoning_instruction = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
     std::string prompt;
     size_t leading_system_count = 0;
     if (family == Family::Qwen38)
     {
-        const std::string_view instruction = enable_thinking ? reasoning_instruction : std::string_view();
+        const StringView instruction = enable_thinking ? reasoning_instruction : StringView();
         std::string merged_system;
-        std::string_view content;
+        StringView content;
         if (merge_leading_system_messages)
         {
             for (const ChatMessage& message : messages)
@@ -4747,8 +4731,9 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
     {
         if (messages[i].role != "user")
             continue;
-        const std::string_view content = messages[i].text;
-        if (!(content.starts_with("<tool_response>") && content.ends_with("</tool_response>")))
+        const StringView content = messages[i].text;
+        if (!(str_starts_with(content.data(), content.size(), "<tool_response>")
+              && str_ends_with(content.data(), content.size(), "</tool_response>")))
             last_user_index = static_cast<int32_t>(i);
     }
     if (last_user_index < 0 && !merge_leading_system_messages)
@@ -4757,7 +4742,7 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
     for (size_t i = leading_system_count; i < messages.size(); ++i)
     {
         const ChatMessage& message = messages[i];
-        const std::string_view content = message.text;
+        const StringView content = message.text;
         if (!qwen3 && (message.role == "system" || (merge_leading_system_messages && message.role == "developer")))
         {
             if (merge_leading_system_messages || i != 0)
@@ -4771,18 +4756,18 @@ std::vector<int32_t> Tokenizer::encode_chat(std::string_view messages_json,
         }
         else if (message.role == "assistant")
         {
-            std::string_view reasoning = qwen3 ? std::string_view(message.reasoning) : trim(message.reasoning);
-            std::string_view body = content;
+            StringView reasoning = qwen3 ? StringView(message.reasoning) : trim(message.reasoning);
+            StringView body = content;
             if (family == Family::Qwen36 || (qwen3 && !message.reasoning_is_string))
             {
                 const size_t first_close = body.find("</think>");
-                if (first_close != std::string_view::npos)
+                if (first_close != StringView::npos)
                 {
                     reasoning = body.substr(0, first_close);
                     while (!reasoning.empty() && reasoning.back() == '\n')
                         reasoning.remove_suffix(1);
                     const size_t open = reasoning.rfind("<think>");
-                    if (open != std::string_view::npos)
+                    if (open != StringView::npos)
                         reasoning.remove_prefix(open + 7);
                     while (!reasoning.empty() && reasoning.front() == '\n')
                         reasoning.remove_prefix(1);

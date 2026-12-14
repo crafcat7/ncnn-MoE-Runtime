@@ -24,6 +24,7 @@
 #include "kernels/vulkan/attn_prefill.comp.hex.h"
 #include "kernels/vulkan/attn_prefill_cm2.comp.hex.h"
 #include "kernels/vulkan/attn_prefill_cm2_merge.comp.hex.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <command.h>
@@ -1526,7 +1527,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
 #endif
     const bool use_native = fused_native_qkv
                             || std::any_of(native_projections.begin(), native_projections.end(),
-                                           [](const auto& projection) { return projection.qnk || projection.float8; });
+                                           [](const DenseProjection& projection) { return projection.qnk || projection.float8; });
     const bool use_bfloat16 = fused_qkv_gate || output_projection_bfloat16;
     const bool query_key_norm = query_norm_weight != nullptr;
     const bool output_gate = has_flag(config.flags, AttentionOutputGate);
@@ -1611,7 +1612,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
             return {};
         if (plan.path == AttentionDecodePath::Matrix)
         {
-            implementation.decode_matrix = std::make_unique<AttentionDecodeVulkan>();
+            implementation.decode_matrix = std::unique_ptr<AttentionDecodeVulkan>(new AttentionDecodeVulkan());
             if (!implementation.decode_matrix->create(implementation.vulkan_context, implementation.option, plan))
                 return {};
         }
@@ -3105,7 +3106,7 @@ bool Attention_vulkan::materialize_device_cache(LayerCache& cache) const
     return true;
 }
 
-AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const AttentionBatchEntry_vulkan> entries) const
+AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const AttentionBatchEntry_vulkan> entries) const
 {
     const uint64_t optimization_flags = d->config.optimization_flags;
     if (entries.size() < 2

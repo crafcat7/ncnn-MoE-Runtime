@@ -3,12 +3,12 @@
 
 #include "activationbuffer.h"
 #include "ncnn/moe/types.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -16,25 +16,25 @@ namespace moe {
 
 // Qn_K uses 256-value blocks; Q8_K is the activation format for its dot products.
 // This is also the maximum scratch size. Native row strides use qnk_block_size.
-inline constexpr uint32_t qnk_block_elements = 256;
-inline constexpr uint32_t qnk_q8k_x4_block_bytes = 1168;
+static constexpr uint32_t qnk_block_elements = 256;
+static constexpr uint32_t qnk_q8k_x4_block_bytes = 1168;
 
-[[nodiscard]] inline constexpr bool qnk_uses_iq_grid(DType dtype) noexcept
+NCNN_MOE_NODISCARD inline constexpr bool qnk_uses_iq_grid(DType dtype) noexcept
 {
     return dtype == DType::IQ2XXS || dtype == DType::IQ2XS || dtype == DType::IQ2S
            || dtype == DType::IQ3XXS || dtype == DType::IQ3S || dtype == DType::IQ1S
            || dtype == DType::IQ1M;
 }
 
-[[nodiscard]] uint32_t qnk_block_size(DType dtype) noexcept;
-[[nodiscard]] size_t qnk_block_bytes(DType dtype) noexcept;
+NCNN_MOE_NODISCARD uint32_t qnk_block_size(DType dtype) noexcept;
+NCNN_MOE_NODISCARD size_t qnk_block_bytes(DType dtype) noexcept;
 // Native decode slot shared by qnk_projection.comp, the Expert bank shaders and
 // the host-offload shaders. One table keeps the three pipelines on the same
 // weight-type ABI.
-[[nodiscard]] uint32_t qnk_shader_type(DType dtype) noexcept;
-[[nodiscard]] uint64_t qnk_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept;
-[[nodiscard]] uint64_t qnk_packed_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept;
-[[nodiscard]] bool qnk_shape_supported(DType dtype, size_t rows, uint32_t columns) noexcept;
+NCNN_MOE_NODISCARD uint32_t qnk_shader_type(DType dtype) noexcept;
+NCNN_MOE_NODISCARD uint64_t qnk_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept;
+NCNN_MOE_NODISCARD uint64_t qnk_packed_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept;
+NCNN_MOE_NODISCARD bool qnk_shape_supported(DType dtype, size_t rows, uint32_t columns) noexcept;
 
 // Derived CPU layouts for one block-quantized matrix. Built lazily, immutable
 // afterwards, and owned by the operator's sidecar so the lifetime follows the
@@ -67,28 +67,28 @@ struct QnKPack
         block_count = 0;
     }
 
-    [[nodiscard]] bool valid() const noexcept
+    NCNN_MOE_NODISCARD bool valid() const noexcept
     {
         return is_qnk_dtype(dtype) && rows != 0 && columns != 0 && block_count != 0
                && !storage.empty();
     }
 
-    [[nodiscard]] bool valid_repack() const noexcept
+    NCNN_MOE_NODISCARD bool valid_repack() const noexcept
     {
         return is_qnk_dtype(dtype) && rows != 0 && columns != 0 && block_count != 0
                && !repack.empty();
     }
 
-    [[nodiscard]] bool valid_shape(DType expected, size_t expected_rows, uint32_t expected_columns) const noexcept
+    NCNN_MOE_NODISCARD bool valid_shape(DType expected, size_t expected_rows, uint32_t expected_columns) const noexcept
     {
         return dtype == expected && rows == expected_rows && columns == expected_columns
                && block_count != 0;
     }
 };
 
-[[nodiscard]] inline const uint8_t* qnk_packed_block(const QnKPack& weights,
-                                                     size_t row,
-                                                     uint32_t block) noexcept
+NCNN_MOE_NODISCARD inline const uint8_t* qnk_packed_block(const QnKPack& weights,
+                                                          size_t row,
+                                                          uint32_t block) noexcept
 {
     const size_t tile = row / 8;
     const size_t lane = row % 8;
@@ -99,9 +99,9 @@ struct QnKPack
 
 void qnk_dequantize_block(DType dtype, const uint8_t* block, float* output) noexcept;
 
-[[nodiscard]] float qnk_dot_block(DType dtype,
-                                  const uint8_t* block,
-                                  const float* input) noexcept;
+NCNN_MOE_NODISCARD float qnk_dot_block(DType dtype,
+                                       const uint8_t* block,
+                                       const float* input) noexcept;
 
 // Quantize float32 activations to Q8_K blocks.
 void qnk_q8k_quantize(const float* source,
@@ -109,13 +109,13 @@ void qnk_q8k_quantize(const float* source,
                       uint32_t columns) noexcept;
 
 // Native 256-value K-quant and IQ2/IQ3 formats that have an int8 Q8_K dot kernel.
-[[nodiscard]] bool qnk_has_q8k(DType dtype) noexcept;
+NCNN_MOE_NODISCARD bool qnk_has_q8k(DType dtype) noexcept;
 
 // Native 32-value and NVFP4 formats that consume Q8_0 activation blocks.
-[[nodiscard]] bool qnk_q8_0_activation_dtype(DType dtype) noexcept;
+NCNN_MOE_NODISCARD bool qnk_q8_0_activation_dtype(DType dtype) noexcept;
 
 // True when int8 activation kernels are enabled via OptimizationCpuInt8Activation.
-[[nodiscard]] bool qnk_q8_enabled(uint64_t optimization_flags) noexcept;
+NCNN_MOE_NODISCARD bool qnk_q8_enabled(uint64_t optimization_flags) noexcept;
 
 // Q8_0 activation quantization shared by projections that consume the same
 // input buffer (Q/K/V, gate/up). Consumers verify source address and shape;
@@ -153,8 +153,8 @@ void qnk_quantize_input(const ActivationBuffer& input, QnkQ8Input& quantized,
 // kernels are unavailable.
 void qnk_quantize_input_kx4(const ActivationBuffer& input, QnkQ8Input& quantized) noexcept;
 
-[[nodiscard]] inline bool qnk_q8_input_matches(const QnkQ8Input& quantized,
-                                               const ActivationBuffer& input) noexcept
+NCNN_MOE_NODISCARD inline bool qnk_q8_input_matches(const QnkQ8Input& quantized,
+                                                    const ActivationBuffer& input) noexcept
 {
     return quantized.rows != 0 && quantized.rows == input.rows()
            && quantized.columns == input.columns()
@@ -162,8 +162,8 @@ void qnk_quantize_input_kx4(const ActivationBuffer& input, QnkQ8Input& quantized
            && (!quantized.codes.empty() || !quantized.k_blocks.empty());
 }
 
-[[nodiscard]] inline bool qnk_q8k_input_matches(const QnkQ8Input& quantized,
-                                                const ActivationBuffer& input) noexcept
+NCNN_MOE_NODISCARD inline bool qnk_q8k_input_matches(const QnkQ8Input& quantized,
+                                                     const ActivationBuffer& input) noexcept
 {
     return quantized.rows != 0 && quantized.rows == input.rows()
            && quantized.columns == input.columns()
@@ -171,8 +171,8 @@ void qnk_quantize_input_kx4(const ActivationBuffer& input, QnkQ8Input& quantized
            && !quantized.k_blocks.empty();
 }
 
-[[nodiscard]] inline bool qnk_q8k_x4_input_matches(const QnkQ8Input& quantized,
-                                                   const ActivationBuffer& input) noexcept
+NCNN_MOE_NODISCARD inline bool qnk_q8k_x4_input_matches(const QnkQ8Input& quantized,
+                                                        const ActivationBuffer& input) noexcept
 {
     return quantized.rows != 0 && quantized.rows == input.rows()
            && quantized.columns == input.columns()
@@ -186,38 +186,38 @@ void qnk_quantize_input_kx4(const ActivationBuffer& input, QnkQ8Input& quantized
 // backend with the Q8_K kernels). This does not select the path by itself: the
 // dispatcher additionally requires qnk_q8_enabled() so the default flags keep exact FP32.
 // flags keep exact FP32 activations.
-[[nodiscard]] bool qnk_q8_act(const DType* dtypes, size_t count,
-                              bool allow_kquant = false) noexcept;
+NCNN_MOE_NODISCARD bool qnk_q8_act(const DType* dtypes, size_t count,
+                                   bool allow_kquant = false) noexcept;
 
-[[nodiscard]] bool qnk_pack_weights(const uint8_t* raw,
-                                    size_t raw_bytes,
-                                    DType dtype,
-                                    size_t rows,
-                                    uint32_t columns,
-                                    QnKPack& output) noexcept;
+NCNN_MOE_NODISCARD bool qnk_pack_weights(const uint8_t* raw,
+                                         size_t raw_bytes,
+                                         DType dtype,
+                                         size_t rows,
+                                         uint32_t columns,
+                                         QnKPack& output) noexcept;
 
 // True for native formats with x8-repacked prefill GEMM (Q4_K, Q5_K, Q6_K).
-[[nodiscard]] bool qnk_repack_dtype_supported(DType dtype) noexcept;
+NCNN_MOE_NODISCARD bool qnk_repack_dtype_supported(DType dtype) noexcept;
 
 // Byte size of the x8-repacked copy of a native K-quant matrix.
-[[nodiscard]] uint64_t qnk_repack_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept;
+NCNN_MOE_NODISCARD uint64_t qnk_repack_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept;
 
 // Builds the x8 layout consumed by the repacked prefill GEMM.
-[[nodiscard]] bool qnk_repack_weights(const uint8_t* raw,
-                                      size_t raw_bytes,
-                                      DType dtype,
-                                      size_t rows,
-                                      uint32_t columns,
-                                      std::vector<uint8_t>& output) noexcept;
+NCNN_MOE_NODISCARD bool qnk_repack_weights(const uint8_t* raw,
+                                           size_t raw_bytes,
+                                           DType dtype,
+                                           size_t rows,
+                                           uint32_t columns,
+                                           std::vector<uint8_t>& output) noexcept;
 
 // use_q8_activations selects the opt-in int8 activation kernels.
-[[nodiscard]] bool forward_linear_qnk(std::initializer_list<const TensorData*> matrices,
-                                      const ActivationBuffer& input,
-                                      std::initializer_list<ActivationBuffer*> outputs,
-                                      bool use_packed_weights,
-                                      std::span<std::shared_ptr<const QnKPack>* const> sidecars = {},
-                                      bool use_q8_activations = false,
-                                      QnkQ8Input* q8_input = nullptr);
+NCNN_MOE_NODISCARD bool forward_linear_qnk(std::initializer_list<const TensorData*> matrices,
+                                           const ActivationBuffer& input,
+                                           std::initializer_list<ActivationBuffer*> outputs,
+                                           bool use_packed_weights,
+                                           Span<std::shared_ptr<const QnKPack>* const> sidecars = {},
+                                           bool use_q8_activations = false,
+                                           QnkQ8Input* q8_input = nullptr);
 
 } // namespace moe
 } // namespace ncnn

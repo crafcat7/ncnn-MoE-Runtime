@@ -8,6 +8,7 @@
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/layer/router_vulkan.h"
 #include "backends/vulkan/net/layer_head.h"
+#include "ncnn/moe/compat.h"
 
 #include <mutex>
 #include <utility>
@@ -207,8 +208,8 @@ std::shared_ptr<LatentLayer_vulkan> LatentLayer_vulkan::create(std::shared_ptr<L
 }
 
 bool LatentLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
-                                 std::span<const uint64_t> positions,
-                                 std::span<LayerCache* const> caches,
+                                 Span<const uint64_t> positions,
+                                 Span<LayerCache* const> caches,
                                  const ExpertDispatchOptions& options,
                                  ActivationBuffer& normalized,
                                  ExpertDispatchPlan& routes,
@@ -319,7 +320,7 @@ bool LatentLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     return ok;
 }
 
-bool LatentLayer_vulkan::combine_device(std::span<const MoeCombineInput_vulkan> inputs,
+bool LatentLayer_vulkan::combine_device(Span<const MoeCombineInput_vulkan> inputs,
                                         size_t rows,
                                         uint32_t columns,
                                         const ActivationBuffer* shared_host,
@@ -331,7 +332,7 @@ bool LatentLayer_vulkan::combine_device(std::span<const MoeCombineInput_vulkan> 
            && workspace.d->combiner->combine(inputs, rows, columns, shared_host, std::move(shared_device), output);
 }
 
-bool LatentLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan> inputs,
+bool LatentLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan> inputs,
                                        size_t rows,
                                        uint32_t columns,
                                        const ActivationBuffer* shared_host,

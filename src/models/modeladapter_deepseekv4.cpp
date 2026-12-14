@@ -3,10 +3,11 @@
 
 #include "tensornames.h"
 #include "modeladapter.h"
+#include "ncnn/moe/platform.h"
 #include "multimodal/mm.h"
 #include "safetensors.h"
+#include "ncnn/moe/compat.h"
 
-#include <optional>
 #include <utility>
 
 namespace ncnn {
@@ -366,7 +367,7 @@ Result<MoeModelDescriptor> DeepSeekV4ModelAdapter::parse_model(const ModelPackag
     moe.activation_limit = optional_manifest_float(json, "swiglu_limit", 10.0f);
     moe.routed_scaling_factor = optional_manifest_float(json, "routed_scaling_factor", 1.5f);
 
-    std::optional<SafetensorsArchive> archive;
+    Optional<SafetensorsArchive> archive;
     if (!package.root.empty())
     {
         auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
@@ -407,8 +408,8 @@ Result<MoeModelDescriptor> DeepSeekV4ModelAdapter::parse_model(const ModelPackag
             layer.moe.flags |= MoeDescriptorRouterBias;
     }
 
-    if (const auto vis_member = find_manifest_member(json, "vision_config");
-        vis_member && *vis_member != "null" && !vis_member->empty() && vis_member->front() == '{')
+    const auto vis_member = find_manifest_member(json, "vision_config");
+    if (vis_member && *vis_member != "null" && !vis_member->empty() && vis_member->front() == '{')
     {
         const std::string vis_json(*vis_member);
         VitCfg v;
@@ -491,11 +492,11 @@ static Result<void> add_common_layer_tensors(WeightMapping& mapping, const Safet
     };
     for (const auto& item : tensors)
     {
-        const std::string_view name(item.first);
+        const StringView name(item.first);
         Result<void> status;
-        if (name.starts_with("hyper.") && name.ends_with(".function"))
+        if (str_starts_with(name.data(), name.size(), "hyper.") && str_ends_with(name.data(), name.size(), ".function"))
             status = add_deepseek_function(mapping, archive, target + item.first, source + item.second);
-        else if (name.starts_with("hyper.") || name == "attention.sinks")
+        else if (str_starts_with(name.data(), name.size(), "hyper.") || name == "attention.sinks")
             status = add_deepseek_float32(mapping, archive, target + item.first, source + item.second);
         else
             status = add_tensor(mapping, archive, target + item.first, source + item.second);
@@ -643,7 +644,8 @@ Result<WeightMapping> DeepSeekV4ModelAdapter::map_weights(const ModelPackage& pa
             };
             for (const auto& item : compressor_tensors)
             {
-                status = std::string_view(item.first).ends_with(".position")
+                const StringView name(item.first);
+                status = str_ends_with(name.data(), name.size(), ".position")
                              ? add_deepseek_float32(mapping, archive, target + item.first, source + item.second)
                              : add_tensor(mapping, archive, target + item.first, source + item.second);
                 if (!status)
@@ -660,7 +662,8 @@ Result<WeightMapping> DeepSeekV4ModelAdapter::map_weights(const ModelPackage& pa
                 };
                 for (const auto& item : index_tensors)
                 {
-                    status = std::string_view(item.first).ends_with(".position")
+                    const StringView name(item.first);
+                    status = str_ends_with(name.data(), name.size(), ".position")
                                  ? add_deepseek_float32(mapping, archive, target + item.first, source + item.second)
                                  : add_tensor(mapping, archive, target + item.first, source + item.second);
                     if (!status)
@@ -721,10 +724,10 @@ Result<WeightMapping> DeepSeekV4ModelAdapter::map_weights(const ModelPackage& pa
     };
     for (const auto& item : final_tensors)
     {
-        const std::string_view name(item.first);
-        if (name.starts_with("speculative.hyper.") && name.ends_with(".function"))
+        const StringView name(item.first);
+        if (str_starts_with(name.data(), name.size(), "speculative.hyper.") && str_ends_with(name.data(), name.size(), ".function"))
             status = add_deepseek_function(mapping, archive, item.first, final_source + item.second);
-        else if (name.starts_with("speculative.hyper."))
+        else if (str_starts_with(name.data(), name.size(), "speculative.hyper."))
             status = add_deepseek_float32(mapping, archive, item.first, final_source + item.second);
         else
             status = add_tensor(mapping, archive, item.first, final_source + item.second);

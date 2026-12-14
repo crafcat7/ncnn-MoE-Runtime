@@ -449,12 +449,12 @@ void release_host_copies(CompiledModel& compiled)
     }
 
     const MappedOwners retained_owners = mapped_owners();
-    for (const auto& [owner, bytes] : previous_owners)
+    for (const auto& owner : previous_owners)
     {
         // Tied embeddings and aliased ranges keep their mapping resident until
         // the last model reference is gone. Partial owner release grants no credit.
-        if (!retained_owners.contains(owner))
-            compiled.released_dense_host_size = saturating_add_u64(compiled.released_dense_host_size, bytes);
+        if (retained_owners.find(owner.first) == retained_owners.end())
+            compiled.released_dense_host_size = saturating_add_u64(compiled.released_dense_host_size, owner.second);
     }
 }
 
@@ -1561,7 +1561,7 @@ static Result<void> prepare_native_attention(CompiledModel& compiled,
     {
         shadows.reserve(5);
         bool complete = true;
-        for (size_t index = 0; index < std::size(weights) && complete; ++index)
+        for (size_t index = 0; index < sizeof(weights) / sizeof(weights[0]) && complete; ++index)
         {
             const TensorHandle handle = weights[index];
             if (handle == invalid_tensor_handle)
@@ -2300,7 +2300,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
         && !has_flag(compiled.opt.flags, OptionDisableGpuExpertExecution))
     {
         const bool dense_chain = !compiled.net.layer_plans.empty() && GpuSegment_vulkan::supports_head(compiled)
-                                 && std::all_of(compiled.net.layer_plans.begin(), compiled.net.layer_plans.end(), [&](const auto& layer) {
+                                 && std::all_of(compiled.net.layer_plans.begin(), compiled.net.layer_plans.end(), [&](const CompiledLayerPlan& layer) {
                                         // The resident dense chain models pure dense
                                         // models; parallel FFN+MoE layers keep the
                                         // per-node hybrid path.

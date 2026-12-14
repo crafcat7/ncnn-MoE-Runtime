@@ -3,6 +3,8 @@
 #include "kernels/activationbuffer.h"
 #include "models/tensornames.h"
 
+#include "ncnn/moe/compat.h"
+
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -125,9 +127,9 @@ static Result<DType> parse_kv_cache_dtype(const std::string& value)
     return Error{ErrorCode::InvalidModel, "unsupported kv_cache_dtype: " + value};
 }
 
-static Result<std::vector<uint8_t>> read_binary_file(const std::filesystem::path& path)
+static Result<std::vector<uint8_t>> read_binary_file(const FilePath& path)
 {
-    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    std::ifstream stream = fs_open_ifstream(path, std::ios::binary | std::ios::ate);
     if (!stream)
         return Error{ErrorCode::IoError, "cannot open weights: " + path.string()};
 
@@ -213,12 +215,12 @@ public:
         return tensor;
     }
 
-    [[nodiscard]] bool exhausted() const noexcept
+    NCNN_MOE_NODISCARD bool exhausted() const noexcept
     {
         return offset_ == bytes_.size();
     }
 
-    [[nodiscard]] size_t remaining() const noexcept
+    NCNN_MOE_NODISCARD size_t remaining() const noexcept
     {
         return bytes_.size() - offset_;
     }

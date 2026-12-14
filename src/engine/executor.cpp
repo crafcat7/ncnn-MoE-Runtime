@@ -29,6 +29,7 @@
 #include "graph/compiledmodel.h"
 #include "multimodal/mm.h"
 #include "ncnn/moe/session.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -39,7 +40,6 @@
 #include <functional>
 #include <limits>
 #include <string>
-#include <string_view>
 #include <utility>
 
 #if defined(_OPENMP)
@@ -149,19 +149,19 @@ static void resolve_routes(const CompiledModel& model,
                            SessionStatistics& statistics,
                            bool resolve_unused_predictions);
 
-[[nodiscard]] static Result<void> finish_predict(const CompiledModel& model,
-                                                 uint32_t layer_id,
-                                                 PendingRouterPrediction& pending,
-                                                 SessionState& state,
-                                                 SessionStatistics& statistics,
-                                                 size_t token_count);
+NCNN_MOE_NODISCARD static Result<void> finish_predict(const CompiledModel& model,
+                                                      uint32_t layer_id,
+                                                      PendingRouterPrediction& pending,
+                                                      SessionState& state,
+                                                      SessionStatistics& statistics,
+                                                      size_t token_count);
 
-[[nodiscard]] static Result<void> prefetch_routes(const CompiledModel& model,
-                                                  const CompiledLayerPlan& layer,
-                                                  const ActivationBuffer& router_input,
-                                                  SessionState& state,
-                                                  SessionStatistics& statistics,
-                                                  PendingRouterPrediction& pending);
+NCNN_MOE_NODISCARD static Result<void> prefetch_routes(const CompiledModel& model,
+                                                       const CompiledLayerPlan& layer,
+                                                       const ActivationBuffer& router_input,
+                                                       SessionState& state,
+                                                       SessionStatistics& statistics,
+                                                       PendingRouterPrediction& pending);
 
 static void capture_hidden(const ActivationBuffer& hidden,
                            uint32_t hidden_size,
@@ -224,12 +224,12 @@ static Result<void> fwd_shared(const CompiledModel& model,
                                  backend == ExecutionBackend::Vulkan && uses_vulkan(model.opt.hybrid_mode));
 }
 
-[[nodiscard]] static Result<void> fwd_shared_group(const CompiledModel& model,
-                                                   const MoeBlockPlan& moe,
-                                                   size_t rows,
-                                                   LayerState& layer,
-                                                   bool retain_device_output,
-                                                   ExecutionBackend backend)
+NCNN_MOE_NODISCARD static Result<void> fwd_shared_group(const CompiledModel& model,
+                                                        const MoeBlockPlan& moe,
+                                                        size_t rows,
+                                                        LayerState& layer,
+                                                        bool retain_device_output,
+                                                        ExecutionBackend backend)
 {
     if (layer.gpu_segment || layer.shared_expert_device_output)
         return {};
@@ -281,15 +281,15 @@ static void scale_rows(ActivationBuffer& hidden, float scale)
     }
 }
 
-[[nodiscard]] static Result<void> router_fwd(const CompiledModel& model,
-                                             const CompiledLayerPlan& layer,
-                                             const MoeBlockPlan& moe,
-                                             const ActivationBuffer& input,
-                                             ActivationBuffer& normalized,
-                                             ActivationBuffer& router_normalized,
-                                             ActivationBuffer& logits,
-                                             HyperConnectionMix& mix,
-                                             HyperConnectionScratch& hyper)
+NCNN_MOE_NODISCARD static Result<void> router_fwd(const CompiledModel& model,
+                                                  const CompiledLayerPlan& layer,
+                                                  const MoeBlockPlan& moe,
+                                                  const ActivationBuffer& input,
+                                                  ActivationBuffer& normalized,
+                                                  ActivationBuffer& router_normalized,
+                                                  ActivationBuffer& logits,
+                                                  HyperConnectionMix& mix,
+                                                  HyperConnectionScratch& hyper)
 {
     const ActivationBuffer* source = &input;
     if (model.descriptor.hyper_connection_kind == HyperConnectionKind::Sinkhorn)
@@ -362,14 +362,14 @@ static void run_shared_overlap(void* raw)
                              work.backend);
 }
 
-[[nodiscard]] static Result<void> fwd_dense_layer(const CompiledModel& model,
-                                                  const WeightStore& weights,
-                                                  const CompiledLayerPlan& layer,
-                                                  ActivationBuffer& hidden,
-                                                  LayerState& scratch,
-                                                  GpuSegmentWorkspace_vulkan& gpu,
-                                                  LatentLayerWorkspace_vulkan& latent,
-                                                  ExecutionBackend backend)
+NCNN_MOE_NODISCARD static Result<void> fwd_dense_layer(const CompiledModel& model,
+                                                       const WeightStore& weights,
+                                                       const CompiledLayerPlan& layer,
+                                                       ActivationBuffer& hidden,
+                                                       LayerState& scratch,
+                                                       GpuSegmentWorkspace_vulkan& gpu,
+                                                       LatentLayerWorkspace_vulkan& latent,
+                                                       ExecutionBackend backend)
 {
     if (gpu.active())
     {
@@ -441,9 +441,9 @@ bool collect_combine_inputs(LayerState& layer_state, std::vector<MoeCombineInput
 
 static ExpertDispatchOptions route_opt(const CompiledModel& model,
                                        const MoeBlockPlan& moe,
-                                       std::span<const int32_t> input_ids,
+                                       Span<const int32_t> input_ids,
                                        std::vector<uint32_t>& explicit_ids,
-                                       std::span<const uint8_t> token_is_vision = {})
+                                       Span<const uint8_t> token_is_vision = {})
 {
     ExpertDispatchOptions options;
     init_route_options(model, moe, options);
@@ -468,12 +468,12 @@ static ExpertDispatchOptions route_opt(const CompiledModel& model,
     return options;
 }
 
-[[nodiscard]] static Result<void> combine_experts(const CompiledModel& model,
-                                                  const MoeBlockPlan& moe,
-                                                  LayerState& layer,
-                                                  ExpertScratch& scratch,
-                                                  ActivationBuffer& output,
-                                                  size_t rows)
+NCNN_MOE_NODISCARD static Result<void> combine_experts(const CompiledModel& model,
+                                                       const MoeBlockPlan& moe,
+                                                       LayerState& layer,
+                                                       ExpertScratch& scratch,
+                                                       ActivationBuffer& output,
+                                                       size_t rows)
 {
     if (moe.has_shared_expert && layer.shared_expert_device_output
         && !MoeCombine_vulkan::materialize(*layer.shared_expert_device_output, layer.shared_expert_output))
@@ -511,11 +511,11 @@ static ExpertDispatchOptions route_opt(const CompiledModel& model,
     return {};
 }
 
-[[nodiscard]] static bool defer_experts(LayerState& layer,
-                                        ExpertScratch& scratch,
-                                        size_t rows,
-                                        uint32_t hidden_size,
-                                        LatentLayerWorkspace_vulkan& workspace)
+NCNN_MOE_NODISCARD static bool defer_experts(LayerState& layer,
+                                             ExpertScratch& scratch,
+                                             size_t rows,
+                                             uint32_t hidden_size,
+                                             LatentLayerWorkspace_vulkan& workspace)
 {
     const ActivationBuffer* shared_host = nullptr;
     if (layer.shared_expert_output.rows() == rows
@@ -557,11 +557,11 @@ static void norm_fwd(const CompiledModel& model,
                      model.descriptor.norm_weight_offset);
 }
 
-[[nodiscard]] static Result<void> hyper_head(const CompiledModel& model,
-                                             const WeightStore& weights,
-                                             const ActivationBuffer& input,
-                                             HyperConnectionScratch& scratch,
-                                             ActivationBuffer& output)
+NCNN_MOE_NODISCARD static Result<void> hyper_head(const CompiledModel& model,
+                                                  const WeightStore& weights,
+                                                  const ActivationBuffer& input,
+                                                  HyperConnectionScratch& scratch,
+                                                  ActivationBuffer& output)
 {
     if (model.descriptor.hyper_connection_kind == HyperConnectionKind::Sinkhorn)
     {
@@ -590,13 +590,13 @@ static void norm_fwd(const CompiledModel& model,
     return {};
 }
 
-[[nodiscard]] static Result<void> finish_head(const std::shared_ptr<GpuSegment_vulkan>& head,
-                                              GpuSegmentWorkspace_vulkan& gpu,
-                                              ActivationBuffer& hidden,
-                                              ActivationBuffer& logits,
-                                              bool produce_logits,
-                                              bool last_row_only,
-                                              std::string_view error_prefix)
+NCNN_MOE_NODISCARD static Result<void> finish_head(const std::shared_ptr<GpuSegment_vulkan>& head,
+                                                   GpuSegmentWorkspace_vulkan& gpu,
+                                                   ActivationBuffer& hidden,
+                                                   ActivationBuffer& logits,
+                                                   bool produce_logits,
+                                                   bool last_row_only,
+                                                   StringView error_prefix)
 {
     std::string error;
     if (!head || !head->finish(produce_logits, last_row_only, hidden, logits, gpu, error))
@@ -604,13 +604,13 @@ static void norm_fwd(const CompiledModel& model,
     return {};
 }
 
-[[nodiscard]] static Result<bool> publish_pending_head(std::shared_ptr<GpuSegmentContinuation_vulkan>& pending,
-                                                       LayerId& target,
-                                                       LayerId node_id,
-                                                       ActivationBuffer& logits,
-                                                       GpuSegmentWorkspace_vulkan& gpu,
-                                                       std::shared_ptr<ResidentFfnRegion_vulkan>& region,
-                                                       std::string_view error_prefix)
+NCNN_MOE_NODISCARD static Result<bool> publish_pending_head(std::shared_ptr<GpuSegmentContinuation_vulkan>& pending,
+                                                            LayerId& target,
+                                                            LayerId node_id,
+                                                            ActivationBuffer& logits,
+                                                            GpuSegmentWorkspace_vulkan& gpu,
+                                                            std::shared_ptr<ResidentFfnRegion_vulkan>& region,
+                                                            StringView error_prefix)
 {
     if (!pending)
         return false;
@@ -623,13 +623,13 @@ static void norm_fwd(const CompiledModel& model,
     return true;
 }
 
-[[nodiscard]] static Result<bool> publish_segment(std::shared_ptr<GpuSegmentContinuation_vulkan>& pending,
-                                                  LayerId& target,
-                                                  LayerId node_id,
-                                                  ExpertDispatchPlan& plan,
-                                                  GpuSegmentWorkspace_vulkan& gpu,
-                                                  std::shared_ptr<ResidentFfnRegion_vulkan>& region,
-                                                  std::string_view error_prefix)
+NCNN_MOE_NODISCARD static Result<bool> publish_segment(std::shared_ptr<GpuSegmentContinuation_vulkan>& pending,
+                                                       LayerId& target,
+                                                       LayerId node_id,
+                                                       ExpertDispatchPlan& plan,
+                                                       GpuSegmentWorkspace_vulkan& gpu,
+                                                       std::shared_ptr<ResidentFfnRegion_vulkan>& region,
+                                                       StringView error_prefix)
 {
     if (!pending)
         return false;
@@ -642,10 +642,10 @@ static void norm_fwd(const CompiledModel& model,
     return true;
 }
 
-[[nodiscard]] static Result<void> fill_attn_rows(std::span<const DecodeBatchEntry> entries,
-                                                 uint32_t layer_id,
-                                                 std::vector<uint64_t>& positions,
-                                                 std::vector<LayerCache*>& caches)
+NCNN_MOE_NODISCARD static Result<void> fill_attn_rows(Span<const DecodeBatchEntry> entries,
+                                                      uint32_t layer_id,
+                                                      std::vector<uint64_t>& positions,
+                                                      std::vector<LayerCache*>& caches)
 {
     positions.resize(entries.size());
     caches.resize(entries.size());
@@ -660,15 +660,15 @@ static void norm_fwd(const CompiledModel& model,
     return {};
 }
 
-[[nodiscard]] static Result<void> fwd_lm_head(const CompiledModel& model,
-                                              const WeightStore& weights,
-                                              const Layer& node,
-                                              ExecutionBackend backend,
-                                              const CompiledOperator& lm_head_operator,
-                                              const ActivationBuffer& input,
-                                              ActivationBuffer& norm_output,
-                                              ActivationBuffer& logits,
-                                              bool norm_deferred)
+NCNN_MOE_NODISCARD static Result<void> fwd_lm_head(const CompiledModel& model,
+                                                   const WeightStore& weights,
+                                                   const Layer& node,
+                                                   ExecutionBackend backend,
+                                                   const CompiledOperator& lm_head_operator,
+                                                   const ActivationBuffer& input,
+                                                   ActivationBuffer& norm_output,
+                                                   ActivationBuffer& logits,
+                                                   bool norm_deferred)
 {
     if (norm_deferred && backend == ExecutionBackend::Vulkan
         && lm_head_operator.bfloat16)
@@ -722,13 +722,13 @@ static void norm_fwd(const CompiledModel& model,
 }
 
 static Result<void> forward_model_impl(const CompiledModel& model,
-                                       std::span<const int32_t> input_ids,
+                                       Span<const int32_t> input_ids,
                                        SessionStatistics& statistics,
                                        SessionState& state,
                                        uint64_t position_offset,
                                        LogitsOutput logits_output,
-                                       std::span<const EmbeddingOverride> embedding_overrides,
-                                       std::span<const int64_t> mrope_positions,
+                                       Span<const EmbeddingOverride> embedding_overrides,
+                                       Span<const int64_t> mrope_positions,
                                        std::shared_ptr<GpuSegmentContinuation_vulkan>& pending_continuation,
                                        std::shared_ptr<ResidentFfnRegion_vulkan>& continuation_region)
 {
@@ -1521,7 +1521,7 @@ static Result<void> forward_model_impl(const CompiledModel& model,
                     id_routes[r] = {static_cast<uint32_t>(r), 0u, 1.0f};
                 const MoeCombineInput_vulkan combined_input = {nullptr, layer_state.combined_device, id_routes};
                 if ((moe.has_shared_expert && !layer_state.shared_expert_device_output)
-                    || !GatedResidualLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan>(&combined_input, 1),
+                    || !GatedResidualLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan>(&combined_input, 1),
                                                                  rows, model.descriptor.hidden_size,
                                                                  layer_state.shared_expert_device_output,
                                                                  state.gated_residual_layer))
@@ -1727,13 +1727,13 @@ static Result<void> forward_model_impl(const CompiledModel& model,
 }
 
 Result<void> forward_model(const CompiledModel& model,
-                           std::span<const int32_t> input_ids,
+                           Span<const int32_t> input_ids,
                            SessionStatistics& statistics,
                            SessionState& state,
                            uint64_t position_offset,
                            LogitsOutput logits_output,
-                           std::span<const EmbeddingOverride> embedding_overrides,
-                           std::span<const int64_t> mrope_positions)
+                           Span<const EmbeddingOverride> embedding_overrides,
+                           Span<const int64_t> mrope_positions)
 {
     const CpuOpenMpThreadLimitScope openmp_scope;
     expert_backend_enter_foreground(model.expert_backend);
@@ -1795,7 +1795,7 @@ static void cleanup_batch_workspace(BatchWorkspace& workspace) noexcept
 }
 
 static Result<void> forward_decode_batch_impl(const CompiledModel& model,
-                                              std::span<const DecodeBatchEntry> entries,
+                                              Span<const DecodeBatchEntry> entries,
                                               BatchWorkspace& workspace,
                                               std::shared_ptr<GpuSegmentContinuation_vulkan>& pending_continuation,
                                               std::shared_ptr<ResidentFfnRegion_vulkan>& continuation_region)
@@ -1835,7 +1835,7 @@ static Result<void> forward_decode_batch_impl(const CompiledModel& model,
                 return executed.error();
             if (entry.logits)
             {
-                const std::span<const float> values = entry.state->logits.values();
+                const Span<const float> values = entry.state->logits.values();
                 entry.logits->assign(values.begin(), values.end());
             }
         }
@@ -2932,7 +2932,7 @@ static Result<void> forward_decode_batch_impl(const CompiledModel& model,
 }
 
 Result<void> forward_decode_batch(const CompiledModel& model,
-                                  std::span<const DecodeBatchEntry> entries,
+                                  Span<const DecodeBatchEntry> entries,
                                   BatchWorkspace& workspace)
 {
     expert_backend_enter_foreground(model.expert_backend);
@@ -2965,7 +2965,7 @@ Result<void> forward_decode_batch(const CompiledModel& model,
 }
 
 static void rank_experts(const ExpertDispatchPlan& plan,
-                         std::span<uint32_t> ranked)
+                         Span<uint32_t> ranked)
 {
     const uint32_t invalid_expert = std::numeric_limits<uint32_t>::max();
     std::fill(ranked.begin(), ranked.end(), invalid_expert);
@@ -3056,10 +3056,10 @@ static void resolve_routes(const CompiledModel& model,
     LayerCache& cache = state.layers[layer.layer_id];
     std::array<uint32_t, maximum_expert_route_ranks> actual_storage;
     std::vector<uint32_t> actual_fallback;
-    std::span<const uint32_t> actual_experts;
+    Span<const uint32_t> actual_experts;
     if (layer.moe.top_k <= actual_storage.size())
     {
-        const std::span<uint32_t> ranked = std::span<uint32_t>(actual_storage).first(layer.moe.top_k);
+        const Span<uint32_t> ranked = Span<uint32_t>(actual_storage).first(layer.moe.top_k);
         rank_experts(plan, ranked);
         actual_experts = ranked;
     }
@@ -3082,7 +3082,7 @@ static void resolve_routes(const CompiledModel& model,
         }
     }
 
-    std::array<std::string_view, maximum_expert_route_ranks> demanded_keys;
+    std::array<StringView, maximum_expert_route_ranks> demanded_keys;
     size_t demanded_key_count = 0;
     for (uint32_t expert_id : actual_experts)
     {
@@ -3097,7 +3097,7 @@ static void resolve_routes(const CompiledModel& model,
     if (resolve_unused_predictions && model.opt.num_concurrent_sessions == 1)
     {
         model.expert_cache->resolve_predictions(layer.layer_id,
-                                                std::span<const std::string_view>(demanded_keys.data(), demanded_key_count));
+                                                Span<const StringView>(demanded_keys.data(), demanded_key_count));
     }
 
     cache.predicted_expert_ids.clear();
@@ -3177,10 +3177,10 @@ static Result<RouterPredictionOutcome> run_predict(const CompiledModel& model,
     const uint32_t invalid_expert = std::numeric_limits<uint32_t>::max();
     std::array<uint32_t, maximum_expert_route_ranks> predicted_storage;
     std::vector<uint32_t> predicted_fallback;
-    std::span<const uint32_t> predicted_experts;
+    Span<const uint32_t> predicted_experts;
     if (next_layer.moe.top_k <= predicted_storage.size())
     {
-        const std::span<uint32_t> ranked = std::span<uint32_t>(predicted_storage).first(next_layer.moe.top_k);
+        const Span<uint32_t> ranked = Span<uint32_t>(predicted_storage).first(next_layer.moe.top_k);
         rank_experts(predicted_plan, ranked);
         predicted_experts = ranked;
     }
@@ -3303,8 +3303,8 @@ static void admit_predict(const CompiledModel& model,
             expert.cache_key,
             victim_metadata(model, expert, 1)};
         ExpertCacheLease lease;
-        auto ready = model.expert_cache->try_acquire_ready_pairs(std::span<const ExpertCachePairRequest>(&request, 1),
-                                                                 std::span<ExpertCacheLease>(&lease, 1));
+        auto ready = model.expert_cache->try_acquire_ready_pairs(Span<const ExpertCachePairRequest>(&request, 1),
+                                                                 Span<ExpertCacheLease>(&lease, 1));
         if (!ready || !ready.value())
             continue;
 
@@ -3415,7 +3415,7 @@ static Result<void> prefetch_routes(const CompiledModel& model,
         {
             if (!state.router_prediction_worker)
             {
-                state.router_prediction_worker = std::make_unique<CpuTaskWorker>(2);
+                state.router_prediction_worker = std::unique_ptr<CpuTaskWorker>(new CpuTaskWorker(2));
             }
             ActivationBuffer copied_input = router_input;
             auto promise = std::make_shared<std::promise<Result<RouterPredictionOutcome>>>();

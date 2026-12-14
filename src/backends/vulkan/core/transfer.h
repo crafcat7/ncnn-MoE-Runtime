@@ -6,6 +6,7 @@
 #if NCNN_MOE_WITH_VULKAN
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/memory.h"
+#include "ncnn/moe/compat.h"
 
 #include <mat.h>
 
@@ -13,7 +14,6 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -32,7 +32,7 @@ public:
     VkTransferPool(const VkTransferPool&) = delete;
     VkTransferPool& operator=(const VkTransferPool&) = delete;
 
-    [[nodiscard]] Lane* acquire();
+    NCNN_MOE_NODISCARD Lane* acquire();
     void release(Lane* lane, bool reusable) noexcept;
 
 private:
@@ -51,7 +51,7 @@ public:
     bool record(const ncnn::Mat& src, ncnn::VkMat& dst, VkWeightAllocator* weight_alloc);
 
     // One mapped reservation at a time; valid until record_prepared_storage() or destruction.
-    [[nodiscard]] std::span<uint8_t> prepare_storage(size_t bytes, VkWeightAllocator* weight_alloc);
+    NCNN_MOE_NODISCARD Span<uint8_t> prepare_storage(size_t bytes, VkWeightAllocator* weight_alloc);
     bool record_prepared_storage(ncnn::VkMat& dst, VkWeightAllocator* weight_alloc);
     bool submit_and_wait();
 
@@ -73,14 +73,14 @@ public:
     VkWeightBatch(const VkWeightBatch&) = delete;
     VkWeightBatch& operator=(const VkWeightBatch&) = delete;
 
-    [[nodiscard]] bool record(const ncnn::Mat& src, ncnn::VkMat& dst,
-                              const ncnn::Option& opt, ncnn::VkAllocator* weight_alloc);
-    [[nodiscard]] std::span<uint8_t> prepare_storage(size_t bytes, ncnn::VkAllocator* weight_alloc);
-    [[nodiscard]] bool record_prepared_storage(ncnn::VkMat& dst, ncnn::VkAllocator* weight_alloc);
-    [[nodiscard]] bool submit();
+    NCNN_MOE_NODISCARD bool record(const ncnn::Mat& src, ncnn::VkMat& dst,
+                                   const ncnn::Option& opt, ncnn::VkAllocator* weight_alloc);
+    NCNN_MOE_NODISCARD Span<uint8_t> prepare_storage(size_t bytes, ncnn::VkAllocator* weight_alloc);
+    NCNN_MOE_NODISCARD bool record_prepared_storage(ncnn::VkMat& dst, ncnn::VkAllocator* weight_alloc);
+    NCNN_MOE_NODISCARD bool submit();
 
     // Reuses up to 16 MiB of host scratch across uploads; larger requests are transient.
-    [[nodiscard]] ncnn::Mat host_storage(size_t bytes);
+    NCNN_MOE_NODISCARD ncnn::Mat host_storage(size_t bytes);
 
     // Keeps failed-factory pipeline owners alive until commands settle and locks release.
     void retain_owner(std::shared_ptr<const void> owner);

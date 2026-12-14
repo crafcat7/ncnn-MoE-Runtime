@@ -1,15 +1,13 @@
 #ifndef NCNN_MOE_GGUF_H
 #define NCNN_MOE_GGUF_H
 
+#include "ncnn/moe/compat.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 
 #include <cstdint>
-#include <filesystem>
-#include <optional>
 #include <string>
 #include <unordered_map>
-#include <variant>
 #include <vector>
 
 namespace ncnn {
@@ -34,23 +32,39 @@ enum class GgufMetadataType : uint32_t
 
 struct GgufMetadataValue
 {
+    enum class ValueKind : uint8_t
+    {
+        Uint64,
+        Int64,
+        Float64,
+        Bool,
+        String,
+        Array
+    };
     using Array = std::vector<GgufMetadataValue>;
     GgufMetadataType type = GgufMetadataType::Uint8;
     GgufMetadataType array_type = GgufMetadataType::Uint8;
-    std::variant<uint64_t, int64_t, double, bool, std::string, Array> value;
+    ValueKind value_kind = ValueKind::Uint64;
+    uint64_t u64_val = 0;
+    int64_t i64_val = 0;
+    double f64_val = 0.0;
+    bool bool_val = false;
+    std::string str_val;
+    Array arr_val;
 
-    [[nodiscard]] std::optional<uint64_t> unsigned_integer() const noexcept;
-    [[nodiscard]] std::optional<int64_t> integer() const noexcept;
-    [[nodiscard]] std::optional<double> number() const noexcept;
-    [[nodiscard]] std::optional<bool> boolean() const noexcept;
-    [[nodiscard]] const std::string* string() const noexcept;
-    [[nodiscard]] const Array* array() const noexcept;
-    bool operator==(const GgufMetadataValue&) const = default;
+    NCNN_MOE_NODISCARD Optional<uint64_t> unsigned_integer() const noexcept;
+    NCNN_MOE_NODISCARD Optional<int64_t> integer() const noexcept;
+    NCNN_MOE_NODISCARD Optional<double> number() const noexcept;
+    NCNN_MOE_NODISCARD Optional<bool> boolean() const noexcept;
+    NCNN_MOE_NODISCARD const std::string* string() const noexcept;
+    NCNN_MOE_NODISCARD const Array* array() const noexcept;
+    bool operator==(const GgufMetadataValue& other) const;
+    bool operator!=(const GgufMetadataValue& other) const;
 };
 
 struct GgufTensorInfo
 {
-    std::filesystem::path path;
+    FilePath path;
     DType dtype = DType::Float32;
     uint32_t ggml_type = 0;
     // GGUF stores the contiguous dimension first; runtime shapes reverse it.
@@ -64,11 +78,11 @@ class GgufArchive
 public:
     // Accept one file (including any standard split shard) or a directory
     // containing one GGUF package. Subdirectories are not searched.
-    [[nodiscard]] static Result<GgufArchive> open(const std::filesystem::path& root_or_file);
-    [[nodiscard]] const GgufTensorInfo* find(const std::string& name) const noexcept;
-    [[nodiscard]] const GgufMetadataValue* find_metadata(const std::string& key) const noexcept;
-    [[nodiscard]] const std::unordered_map<std::string, GgufTensorInfo>& tensor_infos() const noexcept;
-    [[nodiscard]] const std::unordered_map<std::string, GgufMetadataValue>& metadata_values() const noexcept;
+    NCNN_MOE_NODISCARD static Result<GgufArchive> open(const FilePath& root_or_file);
+    NCNN_MOE_NODISCARD const GgufTensorInfo* find(const std::string& name) const noexcept;
+    NCNN_MOE_NODISCARD const GgufMetadataValue* find_metadata(const std::string& key) const noexcept;
+    NCNN_MOE_NODISCARD const std::unordered_map<std::string, GgufTensorInfo>& tensor_infos() const noexcept;
+    NCNN_MOE_NODISCARD const std::unordered_map<std::string, GgufMetadataValue>& metadata_values() const noexcept;
 
 private:
     std::unordered_map<std::string, GgufTensorInfo> tensors;

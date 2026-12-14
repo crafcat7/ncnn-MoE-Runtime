@@ -46,7 +46,7 @@ ncnn::VkBufferMemory* VkWeightAllocator::fastMalloc(size_t size)
             }
             else
             {
-                alloc = std::make_unique<Allocation>();
+                alloc = std::unique_ptr<Allocation>(new Allocation());
             }
 
             alloc->buffer = block.buffer;
@@ -197,7 +197,7 @@ ncnn::VkBufferMemory* VkWeightAllocator::fastMalloc(size_t size)
             return true;
         };
 
-        auto block = std::make_unique<Block>();
+        auto block = std::unique_ptr<Block>(new Block());
         block->capacity = cap;
         block->small = want_small;
         if (!try_alloc_block(cap, block->buffer, block->memory, block->memory_size))
@@ -462,7 +462,7 @@ uint64_t VkWeightAllocator::reclaim_empty()
 
 VkGraphAllocator::VkGraphAllocator(const ncnn::VulkanDevice* device)
     : ncnn::VkAllocator(device),
-      pool(std::make_unique<VkWeightAllocator>(device, 64 * 1024))
+      pool(std::unique_ptr<VkWeightAllocator>(new VkWeightAllocator(device, 64 * 1024)))
 {
     mappable = false;
     coherent = false;

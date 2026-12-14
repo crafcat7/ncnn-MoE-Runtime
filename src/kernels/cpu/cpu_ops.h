@@ -354,7 +354,7 @@ struct CpuMicroOps
                                 size_t output_stride) noexcept = nullptr;
 };
 
-[[nodiscard]] const CpuMicroOps& cpu_micro_ops() noexcept;
+NCNN_MOE_NODISCARD const CpuMicroOps& cpu_micro_ops() noexcept;
 
 void register_scalar_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept;
 void register_x86_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t enabled_isa) noexcept;

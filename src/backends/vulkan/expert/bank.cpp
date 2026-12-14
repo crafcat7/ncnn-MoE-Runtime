@@ -9,6 +9,7 @@
 #include "kernels/vulkan/expertbank.comp.hex.h"
 #include "kernels/vulkan/expertbank_combine.comp.hex.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -539,7 +540,7 @@ static const uint8_t* bank_row_values(const TensorData& matrix, DType dtype) noe
 }
 
 static bool pack_bank_expert(const ExpertBankWeights_vulkan& weights, const ExpertBankPlan_vulkan& plan,
-                             uint32_t expert, std::span<uint8_t> storage)
+                             uint32_t expert, Span<uint8_t> storage)
 {
     ExpertBankPlan_vulkan actual;
     if (!bank_metadata(weights, actual) || !same_bank_shape(plan, actual)
@@ -686,7 +687,7 @@ static bool create_bank_pipeline(const std::shared_ptr<VulkanContext>& context, 
                            static_cast<int>(group_size), output, specs, 0, 1, 1, true);
 }
 
-Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(std::span<const ExpertBankWeights_vulkan> experts,
+Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(Span<const ExpertBankWeights_vulkan> experts,
                                                       const std::shared_ptr<VulkanContext>& context)
 {
     if (!context || experts.empty() || experts.size() > 2048
@@ -772,7 +773,7 @@ Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const Exper
     impl.plan = plan;
     const ncnn::Option option = make_vk_opt(*context);
     const size_t storage_size = static_cast<size_t>(plan.storage_size);
-    impl.allocator = std::make_unique<VkWeightAllocator>(context->device(), storage_size, plan.physical_size);
+    impl.allocator = std::unique_ptr<VkWeightAllocator>(new VkWeightAllocator(context->device(), storage_size, plan.physical_size));
 
     const uint32_t weight_format = bank_weight_format(plan.dtype);
     if (!create_bank_pipeline(context, option, expertbank_shader,
@@ -881,7 +882,8 @@ bool ExpertBank_vulkan::record(const ncnn::VkMat& normalized, const ncnn::VkMat&
         dispatch.w = static_cast<int>(((static_cast<uint64_t>(plan.intermediate_columns) + 3) / 4) * 128);
         dispatch.h = static_cast<int>(top_k);
         dispatch.c = normalized.h;
-        const ncnn::VkMat& iq_grids = qnk_uses_iq_grid(plan.dtype) ? d->context->iq_grids() : normalized;
+        const ncnn::VkMat& iq_grid_ref = d->context->iq_grids();
+        const ncnn::VkMat& iq_grids = iq_grid_ref.empty() ? normalized : iq_grid_ref;
         command.record_pipeline_readonly(d->gate_up.get(), {normalized, d->weights, selected, intermediate, iq_grids},
                                          {1, 1, 1, 0, 1}, constants, dispatch);
 

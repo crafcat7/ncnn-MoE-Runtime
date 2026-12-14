@@ -113,7 +113,9 @@ foreach(SOURCE_FILE IN LISTS NCNN_MOE_STYLE_FILES)
         string(REPLACE "template<bool paired>\nstatic void qnk_gemm("
             "static void qnk_gemm(" TEMPLATE_CHECK_TEXT "${TEMPLATE_CHECK_TEXT}")
     endif()
-    if(NOT RELATIVE_FILE STREQUAL "include/ncnn/moe/result.h" AND TEMPLATE_CHECK_TEXT MATCHES "template[ \t]*<")
+    if(NOT (RELATIVE_FILE STREQUAL "include/ncnn/moe/result.h"
+            OR RELATIVE_FILE STREQUAL "include/ncnn/moe/compat.h")
+       AND TEMPLATE_CHECK_TEXT MATCHES "template[ \t]*<")
         string(APPEND NCNN_MOE_STYLE_ERRORS "${RELATIVE_FILE}: avoid templates when a concrete implementation is sufficient\n")
     endif()
 

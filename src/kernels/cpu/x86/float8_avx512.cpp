@@ -3,6 +3,7 @@
 #include "kernels/cpu/x86/x86_internal.h"
 
 #include "kernels/float8.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -123,7 +124,7 @@ void avx512_quantize_float8_e4m3(const float* source,
         }
         for (; index < block_end; ++index)
         {
-            const float normalized = std::clamp(source[index] / scale, -448.0f, 448.0f);
+            const float normalized = clamp_f32(source[index] / scale, -448.0f, 448.0f);
             values[index] = float8_e4m3_to_float(float_to_float8_e4m3(normalized))
                             * scale;
         }

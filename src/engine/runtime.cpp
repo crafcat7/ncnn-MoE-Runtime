@@ -21,6 +21,7 @@
 #include "models/tokenizer.h"
 #include "multimodal/mm.h"
 #include "storage/expertcache.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cstring>
@@ -130,7 +131,7 @@ int Model::encode_text(const char* text, size_t text_len, std::vector<int32_t>* 
         return NCNN_MOE_ERR_UNSUPPORTED;
     try
     {
-        *out_tokens = d->compiled->tokenizer->encode(std::string_view(text ? text : "", text_len));
+        *out_tokens = d->compiled->tokenizer->encode(StringView(text ? text : "", text_len));
         return NCNN_MOE_OK;
     }
     catch (const std::invalid_argument&)
@@ -165,9 +166,9 @@ const std::vector<uint32_t>& Model::vulkan_device_indices() const noexcept
     return (!empty()) ? d->compiled->opt.vulkan_device_indices : empty_indices;
 }
 
-Result<std::vector<int32_t>> Model::encode(std::string_view messages,
+Result<std::vector<int32_t>> Model::encode(StringView messages,
                                            bool enable_thinking,
-                                           std::string_view reasoning_effort,
+                                           StringView reasoning_effort,
                                            bool preserve_thinking) const
 {
     if (empty() || !d->compiled->tokenizer)
@@ -186,7 +187,7 @@ Result<std::vector<int32_t>> Model::encode(std::string_view messages,
     }
 }
 
-Result<std::vector<int32_t>> Model::encode_text(std::string_view text) const
+Result<std::vector<int32_t>> Model::encode_text(StringView text) const
 {
     if (empty() || !d->compiled->tokenizer)
         return Error{ErrorCode::UnsupportedModel, "native text requires supported tokenizer assets in the model directory"};
@@ -245,28 +246,28 @@ const MmInfo& Model::mm_info() const noexcept
     return (!empty()) ? d->compiled->descriptor.mm_info : empty_info;
 }
 
-Result<VisOut> Model::encode_bmp(std::span<const uint8_t> bmp) const
+Result<VisOut> Model::encode_bmp(Span<const uint8_t> bmp) const
 {
     if (empty() || !d->compiled->mm)
         return Error{ErrorCode::UnsupportedModel, "model does not enable multimodal encoding"};
     return d->compiled->mm->enc_bmp(bmp);
 }
 
-Result<VisOut> Model::encode_bmp_frames(std::span<const std::span<const uint8_t>> bmps) const
+Result<VisOut> Model::encode_bmp_frames(Span<const Span<const uint8_t>> bmps) const
 {
     if (empty() || !d->compiled->mm)
         return Error{ErrorCode::UnsupportedModel, "model does not enable multimodal encoding"};
     return d->compiled->mm->enc_bmp_frames(bmps);
 }
 
-Result<std::vector<uint8_t>> Model::decode_bmp(std::span<const int32_t> codes, uint32_t h, uint32_t w) const
+Result<std::vector<uint8_t>> Model::decode_bmp(Span<const int32_t> codes, uint32_t h, uint32_t w) const
 {
     if (empty() || !d->compiled->mm)
         return Error{ErrorCode::UnsupportedModel, "model does not enable multimodal decoding"};
     return d->compiled->mm->dec_bmp(codes, h, w);
 }
 
-Result<AudOut> Model::encode_wav(std::span<const uint8_t> wav) const
+Result<AudOut> Model::encode_wav(Span<const uint8_t> wav) const
 {
     if (empty() || !d->compiled->mm)
         return Error{ErrorCode::UnsupportedModel, "model does not enable audio encoding"};
@@ -366,7 +367,7 @@ int Runtime::load_model(const char* model_path, Model* out_model, const LoadOpti
     out_model->clear();
     auto compiled_model = std::make_shared<CompiledModel>();
     ModelLoader loader(d->runtime_info, d->adapters, opt, *compiled_model);
-    auto ret = loader.load(std::filesystem::path(model_path));
+    auto ret = loader.load(FilePath(model_path));
     if (!ret)
     {
         d->set_error(ret.error().message.c_str());
@@ -410,7 +411,7 @@ const char* Runtime::last_error() const
     return d ? d->error_message : "";
 }
 
-Result<ModelPtr> Runtime::load_model(const std::filesystem::path& model_path, const Option& opt)
+Result<ModelPtr> Runtime::load_model(const FilePath& model_path, const Option& opt)
 {
     auto compiled_model = std::make_shared<CompiledModel>();
     ModelLoader loader(d->runtime_info, d->adapters, opt, *compiled_model);

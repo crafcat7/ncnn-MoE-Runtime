@@ -119,7 +119,8 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled)
             return status.error();
     }
     const std::string layer_name = speculative_layer_prefix(0);
-    CompiledLayerPlan& layer_plan = speculative.net.layer_plans.emplace_back(compiled.net.layer_plans[base_layer_index]);
+    speculative.net.layer_plans.emplace_back(compiled.net.layer_plans[base_layer_index]);
+    CompiledLayerPlan& layer_plan = speculative.net.layer_plans.back();
     layer_plan.layer_id = static_cast<uint32_t>(compiled.descriptor.layers.size());
     layer_plan.vulkan_device_index = compiled.opt.vulkan_device_index;
     layer_plan.hyper_connection = {};
@@ -406,7 +407,8 @@ Result<void> compile_speculative_model(CompiledModel& compiled,
     {
         const std::string layer_name = speculative_layer_prefix(layer_id);
         const MoeDescriptor& moe = draft_layer.moe;
-        CompiledLayerPlan& layer_plan = speculative.net.layer_plans.emplace_back();
+        speculative.net.layer_plans.emplace_back();
+        CompiledLayerPlan& layer_plan = speculative.net.layer_plans.back();
         layer_plan.layer_id = main_layer_count + layer_id;
         layer_plan.vulkan_device_index = compiled.opt.vulkan_device_index;
         layer_plan.attention.norm_epsilon = compiled.descriptor.norm_epsilon;

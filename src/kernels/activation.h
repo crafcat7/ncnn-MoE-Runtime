@@ -1,6 +1,7 @@
 #ifndef NCNN_MOE_ACTIVATION_H
 #define NCNN_MOE_ACTIVATION_H
 
+#include "ncnn/moe/platform.h"
 #include <cmath>
 
 namespace ncnn {
@@ -12,7 +13,7 @@ namespace moe {
 constexpr float gelu_tanh_sqrt_two_over_pi = 0.7978845608028654f;
 constexpr float gelu_tanh_cubic = 0.044715f;
 
-[[nodiscard]] inline float gelu_tanh(float value) noexcept
+NCNN_MOE_NODISCARD inline float gelu_tanh(float value) noexcept
 {
     const float inner = value + gelu_tanh_cubic * value * value * value;
     return 0.5f * value * (1.0f + std::tanh(gelu_tanh_sqrt_two_over_pi * inner));

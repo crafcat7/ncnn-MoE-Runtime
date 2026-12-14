@@ -12,6 +12,7 @@
 #include "backends/dispatch.h"
 #include "engine/cpu.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -165,7 +166,7 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
                 sidecars[i] = art && owner_allows ? &art->qnk_packed : nullptr;
             }
         }
-        const auto sidecar_span = std::span<std::shared_ptr<const QnKPack>* const>(sidecars.data(), matrix_count);
+        const auto sidecar_span = Span<std::shared_ptr<const QnKPack>* const>(sidecars.data(), matrix_count);
         const bool packed = allow_pack && has_flag(optimization_flags, OptimizationCpuPackedWeights);
         const bool use_q8 = qnk_q8_enabled(optimization_flags) && qnk_q8_act(&dtype, 1, true);
         if (matrix_count == 2)
@@ -307,7 +308,7 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
         group_offsets[i + 1] = group_offsets[i] + group_count;
     }
     const int64_t groups = group_offsets[matrix_count];
-    std::array<std::span<const uint16_t>, 4> bfloat16{};
+    std::array<Span<const uint16_t>, 4> bfloat16{};
     if (use_bfloat16)
     {
         for (size_t i = 0; i < matrix_count; ++i)
@@ -415,7 +416,7 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
         const CpuOperatorArtifacts* art = cpu_artifacts(op);
         const bool allow_pack = !art || art->allows_cpu_pack();
         std::array<std::shared_ptr<const QnKPack>*, 1> sidecars = {art && allow_pack ? &art->qnk_packed : nullptr};
-        const auto sidecar_span = std::span<std::shared_ptr<const QnKPack>* const>(sidecars.data(), sidecars.size());
+        const auto sidecar_span = Span<std::shared_ptr<const QnKPack>* const>(sidecars.data(), sidecars.size());
         if (forward_linear_qnk({&matrix},
                                *linear_input,
                                {&output},
@@ -483,7 +484,7 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
     }
     if (matrix.dtype == DType::Float32)
     {
-        const std::span<const float> matrix_values = matrix.float32_values();
+        const Span<const float> matrix_values = matrix.float32_values();
         const auto forward = [&](int64_t output_column) {
             const float* weights = matrix_values.data() + static_cast<size_t>(output_column) * input_columns;
             for (size_t token_index = 0; token_index < input.rows(); ++token_index)
@@ -504,7 +505,7 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
     }
     else if (matrix.dtype == DType::BFloat16)
     {
-        const std::span<const uint16_t> matrix_values = matrix.bfloat16_values();
+        const Span<const uint16_t> matrix_values = matrix.bfloat16_values();
         const auto forward = [&](int64_t output_column) {
             const uint16_t* weights = matrix_values.data()
                                       + static_cast<size_t>(output_column) * input_columns;
@@ -536,7 +537,7 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
     }
     else if (matrix.dtype == DType::Int8)
     {
-        const std::span<const int8_t> matrix_values = matrix.int8_values();
+        const Span<const int8_t> matrix_values = matrix.int8_values();
         const auto forward = [&](int64_t output_column) {
             const int8_t* weights = matrix_values.data() + static_cast<size_t>(output_column) * input_columns;
             const float scale = matrix.quantization_scales[output_column];

@@ -4,10 +4,10 @@
 
 #include "kernels/fastmath.h"
 #include "kernels/vector.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <arm_neon.h>
-#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -75,7 +75,7 @@ static float neon_bfloat16_dot_scalar_tail(const uint16_t* weights, const float*
     }
     result = vaddvq_f32(sum);
     for (; index < count; ++index)
-        result += input[index] * std::bit_cast<float>(static_cast<uint32_t>(weights[index]) << 16);
+        result += input[index] * bit_cast_u32_to_f32(static_cast<uint32_t>(weights[index]) << 16);
     return result;
 }
 
@@ -223,7 +223,7 @@ static void neon_bfloat16_gemm_tile(const uint16_t* weights,
                     sum = vfmaq_f32(sum, vld1q_f32(input + j), vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(w + r * weight_stride + j), 16)));
                 float value = vaddvq_f32(sum);
                 for (; j < input_columns; ++j)
-                    value += input[j] * std::bit_cast<float>(static_cast<uint32_t>(w[r * weight_stride + j]) << 16);
+                    value += input[j] * bit_cast_u32_to_f32(static_cast<uint32_t>(w[r * weight_stride + j]) << 16);
                 output[first_output + r] = value;
             }
         }
@@ -255,7 +255,7 @@ static void neon_bfloat16_gemm_tile(const uint16_t* weights,
                     float sum = vaddvq_f32(sums[token][row]);
                     for (uint32_t tail = column; tail < input_columns; ++tail)
                         sum += input[static_cast<size_t>(token) * input_stride + tail]
-                               * std::bit_cast<float>(static_cast<uint32_t>(tile_weights[static_cast<size_t>(row) * weight_stride + tail]) << 16);
+                               * bit_cast_u32_to_f32(static_cast<uint32_t>(tile_weights[static_cast<size_t>(row) * weight_stride + tail]) << 16);
                     output[static_cast<size_t>(token) * output_stride + first_output + row] = sum;
                 }
             }
@@ -335,7 +335,7 @@ void neon_bfloat16_rms_norm(float* dst,
     }
     for (; i < n; ++i)
     {
-        const float wv = std::bit_cast<float>(static_cast<uint32_t>(w[i]) << 16);
+        const float wv = bit_cast_u32_to_f32(static_cast<uint32_t>(w[i]) << 16);
         dst[i] = src[i] * (wv * inv + off * inv);
     }
 }

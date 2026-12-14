@@ -2,6 +2,7 @@
 #define NCNN_MOE_BACKENDS_VULKAN_CORE_MEMORY_H
 
 #include "backends/vulkan/vulkan.h"
+#include "ncnn/moe/platform.h"
 
 #if NCNN_MOE_WITH_VULKAN
 #include <allocator.h>
@@ -36,8 +37,8 @@ public:
     void fastFree(ncnn::VkImageMemory*) override;
     void clear() override;
 
-    [[nodiscard]] uint64_t physical_bytes() const;
-    [[nodiscard]] uint64_t physical_limit_rejections() const;
+    NCNN_MOE_NODISCARD uint64_t physical_bytes() const;
+    NCNN_MOE_NODISCARD uint64_t physical_limit_rejections() const;
 
     // Graph-arena hooks: retain free blocks, toggle physical growth, and drop obsolete blocks.
     void set_graph_mode(bool allow_growth);
@@ -108,9 +109,9 @@ public:
     void fastFree(ncnn::VkImageMemory*) override;
     void clear() override;
 
-    [[nodiscard]] bool reserve(uint64_t bytes);
-    [[nodiscard]] VulkanGraphArenaSize physical_size() const;
-    [[nodiscard]] bool sealed() const;
+    NCNN_MOE_NODISCARD bool reserve(uint64_t bytes);
+    NCNN_MOE_NODISCARD VulkanGraphArenaSize physical_size() const;
+    NCNN_MOE_NODISCARD bool sealed() const;
 
 private:
     mutable std::mutex mutex;

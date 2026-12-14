@@ -7,10 +7,10 @@
 #include "ops.h"
 #include "storage/weightstore.h"
 #include "vector.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cmath>
-#include <span>
 
 namespace ncnn {
 namespace moe {
@@ -94,7 +94,7 @@ static Result<void> forward_gated_residual(const ActivationBuffer& input,
 
     ActivationBuffer& normalized = scratch.normalized;
     normalized.reset(input.rows(), expanded_size, false);
-    const std::span<const uint16_t> norm = norm_weight.bfloat16_values();
+    const Span<const uint16_t> norm = norm_weight.bfloat16_values();
     for (size_t row_index = 0; row_index < input.rows(); ++row_index)
     {
         const float* source = input.row(row_index);

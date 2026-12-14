@@ -3,13 +3,13 @@
 
 #include "ncnn/moe/platform.h"
 #include "ncnn/moe/types.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <list>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -75,10 +75,10 @@ public:
 
     // Admission is asynchronous and best effort.
     virtual void admit(std::string key, std::shared_ptr<const TensorData> gate_up, std::shared_ptr<const TensorData> down, ExpertVictimExecutionMetadata execution = {}) = 0;
-    [[nodiscard]] virtual std::optional<ExpertVictimPair> restore(const std::string& key, const TensorData& gate_up_source, const TensorData& down_source) = 0;
+    NCNN_MOE_NODISCARD virtual Optional<ExpertVictimPair> restore(const std::string& key, const TensorData& gate_up_source, const TensorData& down_source) = 0;
     virtual void wait_for_background_work() = 0;
-    [[nodiscard]] virtual ExpertVictimCacheStatistics statistics() const = 0;
-    [[nodiscard]] virtual uint64_t capacity() const noexcept = 0;
+    NCNN_MOE_NODISCARD virtual ExpertVictimCacheStatistics statistics() const = 0;
+    NCNN_MOE_NODISCARD virtual uint64_t capacity() const noexcept = 0;
 };
 
 class ReuseFilteredExpertVictimCache final : public ExpertVictimCache
@@ -93,9 +93,9 @@ public:
                std::shared_ptr<const TensorData> down,
                ExpertVictimExecutionMetadata execution) override;
 
-    std::optional<ExpertVictimPair> restore(const std::string& key,
-                                            const TensorData& gate_up_source,
-                                            const TensorData& down_source) override;
+    Optional<ExpertVictimPair> restore(const std::string& key,
+                                       const TensorData& gate_up_source,
+                                       const TensorData& down_source) override;
 
     void wait_for_background_work() override;
 
@@ -134,9 +134,9 @@ public:
                std::shared_ptr<const TensorData> down,
                ExpertVictimExecutionMetadata execution) override;
 
-    std::optional<ExpertVictimPair> restore(const std::string& key,
-                                            const TensorData& gate_up_source,
-                                            const TensorData& down_source) override;
+    Optional<ExpertVictimPair> restore(const std::string& key,
+                                       const TensorData& gate_up_source,
+                                       const TensorData& down_source) override;
 
     void wait_for_background_work() override;
 
@@ -152,10 +152,10 @@ private:
 };
 
 // Payload-bounded reuse filter for upper-cache evictions.
-[[nodiscard]] std::shared_ptr<ExpertVictimCache> create_reuse_victim_cache(std::shared_ptr<ExpertVictimCache> inner, uint32_t reuse_probe_interval);
+NCNN_MOE_NODISCARD std::shared_ptr<ExpertVictimCache> create_reuse_victim_cache(std::shared_ptr<ExpertVictimCache> inner, uint32_t reuse_probe_interval);
 
 // Deterministic sharding across independent cache devices.
-[[nodiscard]] std::shared_ptr<ExpertVictimCache> create_sharded_victim_cache(std::vector<std::shared_ptr<ExpertVictimCache>> shards);
+NCNN_MOE_NODISCARD std::shared_ptr<ExpertVictimCache> create_sharded_victim_cache(std::vector<std::shared_ptr<ExpertVictimCache>> shards);
 
 } // namespace moe
 } // namespace ncnn

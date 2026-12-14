@@ -16,7 +16,7 @@ namespace ncnn {
 namespace moe {
 
 using TensorHandle = uint32_t;
-inline constexpr TensorHandle invalid_tensor_handle = std::numeric_limits<TensorHandle>::max();
+static constexpr TensorHandle invalid_tensor_handle = std::numeric_limits<TensorHandle>::max();
 
 // Immutable model weights are owned by this store.  Backend compilation
 // products are deliberately kept in CompiledOperatorTable and never attached
@@ -24,21 +24,21 @@ inline constexpr TensorHandle invalid_tensor_handle = std::numeric_limits<Tensor
 class WeightStore
 {
 public:
-    [[nodiscard]] Result<TensorHandle> add(std::string name, TensorData tensor);
+    NCNN_MOE_NODISCARD Result<TensorHandle> add(std::string name, TensorData tensor);
     void finalize() noexcept;
-    [[nodiscard]] const TensorData& at(TensorHandle handle) const
+    NCNN_MOE_NODISCARD const TensorData& at(TensorHandle handle) const
     {
         assert(handle < tensors.size());
         return tensors[handle];
     }
-    [[nodiscard]] TensorData& at_mutable(TensorHandle handle)
+    NCNN_MOE_NODISCARD TensorData& at_mutable(TensorHandle handle)
     {
         assert(handle < tensors.size());
         return tensors[handle];
     }
     // Name lookup is retained during compilation; finalize drops this index for existing weights.
-    [[nodiscard]] TensorHandle find_handle(const std::string& name) const noexcept;
-    [[nodiscard]] size_t size() const noexcept
+    NCNN_MOE_NODISCARD TensorHandle find_handle(const std::string& name) const noexcept;
+    NCNN_MOE_NODISCARD size_t size() const noexcept
     {
         return tensors.size();
     }

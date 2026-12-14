@@ -4,10 +4,10 @@
 #include "modeladapter.h"
 #include "safetensors.h"
 #include "tensornames.h"
+#include "ncnn/moe/compat.h"
 
 #include <cmath>
 #include <limits>
-#include <optional>
 #include <utility>
 
 namespace ncnn {
@@ -122,7 +122,7 @@ Result<MoeModelDescriptor> Qwen3Adapter::parse_model(const ModelPackage& package
     descriptor.activation_dtype = weight_dtype;
     descriptor.kv_cache_dtype = weight_dtype;
 
-    std::optional<SafetensorsArchive> archive;
+    Optional<SafetensorsArchive> archive;
     if (!package.root.empty() || !package.weights_path.empty())
     {
         auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, json);

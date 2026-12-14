@@ -6,13 +6,13 @@
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/sampler.h"
 #include "ncnn/moe/statistics.h"
+#include "ncnn/moe/compat.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include <functional>
 #include <memory>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -81,15 +81,15 @@ struct SessionOptions
 struct MultimodalEmbeddingSpan
 {
     uint32_t row_begin = 0;
-    std::span<const float> values;
+    Span<const float> values;
     uint32_t modality = 0;
 };
 
 // Multimodal prefill payload carrying embedding overrides and mRoPE positions.
 struct MultimodalPrefill
 {
-    std::span<const MultimodalEmbeddingSpan> embedding_spans;
-    std::span<const int64_t> mrope_positions;
+    Span<const MultimodalEmbeddingSpan> embedding_spans;
+    Span<const int64_t> mrope_positions;
 };
 
 // Runs prompt prefill on a bound Session and optionally computes final logits.
@@ -211,33 +211,33 @@ public:
     size_t logits_size() const;
 
     // Runs prefill and returns the final token logits.
-    [[nodiscard]] Result<PrefillResult> prefill(std::span<const int32_t> input_ids,
-                                                const MultimodalPrefill* multimodal = nullptr);
+    NCNN_MOE_NODISCARD Result<PrefillResult> prefill(Span<const int32_t> input_ids,
+                                                     const MultimodalPrefill* multimodal = nullptr);
 
     // Runs one decode step and returns the token logits.
-    [[nodiscard]] Result<DecodeResult> decode(int32_t input_id);
+    NCNN_MOE_NODISCARD Result<DecodeResult> decode(int32_t input_id);
 
     // Samples one token from logits using the session sampler.
-    [[nodiscard]] Result<SampledToken> sample(std::span<const float> logits, const SamplingOptions& opt = {});
+    NCNN_MOE_NODISCARD Result<SampledToken> sample(Span<const float> logits, const SamplingOptions& opt = {});
 
     // Runs prefill followed by autoregressive or speculative generation.
-    [[nodiscard]] Result<GenerationResult> generate(std::span<const int32_t> input_ids,
-                                                    const GenerationOptions& opt = {},
-                                                    TokenStreamCallback on_token = {},
-                                                    TokenTextDecoder decode_text = {},
-                                                    const MultimodalPrefill* multimodal = nullptr);
+    NCNN_MOE_NODISCARD Result<GenerationResult> generate(Span<const int32_t> input_ids,
+                                                         const GenerationOptions& opt = {},
+                                                         TokenStreamCallback on_token = {},
+                                                         TokenTextDecoder decode_text = {},
+                                                         const MultimodalPrefill* multimodal = nullptr);
 
     // Resets KV/recurrent caches and execution state while keeping reusable scratch.
-    [[nodiscard]] Result<void> reset();
+    NCNN_MOE_NODISCARD Result<void> reset();
 
     // Returns the committed token count without acquiring the session mutex.
-    [[nodiscard]] uint64_t sequence_length() const noexcept;
+    NCNN_MOE_NODISCARD uint64_t sequence_length() const noexcept;
 
     // Returns a snapshot of session and cache statistics.
-    [[nodiscard]] SessionStatistics statistics() const;
+    NCNN_MOE_NODISCARD SessionStatistics statistics() const;
 
     // Returns timing and counter metrics for the latest generation.
-    [[nodiscard]] SessionMetrics metrics() const;
+    NCNN_MOE_NODISCARD SessionMetrics metrics() const;
 
 private:
     explicit Session(std::shared_ptr<const CompiledModel> _compiled, const SessionOptions& opt);

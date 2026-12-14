@@ -2,6 +2,7 @@
 #define NCNN_MOE_ATTENTIONDECODE_VULKAN_H
 
 #include "backends/vulkan/core/context.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -63,9 +64,9 @@ struct AttentionDecodePlan
 
 // Workspace bound uses scratch_split_capacity since split count can decrease at tile boundaries.
 // Each split/head stores D numerator floats followed by max and sum.
-[[nodiscard]] inline bool make_attention_decode_plan(const AttentionDecodeCapabilities& capabilities,
-                                                     const AttentionDecodeShape& shape,
-                                                     AttentionDecodePlan& destination) noexcept
+NCNN_MOE_NODISCARD inline bool make_attention_decode_plan(const AttentionDecodeCapabilities& capabilities,
+                                                          const AttentionDecodeShape& shape,
+                                                          AttentionDecodePlan& destination) noexcept
 {
     destination = {};
     destination.shape = shape;
@@ -136,28 +137,28 @@ struct AttentionDecodePlan
 
 #if NCNN_MOE_WITH_VULKAN
 
-[[nodiscard]] AttentionDecodeCapabilities query_attention_decode_capabilities(const ncnn::GpuInfo& info);
-[[nodiscard]] uint32_t query_attention_device_parallelism(const ncnn::GpuInfo& info);
+NCNN_MOE_NODISCARD AttentionDecodeCapabilities query_attention_decode_capabilities(const ncnn::GpuInfo& info);
+NCNN_MOE_NODISCARD uint32_t query_attention_device_parallelism(const ncnn::GpuInfo& info);
 
 class AttentionDecodeVulkan
 {
 public:
-    [[nodiscard]] bool create(const std::shared_ptr<VulkanContext>& context,
-                              const ncnn::Option& option,
-                              const AttentionDecodePlan& plan);
+    NCNN_MOE_NODISCARD bool create(const std::shared_ptr<VulkanContext>& context,
+                                   const ncnn::Option& option,
+                                   const AttentionDecodePlan& plan);
 
     // Caller owns command submission and retains workspace through completion.
-    [[nodiscard]] bool record(const AttentionDecodePlan& plan,
-                              const ncnn::VkMat& query,
-                              const ncnn::VkMat& key,
-                              const ncnn::VkMat& value,
-                              const ncnn::VkMat& sinks,
-                              bool attention_sink,
-                              float scale,
-                              ncnn::VkMat& output,
-                              ncnn::VkCompute& command,
-                              ncnn::VkAllocator* allocator,
-                              std::vector<ncnn::VkMat>& workspace) const;
+    NCNN_MOE_NODISCARD bool record(const AttentionDecodePlan& plan,
+                                   const ncnn::VkMat& query,
+                                   const ncnn::VkMat& key,
+                                   const ncnn::VkMat& value,
+                                   const ncnn::VkMat& sinks,
+                                   bool attention_sink,
+                                   float scale,
+                                   ncnn::VkMat& output,
+                                   ncnn::VkCompute& command,
+                                   ncnn::VkAllocator* allocator,
+                                   std::vector<ncnn::VkMat>& workspace) const;
 
 private:
     std::shared_ptr<VulkanContext> context;

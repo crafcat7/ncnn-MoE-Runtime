@@ -5,6 +5,8 @@
 #include "backends/vulkan/core/transfer.h"
 #include "kernels/activationbuffer.h"
 #include "kernels/iq_quants.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <layer.h>
 
@@ -194,7 +196,7 @@ bool copy_staging_to_cpu_batch(ncnn::VkMat& staging, ActivationBuffer& output)
     if (mapped.empty() || !mapped.data || output.bytes().size() != row_bytes * output.rows())
         return false;
 
-    const auto* src = static_cast<const std::byte*>(mapped.data);
+    const auto* src = static_cast<const uint8_t*>(mapped.data);
     for (size_t r = 0; r < output.rows(); ++r)
         std::memcpy(output.mutable_row_bytes(r).data(), src + r * row_bytes, row_bytes);
 
@@ -204,8 +206,8 @@ bool copy_staging_to_cpu_batch(ncnn::VkMat& staging, ActivationBuffer& output)
 }
 
 bool copy_staging_to_cpu_batches(ncnn::VkMat& staging,
-                                 std::span<const ActivationBuffer*> inputs,
-                                 std::span<ActivationBuffer*> outputs,
+                                 Span<const ActivationBuffer*> inputs,
+                                 Span<ActivationBuffer*> outputs,
                                  uint32_t cols)
 {
     if (inputs.empty() || inputs.size() != outputs.size() || cols == 0
@@ -262,7 +264,7 @@ bool copy_staging_to_cpu_batches(ncnn::VkMat& staging,
     for (size_t i = 0; i < outputs.size(); ++i)
         outputs[i]->reset(inputs[i]->rows(), cols, false);
 
-    const auto* src = static_cast<const std::byte*>(mapped.data);
+    const auto* src = static_cast<const uint8_t*>(mapped.data);
     size_t row_offset = 0;
     for (size_t i = 0; i < outputs.size(); ++i)
     {
@@ -350,7 +352,7 @@ int submit_wait(ncnn::VkCompute& cmd, const ncnn::VulkanDevice* probe_device)
 }
 
 void drain_queue_family(const ncnn::VulkanDevice* device, uint32_t family,
-                        std::span<VkQueue> queues) noexcept
+                        Span<VkQueue> queues) noexcept
 {
     for (VkQueue& q : queues)
     {
@@ -548,7 +550,7 @@ void compute_yarn_inv_freq(uint32_t rope_dim, uint32_t active_dim, float theta,
 
         const float freq_inter = freq_extra / scale;
         const float linear = (static_cast<float>(i) - low) / (high - low);
-        const float ramp = std::clamp(linear, 0.0f, 1.0f);
+        const float ramp = clamp_f32(linear, 0.0f, 1.0f);
         out[i] = freq_inter * ramp + freq_extra * (1.0f - ramp);
     }
 }
@@ -570,16 +572,17 @@ VulkanContext::VulkanContext(ncnn::VulkanDevice* device, VulkanRuntimePtr _runti
     retired_head.init(0);
     try
     {
-        weight_transfer_pool = std::make_unique<VkTransferPool>(device);
-        graph_allocator = std::make_unique<VkGraphAllocator>(device);
+        weight_transfer_pool = std::unique_ptr<VkTransferPool>(new VkTransferPool(device));
+        graph_allocator = std::unique_ptr<VkGraphAllocator>(new VkGraphAllocator(device));
         blob_alloc = graph_allocator.get();
-        kv_alloc = std::make_unique<VkKvAllocator>(device);
+        kv_alloc = std::unique_ptr<VkKvAllocator>(new VkKvAllocator(device));
         staging_alloc = device->acquire_staging_allocator();
 
         for (VkTransferSlot& slot : transfer_slots)
             slot.staging_allocator = device->acquire_staging_allocator();
         for (VkTransferSlot& slot : transfer_slots)
             slot.command = new ncnn::VkCompute(device);
+        load_iq_grids();
     }
     catch (...)
     {
@@ -670,7 +673,7 @@ static void write_u64_words(uint32_t* dst, const uint64_t* src, size_t count) no
     }
 }
 
-void VulkanContext::load_iq_grids() const noexcept
+void VulkanContext::load_iq_grids() noexcept
 {
     try
     {
@@ -704,6 +707,7 @@ void VulkanContext::load_iq_grids() const noexcept
             return;
         }
         iq_grid_buffer = uploaded;
+        rearm_read(iq_grid_buffer);
     }
     catch (...)
     {
@@ -911,8 +915,17 @@ std::shared_ptr<ncnn::Pipeline> VulkanContext::cache_pipeline(const char* src, u
     pipeline_cache_mutex.lock();
     try
     {
-        auto [it, inserted] = pipelines.try_emplace(ShaderKey{src, variant}, std::move(pipe));
-        out = it->second;
+        const ShaderKey key{src, variant};
+        const auto existing = pipelines.find(key);
+        if (existing != pipelines.end())
+        {
+            out = existing->second;
+        }
+        else
+        {
+            auto inserted = pipelines.emplace(key, std::move(pipe));
+            out = inserted.first->second;
+        }
     }
     catch (...)
     {
@@ -921,7 +934,10 @@ std::shared_ptr<ncnn::Pipeline> VulkanContext::cache_pipeline(const char* src, u
     }
     pipeline_cache_mutex.unlock();
     if (pipe)
-        retire([dup = std::move(pipe)]() mutable { dup.reset(); });
+    {
+        std::shared_ptr<ncnn::Pipeline> dup = std::move(pipe);
+        retire([dup]() mutable { dup.reset(); });
+    }
     return out;
 }
 

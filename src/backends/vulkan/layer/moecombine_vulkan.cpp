@@ -4,9 +4,10 @@
 #include "backends/vulkan/core/tensor.h"
 #include "kernels/vulkan/moe_combine.comp.hex.h"
 #include "kernels/vulkan/moe_combine_single_row.comp.hex.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <bit>
 #include <mutex>
 #include <new>
 #include <utility>
@@ -124,7 +125,7 @@ const std::shared_ptr<ncnn::Pipeline>& MoeCombine_vulkan::pipeline() const noexc
     return d->pipeline;
 }
 
-bool MoeCombine_vulkan::forward(std::span<const MoeCombineInput_vulkan> inputs,
+bool MoeCombine_vulkan::forward(Span<const MoeCombineInput_vulkan> inputs,
                                 size_t rows, uint32_t columns,
                                 const ActivationBuffer* shared_host,
                                 std::shared_ptr<const DeviceTensor_vulkan> shared_device,
@@ -148,7 +149,7 @@ bool MoeCombine_vulkan::forward(std::span<const MoeCombineInput_vulkan> inputs,
     return prepared && prepared->combine(inputs, rows, columns, shared_host, std::move(shared_device), output);
 }
 
-bool MoeCombine_vulkan::record_inputs(std::span<const MoeCombineInput_vulkan> inputs,
+bool MoeCombine_vulkan::record_inputs(Span<const MoeCombineInput_vulkan> inputs,
                                       size_t rows, uint32_t columns,
                                       const ActivationBuffer* shared_host,
                                       const std::shared_ptr<const DeviceTensor_vulkan>& shared_device,
@@ -176,7 +177,8 @@ bool MoeCombine_vulkan::record_inputs(std::span<const MoeCombineInput_vulkan> in
         {
             if (!input.host)
                 return false;
-            auto& staging = temporaries.emplace_back();
+            temporaries.emplace_back();
+            auto& staging = temporaries.back();
             ncnn::VkMat source;
             if (!fill_staging_upload(*input.host, staging, context->staging_allocator())
                 || !record_mapped_upload(staging, source, cmd, opt))
@@ -200,7 +202,8 @@ bool MoeCombine_vulkan::record_inputs(std::span<const MoeCombineInput_vulkan> in
     }
     else if (has_shared_host)
     {
-        auto& staging = temporaries.emplace_back();
+        temporaries.emplace_back();
+        auto& staging = temporaries.back();
         if (!fill_staging_upload(*shared_host, staging, context->staging_allocator())
             || !record_mapped_upload(staging, shared_mat, cmd, opt))
             return false;
@@ -220,9 +223,9 @@ bool MoeCombine_vulkan::record(const MoeCombinePending_vulkan& pending, ncnn::Vk
     views.reserve(pending.d->inputs.size());
     for (const auto& input : pending.d->inputs)
     {
-        const std::span<const ExpertRoute> routes = input.routes.empty()
-                                                        ? std::span<const ExpertRoute>(&input.single_route, 1)
-                                                        : std::span<const ExpertRoute>(input.routes);
+        const Span<const ExpertRoute> routes = input.routes.empty()
+                                                   ? Span<const ExpertRoute>(&input.single_route, 1)
+                                                   : Span<const ExpertRoute>(input.routes);
         views.push_back({&input.host, input.device, routes});
     }
 
@@ -230,7 +233,7 @@ bool MoeCombine_vulkan::record(const MoeCombinePending_vulkan& pending, ncnn::Vk
                          pending.d->shared_device, output, command, storage, uploads);
 }
 
-bool MoeCombine_vulkan::record_device_inputs(std::span<const MoeCombineDeviceInput_vulkan> inputs,
+bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vulkan> inputs,
                                              size_t rows, uint32_t columns, ncnn::VkMat& output,
                                              ncnn::VkCompute& command, std::vector<ncnn::VkMat>& storage,
                                              const ncnn::VkMat* shared, uint64_t* recorded_dispatches) const
@@ -240,7 +243,7 @@ bool MoeCombine_vulkan::record_device_inputs(std::span<const MoeCombineDeviceInp
         return false;
 
     const bool single_row = rows == 1 && !inputs.empty() && d->single_row_pipeline
-                            && std::all_of(inputs.begin(), inputs.end(), [](const auto& input) {
+                            && std::all_of(inputs.begin(), inputs.end(), [](const MoeCombineDeviceInput_vulkan& input) {
                                    return input.routes.size() == 1 && input.routes.front().token_index == 0;
                                });
     if (single_row)
@@ -304,7 +307,8 @@ bool MoeCombine_vulkan::record_device_inputs(std::span<const MoeCombineDeviceInp
     std::vector<uint32_t> next(rows);
     for (const auto& input : inputs)
     {
-        auto& staging = storage.emplace_back();
+        storage.emplace_back();
+        auto& staging = storage.back();
         const size_t offset_words = rows + 1;
         staging.create(static_cast<int>(offset_words + input.routes.size() * 2),
                        sizeof(uint32_t), d->context->staging_allocator());
@@ -325,7 +329,7 @@ bool MoeCombine_vulkan::record_device_inputs(std::span<const MoeCombineDeviceInp
             // order within this Expert, even when token ids are unsorted.
             const size_t destination = offset_words + next[input.routes[index].token_index]++ * size_t(2);
             values[destination] = static_cast<uint32_t>(index);
-            values[destination + 1] = std::bit_cast<uint32_t>(input.routes[index].weight);
+            values[destination + 1] = bit_cast_f32_to_u32(input.routes[index].weight);
         }
 
         ncnn::VkMat routes;
@@ -353,7 +357,7 @@ bool MoeCombine_vulkan::record_device_inputs(std::span<const MoeCombineDeviceInp
     return true;
 }
 
-std::shared_ptr<MoeCombinePending_vulkan> MoeCombine_vulkan::prepare(std::span<const MoeCombineInput_vulkan> inputs,
+std::shared_ptr<MoeCombinePending_vulkan> MoeCombine_vulkan::prepare(Span<const MoeCombineInput_vulkan> inputs,
                                                                      size_t rows, uint32_t columns,
                                                                      const ActivationBuffer* shared_host,
                                                                      std::shared_ptr<const DeviceTensor_vulkan> shared_device) const
@@ -367,7 +371,8 @@ std::shared_ptr<MoeCombinePending_vulkan> MoeCombine_vulkan::prepare(std::span<c
         pending->d->inputs.reserve(inputs.size());
         for (const auto& input : inputs)
         {
-            auto& owned = pending->d->inputs.emplace_back();
+            pending->d->inputs.emplace_back();
+            auto& owned = pending->d->inputs.back();
             if (input.routes.size() == 1)
                 owned.single_route = input.routes.front();
             else
@@ -392,7 +397,7 @@ std::shared_ptr<MoeCombinePending_vulkan> MoeCombine_vulkan::prepare(std::span<c
     }
 }
 
-bool MoeCombine_vulkan::combine(std::span<const MoeCombineInput_vulkan> inputs,
+bool MoeCombine_vulkan::combine(Span<const MoeCombineInput_vulkan> inputs,
                                 size_t rows, uint32_t columns,
                                 const ActivationBuffer* shared_host,
                                 std::shared_ptr<const DeviceTensor_vulkan> shared_device,

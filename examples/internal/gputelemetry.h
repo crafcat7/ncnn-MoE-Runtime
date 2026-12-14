@@ -2,10 +2,10 @@
 #define NCNN_MOE_GPUTELEMETRY_H
 
 #include "ncnn/moe/runtime.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 
 namespace ncnn {
@@ -16,15 +16,15 @@ struct EffectiveOption;
 struct GpuTelemetrySample
 {
     bool active = false;
-    std::optional<uint32_t> device_index;
+    Optional<uint32_t> device_index;
     uint32_t vendor_id = 0;
     std::string device_name;
     std::string provider = "none";
     std::string reason = "unavailable";
-    std::optional<double> utilization_percent;
-    std::optional<double> memory_utilization_percent;
-    std::optional<uint64_t> used_bytes;
-    std::optional<uint64_t> total_bytes;
+    Optional<double> utilization_percent;
+    Optional<double> memory_utilization_percent;
+    Optional<uint64_t> used_bytes;
+    Optional<uint64_t> total_bytes;
 };
 
 // Samples vendor GPU telemetry without making NVML a build-time dependency.
@@ -43,7 +43,7 @@ public:
     GpuTelemetrySampler(const GpuTelemetrySampler&) = delete;
     GpuTelemetrySampler& operator=(const GpuTelemetrySampler&) = delete;
 
-    [[nodiscard]] GpuTelemetrySample sample() const;
+    NCNN_MOE_NODISCARD GpuTelemetrySample sample() const;
 };
 
 } // namespace moe

@@ -11,6 +11,7 @@
 #include "session_private.h"
 #include "sessionstate.h"
 #include "storage/expertcache.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -23,7 +24,6 @@
 #include <exception>
 #include <limits>
 #include <mutex>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -84,8 +84,8 @@ static ErrorCode status_code_to_error_code(int status)
     }
 }
 
-[[nodiscard]] static Result<void> validate_token_ids(const MoeModelDescriptor& descriptor,
-                                                     std::span<const int32_t> input_ids)
+NCNN_MOE_NODISCARD static Result<void> validate_token_ids(const MoeModelDescriptor& descriptor,
+                                                          Span<const int32_t> input_ids)
 {
     for (int32_t token_id : input_ids)
     {
@@ -95,7 +95,7 @@ static ErrorCode status_code_to_error_code(int status)
     return {};
 }
 
-[[nodiscard]] static Result<void> validate_execution_state(const SessionState& state)
+NCNN_MOE_NODISCARD static Result<void> validate_execution_state(const SessionState& state)
 {
     if (state.execution_failed)
         return Error{ErrorCode::InternalError, execution_failure_error_message};
@@ -313,7 +313,7 @@ int Prefill::run(const int32_t* input_ids,
     session->d->mutex.lock();
     try
     {
-        const std::span<const int32_t> tokens(input_ids, count);
+        const Span<const int32_t> tokens(input_ids, count);
         auto executed = session->d->prefill_unlocked(tokens, multimodal, compute_logits);
         if (!executed)
         {
@@ -604,7 +604,7 @@ void SessionPrivate::commit_execution(uint64_t prefill_tokens, uint64_t decode_t
     state->execution_failed = false;
 }
 
-Result<void> SessionPrivate::prefill_unlocked(std::span<const int32_t> input_ids,
+Result<void> SessionPrivate::prefill_unlocked(Span<const int32_t> input_ids,
                                               const MultimodalPrefill* multimodal,
                                               int compute_logits)
 {
@@ -673,7 +673,7 @@ Result<void> SessionPrivate::prefill_unlocked(std::span<const int32_t> input_ids
                 chunk_cap = chunk_size;
             }
         }
-        const std::span<const int32_t> chunk = input_ids.subspan(processed_tokens, chunk_size);
+        const Span<const int32_t> chunk = input_ids.subspan(processed_tokens, chunk_size);
         std::vector<EmbeddingOverride> overrides;
         if (multimodal != nullptr)
         {
@@ -698,7 +698,7 @@ Result<void> SessionPrivate::prefill_unlocked(std::span<const int32_t> input_ids
                 overrides.push_back(override);
             }
         }
-        std::span<const int64_t> chunk_positions;
+        Span<const int64_t> chunk_positions;
         if (multimodal != nullptr && !multimodal->mrope_positions.empty())
         {
             chunk_positions = multimodal->mrope_positions.subspan(processed_tokens * 3,
@@ -748,7 +748,7 @@ Result<void> SessionPrivate::prefill_unlocked(std::span<const int32_t> input_ids
     return {};
 }
 
-Result<PrefillResult> Session::prefill(std::span<const int32_t> input_ids, const MultimodalPrefill* multimodal)
+Result<PrefillResult> Session::prefill(Span<const int32_t> input_ids, const MultimodalPrefill* multimodal)
 {
     if (empty())
         return Error{ErrorCode::InvalidArgument, "session is empty"};
@@ -799,7 +799,7 @@ Result<void> SessionPrivate::decode_unlocked(int32_t input_id, int compute_logit
     stats_scratch = stats;
     SessionStatistics& updated_statistics = stats_scratch;
     std::array<int64_t, 3> decode_position{};
-    std::span<const int64_t> decode_positions;
+    Span<const int64_t> decode_positions;
     if (mrope_active)
     {
         decode_position = {mrope_next_position, mrope_next_position, mrope_next_position};
@@ -808,7 +808,7 @@ Result<void> SessionPrivate::decode_unlocked(int32_t input_id, int compute_logit
     const LogitsOutput logits_output = compute_logits ? LogitsOutput::All : LogitsOutput::None;
     auto executed = forward_model(model, input, updated_statistics, *state, token_count,
                                   logits_output,
-                                  std::span<const EmbeddingOverride>{},
+                                  Span<const EmbeddingOverride>{},
                                   decode_positions);
     if (!executed)
         return executed.error();
@@ -944,7 +944,7 @@ static bool contains_token(const std::vector<int32_t>& tokens, int32_t token)
     return std::find(tokens.begin(), tokens.end(), token) != tokens.end();
 }
 
-Result<GenerationResult> Session::generate(std::span<const int32_t> input_ids, const GenerationOptions& opt, TokenStreamCallback on_token, TokenTextDecoder decode_text, const MultimodalPrefill* multimodal)
+Result<GenerationResult> Session::generate(Span<const int32_t> input_ids, const GenerationOptions& opt, TokenStreamCallback on_token, TokenTextDecoder decode_text, const MultimodalPrefill* multimodal)
 {
     if (empty())
         return Error{ErrorCode::InvalidArgument, "session is empty"};
@@ -1022,7 +1022,7 @@ Result<bool> SessionPrivate::emit_token(StreamToken& token, const TokenStreamCal
     return continue_generation;
 }
 
-Result<GenerationResult> SessionPrivate::generate_unlocked(std::span<const int32_t> input_ids, const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock, const MultimodalPrefill* multimodal)
+Result<GenerationResult> SessionPrivate::generate_unlocked(Span<const int32_t> input_ids, const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock, const MultimodalPrefill* multimodal)
 {
     const CompiledModel& model = *compiled;
     const bool use_speculative = use_speculative_context
@@ -1090,7 +1090,7 @@ Result<GenerationResult> SessionPrivate::generate_speculative(const GenerationOp
     const bool use_mtp = compiled.speculative.kind
                          == SpeculativeModelKind::Mtp;
     const auto begin_cache =
-        [use_mtp](std::span<LayerCache> caches,
+        [use_mtp](Span<LayerCache> caches,
                   size_t expected_rows,
                   bool window = false) -> Result<void> {
         if (use_mtp)
@@ -1103,7 +1103,7 @@ Result<GenerationResult> SessionPrivate::generate_speculative(const GenerationOp
         return {};
     };
     const auto finish_cache =
-        [this, use_mtp](std::span<LayerCache> caches,
+        [this, use_mtp](Span<LayerCache> caches,
                         size_t committed_rows) -> Result<void> {
         const bool previous_execution_failure = state->execution_failed;
         state->execution_failed = true;
@@ -1221,7 +1221,7 @@ Result<GenerationResult> SessionPrivate::generate_speculative(const GenerationOp
                                                 *state,
                                                 token_count,
                                                 proposal,
-                                                [this, &opt](std::span<const float> draft_logits)
+                                                [this, &opt](Span<const float> draft_logits)
                                                     -> Result<int32_t> {
                                                     auto sampled = sample_unlocked(draft_logits,
                                                                                    opt.sampling);
@@ -1305,8 +1305,8 @@ Result<GenerationResult> SessionPrivate::generate_speculative(const GenerationOp
                          index < verify_input_ids.size();
                          ++index)
                     {
-                        const std::span<const int32_t> input(&verify_input_ids[index],
-                                                             1);
+                        const Span<const int32_t> input(&verify_input_ids[index],
+                                                        1);
                         auto executed = forward_model(compiled,
                                                       input,
                                                       stats_scratch,
@@ -1370,11 +1370,11 @@ Result<GenerationResult> SessionPrivate::generate_speculative(const GenerationOp
                     return rolled_back.error();
                 return verified.error();
             }
-            const auto target_row_at = [&](size_t row) -> std::span<const float> {
+            const auto target_row_at = [&](size_t row) -> Span<const float> {
                 if (use_mtp && !window_verify)
                     return sequential_logits[row].values();
-                return std::span<const float>(state->logits.row(row),
-                                              state->logits.columns());
+                return Span<const float>(state->logits.row(row),
+                                         state->logits.columns());
             };
             // Verification rows are consumed before callbacks can reuse state.logits.
             size_t accepted = 0;
@@ -1403,8 +1403,8 @@ Result<GenerationResult> SessionPrivate::generate_speculative(const GenerationOp
                 {
                     float target_normalizer = 0.0f;
                     float draft_normalizer = 0.0f;
-                    const std::span<const float> target_row = target_row_at(accepted);
-                    const std::span<const float> draft_row = proposal.logits[accepted].values();
+                    const Span<const float> target_row = target_row_at(accepted);
+                    const Span<const float> draft_row = proposal.logits[accepted].values();
                     const int target_rc = sampler.build_distribution(target_row.data(),
                                                                      target_row.size(),
                                                                      opt.sampling,
@@ -1489,7 +1489,7 @@ Result<GenerationResult> SessionPrivate::generate_speculative(const GenerationOp
                         return Error{status_code_to_error_code(residual_rc), sampler.last_error()};
                     return residual_token;
                 }
-                std::span<const float> target_row;
+                Span<const float> target_row;
                 if (use_mtp && !window_verify)
                 {
                     target_row = accepted < draft_count
@@ -1498,8 +1498,8 @@ Result<GenerationResult> SessionPrivate::generate_speculative(const GenerationOp
                 }
                 else
                 {
-                    target_row = std::span<const float>(state->logits.row(accepted),
-                                                        state->logits.columns());
+                    target_row = Span<const float>(state->logits.row(accepted),
+                                                   state->logits.columns());
                 }
                 return sample_unlocked(target_row, opt.sampling);
             }();
@@ -1629,7 +1629,7 @@ Result<GenerationResult> SessionPrivate::generate_speculative(const GenerationOp
     }
 }
 
-Result<SampledToken> SessionPrivate::sample_unlocked(std::span<const float> logits,
+Result<SampledToken> SessionPrivate::sample_unlocked(Span<const float> logits,
                                                      const SamplingOptions& opt)
 {
     SampledToken selected;
@@ -1639,7 +1639,7 @@ Result<SampledToken> SessionPrivate::sample_unlocked(std::span<const float> logi
     return selected;
 }
 
-Result<SampledToken> Session::sample(std::span<const float> logits, const SamplingOptions& opt)
+Result<SampledToken> Session::sample(Span<const float> logits, const SamplingOptions& opt)
 {
     if (!d)
         return Error{ErrorCode::InvalidArgument, "session is empty"};

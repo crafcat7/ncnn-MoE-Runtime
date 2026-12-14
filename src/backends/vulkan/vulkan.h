@@ -37,18 +37,18 @@ struct VulkanGraphArenaSize
 };
 
 // Keeps the model VulkanContext alive outside VulkanRuntime to avoid a cycle.
-[[nodiscard]] std::shared_ptr<void> retain_vulkan_graph_context(const VulkanRuntimePtr& runtime,
-                                                                uint32_t device_index,
-                                                                uint64_t opt_flags) noexcept;
+NCNN_MOE_NODISCARD std::shared_ptr<void> retain_vulkan_graph_context(const VulkanRuntimePtr& runtime,
+                                                                     uint32_t device_index,
+                                                                     uint64_t opt_flags) noexcept;
 
-[[nodiscard]] Result<VulkanGraphArenaSize> reserve_vulkan_graph_compute(const VulkanRuntimePtr& runtime,
-                                                                        uint32_t device_index,
-                                                                        uint64_t opt_flags,
-                                                                        uint64_t compute_bytes);
+NCNN_MOE_NODISCARD Result<VulkanGraphArenaSize> reserve_vulkan_graph_compute(const VulkanRuntimePtr& runtime,
+                                                                             uint32_t device_index,
+                                                                             uint64_t opt_flags,
+                                                                             uint64_t compute_bytes);
 
-[[nodiscard]] VulkanGraphArenaSize query_vulkan_graph_compute(const VulkanRuntimePtr& runtime,
-                                                              uint32_t device_index,
-                                                              uint64_t opt_flags) noexcept;
+NCNN_MOE_NODISCARD VulkanGraphArenaSize query_vulkan_graph_compute(const VulkanRuntimePtr& runtime,
+                                                                   uint32_t device_index,
+                                                                   uint64_t opt_flags) noexcept;
 
 struct VulkanStatistics
 {
@@ -74,11 +74,11 @@ struct VulkanStatistics
     uint64_t kv_ring_wrapped_views = 0;
 };
 
-[[nodiscard]] uint32_t get_gpu_count() noexcept;
-[[nodiscard]] uint32_t get_default_gpu_index() noexcept;
-[[nodiscard]] std::vector<GpuInfo> get_gpu_infos();
-[[nodiscard]] VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr& runtime) noexcept;
-[[nodiscard]] VulkanRuntimePtr create_vulkan_runtime();
+NCNN_MOE_NODISCARD uint32_t get_gpu_count() noexcept;
+NCNN_MOE_NODISCARD uint32_t get_default_gpu_index() noexcept;
+NCNN_MOE_NODISCARD std::vector<GpuInfo> get_gpu_infos();
+NCNN_MOE_NODISCARD VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr& runtime) noexcept;
+NCNN_MOE_NODISCARD VulkanRuntimePtr create_vulkan_runtime();
 
 } // namespace moe
 } // namespace ncnn

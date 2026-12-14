@@ -17,6 +17,7 @@
 #include "backends/vulkan/net/residual_layer.h"
 #include "backends/vulkan/vulkan.h"
 #include "ncnn/moe/session.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -342,7 +343,7 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
 }
 
 static void forward_mtp_input(const CompiledModel& model,
-                              std::span<const int32_t> input_ids,
+                              Span<const int32_t> input_ids,
                               const ActivationBuffer& target_hidden,
                               AttentionScratch& scratch,
                               ActivationBuffer& output)
@@ -465,7 +466,7 @@ static void forward_mtp_input(const CompiledModel& model,
 
 static Result<void> forward_mtp(const CompiledModel& model,
                                 const SpeculativeModelPlan::LayerNodes& execution,
-                                std::span<const int32_t> input_ids, const ActivationBuffer& target_hidden,
+                                Span<const int32_t> input_ids, const ActivationBuffer& target_hidden,
                                 uint64_t position_offset, SessionStatistics& statistics,
                                 SessionState& state, ActivationBuffer& output)
 {
@@ -496,7 +497,7 @@ static Result<void> forward_mtp(const CompiledModel& model,
 }
 
 static Result<void> append_mtp_context(const CompiledModel& model,
-                                       std::span<const int32_t> input_ids,
+                                       Span<const int32_t> input_ids,
                                        const ActivationBuffer& target_hidden,
                                        uint64_t position_offset,
                                        SessionState& state)
@@ -835,8 +836,8 @@ static Result<void> propose_mtp(const CompiledModel& model,
          row < model.speculative.block_size;
          ++row)
     {
-        const std::span<const int32_t> token(&previous_token,
-                                             1);
+        const Span<const int32_t> token(&previous_token,
+                                        1);
         if (gpu_chain)
         {
             const Net& graph = model.speculative.net;
@@ -1107,7 +1108,7 @@ Result<void> propose_speculative(const CompiledModel& model, int32_t input_id, S
     ActivationBuffer markov_embedding;
     for (uint32_t row = 0; row < model.speculative.block_size; ++row)
     {
-        const std::span<const int32_t> previous(&previous_token, 1);
+        const Span<const int32_t> previous(&previous_token, 1);
         forward_embedding(markov_embedding_weight, previous, markov_embedding);
         forward_linear(markov_head_weight,
                        markov_embedding,

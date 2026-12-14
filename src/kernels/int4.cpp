@@ -1,6 +1,7 @@
 #include "int4.h"
 
 #include "ops.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -209,7 +210,7 @@ bool forward_linear_int4(const TensorData& matrix,
     const uint32_t columns = matrix.shape[1];
     const size_t row_bytes = columns / 2 + columns % 2;
     const size_t groups = (static_cast<uint64_t>(columns) + matrix.quantization_group_size - 1) / matrix.quantization_group_size;
-    const std::span<const uint8_t> packed = matrix.int4_values();
+    const Span<const uint8_t> packed = matrix.int4_values();
     const bool indexed = !matrix.quantization_group_indices.empty();
     output.reset(input.rows(), rows, false);
     const uint64_t operations = static_cast<uint64_t>(rows) * columns * input.rows();

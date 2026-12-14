@@ -1,15 +1,15 @@
 #include "models/tokenizer.h"
 
+#include "ncnn/moe/compat.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -542,7 +542,7 @@ static void append_unsigned(std::vector<uint8_t>& bytes, uint64_t value, size_t 
         bytes.push_back(static_cast<uint8_t>(value >> (index * 8)));
 }
 
-static void append_string(std::vector<uint8_t>& bytes, std::string_view value)
+static void append_string(std::vector<uint8_t>& bytes, StringView value)
 {
     append_unsigned(bytes, value.size(), 8);
     bytes.insert(bytes.end(), value.begin(), value.end());
@@ -612,7 +612,9 @@ static Fixture fixture(const std::string& architecture, bool qwen38 = false, boo
                              || (byte >= 174 && byte <= 255);
         result.tokens[result.first_byte + byte] = utf8(visible ? byte : next_symbol++);
     }
-    for (size_t offset = 0; const auto* token : {"fo", "foo", "12", "123", "zz"})
+    size_t offset = 0;
+    static const char* const words[] = {"fo", "foo", "12", "123", "zz"};
+    for (const char* token : words)
         result.tokens[result.word_id() + offset++] = token;
     if (deepseek)
     {
@@ -691,18 +693,18 @@ static Fixture fixture(const std::string& architecture, bool qwen38 = false, boo
     return result;
 }
 
-static void write_fixture(const std::filesystem::path& path, const Fixture& value)
+static void write_fixture(const FilePath& path, const Fixture& value)
 {
     std::vector<uint8_t> bytes{'G', 'G', 'U', 'F'};
     append_unsigned(bytes, 3, 4);
     append_unsigned(bytes, 0, 8);
     append_unsigned(bytes, 9 + (value.has_bos ? 1 : 0) + (value.has_padding ? 1 : 0), 8);
-    const auto string_metadata = [&](std::string_view key, std::string_view text) {
+    const auto string_metadata = [&](StringView key, StringView text) {
         append_string(bytes, key);
         append_unsigned(bytes, 8, 4);
         append_string(bytes, text);
     };
-    const auto integer_metadata = [&](std::string_view key, uint32_t number) {
+    const auto integer_metadata = [&](StringView key, uint32_t number) {
         append_string(bytes, key);
         append_unsigned(bytes, 4, 4);
         append_unsigned(bytes, number, 4);
@@ -719,7 +721,7 @@ static void write_fixture(const std::filesystem::path& path, const Fixture& valu
     append_string(bytes, "tokenizer.ggml.add_bos_token");
     append_unsigned(bytes, 7, 4);
     bytes.push_back(static_cast<uint8_t>(value.add_bos));
-    const auto string_array = [&](std::string_view key, const std::vector<std::string>& entries) {
+    const auto string_array = [&](StringView key, const std::vector<std::string>& entries) {
         append_string(bytes, key);
         append_unsigned(bytes, 9, 4);
         append_unsigned(bytes, 8, 4);
@@ -736,7 +738,7 @@ static void write_fixture(const std::filesystem::path& path, const Fixture& valu
     for (uint32_t type : value.types)
         append_unsigned(bytes, type, 4);
     bytes.resize(bytes.size() + (32 - bytes.size() % 32) % 32);
-    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    std::ofstream stream = fs_open_ofstream(path, std::ios::binary | std::ios::trunc);
     stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     check(static_cast<bool>(stream), "failed to write tokenizer GGUF fixture");
 }
@@ -752,7 +754,7 @@ static std::string decode(const Tokenizer& tokenizer, const std::vector<int32_t>
     return output;
 }
 
-static void check_profile(const std::filesystem::path& root, Fixture value, bool qwen38 = false)
+static void check_profile(const FilePath& root, Fixture value, bool qwen38 = false)
 {
     const auto path = root / (value.architecture + (qwen38 ? "38" : "") + ".gguf");
     write_fixture(path, value);
@@ -789,7 +791,7 @@ static void check_profile(const std::filesystem::path& root, Fixture value, bool
         check(decode(tokenizer, {200018, 201088}) == "<|reserved_200018|><|reserved_201088|>", "Harmony reserved decode changed");
         check(tokenizer.encode("<|endofprompt|>") != std::vector<int32_t>{200018}, "replaced Harmony alias remains active");
         std::vector<int32_t> expected{200006};
-        const auto append = [&](std::string_view raw) {
+        const auto append = [&](StringView raw) {
             const auto ids = tokenizer.encode(raw);
             expected.insert(expected.end(), ids.begin(), ids.end());
         };
@@ -802,7 +804,9 @@ static void check_profile(const std::filesystem::path& root, Fixture value, bool
         const std::string rendered = decode(tokenizer, chat);
         check(chat.size() > expected.size()
                   && std::equal(expected.rbegin(), expected.rend(), chat.rbegin())
-                  && rendered.starts_with("<|start|>system<|message|>You are ChatGPT,")
+                  && rendered.compare(0, sizeof("<|start|>system<|message|>You are ChatGPT,") - 1,
+                                      "<|start|>system<|message|>You are ChatGPT,")
+                         == 0
                   && rendered.find("\nCurrent date: ") != std::string::npos
                   && rendered.find("\n\nReasoning: medium\n\n# Valid channels:") != std::string::npos,
               "Harmony chat omitted its default system or changed user boundaries");
@@ -881,7 +885,7 @@ static void check_profile(const std::filesystem::path& root, Fixture value, bool
 // Golden strings were independently rendered from the pinned Jinja revisions.
 // This compares chat formatting with the fixture BPE encoder; it does not rely
 // on an external tokenizer, model package, or a runtime Jinja interpreter.
-static void check_unsloth_profile(const std::filesystem::path& root)
+static void check_unsloth_profile(const FilePath& root)
 {
     auto value = fixture("qwen4exp", true);
     value.chat = qwen38_unsloth_template;
@@ -1574,15 +1578,16 @@ T
     const std::string developer_messages = R"([{"role":"developer","content":" D "},{"role":"user","content":" U "}])";
     const auto developer_ids = tokenizer.encode_chat(developer_messages, true);
     const std::string canonical = qwen38_template;
-    for (const auto& mutation : std::array<std::pair<std::string_view, std::string_view>, 3>{
-             std::pair<std::string_view, std::string_view>{"Reasoning effort is set to ", "Reasoning effort has been set to "},
-             {"('\\n' if sysns.text else '')", "('\\\\n' if sysns.text else '')"},
-             {"merged system messages", "merged developer messages"}})
+    static const std::pair<const char*, const char*> mutations[] = {
+        {"Reasoning effort is set to ", "Reasoning effort has been set to "},
+        {"('\\n' if sysns.text else '')", "('\\\\n' if sysns.text else '')"},
+        {"merged system messages", "merged developer messages"}};
+    for (const auto& mutation : mutations)
     {
         value.chat = qwen38_unsloth_template;
         const size_t position = value.chat.find(mutation.first);
         check(position != std::string::npos, "unknown-revision mutation target is absent");
-        value.chat.replace(position, mutation.first.size(), mutation.second);
+        value.chat.replace(position, StringView(mutation.first).size(), mutation.second);
         write_fixture(path, value);
         check(!tokenizer.load(path.string()), "unknown Unsloth template revision was accepted");
         check(tokenizer.encode_chat(developer_messages, true) == developer_ids,
@@ -1598,7 +1603,7 @@ T
     compare(true);
 }
 
-static void check_invalid_profiles(const std::filesystem::path& root)
+static void check_invalid_profiles(const FilePath& root)
 {
     auto value = fixture("qwen35");
     const auto path = root / "invalid.gguf";
@@ -1644,7 +1649,7 @@ static void check_invalid_profiles(const std::filesystem::path& root)
     reject();
 }
 
-static std::string encode_base64(std::string_view bytes)
+static std::string encode_base64(StringView bytes)
 {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -1663,20 +1668,20 @@ static std::string encode_base64(std::string_view bytes)
     return out;
 }
 
-static void check_qwen4_tiktoken(const std::filesystem::path& root)
+static void check_qwen4_tiktoken(const FilePath& root)
 {
-    const auto tiktoken_dir = root / "qwen4_tiktoken";
-    std::filesystem::create_directories(tiktoken_dir);
+    const FilePath tiktoken_dir = root / "qwen4_tiktoken";
+    fs_create_directories(tiktoken_dir);
     {
-        std::ofstream config_out(tiktoken_dir / "config.json", std::ios::binary);
+        std::ofstream config_out = fs_open_ofstream(tiktoken_dir / "config.json", std::ios::binary);
         config_out << R"({"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","vocab_size":248320}})";
     }
     {
-        std::ofstream tiktoken_out(tiktoken_dir / "tiktoken.model", std::ios::binary);
+        std::ofstream tiktoken_out = fs_open_ofstream(tiktoken_dir / "tiktoken.model", std::ios::binary);
         for (uint32_t byte_value = 0; byte_value < 256; ++byte_value)
         {
             const char c = static_cast<char>(byte_value);
-            tiktoken_out << encode_base64(std::string_view(&c, 1)) << ' ' << byte_value << '\n';
+            tiktoken_out << encode_base64(StringView(&c, 1)) << ' ' << byte_value << '\n';
         }
         // Include a merged multi-byte token ("foo") right after the 256 raw bytes, then fill to 248044.
         tiktoken_out << encode_base64("foo") << " 256\n";
@@ -1687,7 +1692,7 @@ static void check_qwen4_tiktoken(const std::filesystem::path& root)
             token_bytes[1] = static_cast<char>(((rank / 128u) & 255u));
             token_bytes[2] = static_cast<char>(((rank / 32768u) & 255u));
             token_bytes[3] = 'x';
-            tiktoken_out << encode_base64(std::string_view(token_bytes.data(), token_bytes.size()))
+            tiktoken_out << encode_base64(StringView(token_bytes.data(), token_bytes.size()))
                          << ' ' << rank << '\n';
         }
     }
@@ -1727,7 +1732,7 @@ static void check_qwen4_tiktoken(const std::filesystem::path& root)
             "<|extra_5|>",
             "<|extra_6|>",
         };
-        std::ofstream tok_cfg(tiktoken_dir / "tokenizer_config.json", std::ios::binary);
+        std::ofstream tok_cfg = fs_open_ofstream(tiktoken_dir / "tokenizer_config.json", std::ios::binary);
         tok_cfg << "{\"tokenizer_class\":\"Qwen4Tokenizer\",\"added_tokens_decoder\":{";
         for (size_t i = 0; i < added_tokens.size(); ++i)
         {
@@ -1771,11 +1776,12 @@ static void check_qwen4_tiktoken(const std::filesystem::path& root)
 
 int main()
 {
-    const auto root = std::filesystem::temp_directory_path()
-                      / ("ncnn_moe_gguf_tokenizer_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const ncnn::moe::FilePath root = ncnn::moe::fs_temp_directory()
+                                     / ("ncnn_moe_gguf_tokenizer_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try
     {
-        std::filesystem::create_directories(root);
+        if (!ncnn::moe::fs_create_directories(root))
+            throw std::runtime_error("failed to create temporary tokenizer fixture directory");
         ncnn::moe::check_profile(root, ncnn::moe::fixture("deepseek4"));
         ncnn::moe::check_profile(root, ncnn::moe::fixture("gpt-oss"));
         ncnn::moe::check_profile(root, ncnn::moe::fixture("qwen35", false, true));
@@ -1785,14 +1791,13 @@ int main()
         ncnn::moe::check_unsloth_profile(root);
         ncnn::moe::check_invalid_profiles(root);
         ncnn::moe::check_qwen4_tiktoken(root);
-        std::filesystem::remove_all(root);
+        ncnn::moe::fs_remove_all(root);
         std::cout << "GGUF tokenizer profiles passed\n";
         return 0;
     }
     catch (const std::exception& error)
     {
-        std::error_code cleanup_error;
-        std::filesystem::remove_all(root, cleanup_error);
+        ncnn::moe::fs_remove_all(root);
         std::cerr << error.what() << '\n';
         return 1;
     }

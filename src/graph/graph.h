@@ -24,9 +24,9 @@ struct CompiledModel;
 
 using LayerId = uint32_t;
 using BlobId = uint32_t;
-inline constexpr LayerId invalid_layer_id = std::numeric_limits<LayerId>::max();
-inline constexpr BlobId invalid_blob_id = std::numeric_limits<BlobId>::max();
-inline constexpr uint32_t invalid_plan_index = std::numeric_limits<uint32_t>::max();
+static constexpr LayerId invalid_layer_id = std::numeric_limits<LayerId>::max();
+static constexpr BlobId invalid_blob_id = std::numeric_limits<BlobId>::max();
+static constexpr uint32_t invalid_plan_index = std::numeric_limits<uint32_t>::max();
 
 enum class LayerKind
 {
@@ -95,16 +95,16 @@ struct Net
     std::vector<CompiledLayerPlan> layer_plans;
     std::vector<LayerId> order;
 
-    [[nodiscard]] Result<void> validate_order() const;
+    NCNN_MOE_NODISCARD Result<void> validate_order() const;
 };
 
 // Selects backends in place and fills net.order. Callers provide a fresh,
 // discardable net when constructing a model; discard the owning model on
 // failure.
-[[nodiscard]] Result<void> schedule_graph(Net& net, uint32_t available_backends);
+NCNN_MOE_NODISCARD Result<void> schedule_graph(Net& net, uint32_t available_backends);
 
 // Build and schedule the target and speculative graph regions.
-[[nodiscard]] Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts);
+NCNN_MOE_NODISCARD Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts);
 
 } // namespace moe
 } // namespace ncnn

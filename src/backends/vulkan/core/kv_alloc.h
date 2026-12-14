@@ -2,6 +2,7 @@
 #define NCNN_MOE_BACKENDS_VULKAN_CORE_KV_ALLOC_H
 
 #include "backends/vulkan/vulkan.h"
+#include "ncnn/moe/platform.h"
 
 #if NCNN_MOE_WITH_VULKAN
 #include <allocator.h>
@@ -40,7 +41,7 @@ public:
     void fastFree(ncnn::VkImageMemory*) override;
     void clear() override;
 
-    [[nodiscard]] uint64_t add_reclaimer(ReclaimFn fn);
+    NCNN_MOE_NODISCARD uint64_t add_reclaimer(ReclaimFn fn);
     void remove_reclaimer(uint64_t id) noexcept;
     uint64_t reclaim(uint64_t target) noexcept;
 

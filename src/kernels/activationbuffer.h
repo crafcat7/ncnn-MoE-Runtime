@@ -2,6 +2,7 @@
 #define NCNN_MOE_ACTIVATIONBUFFER_H
 
 #include "ncnn/moe/types.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cassert>
@@ -9,7 +10,6 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -63,7 +63,7 @@ public:
     // The owner leases completed, contiguous host-visible storage. Recording
     // code must not publish this buffer until its completion checks succeed.
     void assign_external(size_t rows, uint32_t columns, DType dtype,
-                         std::span<std::byte> storage, std::shared_ptr<void> owner)
+                         Span<uint8_t> storage, std::shared_ptr<void> owner)
     {
         const size_t element_size = element_size_for(dtype);
         if (element_size == 0 || !owner || !storage.data()
@@ -73,7 +73,7 @@ public:
             throw std::length_error("external activation buffer is too large");
         if (rows * static_cast<size_t>(columns) * element_size > storage.size())
             throw std::length_error("external activation storage is too small");
-        std::vector<std::byte>().swap(data);
+        std::vector<uint8_t>().swap(data);
         external_owner = std::move(owner);
         external_data = storage.data();
         external_capacity = storage.size();
@@ -93,7 +93,7 @@ public:
         {
             // Resizing a published view creates ordinary owned storage; it
             // never overwrites a still-leased device download destination.
-            std::vector<std::byte> resized(rows * static_cast<size_t>(columns) * element_size);
+            std::vector<uint8_t> resized(rows * static_cast<size_t>(columns) * element_size);
             if (!clear && !resized.empty())
                 std::memcpy(resized.data(), external_data, std::min(resized.size(), bytes().size()));
             data.swap(resized);
@@ -110,7 +110,7 @@ public:
         column_count = columns;
         // resize initializes new bytes; only reused bytes need clearing.
         if (clear)
-            std::fill_n(data.begin(), std::min(old_size, data.size()), std::byte{0});
+            std::fill_n(data.begin(), std::min(old_size, data.size()), 0);
     }
 
     void clear() noexcept
@@ -123,12 +123,12 @@ public:
         external_capacity = 0;
     }
 
-    [[nodiscard]] DType dtype() const noexcept
+    NCNN_MOE_NODISCARD DType dtype() const noexcept
     {
         return type;
     }
 
-    [[nodiscard]] size_t element_size() const noexcept
+    NCNN_MOE_NODISCARD size_t element_size() const noexcept
     {
         return element_size_for(type);
     }
@@ -144,17 +144,17 @@ public:
         std::swap(type, other.type);
     }
 
-    [[nodiscard]] size_t rows() const noexcept
+    NCNN_MOE_NODISCARD size_t rows() const noexcept
     {
         return row_count;
     }
 
-    [[nodiscard]] uint32_t columns() const noexcept
+    NCNN_MOE_NODISCARD uint32_t columns() const noexcept
     {
         return column_count;
     }
 
-    [[nodiscard]] float* row(size_t index)
+    NCNN_MOE_NODISCARD float* row(size_t index)
     {
         assert(type == DType::Float32);
         assert(index < row_count);
@@ -162,7 +162,7 @@ public:
                + index * column_count;
     }
 
-    [[nodiscard]] const float* row(size_t index) const
+    NCNN_MOE_NODISCARD const float* row(size_t index) const
     {
         assert(type == DType::Float32);
         assert(index < row_count);
@@ -170,47 +170,47 @@ public:
                + index * column_count;
     }
 
-    [[nodiscard]] std::span<const std::byte> row_bytes(size_t index) const noexcept
+    NCNN_MOE_NODISCARD Span<const uint8_t> row_bytes(size_t index) const noexcept
     {
         assert(index < row_count);
         const size_t offset = index * static_cast<size_t>(column_count) * element_size();
         return {storage_data() + offset, static_cast<size_t>(column_count) * element_size()};
     }
 
-    [[nodiscard]] std::span<std::byte> mutable_row_bytes(size_t index) noexcept
+    NCNN_MOE_NODISCARD Span<uint8_t> mutable_row_bytes(size_t index) noexcept
     {
         assert(index < row_count);
         const size_t offset = index * static_cast<size_t>(column_count) * element_size();
         return {storage_data() + offset, static_cast<size_t>(column_count) * element_size()};
     }
 
-    [[nodiscard]] std::span<const float> values() const noexcept
+    NCNN_MOE_NODISCARD Span<const float> values() const noexcept
     {
         assert(type == DType::Float32);
         return {reinterpret_cast<const float*>(storage_data()), row_count * column_count};
     }
 
-    [[nodiscard]] std::span<const std::byte> bytes() const noexcept
+    NCNN_MOE_NODISCARD Span<const uint8_t> bytes() const noexcept
     {
         return {storage_data(), row_count * column_count * element_size()};
     }
 
-    [[nodiscard]] std::span<std::byte> mutable_bytes() noexcept
+    NCNN_MOE_NODISCARD Span<uint8_t> mutable_bytes() noexcept
     {
         return {storage_data(), row_count * column_count * element_size()};
     }
 
-    [[nodiscard]] uint64_t allocated_bytes() const noexcept
+    NCNN_MOE_NODISCARD uint64_t allocated_bytes() const noexcept
     {
         return external_owner ? external_capacity : static_cast<uint64_t>(data.capacity());
     }
 
 private:
-    [[nodiscard]] std::byte* storage_data() noexcept
+    NCNN_MOE_NODISCARD uint8_t* storage_data() noexcept
     { return external_owner ? external_data : data.data(); }
-    [[nodiscard]] const std::byte* storage_data() const noexcept
+    NCNN_MOE_NODISCARD const uint8_t* storage_data() const noexcept
     { return external_owner ? external_data : data.data(); }
-    [[nodiscard]] static constexpr size_t element_size_for(DType dtype) noexcept
+    NCNN_MOE_NODISCARD static size_t element_size_for(DType dtype) noexcept
     {
         switch (dtype)
         {
@@ -259,10 +259,10 @@ private:
 
     size_t row_count = 0;
     uint32_t column_count = 0;
-    std::vector<std::byte> data;
+    std::vector<uint8_t> data;
     DType type = DType::Float32;
     std::shared_ptr<void> external_owner;
-    std::byte* external_data = nullptr;
+    uint8_t* external_data = nullptr;
     size_t external_capacity = 0;
 };
 

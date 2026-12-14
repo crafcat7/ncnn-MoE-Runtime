@@ -595,10 +595,13 @@ CpuThreadBudgetController::Lease::~Lease()
 }
 
 CpuThreadBudgetController::Lease::Lease(Lease&& other) noexcept
-    : owner(std::exchange(other.owner, nullptr)),
-      count(std::exchange(other.count, 0)),
-      base_count(std::exchange(other.base_count, 0))
+    : owner(other.owner),
+      count(other.count),
+      base_count(other.base_count)
 {
+    other.owner = nullptr;
+    other.count = 0;
+    other.base_count = 0;
 }
 
 CpuThreadBudgetController::Lease& CpuThreadBudgetController::Lease::operator=(Lease&& other) noexcept
@@ -606,9 +609,12 @@ CpuThreadBudgetController::Lease& CpuThreadBudgetController::Lease::operator=(Le
     if (this == &other)
         return *this;
     release();
-    owner = std::exchange(other.owner, nullptr);
-    count = std::exchange(other.count, 0);
-    base_count = std::exchange(other.base_count, 0);
+    owner = other.owner;
+    count = other.count;
+    base_count = other.base_count;
+    other.owner = nullptr;
+    other.count = 0;
+    other.base_count = 0;
     return *this;
 }
 

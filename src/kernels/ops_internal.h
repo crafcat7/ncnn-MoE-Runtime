@@ -6,11 +6,11 @@
 #include "float8.h"
 #include "qnk.h"
 #include "ncnn/moe/types.h"
+#include "ncnn/moe/compat.h"
 
 #include <cassert>
 #include <cstddef>
 #include <memory>
-#include <span>
 #include <stdexcept>
 #include <string>
 

@@ -6,6 +6,7 @@
 #include "graph/compiledoperator.h"
 #include "kernels/ops.h"
 #include "kernels/vulkan/projection_matvec.comp.hex.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <command.h>
@@ -23,7 +24,6 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -367,11 +367,11 @@ std::shared_ptr<Linear> Linear::create_fused(const std::vector<const TensorData*
 
         for (size_t i = 0; i < matrices.size(); ++i)
         {
-            const std::span<const float> m = matrices[i]->float32_values();
+            const Span<const float> m = matrices[i]->float32_values();
             fused_matrix.float32_data.insert(fused_matrix.float32_data.end(), m.begin(), m.end());
             if (has_bias)
             {
-                const std::span<const float> b = biases[i]->float32_values();
+                const Span<const float> b = biases[i]->float32_values();
                 fused_bias.float32_data.insert(fused_bias.float32_data.end(), b.begin(), b.end());
             }
         }
@@ -384,11 +384,11 @@ std::shared_ptr<Linear> Linear::create_fused(const std::vector<const TensorData*
 
         for (size_t i = 0; i < matrices.size(); ++i)
         {
-            const std::span<const uint16_t> m = matrices[i]->bfloat16_values();
+            const Span<const uint16_t> m = matrices[i]->bfloat16_values();
             fused_matrix.bfloat16_data.insert(fused_matrix.bfloat16_data.end(), m.begin(), m.end());
             if (has_bias)
             {
-                const std::span<const uint16_t> b = biases[i]->bfloat16_values();
+                const Span<const uint16_t> b = biases[i]->bfloat16_values();
                 fused_bias.bfloat16_data.insert(fused_bias.bfloat16_data.end(), b.begin(), b.end());
             }
         }
@@ -556,12 +556,12 @@ std::unique_ptr<CommandGraph_vulkan> CommandGraph_vulkan::create(const Linear& s
     if (!seed.context())
         return {};
 
-    auto impl = std::make_unique<Implementation>();
+    auto impl = std::unique_ptr<Implementation>(new Implementation());
     impl->context = seed.context();
     impl->option = seed.option();
     impl->state = std::make_shared<CommandGraphState_vulkan>();
     impl->state->storage_variant = activation_variant(impl->option);
-    impl->transfer_lease = std::make_unique<VkTransferLease>(impl->context->acquire_transfer_slot());
+    impl->transfer_lease = std::unique_ptr<VkTransferLease>(new VkTransferLease(impl->context->acquire_transfer_slot()));
 
     VkTransferSlot& slot = impl->transfer_lease->slot();
     std::mutex& command_mutex = impl->context->command_mutex();

@@ -4,10 +4,10 @@
 
 #include "engine/cpu.h"
 #include "kernels/cpu/scalar/scalar_internal.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <immintrin.h>
@@ -48,7 +48,7 @@ static std::array<float, 256> make_avx512_scale_table()
     {
         const uint32_t bits = index < 2 ? (UINT32_C(0x00200000) << index)
                                         : (static_cast<uint32_t>(index - 1) << 23);
-        table[index] = std::bit_cast<float>(bits);
+        table[index] = bit_cast_u32_to_f32(bits);
     }
     return table;
 }
@@ -107,9 +107,9 @@ void avx512_mxfp4_q8_quantize(const float* source,
         }
         for (; index < count; ++index)
         {
-            const float normalized = std::clamp(source[begin + index] / scale,
-                                                -127.0f,
-                                                127.0f);
+            const float normalized = clamp_f32(source[begin + index] / scale,
+                                               -127.0f,
+                                               127.0f);
             values[begin + index] = static_cast<int8_t>(std::lrintf(normalized));
         }
     }

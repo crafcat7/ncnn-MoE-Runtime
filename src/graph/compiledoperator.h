@@ -4,6 +4,7 @@
 #include "layerplan.h"
 #include "denseoperator.h"
 #include "kernels/cpu/cpu_macro_ops.h"
+#include "ncnn/moe/platform.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -45,12 +46,12 @@ struct CompiledOperator
     std::shared_ptr<GatedResidualLayer_vulkan> gated_residual_layer;
 
     // Capability queries keep callers from probing individual backend members.
-    [[nodiscard]] bool has_dense() const noexcept
+    NCNN_MOE_NODISCARD bool has_dense() const noexcept
     {
         return dense || command_graph_linear || bfloat16 || float8 || qnk;
     }
 
-    [[nodiscard]] bool has_device_dense() const noexcept
+    NCNN_MOE_NODISCARD bool has_device_dense() const noexcept
     {
         return bfloat16 || float8 || qnk;
     }
@@ -76,19 +77,19 @@ public:
         weight_count = count;
     }
 
-    [[nodiscard]] CompiledOperatorHandle allocate()
+    NCNN_MOE_NODISCARD CompiledOperatorHandle allocate()
     {
         const CompiledOperatorHandle handle = static_cast<CompiledOperatorHandle>(entries.size());
         entries.emplace_back();
         return handle;
     }
 
-    [[nodiscard]] size_t size() const noexcept
+    NCNN_MOE_NODISCARD size_t size() const noexcept
     {
         return entries.size();
     }
 
-    [[nodiscard]] uint64_t cpu_packed_bytes() const noexcept
+    NCNN_MOE_NODISCARD uint64_t cpu_packed_bytes() const noexcept
     {
         uint64_t total = 0;
         for (const CompiledOperator& entry : entries)
@@ -99,32 +100,32 @@ public:
         return total;
     }
 
-    [[nodiscard]] const CompiledOperator& at(CompiledOperatorHandle handle) const noexcept
+    NCNN_MOE_NODISCARD const CompiledOperator& at(CompiledOperatorHandle handle) const noexcept
     {
         return handle < entries.size() ? entries[handle] : empty_operator;
     }
 
-    [[nodiscard]] CompiledOperator& at_mutable(CompiledOperatorHandle handle)
+    NCNN_MOE_NODISCARD CompiledOperator& at_mutable(CompiledOperatorHandle handle)
     {
         assert(handle != invalid_compiled_operator_handle);
         assert(handle < entries.size());
         return entries[handle];
     }
 
-    [[nodiscard]] const CompiledOperator& at_weight(TensorHandle handle) const noexcept
+    NCNN_MOE_NODISCARD const CompiledOperator& at_weight(TensorHandle handle) const noexcept
     {
         // Weight-indexed products live at their weight handle. Fused/shared
         // products must use their explicit arena handle with at().
         return at(handle);
     }
 
-    [[nodiscard]] const CompiledOperator* find_weight(TensorHandle handle) const noexcept
+    NCNN_MOE_NODISCARD const CompiledOperator* find_weight(TensorHandle handle) const noexcept
     {
         // CPU lazy caches must not use the shared empty_operator as an owner.
         return handle < weight_count ? &entries[handle] : nullptr;
     }
 
-    [[nodiscard]] CompiledOperator& at_weight_mutable(TensorHandle handle)
+    NCNN_MOE_NODISCARD CompiledOperator& at_weight_mutable(TensorHandle handle)
     {
         assert(handle < weight_count);
         return at_mutable(handle);

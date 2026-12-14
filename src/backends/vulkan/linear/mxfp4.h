@@ -3,6 +3,7 @@
 
 #include "backends/vulkan/linear/core.h"
 #include "kernels/ops.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cstring>
@@ -12,10 +13,10 @@ namespace moe {
 
 // Packs MXFP4 blocks, scales, and float/BF16 bias into one device-ready buffer.
 // Caller validates segment sizes and float alignment of the bias offset.
-inline void pack_mxfp4_weight_storage(std::span<uint8_t> storage,
+inline void pack_mxfp4_weight_storage(Span<uint8_t> storage,
                                       size_t packed_segment_size, size_t scales_segment_size,
-                                      std::span<const uint8_t> blocks, std::span<const uint8_t> scales,
-                                      std::span<const float> float_bias, std::span<const uint16_t> bfloat16_bias) noexcept
+                                      Span<const uint8_t> blocks, Span<const uint8_t> scales,
+                                      Span<const float> float_bias, Span<const uint16_t> bfloat16_bias) noexcept
 {
     std::memcpy(storage.data(), blocks.data(), blocks.size());
     std::memset(storage.data() + blocks.size(), 0, packed_segment_size - blocks.size());
@@ -39,25 +40,25 @@ class Mxfp4Linear_vulkan
 public:
     ~Mxfp4Linear_vulkan();
 
-    [[nodiscard]] static std::shared_ptr<Mxfp4Linear_vulkan> create(const TensorData& matrix, const TensorData* bias,
-                                                                    uint32_t vulkan_device_index,
-                                                                    const VulkanRuntimePtr& vulkan_runtime,
-                                                                    uint64_t optimization_flags);
-    [[nodiscard]] bool forward(const ActivationBuffer& input, ActivationBuffer& output) const;
-    [[nodiscard]] uint32_t input_columns() const noexcept;
-    [[nodiscard]] uint32_t output_columns() const noexcept;
+    NCNN_MOE_NODISCARD static std::shared_ptr<Mxfp4Linear_vulkan> create(const TensorData& matrix, const TensorData* bias,
+                                                                         uint32_t vulkan_device_index,
+                                                                         const VulkanRuntimePtr& vulkan_runtime,
+                                                                         uint64_t optimization_flags);
+    NCNN_MOE_NODISCARD bool forward(const ActivationBuffer& input, ActivationBuffer& output) const;
+    NCNN_MOE_NODISCARD uint32_t input_columns() const noexcept;
+    NCNN_MOE_NODISCARD uint32_t output_columns() const noexcept;
 
 private:
     friend class Mxfp4Expert_vulkan;
     friend class VulkanExpertBackend;
 
-    [[nodiscard]] static std::shared_ptr<Mxfp4Linear_vulkan> create_with_allocator(const TensorData& matrix,
-                                                                                   const TensorData* bias,
-                                                                                   uint32_t vulkan_device_index,
-                                                                                   ncnn::VkAllocator* weight_allocator,
-                                                                                   const VulkanRuntimePtr& vulkan_runtime,
-                                                                                   uint64_t optimization_flags,
-                                                                                   VkWeightBatch* upload_batch = nullptr);
+    NCNN_MOE_NODISCARD static std::shared_ptr<Mxfp4Linear_vulkan> create_with_allocator(const TensorData& matrix,
+                                                                                        const TensorData* bias,
+                                                                                        uint32_t vulkan_device_index,
+                                                                                        ncnn::VkAllocator* weight_allocator,
+                                                                                        const VulkanRuntimePtr& vulkan_runtime,
+                                                                                        uint64_t optimization_flags,
+                                                                                        VkWeightBatch* upload_batch = nullptr);
     class Implementation;
 
     Mxfp4Linear_vulkan();
@@ -79,26 +80,26 @@ class Mxfp4Expert_vulkan
 public:
     ~Mxfp4Expert_vulkan();
 
-    [[nodiscard]] static std::shared_ptr<Mxfp4Expert_vulkan> create(const TensorData& gate_up,
-                                                                    const TensorData* gate_up_bias,
-                                                                    const TensorData& down,
-                                                                    const TensorData* down_bias,
-                                                                    float activation_limit,
-                                                                    uint32_t vulkan_device_index,
-                                                                    ExpertActivation activation,
-                                                                    const VulkanRuntimePtr& vulkan_runtime,
-                                                                    uint64_t optimization_flags);
-    [[nodiscard]] static std::shared_ptr<Mxfp4Expert_vulkan> create_from_device_storage(const Mxfp4DeviceMatrixView_vulkan& gate_up,
-                                                                                        const TensorData* gate_up_bias,
-                                                                                        const Mxfp4DeviceMatrixView_vulkan& down,
-                                                                                        const TensorData* down_bias,
-                                                                                        float activation_limit,
-                                                                                        uint32_t vulkan_device_index,
-                                                                                        const ncnn::VkMat& storage,
-                                                                                        ExpertActivation activation,
-                                                                                        const VulkanRuntimePtr& vulkan_runtime,
-                                                                                        uint64_t optimization_flags);
-    [[nodiscard]] bool forward(const ActivationBuffer& input, ActivationBuffer& output) const;
+    NCNN_MOE_NODISCARD static std::shared_ptr<Mxfp4Expert_vulkan> create(const TensorData& gate_up,
+                                                                         const TensorData* gate_up_bias,
+                                                                         const TensorData& down,
+                                                                         const TensorData* down_bias,
+                                                                         float activation_limit,
+                                                                         uint32_t vulkan_device_index,
+                                                                         ExpertActivation activation,
+                                                                         const VulkanRuntimePtr& vulkan_runtime,
+                                                                         uint64_t optimization_flags);
+    NCNN_MOE_NODISCARD static std::shared_ptr<Mxfp4Expert_vulkan> create_from_device_storage(const Mxfp4DeviceMatrixView_vulkan& gate_up,
+                                                                                             const TensorData* gate_up_bias,
+                                                                                             const Mxfp4DeviceMatrixView_vulkan& down,
+                                                                                             const TensorData* down_bias,
+                                                                                             float activation_limit,
+                                                                                             uint32_t vulkan_device_index,
+                                                                                             const ncnn::VkMat& storage,
+                                                                                             ExpertActivation activation,
+                                                                                             const VulkanRuntimePtr& vulkan_runtime,
+                                                                                             uint64_t optimization_flags);
+    NCNN_MOE_NODISCARD bool forward(const ActivationBuffer& input, ActivationBuffer& output) const;
 
 private:
     friend class VulkanExpertBackend;
@@ -108,17 +109,17 @@ private:
                 ncnn::VkCompute& cmd, std::vector<ncnn::VkMat>& bindings,
                 std::vector<ncnn::vk_constant_type>& constants) const;
 
-    [[nodiscard]] static std::shared_ptr<Mxfp4Expert_vulkan> create_with_allocator(const TensorData& gate_up,
-                                                                                   const TensorData* gate_up_bias,
-                                                                                   const TensorData& down,
-                                                                                   const TensorData* down_bias,
-                                                                                   float activation_limit,
-                                                                                   uint32_t vulkan_device_index,
-                                                                                   ncnn::VkAllocator* weight_allocator,
-                                                                                   ExpertActivation activation,
-                                                                                   const VulkanRuntimePtr& vulkan_runtime,
-                                                                                   uint64_t optimization_flags,
-                                                                                   VkWeightBatch* upload_batch = nullptr);
+    NCNN_MOE_NODISCARD static std::shared_ptr<Mxfp4Expert_vulkan> create_with_allocator(const TensorData& gate_up,
+                                                                                        const TensorData* gate_up_bias,
+                                                                                        const TensorData& down,
+                                                                                        const TensorData* down_bias,
+                                                                                        float activation_limit,
+                                                                                        uint32_t vulkan_device_index,
+                                                                                        ncnn::VkAllocator* weight_allocator,
+                                                                                        ExpertActivation activation,
+                                                                                        const VulkanRuntimePtr& vulkan_runtime,
+                                                                                        uint64_t optimization_flags,
+                                                                                        VkWeightBatch* upload_batch = nullptr);
 
     class Implementation;
 

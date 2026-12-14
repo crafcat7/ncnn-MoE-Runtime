@@ -7,6 +7,7 @@
 #include "ops.h"
 #include "vector.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -24,8 +25,8 @@ namespace moe {
 
 void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t position_offset, const ActivationBuffer& query,
                const LayerCache& cache, ActivationBuffer& output, AttentionScratch& scratch,
-               std::span<const size_t> selected_offsets,
-               std::span<const uint32_t> selected_indices,
+               Span<const size_t> selected_offsets,
+               Span<const uint32_t> selected_indices,
                uint64_t optimization_flags)
 {
     std::vector<float>& key_cache = scratch.key_cache;
@@ -459,12 +460,12 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
         if (use_flash)
         {
             const int num_threads = query.rows() == 1 ? head_threads : attention_team_size;
-            constexpr uint32_t query_tile_size = 64;
+            static constexpr uint32_t query_tile_size = 64;
             const uint32_t rows = query.rows() == 1 ? 1 : query_tile_size;
             const uint64_t query_group_count = (query.rows() + rows - 1) / rows;
             const uint64_t job_count = query_group_count * head_count;
-            constexpr uint64_t key_tile_size = 64;
-            constexpr uint32_t key_gemm_tile_size = 8;
+            static constexpr uint64_t key_tile_size = 64;
+            static constexpr uint32_t key_gemm_tile_size = 8;
             const auto process_flash_group = [&](uint64_t job,
                                                  float* running,
                                                  float* tile_output,

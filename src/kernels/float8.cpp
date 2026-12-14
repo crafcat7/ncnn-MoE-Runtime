@@ -2,10 +2,10 @@
 
 #include "kernels/cpu/cpu_ops.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 
@@ -28,9 +28,9 @@ static std::array<float, 256> make_float8_table()
         else if (mantissa != 0)
         {
             const float value = static_cast<float>(mantissa) / 512.0f;
-            bits |= std::bit_cast<uint32_t>(value);
+            bits |= bit_cast_f32_to_u32(value);
         }
-        table[encoded] = std::bit_cast<float>(bits);
+        table[encoded] = bit_cast_u32_to_f32(bits);
     }
     return table;
 }
@@ -59,7 +59,7 @@ uint8_t float_to_float8_e4m3(float value) noexcept
         const uint32_t mantissa = static_cast<uint32_t>(std::min(7.0f, std::floor(magnitude * 512.0f + 0.5f)));
         return static_cast<uint8_t>(sign | mantissa);
     }
-    uint32_t bits = std::bit_cast<uint32_t>(magnitude) + 0x00080000u;
+    uint32_t bits = bit_cast_f32_to_u32(magnitude) + 0x00080000u;
     const uint32_t exponent = (bits >> 23) - 120u;
     const uint32_t mantissa = (bits >> 20) & 0x07u;
     if (exponent >= 0x0fu && mantissa >= 0x07u)
@@ -293,7 +293,7 @@ void quantize_float8_e4m3(const float* source,
             scale = std::exp2(std::ceil(std::log2(scale)));
         for (uint32_t index = block_begin; index < block_end; ++index)
         {
-            const float normalized = std::clamp(source[index] / scale, -448.0f, 448.0f);
+            const float normalized = clamp_f32(source[index] / scale, -448.0f, 448.0f);
             values[index] = float8_e4m3_to_float(float_to_float8_e4m3(normalized)) * scale;
         }
     }

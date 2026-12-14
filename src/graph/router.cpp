@@ -2,6 +2,7 @@
 
 #include "kernels/fastmath.h"
 #include "kernels/vector.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -78,7 +79,7 @@ static void insert_route(std::vector<RouteCandidate>& selected, const RouteCandi
         selected.pop_back();
 }
 
-static void select_topk_routes(const float* scores, std::span<const float> selection_bias, uint32_t expert_count, uint32_t top_k, std::vector<RouteCandidate>& selected)
+static void select_topk_routes(const float* scores, Span<const float> selection_bias, uint32_t expert_count, uint32_t top_k, std::vector<RouteCandidate>& selected)
 {
     selected.clear();
     for (uint32_t expert_id = 0; expert_id < expert_count; ++expert_id)
@@ -89,7 +90,7 @@ static void select_topk_routes(const float* scores, std::span<const float> selec
     }
 }
 
-static void select_group_topk_routes(const float* scores, std::span<const float> selection_bias,
+static void select_group_topk_routes(const float* scores, Span<const float> selection_bias,
                                      const ExpertDispatchOptions& options,
                                      std::vector<std::pair<float, uint32_t>>& group_scores,
                                      std::vector<RouteCandidate>& selected)
@@ -133,7 +134,7 @@ static void select_group_topk_routes(const float* scores, std::span<const float>
     }
 }
 
-static Result<void> dispatch_experts_general(std::span<const float> router_logits,
+static Result<void> dispatch_experts_general(Span<const float> router_logits,
                                              uint32_t token_count,
                                              const ExpertDispatchOptions& options,
                                              ExpertDispatchPlan& result)
@@ -251,9 +252,9 @@ static Result<void> dispatch_experts_general(std::span<const float> router_logit
         else
         {
             const bool is_vision = !options.token_is_vision.empty() && options.token_is_vision[token_index] != 0;
-            const std::span<const float> active_bias = (is_vision && !options.vision_selection_bias.empty())
-                                                           ? options.vision_selection_bias
-                                                           : options.selection_bias;
+            const Span<const float> active_bias = (is_vision && !options.vision_selection_bias.empty())
+                                                      ? options.vision_selection_bias
+                                                      : options.selection_bias;
             const bool use_explicit = !options.explicit_expert_ids.empty() && !is_vision;
             const bool token_explicit_scores = use_explicit && options.score_function != RouterScoreFunction::Softmax;
             if (!token_explicit_scores)
@@ -327,7 +328,7 @@ static Result<void> dispatch_experts_general(std::span<const float> router_logit
     return {};
 }
 
-Result<void> forward_router(std::span<const float> router_logits,
+Result<void> forward_router(Span<const float> router_logits,
                             uint32_t token_count,
                             const ExpertDispatchOptions& options,
                             ExpertDispatchPlan& result)

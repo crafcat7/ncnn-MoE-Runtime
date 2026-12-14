@@ -5,6 +5,7 @@
 #include "graph/compiledmodel.h"
 #include "session_private.h"
 #include "sessionstate.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -14,7 +15,6 @@
 #include <list>
 #include <limits>
 #include <mutex>
-#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -34,7 +34,7 @@ struct DecodeBatchState
     std::promise<std::vector<Result<DecodeResult>>> promise;
 };
 
-[[nodiscard]] static bool valid_token_id(const MoeModelDescriptor& descriptor, int32_t token_id) noexcept
+NCNN_MOE_NODISCARD static bool valid_token_id(const MoeModelDescriptor& descriptor, int32_t token_id) noexcept
 {
     return token_id >= 0 && static_cast<uint32_t>(token_id) < descriptor.vocabulary_size;
 }
@@ -52,26 +52,26 @@ public:
 private:
     using Work = std::function<void(BatchWorkspace&)>;
 
-    [[nodiscard]] static Result<void> sort_sessions(std::vector<Session*>& sessions,
-                                                    const char* duplicate_message);
-    static void unlock_sessions(std::span<Session* const> sessions) noexcept;
-    [[nodiscard]] static Result<std::vector<Result<PrefillResult>>> prefill(std::span<Session* const> lock_order,
-                                                                            std::span<const PrefillBatchRequest> requests,
-                                                                            BatchWorkspace& workspace);
-    [[nodiscard]] static Result<std::vector<Result<DecodeResult>>> decode(std::span<Session* const> lock_order,
-                                                                          std::span<const DecodeBatchRequest> requests,
-                                                                          BatchWorkspace& workspace);
+    NCNN_MOE_NODISCARD static Result<void> sort_sessions(std::vector<Session*>& sessions,
+                                                         const char* duplicate_message);
+    static void unlock_sessions(Span<Session* const> sessions) noexcept;
+    NCNN_MOE_NODISCARD static Result<std::vector<Result<PrefillResult>>> prefill(Span<Session* const> lock_order,
+                                                                                 Span<const PrefillBatchRequest> requests,
+                                                                                 BatchWorkspace& workspace);
+    NCNN_MOE_NODISCARD static Result<std::vector<Result<DecodeResult>>> decode(Span<Session* const> lock_order,
+                                                                               Span<const DecodeBatchRequest> requests,
+                                                                               BatchWorkspace& workspace);
 
     void stop_workers();
     void worker_loop();
     void enqueue_session(Session* session, Work work);
     bool try_enqueue_batch(const std::vector<Session*>& sessions, Work work);
-    void release_sessions(std::span<Session* const> sessions);
+    void release_sessions(Span<Session* const> sessions);
 
 #if defined(_OPENMP)
-    [[nodiscard]] uint32_t prepare_staging_team(uint64_t work_units,
-                                                uint32_t independent_work_items,
-                                                CpuThreadBudgetController::Lease& extra_compute);
+    NCNN_MOE_NODISCARD uint32_t prepare_staging_team(uint64_t work_units,
+                                                     uint32_t independent_work_items,
+                                                     CpuThreadBudgetController::Lease& extra_compute);
 #endif // defined(_OPENMP)
 
     CpuThreadBudgetController cpu_budget;
@@ -99,14 +99,14 @@ Result<void> BatchSchedulerPrivate::sort_sessions(std::vector<Session*>& session
     return {};
 }
 
-void BatchSchedulerPrivate::unlock_sessions(std::span<Session* const> sessions) noexcept
+void BatchSchedulerPrivate::unlock_sessions(Span<Session* const> sessions) noexcept
 {
     for (size_t i = sessions.size(); i != 0; --i)
         sessions[i - 1]->d->mutex.unlock();
 }
 
-Result<std::vector<Result<PrefillResult>>> BatchSchedulerPrivate::prefill(std::span<Session* const> lock_order,
-                                                                          std::span<const PrefillBatchRequest> requests,
+Result<std::vector<Result<PrefillResult>>> BatchSchedulerPrivate::prefill(Span<Session* const> lock_order,
+                                                                          Span<const PrefillBatchRequest> requests,
                                                                           BatchWorkspace& workspace)
 {
     if (lock_order.empty() || lock_order.size() != requests.size())
@@ -243,8 +243,8 @@ Result<std::vector<Result<PrefillResult>>> BatchSchedulerPrivate::prefill(std::s
     return results;
 }
 
-Result<std::vector<Result<DecodeResult>>> BatchSchedulerPrivate::decode(std::span<Session* const> lock_order,
-                                                                        std::span<const DecodeBatchRequest> requests,
+Result<std::vector<Result<DecodeResult>>> BatchSchedulerPrivate::decode(Span<Session* const> lock_order,
+                                                                        Span<const DecodeBatchRequest> requests,
                                                                         BatchWorkspace& workspace)
 {
     if (lock_order.empty() || lock_order.size() != requests.size())
@@ -397,7 +397,7 @@ std::future<std::vector<Result<PrefillResult>>> BatchSchedulerPrivate::submit_pr
         }
         PrefillBatchRequest request = std::move(requests.front());
         Session* session = request.session.get();
-        enqueue_session(session, [this, promise, session, request = std::move(request)](BatchWorkspace&) mutable {
+        enqueue_session(session, [this, promise, session, request](BatchWorkspace&) mutable {
             std::vector<Result<PrefillResult>> results;
             try
             {
@@ -445,7 +445,7 @@ std::future<std::vector<Result<PrefillResult>>> BatchSchedulerPrivate::submit_pr
         return future;
     }
 
-    Work work = [this, promise, lock_order, requests = std::move(requests)](BatchWorkspace& workspace) mutable {
+    Work work = [this, promise, lock_order, requests](BatchWorkspace& workspace) mutable {
         std::vector<Result<PrefillResult>> results;
         try
         {
@@ -572,7 +572,7 @@ std::future<std::vector<Result<DecodeResult>>> BatchSchedulerPrivate::submit_dec
     {
         DecodeBatchRequest request = std::move(requests[i]);
         Session* session = request.session.get();
-        enqueue_session(session, [this, session, request = std::move(request), i, complete](BatchWorkspace&) mutable {
+        enqueue_session(session, [this, session, request, i, complete](BatchWorkspace&) mutable {
             Result<DecodeResult> result = Error{};
             try
             {
@@ -633,7 +633,7 @@ void BatchSchedulerPrivate::enqueue_session(Session* session, Work work)
     queue_mutex.lock();
     try
     {
-        auto pending = session_queues.try_emplace(session);
+        auto pending = session_queues.emplace(session, std::list<Work>());
         try
         {
             if (pending.second)
@@ -675,7 +675,7 @@ bool BatchSchedulerPrivate::try_enqueue_batch(const std::vector<Session*>& sessi
         {
             for (Session* session : sessions)
             {
-                session_queues.try_emplace(session);
+                session_queues.emplace(session, std::list<Work>());
                 ++reserved;
             }
             queue.push_back(std::move(work));
@@ -697,7 +697,7 @@ bool BatchSchedulerPrivate::try_enqueue_batch(const std::vector<Session*>& sessi
     return true;
 }
 
-void BatchSchedulerPrivate::release_sessions(std::span<Session* const> sessions)
+void BatchSchedulerPrivate::release_sessions(Span<Session* const> sessions)
 {
     queue_mutex.lock();
     for (Session* session : sessions)

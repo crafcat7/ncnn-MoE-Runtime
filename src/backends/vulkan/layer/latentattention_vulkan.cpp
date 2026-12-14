@@ -21,6 +21,7 @@
 #include "kernels/vulkan/latent_attention_scored_core.comp.hex.h"
 #include "kernels/vulkan/latent_attention_transform.comp.hex.h"
 #include "storage/weightstore.h"
+#include "ncnn/moe/compat.h"
 
 #include <command.h>
 #include <gpu.h>
@@ -68,7 +69,7 @@ struct LatentShadowView
     uint32_t count;
 };
 
-static void rollback_latent_mirror(std::span<LayerCache* const> caches,
+static void rollback_latent_mirror(Span<LayerCache* const> caches,
                                    VulkanRuntimeState* runtime_state) noexcept
 {
     if (runtime_state)
@@ -292,9 +293,9 @@ public:
     ncnn::VkMat index_compressor_position;
     bool prepared = false;
 
-    bool forward_batch_locked(std::span<const uint64_t> positions,
-                              std::span<LayerCache* const> caches,
-                              std::span<const LatentAttentionRowContext> contexts,
+    bool forward_batch_locked(Span<const uint64_t> positions,
+                              Span<LayerCache* const> caches,
+                              Span<const LatentAttentionRowContext> contexts,
                               const ActivationBuffer& query,
                               const DeviceTensor_vulkan* device_query,
                               ActivationBuffer& output,
@@ -302,8 +303,8 @@ public:
                               VkTransferSlot& transfer_slot,
                               VulkanRuntimeState& runtime_state);
 
-    bool forward_value_batch_locked(std::span<const uint64_t> positions,
-                                    std::span<LayerCache* const> caches,
+    bool forward_value_batch_locked(Span<const uint64_t> positions,
+                                    Span<LayerCache* const> caches,
                                     const ActivationBuffer& query,
                                     const ActivationBuffer& key_value,
                                     const ActivationBuffer& gate,
@@ -406,9 +407,9 @@ std::shared_ptr<LatentAttention_vulkan> LatentAttention_vulkan::create(const Att
     return result;
 }
 
-bool LatentAttention_vulkan::Implementation::forward_batch_locked(std::span<const uint64_t> positions,
-                                                                  std::span<LayerCache* const> caches,
-                                                                  std::span<const LatentAttentionRowContext> contexts,
+bool LatentAttention_vulkan::Implementation::forward_batch_locked(Span<const uint64_t> positions,
+                                                                  Span<LayerCache* const> caches,
+                                                                  Span<const LatentAttentionRowContext> contexts,
                                                                   const ActivationBuffer& query,
                                                                   const DeviceTensor_vulkan* device_query,
                                                                   ActivationBuffer& output,
@@ -643,9 +644,9 @@ bool LatentAttention_vulkan::Implementation::forward_batch_locked(std::span<cons
     return true;
 }
 
-bool LatentAttention_vulkan::forward_batch(std::span<const uint64_t> positions,
-                                           std::span<LayerCache* const> caches,
-                                           std::span<const LatentAttentionRowContext> contexts,
+bool LatentAttention_vulkan::forward_batch(Span<const uint64_t> positions,
+                                           Span<LayerCache* const> caches,
+                                           Span<const LatentAttentionRowContext> contexts,
                                            const ActivationBuffer& query,
                                            const DeviceTensor_vulkan* device_query,
                                            ActivationBuffer& output) const
@@ -1017,8 +1018,8 @@ bool LatentAttentionWork_vulkan::commit()
     return true;
 }
 
-bool LatentAttention_vulkan::Implementation::forward_value_batch_locked(std::span<const uint64_t> positions,
-                                                                        std::span<LayerCache* const> caches,
+bool LatentAttention_vulkan::Implementation::forward_value_batch_locked(Span<const uint64_t> positions,
+                                                                        Span<LayerCache* const> caches,
                                                                         const ActivationBuffer& query,
                                                                         const ActivationBuffer& key_value,
                                                                         const ActivationBuffer& gate,
@@ -1215,8 +1216,8 @@ bool LatentAttention_vulkan::Implementation::forward_value_batch_locked(std::spa
     return true;
 }
 
-bool LatentAttention_vulkan::forward_value_batch(std::span<const uint64_t> positions,
-                                                 std::span<LayerCache* const> caches,
+bool LatentAttention_vulkan::forward_value_batch(Span<const uint64_t> positions,
+                                                 Span<LayerCache* const> caches,
                                                  const ActivationBuffer& query,
                                                  const ActivationBuffer& key_value,
                                                  const ActivationBuffer& gate,
@@ -1268,8 +1269,8 @@ bool LatentAttention_vulkan::forward_value_batch(std::span<const uint64_t> posit
 }
 
 bool LatentAttention_vulkan::forward_projected_batch(const ActivationBuffer& input,
-                                                     std::span<const uint64_t> positions,
-                                                     std::span<LayerCache* const> caches,
+                                                     Span<const uint64_t> positions,
+                                                     Span<LayerCache* const> caches,
                                                      ActivationBuffer& output) const
 {
     std::mutex& cmd_mutex = d->context->command_mutex();
@@ -1575,8 +1576,8 @@ bool LatentAttention_vulkan::prepare_value(const WeightStore& weights,
 }
 
 bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
-                                                  std::span<const uint64_t> positions,
-                                                  std::span<LayerCache* const> caches,
+                                                  Span<const uint64_t> positions,
+                                                  Span<LayerCache* const> caches,
                                                   ncnn::VkMat& output,
                                                   ncnn::VkCompute& cmd,
                                                   LatentValueWork_vulkan& work,
@@ -1776,8 +1777,8 @@ const ncnn::Option& LatentAttention_vulkan::option() const noexcept
 }
 
 bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
-                                          std::span<const uint64_t> positions,
-                                          std::span<LayerCache* const> caches,
+                                          Span<const uint64_t> positions,
+                                          Span<LayerCache* const> caches,
                                           ncnn::VkMat& output,
                                           ncnn::VkCompute& cmd,
                                           LatentAttentionWork_vulkan& work) const
@@ -1792,7 +1793,7 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
         if (!caches[row] || positions[row] == std::numeric_limits<uint64_t>::max())
             return false;
         auto next = std::find_if(next_positions.begin(), next_positions.end(),
-                                 [&](const auto& item) { return item.first == caches[row]; });
+                                 [&](const std::pair<LayerCache*, uint64_t>& item) { return item.first == caches[row]; });
         const uint64_t expected = next == next_positions.end() ? caches[row]->latent_token_count : next->second;
         if (positions[row] != expected || caches[row]->latent_compressed.size() % plan.head_dimension != 0
             || (plan.compression_ratio == 4

@@ -4,6 +4,7 @@
 #include "engine/expertbackend.h"
 #include "backends/vulkan/vulkan.h"
 #include "storage/expertcache_victim.h"
+#include "ncnn/moe/compat.h"
 
 #if NCNN_MOE_WITH_VULKAN
 #include <mat.h>
@@ -18,10 +19,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
-#include <optional>
-#include <span>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -66,11 +64,11 @@ public:
         std::shared_ptr<const void> pin;
     };
 
-    std::optional<DeviceOperationLease> find_device_operation(std::string_view key);
+    Optional<DeviceOperationLease> find_device_operation(StringView key);
 
-    void touch_device_operations(std::span<const std::string_view> keys);
+    void touch_device_operations(Span<const StringView> keys);
 
-    std::optional<ExpertVictimPair> restore(const std::string& key, const TensorData& gate_up_source, const TensorData& down_source) override;
+    Optional<ExpertVictimPair> restore(const std::string& key, const TensorData& gate_up_source, const TensorData& down_source) override;
 
     void wait_for_background_work() override;
 
@@ -154,8 +152,8 @@ private:
     std::condition_variable work_available;
     std::condition_variable idle;
     std::deque<PendingAdmission> pending;
-    std::unordered_set<std::string, ExpertKeyHash, std::equal_to<>> pending_keys;
-    std::unordered_map<std::string, std::shared_ptr<DeviceEntry>, ExpertKeyHash, std::equal_to<>> entries;
+    std::unordered_set<std::string> pending_keys;
+    std::unordered_map<std::string, std::shared_ptr<DeviceEntry>> entries;
     uint64_t pending_size = 0;
     uint32_t active_admissions = 0;
     uint64_t resident_size = 0;
@@ -199,13 +197,13 @@ public:
     bool prepare_demand(const ExpertDemandRequest& request,
                         std::shared_ptr<const void>& pin) override;
 
-    size_t prepare_demand_batch(std::span<const ExpertDemandRequest> requests,
-                                std::span<std::shared_ptr<const void>> pins) override;
+    size_t prepare_demand_batch(Span<const ExpertDemandRequest> requests,
+                                Span<std::shared_ptr<const void>> pins) override;
 
-    std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(std::span<const ExpertDemandRequest> requests) override;
+    std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(Span<const ExpertDemandRequest> requests) override;
     void set_residency_coordinator(std::shared_ptr<ExpertResidencyCoordinator> coordinator) override;
 
-    std::unique_ptr<ExpertSubmission> submit_batch(std::span<const ExpertRequest> requests) override;
+    std::unique_ptr<ExpertSubmission> submit_batch(Span<const ExpertRequest> requests) override;
 
     void wait_for_background_work() override;
 
@@ -215,8 +213,8 @@ public:
     }
 
     ExpertBackendStatistics statistics() const override;
-    [[nodiscard]] uint64_t physical_bytes() const;
-    [[nodiscard]] uint64_t physical_limit_rejections() const;
+    NCNN_MOE_NODISCARD uint64_t physical_bytes() const;
+    NCNN_MOE_NODISCARD uint64_t physical_limit_rejections() const;
 
 private:
     uint64_t reclaim_vram(uint64_t target);
@@ -283,7 +281,7 @@ private:
 
         ~Submission() override;
 
-        std::span<const ExpertStatus> reservations() const noexcept override;
+        Span<const ExpertStatus> reservations() const noexcept override;
 
         std::vector<ExpertStatus> wait() override;
         void wait(std::vector<ExpertStatus>& results) override;
@@ -318,7 +316,7 @@ private:
     public:
         explicit DemandSubmission(std::shared_ptr<DemandWork> work);
         ~DemandSubmission() override;
-        size_t wait(std::span<std::shared_ptr<const void>> pins) override;
+        size_t wait(Span<std::shared_ptr<const void>> pins) override;
         void abort() noexcept override;
 
     private:
@@ -348,17 +346,17 @@ private:
     bool install_entry_locked(std::shared_ptr<Entry>& entry);
 
     using GhostList = std::list<ExpertKeySize>;
-    using GhostIndex = std::unordered_map<std::string, GhostList::iterator, ExpertKeyHash, std::equal_to<>>;
+    using GhostIndex = std::unordered_map<std::string, GhostList::iterator>;
 
-    static bool route_aggregation_enabled(std::span<const ExpertRequest> requests,
-                                          std::span<const Selection> selected,
+    static bool route_aggregation_enabled(Span<const ExpertRequest> requests,
+                                          Span<const Selection> selected,
                                           uint32_t output_columns,
                                           ActivationBuffer*& output,
                                           uint32_t& token_count,
                                           uint64_t optimization_flags);
 
-    static bool build_ra_meta(std::span<const ExpertRequest> requests,
-                              std::span<const Selection> selected,
+    static bool build_ra_meta(Span<const ExpertRequest> requests,
+                              Span<const Selection> selected,
                               std::vector<uint32_t>& offsets,
                               std::vector<uint32_t>& rows,
                               std::vector<float>& weights);
@@ -391,18 +389,18 @@ private:
 
     bool evict_one_locked(bool incoming_from_frequent, uint32_t incoming_group, uint64_t required);
 
-    bool forward_batch(std::span<const ExpertRequest> requests, std::span<const Selection> selected);
+    bool forward_batch(Span<const ExpertRequest> requests, Span<const Selection> selected);
 
-    bool forward_bfloat16_batch(WorkItem& work, std::span<const ExpertRequest> requests,
-                                std::span<const Selection> selected);
+    bool forward_bfloat16_batch(WorkItem& work, Span<const ExpertRequest> requests,
+                                Span<const Selection> selected);
 
-    bool forward_float8_batch(WorkItem& work, std::span<const ExpertRequest> requests,
-                              std::span<const Selection> selected);
+    bool forward_float8_batch(WorkItem& work, Span<const ExpertRequest> requests,
+                              Span<const Selection> selected);
 
-    bool forward_qnk_batch(WorkItem& work, std::span<const ExpertRequest> requests,
-                           std::span<const Selection> selected);
-    bool forward_device_batch(std::span<const ExpertRequest> requests,
-                              std::span<const Selection> selected);
+    bool forward_qnk_batch(WorkItem& work, Span<const ExpertRequest> requests,
+                           Span<const Selection> selected);
+    bool forward_device_batch(Span<const ExpertRequest> requests,
+                              Span<const Selection> selected);
 
     void execute_work_item(const std::shared_ptr<WorkItem>& work);
 
@@ -448,10 +446,10 @@ private:
     std::deque<std::shared_ptr<DemandWork>> demand_pending;
     uint32_t demand_active = 0;
     std::shared_ptr<ExpertResidencyCoordinator> residency_coordinator;
-    std::unordered_set<std::string, ExpertKeyHash, std::equal_to<>> pending_keys;
+    std::unordered_set<std::string> pending_keys;
     uint64_t pending_size = 0;
     uint32_t active_admissions = 0;
-    std::unordered_map<std::string, std::shared_ptr<Entry>, ExpertKeyHash, std::equal_to<>> entries;
+    std::unordered_map<std::string, std::shared_ptr<Entry>> entries;
     std::vector<std::shared_ptr<Entry>> retired_entries;
     std::list<std::string> recent;
     std::list<std::string> frequent;
@@ -493,27 +491,27 @@ private:
 // Native projections include aligned bias/metadata; packed BF16 and MXFP4
 // preserve their existing payload and explicit-bias residency accounting.
 // Returns zero when any matrix cannot be admitted or dispatched on this device.
-[[nodiscard]] uint64_t quant_expert_bytes(const TensorData& gate_up, const TensorData* up,
-                                          const TensorData& down, uint32_t device_index,
-                                          const VulkanRuntimePtr& vulkan_runtime, uint64_t optimization_flags);
-[[nodiscard]] uint64_t quant_expert_bytes(const TensorData& gate_up, const TensorData* up,
-                                          const TensorData& down, uint32_t device_index,
-                                          const VulkanRuntimePtr& vulkan_runtime, uint64_t optimization_flags,
-                                          const TensorData* gate_up_bias, const TensorData* up_bias,
-                                          const TensorData* down_bias, ExpertActivation activation,
-                                          float activation_limit);
+NCNN_MOE_NODISCARD uint64_t quant_expert_bytes(const TensorData& gate_up, const TensorData* up,
+                                               const TensorData& down, uint32_t device_index,
+                                               const VulkanRuntimePtr& vulkan_runtime, uint64_t optimization_flags);
+NCNN_MOE_NODISCARD uint64_t quant_expert_bytes(const TensorData& gate_up, const TensorData* up,
+                                               const TensorData& down, uint32_t device_index,
+                                               const VulkanRuntimePtr& vulkan_runtime, uint64_t optimization_flags,
+                                               const TensorData* gate_up_bias, const TensorData* up_bias,
+                                               const TensorData* down_bias, ExpertActivation activation,
+                                               float activation_limit);
 
-[[nodiscard]] uint64_t quant_cache_size(uint64_t available_size, uint64_t total_size,
-                                        uint64_t largest_expert_size) noexcept;
+NCNN_MOE_NODISCARD uint64_t quant_cache_size(uint64_t available_size, uint64_t total_size,
+                                             uint64_t largest_expert_size) noexcept;
 
-[[nodiscard]] std::shared_ptr<ExpertBackend> create_vulkan_expert_backend(uint64_t cache_size, uint32_t device_index,
-                                                                          std::shared_ptr<ExpertVictimCache> device_weight_source,
-                                                                          const VulkanRuntimePtr& vulkan_runtime, uint64_t optimization_flags,
-                                                                          uint64_t physical_limit_bytes = 0);
+NCNN_MOE_NODISCARD std::shared_ptr<ExpertBackend> create_vulkan_expert_backend(uint64_t cache_size, uint32_t device_index,
+                                                                               std::shared_ptr<ExpertVictimCache> device_weight_source,
+                                                                               const VulkanRuntimePtr& vulkan_runtime, uint64_t optimization_flags,
+                                                                               uint64_t physical_limit_bytes = 0);
 
-[[nodiscard]] std::shared_ptr<ExpertVictimCache> create_vulkan_victim_cache(uint64_t cache_size, uint32_t device_index,
-                                                                            const VulkanRuntimePtr& vulkan_runtime, uint64_t optimization_flags,
-                                                                            uint64_t physical_limit_bytes = 0);
+NCNN_MOE_NODISCARD std::shared_ptr<ExpertVictimCache> create_vulkan_victim_cache(uint64_t cache_size, uint32_t device_index,
+                                                                                 const VulkanRuntimePtr& vulkan_runtime, uint64_t optimization_flags,
+                                                                                 uint64_t physical_limit_bytes = 0);
 
 } // namespace moe
 } // namespace ncnn

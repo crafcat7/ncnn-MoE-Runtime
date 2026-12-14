@@ -8,6 +8,7 @@
 #include "backends/vulkan/linear/float8.h"
 #include "backends/vulkan/linear/mxfp4.h"
 #include "backends/vulkan/linear/qnk.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <layer.h>
@@ -17,37 +18,36 @@
 #include <array>
 #include <cstdint>
 #include <memory>
-#include <span>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
 // Packed BF16 / Q8_0 / FP32 matrix-vector helpers.
-[[nodiscard]] bool matvec_supported(const std::shared_ptr<VulkanContext>& context,
-                                    uint32_t input_columns, uint32_t output_columns,
-                                    bool bfloat16);
-[[nodiscard]] bool create_matvec_pipeline(const std::shared_ptr<VulkanContext>& context,
-                                          const ncnn::Option& option, bool bfloat16,
-                                          uint32_t input_columns, uint32_t output_columns,
-                                          std::shared_ptr<ncnn::Pipeline>& output);
-[[nodiscard]] bool single_row_input(const ncnn::VkMat& input, uint32_t columns);
+NCNN_MOE_NODISCARD bool matvec_supported(const std::shared_ptr<VulkanContext>& context,
+                                         uint32_t input_columns, uint32_t output_columns,
+                                         bool bfloat16);
+NCNN_MOE_NODISCARD bool create_matvec_pipeline(const std::shared_ptr<VulkanContext>& context,
+                                               const ncnn::Option& option, bool bfloat16,
+                                               uint32_t input_columns, uint32_t output_columns,
+                                               std::shared_ptr<ncnn::Pipeline>& output);
+NCNN_MOE_NODISCARD bool single_row_input(const ncnn::VkMat& input, uint32_t columns);
 void record_matvec(const ncnn::Pipeline* pipeline, bool bfloat16,
                    uint32_t input_columns, uint32_t output_columns, bool has_bias,
                    const ncnn::VkMat& input, const ncnn::VkMat& weights,
                    const ncnn::VkMat& bias, ncnn::VkMat& output, ncnn::VkCompute& command);
 
-[[nodiscard]] ncnn::VkMat aligned_row_view(const ncnn::VkMat& source,
-                                           size_t first_row, size_t rows,
-                                           ncnn::VkCompute& command,
-                                           const ncnn::Option& option,
-                                           const std::shared_ptr<VulkanContext>& context,
-                                           std::vector<ncnn::VkMat>& retained,
-                                           size_t reserve_size = 0);
-[[nodiscard]] bool record_row_copy(const ncnn::VkMat& source, ncnn::VkMat& destination,
-                                   ncnn::VkCompute& command, const ncnn::Option& option);
+NCNN_MOE_NODISCARD ncnn::VkMat aligned_row_view(const ncnn::VkMat& source,
+                                                size_t first_row, size_t rows,
+                                                ncnn::VkCompute& command,
+                                                const ncnn::Option& option,
+                                                const std::shared_ptr<VulkanContext>& context,
+                                                std::vector<ncnn::VkMat>& retained,
+                                                size_t reserve_size = 0);
+NCNN_MOE_NODISCARD bool record_row_copy(const ncnn::VkMat& source, ncnn::VkMat& destination,
+                                        ncnn::VkCompute& command, const ncnn::Option& option);
 
-inline constexpr uint32_t indexed_max_experts = 8;
+static constexpr uint32_t indexed_max_experts = 8;
 
 struct TileShape
 {
@@ -79,55 +79,55 @@ struct Cm2Gemm
     uint32_t wg = 0;
 };
 
-[[nodiscard]] bool create_cm2_gemm(const std::shared_ptr<VulkanContext>& context,
-                                   const ncnn::Option& option,
-                                   Cm2Gemm (&pipes)[4],
-                                   bool bf16_out = false);
-[[nodiscard]] bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
-                                   const ncnn::VkMat& in,
-                                   const ncnn::VkMat& w,
-                                   const ncnn::VkMat& bias,
-                                   bool has_bias,
-                                   ncnn::VkMat& out,
-                                   const TileShape& shape,
-                                   VulkanContext* context,
-                                   ncnn::VkCompute& cmd,
-                                   std::vector<ncnn::VkMat>& bindings,
-                                   std::vector<ncnn::vk_constant_type>& constants,
-                                   const ncnn::VkMat* res = nullptr,
-                                   bool* res_fused = nullptr,
-                                   bool out_bf16 = false);
+NCNN_MOE_NODISCARD bool create_cm2_gemm(const std::shared_ptr<VulkanContext>& context,
+                                        const ncnn::Option& option,
+                                        Cm2Gemm (&pipes)[4],
+                                        bool bf16_out = false);
+NCNN_MOE_NODISCARD bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
+                                        const ncnn::VkMat& in,
+                                        const ncnn::VkMat& w,
+                                        const ncnn::VkMat& bias,
+                                        bool has_bias,
+                                        ncnn::VkMat& out,
+                                        const TileShape& shape,
+                                        VulkanContext* context,
+                                        ncnn::VkCompute& cmd,
+                                        std::vector<ncnn::VkMat>& bindings,
+                                        std::vector<ncnn::vk_constant_type>& constants,
+                                        const ncnn::VkMat* res = nullptr,
+                                        bool* res_fused = nullptr,
+                                        bool out_bf16 = false);
 
-[[nodiscard]] bool create_qnk_swiglu_pipe(const std::shared_ptr<VulkanContext>& context,
-                                          const ncnn::Option& option,
-                                          std::shared_ptr<ncnn::Pipeline>& destination,
-                                          bool bf16_out = false,
-                                          bool bf16_in = false,
-                                          uint32_t act = 1u,
-                                          bool has_limit = false,
-                                          uint32_t packed_mode = 0u);
+NCNN_MOE_NODISCARD bool create_qnk_swiglu_pipe(const std::shared_ptr<VulkanContext>& context,
+                                               const ncnn::Option& option,
+                                               std::shared_ptr<ncnn::Pipeline>& destination,
+                                               bool bf16_out = false,
+                                               bool bf16_in = false,
+                                               uint32_t act = 1u,
+                                               bool has_limit = false,
+                                               uint32_t packed_mode = 0u);
 
-[[nodiscard]] bool create_coop_gemm(const std::shared_ptr<VulkanContext>& context,
-                                    const ncnn::Option& base,
-                                    uint32_t input_columns,
-                                    uint32_t output_columns,
-                                    std::span<const uint16_t> weights,
-                                    std::span<const float> bias,
-                                    std::shared_ptr<ncnn::Layer>& destination,
-                                    ncnn::Option& destination_option);
+NCNN_MOE_NODISCARD bool create_coop_gemm(const std::shared_ptr<VulkanContext>& context,
+                                         const ncnn::Option& base,
+                                         uint32_t input_columns,
+                                         uint32_t output_columns,
+                                         Span<const uint16_t> weights,
+                                         Span<const float> bias,
+                                         std::shared_ptr<ncnn::Layer>& destination,
+                                         ncnn::Option& destination_option);
 
-[[nodiscard]] bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
-                                    const ncnn::Option& option,
-                                    TileGemm (&pipes)[2]);
-[[nodiscard]] bool record_tile_gemm(const TileGemm (&pipes)[2],
-                                    const ncnn::VkMat& in,
-                                    const ncnn::VkMat& w,
-                                    const ncnn::VkMat& bias,
-                                    const ncnn::VkMat& row_scale,
-                                    const ncnn::VkMat& col_scale,
-                                    ncnn::VkMat& out,
-                                    const TileShape& shape,
-                                    ncnn::VkCompute& cmd);
+NCNN_MOE_NODISCARD bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
+                                         const ncnn::Option& option,
+                                         TileGemm (&pipes)[2]);
+NCNN_MOE_NODISCARD bool record_tile_gemm(const TileGemm (&pipes)[2],
+                                         const ncnn::VkMat& in,
+                                         const ncnn::VkMat& w,
+                                         const ncnn::VkMat& bias,
+                                         const ncnn::VkMat& row_scale,
+                                         const ncnn::VkMat& col_scale,
+                                         ncnn::VkMat& out,
+                                         const TileShape& shape,
+                                         ncnn::VkCompute& cmd);
 
 class Bfloat16Linear_vulkan::Implementation
 {
@@ -172,18 +172,18 @@ public:
     uint32_t output_columns = 0;
     uint32_t block_count = 0;
 
-    [[nodiscard]] bool record_projection(const ncnn::VkMat& input,
-                                         ncnn::VkMat& output,
-                                         uint32_t token_count,
-                                         ncnn::VkCompute& command,
-                                         std::vector<ncnn::VkMat>& bindings,
-                                         std::vector<ncnn::vk_constant_type>& constants) const;
-    [[nodiscard]] bool record_tile(const ncnn::VkMat& input,
-                                   ncnn::VkMat& output,
-                                   uint32_t rows,
-                                   const ncnn::VkMat& row_scale,
-                                   const ncnn::VkMat& column_scale,
-                                   ncnn::VkCompute& command) const;
+    NCNN_MOE_NODISCARD bool record_projection(const ncnn::VkMat& input,
+                                              ncnn::VkMat& output,
+                                              uint32_t token_count,
+                                              ncnn::VkCompute& command,
+                                              std::vector<ncnn::VkMat>& bindings,
+                                              std::vector<ncnn::vk_constant_type>& constants) const;
+    NCNN_MOE_NODISCARD bool record_tile(const ncnn::VkMat& input,
+                                        ncnn::VkMat& output,
+                                        uint32_t rows,
+                                        const ncnn::VkMat& row_scale,
+                                        const ncnn::VkMat& column_scale,
+                                        ncnn::VkCompute& command) const;
 };
 
 class Float8Expert_vulkan::Implementation

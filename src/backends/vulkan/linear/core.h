@@ -6,11 +6,11 @@
 #include "kernels/activationbuffer.h"
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/types.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -41,27 +41,27 @@ class Linear
 public:
     ~Linear();
 
-    [[nodiscard]] static std::shared_ptr<Linear> create(const TensorData& matrix, const TensorData* bias,
-                                                        uint32_t vulkan_device_index,
-                                                        const VulkanRuntimePtr& vulkan_runtime,
-                                                        uint64_t optimization_flags);
-    [[nodiscard]] static std::shared_ptr<Linear> create_fused(const std::vector<const TensorData*>& matrices,
-                                                              const std::vector<const TensorData*>& biases,
-                                                              uint32_t vulkan_device_index,
-                                                              const VulkanRuntimePtr& vulkan_runtime,
-                                                              uint64_t optimization_flags);
-    [[nodiscard]] bool forward(const ActivationBuffer& input, ActivationBuffer& output) const;
+    NCNN_MOE_NODISCARD static std::shared_ptr<Linear> create(const TensorData& matrix, const TensorData* bias,
+                                                             uint32_t vulkan_device_index,
+                                                             const VulkanRuntimePtr& vulkan_runtime,
+                                                             uint64_t optimization_flags);
+    NCNN_MOE_NODISCARD static std::shared_ptr<Linear> create_fused(const std::vector<const TensorData*>& matrices,
+                                                                   const std::vector<const TensorData*>& biases,
+                                                                   uint32_t vulkan_device_index,
+                                                                   const VulkanRuntimePtr& vulkan_runtime,
+                                                                   uint64_t optimization_flags);
+    NCNN_MOE_NODISCARD bool forward(const ActivationBuffer& input, ActivationBuffer& output) const;
 
     // Records a device projection; caller holds context lock and retains operands until completion.
-    [[nodiscard]] int forward(const ncnn::VkMat& input, ncnn::VkMat& output,
-                              ncnn::VkCompute& cmd, const ncnn::Option& opt) const;
+    NCNN_MOE_NODISCARD int forward(const ncnn::VkMat& input, ncnn::VkMat& output,
+                                   ncnn::VkCompute& cmd, const ncnn::Option& opt) const;
 
     // Backend metadata used by the shared dense-projection dispatch.
-    [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
-    [[nodiscard]] const ncnn::Option& option() const noexcept;
-    [[nodiscard]] DType dtype() const noexcept;
-    [[nodiscard]] uint32_t input_columns() const noexcept;
-    [[nodiscard]] uint32_t output_columns() const noexcept;
+    NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
+    NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
+    NCNN_MOE_NODISCARD DType dtype() const noexcept;
+    NCNN_MOE_NODISCARD uint32_t input_columns() const noexcept;
+    NCNN_MOE_NODISCARD uint32_t output_columns() const noexcept;
 
 private:
     friend class CommandGraph_vulkan;
@@ -90,13 +90,13 @@ public:
     CommandGraph_vulkan& operator=(CommandGraph_vulkan&&) noexcept;
 
     // Creates a graph using seed's Vulkan context; returns null on CPU-only operators.
-    [[nodiscard]] static std::unique_ptr<CommandGraph_vulkan> create(const Linear& seed);
+    NCNN_MOE_NODISCARD static std::unique_ptr<CommandGraph_vulkan> create(const Linear& seed);
 
-    [[nodiscard]] bool upload(const ActivationBuffer& input, DeviceTensor_vulkan& output);
-    [[nodiscard]] bool linear(const Linear& op, const DeviceTensor_vulkan& input, DeviceTensor_vulkan& output);
-    [[nodiscard]] bool download(const DeviceTensor_vulkan& input, ActivationBuffer& output);
-    [[nodiscard]] bool submit();
-    [[nodiscard]] bool wait();
+    NCNN_MOE_NODISCARD bool upload(const ActivationBuffer& input, DeviceTensor_vulkan& output);
+    NCNN_MOE_NODISCARD bool linear(const Linear& op, const DeviceTensor_vulkan& input, DeviceTensor_vulkan& output);
+    NCNN_MOE_NODISCARD bool download(const DeviceTensor_vulkan& input, ActivationBuffer& output);
+    NCNN_MOE_NODISCARD bool submit();
+    NCNN_MOE_NODISCARD bool wait();
 
 private:
     class Implementation;

@@ -1,61 +1,88 @@
 #include "gguf.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cctype>
 #include <fstream>
 #include <limits>
-#include <string_view>
 #include <utility>
 
 namespace ncnn {
 namespace moe {
 
-std::optional<uint64_t> GgufMetadataValue::unsigned_integer() const noexcept
+Optional<uint64_t> GgufMetadataValue::unsigned_integer() const noexcept
 {
-    if (const auto* number = std::get_if<uint64_t>(&value))
-        return *number;
-    if (const auto* number = std::get_if<int64_t>(&value); number && *number >= 0)
-        return static_cast<uint64_t>(*number);
-    return std::nullopt;
+    if (value_kind == ValueKind::Uint64)
+        return u64_val;
+    if (value_kind == ValueKind::Int64 && i64_val >= 0)
+        return static_cast<uint64_t>(i64_val);
+    return nullopt;
 }
 
-std::optional<int64_t> GgufMetadataValue::integer() const noexcept
+Optional<int64_t> GgufMetadataValue::integer() const noexcept
 {
-    if (const auto* number = std::get_if<int64_t>(&value))
-        return *number;
-    if (const auto* number = std::get_if<uint64_t>(&value); number && *number <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
-        return static_cast<int64_t>(*number);
-    return std::nullopt;
+    if (value_kind == ValueKind::Int64)
+        return i64_val;
+    if (value_kind == ValueKind::Uint64 && u64_val <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        return static_cast<int64_t>(u64_val);
+    return nullopt;
 }
 
-std::optional<double> GgufMetadataValue::number() const noexcept
+Optional<double> GgufMetadataValue::number() const noexcept
 {
-    if (const auto* number = std::get_if<double>(&value))
-        return *number;
-    if (const auto* number = std::get_if<uint64_t>(&value))
-        return static_cast<double>(*number);
-    if (const auto* number = std::get_if<int64_t>(&value))
-        return static_cast<double>(*number);
-    return std::nullopt;
+    if (value_kind == ValueKind::Float64)
+        return f64_val;
+    if (value_kind == ValueKind::Uint64)
+        return static_cast<double>(u64_val);
+    if (value_kind == ValueKind::Int64)
+        return static_cast<double>(i64_val);
+    return nullopt;
 }
 
-std::optional<bool> GgufMetadataValue::boolean() const noexcept
+Optional<bool> GgufMetadataValue::boolean() const noexcept
 {
-    if (const auto* flag = std::get_if<bool>(&value))
-        return *flag;
-    return std::nullopt;
+    if (value_kind == ValueKind::Bool)
+        return bool_val;
+    return nullopt;
 }
 
 const std::string* GgufMetadataValue::string() const noexcept
 {
-    return std::get_if<std::string>(&value);
+    return value_kind == ValueKind::String ? &str_val : nullptr;
 }
 
 const GgufMetadataValue::Array* GgufMetadataValue::array() const noexcept
 {
-    return std::get_if<Array>(&value);
+    return value_kind == ValueKind::Array ? &arr_val : nullptr;
+}
+
+bool GgufMetadataValue::operator==(const GgufMetadataValue& other) const
+{
+    if (type != other.type || array_type != other.array_type || value_kind != other.value_kind)
+        return false;
+    switch (value_kind)
+    {
+    case ValueKind::Uint64:
+        return u64_val == other.u64_val;
+    case ValueKind::Int64:
+        return i64_val == other.i64_val;
+    case ValueKind::Float64:
+        return f64_val == other.f64_val;
+    case ValueKind::Bool:
+        return bool_val == other.bool_val;
+    case ValueKind::String:
+        return str_val == other.str_val;
+    case ValueKind::Array:
+        return arr_val == other.arr_val;
+    }
+    return false;
+}
+
+bool GgufMetadataValue::operator!=(const GgufMetadataValue& other) const
+{
+    return !(*this == other);
 }
 
 constexpr uint64_t maximum_header_size = UINT64_C(256) * 1024 * 1024;
@@ -66,8 +93,8 @@ constexpr uint64_t maximum_tensor_count = UINT64_C(1024) * 1024;
 class GgufReader
 {
 public:
-    GgufReader(const std::filesystem::path& path, uint64_t size)
-        : stream(path, std::ios::binary), file_size(size), source(path)
+    GgufReader(const FilePath& path, uint64_t size)
+        : stream(fs_open_ifstream(path, std::ios::binary)), file_size(size), source(path)
     {
         if (!stream)
             fail("cannot open GGUF file", ErrorCode::IoError);
@@ -92,7 +119,7 @@ public:
         if (length > maximum || length > remaining())
             return fail("GGUF string exceeds its bounded header range");
         value.resize(static_cast<size_t>(length));
-        return read_bytes(value.data(), static_cast<size_t>(length));
+        return length == 0 || read_bytes(&value[0], static_cast<size_t>(length));
     }
 
     bool read_bytes(void* destination, size_t bytes)
@@ -118,19 +145,19 @@ public:
         return false;
     }
 
-    [[nodiscard]] uint64_t offset() const noexcept
+    NCNN_MOE_NODISCARD uint64_t offset() const noexcept
     {
         return position;
     }
 
-    [[nodiscard]] uint64_t remaining() const noexcept
+    NCNN_MOE_NODISCARD uint64_t remaining() const noexcept
     {
         return position < std::min(file_size, maximum_header_size)
                    ? std::min(file_size, maximum_header_size) - position
                    : 0;
     }
 
-    [[nodiscard]] const Error& error() const noexcept
+    NCNN_MOE_NODISCARD const Error& error() const noexcept
     {
         return failure;
     }
@@ -138,7 +165,7 @@ public:
 private:
     std::ifstream stream;
     uint64_t file_size;
-    std::filesystem::path source;
+    FilePath source;
     uint64_t position = 0;
     Error failure;
 };
@@ -156,7 +183,8 @@ static bool read_metadata_value(GgufReader& reader, uint64_t type,
         std::string text;
         if (!reader.read_string(text))
             return false;
-        result.value = std::move(text);
+        result.value_kind = GgufMetadataValue::ValueKind::String;
+        result.str_val = std::move(text);
         return true;
     }
     if (result.type == GgufMetadataType::Array)
@@ -179,7 +207,8 @@ static bool read_metadata_value(GgufReader& reader, uint64_t type,
                 return false;
             values.push_back(std::move(value));
         }
-        result.value = std::move(values);
+        result.value_kind = GgufMetadataValue::ValueKind::Array;
+        result.arr_val = std::move(values);
         return true;
     }
     static constexpr size_t scalar_sizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
@@ -188,18 +217,40 @@ static bool read_metadata_value(GgufReader& reader, uint64_t type,
         return false;
     switch (result.type)
     {
-    case GgufMetadataType::Int8: result.value = static_cast<int64_t>(std::bit_cast<int8_t>(static_cast<uint8_t>(raw))); break;
-    case GgufMetadataType::Int16: result.value = static_cast<int64_t>(std::bit_cast<int16_t>(static_cast<uint16_t>(raw))); break;
-    case GgufMetadataType::Int32: result.value = static_cast<int64_t>(std::bit_cast<int32_t>(static_cast<uint32_t>(raw))); break;
-    case GgufMetadataType::Int64: result.value = std::bit_cast<int64_t>(raw); break;
-    case GgufMetadataType::Float32: result.value = static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>(raw))); break;
-    case GgufMetadataType::Float64: result.value = std::bit_cast<double>(raw); break;
+    case GgufMetadataType::Int8:
+        result.value_kind = GgufMetadataValue::ValueKind::Int64;
+        result.i64_val = static_cast<int64_t>(bit_cast_u8_to_i8(static_cast<uint8_t>(raw)));
+        break;
+    case GgufMetadataType::Int16:
+        result.value_kind = GgufMetadataValue::ValueKind::Int64;
+        result.i64_val = static_cast<int64_t>(bit_cast_u16_to_i16(static_cast<uint16_t>(raw)));
+        break;
+    case GgufMetadataType::Int32:
+        result.value_kind = GgufMetadataValue::ValueKind::Int64;
+        result.i64_val = static_cast<int64_t>(bit_cast_u32_to_i32(static_cast<uint32_t>(raw)));
+        break;
+    case GgufMetadataType::Int64:
+        result.value_kind = GgufMetadataValue::ValueKind::Int64;
+        result.i64_val = bit_cast_u64_to_i64(raw);
+        break;
+    case GgufMetadataType::Float32:
+        result.value_kind = GgufMetadataValue::ValueKind::Float64;
+        result.f64_val = static_cast<double>(bit_cast_u32_to_f32(static_cast<uint32_t>(raw)));
+        break;
+    case GgufMetadataType::Float64:
+        result.value_kind = GgufMetadataValue::ValueKind::Float64;
+        result.f64_val = bit_cast_u64_to_f64(raw);
+        break;
     case GgufMetadataType::Bool:
         if (raw > 1)
             return reader.fail("invalid GGUF boolean value");
-        result.value = raw != 0;
+        result.value_kind = GgufMetadataValue::ValueKind::Bool;
+        result.bool_val = raw != 0;
         break;
-    default: result.value = raw; break;
+    default:
+        result.value_kind = GgufMetadataValue::ValueKind::Uint64;
+        result.u64_val = raw;
+        break;
     }
     return true;
 }
@@ -249,11 +300,10 @@ static Result<std::pair<DType, std::pair<uint64_t, uint64_t>>> tensor_encoding(u
     }
 }
 
-static Result<ParsedGguf> parse_gguf(const std::filesystem::path& path)
+static Result<ParsedGguf> parse_gguf(const FilePath& path)
 {
-    std::error_code error;
-    const uint64_t file_size = std::filesystem::file_size(path, error);
-    if (error)
+    uint64_t file_size = 0;
+    if (!fs_file_size(path, &file_size))
         return Error{ErrorCode::IoError, "cannot inspect GGUF file: " + path.string()};
     GgufReader reader(path, file_size);
     std::array<char, 4> magic{};
@@ -282,9 +332,10 @@ static Result<ParsedGguf> parse_gguf(const std::filesystem::path& path)
             return Error{ErrorCode::InvalidModel, "empty or duplicate GGUF metadata key: " + path.string()};
     }
     uint64_t alignment = 32;
-    if (const auto found = parsed.metadata.find("general.alignment"); found != parsed.metadata.end())
+    const auto found_alignment = parsed.metadata.find("general.alignment");
+    if (found_alignment != parsed.metadata.end())
     {
-        const auto value = found->second.unsigned_integer();
+        const auto value = found_alignment->second.unsigned_integer();
         if (!value || *value == 0 || *value > 1024 * 1024 || (*value & (*value - 1)) != 0)
             return Error{ErrorCode::InvalidModel, "invalid GGUF tensor alignment: " + path.string()};
         alignment = *value;
@@ -323,7 +374,8 @@ static Result<ParsedGguf> parse_gguf(const std::filesystem::path& path)
             return encoding.error();
         tensor.dtype = encoding.value().first;
         tensor.ggml_type = static_cast<uint32_t>(type);
-        const auto [block_size, block_bytes] = encoding.value().second;
+        const uint32_t block_size = encoding.value().second.first;
+        const size_t block_bytes = encoding.value().second.second;
         if (contiguous_dimension % block_size != 0 || elements / block_size > std::numeric_limits<uint64_t>::max() / block_bytes
             || tensor.offset % alignment != 0)
             return Error{ErrorCode::InvalidModel, "invalid GGUF quantized shape or tensor offset: " + name};
@@ -334,18 +386,20 @@ static Result<ParsedGguf> parse_gguf(const std::filesystem::path& path)
     if (reader.offset() > file_size || padding > file_size - reader.offset())
         return Error{ErrorCode::InvalidModel, "truncated GGUF tensor data alignment: " + path.string()};
     const uint64_t data_offset = reader.offset() + padding;
-    for (auto& [name, tensor] : parsed.tensors)
+    for (auto& entry : parsed.tensors)
     {
+        const std::string& name = entry.first;
+        GgufTensorInfo& tensor = entry.second;
         if (tensor.offset > file_size - data_offset || tensor.size > file_size - data_offset - tensor.offset)
             return Error{ErrorCode::InvalidModel, "truncated GGUF tensor payload: " + name};
         tensor.offset += data_offset;
     }
     std::vector<const GgufTensorInfo*> ranges;
     ranges.reserve(parsed.tensors.size());
-    for (const auto& [name, tensor] : parsed.tensors)
+    for (const auto& entry : parsed.tensors)
     {
-        (void)name;
-        ranges.push_back(&tensor);
+        (void)entry.first;
+        ranges.push_back(&entry.second);
     }
     std::sort(ranges.begin(), ranges.end(), [](const GgufTensorInfo* left, const GgufTensorInfo* right) { return left->offset < right->offset; });
     for (size_t i = 1; i < ranges.size(); ++i)
@@ -356,15 +410,15 @@ static Result<ParsedGguf> parse_gguf(const std::filesystem::path& path)
     return parsed;
 }
 
-static bool gguf_extension(const std::filesystem::path& path)
+static bool gguf_extension(const FilePath& path)
 {
     std::string extension = path.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
     return extension == ".gguf";
 }
 
-static bool gguf_split(std::string_view name, uint32_t& count,
-                       std::string_view* prefix = nullptr, uint32_t* index = nullptr)
+static bool gguf_split(StringView name, uint32_t& count,
+                       StringView* prefix = nullptr, uint32_t* index = nullptr)
 {
     constexpr size_t suffix_size = 20;
     if (name.size() <= suffix_size)
@@ -372,18 +426,18 @@ static bool gguf_split(std::string_view name, uint32_t& count,
     const size_t prefix_size = name.size() - suffix_size;
     if (name[prefix_size] != '-')
         return false;
-    constexpr std::string_view separator = "-of-";
+    const StringView separator = "-of-";
     for (size_t i = 0; i < separator.size(); ++i)
         if (std::tolower(static_cast<unsigned char>(name[prefix_size + 6 + i])) != separator[i])
             return false;
-    constexpr std::string_view extension = ".gguf";
+    const StringView extension = ".gguf";
     for (size_t i = 0; i < extension.size(); ++i)
     {
         if (std::tolower(static_cast<unsigned char>(name[name.size() - extension.size() + i])) != extension[i])
             return false;
     }
-    const std::string_view index_text = name.substr(prefix_size + 1, 5);
-    const std::string_view count_text = name.substr(prefix_size + 10, 5);
+    const StringView index_text = name.substr(prefix_size + 1, 5);
+    const StringView count_text = name.substr(prefix_size + 10, 5);
     uint32_t parsed_index = 0;
     uint32_t parsed_count = 0;
     for (size_t i = 0; i < 5; ++i)
@@ -403,38 +457,36 @@ static bool gguf_split(std::string_view name, uint32_t& count,
     return true;
 }
 
-static Result<std::filesystem::path> discover_gguf(const std::filesystem::path& path)
+static Result<FilePath> discover_gguf(const FilePath& path)
 {
-    std::error_code error;
-    if (std::filesystem::is_regular_file(path, error))
+    if (fs_is_regular_file(path))
     {
         if (!gguf_extension(path))
             return Error{ErrorCode::InvalidArgument, "GGUF source must be a .gguf file: " + path.string()};
         return path;
     }
-    if (error || !std::filesystem::is_directory(path, error))
+    if (!fs_is_directory(path))
         return Error{ErrorCode::IoError, "cannot inspect GGUF source: " + path.string()};
-    std::vector<std::filesystem::path> candidates;
-    for (const auto& entry : std::filesystem::directory_iterator(path, error))
-    {
-        if (entry.is_regular_file(error) && gguf_extension(entry.path()))
-            candidates.push_back(entry.path());
-        if (error)
-            break;
-    }
-    if (error)
+    std::vector<FilePath> entries;
+    if (!fs_list_directory(path, &entries))
         return Error{ErrorCode::IoError, "cannot enumerate GGUF source: " + path.string()};
+    std::vector<FilePath> candidates;
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        if (fs_is_regular_file(entries[i]) && gguf_extension(entries[i]))
+            candidates.push_back(entries[i]);
+    }
     if (candidates.empty())
         return Error{ErrorCode::InvalidModel, "model directory contains no GGUF files: " + path.string()};
     std::sort(candidates.begin(), candidates.end());
     const std::string first_name = candidates.front().filename().string();
-    std::string_view first_prefix;
+    StringView first_prefix;
     uint32_t first_count = 0;
     const bool split = gguf_split(first_name, first_count, &first_prefix);
     for (size_t i = 1; i < candidates.size(); ++i)
     {
         const std::string name = candidates[i].filename().string();
-        std::string_view current_prefix;
+        StringView current_prefix;
         uint32_t current_count = 0;
         if (!split || !gguf_split(name, current_count, &current_prefix)
             || candidates[i].parent_path() != candidates.front().parent_path()
@@ -444,17 +496,16 @@ static Result<std::filesystem::path> discover_gguf(const std::filesystem::path& 
     return candidates.front();
 }
 
-static std::optional<uint64_t> metadata_integer(const ParsedGguf& parsed, const std::string& key)
+static Optional<uint64_t> metadata_integer(const ParsedGguf& parsed, const std::string& key)
 {
     const auto found = parsed.metadata.find(key);
-    return found == parsed.metadata.end() ? std::nullopt : found->second.unsigned_integer();
+    return found == parsed.metadata.end() ? nullopt : found->second.unsigned_integer();
 }
 
-Result<GgufArchive> GgufArchive::open(const std::filesystem::path& root_or_file)
+Result<GgufArchive> GgufArchive::open(const FilePath& root_or_file)
 {
-    std::error_code error;
-    const auto absolute = std::filesystem::absolute(root_or_file, error);
-    if (error)
+    FilePath absolute;
+    if (!fs_absolute(root_or_file, &absolute))
         return Error{ErrorCode::IoError, "cannot resolve GGUF source: " + root_or_file.string()};
     auto discovered = discover_gguf(absolute);
     if (!discovered)
@@ -463,7 +514,7 @@ Result<GgufArchive> GgufArchive::open(const std::filesystem::path& root_or_file)
     if (!initial)
         return initial.error();
     const auto count_value = metadata_integer(initial.value(), "split.count");
-    if (initial.value().metadata.contains("split.count") && !count_value)
+    if (initial.value().metadata.find("split.count") != initial.value().metadata.end() && !count_value)
         return Error{ErrorCode::InvalidModel, "GGUF split.count must be an unsigned integer"};
     const uint64_t count = count_value.value_or(1);
     if (count == 0 || count > 99999)
@@ -483,7 +534,7 @@ Result<GgufArchive> GgufArchive::open(const std::filesystem::path& root_or_file)
     else if (count != 1)
         return Error{ErrorCode::InvalidModel, "split GGUF requires standard -00001-of-000NN.gguf filenames"};
     const auto total = metadata_integer(initial.value(), "split.tensors.count");
-    if ((count != 1 && !total) || (initial.value().metadata.contains("split.tensors.count") && !total))
+    if ((count != 1 && !total) || (initial.value().metadata.find("split.tensors.count") != initial.value().metadata.end() && !total))
         return Error{ErrorCode::InvalidModel, "invalid or missing GGUF split.tensors.count"};
     if (total && *total > maximum_tensor_count)
         return Error{ErrorCode::InvalidModel, "GGUF package exceeds the tensor count limit"};
@@ -492,7 +543,7 @@ Result<GgufArchive> GgufArchive::open(const std::filesystem::path& root_or_file)
     uint64_t metadata_value_count = 0;
     for (uint64_t index = 0; index < count; ++index)
     {
-        std::filesystem::path path = discovered.value();
+        FilePath path = discovered.value();
         if (numbered)
         {
             const std::string number = std::to_string(index + 1);
@@ -506,13 +557,15 @@ Result<GgufArchive> GgufArchive::open(const std::filesystem::path& root_or_file)
         const ParsedGguf& parsed = shard.value();
         if (metadata_integer(parsed, "split.count").value_or(1) != count
             || (count != 1 && metadata_integer(parsed, "split.no") != index)
-            || (parsed.metadata.contains("split.no") && metadata_integer(parsed, "split.no") != index)
+            || (parsed.metadata.find("split.no") != parsed.metadata.end() && metadata_integer(parsed, "split.no") != index)
             || metadata_integer(parsed, "split.tensors.count") != total)
             return Error{ErrorCode::InvalidModel, "inconsistent GGUF shard metadata: " + path.string()};
         if (parsed.tensors.size() > maximum_tensor_count - archive.tensors.size())
             return Error{ErrorCode::InvalidModel, "GGUF package exceeds the tensor count limit"};
-        for (auto& [key, value] : shard.value().metadata)
+        for (auto& entry : shard.value().metadata)
         {
+            const std::string& key = entry.first;
+            GgufMetadataValue& value = entry.second;
             if (key == "split.no")
                 continue;
             const auto found = archive.metadata.find(key);
@@ -530,11 +583,11 @@ Result<GgufArchive> GgufArchive::open(const std::filesystem::path& root_or_file)
                 archive.metadata.emplace(key, std::move(value));
             }
         }
-        for (auto& [name, tensor] : shard.value().tensors)
+        for (auto& entry : shard.value().tensors)
         {
-            auto [found, inserted] = archive.tensors.try_emplace(std::move(name), std::move(tensor));
-            if (!inserted)
-                return Error{ErrorCode::InvalidModel, "duplicate GGUF tensor name: " + found->first};
+            auto result = archive.tensors.emplace(std::move(entry.first), std::move(entry.second));
+            if (!result.second)
+                return Error{ErrorCode::InvalidModel, "duplicate GGUF tensor name: " + result.first->first};
         }
     }
     if (total && *total != archive.tensors.size())

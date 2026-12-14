@@ -5,18 +5,17 @@
 #include "tensornames.h"
 #include "modeladapter.h"
 #include "safetensors.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <filesystem>
 #include <limits>
 #include <string>
-#include <string_view>
 #include <utility>
 
 namespace ncnn {
 namespace moe {
 
-static bool is_qwen4_model_type(std::string_view model_type) noexcept
+static bool is_qwen4_model_type(StringView model_type) noexcept
 {
     return model_type == "qwen4_exp" || model_type == "qwen4_moe";
 }
@@ -28,25 +27,25 @@ struct Qwen4Artifact
 };
 
 // MXFP4 sidecar name and Expert tensor prefix for the Qwen4-Exp and Qwen4-MoE layouts.
-static Qwen4Artifact qwen4_artifact(std::string_view model_type) noexcept
+static Qwen4Artifact qwen4_artifact(StringView model_type) noexcept
 {
     if (model_type == "qwen4_moe")
         return {"ncnn-moe-qwen4-mxfp4.safetensors", "__ncnn_moe_qwen4_mxfp4__"};
     return {"ncnn-moe-qwen3.8-mxfp4.safetensors", "__ncnn_moe_qwen3_8_mxfp4__"};
 }
 
-static std::string mxfp4_expert_prefix(std::string_view model_type, uint32_t layer_id)
+static std::string mxfp4_expert_prefix(StringView model_type, uint32_t layer_id)
 {
     return std::string(qwen4_artifact(model_type).prefix) + ".layers." + std::to_string(layer_id) + ".experts.";
 }
 
-static std::string mxfp4_mtp_expert_prefix(std::string_view model_type, uint32_t layer_id)
+static std::string mxfp4_mtp_expert_prefix(StringView model_type, uint32_t layer_id)
 {
     return std::string(qwen4_artifact(model_type).prefix) + ".mtp.layers." + std::to_string(layer_id) + ".experts.";
 }
 
 static Result<void> validate_mxfp4_artifact(const ModelPackage& package,
-                                            std::string_view model_type,
+                                            StringView model_type,
                                             uint32_t layer_count,
                                             uint32_t mtp_layer_count,
                                             uint32_t expert_count,
@@ -195,8 +194,8 @@ Result<TensorData> fuse_expert_gate_up_rows(const TensorData& gate, const Tensor
         {
             return Error{ErrorCode::UnsupportedModel, "unsupported Qwen4 Exp MTP FP8 gate/up fusion"};
         }
-        const std::span<const uint8_t> gate_values = gate.float8_values();
-        const std::span<const uint8_t> up_values = up.float8_values();
+        const Span<const uint8_t> gate_values = gate.float8_values();
+        const Span<const uint8_t> up_values = up.float8_values();
         const uint64_t input_blocks = (gate.shape[1] + 127) / 128;
         if (gate_values.size() != static_cast<uint64_t>(gate.shape[0]) * gate.shape[1]
             || up_values.size() != static_cast<uint64_t>(up.shape[0]) * up.shape[1]
@@ -220,8 +219,8 @@ Result<TensorData> fuse_expert_gate_up_rows(const TensorData& gate, const Tensor
     const uint64_t expected = qnk_storage_bytes(gate.dtype, fused.shape[0], fused.shape[1]);
     const uint64_t gate_expected = qnk_storage_bytes(gate.dtype, gate.shape[0], gate.shape[1]);
     const uint64_t up_expected = qnk_storage_bytes(gate.dtype, up.shape[0], up.shape[1]);
-    const std::span<const uint8_t> gate_values = gate.qnk_values();
-    const std::span<const uint8_t> up_values = up.qnk_values();
+    const Span<const uint8_t> gate_values = gate.qnk_values();
+    const Span<const uint8_t> up_values = up.qnk_values();
     if (expected == 0 || gate_expected != gate_values.size() || up_expected != up_values.size()
         || gate_values.size() > expected || up_values.size() != expected - gate_values.size())
     {
@@ -524,8 +523,7 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
     bool has_mtp_weights = false;
     if (!package.root.empty())
     {
-        std::error_code archive_error;
-        if (std::filesystem::is_directory(package.root, archive_error) && !archive_error)
+        if (fs_is_directory(package.root))
         {
             auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
             if (opened)
@@ -546,7 +544,7 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
                             auto dtype = archive.tensor_dtype(name);
                             if (!dtype)
                                 return dtype.error();
-                            if (std::string_view(projection) == "gate_proj.weight")
+                            if (StringView(projection) == "gate_proj.weight")
                                 shared_expert_weight_dtypes[layer_id] = dtype.value();
                         }
                         const std::string source = "model.language_model.layers." + std::to_string(layer_id) + ".mlp.experts.";

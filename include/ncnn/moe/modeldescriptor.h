@@ -160,7 +160,7 @@ struct DenseDescriptor
     ExpertActivation activation = ExpertActivation::Silu;
     ExpertLayout layout = ExpertLayout::GateUpDown;
 
-    [[nodiscard]] bool enabled() const noexcept
+    NCNN_MOE_NODISCARD bool enabled() const noexcept
     {
         return intermediate_size != 0;
     }
@@ -176,7 +176,7 @@ struct PleDescriptor
     uint64_t embedding_row_count = 0;
     uint32_t eos_token_id = 0;
 
-    [[nodiscard]] bool enabled() const noexcept
+    NCNN_MOE_NODISCARD bool enabled() const noexcept
     {
         return embedding_dimension != 0;
     }

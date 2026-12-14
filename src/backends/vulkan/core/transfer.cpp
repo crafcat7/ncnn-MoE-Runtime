@@ -1,4 +1,5 @@
 #include "backends/vulkan/core/transfer.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -149,7 +150,7 @@ struct VkTransferPool::Impl
 };
 
 VkTransferPool::VkTransferPool(const ncnn::VulkanDevice* device)
-    : d(std::make_unique<Impl>(device))
+    : d(std::unique_ptr<Impl>(new Impl(device)))
 {
 }
 
@@ -167,7 +168,7 @@ VkTransferPool::Lane* VkTransferPool::acquire()
     {
         if (!slot.lane)
         {
-            slot.lane = std::make_unique<Lane>(d->device);
+            slot.lane = std::unique_ptr<Lane>(new Lane(d->device));
             if (!slot.lane->init())
             {
                 slot.lane.reset();
@@ -399,13 +400,13 @@ struct VkWeightTransfer::Impl
 };
 
 VkWeightTransfer::VkWeightTransfer(std::shared_ptr<VulkanContext> ctx, ncnn::VkAllocator* staging_alloc)
-    : d(std::make_unique<Impl>(std::move(ctx), staging_alloc))
+    : d(std::unique_ptr<Impl>(new Impl(std::move(ctx), staging_alloc)))
 {
 }
 
 VkWeightTransfer::~VkWeightTransfer() = default;
 
-std::span<uint8_t> VkWeightTransfer::prepare_storage(size_t bytes, VkWeightAllocator* weight_alloc)
+Span<uint8_t> VkWeightTransfer::prepare_storage(size_t bytes, VkWeightAllocator* weight_alloc)
 {
     if (d->failed || d->attempted || !d->pending_storage.empty()
         || bytes == 0 || bytes % 4 != 0
@@ -623,7 +624,7 @@ ncnn::Mat VkWeightBatch::host_storage(size_t bytes)
     return scratch.range(0, static_cast<int>(bytes));
 }
 
-std::span<uint8_t> VkWeightBatch::prepare_storage(size_t bytes, ncnn::VkAllocator* weight_alloc)
+Span<uint8_t> VkWeightBatch::prepare_storage(size_t bytes, ncnn::VkAllocator* weight_alloc)
 {
     auto* alloc = dynamic_cast<VkWeightAllocator*>(weight_alloc);
     if (failed || submitted || !alloc || cmd)
@@ -635,11 +636,11 @@ std::span<uint8_t> VkWeightBatch::prepare_storage(size_t bytes, ncnn::VkAllocato
     try
     {
         if (!borrowed_staging_allocator && !staging_allocator)
-            staging_allocator = std::make_unique<ncnn::VkWeightStagingAllocator>(context->device());
+            staging_allocator = std::unique_ptr<ncnn::VkWeightStagingAllocator>(new ncnn::VkWeightStagingAllocator(context->device()));
 
         ncnn::VkAllocator* staging = borrowed_staging_allocator ? borrowed_staging_allocator : staging_allocator.get();
         if (!independent_cmd)
-            independent_cmd = std::make_unique<VkWeightTransfer>(context, staging);
+            independent_cmd = std::unique_ptr<VkWeightTransfer>(new VkWeightTransfer(context, staging));
 
         const auto span = independent_cmd->prepare_storage(bytes, alloc);
         if (!span.empty())
@@ -677,7 +678,7 @@ bool VkWeightBatch::record(const ncnn::Mat& src, ncnn::VkMat& dst,
     try
     {
         if (!borrowed_staging_allocator && !staging_allocator)
-            staging_allocator = std::make_unique<ncnn::VkWeightStagingAllocator>(context->device());
+            staging_allocator = std::unique_ptr<ncnn::VkWeightStagingAllocator>(new ncnn::VkWeightStagingAllocator(context->device()));
 
         ncnn::VkAllocator* staging = borrowed_staging_allocator ? borrowed_staging_allocator : staging_allocator.get();
         if (auto* independent_alloc = dynamic_cast<VkWeightAllocator*>(weight_alloc))
@@ -688,7 +689,7 @@ bool VkWeightBatch::record(const ncnn::Mat& src, ncnn::VkMat& dst,
                 return false;
             }
             if (!independent_cmd)
-                independent_cmd = std::make_unique<VkWeightTransfer>(context, staging);
+                independent_cmd = std::unique_ptr<VkWeightTransfer>(new VkWeightTransfer(context, staging));
             if (!independent_cmd->record(src, dst, independent_alloc))
             {
                 failed = true;
@@ -716,7 +717,7 @@ bool VkWeightBatch::record(const ncnn::Mat& src, ncnn::VkMat& dst,
                 // Preallocate before submit so error recovery never allocates.
                 legacy_queue_scratch.resize(qcount, VK_NULL_HANDLE);
                 command_lock = std::unique_lock<std::mutex>(context->command_mutex());
-                cmd = std::make_unique<ncnn::VkTransfer>(context->device());
+                cmd = std::unique_ptr<ncnn::VkTransfer>(new ncnn::VkTransfer(context->device()));
             }
 
             ncnn::Option upload_opt = opt;
@@ -747,10 +748,10 @@ void VkWeightBatch::settle_legacy_upload() noexcept
     // Drain and release transfer family before acquiring compute to avoid cross-family deadlock.
     if (!info.unified_compute_transfer_queue())
         drain_queue_family(dev, info.transfer_queue_family_index(),
-                           std::span<VkQueue>(legacy_queue_scratch.data(), info.transfer_queue_count()));
+                           Span<VkQueue>(legacy_queue_scratch.data(), info.transfer_queue_count()));
 
     drain_queue_family(dev, info.compute_queue_family_index(),
-                       std::span<VkQueue>(legacy_queue_scratch.data(), info.compute_queue_count()));
+                       Span<VkQueue>(legacy_queue_scratch.data(), info.compute_queue_count()));
     legacy_queue_drain_mutex.unlock();
 }
 

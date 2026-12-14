@@ -8,14 +8,14 @@
 #include "vector.h"
 #include "ncnn/moe/modeldescriptor.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
 #include "storage/weightstore.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -31,7 +31,7 @@ static void forward_grouped_rms_norm(const ActivationBuffer& input, const Tensor
                                      float weight_offset, ActivationBuffer& output)
 {
     output.reset(input.rows(), input.columns(), false);
-    const std::span<const uint16_t> norm = weight.bfloat16_values();
+    const Span<const uint16_t> norm = weight.bfloat16_values();
     const uint32_t group_count = input.columns() / group_size;
     for (size_t row_index = 0; row_index < input.rows(); ++row_index)
     {
@@ -48,7 +48,7 @@ static void forward_grouped_rms_norm(const ActivationBuffer& input, const Tensor
 static int64_t wrapped_product(int64_t left, int64_t right) noexcept
 {
     const uint64_t product = static_cast<uint64_t>(left) * static_cast<uint64_t>(right);
-    return std::bit_cast<int64_t>(product);
+    return bit_cast_u64_to_i64(product);
 }
 
 static int64_t floor_remainder(int64_t value, int64_t divisor) noexcept
@@ -59,7 +59,7 @@ static int64_t floor_remainder(int64_t value, int64_t divisor) noexcept
 
 static Result<void> embedding_row(const WeightStore& weights,
                                   const PleBlockPlan& plan,
-                                  std::span<const uint64_t> shard_ends,
+                                  Span<const uint64_t> shard_ends,
                                   uint64_t global_row,
                                   float* destination)
 {
@@ -79,7 +79,7 @@ Result<void> forward_ple(const WeightStore& weights,
                          const CompiledOperatorTable& operators,
                          const PleBlockPlan& plan,
                          const MoeModelDescriptor& descriptor,
-                         std::span<const int32_t> input_ids,
+                         Span<const int32_t> input_ids,
                          LayerCache& cache,
                          AttentionScratch& scratch,
                          ActivationBuffer& hidden,
@@ -135,8 +135,8 @@ Result<void> forward_ple(const WeightStore& weights,
             const int64_t token = crossed_eos ? static_cast<int64_t>(plan.eos_token_id)
                                               : static_cast<int64_t>(previous_token);
             const int64_t product = wrapped_product(token, multipliers.int64_values()[shift]);
-            mixed = std::bit_cast<int64_t>(std::bit_cast<uint64_t>(mixed)
-                                           ^ std::bit_cast<uint64_t>(product));
+            mixed = bit_cast_u64_to_i64(bit_cast_i64_to_u64(mixed)
+                                        ^ bit_cast_i64_to_u64(product));
             for (uint32_t local_head = 0; local_head < plan.heads_per_ngram; ++local_head, ++head)
             {
                 const int64_t vocabulary_size = vocabulary_sizes.int64_values()[head];
@@ -236,7 +236,7 @@ Result<void> forward_ple(const WeightStore& weights,
 
     uint32_t first_slot = cache.ple_first_slot;
     float* state = cache.ple_convolution_state.data();
-    const std::span<const uint16_t> convolution_weight = weights.at(plan.convolution_weight).bfloat16_values();
+    const Span<const uint16_t> convolution_weight = weights.at(plan.convolution_weight).bfloat16_values();
     const bool fast_silu = has_flag(flags, OptimizationCpuFastSilu);
     for (size_t row_index = 0; row_index < input_ids.size(); ++row_index)
     {

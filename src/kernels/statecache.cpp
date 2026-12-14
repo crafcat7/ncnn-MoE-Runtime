@@ -3,6 +3,7 @@
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
 #include "backends/vulkan/layer/qsaattention_vulkan.h"
 #include "backends/vulkan/net/residual_layer.h"
+#include "ncnn/moe/compat.h"
 
 namespace ncnn {
 namespace moe {
@@ -106,7 +107,7 @@ static bool has_gated_delta_state(const LayerCache& cache) noexcept
            || !cache.recurrent_state.empty();
 }
 
-Result<void> begin_state_cache_transaction(std::span<LayerCache> caches,
+Result<void> begin_state_cache_transaction(Span<LayerCache> caches,
                                            size_t expected_rows,
                                            bool window)
 {
@@ -316,7 +317,7 @@ void record_ple_cache_row(LayerCache& cache)
 }
 
 void record_ple_window_row(LayerCache& cache,
-                           std::span<const int32_t> history_after_row,
+                           Span<const int32_t> history_after_row,
                            uint32_t first_slot)
 {
     LayerCacheTransaction& transaction = cache.transaction;
@@ -351,7 +352,7 @@ void record_recurrent_cache_row(LayerCache& cache)
     }
 }
 
-static Result<void> finish_transaction_impl(std::span<LayerCache> caches,
+static Result<void> finish_transaction_impl(Span<LayerCache> caches,
                                             size_t committed_rows,
                                             bool window_mode)
 {
@@ -515,13 +516,13 @@ static Result<void> finish_transaction_impl(std::span<LayerCache> caches,
     return {};
 }
 
-Result<void> finish_state_cache_transaction(std::span<LayerCache> caches,
+Result<void> finish_state_cache_transaction(Span<LayerCache> caches,
                                             size_t committed_rows)
 {
     return finish_transaction_impl(caches, committed_rows, false);
 }
 
-Result<void> finish_state_cache_window_transaction(std::span<LayerCache> caches,
+Result<void> finish_state_cache_window_transaction(Span<LayerCache> caches,
                                                    size_t committed_rows)
 {
     return finish_transaction_impl(caches, committed_rows, true);

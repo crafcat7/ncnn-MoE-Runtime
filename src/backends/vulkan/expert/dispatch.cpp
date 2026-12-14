@@ -10,6 +10,7 @@
 #include "kernels/vulkan/mxfp4_indexed.comp.hex.h"
 #include "kernels/vulkan/mxfp4_route_aggregation.comp.hex.h"
 #include "kernels/vulkan/qnk_expert_grouped.comp.hex.h"
+#include "ncnn/moe/compat.h"
 
 #include <command.h>
 #include <gpu.h>
@@ -21,14 +22,13 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <span>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
 static bool can_share_row(size_t available_rows, size_t request_count,
-                          std::span<const uint32_t> input_rows)
+                          Span<const uint32_t> input_rows)
 {
     return available_rows == 1 && request_count != 0 && input_rows.size() == request_count
            && std::all_of(input_rows.begin(), input_rows.end(), [](uint32_t row) { return row == 0; });
@@ -60,8 +60,8 @@ static bool create_indexed_pipeline(const std::shared_ptr<VulkanContext>& contex
     return true;
 }
 
-bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
-                                        std::span<const Selection> selected)
+bool VulkanExpertBackend::forward_batch(Span<const ExpertRequest> requests,
+                                        Span<const Selection> selected)
 {
     if (selected.empty())
         return true;
@@ -278,7 +278,7 @@ bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
         mapped_input = slot.upload.mapped();
 
     size_t row_offset = 0;
-    auto* mapped_input_data = static_cast<std::byte*>(mapped_input.data);
+    auto* mapped_input_data = static_cast<uint8_t*>(mapped_input.data);
     for (size_t i = 0; i < selected.size(); ++i)
     {
         const ExpertRequest& request = requests[selected[i].request_index];
@@ -550,7 +550,8 @@ bool VulkanExpertBackend::forward_batch(std::span<const ExpertRequest> requests,
                             return false;
                     }
 
-                    ncnn::VkMat& intermediate = intermediates.emplace_back();
+                    intermediates.emplace_back();
+                    ncnn::VkMat& intermediate = intermediates.back();
                     intermediate.create(static_cast<int>(intermediate_columns), static_cast<int>(request.rows()),
                                         sizeof(float), first_gate.vulkan_context->blob_allocator());
                     if (intermediate.empty())
@@ -863,7 +864,7 @@ static void build_grouped_row_table(const GroupedExpertWave& wave,
 
 static bool record_grouped_expert_wave(GroupedExpertWave& wave,
                                        const ncnn::VkMat& input_gpu,
-                                       std::span<const ExpertRequest> requests,
+                                       Span<const ExpertRequest> requests,
                                        bool has_region,
                                        bool shared_single_row,
                                        const std::shared_ptr<VulkanContext>& context,
@@ -877,12 +878,8 @@ static bool record_grouped_expert_wave(GroupedExpertWave& wave,
     const uint32_t expert_count = static_cast<uint32_t>(wave.gate_slots.size());
     const uint32_t chunk_count = (expert_count + grouped_expert_chunk - 1) / grouped_expert_chunk;
     const uint32_t down_base = (expert_count + grouped_expert_chunk - 1) / grouped_expert_chunk * grouped_expert_chunk;
-    // Only IQ2/IQ3/IQ1 formats (weight type 18..24) read the shared codebook.
-    // The first fetch uploads it, which deadlocks against the compute queue
-    // this recording already leases; other formats reuse the input buffer.
-    const bool uses_iq_grids = (wave.gate_up.weight_type >= 18u && wave.gate_up.weight_type <= 24u)
-                               || (wave.down.weight_type >= 18u && wave.down.weight_type <= 24u);
-    const ncnn::VkMat& iq_grids = uses_iq_grids ? context->iq_grids() : input_gpu;
+    const ncnn::VkMat& iq_grid_ref = context->iq_grids();
+    const ncnn::VkMat& iq_grids = iq_grid_ref.empty() ? input_gpu : iq_grid_ref;
 
     std::vector<uint32_t> table;
     build_grouped_row_table(wave, shared_single_row, table);
@@ -1034,8 +1031,8 @@ static bool record_grouped_expert_wave(GroupedExpertWave& wave,
     return true;
 }
 
-bool VulkanExpertBackend::forward_device_batch(std::span<const ExpertRequest> requests,
-                                               std::span<const Selection> selected)
+bool VulkanExpertBackend::forward_device_batch(Span<const ExpertRequest> requests,
+                                               Span<const Selection> selected)
 {
     if (selected.empty())
         return true;
@@ -1407,10 +1404,7 @@ bool VulkanExpertBackend::forward_device_batch(std::span<const ExpertRequest> re
                     }
                 }
 
-                // Only IQ2/IQ3/IQ1 formats (weight_type 18..24) read the shared codebook.
-                const bool needs_grids = (grouped.gate_up.weight_type >= 18u && grouped.gate_up.weight_type <= 24u)
-                                         || (grouped.down.weight_type >= 18u && grouped.down.weight_type <= 24u);
-                grouped.active = usable && (!needs_grids || context->has_iq_grids())
+                grouped.active = usable
                                  && create_grouped_expert_pipeline(context, option, grouped.gate_up.weight_type,
                                                                    grouped.gate_up.pipeline)
                                  && create_grouped_expert_pipeline(context, option, grouped.down.weight_type,
@@ -1529,7 +1523,8 @@ bool VulkanExpertBackend::forward_device_batch(std::span<const ExpertRequest> re
                     }
                     else
                     {
-                        auto& intermediate = workspace.emplace_back();
+                        workspace.emplace_back();
+                        auto& intermediate = workspace.back();
                         intermediate.create(static_cast<int>(selection.entry->operation->d->down->d->input_columns),
                                             static_cast<int>(request.rows()), sizeof(float), context->blob_allocator());
                         if (intermediate.empty())

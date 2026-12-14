@@ -1,12 +1,12 @@
 #include "kernels/cpu/arm/vector_arm_internal.h"
 
 #include "kernels/vector.h"
+#include "ncnn/moe/platform.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 
 #include <algorithm>
 #include <arm_neon.h>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -49,7 +49,7 @@ void neon_bf16_to_f16(uint16_t* output, const uint16_t* input, size_t count) noe
     }
     for (; index < count; ++index)
     {
-        const float value = std::bit_cast<float>(static_cast<uint32_t>(input[index]) << 16);
+        const float value = bit_cast_u32_to_f32(static_cast<uint32_t>(input[index]) << 16);
         output[index] = float_to_f16(value);
     }
 }

@@ -1,10 +1,10 @@
 #include "kernels/cpu/arm/arm_internal.h"
+#include "ncnn/moe/platform.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 
 #include <arm_sve.h>
 
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -15,7 +15,7 @@ static float e8m0_half_scale(uint8_t exponent) noexcept
 {
     const uint32_t bits = exponent < 2 ? (UINT32_C(0x00200000) << exponent)
                                        : (static_cast<uint32_t>(exponent - 1) << 23);
-    return std::bit_cast<float>(bits);
+    return bit_cast_u32_to_f32(bits);
 }
 
 static void decode_mxfp4_block(const uint8_t* packed, int8_t* decoded) noexcept

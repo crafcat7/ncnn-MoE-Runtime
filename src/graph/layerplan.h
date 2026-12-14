@@ -27,7 +27,7 @@ namespace ncnn {
 namespace moe {
 
 using CompiledOperatorHandle = uint32_t;
-inline constexpr CompiledOperatorHandle invalid_compiled_operator_handle = std::numeric_limits<CompiledOperatorHandle>::max();
+static constexpr CompiledOperatorHandle invalid_compiled_operator_handle = std::numeric_limits<CompiledOperatorHandle>::max();
 
 struct ExpertPlan
 {
@@ -51,14 +51,14 @@ struct ExpertPlan
 
 // First projection of an FFN. UpDown keeps its only projection in up_weight,
 // GateUpDown keeps the gate in gate_weight, and packed layouts keep gate_up.
-[[nodiscard]] inline TensorHandle ffn_gate_weight(const ExpertPlan& ffn) noexcept
+NCNN_MOE_NODISCARD inline TensorHandle ffn_gate_weight(const ExpertPlan& ffn) noexcept
 {
     if (ffn.gate_up_weight != invalid_tensor_handle)
         return ffn.gate_up_weight;
     return ffn.gate_weight != invalid_tensor_handle ? ffn.gate_weight : ffn.up_weight;
 }
 
-[[nodiscard]] inline TensorHandle ffn_gate_bias(const ExpertPlan& ffn) noexcept
+NCNN_MOE_NODISCARD inline TensorHandle ffn_gate_bias(const ExpertPlan& ffn) noexcept
 {
     if (ffn.gate_up_weight != invalid_tensor_handle)
         return ffn.gate_up_bias;
@@ -66,7 +66,7 @@ struct ExpertPlan
 }
 
 // Separate ungated projection of a gated FFN; null for fused and UpDown layouts.
-[[nodiscard]] inline TensorHandle ffn_up_weight(const ExpertPlan& ffn) noexcept
+NCNN_MOE_NODISCARD inline TensorHandle ffn_up_weight(const ExpertPlan& ffn) noexcept
 {
     return ffn.gate_up_weight == invalid_tensor_handle && ffn.gate_weight != invalid_tensor_handle
                ? ffn.up_weight
@@ -75,7 +75,7 @@ struct ExpertPlan
 
 // Weight pair the Expert cache can page: only fused and UpDown experts keep both
 // projections behind one cacheable primary handle.
-[[nodiscard]] inline TensorHandle ffn_cache_primary_weight(const ExpertPlan& ffn) noexcept
+NCNN_MOE_NODISCARD inline TensorHandle ffn_cache_primary_weight(const ExpertPlan& ffn) noexcept
 {
     if (ffn.gate_up_weight != invalid_tensor_handle)
         return ffn.gate_up_weight;
@@ -224,10 +224,10 @@ struct Mamba2PlanSize
 
 // Mamba2 projection geometry shared by the compiler, the memory planner, and
 // the CPU and Vulkan kernels.
-[[nodiscard]] inline Mamba2PlanSize mamba2_plan_size(uint32_t head_count,
-                                                     uint32_t kv_head_count,
-                                                     uint32_t head_dimension,
-                                                     uint32_t value_head_dimension) noexcept
+NCNN_MOE_NODISCARD inline Mamba2PlanSize mamba2_plan_size(uint32_t head_count,
+                                                          uint32_t kv_head_count,
+                                                          uint32_t head_dimension,
+                                                          uint32_t value_head_dimension) noexcept
 {
     Mamba2PlanSize size;
     size.inner = head_count * value_head_dimension;
@@ -236,7 +236,7 @@ struct Mamba2PlanSize
     return size;
 }
 
-[[nodiscard]] inline Mamba2PlanSize mamba2_plan_size(const AttentionBlockPlan& mamba) noexcept
+NCNN_MOE_NODISCARD inline Mamba2PlanSize mamba2_plan_size(const AttentionBlockPlan& mamba) noexcept
 {
     return mamba2_plan_size(mamba.head_count,
                             mamba.kv_head_count,
@@ -282,7 +282,7 @@ struct PleBlockPlan
     uint32_t heads_per_ngram = 0;
     uint32_t eos_token_id = 0;
 
-    [[nodiscard]] bool enabled() const noexcept
+    NCNN_MOE_NODISCARD bool enabled() const noexcept
     {
         return embedding_dimension != 0;
     }

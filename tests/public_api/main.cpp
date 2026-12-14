@@ -1,3 +1,4 @@
+#include "ncnn/moe/compat.h"
 #include "ncnn/moe/modeladapter.h"
 #include "ncnn/moe/modeldescriptor.h"
 #include "ncnn/moe/model.h"
@@ -12,26 +13,39 @@
 #include "ncnn/moe/types.h"
 
 #include <iostream>
-#include <span>
 #include <type_traits>
 #include <utility>
 
 namespace ncnn {
 namespace moe {
 
-static_assert(std::is_same_v<
-              decltype(std::declval<ModelAdapter&>().parse_model(std::declval<const ModelPackage&>())),
-              Result<MoeModelDescriptor>>);
-static_assert(std::is_same_v<
-              decltype(std::declval<ModelAdapter&>().map_weights(std::declval<const ModelPackage&>(),
-                                                                 std::declval<const MoeModelDescriptor&>())),
-              Result<WeightMapping>>);
-static_assert(std::is_same_v<decltype(std::declval<const Model&>().encode(std::string_view{})), Result<std::vector<int32_t>>>);
-static_assert(std::is_same_v<decltype(std::declval<const Model&>().decode(0, std::declval<std::string&>())), Result<std::string>>);
-static_assert(std::is_same_v<decltype(std::declval<const Model&>().stop_tokens()), const std::vector<int32_t>&>);
-static_assert(std::is_same_v<decltype(std::declval<const Model&>().mm_info()), const MmInfo&>);
-static_assert(std::is_same_v<decltype(std::declval<const Model&>().encode_bmp(std::declval<std::span<const uint8_t>>())), Result<VisOut>>);
-static_assert(std::is_same_v<decltype(std::declval<Session&>().prefill(std::declval<std::span<const int32_t>>())), Result<PrefillResult>>);
+static_assert(std::is_same<
+                  decltype(std::declval<ModelAdapter&>().parse_model(std::declval<const ModelPackage&>())),
+                  Result<MoeModelDescriptor>>::value,
+              "ModelAdapter::parse_model signature mismatch");
+static_assert(std::is_same<
+                  decltype(std::declval<ModelAdapter&>().map_weights(std::declval<const ModelPackage&>(),
+                                                                     std::declval<const MoeModelDescriptor&>())),
+                  Result<WeightMapping>>::value,
+              "ModelAdapter::map_weights signature mismatch");
+static_assert(std::is_same<decltype(std::declval<const Model&>().encode(StringView())),
+                           Result<std::vector<int32_t>>>::value,
+              "Model::encode signature mismatch");
+static_assert(std::is_same<decltype(std::declval<const Model&>().decode(0, std::declval<std::string&>())),
+                           Result<std::string>>::value,
+              "Model::decode signature mismatch");
+static_assert(std::is_same<decltype(std::declval<const Model&>().stop_tokens()),
+                           const std::vector<int32_t>&>::value,
+              "Model::stop_tokens signature mismatch");
+static_assert(std::is_same<decltype(std::declval<const Model&>().mm_info()),
+                           const MmInfo&>::value,
+              "Model::mm_info signature mismatch");
+static_assert(std::is_same<decltype(std::declval<const Model&>().encode_bmp(std::declval<Span<const uint8_t>>())),
+                           Result<VisOut>>::value,
+              "Model::encode_bmp signature mismatch");
+static_assert(std::is_same<decltype(std::declval<Session&>().prefill(std::declval<Span<const int32_t>>())),
+                           Result<PrefillResult>>::value,
+              "Session::prefill signature mismatch");
 
 static int test_platform_atomics()
 {

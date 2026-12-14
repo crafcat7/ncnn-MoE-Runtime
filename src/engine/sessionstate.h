@@ -18,12 +18,12 @@
 
 #include "graph/router.h"
 #include "ncnn/moe/types.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -90,12 +90,12 @@ struct LayerState
         active_expert_count = count;
     }
 
-    std::span<ExpertState> active_experts() noexcept
+    Span<ExpertState> active_experts() noexcept
     {
         return {expert_slots.data(), active_expert_count};
     }
 
-    std::span<const ExpertState> active_experts() const noexcept
+    Span<const ExpertState> active_experts() const noexcept
     {
         return {expert_slots.data(), active_expert_count};
     }

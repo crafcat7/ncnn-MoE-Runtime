@@ -2,6 +2,7 @@
 
 #include "kernels/qnk.h"
 #include "kernels/vector.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
@@ -189,7 +190,7 @@ static void scalar_qnk_q8k_quantize(const float* source, uint8_t* output, uint32
         for (uint32_t index = 0; index < qnk_block_elements; ++index)
         {
             const long rounded = std::lrintf(inverse_scale * values[index]);
-            quantized[index] = static_cast<int8_t>(std::clamp<long>(rounded, -127, 127));
+            quantized[index] = static_cast<int8_t>(clamp_i64(rounded, -127, 127));
         }
         for (uint32_t sum_index = 0; sum_index < qnk_block_elements / 16; ++sum_index)
         {

@@ -6,26 +6,23 @@
 #include "models/json.h"
 #include "multimodal/mm.h"
 #include "ncnn/moe/runtime.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
-#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -72,7 +69,7 @@ static std::string json_uints(const std::vector<uint32_t>& values)
     return result;
 }
 
-static std::string json_strings(const std::vector<std::string_view>& values)
+static std::string json_strings(const std::vector<StringView>& values)
 {
     std::string result = "[";
     for (std::size_t index = 0; index < values.size(); ++index)
@@ -80,7 +77,7 @@ static std::string json_strings(const std::vector<std::string_view>& values)
         if (index != 0)
             result.push_back(',');
         result.push_back('"');
-        result.append(values[index]);
+        append_string_view(result, values[index]);
         result.push_back('"');
     }
     result.push_back(']');
@@ -246,10 +243,10 @@ static std::string detailed_expert_metrics_json(const RuntimeMetricCounters& cou
 
 struct ProcessTelemetry
 {
-    std::optional<double> cpu_percent;
-    std::optional<uint64_t> rss_bytes;
-    std::optional<uint64_t> read_bytes;
-    std::optional<uint64_t> write_bytes;
+    Optional<double> cpu_percent;
+    Optional<uint64_t> rss_bytes;
+    Optional<uint64_t> read_bytes;
+    Optional<uint64_t> write_bytes;
 };
 
 class ProcessTelemetrySampler
@@ -333,9 +330,9 @@ public:
             {
                 continue;
             }
-            if (line.starts_with("read_bytes"))
+            if (line.compare(0, sizeof("read_bytes") - 1, "read_bytes") == 0)
                 result.read_bytes = value;
-            else if (line.starts_with("write_bytes"))
+            else if (line.compare(0, sizeof("write_bytes") - 1, "write_bytes") == 0)
                 result.write_bytes = value;
         }
 #endif
@@ -359,7 +356,8 @@ static std::string gpu_telemetry_json(const GpuTelemetrySampler& sampler)
     const GpuTelemetrySample telemetry = sampler.sample();
     JsonObject result;
     result.add_bool("active", telemetry.active);
-    result.add_optional_uint("device_index", telemetry.device_index);
+    result.add_optional_uint("device_index",
+                             telemetry.device_index ? Optional<uint64_t>(*telemetry.device_index) : nullopt);
     result.add_string("device_name", telemetry.device_name);
     result.add_string("provider", telemetry.provider);
     result.add_optional_double("utilization_percent", telemetry.utilization_percent);
@@ -369,7 +367,7 @@ static std::string gpu_telemetry_json(const GpuTelemetrySampler& sampler)
 }
 
 // Builds a protocol event with its kind and optional request correlation ID.
-static JsonObject event_json(std::string_view kind, std::string_view request_id)
+static JsonObject event_json(StringView kind, StringView request_id)
 {
     JsonObject event;
     event.add_string("e", kind);
@@ -378,7 +376,7 @@ static JsonObject event_json(std::string_view kind, std::string_view request_id)
     return event;
 }
 
-static JsonObject error_json(std::string_view request_id, std::string_view code, std::string_view message)
+static JsonObject error_json(StringView request_id, StringView code, StringView message)
 {
     JsonObject result = event_json("error", request_id);
     result.add_string("code", code);
@@ -386,16 +384,15 @@ static JsonObject error_json(std::string_view request_id, std::string_view code,
     return result;
 }
 
-static uint64_t require_uint64(std::string_view value, std::string_view option)
+static uint64_t require_uint64(StringView value, StringView option)
 {
     uint64_t result = 0;
-    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
-    if (value.empty() || parsed.ec != std::errc() || parsed.ptr != value.data() + value.size())
+    if (!parse_u64(value.data(), value.data() + value.size(), &result))
         throw std::invalid_argument(std::string(option) + " must be an unsigned integer");
     return result;
 }
 
-static uint32_t require_uint32(std::string_view value, std::string_view option)
+static uint32_t require_uint32(StringView value, StringView option)
 {
     const uint64_t result = require_uint64(value, option);
     if (result > std::numeric_limits<uint32_t>::max())
@@ -403,7 +400,7 @@ static uint32_t require_uint32(std::string_view value, std::string_view option)
     return static_cast<uint32_t>(result);
 }
 
-static uint64_t require_mebibytes(std::string_view value, std::string_view option)
+static uint64_t require_mebibytes(StringView value, StringView option)
 {
     const uint64_t count = require_uint64(value, option);
     if (count > std::numeric_limits<uint64_t>::max() / (1024 * 1024))
@@ -411,25 +408,25 @@ static uint64_t require_mebibytes(std::string_view value, std::string_view optio
     return count * 1024 * 1024;
 }
 
-static std::string_view require_value(int argc, char** argv, int& index, std::string_view option)
+static StringView require_value(int argc, char** argv, int& index, StringView option)
 {
     if (++index >= argc)
         throw std::invalid_argument(std::string(option) + " requires a value");
     return argv[index];
 }
 
-static std::vector<uint32_t> parse_device_indices(std::string_view value)
+static std::vector<uint32_t> parse_device_indices(StringView value)
 {
     std::vector<uint32_t> result;
     std::size_t start = 0;
     while (start <= value.size())
     {
         const std::size_t comma = value.find(',', start);
-        const std::string_view item = value.substr(start, comma == std::string_view::npos ? value.size() - start : comma - start);
+        const StringView item = value.substr(start, comma == StringView::npos ? value.size() - start : comma - start);
         if (item.empty())
             throw std::invalid_argument("--device contains an empty device index");
         result.push_back(require_uint32(item, "--device"));
-        if (comma == std::string_view::npos)
+        if (comma == StringView::npos)
             break;
         start = comma + 1;
     }
@@ -438,7 +435,7 @@ static std::vector<uint32_t> parse_device_indices(std::string_view value)
     return result;
 }
 
-static HybridMode parse_hybrid_mode(std::string_view value)
+static HybridMode parse_hybrid_mode(StringView value)
 {
     if (value == "auto")
         return HybridMode::Auto;
@@ -449,7 +446,7 @@ static HybridMode parse_hybrid_mode(std::string_view value)
     throw std::invalid_argument("unknown backend: " + std::string(value));
 }
 
-static ExpertMemoryMode parse_expert_memory_mode(std::string_view value)
+static ExpertMemoryMode parse_expert_memory_mode(StringView value)
 {
     if (value == "auto")
         return ExpertMemoryMode::Auto;
@@ -460,7 +457,7 @@ static ExpertMemoryMode parse_expert_memory_mode(std::string_view value)
     throw std::invalid_argument("unknown expert memory mode: " + std::string(value));
 }
 
-static ExpertIoMode parse_expert_io_mode(std::string_view value)
+static ExpertIoMode parse_expert_io_mode(StringView value)
 {
     if (value == "auto")
         return ExpertIoMode::Auto;
@@ -510,7 +507,7 @@ static Option parse_options(int argc, char** argv, int first_argument)
     return result;
 }
 
-static bool extract_json_element(std::string_view array_json, std::size_t& position, std::string_view& element)
+static bool extract_json_element(StringView array_json, std::size_t& position, StringView& element)
 {
     position = skip_space(array_json, position);
     if (position >= array_json.size())
@@ -522,13 +519,13 @@ static bool extract_json_element(std::string_view array_json, std::size_t& posit
     return true;
 }
 
-static std::vector<std::string_view> parse_json_array_elements(std::string_view array_json, std::string_view field_name)
+static std::vector<StringView> parse_json_array_elements(StringView array_json, StringView field_name)
 {
     std::size_t position = skip_space(array_json, 0);
     if (position >= array_json.size() || array_json[position] != '[')
         throw std::invalid_argument(std::string(field_name) + " must be a JSON array");
     ++position;
-    std::vector<std::string_view> items;
+    std::vector<StringView> items;
     for (;;)
     {
         position = skip_space(array_json, position);
@@ -540,7 +537,7 @@ static std::vector<std::string_view> parse_json_array_elements(std::string_view 
                 throw std::invalid_argument("trailing characters after JSON array in " + std::string(field_name));
             return items;
         }
-        std::string_view element;
+        StringView element;
         if (!extract_json_element(array_json, position, element))
             throw std::invalid_argument("invalid JSON value in " + std::string(field_name));
         items.push_back(element);
@@ -555,7 +552,7 @@ static std::vector<std::string_view> parse_json_array_elements(std::string_view 
     }
 }
 
-static uint32_t request_uint(std::string_view request, std::string_view key, uint32_t default_value)
+static uint32_t request_uint(StringView request, StringView key, uint32_t default_value)
 {
     if (!find_manifest_member(request, key))
         return default_value;
@@ -567,7 +564,7 @@ static uint32_t request_uint(std::string_view request, std::string_view key, uin
     return static_cast<uint32_t>(*value);
 }
 
-static bool request_bool(std::string_view request, std::string_view key, bool default_value)
+static bool request_bool(StringView request, StringView key, bool default_value)
 {
     if (!find_manifest_member(request, key))
         return default_value;
@@ -577,7 +574,7 @@ static bool request_bool(std::string_view request, std::string_view key, bool de
     return *value;
 }
 
-static float request_float(std::string_view request, std::string_view key, float default_value)
+static float request_float(StringView request, StringView key, float default_value)
 {
     if (!find_manifest_member(request, key))
         return default_value;
@@ -587,7 +584,7 @@ static float request_float(std::string_view request, std::string_view key, float
     return static_cast<float>(*value);
 }
 
-static std::vector<int32_t> request_tokens(std::string_view request, std::string_view key, bool required)
+static std::vector<int32_t> request_tokens(StringView request, StringView key, bool required)
 {
     const auto values = json_integer_array(request, key);
     if (!values)
@@ -609,13 +606,13 @@ static std::vector<int32_t> request_tokens(std::string_view request, std::string
     return result;
 }
 
-static std::vector<std::string> json_string_array(std::string_view obj, std::string_view key)
+static std::vector<std::string> json_string_array(StringView obj, StringView key)
 {
     const auto member = find_manifest_member(obj, key);
     if (!member)
         return {};
     std::vector<std::string> out;
-    for (const std::string_view item : parse_json_array_elements(*member, key))
+    for (const StringView item : parse_json_array_elements(*member, key))
     {
         std::size_t pos = 0;
         std::string text;
@@ -634,12 +631,12 @@ struct WorkerVisionInfo
     int32_t img_end_id = -1;
     int32_t vis_row_id = -1;
 
-    [[nodiscard]] bool enabled() const noexcept
+    NCNN_MOE_NODISCARD bool enabled() const noexcept
     {
         return count != 0 && img_start_id >= 0 && img_end_id >= 0 && vis_row_id >= 0;
     }
 
-    [[nodiscard]] bool is_stream_visual_token(int32_t token_id) const noexcept
+    NCNN_MOE_NODISCARD bool is_stream_visual_token(int32_t token_id) const noexcept
     {
         if (!enabled() || token_id < 0)
             return false;
@@ -670,7 +667,7 @@ struct WorkerMediaIdentity
     std::string key;
     uint32_t row_end = 0;
 
-    [[nodiscard]] bool operator==(const WorkerMediaIdentity& other) const noexcept
+    NCNN_MOE_NODISCARD bool operator==(const WorkerMediaIdentity& other) const noexcept
     {
         return key == other.key && row_end == other.row_end;
     }
@@ -685,31 +682,20 @@ struct WorkerMultimodalPrompt
     std::vector<WorkerMediaIdentity> media;
 };
 
-// Converts a UTF-8 protocol path to a filesystem path. Protocol strings are
-// UTF-8 while native file APIs use the active Windows code page.
-static std::filesystem::path native_path(std::string_view utf8)
-{
-    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
-}
-
 // Stable per-file identity used by the encode cache and the prefix guard.
 static std::string file_media_key(const std::string& path)
 {
-    std::error_code error;
-    const std::filesystem::path native = native_path(path);
-    const auto size = std::filesystem::file_size(native, error);
-    if (error)
+    const FilePath native(path);
+    uint64_t size = 0;
+    uint64_t ticks = 0;
+    if (!fs_file_size(native, &size) || !fs_last_write_time(native, &ticks))
         return {};
-    const auto time = std::filesystem::last_write_time(native, error);
-    if (error)
-        return {};
-    return path + "|" + std::to_string(static_cast<uint64_t>(size))
-           + "|" + std::to_string(static_cast<int64_t>(time.time_since_epoch().count()));
+    return path + "|" + std::to_string(size) + "|" + std::to_string(ticks);
 }
 
 static std::vector<uint8_t> read_bytes_file(const std::string& path, const char* kind)
 {
-    std::ifstream stream(native_path(path), std::ios::binary | std::ios::ate);
+    std::ifstream stream = fs_open_ifstream(FilePath(path), std::ios::binary | std::ios::ate);
     if (!stream)
         throw std::invalid_argument(std::string("cannot open the ") + kind + " file");
     const std::streamoff size = stream.tellg();
@@ -771,7 +757,7 @@ private:
     static constexpr size_t vision_cache_limit = 8;
     mutable std::vector<CachedVision> vision_cache;
 
-    [[nodiscard]] std::shared_ptr<const VisOut> cached_vision(const std::string& key) const
+    NCNN_MOE_NODISCARD std::shared_ptr<const VisOut> cached_vision(const std::string& key) const
     {
         if (key.empty())
             return nullptr;
@@ -792,7 +778,7 @@ private:
         vision_cache.push_back({key, std::move(value)});
     }
 
-    [[nodiscard]] static uint32_t descriptor_context_limit(const MoeModelDescriptor& descriptor) noexcept
+    NCNN_MOE_NODISCARD static uint32_t descriptor_context_limit(const MoeModelDescriptor& descriptor) noexcept
     {
         uint32_t maximum = 0;
         for (const LayerDescriptor& layer : descriptor.layers)
@@ -803,7 +789,7 @@ private:
         return maximum;
     }
 
-    [[nodiscard]] std::vector<int32_t> encode_text_ids(std::string_view text) const
+    NCNN_MOE_NODISCARD std::vector<int32_t> encode_text_ids(StringView text) const
     {
         auto encoded = model->encode_text(text);
         if (!encoded)
@@ -820,7 +806,7 @@ private:
         const VisionTokens range = model->vision_tokens();
         if (!range.enabled())
             return;
-        const auto resolve_single = [this](std::string_view token) -> int32_t {
+        const auto resolve_single = [this](StringView token) -> int32_t {
             auto encoded = model->encode_text(token);
             return encoded && encoded.value().size() == 1 ? encoded.value().front() : -1;
         };
@@ -843,7 +829,7 @@ private:
                   << std::flush;
     }
 
-    void emit_error(std::string_view request_id, std::string_view message, std::string_view code = "invalid_request") noexcept
+    void emit_error(StringView request_id, StringView message, StringView code = "invalid_request") noexcept
     {
         try
         {
@@ -855,7 +841,7 @@ private:
         }
     }
 
-    void emit_context_overflow(std::string_view request_id, uint64_t prompt_count, uint32_t context_limit)
+    void emit_context_overflow(StringView request_id, uint64_t prompt_count, uint32_t context_limit)
     {
         JsonObject result = error_json(request_id, "context_overflow", "prompt and generation budget exceed the context limit");
         result.add_uint("prompt_count", prompt_count);
@@ -863,7 +849,7 @@ private:
         emit(result.finish());
     }
 
-    [[nodiscard]] std::string pick_special_token(int32_t expected_id, std::initializer_list<const char*> candidates) const
+    NCNN_MOE_NODISCARD std::string pick_special_token(int32_t expected_id, std::initializer_list<const char*> candidates) const
     {
         if (expected_id < 0)
             return {};
@@ -911,14 +897,14 @@ private:
         }
         if (mm.enabled())
         {
-            std::vector<std::string_view> inputs;
+            std::vector<StringView> inputs;
             if ((mm.in_mods & MmModImage) != 0)
                 inputs.push_back("image");
             if ((mm.in_mods & MmModVideo) != 0)
                 inputs.push_back("video");
             if ((mm.in_mods & MmModAudio) != 0)
                 inputs.push_back("audio");
-            std::vector<std::string_view> outputs;
+            std::vector<StringView> outputs;
             if ((mm.out_mods & MmModImage) != 0)
                 outputs.push_back("image");
 
@@ -963,9 +949,9 @@ private:
 
     // Encodes one chat request; reasoning controls apply to Qwen4 tokenizers and
     // are ignored by other families.
-    [[nodiscard]] std::vector<int32_t> encode_messages(std::string_view request,
-                                                       std::string_view messages_json,
-                                                       WorkerMultimodalPrompt* multimodal) const
+    NCNN_MOE_NODISCARD std::vector<int32_t> encode_messages(StringView request,
+                                                            StringView messages_json,
+                                                            WorkerMultimodalPrompt* multimodal) const
     {
         const std::string reasoning_effort = json_string(request, "reasoning_effort").value_or("");
         const bool enable_thinking = request_bool(request, "enable_thinking", reasoning_effort != "off");
@@ -973,15 +959,15 @@ private:
                                       request_bool(request, "preserve_thinking", true));
     }
 
-    [[nodiscard]] std::vector<int32_t> encode_worker_messages(std::string_view messages_json,
-                                                              bool enable_thinking,
-                                                              WorkerMultimodalPrompt* multimodal,
-                                                              std::string_view reasoning_effort = {},
-                                                              bool preserve_thinking = true) const
+    NCNN_MOE_NODISCARD std::vector<int32_t> encode_worker_messages(StringView messages_json,
+                                                                   bool enable_thinking,
+                                                                   WorkerMultimodalPrompt* multimodal,
+                                                                   StringView reasoning_effort = {},
+                                                                   bool preserve_thinking = true) const
     {
         if (!native_text_supported)
             throw std::invalid_argument("native message input is not supported for this model");
-        const std::vector<std::string_view> message_views = parse_json_array_elements(messages_json, "messages");
+        const std::vector<StringView> message_views = parse_json_array_elements(messages_json, "messages");
         if (message_views.empty())
             throw std::invalid_argument("messages must not be empty");
 
@@ -1009,7 +995,7 @@ private:
 
         for (std::size_t msg_index = 0; msg_index < message_views.size(); ++msg_index)
         {
-            const std::string_view item = message_views[msg_index];
+            const StringView item = message_views[msg_index];
             if (msg_index != 0)
                 normalized.push_back(',');
             const auto role = json_string(item, "role");
@@ -1027,8 +1013,8 @@ private:
 
             any_structured = true;
             std::string flattened;
-            const std::vector<std::string_view> parts = parse_json_array_elements(*content_view, "content");
-            for (const std::string_view part : parts)
+            const std::vector<StringView> parts = parse_json_array_elements(*content_view, "content");
+            for (const StringView part : parts)
             {
                 const auto kind = json_string(part, "type");
                 if (!kind)
@@ -1195,7 +1181,7 @@ private:
                         if (encoded == nullptr)
                         {
                             std::vector<std::vector<uint8_t>> bufs;
-                            std::vector<std::span<const uint8_t>> spans;
+                            std::vector<Span<const uint8_t>> spans;
                             bufs.reserve(paths.size());
                             spans.reserve(paths.size());
                             for (const std::string& p : paths)
@@ -1272,7 +1258,7 @@ private:
         }
         normalized.push_back(']');
 
-        auto encoded = model->encode(any_structured ? std::string_view(normalized) : messages_json,
+        auto encoded = model->encode(any_structured ? StringView(normalized) : messages_json,
                                      enable_thinking,
                                      reasoning_effort,
                                      preserve_thinking);
@@ -1476,13 +1462,13 @@ private:
         return tokens;
     }
 
-    void append_extra_stop_tokens(std::string_view request, std::vector<int32_t>& stop_tokens) const
+    void append_extra_stop_tokens(StringView request, std::vector<int32_t>& stop_tokens) const
     {
         const auto extra = find_manifest_member(request, "extra_stop_tokens");
         if (!extra)
             return;
         const uint32_t vocab_size = model->descriptor().vocabulary_size;
-        for (const std::string_view item : parse_json_array_elements(*extra, "extra_stop_tokens"))
+        for (const StringView item : parse_json_array_elements(*extra, "extra_stop_tokens"))
         {
             int32_t resolved_id = -1;
             if (!item.empty() && item.front() == '"')
@@ -1501,8 +1487,7 @@ private:
             else
             {
                 int64_t parsed_id = -1;
-                const auto res = std::from_chars(item.data(), item.data() + item.size(), parsed_id);
-                if (res.ec != std::errc() || res.ptr != item.data() + item.size()
+                if (!parse_i64(item.data(), item.data() + item.size(), &parsed_id)
                     || parsed_id < 0 || static_cast<uint64_t>(parsed_id) >= vocab_size)
                 {
                     throw std::invalid_argument("extra_stop_tokens contains an invalid token ID");
@@ -1514,7 +1499,7 @@ private:
         }
     }
 
-    [[nodiscard]] static std::string reset_session_error(const SessionPtr& session) noexcept
+    NCNN_MOE_NODISCARD static std::string reset_session_error(const SessionPtr& session) noexcept
     {
         try
         {
@@ -1538,7 +1523,7 @@ private:
         std::vector<StreamToken> pending_tokens;
         std::vector<int32_t> vis_batch;
 
-        const auto emit_text_token = [this, &request](const StreamToken& token, std::string_view text) {
+        const auto emit_text_token = [this, &request](const StreamToken& token, StringView text) {
             JsonObject event = event_json("t", request.request_id);
             event.add_int("id", token.token_id);
             if (native_text_supported)
@@ -1560,7 +1545,7 @@ private:
             emit(event.finish());
             vis_batch.clear();
         };
-        const auto fail = [&](std::string message, std::string_view code) {
+        const auto fail = [&](std::string message, StringView code) {
             pending_utf8.clear();
             flush_pending_text();
             flush_vis_batch();
@@ -1755,14 +1740,14 @@ private:
         }
     }
 
-    [[nodiscard]] uint32_t effective_context_limit(uint32_t requested) const noexcept
+    NCNN_MOE_NODISCARD uint32_t effective_context_limit(uint32_t requested) const noexcept
     {
         if (model_context_limit == 0)
             return requested;
         return requested == 0 ? model_context_limit : std::min(model_context_limit, requested);
     }
 
-    [[nodiscard]] WorkerSession& find_session(std::string_view session_id)
+    NCNN_MOE_NODISCARD WorkerSession& find_session(StringView session_id)
     {
         const auto iterator = sessions.find(std::string(session_id));
         if (iterator == sessions.end())
@@ -1770,12 +1755,12 @@ private:
         return iterator->second;
     }
 
-    void handle_create_session(std::string_view request)
+    void handle_create_session(StringView request)
     {
         const auto session_id = json_string(request, "session_id");
         if (!session_id || session_id->empty())
             throw std::invalid_argument("create_session requires a non-empty session_id");
-        if (sessions.contains(*session_id))
+        if (sessions.find(*session_id) != sessions.end())
             throw std::invalid_argument("session already exists: " + *session_id);
         SessionOptions options;
         options.sampling_seed = json_integer(request, "seed").value_or(0);
@@ -1793,7 +1778,7 @@ private:
         emit(result.finish());
     }
 
-    void handle_reset(std::string_view request)
+    void handle_reset(StringView request)
     {
         const auto session_id = json_string(request, "session_id");
         if (!session_id)
@@ -1814,7 +1799,7 @@ private:
         emit(result.finish());
     }
 
-    void handle_compact(std::string_view request)
+    void handle_compact(StringView request)
     {
         const auto session_id = json_string(request, "session_id");
         if (!session_id)
@@ -1881,7 +1866,7 @@ private:
         emit(result.finish());
     }
 
-    void handle_stats(std::string_view request)
+    void handle_stats(StringView request)
     {
         const auto session_id = json_string(request, "session_id");
         if (!session_id)
@@ -1907,7 +1892,7 @@ private:
         emit(result.finish());
     }
 
-    void parse_generation_options(std::string_view request, bool messages, GenerateRequest& parsed) const
+    void parse_generation_options(StringView request, bool messages, GenerateRequest& parsed) const
     {
         SamplingOptions& sampling = parsed.options.sampling;
         parsed.options.max_new_tokens = request_uint(request, "max_new_tokens", parsed.options.max_new_tokens);
@@ -1931,9 +1916,9 @@ private:
         parsed.metrics_interval_ms = request_uint(request, "metrics_interval_ms", 0);
     }
 
-    [[nodiscard]] bool prepare_generation(GenerateRequest& parsed, WorkerSession& worker_session,
-                                          std::vector<int32_t>& full_prompt, bool messages,
-                                          uint32_t requested_limit)
+    NCNN_MOE_NODISCARD bool prepare_generation(GenerateRequest& parsed, WorkerSession& worker_session,
+                                               std::vector<int32_t>& full_prompt, bool messages,
+                                               uint32_t requested_limit)
     {
         const uint32_t context_limit = effective_context_limit(requested_limit);
         if (messages)
@@ -2067,7 +2052,7 @@ private:
         return true;
     }
 
-    void handle_generate(std::string_view request)
+    void handle_generate(StringView request)
     {
         if (generation_running.load())
             throw std::invalid_argument("only one generation can run at a time; cancel it first");
@@ -2131,7 +2116,7 @@ private:
         }
     }
 
-    void handle_decode_image(std::string_view request)
+    void handle_decode_image(StringView request)
     {
         const std::string request_id = json_string(request, "request_id").value_or("decode_image");
         const auto h = json_integer(request, "height");
@@ -2159,7 +2144,7 @@ private:
             return;
         }
         const std::vector<uint8_t>& bmp = decoded.value();
-        std::ofstream out(native_path(*out_path), std::ios::binary | std::ios::trunc);
+        std::ofstream out = fs_open_ofstream(FilePath(*out_path), std::ios::binary | std::ios::trunc);
         if (!out)
             throw std::runtime_error("cannot open decode_image output file: " + *out_path);
         out.write(reinterpret_cast<const char*>(bmp.data()), static_cast<std::streamsize>(bmp.size()));
@@ -2175,7 +2160,7 @@ private:
         emit(result.finish());
     }
 
-    void handle_cancel(std::string_view request)
+    void handle_cancel(StringView request)
     {
         const std::string request_id = json_string(request, "request_id").value_or("");
         if (!generation_running.load())
@@ -2278,7 +2263,7 @@ static void print_usage(const char* executable)
               << "  --io-threads N\n";
 }
 
-static void print_json_error(std::string_view code, std::string_view message)
+static void print_json_error(StringView code, StringView message)
 {
     std::cout << error_json({}, code, message).finish() << '\n'
               << std::flush;
@@ -2298,7 +2283,7 @@ int main(int argc, char** argv)
     {
         const ncnn::moe::Option opt = ncnn::moe::parse_options(argc, argv, 2);
         ncnn::moe::Runtime runtime;
-        auto model = runtime.load_model(std::filesystem::path(argv[1]), opt);
+        auto model = runtime.load_model(ncnn::moe::FilePath(argv[1]), opt);
         if (!model)
         {
             ncnn::moe::print_json_error(ncnn::moe::error_code_name(model.error().code), model.error().message);

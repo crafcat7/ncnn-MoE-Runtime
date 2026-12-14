@@ -14,15 +14,15 @@
 #include "kernels/vulkan/qsa_pool.comp.hex.h"
 #include "kernels/vulkan/qsa_scores.comp.hex.h"
 #include "kernels/vulkan/qsa_select.comp.hex.h"
+#include "ncnn/moe/platform.h"
 #include "storage/weightstore.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <mutex>
-#include <numbers>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -268,8 +268,8 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
         if (plan.initial_context_length == 0 || plan.rope_ntk_alpha <= 0.0f || plan.rope_ntk_beta <= 0.0f)
             return {};
         impl.concentration = 0.1f * std::log(factor) + 1.0f;
-        low = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_beta * 2.0f * std::numbers::pi_v<float>)) / std::log(plan.rope_theta);
-        high = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_alpha * 2.0f * std::numbers::pi_v<float>)) / std::log(plan.rope_theta);
+        low = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_beta * 2.0f * 3.14159265358979323846f)) / std::log(plan.rope_theta);
+        high = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_alpha * 2.0f * 3.14159265358979323846f)) / std::log(plan.rope_theta);
         if (low == high)
             return {};
     }
@@ -280,7 +280,7 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
         float inverse = 1.0f / frequency;
         if (factor > 1.0f)
         {
-            const float ramp = std::clamp((static_cast<float>(index) - low) / (high - low), 0.0f, 1.0f);
+            const float ramp = clamp_f32((static_cast<float>(index) - low) / (high - low), 0.0f, 1.0f);
             inverse = (1.0f / (factor * frequency)) * ramp + inverse * (1.0f - ramp);
         }
         frequencies[index] = inverse;
@@ -402,7 +402,7 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
                                          ncnn::VkMat& output,
                                          ncnn::VkCompute& command,
                                          QsaAttentionWork_vulkan& work,
-                                         std::span<const int64_t> mrope_positions) const
+                                         Span<const int64_t> mrope_positions) const
 {
     const auto& impl = *d;
     const auto& plan = impl.plan;

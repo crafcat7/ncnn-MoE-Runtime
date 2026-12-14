@@ -5,6 +5,7 @@
 #include "engine/executor.h"
 #include "engine/sessionstate.h"
 #include "kernels/ops.h"
+#include "ncnn/moe/compat.h"
 #include "ncnn/moe/runtime.h"
 #include "ncnn/moe/session.h"
 
@@ -12,13 +13,11 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace ncnn {
@@ -92,7 +91,7 @@ static std::vector<FixtureTensor> fixture_tensors(bool tied)
     return tensors;
 }
 
-static void write_weights(const std::filesystem::path& root, const std::vector<FixtureTensor>& tensors)
+static void write_weights(const FilePath& root, const std::vector<FixtureTensor>& tensors)
 {
     std::ostringstream header;
     std::vector<float> values;
@@ -117,7 +116,7 @@ static void write_weights(const std::filesystem::path& root, const std::vector<F
     std::string json = header.str();
     json.append((8 - json.size() % 8) % 8, ' ');
     const uint64_t size = json.size();
-    std::ofstream output(root / "model.safetensors", std::ios::binary);
+    std::ofstream output = fs_open_ofstream(root / "model.safetensors", std::ios::binary);
     output.write(reinterpret_cast<const char*>(&size), sizeof(size));
     output.write(json.data(), static_cast<std::streamsize>(json.size()));
     output.write(reinterpret_cast<const char*>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(float)));
@@ -238,7 +237,7 @@ static std::vector<std::vector<float>> reference_logits(const std::vector<Fixtur
     return logits;
 }
 
-static void check_logits(std::span<const float> actual, const std::vector<float>& expected, const std::string& context)
+static void check_logits(Span<const float> actual, const std::vector<float>& expected, const std::string& context)
 {
     check(actual.size() == expected.size(), context + " logit count mismatch");
     for (size_t index = 0; index < actual.size(); ++index)
@@ -272,7 +271,7 @@ static void check_execution(const CompiledModel& model, const std::vector<Fixtur
         SessionStatistics chunked_statistics;
         for (size_t begin = 0; begin < ids.size(); begin += chunk_size)
         {
-            const std::span<const int32_t> chunk(ids.data() + begin, std::min(chunk_size, ids.size() - begin));
+            const Span<const int32_t> chunk(ids.data() + begin, std::min(chunk_size, ids.size() - begin));
             status = forward_model(model, chunk, chunked_statistics, chunked, begin, LogitsOutput::All);
             check(static_cast<bool>(status), status ? "" : status.error().message);
             for (size_t row = 0; row < chunk.size(); ++row)
@@ -288,7 +287,7 @@ static void check_execution(const CompiledModel& model, const std::vector<Fixtur
     for (size_t index = 0; index < entries.size(); ++index)
     {
         const auto& sequence = sequences[index];
-        const std::span<const int32_t> prefix(sequence.data(), sequence.size() - 1);
+        const Span<const int32_t> prefix(sequence.data(), sequence.size() - 1);
         status = forward_model(model, prefix, batch_statistics[index], states[index], 0, LogitsOutput::Last);
         check(static_cast<bool>(status), status ? "" : status.error().message);
         entries[index] = {sequence.back(), &batch_statistics[index], &states[index], prefix.size(), &outputs[index]};
@@ -304,14 +303,17 @@ static void check_execution(const CompiledModel& model, const std::vector<Fixtur
     }
 }
 
-static void test_fixture(const std::filesystem::path& root, bool tied)
+static void test_fixture(const FilePath& root, bool tied)
 {
-    std::filesystem::create_directories(root);
+    fs_create_directories(root);
     ModelPackage package;
     package.root = root;
     package.manifest.model_type = "qwen3";
     package.manifest.raw_json = config_json(tied);
-    std::ofstream(root / "config.json") << package.manifest.raw_json;
+    {
+        std::ofstream cfg = fs_open_ofstream(root / "config.json");
+        cfg << package.manifest.raw_json;
+    }
     const auto tensors = fixture_tensors(tied);
     write_weights(root, tensors);
     Qwen3Adapter adapter;
@@ -373,7 +375,7 @@ static void test_fixture(const std::filesystem::path& root, bool tied)
 
     ModelPackage missing_package = package;
     missing_package.root = root / "missing_norm";
-    std::filesystem::create_directories(missing_package.root);
+    fs_create_directories(missing_package.root);
     auto missing = tensors;
     missing.erase(std::remove_if(missing.begin(), missing.end(), [](const FixtureTensor& tensor) {
                       return tensor.name == "model.layers.0.self_attn.q_norm.weight";
@@ -383,7 +385,7 @@ static void test_fixture(const std::filesystem::path& root, bool tied)
     check(!adapter.map_weights(missing_package, desc), "Qwen3 silently accepted missing QK norm");
 
     missing_package.root = root / "wrong_query_shape";
-    std::filesystem::create_directories(missing_package.root);
+    fs_create_directories(missing_package.root);
     auto wrong_shape = tensors;
     for (auto& tensor : wrong_shape)
         if (tensor.name == "model.layers.0.self_attn.q_proj.weight")
@@ -439,14 +441,17 @@ static void test_invalid_config()
     check(!adapter.can_load(manifest), "dense Qwen3 adapter claimed qwen3_moe");
 }
 
-static void test_gpu_fixture(const std::filesystem::path& root, uint32_t device_index)
+static void test_gpu_fixture(const FilePath& root, uint32_t device_index)
 {
-    std::filesystem::create_directories(root);
+    fs_create_directories(root);
     const auto tensors = fixture_tensors(true);
     std::string config = config_json(true);
     const auto context_offset = config.find("\"max_position_embeddings\":32");
     config.replace(context_offset, std::string("\"max_position_embeddings\":32").size(), "\"max_position_embeddings\":1024");
-    std::ofstream(root / "config.json") << config;
+    {
+        std::ofstream cfg = fs_open_ofstream(root / "config.json");
+        cfg << config;
+    }
     write_weights(root, tensors);
     Runtime runtime;
     Option opt;
@@ -587,15 +592,15 @@ static void test_gpu_fixture(const std::filesystem::path& root, uint32_t device_
 
 int main(int argc, char** argv)
 {
-    const bool vulkan = argc == 2 && std::string_view(argv[1]) == "--vulkan";
+    const bool vulkan = argc == 2 && ncnn::moe::StringView(argv[1]) == "--vulkan";
     const auto gpus = vulkan ? ncnn::moe::get_gpu_infos() : std::vector<ncnn::moe::GpuInfo>{};
     if (vulkan && gpus.empty())
     {
         std::cout << "SKIP Qwen3 Vulkan: no Vulkan device is available\n";
         return 77;
     }
-    const auto root = std::filesystem::temp_directory_path()
-                      / ("ncnn_moe_qwen3_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const ncnn::moe::FilePath root = ncnn::moe::fs_temp_directory()
+                                     / ("ncnn_moe_qwen3_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try
     {
         if (vulkan)
@@ -609,14 +614,14 @@ int main(int argc, char** argv)
             ncnn::moe::test_fixture(root / "tied", true);
             ncnn::moe::test_fixture(root / "untied", false);
         }
-        std::filesystem::remove_all(root);
+        ncnn::moe::fs_remove_all(root);
         std::cout << "Qwen3 adapter, scalar logits, prefill, decode, chunking and batch tests passed\n";
         return 0;
     }
     catch (const std::exception& error)
     {
         std::cerr << error.what() << '\n';
-        std::filesystem::remove_all(root);
+        ncnn::moe::fs_remove_all(root);
         return 1;
     }
 }

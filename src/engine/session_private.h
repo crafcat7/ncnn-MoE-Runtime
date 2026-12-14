@@ -7,12 +7,12 @@
 #include "ncnn/moe/statistics.h"
 #include "graph/compiledmodel.h"
 #include "sessionstate.h"
+#include "ncnn/moe/compat.h"
 
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -35,7 +35,7 @@ public:
     static uint32_t context_limit(const MoeModelDescriptor& descriptor) noexcept;
 
     // Runs prefill while the caller holds mutex.
-    Result<void> prefill_unlocked(std::span<const int32_t> input_ids,
+    Result<void> prefill_unlocked(Span<const int32_t> input_ids,
                                   const MultimodalPrefill* multimodal = nullptr,
                                   int compute_logits = 1);
 
@@ -43,10 +43,10 @@ public:
     Result<void> decode_unlocked(int32_t input_id, int compute_logits = 1);
 
     // Samples one token while the caller holds mutex.
-    Result<SampledToken> sample_unlocked(std::span<const float> logits, const SamplingOptions& opt);
+    Result<SampledToken> sample_unlocked(Span<const float> logits, const SamplingOptions& opt);
 
     // Runs prefill and generation loop while the caller holds lock.
-    Result<GenerationResult> generate_unlocked(std::span<const int32_t> input_ids,
+    Result<GenerationResult> generate_unlocked(Span<const int32_t> input_ids,
                                                const GenerationOptions& opt,
                                                const TokenStreamCallback& on_token,
                                                const TokenTextDecoder& decode_text,

@@ -16,13 +16,14 @@
 #include "kernels/mxfp4.h"
 #include "kernels/qnk.h"
 #include "kernels/statecache.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <command.h>
 #include <gpu.h>
 #include <pipeline.h>
 
 #include <algorithm>
-#include <bit>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -654,8 +655,8 @@ bool ple_row_encoding(DType dtype, uint32_t dimension, uint32_t group_size, uint
 
 static bool ple_rows(const WeightStore& weights,
                      const PleBlockPlan& plan,
-                     std::span<const uint64_t> shard_ends,
-                     std::span<const int32_t> tokens,
+                     Span<const uint64_t> shard_ends,
+                     Span<const int32_t> tokens,
                      const LayerCache& cache,
                      ActivationBuffer& packed,
                      uint32_t& encoding,
@@ -702,7 +703,7 @@ static bool ple_rows(const WeightStore& weights,
             {
                 if (sizes[head] <= 0 || offsets[head] < 0)
                     return false;
-                int64_t remainder = std::bit_cast<int64_t>(mixed) % sizes[head];
+                int64_t remainder = bit_cast_u64_to_i64(mixed) % sizes[head];
                 if (remainder < 0)
                     remainder += sizes[head];
                 const uint64_t global_index = static_cast<uint64_t>(remainder + offsets[head]);
@@ -722,8 +723,8 @@ static bool ple_rows(const WeightStore& weights,
                     auto destination = packed.mutable_row_bytes(row * heads + head);
                     if (offset > table.mxfp4_scales.size() || blocks > table.mxfp4_scales.size() - offset
                         || offset * 16 > table.mxfp4_blocks.size() || blocks * 16 > table.mxfp4_blocks.size() - offset * 16
-                        || !pack_gguf_mxfp4(std::span<const uint8_t>(table.mxfp4_blocks.data() + offset * 16, blocks * 16),
-                                            std::span<const uint8_t>(table.mxfp4_scales.data() + offset, blocks),
+                        || !pack_gguf_mxfp4(Span<const uint8_t>(table.mxfp4_blocks.data() + offset * 16, blocks * 16),
+                                            Span<const uint8_t>(table.mxfp4_scales.data() + offset, blocks),
                                             {reinterpret_cast<uint8_t*>(destination.data()), bytes}))
                     {
                         return false;
@@ -771,7 +772,7 @@ static bool ple_rows(const WeightStore& weights,
                     const auto destination = packed.mutable_row_bytes(row * heads + head);
                     if (destination.size() < packed_bytes + groups * 8)
                         return false;
-                    std::byte* target = destination.data();
+                    uint8_t* target = destination.data();
                     std::memcpy(target, source.data() + static_cast<size_t>(index) * packed_bytes, packed_bytes);
                     const float* scales = table.quantization_scales.data() + static_cast<size_t>(index) * groups;
                     const uint8_t* zeros = table.quantization_zero_points.data() + static_cast<size_t>(index) * groups;
@@ -794,7 +795,7 @@ static bool ple_rows(const WeightStore& weights,
                     const auto destination = packed.mutable_row_bytes(row * heads + head);
                     if (destination.size() < static_cast<size_t>(dimension) + sizeof(float))
                         return false;
-                    std::byte* target = destination.data();
+                    uint8_t* target = destination.data();
                     std::memcpy(target, source.data() + static_cast<size_t>(index) * dimension, dimension);
                     const float scale = table.quantization_scales[index];
                     std::memcpy(target + dimension, &scale, sizeof(float));
@@ -845,14 +846,14 @@ static bool ple_rows(const WeightStore& weights,
 }
 
 bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
-                                        std::span<const int32_t> tokens,
+                                        Span<const int32_t> tokens,
                                         uint64_t position,
                                         LayerCache& cache,
                                         const ExpertDispatchOptions& options,
                                         ExpertDispatchPlan& routes,
                                         GatedResidualWorkspace_vulkan& workspace,
                                         std::string& error,
-                                        std::span<const int64_t> mrope_positions,
+                                        Span<const int64_t> mrope_positions,
                                         bool download_normalized,
                                         bool attn_only) const
 {
@@ -1242,7 +1243,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     return ok;
 }
 
-bool GatedResidualLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan> inputs,
+bool GatedResidualLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan> inputs,
                                               size_t rows,
                                               uint32_t columns,
                                               std::shared_ptr<const DeviceTensor_vulkan> shared,

@@ -5,8 +5,10 @@
 #include "kernels/cpu/cpu_macro_ops.h"
 #include "mxfp4.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
 #include "ops_internal.h"
 #include "vector.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,7 +18,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -43,7 +44,7 @@ static float mxfp4_gated(float gate,
 {
     // Branch-less clamp: callers pass FLT_MAX when no activation limit applies.
     gate = std::min(gate, clamp_limit);
-    up = std::clamp(up, -clamp_limit, clamp_limit);
+    up = clamp_f32(up, -clamp_limit, clamp_limit);
     if (activation == ExpertActivation::Silu
         || activation == ExpertActivation::DeepSeekSwiGlu)
         return gate / (1.0f + float_approximate_exp(-gate)) * up;
@@ -67,7 +68,7 @@ static int mxfp4_group_threads(uint64_t operation_count) noexcept
 #endif
 }
 
-static bool support_experts_mxfp4(std::span<const Mxfp4Task> tasks)
+static bool support_experts_mxfp4(Span<const Mxfp4Task> tasks)
 {
     for (const Mxfp4Task& task : tasks)
     {
@@ -109,7 +110,7 @@ static bool support_experts_mxfp4(std::span<const Mxfp4Task> tasks)
     return true;
 }
 
-static void locate_mxfp4_group(uint64_t flat_index, std::span<const Mxfp4Task> tasks, bool gate_stage, uint32_t pair_group_size, bool uniform,
+static void locate_mxfp4_group(uint64_t flat_index, Span<const Mxfp4Task> tasks, bool gate_stage, uint32_t pair_group_size, bool uniform,
                                uint64_t groups_per_task, size_t& task_index, uint32_t& local_index)
 {
     if (uniform && groups_per_task != 0)
@@ -136,8 +137,8 @@ static void locate_mxfp4_group(uint64_t flat_index, std::span<const Mxfp4Task> t
     local_index = 0;
 }
 
-static size_t find_q8_owner(std::span<const Mxfp4Task> tasks,
-                            std::span<const size_t> owners,
+static size_t find_q8_owner(Span<const Mxfp4Task> tasks,
+                            Span<const size_t> owners,
                             size_t task_index,
                             size_t invalid_owner) noexcept
 {
@@ -221,7 +222,7 @@ get_mxfp4_q8_packed_weights(const TensorData& matrix,
     return result;
 }
 
-static bool forward_mxfp4_decode_impl(std::span<const Mxfp4Task> tasks,
+static bool forward_mxfp4_decode_impl(Span<const Mxfp4Task> tasks,
                                       Mxfp4Scratch& buffers,
                                       uint64_t optimization_flags)
 {
@@ -584,7 +585,7 @@ static bool forward_mxfp4_decode_impl(std::span<const Mxfp4Task> tasks,
     return true;
 }
 
-static bool forward_mxfp4_decode(std::span<const Mxfp4Task> tasks,
+static bool forward_mxfp4_decode(Span<const Mxfp4Task> tasks,
                                  Mxfp4Scratch* scratch,
                                  uint64_t optimization_flags)
 {
@@ -618,7 +619,7 @@ static uint64_t exact_row_hash(const float* values, uint32_t count) noexcept
     return hash;
 }
 
-bool forward_experts_mxfp4(std::span<const Mxfp4Task> tasks, Mxfp4Scratch* scratch, uint64_t optimization_flags)
+bool forward_experts_mxfp4(Span<const Mxfp4Task> tasks, Mxfp4Scratch* scratch, uint64_t optimization_flags)
 {
     if (!support_experts_mxfp4(tasks))
         return false;
@@ -717,7 +718,7 @@ bool forward_experts_mxfp4(std::span<const Mxfp4Task> tasks, Mxfp4Scratch* scrat
     }
     representatives.clear();
     representative_hashes.clear();
-    const std::span<const Mxfp4Task> execution_tasks = buffers.effective_tasks;
+    const Span<const Mxfp4Task> execution_tasks = buffers.effective_tasks;
     if (buffers.activated.size() < tasks.size())
         buffers.activated.resize(tasks.size());
     if (buffers.linear.size() < tasks.size())

@@ -1,5 +1,6 @@
 #include "models/json.h"
 #include "models/tokenizer.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8,7 +9,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -29,7 +29,7 @@ static std::string ids_json(const std::vector<int32_t>& ids)
     return result;
 }
 
-static std::string bytes_json(std::string_view bytes)
+static std::string bytes_json(StringView bytes)
 {
     std::string result = "[";
     for (size_t index = 0; index < bytes.size(); ++index)
@@ -66,7 +66,7 @@ static std::string decode_ids(const Tokenizer& tokenizer, const std::vector<int3
     return decoded;
 }
 
-static std::string error_record(std::string_view message)
+static std::string error_record(StringView message)
 {
     JsonObject result;
     result.add_bool("ok", false);
@@ -74,7 +74,7 @@ static std::string error_record(std::string_view message)
     return result.finish();
 }
 
-static std::string process_line(const Tokenizer& tokenizer, std::string_view line)
+static std::string process_line(const Tokenizer& tokenizer, StringView line)
 {
     const auto operation = json_string(line, "op");
     if (!operation)

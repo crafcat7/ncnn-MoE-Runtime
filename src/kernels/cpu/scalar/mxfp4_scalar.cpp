@@ -1,8 +1,8 @@
 #include "kernels/cpu/scalar/scalar_internal.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -199,7 +199,7 @@ static void scalar_mxfp4_q8_quantize(const float* source, int8_t* values, float*
         const float inverse_scale = 1.0f / scale;
         for (uint32_t column = begin; column < end; ++column)
         {
-            const float normalized = std::clamp(source[column] * inverse_scale, -127.0f, 127.0f);
+            const float normalized = clamp_f32(source[column] * inverse_scale, -127.0f, 127.0f);
             values[column] = static_cast<int8_t>(std::lrintf(normalized));
         }
         for (uint32_t column = end; column < begin + 32 && column < columns; ++column)

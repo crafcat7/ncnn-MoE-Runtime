@@ -1,6 +1,7 @@
 #ifndef NCNN_MOE_MULTIMODAL_H
 #define NCNN_MOE_MULTIMODAL_H
 
+#include "ncnn/moe/platform.h"
 #include <cstdint>
 #include <vector>
 
@@ -38,7 +39,7 @@ struct MmInfo
     bool uses_mrope = false;
     bool text_first = false;
 
-    [[nodiscard]] bool enabled() const noexcept
+    NCNN_MOE_NODISCARD bool enabled() const noexcept
     {
         return in_mods != 0 || out_mods != 0;
     }

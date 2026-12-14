@@ -3,11 +3,11 @@
 
 #include "kernels/activationbuffer.h"
 #include "ncnn/moe/result.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -49,7 +49,7 @@ struct SpeculativeProposal
     size_t committed_context_rows = 0;
 };
 
-using SpeculativeSampler = std::function<Result<int32_t>(std::span<const float> logits)>;
+using SpeculativeSampler = std::function<Result<int32_t>(Span<const float> logits)>;
 
 // Publish the Vulkan interval delta into the session counters.
 void record_vulkan_delta(SessionStatistics& stats,
@@ -61,7 +61,7 @@ void init_route_options(const CompiledModel& model, const MoeBlockPlan& moe, Exp
 
 // Collects committed routed-Expert outputs for the Vulkan combine stage.
 // Returns false when a routed Expert published neither host nor device output.
-[[nodiscard]] bool collect_combine_inputs(LayerState& layer_state, std::vector<MoeCombineInput_vulkan>& inputs);
+NCNN_MOE_NODISCARD bool collect_combine_inputs(LayerState& layer_state, std::vector<MoeCombineInput_vulkan>& inputs);
 
 // Replaces the token-table embeddings of a contiguous input row range. Values
 // are row-major with hidden_size columns; the range is relative to input_ids.
@@ -69,45 +69,45 @@ struct EmbeddingOverride
 {
     size_t row_begin = 0;
     uint32_t modality = 0;
-    std::span<const float> values;
+    Span<const float> values;
 };
 
 // Execute the model into the session's reusable logits buffer.  Callers must
 // consume state.logits before another execution on the same session.
 // mrope_positions, when non-empty, holds three int64 positions (temporal,
 // height, width) per input row for multimodal RoPE; it requires CPU attention.
-[[nodiscard]] Result<void> forward_model(const CompiledModel& model,
-                                         std::span<const int32_t> input_ids,
-                                         SessionStatistics& statistics,
-                                         SessionState& state,
-                                         uint64_t position_offset,
-                                         LogitsOutput logits_output,
-                                         std::span<const EmbeddingOverride> embedding_overrides = {},
-                                         std::span<const int64_t> mrope_positions = {});
+NCNN_MOE_NODISCARD Result<void> forward_model(const CompiledModel& model,
+                                              Span<const int32_t> input_ids,
+                                              SessionStatistics& statistics,
+                                              SessionState& state,
+                                              uint64_t position_offset,
+                                              LogitsOutput logits_output,
+                                              Span<const EmbeddingOverride> embedding_overrides = {},
+                                              Span<const int64_t> mrope_positions = {});
 
-[[nodiscard]] Result<void> forward_decode_batch(const CompiledModel& model,
-                                                std::span<const DecodeBatchEntry> entries,
-                                                BatchWorkspace& workspace);
+NCNN_MOE_NODISCARD Result<void> forward_decode_batch(const CompiledModel& model,
+                                                     Span<const DecodeBatchEntry> entries,
+                                                     BatchWorkspace& workspace);
 
-[[nodiscard]] Result<void> update_speculative_context(const CompiledModel& model,
-                                                      SessionStatistics& statistics,
-                                                      SessionState& state);
+NCNN_MOE_NODISCARD Result<void> update_speculative_context(const CompiledModel& model,
+                                                           SessionStatistics& statistics,
+                                                           SessionState& state);
 
 // Batch MTP verification commit: advances the target recurrent mixer by replaying
 // the first `rows` retained verification-window rows.  The window transaction is
 // still active; the caller publishes the logical counters afterwards.
-[[nodiscard]] Result<void> replay_speculative_verify_rows(const CompiledModel& model,
-                                                          SessionState& state,
-                                                          size_t rows);
+NCNN_MOE_NODISCARD Result<void> replay_speculative_verify_rows(const CompiledModel& model,
+                                                               SessionState& state,
+                                                               size_t rows);
 
 // Reuses logits storage; the proposal is consumed only after a successful result.
-[[nodiscard]] Result<void> propose_speculative(const CompiledModel& model,
-                                               int32_t input_id,
-                                               SessionStatistics& statistics,
-                                               SessionState& state,
-                                               uint64_t position_offset,
-                                               SpeculativeProposal& proposal,
-                                               const SpeculativeSampler& sampler);
+NCNN_MOE_NODISCARD Result<void> propose_speculative(const CompiledModel& model,
+                                                    int32_t input_id,
+                                                    SessionStatistics& statistics,
+                                                    SessionState& state,
+                                                    uint64_t position_offset,
+                                                    SpeculativeProposal& proposal,
+                                                    const SpeculativeSampler& sampler);
 
 } // namespace moe
 } // namespace ncnn

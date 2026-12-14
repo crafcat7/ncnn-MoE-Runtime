@@ -1,6 +1,7 @@
 #ifndef NCNN_MOE_TYPES_H
 #define NCNN_MOE_TYPES_H
 
+#include "ncnn/moe/compat.h"
 #include <algorithm>
 #include <cassert>
 #include <cstring>
@@ -10,7 +11,6 @@
 #include <limits>
 #include <memory>
 #include <new>
-#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,17 +32,17 @@
 namespace ncnn {
 namespace moe {
 
-inline constexpr uint32_t automatic_vulkan_device_index = std::numeric_limits<uint32_t>::max();
+static constexpr uint32_t automatic_vulkan_device_index = std::numeric_limits<uint32_t>::max();
 
 class MappedFileRange;
 class ExpertCache;
 
-[[nodiscard]] inline bool has_flag(uint32_t flags, uint32_t flag) noexcept
+NCNN_MOE_NODISCARD inline bool has_flag(uint32_t flags, uint32_t flag) noexcept
 {
     return (flags & flag) != 0;
 }
 
-[[nodiscard]] inline bool has_flag(uint64_t flags, uint64_t flag) noexcept
+NCNN_MOE_NODISCARD inline bool has_flag(uint64_t flags, uint64_t flag) noexcept
 {
     return (flags & flag) != 0;
 }
@@ -120,22 +120,22 @@ public:
         length = count;
     }
 
-    [[nodiscard]] uint8_t* data() noexcept
+    NCNN_MOE_NODISCARD uint8_t* data() noexcept
     {
         return storage.get();
     }
 
-    [[nodiscard]] const uint8_t* data() const noexcept
+    NCNN_MOE_NODISCARD const uint8_t* data() const noexcept
     {
         return storage.get();
     }
 
-    [[nodiscard]] size_t size() const noexcept
+    NCNN_MOE_NODISCARD size_t size() const noexcept
     {
         return length;
     }
 
-    [[nodiscard]] bool empty() const noexcept
+    NCNN_MOE_NODISCARD bool empty() const noexcept
     {
         return length == 0;
     }
@@ -180,7 +180,7 @@ private:
     {
     }
 
-    [[nodiscard]] static std::shared_ptr<uint8_t> allocate(size_t count)
+    NCNN_MOE_NODISCARD static std::shared_ptr<uint8_t> allocate(size_t count)
     {
         return std::shared_ptr<uint8_t>(new uint8_t[count], std::default_delete<uint8_t[]>());
     }
@@ -230,7 +230,7 @@ enum class DType
 
 // Historical name for the native GGML block-quantized family. K formats and
 // IQ4_XS use 256-value blocks; NVFP4 uses 64 and the listed legacy formats use 32.
-[[nodiscard]] inline constexpr bool is_qnk_dtype(DType dtype) noexcept
+NCNN_MOE_NODISCARD inline constexpr bool is_qnk_dtype(DType dtype) noexcept
 {
     return dtype == DType::Q2K || dtype == DType::Q3K || dtype == DType::Q4K
            || dtype == DType::Q5K || dtype == DType::Q6K || dtype == DType::Q8K
@@ -296,7 +296,7 @@ enum class HybridMode
 };
 
 // Returns true when Vulkan execution is enabled (Hybrid or GPU-only).
-[[nodiscard]] inline constexpr bool uses_vulkan(HybridMode mode) noexcept
+NCNN_MOE_NODISCARD inline constexpr bool uses_vulkan(HybridMode mode) noexcept
 {
     return mode == HybridMode::HybridExperts || mode == HybridMode::GpuOnly;
 }
@@ -409,14 +409,14 @@ struct TensorData
     // QnK operator instead, which halves the one-row weight bytes.
     DType qnk_dtype = DType::Float32;
 
-    [[nodiscard]] uint64_t element_count() const noexcept;
-    [[nodiscard]] std::span<const float> float32_values() const noexcept;
-    [[nodiscard]] std::span<const uint16_t> bfloat16_values() const noexcept;
-    [[nodiscard]] std::span<const uint8_t> float8_values() const noexcept;
-    [[nodiscard]] std::span<const int64_t> int64_values() const noexcept;
-    [[nodiscard]] std::span<const int8_t> int8_values() const noexcept;
-    [[nodiscard]] std::span<const uint8_t> qnk_values() const noexcept;
-    [[nodiscard]] std::span<const uint8_t> int4_values() const noexcept;
+    NCNN_MOE_NODISCARD uint64_t element_count() const noexcept;
+    NCNN_MOE_NODISCARD Span<const float> float32_values() const noexcept;
+    NCNN_MOE_NODISCARD Span<const uint16_t> bfloat16_values() const noexcept;
+    NCNN_MOE_NODISCARD Span<const uint8_t> float8_values() const noexcept;
+    NCNN_MOE_NODISCARD Span<const int64_t> int64_values() const noexcept;
+    NCNN_MOE_NODISCARD Span<const int8_t> int8_values() const noexcept;
+    NCNN_MOE_NODISCARD Span<const uint8_t> qnk_values() const noexcept;
+    NCNN_MOE_NODISCARD Span<const uint8_t> int4_values() const noexcept;
 };
 
 using WeightMapping = std::unordered_map<std::string, TensorData>;
@@ -429,7 +429,7 @@ inline uint64_t TensorData::element_count() const noexcept
     return shape.empty() ? 0 : count;
 }
 
-inline std::span<const float> TensorData::float32_values() const noexcept
+inline Span<const float> TensorData::float32_values() const noexcept
 {
     if (!float32_data.empty())
         return float32_data;
@@ -440,7 +440,7 @@ inline std::span<const float> TensorData::float32_values() const noexcept
     return {reinterpret_cast<const float*>(mapped_data.get()), static_cast<size_t>(mapped_size / sizeof(float))};
 }
 
-inline std::span<const uint16_t> TensorData::bfloat16_values() const noexcept
+inline Span<const uint16_t> TensorData::bfloat16_values() const noexcept
 {
     if (!bfloat16_data.empty())
         return bfloat16_data;
@@ -455,7 +455,7 @@ inline std::span<const uint16_t> TensorData::bfloat16_values() const noexcept
     return {reinterpret_cast<const uint16_t*>(mapped_data.get()), static_cast<size_t>(mapped_size / sizeof(uint16_t))};
 }
 
-inline std::span<const uint8_t> TensorData::float8_values() const noexcept
+inline Span<const uint8_t> TensorData::float8_values() const noexcept
 {
     if (dtype != DType::Float8E4M3)
         return {};
@@ -466,7 +466,7 @@ inline std::span<const uint8_t> TensorData::float8_values() const noexcept
     return {mapped_data.get(), static_cast<size_t>(mapped_size)};
 }
 
-inline std::span<const int64_t> TensorData::int64_values() const noexcept
+inline Span<const int64_t> TensorData::int64_values() const noexcept
 {
     if (!int64_data.empty())
         return int64_data;
@@ -477,7 +477,7 @@ inline std::span<const int64_t> TensorData::int64_values() const noexcept
     return {reinterpret_cast<const int64_t*>(mapped_data.get()), static_cast<size_t>(mapped_size / sizeof(int64_t))};
 }
 
-inline std::span<const int8_t> TensorData::int8_values() const noexcept
+inline Span<const int8_t> TensorData::int8_values() const noexcept
 {
     if (!int8_data.empty())
         return int8_data;
@@ -488,7 +488,7 @@ inline std::span<const int8_t> TensorData::int8_values() const noexcept
     return {reinterpret_cast<const int8_t*>(mapped_data.get()), static_cast<size_t>(mapped_size)};
 }
 
-inline std::span<const uint8_t> TensorData::qnk_values() const noexcept
+inline Span<const uint8_t> TensorData::qnk_values() const noexcept
 {
     if (!is_qnk_dtype(dtype))
         return {};
@@ -499,7 +499,7 @@ inline std::span<const uint8_t> TensorData::qnk_values() const noexcept
     return {mapped_data.get(), static_cast<size_t>(mapped_size)};
 }
 
-inline std::span<const uint8_t> TensorData::int4_values() const noexcept
+inline Span<const uint8_t> TensorData::int4_values() const noexcept
 {
     if (dtype != DType::Int4)
         return {};

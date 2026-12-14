@@ -51,8 +51,10 @@ static Result<void> allocate_graph_resources(const CompiledModel& model,
                                              uint32_t sessions,
                                              std::vector<GpuResourcePlan>* initial_resources)
 {
-    for (const auto& [device, request] : requests)
+    for (const auto& entry : requests)
     {
+        const uint32_t device = entry.first;
+        const GpuResourceRequest& request = entry.second;
         if (request.session_state_size > std::numeric_limits<uint64_t>::max() - request.workspace_size
             || request.session_state_size + request.workspace_size > std::numeric_limits<uint64_t>::max() / sessions)
             return Error{ErrorCode::InvalidArgument, "GPU graph memory size overflows"};
@@ -89,8 +91,10 @@ static Result<void> prepare_graph(CompiledModel& model,
         return Error{ErrorCode::InvalidArgument, "GPU graph memory plan does not match the requested shape"};
     auto resources = std::make_shared<GraphResources>();
     const auto requests = graph_resource_requests(plan, sessions);
-    for (const auto& [device, request] : requests)
+    for (const auto& entry : requests)
     {
+        const uint32_t device = entry.first;
+        const GpuResourceRequest& request = entry.second;
         if (request.workspace_size == 0 && request.session_state_size == 0)
             continue;
         auto context = retain_vulkan_graph_context(model.vulkan_runtime, device, model.opt.optimization_flags);
@@ -126,7 +130,7 @@ static bool bank_chain_supported(const CompiledModel& model)
         || !model.speculative.net.layers.empty() || has_flag(model.opt.flags, OptionRouterPrediction)
         || has_flag(model.opt.flags, OptionDisableGpuExpertExecution)) return false;
     const auto context = model.gpu_head ? model.gpu_head->context() : nullptr;
-    if (!context || std::any_of(model.gpu_segments.begin(), model.gpu_segments.end(), [&](const auto& segment) {
+    if (!context || std::any_of(model.gpu_segments.begin(), model.gpu_segments.end(), [&](const std::shared_ptr<GpuSegment_vulkan>& segment) {
             return !segment || segment->context() != context;
         })) return false;
     // The bank executor bypasses exactly this scheduled chain. Any additional
@@ -309,7 +313,7 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
             const auto live_before = bank_live_resources(model, device);
             const auto fit_devices = model.memory_plan.gpu_devices;
             const auto fit_device = std::find_if(fit_devices.begin(), fit_devices.end(),
-                                                 [&](const auto& item) { return item.initial.device_index == device; });
+                                                 [&](const GpuResourcePlan& item) { return item.initial.device_index == device; });
             const uint64_t initial_free = fit_device != fit_devices.end()
                                                   && fit_device->initial.heap_budget > fit_device->initial.heap_usage
                                               ? fit_device->initial.heap_budget - fit_device->initial.heap_usage
@@ -357,7 +361,7 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
             auto graph = plan_model_graph_memory(model, base_rows, std::max(1u, model.opt.num_concurrent_sessions));
             if (!graph) return graph.error();
             auto candidate = model.memory_plan.gpu_devices;
-            auto resource = std::find_if(candidate.begin(), candidate.end(), [&](const auto& item) { return item.initial.device_index == device; });
+            auto resource = std::find_if(candidate.begin(), candidate.end(), [&](const GpuResourcePlan& item) { return item.initial.device_index == device; });
             const auto requests = graph_resource_requests(graph.value(), std::max(1u, model.opt.num_concurrent_sessions));
             const auto request = requests.find(device);
             bool fits = resource != candidate.end() && request != requests.end();

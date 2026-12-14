@@ -28,6 +28,7 @@
 #include "engine/expert.h"
 #include "graph/compiledmodel.h"
 #include "storage/weightstore.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -433,8 +434,8 @@ bool Float8Linear_vulkan::forward_input_rms_norm_chain_parallel(const Activation
 
 bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const ActivationBuffer&, const Float8Linear_vulkan&,
                                                                    const Float8Linear_vulkan&,
-                                                                   std::span<const Bfloat16Linear_vulkan*>,
-                                                                   std::span<ActivationBuffer*>,
+                                                                   Span<const Bfloat16Linear_vulkan*>,
+                                                                   Span<ActivationBuffer*>,
                                                                    ActivationBuffer&, ActivationBuffer&,
                                                                    DeviceTensor_vulkan*) const
 {
@@ -585,13 +586,13 @@ uint64_t QnkLinear_vulkan::projection_storage_bytes(const TensorData&, uint64_t)
     return 0;
 }
 
-bool QnkLinear_vulkan::can_fuse(std::span<const TensorData* const>, uint64_t, uint64_t) noexcept
+bool QnkLinear_vulkan::can_fuse(Span<const TensorData* const>, uint64_t, uint64_t) noexcept
 {
     return false;
 }
 
-std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(std::span<const TensorData* const>,
-                                                                 std::span<const TensorData* const>,
+std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(Span<const TensorData* const>,
+                                                                 Span<const TensorData* const>,
                                                                  uint32_t, const VulkanRuntimePtr&, uint64_t)
 {
     return {};
@@ -877,21 +878,21 @@ bool MoeCombine_vulkan::supports_grouped_single_row() const noexcept
     return false;
 }
 
-bool MoeCombine_vulkan::combine(std::span<const MoeCombineInput_vulkan>, size_t, uint32_t,
+bool MoeCombine_vulkan::combine(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
                                 const ActivationBuffer*, std::shared_ptr<const DeviceTensor_vulkan>,
                                 std::shared_ptr<DeviceTensor_vulkan>&) const
 {
     return false;
 }
 
-std::shared_ptr<MoeCombinePending_vulkan> MoeCombine_vulkan::prepare(std::span<const MoeCombineInput_vulkan>,
+std::shared_ptr<MoeCombinePending_vulkan> MoeCombine_vulkan::prepare(Span<const MoeCombineInput_vulkan>,
                                                                      size_t, uint32_t, const ActivationBuffer*,
                                                                      std::shared_ptr<const DeviceTensor_vulkan>) const
 {
     return {};
 }
 
-bool MoeCombine_vulkan::forward(std::span<const MoeCombineInput_vulkan>, size_t, uint32_t,
+bool MoeCombine_vulkan::forward(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
                                 const ActivationBuffer*, std::shared_ptr<const DeviceTensor_vulkan>,
                                 std::shared_ptr<DeviceTensor_vulkan>&)
 {
@@ -1011,7 +1012,7 @@ bool Attention_vulkan::materialize_device_cache(LayerCache&) const
     return false;
 }
 
-AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const AttentionBatchEntry_vulkan>) const
+AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const AttentionBatchEntry_vulkan>) const
 {
     return AttentionBatchResult_vulkan::NotExecuted;
 }
@@ -1087,23 +1088,23 @@ std::shared_ptr<LatentAttention_vulkan> LatentAttention_vulkan::create(const Att
     return {};
 }
 
-bool LatentAttention_vulkan::forward_batch(std::span<const uint64_t>, std::span<LayerCache* const>,
-                                           std::span<const LatentAttentionRowContext>,
+bool LatentAttention_vulkan::forward_batch(Span<const uint64_t>, Span<LayerCache* const>,
+                                           Span<const LatentAttentionRowContext>,
                                            const ActivationBuffer&, const DeviceTensor_vulkan*,
                                            ActivationBuffer&) const
 {
     return false;
 }
 
-bool LatentAttention_vulkan::forward_value_batch(std::span<const uint64_t>, std::span<LayerCache* const>,
+bool LatentAttention_vulkan::forward_value_batch(Span<const uint64_t>, Span<LayerCache* const>,
                                                  const ActivationBuffer&, const ActivationBuffer&,
                                                  const ActivationBuffer&, ActivationBuffer&) const
 {
     return false;
 }
 
-bool LatentAttention_vulkan::forward_projected_batch(const ActivationBuffer&, std::span<const uint64_t>,
-                                                     std::span<LayerCache* const>, ActivationBuffer&) const
+bool LatentAttention_vulkan::forward_projected_batch(const ActivationBuffer&, Span<const uint64_t>,
+                                                     Span<LayerCache* const>, ActivationBuffer&) const
 {
     return false;
 }
@@ -1294,7 +1295,7 @@ bool GatedDeltaNet_vulkan::replay_window(LayerCache&, size_t) const
     return false;
 }
 
-GatedDeltaBatchResult_vulkan GatedDeltaNet_vulkan::forward_batch(std::span<const GatedDeltaBatchEntry_vulkan>) const
+GatedDeltaBatchResult_vulkan GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan>) const
 {
     return GatedDeltaBatchResult_vulkan::NotExecuted;
 }
@@ -1507,7 +1508,7 @@ ExpertBank_vulkan::ExpertBank_vulkan()
 
 ExpertBank_vulkan::~ExpertBank_vulkan() = default;
 
-Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(std::span<const ExpertBankWeights_vulkan>,
+Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(Span<const ExpertBankWeights_vulkan>,
                                                       const std::shared_ptr<VulkanContext>&)
 {
     return Error{ErrorCode::UnsupportedModel, "Vulkan Expert banks are unavailable in this build"};
@@ -1640,21 +1641,21 @@ std::shared_ptr<LatentLayer_vulkan> LatentLayer_vulkan::create(std::shared_ptr<L
     return {};
 }
 
-bool LatentLayer_vulkan::forward(const ActivationBuffer&, std::span<const uint64_t>,
-                                 std::span<LayerCache* const>, const ExpertDispatchOptions&,
+bool LatentLayer_vulkan::forward(const ActivationBuffer&, Span<const uint64_t>,
+                                 Span<LayerCache* const>, const ExpertDispatchOptions&,
                                  ActivationBuffer&, ExpertDispatchPlan&, LatentLayerWorkspace_vulkan&) const
 {
     return false;
 }
 
-bool LatentLayer_vulkan::combine_device(std::span<const MoeCombineInput_vulkan>, size_t, uint32_t,
+bool LatentLayer_vulkan::combine_device(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
                                         const ActivationBuffer*, std::shared_ptr<const DeviceTensor_vulkan>,
                                         std::shared_ptr<DeviceTensor_vulkan>&, const LatentLayerWorkspace_vulkan&)
 {
     return false;
 }
 
-bool LatentLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan>, size_t, uint32_t,
+bool LatentLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
                                        const ActivationBuffer*, std::shared_ptr<const DeviceTensor_vulkan>,
                                        LatentLayerWorkspace_vulkan&)
 {
@@ -1778,15 +1779,15 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_hea
     return {};
 }
 
-bool GatedResidualLayer_vulkan::forward(const ActivationBuffer&, std::span<const int32_t>, uint64_t, LayerCache&,
+bool GatedResidualLayer_vulkan::forward(const ActivationBuffer&, Span<const int32_t>, uint64_t, LayerCache&,
                                         const ExpertDispatchOptions&, ExpertDispatchPlan&,
                                         GatedResidualWorkspace_vulkan&, std::string&,
-                                        std::span<const int64_t>, bool, bool) const
+                                        Span<const int64_t>, bool, bool) const
 {
     return false;
 }
 
-bool GatedResidualLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan>, size_t, uint32_t,
+bool GatedResidualLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
                                               std::shared_ptr<const DeviceTensor_vulkan>,
                                               GatedResidualWorkspace_vulkan&)
 {
@@ -1884,16 +1885,16 @@ Result<uint32_t> GpuSegment_vulkan::continuation_target(const CompiledModel&, ui
 }
 
 bool GpuSegment_vulkan::forward_resident(const CompiledModel&, const ActivationBuffer&,
-                                         std::span<const uint64_t>, std::span<LayerCache* const>,
-                                         std::span<const ExpertDispatchOptions>, bool, bool,
+                                         Span<const uint64_t>, Span<LayerCache* const>,
+                                         Span<const ExpertDispatchOptions>, bool, bool,
                                          ActivationBuffer&, std::string&, GpuSegmentWorkspace_vulkan*,
                                          uint32_t)
 {
     return false;
 }
 
-std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_continuation(std::span<const uint64_t>,
-                                                                                       std::span<LayerCache* const>,
+std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_continuation(Span<const uint64_t>,
+                                                                                       Span<LayerCache* const>,
                                                                                        const ExpertDispatchOptions&,
                                                                                        const GpuSegmentWorkspace_vulkan&,
                                                                                        std::string&) const
@@ -1908,7 +1909,7 @@ std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_head_c
     return {};
 }
 
-bool GpuSegment_vulkan::forward(const ActivationBuffer&, std::span<const uint64_t>, std::span<LayerCache* const>,
+bool GpuSegment_vulkan::forward(const ActivationBuffer&, Span<const uint64_t>, Span<LayerCache* const>,
                                 const ExpertDispatchOptions&, ExpertDispatchPlan&, GpuSegmentWorkspace_vulkan&,
                                 std::string&) const
 {

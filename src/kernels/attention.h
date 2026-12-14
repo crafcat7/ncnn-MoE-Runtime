@@ -8,10 +8,10 @@
 #include "kernels/qnk.h"
 #include "ncnn/moe/result.h"
 #include "storage/weightstore.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -27,8 +27,8 @@ struct LatentAttentionRowContext
     uint32_t window_count = 0;
     uint32_t compressed_count = 0;
     bool selected_compressed_indices = false;
-    std::span<const uint32_t> compressed_indices;
-    std::span<float> logits;
+    Span<const uint32_t> compressed_indices;
+    Span<float> logits;
 };
 
 // Scratch storage is exclusive to one in-flight attention call.
@@ -100,33 +100,33 @@ struct AttentionBatchEntry
     ActivationBuffer* output = nullptr;
 };
 
-[[nodiscard]] Result<bool> forward_attention_batch(const CompiledOperatorTable& operators,
-                                                   const AttentionBlockPlan& plan,
-                                                   ExecutionBackend backend,
-                                                   std::span<AttentionBatchEntry> entries,
-                                                   uint64_t optimization_flags);
+NCNN_MOE_NODISCARD Result<bool> forward_attention_batch(const CompiledOperatorTable& operators,
+                                                        const AttentionBlockPlan& plan,
+                                                        ExecutionBackend backend,
+                                                        Span<AttentionBatchEntry> entries,
+                                                        uint64_t optimization_flags);
 
-[[nodiscard]] Result<void> forward_attention(const WeightStore& weights,
-                                             const CompiledOperatorTable& operators,
-                                             const AttentionBlockPlan& plan,
-                                             ExecutionBackend backend,
-                                             uint64_t position_offset,
-                                             LayerCache& cache,
-                                             AttentionScratch& scratch,
-                                             const ActivationBuffer& hidden,
-                                             ActivationBuffer& output,
-                                             uint64_t optimization_flags,
-                                             std::span<const int64_t> rope_positions = {});
+NCNN_MOE_NODISCARD Result<void> forward_attention(const WeightStore& weights,
+                                                  const CompiledOperatorTable& operators,
+                                                  const AttentionBlockPlan& plan,
+                                                  ExecutionBackend backend,
+                                                  uint64_t position_offset,
+                                                  LayerCache& cache,
+                                                  AttentionScratch& scratch,
+                                                  const ActivationBuffer& hidden,
+                                                  ActivationBuffer& output,
+                                                  uint64_t optimization_flags,
+                                                  Span<const int64_t> rope_positions = {});
 
-[[nodiscard]] Result<void> append_attention_context(const WeightStore& weights,
-                                                    const CompiledOperatorTable& operators,
-                                                    const AttentionBlockPlan& plan,
-                                                    ExecutionBackend backend,
-                                                    uint64_t position_offset,
-                                                    LayerCache& cache,
-                                                    AttentionScratch& scratch,
-                                                    const ActivationBuffer& hidden,
-                                                    uint64_t optimization_flags);
+NCNN_MOE_NODISCARD Result<void> append_attention_context(const WeightStore& weights,
+                                                         const CompiledOperatorTable& operators,
+                                                         const AttentionBlockPlan& plan,
+                                                         ExecutionBackend backend,
+                                                         uint64_t position_offset,
+                                                         LayerCache& cache,
+                                                         AttentionScratch& scratch,
+                                                         const ActivationBuffer& hidden,
+                                                         uint64_t optimization_flags);
 
 // Resolves the rotary coefficient tables of a compiled attention plan. Plans
 // must be initialized once before prefill or decode uses their rope fields.

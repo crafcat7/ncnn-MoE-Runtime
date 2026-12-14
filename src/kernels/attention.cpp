@@ -12,6 +12,8 @@
 #include "backends/vulkan/linear/linear.h"
 #include "graph/compiledoperator.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +21,6 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
-#include <numbers>
 #include <stdexcept>
 #include <vector>
 
@@ -73,8 +74,8 @@ void build_rope_plan(AttentionBlockPlan& plan)
     {
         const float half = static_cast<float>(half_dimension);
         const float log_base = std::log(base);
-        low = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_beta * 2.0f * std::numbers::pi_v<float>)) / log_base;
-        high = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_alpha * 2.0f * std::numbers::pi_v<float>)) / log_base;
+        low = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_beta * 2.0f * 3.14159265358979323846f)) / log_base;
+        high = half * std::log(static_cast<float>(plan.initial_context_length) / (plan.rope_ntk_alpha * 2.0f * 3.14159265358979323846f)) / log_base;
     }
     plan.rope_inv_freq.resize(active_half_dimension);
     plan.rope_conc.resize(active_half_dimension);
@@ -84,7 +85,7 @@ void build_rope_plan(AttentionBlockPlan& plan)
         float inverse_frequency = 1.0f / frequency;
         if (scaled)
         {
-            const float ramp = std::clamp((static_cast<float>(index) - low) / (high - low), 0.0f, 1.0f);
+            const float ramp = clamp_f32((static_cast<float>(index) - low) / (high - low), 0.0f, 1.0f);
             const float mask = 1.0f - ramp;
             inverse_frequency = (1.0f / (factor * frequency)) * (1.0f - mask) + inverse_frequency * mask;
         }
@@ -593,7 +594,7 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
         }
         const size_t selected_count = std::min<size_t>(plan.index_top_k, scores.size());
         std::partial_sort(scores.begin(), scores.begin() + selected_count, scores.end(),
-                          [](const auto& left, const auto& right) {
+                          [](const std::pair<float, uint32_t>& left, const std::pair<float, uint32_t>& right) {
                               if (left.first != right.first)
                                   return left.first > right.first;
                               return left.second < right.second;
@@ -767,7 +768,7 @@ Result<void> append_attention_context(const WeightStore& weights,
 Result<bool> forward_attention_batch(const CompiledOperatorTable& operators,
                                      const AttentionBlockPlan& plan,
                                      ExecutionBackend backend,
-                                     std::span<AttentionBatchEntry> entries,
+                                     Span<AttentionBatchEntry> entries,
                                      uint64_t optimization_flags)
 {
     const CompiledOperator& attention_operator = operators.at(plan.vulkan_attention_operator);
@@ -817,7 +818,7 @@ Result<void> forward_attention(const WeightStore& weights,
                                const ActivationBuffer& hidden,
                                ActivationBuffer& output,
                                uint64_t optimization_flags,
-                               std::span<const int64_t> rope_positions)
+                               Span<const int64_t> rope_positions)
 {
     if (cache.vulkan_attention_state_unknown)
     {

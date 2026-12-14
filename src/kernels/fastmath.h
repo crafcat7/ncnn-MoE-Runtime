@@ -1,7 +1,8 @@
 #ifndef NCNN_MOE_FASTMATH_H
 #define NCNN_MOE_FASTMATH_H
 
-#include <bit>
+#include "ncnn/moe/platform.h"
+
 #include <cmath>
 #include <cstdint>
 
@@ -47,8 +48,8 @@ inline float float_approximate_exp(float value) noexcept
     // Split the scale for negative exponents so subnormal results do not
     // require constructing an invalid normal exponent in one operation.
     const uint32_t underflow_bias = exponent_integer > 0 ? 0u : 0x83000000u;
-    const float scale_high = std::bit_cast<float>(0x7f000000u + underflow_bias);
-    const float scale_low = std::bit_cast<float>(exponent_bits - underflow_bias);
+    const float scale_high = bit_cast_u32_to_f32(0x7f000000u + underflow_bias);
+    const float scale_low = bit_cast_u32_to_f32(exponent_bits - underflow_bias);
     return (polynomial * scale_high) * scale_low;
 }
 

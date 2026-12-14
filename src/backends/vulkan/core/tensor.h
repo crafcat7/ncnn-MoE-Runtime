@@ -3,6 +3,7 @@
 
 #include "backends/vulkan/core/context.h"
 #include "kernels/activationbuffer.h"
+#include "ncnn/moe/platform.h"
 
 #include <array>
 #include <cstddef>
@@ -35,28 +36,28 @@ public:
     DeviceTensor_vulkan(const DeviceTensor_vulkan&) = delete;
     DeviceTensor_vulkan& operator=(const DeviceTensor_vulkan&) = delete;
 
-    [[nodiscard]] bool empty() const noexcept;
-    [[nodiscard]] size_t rows() const noexcept;
-    [[nodiscard]] uint32_t columns() const noexcept;
+    NCNN_MOE_NODISCARD bool empty() const noexcept;
+    NCNN_MOE_NODISCARD size_t rows() const noexcept;
+    NCNN_MOE_NODISCARD uint32_t columns() const noexcept;
 
 #if NCNN_MOE_WITH_VULKAN
-    [[nodiscard]] bool assign_completed(const ncnn::VkMat& val, std::shared_ptr<VulkanContext> ctx);
+    NCNN_MOE_NODISCARD bool assign_completed(const ncnn::VkMat& val, std::shared_ptr<VulkanContext> ctx);
     void assign_pending(const ncnn::VkMat& val, size_t rows, uint32_t cols,
                         std::shared_ptr<VulkanContext> ctx,
                         std::shared_ptr<CommandGraphState_vulkan> graph);
 
-    [[nodiscard]] const ncnn::VkMat* value() const noexcept;
-    [[nodiscard]] const ncnn::VkMat& raw_value() const noexcept;
-    [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
-    [[nodiscard]] const std::shared_ptr<CommandGraphState_vulkan>& graph_state() const noexcept;
-    [[nodiscard]] bool readable_from(const std::shared_ptr<CommandGraphState_vulkan>& target,
-                                     size_t storage_variant) const noexcept;
+    NCNN_MOE_NODISCARD const ncnn::VkMat* value() const noexcept;
+    NCNN_MOE_NODISCARD const ncnn::VkMat& raw_value() const noexcept;
+    NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
+    NCNN_MOE_NODISCARD const std::shared_ptr<CommandGraphState_vulkan>& graph_state() const noexcept;
+    NCNN_MOE_NODISCARD bool readable_from(const std::shared_ptr<CommandGraphState_vulkan>& target,
+                                          size_t storage_variant) const noexcept;
 
     // Re-arms a completed import; caller holds context()->command_mutex().
     void prepare_read() const noexcept;
 
     // Downloads a completed FP32 device tensor to CPU in one staging submission.
-    [[nodiscard]] bool materialize(ActivationBuffer& output) const;
+    NCNN_MOE_NODISCARD bool materialize(ActivationBuffer& output) const;
 #endif
 
 private:
@@ -77,10 +78,10 @@ public:
     VkComputeBatch(const VkComputeBatch&) = delete;
     VkComputeBatch& operator=(const VkComputeBatch&) = delete;
 
-    [[nodiscard]] ncnn::VkCompute* next();
-    [[nodiscard]] int submit();
-    [[nodiscard]] int reset() noexcept;
-    [[nodiscard]] size_t submission_count() const noexcept
+    NCNN_MOE_NODISCARD ncnn::VkCompute* next();
+    NCNN_MOE_NODISCARD int submit();
+    NCNN_MOE_NODISCARD int reset() noexcept;
+    NCNN_MOE_NODISCARD size_t submission_count() const noexcept
     { return submitted; }
 
 private:
@@ -102,12 +103,12 @@ public:
     VkHostOutput(const VkHostOutput&) = delete;
     VkHostOutput& operator=(const VkHostOutput&) = delete;
 
-    [[nodiscard]] bool prepare(const std::shared_ptr<VulkanContext>& ctx,
-                               size_t rows, uint32_t cols, uint64_t slot_limit,
-                               ncnn::VkMat& dst, ActivationBuffer& pending);
-    [[nodiscard]] static bool complete(ncnn::VkMat& dst, const ActivationBuffer& pending);
-    [[nodiscard]] uint64_t allocated_bytes() const noexcept;
-    [[nodiscard]] uint64_t planned_capacity() const noexcept
+    NCNN_MOE_NODISCARD bool prepare(const std::shared_ptr<VulkanContext>& ctx,
+                                    size_t rows, uint32_t cols, uint64_t slot_limit,
+                                    ncnn::VkMat& dst, ActivationBuffer& pending);
+    NCNN_MOE_NODISCARD static bool complete(ncnn::VkMat& dst, const ActivationBuffer& pending);
+    NCNN_MOE_NODISCARD uint64_t allocated_bytes() const noexcept;
+    NCNN_MOE_NODISCARD uint64_t planned_capacity() const noexcept
     { return slot_capacity; }
 
 private:

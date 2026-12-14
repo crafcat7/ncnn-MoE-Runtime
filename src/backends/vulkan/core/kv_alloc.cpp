@@ -13,7 +13,7 @@ namespace moe {
 
 VkKvAllocator::VkKvAllocator(const ncnn::VulkanDevice* device, size_t block_size)
     : ncnn::VkAllocator(device),
-      pool(std::make_unique<VkWeightAllocator>(device, block_size))
+      pool(std::unique_ptr<VkWeightAllocator>(new VkWeightAllocator(device, block_size)))
 {
     // Keep device-local KV storage unmapped so decode never streams over BAR.
     mappable = false;

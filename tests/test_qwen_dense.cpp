@@ -12,6 +12,7 @@
 #include "backends/vulkan/net/model.h"
 #include "backends/vulkan/linear/qnk.h"
 #include "backends/vulkan/vulkan.h"
+#include "ncnn/moe/compat.h"
 #include "ncnn/moe/runtime.h"
 #include "ncnn/moe/session.h"
 
@@ -20,11 +21,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -118,7 +117,7 @@ struct DenseTestDimensions
     uint32_t linear_value_heads = 1;
 };
 
-static void write_weights(const std::filesystem::path& root, bool tied, bool missing_down, bool quantized = false,
+static void write_weights(const FilePath& root, bool tied, bool missing_down, bool quantized = false,
                           const DenseTestDimensions* dimensions = nullptr, DType packed_dtype = DType::Q4K)
 {
     DenseTestDimensions defaults;
@@ -222,7 +221,7 @@ static void write_weights(const std::filesystem::path& root, bool tied, bool mis
     std::string json = header.str();
     json.append((8 - json.size() % 8) % 8, ' ');
     const uint64_t header_size = json.size();
-    std::ofstream output(root / "model.safetensors", std::ios::binary);
+    std::ofstream output = fs_open_ofstream(root / "model.safetensors", std::ios::binary);
     output.write(reinterpret_cast<const char*>(&header_size), sizeof(header_size));
     output.write(json.data(), static_cast<std::streamsize>(json.size()));
     output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
@@ -282,9 +281,9 @@ static size_t resident_ffn_projections(const CompiledModel& model)
     return count;
 }
 
-static ModelPackage write_dense_fixture(const std::filesystem::path& root, const DenseTestDimensions& dims)
+static ModelPackage write_dense_fixture(const FilePath& root, const DenseTestDimensions& dims)
 {
-    std::filesystem::create_directories(root);
+    fs_create_directories(root);
     ModelPackage package;
     package.root = root;
     package.manifest.model_type = "qwen3_5";
@@ -304,12 +303,15 @@ static ModelPackage write_dense_fixture(const std::filesystem::path& root, const
         "dtype":"bfloat16","mamba_ssm_dtype":"float32",
         "attention_bias":false,"attn_output_gate":true,"tie_word_embeddings":false}})";
     package.manifest.raw_json = config.str();
-    std::ofstream(root / "config.json") << package.manifest.raw_json;
+    {
+        std::ofstream cfg = fs_open_ofstream(root / "config.json");
+        cfg << package.manifest.raw_json;
+    }
     write_weights(root, false, false, false, &dims);
     return package;
 }
 
-static bool test_partial_gpu_budget(const std::filesystem::path& root, const GpuInfo& gpu)
+static bool test_partial_gpu_budget(const FilePath& root, const GpuInfo& gpu)
 {
     const uint32_t device_index = gpu.device_index;
     const std::string device = "device=" + std::to_string(device_index) + " (" + gpu.device_name + ")";
@@ -451,19 +453,19 @@ public:
     class Submission final : public ExpertSubmission
     {
     public:
-        Submission(FailingDenseBackend& owner, std::span<const ExpertRequest> requests)
+        Submission(FailingDenseBackend& owner, Span<const ExpertRequest> requests)
             : owner(owner)
         {
             for (const auto& request : requests)
             {
-                const bool resident = owner.prepared.contains(std::string(request.key));
+                const bool resident = owner.prepared.find(std::string(request.key)) != owner.prepared.end();
                 reserved.push_back(resident ? ExpertStatus::Executed : ExpertStatus::NotResident);
                 if (resident)
                     ++owner.resident_reservations;
             }
         }
 
-        std::span<const ExpertStatus> reservations() const noexcept override
+        Span<const ExpertStatus> reservations() const noexcept override
         {
             return reserved;
         }
@@ -500,10 +502,10 @@ public:
         bool aborted = false;
     };
 
-    std::unique_ptr<ExpertSubmission> submit_batch(std::span<const ExpertRequest> requests) override
+    std::unique_ptr<ExpertSubmission> submit_batch(Span<const ExpertRequest> requests) override
     {
         ++submissions;
-        return std::make_unique<Submission>(*this, requests);
+        return std::unique_ptr<Submission>(new Submission(*this, requests));
     }
 
     void wait_for_background_work() override
@@ -585,7 +587,7 @@ static void check_dynamic_cache_batch(const CompiledModel& cpu, const CompiledMo
     }
 }
 
-static bool test_dynamic_gpu_cache(const std::filesystem::path& root, const GpuInfo& gpu)
+static bool test_dynamic_gpu_cache(const FilePath& root, const GpuInfo& gpu)
 {
     const std::string context = "dynamic dense device=" + std::to_string(gpu.device_index) + " (" + gpu.device_name + ")";
     if (gpu.compute_queue_count == 0 || gpu.heap_available == 0)
@@ -836,10 +838,10 @@ static bool test_dynamic_gpu_cache(const std::filesystem::path& root, const GpuI
     return true;
 }
 
-static void run_dense_package(const std::filesystem::path& root, bool tied, bool quantized = false,
+static void run_dense_package(const FilePath& root, bool tied, bool quantized = false,
                               DType packed_dtype = DType::Q4K)
 {
-    std::filesystem::create_directories(root);
+    fs_create_directories(root);
     ModelPackage package;
     package.root = root;
     package.manifest.model_type = "qwen3_5";
@@ -851,7 +853,10 @@ static void run_dense_package(const std::filesystem::path& root, bool tied, bool
         const size_t intermediate = package.manifest.raw_json.find("\"intermediate_size\":8");
         package.manifest.raw_json.replace(intermediate, 21, "\"intermediate_size\":256");
     }
-    std::ofstream(root / "config.json") << package.manifest.raw_json;
+    {
+        std::ofstream cfg = fs_open_ofstream(root / "config.json");
+        cfg << package.manifest.raw_json;
+    }
     write_weights(root, tied, false, quantized, nullptr, packed_dtype);
     Qwen3_5MoeModelAdapter adapter;
     check(adapter.can_load(package.manifest), "dense model not recognized");
@@ -869,8 +874,8 @@ static void run_dense_package(const std::filesystem::path& root, bool tied, bool
     }
     auto mapping = adapter.map_weights(package, descriptor.value());
     check(static_cast<bool>(mapping), mapping ? "" : mapping.error().message);
-    check(mapping.value().contains("layers.0.ffn.gate.weight"), "dense gate not mapped");
-    check(!mapping.value().contains("layers.0.router.weight"), "dense model requires router");
+    check(mapping.value().find("layers.0.ffn.gate.weight") != mapping.value().end(), "dense gate not mapped");
+    check(mapping.value().find("layers.0.router.weight") == mapping.value().end(), "dense model requires router");
     if (tied)
     {
         const auto head = mapping.value().at("lm_head.weight").bfloat16_values();
@@ -980,9 +985,12 @@ static void run_dense_package(const std::filesystem::path& root, bool tied, bool
               "dense packed weights must be rejected before loading");
     }
 
-    const std::filesystem::path missing_root = root / "missing-down";
-    std::filesystem::create_directories(missing_root);
-    std::ofstream(missing_root / "config.json") << package.manifest.raw_json;
+    const FilePath missing_root = root / "missing-down";
+    fs_create_directories(missing_root);
+    {
+        std::ofstream cfg = fs_open_ofstream(missing_root / "config.json");
+        cfg << package.manifest.raw_json;
+    }
     write_weights(missing_root, tied, true, quantized);
     auto missing = runtime.load_model(missing_root, opt);
     check(!missing && missing.error().message.find("down_proj") != std::string::npos, "missing dense FFN tensor was accepted");
@@ -1033,10 +1041,10 @@ static void check_mxfp4_row_selection()
 int main()
 {
     const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
-    const auto root = std::filesystem::temp_directory_path() / ("ncnn-moe-qwen-dense-" + std::to_string(unique));
+    const ncnn::moe::FilePath root = ncnn::moe::fs_temp_directory() / ("ncnn-moe-qwen-dense-" + std::to_string(unique));
     try
     {
-        std::filesystem::create_directories(root);
+        ncnn::moe::fs_create_directories(root);
         ncnn::moe::check_mxfp4_row_selection();
         ncnn::moe::run_dense_package(root / "tied", true);
         ncnn::moe::run_dense_package(root / "untied", false);
@@ -1058,12 +1066,12 @@ int main()
                   << " skipped=" << gpus.size() - cached_devices << '\n';
         if (gpus.empty())
             std::cout << "SKIP dense GPU budget: no Vulkan device is available\n";
-        std::filesystem::remove_all(root);
+        ncnn::moe::fs_remove_all(root);
         return 0;
     }
     catch (const std::exception& error)
     {
-        std::filesystem::remove_all(root);
+        ncnn::moe::fs_remove_all(root);
         std::cerr << error.what() << '\n';
         return 1;
     }

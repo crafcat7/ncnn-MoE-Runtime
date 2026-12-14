@@ -4,9 +4,9 @@
 #include "kernels/cpu/scalar/scalar_internal.h"
 
 #include "engine/cpu.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
-#include <bit>
 #include <cstring>
 #include <immintrin.h>
 #include <vector>
@@ -370,8 +370,8 @@ float avx512_bfloat16_pair_dot(const uint16_t* left,
     float sum = _mm512_reduce_add_ps(accumulator);
     for (; index < count; ++index)
     {
-        const float left_value = std::bit_cast<float>(static_cast<uint32_t>(left[index]) << 16);
-        const float right_value = std::bit_cast<float>(static_cast<uint32_t>(right[index]) << 16);
+        const float left_value = bit_cast_u32_to_f32(static_cast<uint32_t>(left[index]) << 16);
+        const float right_value = bit_cast_u32_to_f32(static_cast<uint32_t>(right[index]) << 16);
         sum += left_value * right_value;
     }
     return sum;

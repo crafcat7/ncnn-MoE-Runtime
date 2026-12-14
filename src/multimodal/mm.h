@@ -2,14 +2,13 @@
 #define NCNN_MOE_MULTIMODAL_MM_H
 
 #include "kernels/activationbuffer.h"
+#include "ncnn/moe/compat.h"
 #include "ncnn/moe/multimodal.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 
 #include <cstdint>
-#include <filesystem>
 #include <mutex>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -106,12 +105,12 @@ struct VitCfg
     float cmin = -1.0f;
     float cmax = 1.0f;
 
-    [[nodiscard]] bool enabled() const noexcept
+    NCNN_MOE_NODISCARD bool enabled() const noexcept
     {
         return arch != VisArch::None && dim != 0 && depth != 0;
     }
 
-    [[nodiscard]] uint32_t patch_cols() const noexcept
+    NCNN_MOE_NODISCARD uint32_t patch_cols() const noexcept
     {
         return 3 * tp * patch * patch;
     }
@@ -134,7 +133,7 @@ struct AudCfg
     float logit_cap = 50.0f;
     float res_w = 0.5f;
 
-    [[nodiscard]] bool enabled() const noexcept
+    NCNN_MOE_NODISCARD bool enabled() const noexcept
     {
         return arch != AudArch::None && dim != 0 && depth != 0;
     }
@@ -170,12 +169,12 @@ struct MmCfg
     float mean[3] = {0.5f, 0.5f, 0.5f};
     float std[3] = {0.5f, 0.5f, 0.5f};
 
-    [[nodiscard]] bool enabled() const noexcept
+    NCNN_MOE_NODISCARD bool enabled() const noexcept
     {
         return in_mods != 0 || out_mods != 0;
     }
 
-    [[nodiscard]] MmInfo to_info() const noexcept
+    NCNN_MOE_NODISCARD MmInfo to_info() const noexcept
     {
         MmInfo info;
         info.in_mods = in_mods;
@@ -236,16 +235,16 @@ struct ConformerBlk
 };
 
 // Shared internal tensor/math helpers across ViT, Audio, and MmEngine.
-[[nodiscard]] Result<TensorData> load_mm_req(const SafetensorsArchive& archive, const std::string& name);
-[[nodiscard]] TensorData load_mm_opt(const SafetensorsArchive& archive, const std::string& name);
+NCNN_MOE_NODISCARD Result<TensorData> load_mm_req(const SafetensorsArchive& archive, const std::string& name);
+NCNN_MOE_NODISCARD TensorData load_mm_opt(const SafetensorsArchive& archive, const std::string& name);
 void unpack_f32(const TensorData& tensor, std::vector<float>& dst);
 void mm_linear(const TensorData& w, const TensorData& b, const ActivationBuffer& in, ActivationBuffer& out, uint64_t opt_flags);
-[[nodiscard]] ActivationBuffer mm_linear_alloc(const TensorData& w, const TensorData& b, const ActivationBuffer& in, uint64_t opt_flags);
+NCNN_MOE_NODISCARD ActivationBuffer mm_linear_alloc(const TensorData& w, const TensorData& b, const ActivationBuffer& in, uint64_t opt_flags);
 void mm_norm(VitNorm kind, const TensorData& w, const TensorData& b, float eps, const ActivationBuffer& in, ActivationBuffer& out);
 // Zero-dependency BMP and WAV codecs.
-[[nodiscard]] Result<BmpImg> read_bmp(std::span<const uint8_t> data);
-[[nodiscard]] Result<std::vector<uint8_t>> write_bmp(uint32_t w, uint32_t h, std::span<const uint8_t> rgb);
-[[nodiscard]] Result<std::vector<float>> wav_to_mel(std::span<const uint8_t> wav, uint32_t mel_bins, uint32_t& frames);
+NCNN_MOE_NODISCARD Result<BmpImg> read_bmp(Span<const uint8_t> data);
+NCNN_MOE_NODISCARD Result<std::vector<uint8_t>> write_bmp(uint32_t w, uint32_t h, Span<const uint8_t> rgb);
+NCNN_MOE_NODISCARD Result<std::vector<float>> wav_to_mel(Span<const uint8_t> wav, uint32_t mel_bins, uint32_t& frames);
 
 // Little-endian scalar readers shared by the BMP and WAV codecs.
 inline uint16_t read_le16(const uint8_t* p) noexcept
@@ -263,44 +262,44 @@ inline uint32_t read_le32(const uint8_t* p) noexcept
 
 // Bidirectional ViT core execution.
 void build_split_rope(uint32_t gh, uint32_t gw, uint32_t hd, float theta, std::vector<float>& cos_tbl, std::vector<float>& sin_tbl);
-void build_gemma4_rope(std::span<const int32_t> pos, uint32_t hd, float theta, std::vector<uint8_t>& valid, std::vector<float>& cos_tbl, std::vector<float>& sin_tbl);
-[[nodiscard]] Result<void> vit_fwd(const VitSpec& spec,
-                                   const std::vector<VitBlk>& blocks,
-                                   ActivationBuffer& hidden,
-                                   std::span<const float> rope_cos,
-                                   std::span<const float> rope_sin,
-                                   std::span<const uint8_t> valid_mask,
-                                   uint32_t seg_len,
-                                   uint64_t opt_flags);
+void build_gemma4_rope(Span<const int32_t> pos, uint32_t hd, float theta, std::vector<uint8_t>& valid, std::vector<float>& cos_tbl, std::vector<float>& sin_tbl);
+NCNN_MOE_NODISCARD Result<void> vit_fwd(const VitSpec& spec,
+                                        const std::vector<VitBlk>& blocks,
+                                        ActivationBuffer& hidden,
+                                        Span<const float> rope_cos,
+                                        Span<const float> rope_sin,
+                                        Span<const uint8_t> valid_mask,
+                                        uint32_t seg_len,
+                                        uint64_t opt_flags);
 
 // Lazy-loading multimodal encoder/decoder runtime shared across all model families.
 class MmEngine
 {
 public:
-    MmEngine(MmCfg cfg, std::filesystem::path root, uint64_t opt_flags = 0);
+    MmEngine(MmCfg cfg, FilePath root, uint64_t opt_flags = 0);
 
     // Public BMP and WAV I/O entrypoints.
-    [[nodiscard]] Result<VisOut> enc_bmp(std::span<const uint8_t> bmp);
-    [[nodiscard]] Result<VisOut> enc_bmp_frames(std::span<const std::span<const uint8_t>> bmps);
-    [[nodiscard]] Result<std::vector<uint8_t>> dec_bmp(std::span<const int32_t> codes, uint32_t h, uint32_t w);
-    [[nodiscard]] Result<AudOut> enc_wav(std::span<const uint8_t> wav);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_bmp(Span<const uint8_t> bmp);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_bmp_frames(Span<const Span<const uint8_t>> bmps);
+    NCNN_MOE_NODISCARD Result<std::vector<uint8_t>> dec_bmp(Span<const int32_t> codes, uint32_t h, uint32_t w);
+    NCNN_MOE_NODISCARD Result<AudOut> enc_wav(Span<const uint8_t> wav);
 
 private:
-    [[nodiscard]] Result<AudOut> enc_mel(std::span<const float> mel, uint32_t frames, uint32_t bins);
-    [[nodiscard]] Result<AudOut> enc_mel_locked(std::span<const float> mel, uint32_t frames, uint32_t bins);
-    [[nodiscard]] Result<VisOut> enc_patches(std::span<const float> patches,
-                                             std::span<const int32_t> pos,
-                                             uint32_t t,
-                                             uint32_t h,
-                                             uint32_t w);
-    [[nodiscard]] Result<VisOut> enc_patches_locked(std::span<const float> patches,
-                                                    std::span<const int32_t> pos,
-                                                    uint32_t t,
-                                                    uint32_t h,
-                                                    uint32_t w);
-    [[nodiscard]] Result<std::vector<uint8_t>> dec_bmp_locked(std::span<const int32_t> codes, uint32_t h, uint32_t w);
+    NCNN_MOE_NODISCARD Result<AudOut> enc_mel(Span<const float> mel, uint32_t frames, uint32_t bins);
+    NCNN_MOE_NODISCARD Result<AudOut> enc_mel_locked(Span<const float> mel, uint32_t frames, uint32_t bins);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_patches(Span<const float> patches,
+                                                  Span<const int32_t> pos,
+                                                  uint32_t t,
+                                                  uint32_t h,
+                                                  uint32_t w);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_patches_locked(Span<const float> patches,
+                                                         Span<const int32_t> pos,
+                                                         uint32_t t,
+                                                         uint32_t h,
+                                                         uint32_t w);
+    NCNN_MOE_NODISCARD Result<std::vector<uint8_t>> dec_bmp_locked(Span<const int32_t> codes, uint32_t h, uint32_t w);
     MmCfg m_cfg;
-    std::filesystem::path m_root;
+    FilePath m_root;
     uint64_t m_opt = 0;
     std::mutex m_mu;
 
@@ -336,28 +335,28 @@ private:
     std::vector<ConformerBlk> m_conformer;
     TensorData m_aud_out_w, m_aud_out_b;
 
-    [[nodiscard]] Result<void> load_cb(const SafetensorsArchive& archive);
-    [[nodiscard]] Result<void> load_vis_enc();
-    [[nodiscard]] Result<void> load_vis_dec();
-    [[nodiscard]] Result<void> load_aud();
+    NCNN_MOE_NODISCARD Result<void> load_cb(const SafetensorsArchive& archive);
+    NCNN_MOE_NODISCARD Result<void> load_vis_enc();
+    NCNN_MOE_NODISCARD Result<void> load_vis_dec();
+    NCNN_MOE_NODISCARD Result<void> load_aud();
 
-    [[nodiscard]] Result<void> load_l24sq_enc(const SafetensorsArchive& archive);
-    [[nodiscard]] Result<void> load_qwen_enc(const SafetensorsArchive& archive);
-    [[nodiscard]] Result<void> load_gemma4_enc(const SafetensorsArchive& archive);
-    [[nodiscard]] Result<void> load_deepseek_enc(const SafetensorsArchive& archive);
-    [[nodiscard]] Result<void> load_l24sq_blocks(const SafetensorsArchive& archive,
-                                                 const std::string& prefix,
-                                                 std::vector<VitBlk>& blocks);
+    NCNN_MOE_NODISCARD Result<void> load_l24sq_enc(const SafetensorsArchive& archive);
+    NCNN_MOE_NODISCARD Result<void> load_qwen_enc(const SafetensorsArchive& archive);
+    NCNN_MOE_NODISCARD Result<void> load_gemma4_enc(const SafetensorsArchive& archive);
+    NCNN_MOE_NODISCARD Result<void> load_deepseek_enc(const SafetensorsArchive& archive);
+    NCNN_MOE_NODISCARD Result<void> load_l24sq_blocks(const SafetensorsArchive& archive,
+                                                      const std::string& prefix,
+                                                      std::vector<VitBlk>& blocks);
 
-    [[nodiscard]] Result<VisOut> enc_qwen(std::span<const float> patches, uint32_t t, uint32_t h, uint32_t w);
-    [[nodiscard]] Result<VisOut> enc_gemma4(std::span<const float> pixels, std::span<const int32_t> pos, uint32_t h, uint32_t w);
-    [[nodiscard]] Result<VisOut> enc_deepseek(std::span<const float> patches, uint32_t h, uint32_t w);
-    [[nodiscard]] Result<VisOut> enc_l24sq(std::span<const float> chw, uint32_t h, uint32_t w);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_qwen(Span<const float> patches, uint32_t t, uint32_t h, uint32_t w);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_gemma4(Span<const float> pixels, Span<const int32_t> pos, uint32_t h, uint32_t w);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_deepseek(Span<const float> patches, uint32_t h, uint32_t w);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_l24sq(Span<const float> chw, uint32_t h, uint32_t w);
 
-    [[nodiscard]] Result<VisOut> enc_bmp_qwen(const std::vector<BmpImg>& images);
-    [[nodiscard]] Result<VisOut> enc_bmp_gemma4(const std::vector<BmpImg>& images);
-    [[nodiscard]] Result<VisOut> enc_bmp_deepseek(const std::vector<BmpImg>& images);
-    [[nodiscard]] Result<VisOut> enc_bmp_l24sq(const std::vector<BmpImg>& images);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_bmp_qwen(const std::vector<BmpImg>& images);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_bmp_gemma4(const std::vector<BmpImg>& images);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_bmp_deepseek(const std::vector<BmpImg>& images);
+    NCNN_MOE_NODISCARD Result<VisOut> enc_bmp_l24sq(const std::vector<BmpImg>& images);
 };
 
 } // namespace moe

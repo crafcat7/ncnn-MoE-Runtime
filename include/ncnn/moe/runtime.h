@@ -1,6 +1,7 @@
 #ifndef NCNN_MOE_RUNTIME_H
 #define NCNN_MOE_RUNTIME_H
 
+#include "ncnn/moe/compat.h"
 #include "ncnn/moe/model.h"
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/platform.h"
@@ -9,7 +10,6 @@
 #include "ncnn/moe/session.h"
 #include "ncnn/moe/types.h"
 
-#include <filesystem>
 #include <memory>
 #include <vector>
 
@@ -128,7 +128,7 @@ public:
     void clear();
 
     // Returns probed host and Vulkan device capability info.
-    [[nodiscard]] const RuntimeInfo& info() const noexcept;
+    NCNN_MOE_NODISCARD const RuntimeInfo& info() const noexcept;
 
     // Registers an additional model adapter for format detection.
     void register_adapter(std::shared_ptr<ModelAdapter> adapter);
@@ -149,16 +149,16 @@ public:
     const char* last_error() const;
 
     // Loads a model package and returns an owning ModelPtr.
-    [[nodiscard]] Result<ModelPtr> load_model(const std::filesystem::path& model_path, const Option& opt = {});
+    NCNN_MOE_NODISCARD Result<ModelPtr> load_model(const FilePath& model_path, const Option& opt = {});
 
     // Waits for background expert cache/upload work on model.
-    [[nodiscard]] Result<void> synchronize_model_caches(const ModelPtr& model);
+    NCNN_MOE_NODISCARD Result<void> synchronize_model_caches(const ModelPtr& model);
 
     // Creates a heap-allocated session for model.
-    [[nodiscard]] Result<SessionPtr> create_session(const ModelPtr& model, const SessionOptions& opt = {});
+    NCNN_MOE_NODISCARD Result<SessionPtr> create_session(const ModelPtr& model, const SessionOptions& opt = {});
 
     // Creates a cross-session batch scheduler.
-    [[nodiscard]] Result<BatchSchedulerPtr> create_scheduler(const SchedulerOptions& opt = {});
+    NCNN_MOE_NODISCARD Result<BatchSchedulerPtr> create_scheduler(const SchedulerOptions& opt = {});
 
 private:
     Runtime(const Runtime&);

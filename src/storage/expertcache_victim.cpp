@@ -1,10 +1,10 @@
 #include "expertcache_victim.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <functional>
 #include <iterator>
 #include <limits>
-#include <string_view>
 #include <utility>
 
 namespace ncnn {
@@ -100,9 +100,9 @@ void ReuseFilteredExpertVictimCache::admit(std::string key,
     inner->admit(std::move(key), std::move(gate_up), std::move(down), execution);
 }
 
-std::optional<ExpertVictimPair> ReuseFilteredExpertVictimCache::restore(const std::string& key,
-                                                                        const TensorData& gate_up_source,
-                                                                        const TensorData& down_source)
+Optional<ExpertVictimPair> ReuseFilteredExpertVictimCache::restore(const std::string& key,
+                                                                   const TensorData& gate_up_source,
+                                                                   const TensorData& down_source)
 {
     return inner->restore(key, gate_up_source, down_source);
 }
@@ -179,9 +179,9 @@ void ShardedExpertVictimCache::admit(std::string key,
     shard(key).admit(std::move(key), std::move(gate_up), std::move(down), execution);
 }
 
-std::optional<ExpertVictimPair> ShardedExpertVictimCache::restore(const std::string& key,
-                                                                  const TensorData& gate_up_source,
-                                                                  const TensorData& down_source)
+Optional<ExpertVictimPair> ShardedExpertVictimCache::restore(const std::string& key,
+                                                             const TensorData& gate_up_source,
+                                                             const TensorData& down_source)
 {
     return shard(key).restore(key, gate_up_source, down_source);
 }
@@ -209,7 +209,7 @@ uint64_t ShardedExpertVictimCache::capacity() const noexcept
 
 ExpertVictimCache& ShardedExpertVictimCache::shard(const std::string& key) const
 {
-    const size_t index = std::hash<std::string_view>{}(key) % shards.size();
+    const size_t index = hash_string_view(key) % shards.size();
     return *shards[index];
 }
 

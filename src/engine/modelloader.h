@@ -4,8 +4,7 @@
 #include "graph/compiledmodel.h"
 #include "ncnn/moe/modeladapter.h"
 #include "ncnn/moe/runtime.h"
-
-#include <optional>
+#include "ncnn/moe/compat.h"
 
 namespace ncnn {
 namespace moe {
@@ -21,25 +20,25 @@ public:
                 const Option& _opt,
                 CompiledModel& _model);
 
-    [[nodiscard]] Result<void> load(const std::filesystem::path& model_path);
+    NCNN_MOE_NODISCARD Result<void> load(const FilePath& model_path);
 
 private:
-    [[nodiscard]] Result<void> validate_option();
-    [[nodiscard]] Result<void> resolve_gpu_devices();
-    [[nodiscard]] Result<void> load_package(const std::filesystem::path& model_path);
-    [[nodiscard]] Result<void> plan_memory();
-    [[nodiscard]] Result<void> compile_model();
-    [[nodiscard]] Result<void> configure_expert_cache();
-    [[nodiscard]] Result<void> resolve_gpu_cache_sizes(std::vector<uint64_t>& gpu_cache_sizes,
-                                                       std::vector<uint64_t>& gpu_victim_cache_sizes);
-    [[nodiscard]] Result<std::shared_ptr<ExpertVictimCache>> create_expert_victim_cache(const std::vector<uint64_t>& gpu_victim_cache_sizes,
-                                                                                        std::vector<std::shared_ptr<ExpertVictimCache>>& victim_caches);
-    [[nodiscard]] Result<void> create_expert_backend(const std::vector<uint64_t>& gpu_cache_sizes,
-                                                     const std::vector<std::shared_ptr<ExpertVictimCache>>& victim_caches);
-    [[nodiscard]] Result<void> configure_resident();
+    NCNN_MOE_NODISCARD Result<void> validate_option();
+    NCNN_MOE_NODISCARD Result<void> resolve_gpu_devices();
+    NCNN_MOE_NODISCARD Result<void> load_package(const FilePath& model_path);
+    NCNN_MOE_NODISCARD Result<void> plan_memory();
+    NCNN_MOE_NODISCARD Result<void> compile_model();
+    NCNN_MOE_NODISCARD Result<void> configure_expert_cache();
+    NCNN_MOE_NODISCARD Result<void> resolve_gpu_cache_sizes(std::vector<uint64_t>& gpu_cache_sizes,
+                                                            std::vector<uint64_t>& gpu_victim_cache_sizes);
+    NCNN_MOE_NODISCARD Result<std::shared_ptr<ExpertVictimCache>> create_expert_victim_cache(const std::vector<uint64_t>& gpu_victim_cache_sizes,
+                                                                                             std::vector<std::shared_ptr<ExpertVictimCache>>& victim_caches);
+    NCNN_MOE_NODISCARD Result<void> create_expert_backend(const std::vector<uint64_t>& gpu_cache_sizes,
+                                                          const std::vector<std::shared_ptr<ExpertVictimCache>>& victim_caches);
+    NCNN_MOE_NODISCARD Result<void> configure_resident();
     void finalize_auto_hybrid_mode(bool partial_banks) noexcept;
 
-    [[nodiscard]] uint32_t resolve_expert_io_threads() const;
+    NCNN_MOE_NODISCARD uint32_t resolve_expert_io_threads() const;
 
     const RuntimeInfo& info;
     const std::vector<std::shared_ptr<ModelAdapter>>& adapters;
@@ -47,7 +46,7 @@ private:
     ModelPackage package;
     const ModelAdapter* adapter = nullptr;
     MoeModelDescriptor descriptor;
-    std::optional<WeightMapping> native_weights;
+    Optional<WeightMapping> native_weights;
     ModelMemoryPlan plan;
     CompiledModel& model;
 

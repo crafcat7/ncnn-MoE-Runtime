@@ -76,7 +76,7 @@ MappedFileRange::MappedFileRange()
 {
 }
 
-Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const std::filesystem::path& path, uint64_t offset, uint64_t byte_count)
+Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& path, uint64_t offset, uint64_t byte_count)
 {
     if (byte_count == 0)
         return Error{ErrorCode::InvalidArgument, "cannot map an empty model shard range"};

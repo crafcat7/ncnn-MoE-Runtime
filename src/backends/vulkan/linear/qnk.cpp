@@ -12,6 +12,7 @@
 #include "kernels/vulkan/qnk_decode_q8.comp.hex.h"
 #include "kernels/vulkan/qnk_projection.comp.hex.h"
 #include "kernels/vulkan/qnk_swiglu.comp.hex.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <command.h>
@@ -28,8 +29,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <optional>
-#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -167,7 +166,7 @@ static bool qnk_has_metadata(const TensorData& matrix) noexcept
            || !matrix.input_column_indices.empty();
 }
 
-static std::span<const uint8_t> qnk_projection_values(const TensorData& matrix) noexcept
+static Span<const uint8_t> qnk_projection_values(const TensorData& matrix) noexcept
 {
     if (matrix.dtype == DType::Int4)
         return matrix.int4_values();
@@ -283,11 +282,11 @@ static void copy_bias_f32(const TensorData& bias, float* destination) noexcept
 {
     if (bias.dtype == DType::Float32)
     {
-        const std::span<const float> values = bias.float32_values();
+        const Span<const float> values = bias.float32_values();
         std::copy(values.begin(), values.end(), destination);
         return;
     }
-    const std::span<const uint16_t> values = bias.bfloat16_values();
+    const Span<const uint16_t> values = bias.bfloat16_values();
     for (size_t index = 0; index < values.size(); ++index)
         destination[index] = bfloat16_to_float(values[index]);
 }
@@ -422,7 +421,7 @@ uint64_t QnkLinear_vulkan::projection_storage_bytes(const TensorData& matrix, ui
     return native - raw_aligned + packed + packed_padding;
 }
 
-bool QnkLinear_vulkan::can_fuse(std::span<const TensorData* const> matrices,
+bool QnkLinear_vulkan::can_fuse(Span<const TensorData* const> matrices,
                                 uint64_t alignment,
                                 uint64_t storage_limit) noexcept
 {
@@ -476,8 +475,8 @@ bool QnkLinear_vulkan::can_fuse(std::span<const TensorData* const> matrices,
     return rows != 0;
 }
 
-std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(std::span<const TensorData* const> matrices,
-                                                                 std::span<const TensorData* const> biases,
+std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(Span<const TensorData* const> matrices,
+                                                                 Span<const TensorData* const> biases,
                                                                  uint32_t vulkan_device_index,
                                                                  const VulkanRuntimePtr& vulkan_runtime,
                                                                  uint64_t optimization_flags)
@@ -627,14 +626,14 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     const uint64_t mxfp4_size = mxfp4 ? qnk_mxfp4_native_size(matrix) : 0;
     const uint64_t rows = static_cast<uint64_t>(matrix.shape[0])
                           + (extra ? matrix.shape[0] : 0u);
-    const std::span<const uint8_t> raw_values = mxfp4 ? std::span<const uint8_t>{}
-                                                      : qnk_projection_values(matrix);
+    const Span<const uint8_t> raw_values = mxfp4 ? Span<const uint8_t>{}
+                                                 : qnk_projection_values(matrix);
     const uint64_t first_size = int4    ? static_cast<uint64_t>(matrix.shape[0]) * (matrix.shape[1] / 2 + matrix.shape[1] % 2)
                                 : dense ? static_cast<uint64_t>(matrix.shape[0]) * matrix.shape[1] * (matrix.dtype == DType::BFloat16 ? sizeof(uint16_t) : sizeof(float))
                                 : mxfp4 ? mxfp4_size
                                         : qnk_storage_bytes(matrix.dtype, matrix.shape[0], matrix.shape[1]);
-    const std::span<const uint8_t> extra_values = extra && !mxfp4 ? qnk_projection_values(*extra)
-                                                                  : std::span<const uint8_t>{};
+    const Span<const uint8_t> extra_values = extra && !mxfp4 ? qnk_projection_values(*extra)
+                                                             : Span<const uint8_t>{};
     const uint64_t extra_size = extra ? (mxfp4 ? mxfp4_size : qnk_storage_bytes(extra->dtype, matrix.shape[0], matrix.shape[1])) : 0;
     if (first_size == 0
         || (!mxfp4 && first_size != raw_values.size())
@@ -759,9 +758,9 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     }
 
     auto* independent_allocator = dynamic_cast<VkWeightAllocator*>(weight_allocator);
-    std::optional<VkWeightTransfer> transfer;
+    Optional<VkWeightTransfer> transfer;
     ncnn::Mat combined;
-    std::span<uint8_t> packed_storage;
+    Span<uint8_t> packed_storage;
     if (upload_batch)
     {
         if (!independent_allocator)
@@ -915,7 +914,7 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                     (void)create_coop_gemm(implementation.vulkan_context, implementation.option,
                                            implementation.input_columns, implementation.output_columns,
                                            matrix.bfloat16_values(),
-                                           std::span<const float>(coop_bias),
+                                           Span<const float>(coop_bias),
                                            implementation.coop_gemm,
                                            implementation.coop_opt);
                 }
@@ -1055,13 +1054,10 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input,
     bindings[1] = implementation.quantized;
     bindings[2] = implementation.bias;
     bindings[3] = output;
-    // The projection shader always declares the IQ codebook binding, but only IQ
-    // formats read it. The first fetch uploads the codebooks, which deadlocks
-    // against the queue this recording already leases; create() has loaded them
-    // for IQ formats, and other formats can bind any valid buffer.
-    bindings[4] = qnk_uses_iq_grid(implementation.dtype)
-                      ? implementation.vulkan_context->iq_grids()
-                      : implementation.quantized;
+    // The projection shader declares the IQ codebook binding unconditionally;
+    // eager context init provides it without queue-lease deadlocks.
+    const ncnn::VkMat& iq_grids = implementation.vulkan_context->iq_grids();
+    bindings[4] = iq_grids.empty() ? implementation.quantized : iq_grids;
     constants.resize(14);
     constants[0].u32 = implementation.input_columns;
     constants[1].u32 = implementation.output_columns;
@@ -1736,9 +1732,9 @@ bool QnkExpert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output,
     return record_down(input, ps, output, command, workspace, bindings, constants, res, res_fused);
 }
 
-bool QnkExpert_vulkan::forward_batch(std::span<const QnkExpert_vulkan*> experts,
-                                     std::span<const ActivationBuffer*> inputs,
-                                     std::span<ActivationBuffer*> outputs)
+bool QnkExpert_vulkan::forward_batch(Span<const QnkExpert_vulkan*> experts,
+                                     Span<const ActivationBuffer*> inputs,
+                                     Span<ActivationBuffer*> outputs)
 {
     const Implementation* first_expert_ptr = nullptr;
     const QnkLinear_vulkan::Implementation* first_gate_ptr = nullptr;
@@ -1808,7 +1804,7 @@ bool QnkExpert_vulkan::forward_batch(std::span<const QnkExpert_vulkan*> experts,
     ncnn::Mat mapped_input = transfer_slot.upload.mapped();
     if (mapped_input.empty())
         return false;
-    auto* mapped_input_data = static_cast<std::byte*>(mapped_input.data);
+    auto* mapped_input_data = static_cast<uint8_t*>(mapped_input.data);
     size_t row_offset = 0;
     for (const ActivationBuffer* input : inputs)
     {

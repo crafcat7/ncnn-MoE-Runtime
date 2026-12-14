@@ -50,7 +50,7 @@ bool DeviceTensor_vulkan::assign_completed(const ncnn::VkMat& val, std::shared_p
         return false;
     }
 
-    auto impl = std::make_unique<Impl>();
+    auto impl = std::unique_ptr<Impl>(new Impl());
     impl->context = std::move(ctx);
     impl->value = val;
     impl->rows = val.dims == 1 ? 1 : static_cast<size_t>(val.h);
@@ -63,7 +63,7 @@ void DeviceTensor_vulkan::assign_pending(const ncnn::VkMat& val, size_t rows, ui
                                          std::shared_ptr<VulkanContext> ctx,
                                          std::shared_ptr<CommandGraphState_vulkan> graph)
 {
-    auto impl = std::make_unique<Impl>();
+    auto impl = std::unique_ptr<Impl>(new Impl());
     impl->context = std::move(ctx);
     impl->graph = std::move(graph);
     impl->value = val;
@@ -198,7 +198,7 @@ ncnn::VkCompute* VkComputeBatch::next()
         return nullptr;
 
     if (recorded == context.ordered_commands.size())
-        context.ordered_commands.push_back(std::make_unique<ncnn::VkCompute>(context.device()));
+        context.ordered_commands.push_back(std::unique_ptr<ncnn::VkCompute>(new ncnn::VkCompute(context.device())));
 
     return context.ordered_commands[recorded++].get();
 }
@@ -246,7 +246,7 @@ struct VkHostOutput::Storage
 {
     explicit Storage(std::shared_ptr<VulkanContext> owner)
         : context(std::move(owner)),
-          allocator(std::make_unique<ncnn::VkStagingAllocator>(context->device()))
+          allocator(std::unique_ptr<ncnn::VkStagingAllocator>(new ncnn::VkStagingAllocator(context->device())))
     {
     }
 
@@ -315,7 +315,7 @@ bool VkHostOutput::prepare(const std::shared_ptr<VulkanContext>& ctx,
 
     ActivationBuffer prepared;
     prepared.assign_external(rows, cols, DType::Float32,
-                             {static_cast<std::byte*>(view.mapped_ptr()),
+                             {static_cast<uint8_t*>(view.mapped_ptr()),
                               slot->buffer.total() * slot->buffer.elemsize},
                              slot);
 

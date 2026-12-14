@@ -19,7 +19,9 @@
 #include "backends/vulkan/expert/ffn_region.h"
 #include "backends/vulkan/expert/host_offload.h"
 #include "backends/vulkan/layer/moecombine_vulkan.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/session.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -30,7 +32,6 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -75,31 +76,31 @@ static void prefetch_tensor(const TensorData& tensor)
 {
     if (tensor.dtype == DType::Float32)
     {
-        const std::span<const float> values = tensor.float32_values();
+        const Span<const float> values = tensor.float32_values();
         prefetch_buffer(values.data(), values.size() * sizeof(float));
         return;
     }
     if (tensor.dtype == DType::BFloat16)
     {
-        const std::span<const uint16_t> values = tensor.bfloat16_values();
+        const Span<const uint16_t> values = tensor.bfloat16_values();
         prefetch_buffer(values.data(), values.size() * sizeof(uint16_t));
         return;
     }
     if (tensor.dtype == DType::Int8)
     {
-        const std::span<const int8_t> values = tensor.int8_values();
+        const Span<const int8_t> values = tensor.int8_values();
         prefetch_buffer(values.data(), values.size());
         return;
     }
     if (tensor.dtype == DType::Float8E4M3)
     {
-        const std::span<const uint8_t> values = tensor.float8_values();
+        const Span<const uint8_t> values = tensor.float8_values();
         prefetch_buffer(values.data(), values.size());
         return;
     }
     if (tensor.dtype == DType::Int64)
     {
-        const std::span<const int64_t> values = tensor.int64_values();
+        const Span<const int64_t> values = tensor.int64_values();
         prefetch_buffer(values.data(), values.size() * sizeof(int64_t));
         return;
     }
@@ -111,7 +112,7 @@ static void prefetch_tensor(const TensorData& tensor)
     }
     if (is_qnk_dtype(tensor.dtype))
     {
-        const std::span<const uint8_t> values = tensor.qnk_values();
+        const Span<const uint8_t> values = tensor.qnk_values();
         prefetch_buffer(values.data(), values.size());
         return;
     }
@@ -131,12 +132,12 @@ static float gated_product(float gate, float up, ExpertActivation activation,
         if (limit > 0.0f)
         {
             gate = std::min(gate, limit);
-            up = std::clamp(up, -limit, limit);
+            up = clamp_f32(up, -limit, limit);
         }
         return scaled_silu(gate, 1.702f, flags) * (up + 1.0f);
     }
     if (activation == ExpertActivation::DeepSeekSwiGlu && limit > 0.0f)
-        up = std::clamp(up, -limit, limit);
+        up = clamp_f32(up, -limit, limit);
     return expert_activation(gate, activation, limit, flags) * up;
 }
 
@@ -865,7 +866,7 @@ static uint64_t expert_cache_wait_elapsed(std::chrono::steady_clock::time_point 
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
 }
 
-static void gather_tokens(const ActivationBuffer& source, std::span<const ExpertRoute> routes, ActivationBuffer& gathered)
+static void gather_tokens(const ActivationBuffer& source, Span<const ExpertRoute> routes, ActivationBuffer& gathered)
 {
     gathered.reset(routes.size(), source.columns(), false);
     for (size_t route_index = 0; route_index < routes.size(); ++route_index)
@@ -1041,7 +1042,7 @@ void HostOverlapLane::wait()
 static void forward_experts(const CompiledModel& model,
                             const MoeBlockPlan& moe,
                             LayerState& layer_state,
-                            std::span<const size_t> active_indices,
+                            Span<const size_t> active_indices,
                             ExpertScratch& scratch,
                             bool prefetch)
 {
@@ -1306,7 +1307,7 @@ static void forward_experts(const CompiledModel& model,
                 float* output = gate
                                     ? scratch.expert_workspaces[slot].projection.row(0)
                                     : active.output.row(0);
-                const std::span<const uint16_t> weights = matrix.bfloat16_values();
+                const Span<const uint16_t> weights = matrix.bfloat16_values();
                 const uint16_t* weight = weights.data() + static_cast<size_t>(first_row) * columns;
                 if (use_gemm)
                     bfloat16_gemm_4x8(weight, columns, input, columns, columns,
@@ -1915,7 +1916,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
         && (!gpu_priority || !use_backend_batch || !layer_state.normalized_device || layer_state.normalized_device->empty()))
         return gpu_error("Vulkan routed Experts require GPU-priority execution and completed device input");
     Result<void> device_execution_status;
-    const auto forward_cpu = [&](std::span<const size_t> indices, const char* reason) {
+    const auto forward_cpu = [&](Span<const size_t> indices, const char* reason) {
         if (indices.empty()) return;
         if (require_gpu_execution || layer_state.require_device_execution)
         {
@@ -2115,7 +2116,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
         backend_submission = model.expert_backend->submit_batch(backend_requests);
         if (backend_submission)
         {
-            const std::span<const ExpertStatus> planned = backend_submission->reservations();
+            const Span<const ExpertStatus> planned = backend_submission->reservations();
             backend_reservation_shape_valid = planned.size() == backend_indices.size();
             if (!backend_reservation_shape_valid)
             {
@@ -2158,7 +2159,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
             bool backend_result_contract_valid = backend_reservation_shape_valid && backend_results.size() == backend_indices.size();
             if (backend_result_contract_valid)
             {
-                const std::span<const ExpertStatus> planned = backend_submission->reservations();
+                const Span<const ExpertStatus> planned = backend_submission->reservations();
                 for (size_t result_index = 0; result_index < backend_results.size(); ++result_index)
                 {
                     if (backend_results[result_index] == ExpertStatus::Executed
@@ -2275,7 +2276,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
                     if (!leases[0].gate_up)
                         return Error{ErrorCode::InternalError, "Expert cache ready wait acquired no pair"};
                     active.lease = std::move(leases[0]);
-                    forward_cpu(std::span<const size_t>(&active_index, 1), "Vulkan resident Expert execution or publication failed");
+                    forward_cpu(Span<const size_t>(&active_index, 1), "Vulkan resident Expert execution or publication failed");
                     active.lease = {};
                 }
                 else
@@ -2558,7 +2559,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
     };
 
     const auto forward_ready = [&](const std::vector<size_t>& indices,
-                                   std::span<std::shared_ptr<const void>> preload_pins = {},
+                                   Span<std::shared_ptr<const void>> preload_pins = {},
                                    size_t preload_prepared = 0) {
         if (!gpu_priority && !use_backend_batch)
         {
@@ -2633,7 +2634,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
             std::vector<std::shared_ptr<const void>>& prepared_pins = scratch.prepared_pins;
             prepared_pins.clear();
             prepared_pins.resize(attempt_count);
-            const auto wave_demands = std::span<const ExpertDemandRequest>(demands).subspan(cursor, attempt_count);
+            const auto wave_demands = Span<const ExpertDemandRequest>(demands).subspan(cursor, attempt_count);
             // Independent transfer recording/submission can run concurrently
             // with the preceding compute command buffer. wait() publishes only
             // completed weights; no unfinished VkMat reaches submit_batch.
@@ -2736,7 +2737,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
         demands.clear();
     };
 
-    const auto preload_pins = std::span<std::shared_ptr<const void>>(prestaged_pins);
+    const auto preload_pins = Span<std::shared_ptr<const void>>(prestaged_pins);
     forward_ready(prestaged_indices, preload_pins, prestaged_prepared);
     if (!device_execution_status) return device_execution_status.error();
     prestaged_pins.clear();
@@ -2772,7 +2773,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
         const size_t requested_count = pending.size();
         requests.reserve(requested_count);
         leases.resize(requested_count);
-        for (size_t active_index : std::span<const size_t>(pending).first(requested_count))
+        for (size_t active_index : Span<const size_t>(pending).first(requested_count))
         {
             const ExpertPlan& expert = moe.experts[layer_state.active_experts()[active_index].batch.expert_id];
             requests.push_back({

@@ -3,10 +3,10 @@
 
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -42,13 +42,13 @@ struct ExpertDispatchOptions
     RouterNormalization normalization = RouterNormalization::SelectedExperts;
     float routed_scaling_factor = 1.0f;
     float jitter = 0.0f;
-    std::span<const float> selection_bias;
+    Span<const float> selection_bias;
     // Optional per-token override selection bias and mask for multimodal vision tokens.
-    std::span<const float> vision_selection_bias;
-    std::span<const uint8_t> token_is_vision;
+    Span<const float> vision_selection_bias;
+    Span<const uint8_t> token_is_vision;
     // Applied after top-k normalization, once per selected Expert.
-    std::span<const float> expert_scale;
-    std::span<const uint32_t> explicit_expert_ids;
+    Span<const float> expert_scale;
+    Span<const uint32_t> explicit_expert_ids;
 };
 
 struct ExpertDispatchPlan
@@ -64,10 +64,10 @@ struct ExpertDispatchPlan
 // Input rows are token-major. Published batches are ordered by Expert id and
 // keep each expert's routes in input order. Reuses caller storage; routing
 // errors leave the published batches unchanged.
-[[nodiscard]] Result<void> forward_router(std::span<const float> router_logits,
-                                          uint32_t token_count,
-                                          const ExpertDispatchOptions& options,
-                                          ExpertDispatchPlan& result);
+NCNN_MOE_NODISCARD Result<void> forward_router(Span<const float> router_logits,
+                                               uint32_t token_count,
+                                               const ExpertDispatchOptions& options,
+                                               ExpertDispatchPlan& result);
 
 } // namespace moe
 } // namespace ncnn

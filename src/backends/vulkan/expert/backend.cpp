@@ -10,6 +10,7 @@
 #include "kernels/qnk.h"
 #include "storage/expertcache.h"
 #include "storage/expertresidency.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <command.h>
@@ -22,7 +23,6 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
-#include <optional>
 #include <utility>
 
 namespace ncnn {
@@ -155,7 +155,7 @@ static bool split_float8_gate_up(const TensorData& fused, TensorData& gate, Tens
     const uint32_t columns = fused.shape[1];
     if (rows % 128 != 0 || columns % 128 != 0 || fused.float8_scale_row_size != 128)
         return false;
-    const std::span<const uint8_t> values = fused.float8_values();
+    const Span<const uint8_t> values = fused.float8_values();
     const uint64_t half_bytes = static_cast<uint64_t>(rows) * columns;
     const uint64_t input_blocks = columns / 128;
     const uint64_t scale_blocks = static_cast<uint64_t>(rows) / 128;
@@ -163,8 +163,8 @@ static bool split_float8_gate_up(const TensorData& fused, TensorData& gate, Tens
     if (values.size() != 2 * half_bytes
         || fused.quantization_scales.size() != 2 * half_scales)
         return false;
-    const std::span<const float> scales(fused.quantization_scales);
-    const auto make = [&](std::span<const uint8_t> half_values, std::span<const float> half_scale) {
+    const Span<const float> scales(fused.quantization_scales);
+    const auto make = [&](Span<const uint8_t> half_values, Span<const float> half_scale) {
         TensorData matrix;
         matrix.dtype = DType::Float8E4M3;
         matrix.shape = {rows, columns};
@@ -327,7 +327,7 @@ static uint64_t exec_expert_bytes(const TensorData& gate_up, const TensorData* u
     return size;
 }
 
-static bool aggregate_host_routes(std::span<const ExpertRequest> requests,
+static bool aggregate_host_routes(Span<const ExpertRequest> requests,
                                   const std::function<size_t(size_t)>& selected_index,
                                   size_t selected_count,
                                   uint32_t output_columns,
@@ -452,8 +452,8 @@ VulkanExpertVictimCache::~VulkanExpertVictimCache()
 
     {
         mutex.lock();
-        for (auto& [key, entry] : entries)
-            entry->residency_token.reset();
+        for (auto& kv : entries)
+            kv.second->residency_token.reset();
         entries.clear();
         mutex.unlock();
     }
@@ -578,8 +578,8 @@ void VulkanExpertVictimCache::admit(std::string key, std::shared_ptr<const Tenso
     // allocations succeed, and roll back the key if deque growth fails.
     try
     {
-        const auto [pending_key, inserted] = pending_keys.insert(admission.key);
-        if (!inserted)
+        const auto inserted = pending_keys.insert(admission.key);
+        if (!inserted.second)
         {
             mutex.unlock();
             return;
@@ -590,7 +590,7 @@ void VulkanExpertVictimCache::admit(std::string key, std::shared_ptr<const Tenso
         }
         catch (...)
         {
-            pending_keys.erase(pending_key);
+            pending_keys.erase(inserted.first);
             throw;
         }
     }
@@ -606,17 +606,17 @@ void VulkanExpertVictimCache::admit(std::string key, std::shared_ptr<const Tenso
     work_available.notify_one();
 }
 
-std::optional<VulkanExpertVictimCache::DeviceOperationLease> VulkanExpertVictimCache::find_device_operation(std::string_view key)
+Optional<VulkanExpertVictimCache::DeviceOperationLease> VulkanExpertVictimCache::find_device_operation(StringView key)
 {
     std::shared_ptr<DeviceEntry> entry;
     {
         mutex.lock();
-        const auto existing = entries.find(key);
+        const auto existing = entries.find(std::string(key));
         if (existing == entries.end() || !existing->second->execution.enabled
             || existing->second->dtype != DType::MxFp4)
         {
             mutex.unlock();
-            return std::nullopt;
+            return nullopt;
         }
 
         entry = existing->second;
@@ -634,7 +634,7 @@ std::optional<VulkanExpertVictimCache::DeviceOperationLease> VulkanExpertVictimC
         if (entry->operation_attempted)
         {
             mutex.unlock();
-            return std::nullopt;
+            return nullopt;
         }
         entry->operation_attempted = true;
         mutex.unlock();
@@ -663,7 +663,7 @@ std::optional<VulkanExpertVictimCache::DeviceOperationLease> VulkanExpertVictimC
                                                                     entry->data, entry->execution.activation,
                                                                     context->runtime(), context->optimization_flags());
     if (!operation)
-        return std::nullopt;
+        return nullopt;
 
     {
         mutex.lock();
@@ -676,21 +676,21 @@ std::optional<VulkanExpertVictimCache::DeviceOperationLease> VulkanExpertVictimC
     };
 }
 
-void VulkanExpertVictimCache::touch_device_operations(std::span<const std::string_view> keys)
+void VulkanExpertVictimCache::touch_device_operations(Span<const StringView> keys)
 {
     mutex.lock();
-    for (std::string_view key : keys)
+    for (StringView key : keys)
     {
-        const auto existing = entries.find(key);
+        const auto existing = entries.find(std::string(key));
         if (existing != entries.end())
             existing->second->used_at = ++clock;
     }
     mutex.unlock();
 }
 
-std::optional<ExpertVictimPair> VulkanExpertVictimCache::restore(const std::string& key,
-                                                                 const TensorData& gate_up_source,
-                                                                 const TensorData& down_source)
+Optional<ExpertVictimPair> VulkanExpertVictimCache::restore(const std::string& key,
+                                                            const TensorData& gate_up_source,
+                                                            const TensorData& down_source)
 {
     std::shared_ptr<DeviceEntry> entry;
     {
@@ -700,7 +700,7 @@ std::optional<ExpertVictimPair> VulkanExpertVictimCache::restore(const std::stri
         {
             ++misses;
             mutex.unlock();
-            return std::nullopt;
+            return nullopt;
         }
         entry = existing->second;
         entry->used_at = ++clock;
@@ -721,7 +721,7 @@ std::optional<ExpertVictimPair> VulkanExpertVictimCache::restore(const std::stri
             entries.erase(existing);
         }
         mutex.unlock();
-        return std::nullopt;
+        return nullopt;
     }
 
     {
@@ -739,11 +739,11 @@ void VulkanExpertVictimCache::set_residency_coordinator(std::shared_ptr<ExpertRe
 {
     mutex.lock();
     residency_coordinator = std::move(coordinator);
-    for (auto& [key, entry] : entries)
+    for (auto& kv : entries)
     {
-        entry->residency_token.reset();
+        kv.second->residency_token.reset();
         if (residency_coordinator)
-            entry->residency_token = residency_coordinator->register_device(key);
+            kv.second->residency_token = residency_coordinator->register_device(kv.first);
     }
     mutex.unlock();
 }
@@ -994,8 +994,8 @@ std::shared_ptr<VulkanExpertVictimCache::DeviceEntry> VulkanExpertVictimCache::u
     }
     else if (admission.dtype == DType::BFloat16)
     {
-        const std::span<const uint16_t> gate_values = admission.gate_up->bfloat16_values();
-        const std::span<const uint16_t> down_values = admission.down->bfloat16_values();
+        const Span<const uint16_t> gate_values = admission.gate_up->bfloat16_values();
+        const Span<const uint16_t> down_values = admission.down->bfloat16_values();
         std::memcpy(payload.data() + admission.gate_blocks_offset, gate_values.data(),
                     static_cast<size_t>(entry->gate_blocks_size));
         std::memcpy(payload.data() + admission.down_blocks_offset, down_values.data(),
@@ -1003,8 +1003,8 @@ std::shared_ptr<VulkanExpertVictimCache::DeviceEntry> VulkanExpertVictimCache::u
     }
     else
     {
-        const std::span<const uint8_t> gate_values = admission.gate_up->qnk_values();
-        const std::span<const uint8_t> down_values = admission.down->qnk_values();
+        const Span<const uint8_t> gate_values = admission.gate_up->qnk_values();
+        const Span<const uint8_t> down_values = admission.down->qnk_values();
         std::memcpy(payload.data() + admission.gate_blocks_offset, gate_values.data(),
                     static_cast<size_t>(entry->gate_blocks_size));
         std::memcpy(payload.data() + admission.down_blocks_offset, down_values.data(),
@@ -1230,7 +1230,7 @@ VulkanExpertBackend::VulkanExpertBackend(uint64_t _cache_size,
         expert_weight_allocator = std::make_shared<VkWeightAllocator>(vulkan_context->device(),
                                                                       static_cast<size_t>(allocator_block_size),
                                                                       physical_limit);
-        admission_staging_allocator = std::make_unique<VkStagingAllocator>(vulkan_context->device(), allocator_block_size);
+        admission_staging_allocator = std::unique_ptr<VkStagingAllocator>(new VkStagingAllocator(vulkan_context->device(), allocator_block_size));
         if (VkKvAllocator* kv = vulkan_context->kv_allocator())
         {
             reclaim_id = kv->add_reclaimer([this](uint64_t target) {
@@ -1329,7 +1329,7 @@ bool VulkanExpertBackend::make_admission(const ExpertDemandRequest& request,
     if (size == 0 || size > cache_size)
         return false;
 
-    admission.key = request.key;
+    admission.key = request.key.to_string();
     admission.gate_up = request.gate_up;
     admission.down = request.down;
     admission.up = request.up;
@@ -1351,7 +1351,9 @@ void VulkanExpertBackend::admit(const ExpertDemandRequest& request)
 {
     {
         mutex.lock();
-        const bool skip = stopping || entries.contains(request.key) || pending_keys.contains(request.key);
+        const std::string lookup_key(request.key);
+        const bool skip = stopping || entries.find(lookup_key) != entries.end()
+                          || pending_keys.find(lookup_key) != pending_keys.end();
         mutex.unlock();
         if (skip)
             return;
@@ -1597,8 +1599,8 @@ bool VulkanExpertBackend::prepare_admission(PendingAdmission admission,
     return success;
 }
 
-size_t VulkanExpertBackend::prepare_demand_batch(std::span<const ExpertDemandRequest> requests,
-                                                 std::span<std::shared_ptr<const void>> pins)
+size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest> requests,
+                                                 Span<std::shared_ptr<const void>> pins)
 {
     for (auto& pin : pins)
         pin.reset();
@@ -1945,7 +1947,7 @@ VulkanExpertBackend::DemandSubmission::~DemandSubmission()
     work->pins.clear();
 }
 
-size_t VulkanExpertBackend::DemandSubmission::wait(std::span<std::shared_ptr<const void>> pins)
+size_t VulkanExpertBackend::DemandSubmission::wait(Span<std::shared_ptr<const void>> pins)
 {
     for (auto& pin : pins)
         pin.reset();
@@ -1972,7 +1974,7 @@ void VulkanExpertBackend::DemandSubmission::abort() noexcept
     work->mutex.unlock();
 }
 
-std::unique_ptr<ExpertDemandSubmission> VulkanExpertBackend::begin_demand_batch(std::span<const ExpertDemandRequest> requests)
+std::unique_ptr<ExpertDemandSubmission> VulkanExpertBackend::begin_demand_batch(Span<const ExpertDemandRequest> requests)
 {
     auto work = std::make_shared<DemandWork>();
     work->keys.reserve(requests.size());
@@ -2023,7 +2025,7 @@ std::unique_ptr<ExpertDemandSubmission> VulkanExpertBackend::begin_demand_batch(
     demand_available.notify_one();
     // Construct the draining handle only after enqueue succeeds. If handle
     // allocation fails, the queued work still owns and settles its resources.
-    return std::make_unique<DemandSubmission>(std::move(work));
+    return std::unique_ptr<DemandSubmission>(new DemandSubmission(std::move(work)));
 }
 
 void VulkanExpertBackend::demand_loop()
@@ -2089,11 +2091,11 @@ void VulkanExpertBackend::set_residency_coordinator(std::shared_ptr<ExpertReside
 {
     mutex.lock();
     residency_coordinator = std::move(coordinator);
-    for (auto& [key, entry] : entries)
+    for (auto& kv : entries)
     {
-        entry->residency_token.reset();
+        kv.second->residency_token.reset();
         if (residency_coordinator)
-            entry->residency_token = residency_coordinator->register_device(key);
+            kv.second->residency_token = residency_coordinator->register_device(kv.first);
     }
     mutex.unlock();
 }
@@ -2352,7 +2354,7 @@ std::shared_ptr<VulkanExpertBackend::WorkItem> VulkanExpertBackend::acquire_work
     return work;
 }
 
-std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(std::span<const ExpertRequest> requests)
+std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(Span<const ExpertRequest> requests)
 {
     auto work = acquire_work_item();
     std::unique_ptr<ExpertSubmission> submission;
@@ -2402,10 +2404,11 @@ std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(std::span<co
                     work->planned[request_index] = ExpertStatus::Failed;
                     continue;
                 }
-                auto existing = entries.find(request.key);
+                const std::string lookup_key(request.key);
+                auto existing = entries.find(lookup_key);
                 if (existing == entries.end())
                 {
-                    std::optional<VulkanExpertVictimCache::DeviceOperationLease> device_lease;
+                    Optional<VulkanExpertVictimCache::DeviceOperationLease> device_lease;
                     const std::shared_ptr<VulkanExpertVictimCache> victim_cache = device_weight_source;
                     if (victim_cache)
                     {
@@ -2413,7 +2416,7 @@ std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(std::span<co
                         lock.unlock();
                         device_lease = victim_cache->find_device_operation(request.key);
                         lock.lock();
-                        existing = entries.find(request.key);
+                        existing = entries.find(lookup_key);
                     }
                     if (existing != entries.end())
                     {
@@ -2430,7 +2433,7 @@ std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(std::span<co
                     else
                     {
                         std::shared_ptr<Entry> entry = std::make_shared<Entry>();
-                        entry->key.assign(request.key);
+                        entry->key.assign(request.key.data(), request.key.size());
                         entry->operation = std::move(device_lease->operation);
                         entry->device_source_pin = std::move(device_lease->pin);
                         entry->size = request.weight_size;
@@ -2462,7 +2465,7 @@ std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(std::span<co
             // Prepare the public handle before borrowed inputs become visible
             // to the worker. A failed queue allocation completes the private item
             // before its handle unwinds, so destruction never waits on unqueued work.
-            submission = std::make_unique<Submission>(work);
+            submission = std::unique_ptr<Submission>(new Submission(work));
             if (work->selected.empty())
             {
                 work->final = work->planned;
@@ -2600,7 +2603,7 @@ VulkanExpertBackend::Submission::~Submission()
         work->clear_references();
 }
 
-std::span<const ExpertStatus> VulkanExpertBackend::Submission::reservations() const noexcept
+Span<const ExpertStatus> VulkanExpertBackend::Submission::reservations() const noexcept
 {
     return work->planned;
 }
@@ -2724,8 +2727,8 @@ void VulkanExpertBackend::Submission::abort() noexcept
     aborted = true;
 }
 
-bool VulkanExpertBackend::route_aggregation_enabled(std::span<const ExpertRequest> requests,
-                                                    std::span<const Selection> selected,
+bool VulkanExpertBackend::route_aggregation_enabled(Span<const ExpertRequest> requests,
+                                                    Span<const Selection> selected,
                                                     uint32_t output_columns,
                                                     ActivationBuffer*& output,
                                                     uint32_t& token_count,
@@ -2782,8 +2785,8 @@ bool VulkanExpertBackend::route_aggregation_enabled(std::span<const ExpertReques
     return token_count != 1 && route_count > token_count;
 }
 
-bool VulkanExpertBackend::build_ra_meta(std::span<const ExpertRequest> requests,
-                                        std::span<const Selection> selected,
+bool VulkanExpertBackend::build_ra_meta(Span<const ExpertRequest> requests,
+                                        Span<const Selection> selected,
                                         std::vector<uint32_t>& offsets,
                                         std::vector<uint32_t>& rows,
                                         std::vector<float>& weights)
@@ -3063,7 +3066,7 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
         const bool homogeneous = std::all_of(work->selected.begin(), work->selected.end(), [&](const Selection& selection) {
             return operation_kind(selection.entry) == kind;
         });
-        const auto forward = [&](int selected_kind, std::span<const Selection> selected) {
+        const auto forward = [&](int selected_kind, Span<const Selection> selected) {
             if (selected_kind == 1)
                 return forward_batch(work->requests, selected);
             if (selected_kind == 2)
@@ -3174,7 +3177,7 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
     if (executed && device_weight_source)
     {
         static constexpr size_t touch_batch_size = 256;
-        std::array<std::string_view, touch_batch_size> keys;
+        std::array<StringView, touch_batch_size> keys;
         size_t key_count = 0;
         for (const Selection& selection : work->selected)
         {
@@ -3183,12 +3186,12 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
             keys[key_count++] = selection.entry->key;
             if (key_count == keys.size())
             {
-                device_weight_source->touch_device_operations(std::span<const std::string_view>(keys.data(), key_count));
+                device_weight_source->touch_device_operations(Span<const StringView>(keys.data(), key_count));
                 key_count = 0;
             }
         }
         if (key_count != 0)
-            device_weight_source->touch_device_operations(std::span<const std::string_view>(keys.data(), key_count));
+            device_weight_source->touch_device_operations(Span<const StringView>(keys.data(), key_count));
     }
 
     {
@@ -3336,8 +3339,8 @@ void VulkanExpertBackend::worker_loop()
 }
 
 bool VulkanExpertBackend::forward_bfloat16_batch(WorkItem& work,
-                                                 std::span<const ExpertRequest> requests,
-                                                 std::span<const Selection> selected)
+                                                 Span<const ExpertRequest> requests,
+                                                 Span<const Selection> selected)
 {
     if (selected.empty())
         return true;
@@ -3382,8 +3385,8 @@ bool VulkanExpertBackend::forward_bfloat16_batch(WorkItem& work,
 }
 
 bool VulkanExpertBackend::forward_float8_batch(WorkItem& work,
-                                               std::span<const ExpertRequest> requests,
-                                               std::span<const Selection> selected)
+                                               Span<const ExpertRequest> requests,
+                                               Span<const Selection> selected)
 {
     (void)work;
     if (selected.empty())
@@ -3429,8 +3432,8 @@ bool VulkanExpertBackend::forward_float8_batch(WorkItem& work,
 }
 
 bool VulkanExpertBackend::forward_qnk_batch(WorkItem& work,
-                                            std::span<const ExpertRequest> requests,
-                                            std::span<const Selection> selected)
+                                            Span<const ExpertRequest> requests,
+                                            Span<const Selection> selected)
 {
     if (selected.empty())
         return true;

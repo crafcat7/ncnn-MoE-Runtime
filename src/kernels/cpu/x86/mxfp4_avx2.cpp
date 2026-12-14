@@ -3,10 +3,10 @@
 #include "kernels/cpu/x86/x86_internal.h"
 
 #include "kernels/cpu/scalar/scalar_internal.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <immintrin.h>
@@ -136,9 +136,9 @@ void avx2_mxfp4_q8_quantize(const float* source,
         }
         for (; index < count; ++index)
         {
-            const float normalized = std::clamp(source[begin + index] / scale,
-                                                -127.0f,
-                                                127.0f);
+            const float normalized = clamp_f32(source[begin + index] / scale,
+                                               -127.0f,
+                                               127.0f);
             values[begin + index] = static_cast<int8_t>(std::lrintf(normalized));
         }
     }

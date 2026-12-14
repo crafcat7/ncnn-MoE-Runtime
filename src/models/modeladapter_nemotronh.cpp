@@ -5,15 +5,13 @@
 #include "models/safetensors.h"
 #include "models/tensornames.h"
 #include "multimodal/mm.h"
+#include "ncnn/moe/compat.h"
 
 #include <cmath>
 #include <cstdlib>
-#include <filesystem>
 #include <fstream>
 #include <limits>
-#include <optional>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -160,10 +158,10 @@ static Result<NemotronHConfig> parse_config(const std::string& json)
         {
             // Pass a view so the result cannot outlive an owning overload's
             // temporary string.
-            const std::optional<std::string_view> limit = find_manifest_member(std::string_view(json), "time_step_limit");
+            const Optional<StringView> limit = find_manifest_member(StringView(json), "time_step_limit");
             if (limit && !limit->empty() && limit->front() == '[')
             {
-                const std::string_view text = *limit;
+                const StringView text = *limit;
                 float values[2] = {cfg.dt_min, cfg.dt_max};
                 size_t position = 1;
                 bool parsed = true;
@@ -176,8 +174,8 @@ static Result<NemotronHConfig> parse_config(const std::string& json)
                         parsed = false;
                         break;
                     }
-                    std::string_view item = text.substr(begin, position - begin);
-                    if (const std::optional<std::string_view> wrapped = find_manifest_member(item, "__float__"))
+                    StringView item = text.substr(begin, position - begin);
+                    if (const Optional<StringView> wrapped = find_manifest_member(item, "__float__"))
                         item = *wrapped;
                     if (item.size() >= 2 && item.front() == '"' && item.back() == '"')
                         item = item.substr(1, item.size() - 2);
@@ -263,20 +261,20 @@ static Result<NemotronHConfig> parse_config(const std::string& json)
     return cfg;
 }
 
-static Result<std::optional<SafetensorsArchive>> open_mxfp4_sidecar(const ModelPackage& package)
+static Result<Optional<SafetensorsArchive>> open_mxfp4_sidecar(const ModelPackage& package)
 {
     if (package.root.empty())
-        return std::optional<SafetensorsArchive>{};
-    const std::filesystem::path path = package.root / mxfp4_sidecar_filename;
+        return Optional<SafetensorsArchive>{};
+    const FilePath path = package.root / mxfp4_sidecar_filename;
     auto exists = optional_artifact_exists(path, "nemotron_h MXFP4 sidecar");
     if (!exists)
         return exists.error();
     if (!exists.value())
-        return std::optional<SafetensorsArchive>{};
+        return Optional<SafetensorsArchive>{};
     auto archive = SafetensorsArchive::open_file(path);
     if (!archive)
         return archive.error();
-    return std::optional<SafetensorsArchive>(std::move(archive).value());
+    return Optional<SafetensorsArchive>(std::move(archive).value());
 }
 
 static Result<DType> resolved_tensor_dtype(const SafetensorsArchive& archive,
@@ -461,16 +459,15 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
 
     if (!package.root.empty())
     {
-        std::error_code ec;
-        const std::filesystem::path ext_path = package.root / "unitron_extension_manifest.json";
-        if (std::filesystem::is_regular_file(ext_path, ec) && !ec)
+        const FilePath ext_path = package.root / "unitron_extension_manifest.json";
+        if (fs_is_regular_file(ext_path))
         {
-            std::ifstream ext_stream(ext_path, std::ios::binary);
+            std::ifstream ext_stream = fs_open_ifstream(ext_path, std::ios::binary);
             if (ext_stream)
             {
                 const std::string ext_text((std::istreambuf_iterator<char>(ext_stream)), std::istreambuf_iterator<char>());
                 const auto ranges = find_manifest_member(ext_text, "unitron_token_ranges");
-                const std::string_view range_root = ranges ? *ranges : std::string_view(ext_text);
+                const StringView range_root = ranges ? *ranges : StringView(ext_text);
                 if (const auto vis = find_manifest_member(range_root, "vision"))
                 {
                     const auto start_id = json_integer(*vis, "start_id");
@@ -489,10 +486,10 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
                 }
             }
         }
-        const std::filesystem::path tok_cfg_path = package.root / "Nemotron-Labs-Image-Tokenizer" / "config.json";
-        if (std::filesystem::is_regular_file(tok_cfg_path, ec) && !ec)
+        const FilePath tok_cfg_path = package.root / "Nemotron-Labs-Image-Tokenizer" / "config.json";
+        if (fs_is_regular_file(tok_cfg_path))
         {
-            std::ifstream cfg_stream(tok_cfg_path, std::ios::binary);
+            std::ifstream cfg_stream = fs_open_ifstream(tok_cfg_path, std::ios::binary);
             if (cfg_stream)
             {
                 const std::string tok_cfg((std::istreambuf_iterator<char>(cfg_stream)), std::istreambuf_iterator<char>());
@@ -517,13 +514,13 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
                 v.zero_mean = json_boolean(tok_cfg, "zero_mean").value_or(true);
                 v.cmin = -1.0f;
                 v.cmax = 1.0f;
-                if (const auto clamp_member = find_manifest_member(tok_cfg, "clamp_range");
-                    clamp_member && clamp_member->size() >= 3 && clamp_member->front() == '[')
+                const auto clamp_member = find_manifest_member(tok_cfg, "clamp_range");
+                if (clamp_member && clamp_member->size() >= 3 && clamp_member->front() == '[')
                 {
                     // Simple two-element float array parse.
-                    const std::string_view arr = *clamp_member;
+                    const StringView arr = *clamp_member;
                     const size_t comma = arr.find(',');
-                    if (comma != std::string_view::npos)
+                    if (comma != StringView::npos)
                     {
                         const std::string lo_str(arr.substr(1, comma - 1));
                         const std::string hi_str(arr.substr(comma + 1, arr.size() - comma - 2));
@@ -573,7 +570,7 @@ Result<WeightMapping> NemotronHModelAdapter::map_weights(const ModelPackage& pac
     auto sidecar_res = open_mxfp4_sidecar(package);
     if (!sidecar_res)
         return sidecar_res.error();
-    const std::optional<SafetensorsArchive>& sidecar = sidecar_res.value();
+    const Optional<SafetensorsArchive>& sidecar = sidecar_res.value();
 
     const uint32_t float_flags = cfg.activation_dtype == DType::BFloat16
                                      ? SafetensorLoadConvertFloat32ToBFloat16
@@ -663,8 +660,10 @@ Result<WeightMapping> NemotronHModelAdapter::map_weights(const ModelPackage& pac
                 {"attention.value", "mixer.v_proj"},
                 {"attention.output", "mixer.o_proj"},
             };
-            for (const auto& [target_base, source_base] : attn_projs)
+            for (const auto& proj : attn_projs)
             {
+                const char* target_base = proj.first;
+                const char* source_base = proj.second;
                 status = add_tensor(weights, archive,
                                     dst + target_base + ".weight",
                                     src + source_base + ".weight",

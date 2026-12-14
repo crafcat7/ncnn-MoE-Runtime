@@ -3,6 +3,7 @@
 #include "activation.h"
 #include "fastmath.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
 #include "ops_internal.h"
 
 #include <algorithm>
@@ -53,7 +54,7 @@ float expert_activation(float value,
         return gelu_tanh(value);
     case ExpertActivation::ClampedSilu:
     {
-        const float clamped = limit > 0.0f ? std::clamp(value, -limit, limit) : value;
+        const float clamped = limit > 0.0f ? clamp_f32(value, -limit, limit) : value;
         return scaled_silu(clamped, 1.0f, optimization_flags);
     }
     case ExpertActivation::DeepSeekSwiGlu:

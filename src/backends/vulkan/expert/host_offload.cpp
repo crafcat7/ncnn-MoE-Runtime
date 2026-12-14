@@ -11,7 +11,9 @@
 #include "kernels/qnk.h"
 #include "kernels/vulkan/host_offload.comp.hex.h"
 #include "kernels/vulkan/host_offload_accum.comp.hex.h"
+#include "ncnn/moe/platform.h"
 #include "storage/expertcache.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <command.h>
@@ -25,11 +27,9 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -81,7 +81,7 @@ static DType effective_storage_dtype(const TensorData& tensor) noexcept
     return tensor.dtype;
 }
 
-static std::span<const uint8_t> raw_tensor_bytes(const TensorData& tensor, DType& out_dtype) noexcept
+static Span<const uint8_t> raw_tensor_bytes(const TensorData& tensor, DType& out_dtype) noexcept
 {
     out_dtype = effective_storage_dtype(tensor);
     if (is_qnk_dtype(tensor.dtype))
@@ -94,8 +94,8 @@ static std::span<const uint8_t> raw_tensor_bytes(const TensorData& tensor, DType
             return {reinterpret_cast<const uint8_t*>(vals.data()), vals.size_bytes()};
         }
         return tensor.mapped_data
-                   ? std::span<const uint8_t>(tensor.mapped_data.get(), static_cast<size_t>(tensor.mapped_size))
-                   : std::span<const uint8_t>{};
+                   ? Span<const uint8_t>(tensor.mapped_data.get(), static_cast<size_t>(tensor.mapped_size))
+                   : Span<const uint8_t>{};
     }
     if (tensor.dtype == DType::Float32)
     {
@@ -262,13 +262,13 @@ struct HostOffloadPool
         half_slab_bytes = slab_total_bytes / slot_count;
         const size_t block_size = static_cast<size_t>(std::max<uint64_t>(half_slab_bytes, kMinSlabBytes / 2u));
         const uint64_t phys_limit = slab_total_bytes + kIntermediatesReserveBytes;
-        device_alloc = std::make_unique<VkWeightAllocator>(dev, block_size, phys_limit);
+        device_alloc = std::unique_ptr<VkWeightAllocator>(new VkWeightAllocator(dev, block_size, phys_limit));
         device_alloc->set_graph_mode(true);
-        staging_alloc = std::make_unique<ncnn::VkWeightStagingAllocator>(dev);
+        staging_alloc = std::unique_ptr<ncnn::VkWeightStagingAllocator>(new ncnn::VkWeightStagingAllocator(dev));
         dummy_buf.create(4, sizeof(uint32_t), device_alloc.get());
         slots.resize(slot_count);
         for (auto& slot : slots)
-            slot.cmd = std::make_unique<ncnn::VkCompute>(dev);
+            slot.cmd = std::unique_ptr<ncnn::VkCompute>(new ncnn::VkCompute(dev));
     }
 
     ~HostOffloadPool()
@@ -672,17 +672,7 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
             return false;
         };
 
-        // Only IQ2/IQ3/IQ1 formats (weight type 18..24) read the shared
-        // codebook. The first fetch uploads it, which deadlocks against the
-        // compute queue this layer already leases; other formats use the dummy
-        // buffer.
-        bool uses_iq_grids = false;
-        for (const ActiveJob& job : jobs)
-            uses_iq_grids = uses_iq_grids
-                            || (job.key.type_a >= 18u && job.key.type_a <= 24u)
-                            || (job.key.type_b >= 18u && job.key.type_b <= 24u)
-                            || (job.key.type_down >= 18u && job.key.type_down <= 24u);
-        const ncnn::VkMat& iq_grid_ref = uses_iq_grids ? ctx->iq_grids() : pool->dummy_buf;
+        const ncnn::VkMat& iq_grid_ref = ctx->iq_grids();
         const ncnn::VkMat iq_grid = iq_grid_ref.empty() ? pool->dummy_buf : iq_grid_ref;
 
         // Issue initial upload (if needed) + clear accum_out on slot 0.
@@ -908,7 +898,7 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
                         const ExpertRoute& rt = routes[r0 + ri];
                         if (rt.token_index >= token_rows)
                             return fail_and_drain();
-                        wave_routes.push_back({rt.token_index, std::bit_cast<uint32_t>(rt.weight)});
+                        wave_routes.push_back({rt.token_index, bit_cast_f32_to_u32(rt.weight)});
                         if (token_to_span[rt.token_index] < 0)
                         {
                             token_to_span[rt.token_index] = static_cast<int32_t>(touched_tokens.size());

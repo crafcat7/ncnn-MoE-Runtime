@@ -11,6 +11,7 @@
 #include "kernels/vulkan/gated_delta_rule.comp.hex.h"
 #include "kernels/vulkan/gated_delta_rule_fast.comp.hex.h"
 #include "kernels/vulkan/gated_delta_rule_reg.comp.hex.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <command.h>
@@ -240,7 +241,7 @@ public:
         return true;
     }
 
-    static void reset_recording_states(std::span<Implementation* const> states) noexcept
+    static void reset_recording_states(Span<Implementation* const> states) noexcept
     {
         for (Implementation* state : states)
         {
@@ -250,7 +251,7 @@ public:
         }
     }
 
-    static void mark_recording_submitted(std::span<Implementation* const> states) noexcept
+    static void mark_recording_submitted(Span<Implementation* const> states) noexcept
     {
         for (Implementation* state : states)
         {
@@ -267,7 +268,7 @@ public:
         }
     }
 
-    static void mark_recording_submit_failed(std::span<Implementation* const> states) noexcept
+    static void mark_recording_submit_failed(Span<Implementation* const> states) noexcept
     {
         for (Implementation* state : states)
         {
@@ -281,7 +282,7 @@ public:
         }
     }
 
-    static void commit_recording_rows(std::span<Implementation* const> states) noexcept
+    static void commit_recording_rows(Span<Implementation* const> states) noexcept
     {
         for (Implementation* state : states)
         {
@@ -1071,7 +1072,7 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
     implementation.output_projection = output_projection;
     if (has_projections)
     {
-        implementation.projections = std::make_unique<GatedDeltaProjectionSet_vulkan>(*projections);
+        implementation.projections = std::unique_ptr<GatedDeltaProjectionSet_vulkan>(new GatedDeltaProjectionSet_vulkan(*projections));
         for (const DenseProjection& projection : implementation.projections->inputs)
         {
             if (projection.context() != fused_context)
@@ -1618,7 +1619,7 @@ bool GatedDeltaNet_vulkan::has_input_rms_norm() const noexcept
 }
 
 GatedDeltaBatchResult_vulkan
-GatedDeltaNet_vulkan::forward_batch(std::span<const GatedDeltaBatchEntry_vulkan> entries) const
+GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entries) const
 {
     const Implementation& implementation = *d;
     if (entries.empty())

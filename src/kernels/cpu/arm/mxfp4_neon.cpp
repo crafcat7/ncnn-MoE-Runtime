@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <array>
-#include <bit>
 #include <cstring>
 
 #define NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(function_name, row_pair_function)                                                                     \

@@ -51,13 +51,13 @@ public:
     ~BatchScheduler();
 
     // Enqueues a prefill batch and returns a future for per-request results.
-    [[nodiscard]] std::future<std::vector<Result<PrefillResult>>> submit_prefill(std::vector<PrefillBatchRequest> requests);
+    NCNN_MOE_NODISCARD std::future<std::vector<Result<PrefillResult>>> submit_prefill(std::vector<PrefillBatchRequest> requests);
 
     // Enqueues a decode batch and returns a future for per-request results.
-    [[nodiscard]] std::future<std::vector<Result<DecodeResult>>> submit_decode(std::vector<DecodeBatchRequest> requests);
+    NCNN_MOE_NODISCARD std::future<std::vector<Result<DecodeResult>>> submit_decode(std::vector<DecodeBatchRequest> requests);
 
     // Returns cumulative batch execution statistics.
-    [[nodiscard]] SchedulerStatistics statistics() const noexcept;
+    NCNN_MOE_NODISCARD SchedulerStatistics statistics() const noexcept;
 
 private:
     explicit BatchScheduler(const SchedulerOptions& opt);

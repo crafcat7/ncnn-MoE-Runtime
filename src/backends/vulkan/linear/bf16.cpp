@@ -16,6 +16,7 @@
 #include "kernels/vulkan/bfloat16_tile_32x64.comp.hex.h"
 #include "kernels/vulkan/bfloat16_tile_64x64.comp.hex.h"
 #include "kernels/vulkan/fp32_to_bf16.comp.hex.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <command.h>
@@ -34,7 +35,6 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -250,7 +250,7 @@ static bool supports_gemm_cm2_shape(const ncnn::GpuInfo& info, uint32_t wg,
     return false;
 }
 
-static bool prepare_bfloat16_upload(std::span<const uint16_t> source,
+static bool prepare_bfloat16_upload(Span<const uint16_t> source,
                                     ncnn::Mat& destination)
 {
     if (source.empty()
@@ -284,8 +284,8 @@ static bool prepare_bfloat16_upload(std::span<const uint16_t> source,
 static bool prepare_int8_bfloat16_rows(const TensorData& matrix, uint32_t row_offset,
                                        uint32_t input_columns, uint32_t* words)
 {
-    const std::span<const int8_t> values = matrix.int8_values();
-    const std::span<const float> scales = matrix.quantization_scales;
+    const Span<const int8_t> values = matrix.int8_values();
+    const Span<const float> scales = matrix.quantization_scales;
     const uint32_t rows = matrix.shape[0];
     if (values.size() != matrix.element_count() || scales.size() != rows)
         return false;
@@ -729,8 +729,8 @@ bool create_coop_gemm(const std::shared_ptr<VulkanContext>& context,
                       const ncnn::Option& base,
                       uint32_t input_columns,
                       uint32_t output_columns,
-                      std::span<const uint16_t> weights,
-                      std::span<const float> bias,
+                      Span<const uint16_t> weights,
+                      Span<const float> bias,
                       std::shared_ptr<ncnn::Layer>& destination,
                       ncnn::Option& destination_option)
 {
@@ -939,7 +939,7 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
                                           uint32_t output_columns,
                                           ncnn::Mat& packed,
                                           const TensorData* bias,
-                                          std::span<const uint16_t> cooperative_weights,
+                                          Span<const uint16_t> cooperative_weights,
                                           uint32_t vulkan_device_index,
                                           ncnn::VkAllocator* weight_allocator,
                                           const VulkanRuntimePtr& vulkan_runtime,
@@ -1001,14 +1001,14 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
     }
     else if (bias->dtype == DType::Float32)
     {
-        const std::span<const float> values = bias->float32_values();
+        const Span<const float> values = bias->float32_values();
         if (values.size() != output_columns)
             return {};
         std::copy(values.begin(), values.end(), bias_values);
     }
     else
     {
-        const std::span<const uint16_t> values = bias->bfloat16_values();
+        const Span<const uint16_t> values = bias->bfloat16_values();
         if (values.size() != output_columns)
             return {};
         for (uint32_t index = 0; index < output_columns; ++index)
@@ -1122,7 +1122,7 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
         command_mutex.lock();
         (void)create_coop_gemm(implementation.vulkan_context, implementation.option,
                                input_columns, output_columns, cooperative_weights,
-                               std::span<const float>(bias_values, static_cast<size_t>(output_columns)),
+                               Span<const float>(bias_values, static_cast<size_t>(output_columns)),
                                implementation.coop_gemm, implementation.coop_opt);
         command_mutex.unlock();
     }
@@ -1201,14 +1201,14 @@ Bfloat16Linear_vulkan::create_fused_int8(const std::vector<const TensorData*>& m
         }
         if (bias.dtype == DType::Float32)
         {
-            const std::span<const float> values = bias.float32_values();
+            const Span<const float> values = bias.float32_values();
             if (values.size() != bias.shape[0])
                 return {};
             fused_bias.float32_data.insert(fused_bias.float32_data.end(), values.begin(), values.end());
         }
         else
         {
-            const std::span<const uint16_t> values = bias.bfloat16_values();
+            const Span<const uint16_t> values = bias.bfloat16_values();
             if (values.size() != bias.shape[0])
                 return {};
             for (uint16_t value : values)
@@ -1246,7 +1246,7 @@ Bfloat16Linear_vulkan::create_with_allocator(const TensorData& matrix,
 
     const uint32_t input_columns = matrix.shape[1];
     const uint32_t output_columns = matrix.shape[0];
-    const std::span<const uint16_t> weights = matrix.bfloat16_values();
+    const Span<const uint16_t> weights = matrix.bfloat16_values();
     if (weights.size() != matrix.element_count()
         || (bias && (bias->shape.size() != 1 || bias->shape[0] != output_columns || (bias->dtype != DType::Float32 && bias->dtype != DType::BFloat16))))
     {
@@ -1321,7 +1321,7 @@ Bfloat16Linear_vulkan::create_fused(const std::vector<const TensorData*>& matric
 
     for (size_t index = 0; index < matrices.size(); ++index)
     {
-        const std::span<const uint16_t> matrix_values = matrices[index]->bfloat16_values();
+        const Span<const uint16_t> matrix_values = matrices[index]->bfloat16_values();
         if (matrix_values.size() != matrices[index]->element_count())
             return {};
         fused_matrix.bfloat16_data.insert(fused_matrix.bfloat16_data.end(),
@@ -1333,7 +1333,7 @@ Bfloat16Linear_vulkan::create_fused(const std::vector<const TensorData*>& matric
         const TensorData& bias = *biases[index];
         if (bias.dtype == DType::Float32)
         {
-            const std::span<const float> bias_values = bias.float32_values();
+            const Span<const float> bias_values = bias.float32_values();
             fused_bias.float32_data.insert(fused_bias.float32_data.end(),
                                            bias_values.begin(),
                                            bias_values.end());
@@ -1381,7 +1381,7 @@ bool Bfloat16Linear_vulkan::prepare_rms_norm(const TensorData& weight,
     float* destination = static_cast<float*>(values.data);
     if (weight.dtype == DType::Float32)
     {
-        const std::span<const float> source = weight.float32_values();
+        const Span<const float> source = weight.float32_values();
         if (source.size() != implementation.input_columns)
             return false;
         for (uint32_t index = 0; index < implementation.input_columns; ++index)
@@ -1389,7 +1389,7 @@ bool Bfloat16Linear_vulkan::prepare_rms_norm(const TensorData& weight,
     }
     else
     {
-        const std::span<const uint16_t> source = weight.bfloat16_values();
+        const Span<const uint16_t> source = weight.bfloat16_values();
         if (source.size() != implementation.input_columns)
             return false;
         for (uint32_t index = 0; index < implementation.input_columns; ++index)
@@ -2576,9 +2576,9 @@ bool Bfloat16Expert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output
     return true;
 }
 
-bool Bfloat16Expert_vulkan::forward_batch(std::span<const Bfloat16Expert_vulkan*> experts,
-                                          std::span<const ActivationBuffer*> inputs,
-                                          std::span<ActivationBuffer*> outputs)
+bool Bfloat16Expert_vulkan::forward_batch(Span<const Bfloat16Expert_vulkan*> experts,
+                                          Span<const ActivationBuffer*> inputs,
+                                          Span<ActivationBuffer*> outputs)
 {
     const Implementation& first_expert = *experts.front()->d;
     const Bfloat16Linear_vulkan::Implementation& first_gate = *first_expert.gate_up->d;
@@ -2610,7 +2610,7 @@ bool Bfloat16Expert_vulkan::forward_batch(std::span<const Bfloat16Expert_vulkan*
     ncnn::Mat mapped_input = transfer_slot.upload.mapped();
     if (mapped_input.empty())
         return false;
-    auto* mapped_input_data = static_cast<std::byte*>(mapped_input.data);
+    auto* mapped_input_data = static_cast<uint8_t*>(mapped_input.data);
     size_t row_offset = 0;
     for (const ActivationBuffer* input : inputs)
     {
@@ -2680,10 +2680,11 @@ bool Bfloat16Expert_vulkan::forward_batch(std::span<const Bfloat16Expert_vulkan*
                     return false;
             }
 
-            ncnn::VkMat& fused_gpu = intermediates.emplace_back(static_cast<int>(gate.output_columns),
-                                                                static_cast<int>(rows),
-                                                                act_element_size(first_gate.option),
-                                                                first_expert.vulkan_context->blob_allocator());
+            intermediates.emplace_back(static_cast<int>(gate.output_columns),
+                                       static_cast<int>(rows),
+                                       act_element_size(first_gate.option),
+                                       first_expert.vulkan_context->blob_allocator());
+            ncnn::VkMat& fused_gpu = intermediates.back();
             if (fused_gpu.empty())
                 return false;
 

@@ -8,6 +8,7 @@
 #include "kernels/cpu/cpu_ops.h"
 #include "ops.h"
 #include "vector.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -311,7 +312,7 @@ static void qnk_gemm(const uint8_t* raw,
     const uint8_t* raw2 = nullptr;
     float* output2_data = nullptr;
     size_t output_stride2 = 0;
-    if constexpr (paired)
+    if (paired)
     {
         assert(matrix2->dtype == dtype);
         rows2 = matrix2->shape[0];
@@ -388,7 +389,7 @@ static void qnk_gemm(const uint8_t* raw,
                                                                        static_cast<size_t>(cpu_linear_team_size(q8_operation_count, dtype))));
             if (q8_team_size > 1)
             {
-                if constexpr (paired)
+                if (paired)
                 {
 #pragma omp parallel num_threads(q8_team_size)
                     {
@@ -411,7 +412,7 @@ static void qnk_gemm(const uint8_t* raw,
 #endif
             for (size_t row = 0; row < rows; ++row)
                 row_q8(raw, packed, output, row);
-            if constexpr (paired)
+            if (paired)
                 for (size_t row = 0; row < rows2; ++row)
                     row_q8(raw2, packed2, output2_data, row);
             return;
@@ -425,7 +426,7 @@ static void qnk_gemm(const uint8_t* raw,
         {
             if (static_cast<size_t>(index) < rows)
                 dot(raw, packed, output, output_stride, static_cast<size_t>(index));
-            else if constexpr (paired)
+            else if (paired)
                 dot(raw2, packed2, output2_data, output_stride2, static_cast<size_t>(index) - rows);
         }
         return;
@@ -449,7 +450,7 @@ static void qnk_gemm(const uint8_t* raw,
         const QnKPack* tile_packed = packed;
         float* tile_output = output;
         size_t tile_stride = output_stride;
-        if constexpr (paired)
+        if (paired)
         {
             if (static_cast<size_t>(tile) >= first_tiles)
             {
@@ -699,7 +700,7 @@ static std::shared_ptr<const QnKPack> get_qnk_packed_weights(const TensorData& m
                                                              uint32_t need) noexcept
 {
     static std::mutex build_locks[64];
-    const std::span<const uint8_t> raw = matrix.qnk_values();
+    const Span<const uint8_t> raw = matrix.qnk_values();
     if (raw.empty())
         return {};
     const auto satisfied = [&](const std::shared_ptr<const QnKPack>& pack) noexcept {
@@ -811,7 +812,7 @@ struct Q8Payload
     std::shared_ptr<const QnKPack> pack;
     const std::vector<uint8_t>* data = nullptr;
 
-    [[nodiscard]] bool valid() const noexcept
+    NCNN_MOE_NODISCARD bool valid() const noexcept
     {
         return data != nullptr && !data->empty();
     }
@@ -1012,7 +1013,7 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
                             const ActivationBuffer& input,
                             std::initializer_list<ActivationBuffer*> outputs,
                             bool use_packed_weights,
-                            std::span<std::shared_ptr<const QnKPack>* const> sidecars,
+                            Span<std::shared_ptr<const QnKPack>* const> sidecars,
                             bool use_q8_activations,
                             QnkQ8Input* q8_input)
 {
@@ -1407,7 +1408,7 @@ bool forward_linear_qnk(std::initializer_list<const TensorData*> matrices,
                         const ActivationBuffer& input,
                         std::initializer_list<ActivationBuffer*> outputs,
                         bool use_packed_weights,
-                        std::span<std::shared_ptr<const QnKPack>* const> sidecars,
+                        Span<std::shared_ptr<const QnKPack>* const> sidecars,
                         bool use_q8_activations,
                         QnkQ8Input* q8_input)
 {

@@ -3,6 +3,7 @@
 
 #include "compiledmodel.h"
 #include "resourceplan.h"
+#include "ncnn/moe/platform.h"
 
 // Retired bit 4 stays unused; resident dense host copies are reclaimed automatically.
 #define NCNN_MOE_COMPILER_BACKEND_CPU_BIT           0
@@ -15,7 +16,7 @@
 namespace ncnn {
 namespace moe {
 
-[[nodiscard]] Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor);
+NCNN_MOE_NODISCARD Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor);
 
 enum BackendFlag : uint32_t
 {
@@ -50,12 +51,12 @@ struct CompilerOption
 };
 
 // Compile into a fresh model. On failure, discard the partially populated output.
-[[nodiscard]] Result<void> compile_model(MoeModelDescriptor descriptor, WeightMapping mapping, CompiledModel& compiled, HybridMode hybrid_mode = HybridMode::CpuOnly);
+NCNN_MOE_NODISCARD Result<void> compile_model(MoeModelDescriptor descriptor, WeightMapping mapping, CompiledModel& compiled, HybridMode hybrid_mode = HybridMode::CpuOnly);
 
-[[nodiscard]] Result<void> compile_model(MoeModelDescriptor descriptor, WeightMapping mapping, CompiledModel& compiled, HybridMode hybrid_mode, const CompilerOption& opt);
+NCNN_MOE_NODISCARD Result<void> compile_model(MoeModelDescriptor descriptor, WeightMapping mapping, CompiledModel& compiled, HybridMode hybrid_mode, const CompilerOption& opt);
 
 // Compile a descriptor that the caller has already validated.
-[[nodiscard]] Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMapping mapping, CompiledModel& compiled, HybridMode hybrid_mode, const CompilerOption& opt);
+NCNN_MOE_NODISCARD Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMapping mapping, CompiledModel& compiled, HybridMode hybrid_mode, const CompilerOption& opt);
 
 } // namespace moe
 } // namespace ncnn

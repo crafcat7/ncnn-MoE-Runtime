@@ -1,8 +1,8 @@
 #ifndef NCNN_MOE_EXPERTRESIDENCY_H
 #define NCNN_MOE_EXPERTRESIDENCY_H
 
+#include "ncnn/moe/compat.h"
 #include <memory>
-#include <string_view>
 
 namespace ncnn {
 namespace moe {
@@ -24,14 +24,14 @@ public:
     // is removed when the last owner of its token releases it; tokens retain
     // their registry state safely beyond this coordinator's lifetime. Empty
     // tokens on allocation failure disable only the advisory eviction hint.
-    [[nodiscard]] std::shared_ptr<const void> register_host(std::string_view key) noexcept;
-    [[nodiscard]] std::shared_ptr<const void> register_device(std::string_view key) noexcept;
-    [[nodiscard]] bool host_resident(std::string_view key) const;
-    [[nodiscard]] bool device_resident(std::string_view key) const;
+    NCNN_MOE_NODISCARD std::shared_ptr<const void> register_host(StringView key) noexcept;
+    NCNN_MOE_NODISCARD std::shared_ptr<const void> register_device(StringView key) noexcept;
+    NCNN_MOE_NODISCARD bool host_resident(StringView key) const;
+    NCNN_MOE_NODISCARD bool device_resident(StringView key) const;
 
 private:
     struct State;
-    [[nodiscard]] std::shared_ptr<const void> register_copy(std::string_view key, bool device) noexcept;
+    NCNN_MOE_NODISCARD std::shared_ptr<const void> register_copy(StringView key, bool device) noexcept;
     std::shared_ptr<State> state;
 
     friend struct ResidencyRegistration;

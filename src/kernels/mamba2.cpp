@@ -5,6 +5,7 @@
 #include "graph/compiledoperator.h"
 #include "graph/graph.h"
 #include "kernels/ops.h"
+#include "ncnn/moe/platform.h"
 #include "ops_internal.h"
 #include "vector.h"
 
@@ -73,9 +74,9 @@ static void mamba_step(const float* parameters,
     for (uint32_t head = 0; head < head_count; ++head)
     {
         const uint32_t group = head / heads_per_group;
-        const float dt = std::clamp(float_softplus(dt_raw[head] + bias_values[head]),
-                                    plan.mamba_dt_min,
-                                    plan.mamba_dt_max);
+        const float dt = clamp_f32(float_softplus(dt_raw[head] + bias_values[head]),
+                                   plan.mamba_dt_min,
+                                   plan.mamba_dt_max);
         const float decay = std::exp(dt * a_values[head]);
         const float skip = d_values[head];
 

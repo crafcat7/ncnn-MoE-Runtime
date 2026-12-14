@@ -5,6 +5,8 @@
 #include "kernels/ops_internal.h"
 #include "kernels/vector.h"
 #include "models/safetensors.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -122,7 +124,7 @@ static void put_u32(uint8_t* p, uint32_t v) noexcept
     p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
 }
 
-Result<BmpImg> read_bmp(std::span<const uint8_t> data)
+Result<BmpImg> read_bmp(Span<const uint8_t> data)
 {
     if (data.size() < 54 || data[0] != 'B' || data[1] != 'M')
         return Error{ErrorCode::InvalidArgument, "input is not a valid BMP image"};
@@ -166,7 +168,7 @@ Result<BmpImg> read_bmp(std::span<const uint8_t> data)
     return img;
 }
 
-Result<std::vector<uint8_t>> write_bmp(uint32_t w, uint32_t h, std::span<const uint8_t> rgb)
+Result<std::vector<uint8_t>> write_bmp(uint32_t w, uint32_t h, Span<const uint8_t> rgb)
 {
     if (w == 0 || h == 0 || rgb.size() != static_cast<size_t>(w) * h * 3)
         return Error{ErrorCode::InvalidArgument, "invalid RGB buffer dimensions for BMP"};
@@ -239,7 +241,7 @@ static std::vector<float> resize_bicubic(const BmpImg& src, uint32_t dst_w, uint
             const int32_t sx = ix - 1 + k;
             w_tap[k] = cubic_catmull(cx - static_cast<float>(sx));
             wsum += w_tap[k];
-            x_idx[k] = std::clamp<int32_t>(sx, 0, static_cast<int32_t>(sw) - 1);
+            x_idx[k] = clamp_i32(sx, 0, static_cast<int32_t>(sw) - 1);
         }
         const float norm = wsum != 0.0f ? (1.0f / (wsum * 255.0f)) : (1.0f / 255.0f);
         for (uint32_t y = 0; y < sh; ++y)
@@ -273,7 +275,7 @@ static std::vector<float> resize_bicubic(const BmpImg& src, uint32_t dst_w, uint
             const int32_t sy = iy - 1 + k;
             w_tap[k] = cubic_catmull(cy - static_cast<float>(sy));
             wsum += w_tap[k];
-            y_idx[k] = std::clamp<int32_t>(sy, 0, static_cast<int32_t>(sh) - 1);
+            y_idx[k] = clamp_i32(sy, 0, static_cast<int32_t>(sh) - 1);
         }
         const float norm = wsum != 0.0f ? (1.0f / wsum) : 1.0f;
         float* dst = out.data() + static_cast<size_t>(y) * dst_w * 3;
@@ -287,9 +289,9 @@ static std::vector<float> resize_bicubic(const BmpImg& src, uint32_t dst_w, uint
                 c1 += w_tap[k] * p[1];
                 c2 += w_tap[k] * p[2];
             }
-            dst[x * 3 + 0] = std::clamp(c0 * norm, 0.0f, 1.0f);
-            dst[x * 3 + 1] = std::clamp(c1 * norm, 0.0f, 1.0f);
-            dst[x * 3 + 2] = std::clamp(c2 * norm, 0.0f, 1.0f);
+            dst[x * 3 + 0] = clamp_f32(c0 * norm, 0.0f, 1.0f);
+            dst[x * 3 + 1] = clamp_f32(c1 * norm, 0.0f, 1.0f);
+            dst[x * 3 + 2] = clamp_f32(c2 * norm, 0.0f, 1.0f);
         }
     }
     return out;
@@ -362,7 +364,7 @@ static Result<std::pair<uint32_t, uint32_t>> gemma4_target_dims(uint32_t h,
     return std::make_pair(th, tw);
 }
 
-MmEngine::MmEngine(MmCfg cfg, std::filesystem::path root, uint64_t opt_flags)
+MmEngine::MmEngine(MmCfg cfg, FilePath root, uint64_t opt_flags)
     : m_cfg(std::move(cfg)), m_root(std::move(root)), m_opt(opt_flags)
 {
 }
@@ -390,7 +392,7 @@ Result<void> MmEngine::load_cb(const SafetensorsArchive& archive)
 
 // Loads a table of required tensors into their destination fields.
 static Result<void> load_tensors(const SafetensorsArchive& archive,
-                                 std::span<const std::pair<std::string, TensorData*>> items)
+                                 Span<const std::pair<std::string, TensorData*>> items)
 {
     for (const auto& item : items)
     {
@@ -668,7 +670,7 @@ Result<void> MmEngine::load_vis_enc()
 
     if (v.arch == VisArch::L24sq)
     {
-        const std::filesystem::path tok = m_root / "Nemotron-Labs-Image-Tokenizer" / "model.safetensors";
+        const FilePath tok = m_root / "Nemotron-Labs-Image-Tokenizer" / "model.safetensors";
         auto opened = SafetensorsArchive::open_file(tok);
         if (!opened)
             return opened.error();
@@ -722,7 +724,7 @@ Result<void> MmEngine::load_vis_dec()
     if (v.arch != VisArch::L24sq || !v.enabled())
         return Error{ErrorCode::UnsupportedModel, "model does not support native image decoding"};
 
-    const std::filesystem::path tok = m_root / "Nemotron-Labs-Image-Tokenizer" / "model.safetensors";
+    const FilePath tok = m_root / "Nemotron-Labs-Image-Tokenizer" / "model.safetensors";
     auto opened = SafetensorsArchive::open_file(tok);
     if (!opened)
         return opened.error();
@@ -765,8 +767,8 @@ Result<void> MmEngine::load_vis_dec()
     return {};
 }
 
-Result<VisOut> MmEngine::enc_patches(std::span<const float> patches,
-                                     std::span<const int32_t> pos,
+Result<VisOut> MmEngine::enc_patches(Span<const float> patches,
+                                     Span<const int32_t> pos,
                                      uint32_t t,
                                      uint32_t h,
                                      uint32_t w)
@@ -786,8 +788,8 @@ Result<VisOut> MmEngine::enc_patches(std::span<const float> patches,
     return result;
 }
 
-Result<VisOut> MmEngine::enc_patches_locked(std::span<const float> patches,
-                                            std::span<const int32_t> pos,
+Result<VisOut> MmEngine::enc_patches_locked(Span<const float> patches,
+                                            Span<const int32_t> pos,
                                             uint32_t t,
                                             uint32_t h,
                                             uint32_t w)
@@ -811,7 +813,7 @@ Result<VisOut> MmEngine::enc_patches_locked(std::span<const float> patches,
     }
 }
 
-Result<VisOut> MmEngine::enc_qwen(std::span<const float> patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w)
+Result<VisOut> MmEngine::enc_qwen(Span<const float> patches, uint32_t grid_t, uint32_t grid_h, uint32_t grid_w)
 {
     const VitCfg& v = m_cfg.vit;
     if (grid_t == 0 || grid_h == 0 || grid_w == 0)
@@ -950,8 +952,8 @@ Result<VisOut> MmEngine::enc_qwen(std::span<const float> patches, uint32_t grid_
     }
 }
 
-Result<VisOut> MmEngine::enc_gemma4(std::span<const float> pixels,
-                                    std::span<const int32_t> pos,
+Result<VisOut> MmEngine::enc_gemma4(Span<const float> pixels,
+                                    Span<const int32_t> pos,
                                     uint32_t grid_h,
                                     uint32_t grid_w)
 {
@@ -1063,7 +1065,7 @@ Result<VisOut> MmEngine::enc_gemma4(std::span<const float> pixels,
     }
 }
 
-Result<VisOut> MmEngine::enc_deepseek(std::span<const float> patches, uint32_t grid_h, uint32_t grid_w)
+Result<VisOut> MmEngine::enc_deepseek(Span<const float> patches, uint32_t grid_h, uint32_t grid_w)
 {
     const VitCfg& v = m_cfg.vit;
     const uint32_t r = std::max<uint32_t>(1, v.merge);
@@ -1134,7 +1136,7 @@ Result<VisOut> MmEngine::enc_deepseek(std::span<const float> patches, uint32_t g
     }
 }
 
-Result<VisOut> MmEngine::enc_l24sq(std::span<const float> chw, uint32_t grid_h, uint32_t grid_w)
+Result<VisOut> MmEngine::enc_l24sq(Span<const float> chw, uint32_t grid_h, uint32_t grid_w)
 {
     const VitCfg& v = m_cfg.vit;
     if (grid_h == 0 || grid_w == 0)
@@ -1265,20 +1267,20 @@ Result<VisOut> MmEngine::enc_l24sq(std::span<const float> chw, uint32_t grid_h, 
     }
 }
 
-Result<VisOut> MmEngine::enc_bmp(std::span<const uint8_t> bmp)
+Result<VisOut> MmEngine::enc_bmp(Span<const uint8_t> bmp)
 {
-    const std::span<const uint8_t> one[] = {bmp};
+    const Span<const uint8_t> one[] = {bmp};
     return enc_bmp_frames(one);
 }
 
-Result<VisOut> MmEngine::enc_bmp_frames(std::span<const std::span<const uint8_t>> bmps)
+Result<VisOut> MmEngine::enc_bmp_frames(Span<const Span<const uint8_t>> bmps)
 {
     if (bmps.empty())
         return Error{ErrorCode::InvalidArgument, "at least one BMP image is required"};
 
     std::vector<BmpImg> images;
     images.reserve(bmps.size());
-    for (std::span<const uint8_t> raw : bmps)
+    for (Span<const uint8_t> raw : bmps)
     {
         auto parsed = read_bmp(raw);
         if (!parsed)
@@ -1495,7 +1497,7 @@ Result<VisOut> MmEngine::enc_bmp_l24sq(const std::vector<BmpImg>& images)
     return enc_patches(chw, {}, 1, ph / p, pw / p);
 }
 
-Result<std::vector<uint8_t>> MmEngine::dec_bmp(std::span<const int32_t> codes, uint32_t height, uint32_t width)
+Result<std::vector<uint8_t>> MmEngine::dec_bmp(Span<const int32_t> codes, uint32_t height, uint32_t width)
 {
     m_mu.lock();
     Result<std::vector<uint8_t>> result = Error{ErrorCode::InternalError, "L24SQ decode failed"};
@@ -1512,7 +1514,7 @@ Result<std::vector<uint8_t>> MmEngine::dec_bmp(std::span<const int32_t> codes, u
     return result;
 }
 
-Result<std::vector<uint8_t>> MmEngine::dec_bmp_locked(std::span<const int32_t> codes, uint32_t height, uint32_t width)
+Result<std::vector<uint8_t>> MmEngine::dec_bmp_locked(Span<const int32_t> codes, uint32_t height, uint32_t width)
 {
     auto st = load_vis_dec();
     if (!st)
@@ -1574,9 +1576,9 @@ Result<std::vector<uint8_t>> MmEngine::dec_bmp_locked(std::span<const int32_t> c
                     {
                         for (uint32_t px = 0; px < p; ++px)
                         {
-                            const float clamped = std::clamp(src[(c * p + py) * p + px], v.cmin, v.cmax);
+                            const float clamped = clamp_f32(src[(c * p + py) * p + px], v.cmin, v.cmax);
                             const float scaled = std::llround((clamped - v.cmin) * inv_range);
-                            const uint8_t u8 = static_cast<uint8_t>(std::clamp(scaled, 0.0f, 255.0f));
+                            const uint8_t u8 = static_cast<uint8_t>(clamp_f32(scaled, 0.0f, 255.0f));
                             const size_t dst_idx = ((static_cast<size_t>(bh * p + py) * width) + (bw * p + px)) * 3 + c;
                             rgb[dst_idx] = u8;
                         }
@@ -1592,7 +1594,7 @@ Result<std::vector<uint8_t>> MmEngine::dec_bmp_locked(std::span<const int32_t> c
     }
 }
 
-Result<AudOut> MmEngine::enc_wav(std::span<const uint8_t> wav)
+Result<AudOut> MmEngine::enc_wav(Span<const uint8_t> wav)
 {
     uint32_t frames = 0;
     const uint32_t bins = m_cfg.aud.mel_bins;

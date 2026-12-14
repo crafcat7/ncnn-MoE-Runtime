@@ -104,7 +104,7 @@ enum OptimizationFlag : uint64_t
     OptimizationCpuInt8Activation = UINT64_C(1) << NCNN_MOE_OPT_CPU_INT8_ACTIVATION_BIT,
 };
 
-inline constexpr uint64_t OptimizationDefaultFlags = OptimizationCpuFastSilu
+static constexpr uint64_t OptimizationDefaultFlags = OptimizationCpuFastSilu
                                                      | OptimizationCpuFloat8Bf16Dot
                                                      | OptimizationCpuFloat8SimdQuantize
                                                      | OptimizationCpuFloat8FusedProjections
@@ -132,9 +132,10 @@ inline constexpr uint64_t OptimizationDefaultFlags = OptimizationCpuFastSilu
                                                      | OptimizationVulkanMxfp4RowTile
                                                      | OptimizationVulkanSharedExpertOverlap;
 
-inline constexpr uint64_t OptimizationOptionalFlags = OptimizationCpuPackedWeights;
-inline constexpr uint64_t OptimizationAllFlags = OptimizationDefaultFlags | OptimizationOptionalFlags;
-static_assert((OptimizationDefaultFlags & OptimizationOptionalFlags) == 0);
+static constexpr uint64_t OptimizationOptionalFlags = OptimizationCpuPackedWeights;
+static constexpr uint64_t OptimizationAllFlags = OptimizationDefaultFlags | OptimizationOptionalFlags;
+static_assert((OptimizationDefaultFlags & OptimizationOptionalFlags) == 0,
+              "default and optional flags must not overlap");
 
 // User-supplied model loading options. Zero-valued memory settings and Auto
 // enum values leave hardware- and model-specific decisions to Runtime.

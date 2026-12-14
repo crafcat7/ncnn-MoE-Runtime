@@ -23,6 +23,7 @@
 #include "backends/vulkan/vulkan.h"
 #include "backends/vulkan/net/model.h"
 #include "backends/vulkan/expert/backend.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <fstream>
@@ -30,7 +31,6 @@
 #include <limits>
 #include <set>
 #include <sstream>
-#include <string_view>
 #include <utility>
 
 namespace ncnn {
@@ -57,9 +57,9 @@ static bool support_cpu_packed_weights(const MoeModelDescriptor& descriptor,
     return false;
 }
 
-static Result<std::string> read_text_file(const std::filesystem::path& path)
+static Result<std::string> read_text_file(const FilePath& path)
 {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream = fs_open_ifstream(path, std::ios::binary);
     if (!stream)
         return Error{ErrorCode::IoError, "cannot open manifest: " + path.string()};
 
@@ -74,7 +74,7 @@ static Result<std::vector<uint64_t>> distribute_gpu_cache_size(uint64_t total_si
                                                                uint64_t expert_pair_size,
                                                                const std::vector<uint32_t>& device_indices,
                                                                const std::vector<GpuInfo>& gpu_infos,
-                                                               std::string_view cache_name)
+                                                               StringView cache_name)
 {
     std::vector<uint64_t> sizes(device_indices.size(), 0);
     if (total_size == 0)
@@ -289,20 +289,18 @@ Result<void> ModelLoader::resolve_gpu_devices()
     return {};
 }
 
-Result<void> ModelLoader::load_package(const std::filesystem::path& model_path)
+Result<void> ModelLoader::load_package(const FilePath& model_path)
 {
     if (model_path.empty())
         return Error{ErrorCode::InvalidArgument, "model path cannot be empty"};
 
-    std::error_code absolute_error;
-    const std::filesystem::path resolved_model_path = std::filesystem::absolute(model_path, absolute_error);
-    if (absolute_error || resolved_model_path.empty())
+    FilePath resolved_model_path;
+    if (!fs_absolute(model_path, &resolved_model_path) || resolved_model_path.empty())
         return Error{ErrorCode::IoError, "cannot resolve model path: " + model_path.string()};
 
-    std::filesystem::path root = resolved_model_path;
-    std::filesystem::path manifest_path;
-    std::error_code ec;
-    const bool model_directory = std::filesystem::is_directory(resolved_model_path, ec);
+    FilePath root = resolved_model_path;
+    FilePath manifest_path;
+    const bool model_directory = fs_is_directory(resolved_model_path);
     if (model_directory)
         manifest_path = resolved_model_path / "config.json";
     else
@@ -312,7 +310,7 @@ Result<void> ModelLoader::load_package(const std::filesystem::path& model_path)
     }
 
     const bool gguf = has_gguf_source(resolved_model_path);
-    if (model_directory && !gguf && !std::filesystem::is_regular_file(manifest_path, ec))
+    if (model_directory && !gguf && !fs_is_regular_file(manifest_path))
     {
         return Error{ErrorCode::InvalidArgument,
                      "no config.json or GGUF model files found directly in model directory: " + resolved_model_path.string()
@@ -435,7 +433,7 @@ Result<void> ModelLoader::plan_memory()
     // persistent-weight admission check. A stored input-column permutation is
     // no longer a reason to skip conversion because nothing is converted; the
     // Qn_K shader keeps applying it during the GEMM.
-    native_quantized_experts = std::any_of(native_weights->begin(), native_weights->end(), [](const auto& item) {
+    native_quantized_experts = std::any_of(native_weights->begin(), native_weights->end(), [](const WeightMapping::value_type& item) {
         return item.first.find(".experts.") != std::string::npos
                && (item.second.dtype == DType::Int4 || is_qnk_dtype(item.second.dtype));
     });
@@ -493,7 +491,7 @@ Result<void> ModelLoader::plan_memory()
     const bool native_file_backed_qnk_experts = native_weights
                                                 && std::any_of(native_weights->begin(),
                                                                native_weights->end(),
-                                                               [](const auto& item) {
+                                                               [](const WeightMapping::value_type& item) {
                                                                    return item.first.find(".experts.") != std::string::npos
                                                                           && is_qnk_dtype(item.second.dtype)
                                                                           && static_cast<bool>(item.second.mxfp4_file_storage);
@@ -501,24 +499,25 @@ Result<void> ModelLoader::plan_memory()
     const bool has_deferred_bf16 = native_weights
                                    && std::any_of(native_weights->begin(),
                                                   native_weights->end(),
-                                                  [](const auto& item) {
+                                                  [](const WeightMapping::value_type& item) {
                                                       return item.first.find(".experts.") != std::string::npos
                                                              && is_deferred_f32_bf16(item.second);
                                                   });
     const bool use_file_backed_qnk = use_file_backed_experts && native_file_backed_qnk_experts;
     const bool use_file_backed_bf16 = use_file_backed_experts && has_deferred_bf16;
     if (plan.selected_mode == ExpertMemoryMode::Eager && native_weights
-        && std::any_of(native_weights->begin(), native_weights->end(), [](const auto& item) {
+        && std::any_of(native_weights->begin(), native_weights->end(), [](const WeightMapping::value_type& item) {
                return static_cast<bool>(item.second.mxfp4_file_storage);
            }))
     {
-        bool ready = std::all_of(native_weights->begin(), native_weights->end(), [](const auto& item) {
+        bool ready = std::all_of(native_weights->begin(), native_weights->end(), [](const WeightMapping::value_type& item) {
             return !item.second.mxfp4_file_storage || is_qnk_dtype(item.second.dtype);
         });
         if (ready)
         {
-            for (auto& [name, tensor] : *native_weights)
+            for (auto& entry : *native_weights)
             {
+                TensorData& tensor = entry.second;
                 const auto storage = tensor.mxfp4_file_storage;
                 if (!storage)
                     continue;
@@ -1180,7 +1179,7 @@ Result<void> ModelLoader::configure_resident()
     return {};
 }
 
-Result<void> ModelLoader::load(const std::filesystem::path& model_path)
+Result<void> ModelLoader::load(const FilePath& model_path)
 {
     auto ret = validate_option();
     if (!ret)
@@ -1318,7 +1317,7 @@ Result<void> ModelLoader::load(const std::filesystem::path& model_path)
 
     if (model.descriptor.mm_cfg && model.descriptor.mm_cfg->enabled())
     {
-        const std::filesystem::path mm_root = package.root.empty() ? package.weights_path.parent_path() : package.root;
+        const FilePath mm_root = package.root.empty() ? package.weights_path.parent_path() : package.root;
         model.mm = std::make_shared<MmEngine>(*model.descriptor.mm_cfg, mm_root, model.opt.optimization_flags);
     }
 

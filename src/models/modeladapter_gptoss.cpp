@@ -4,8 +4,8 @@
 #include "tensornames.h"
 #include "modeladapter.h"
 #include "safetensors.h"
+#include "ncnn/moe/compat.h"
 
-#include <optional>
 #include <utility>
 
 namespace ncnn {
@@ -249,7 +249,7 @@ Result<MoeModelDescriptor> GptOssModelAdapter::parse_model(const ModelPackage& p
     if (use_attention_bias)
         attention.flags |= AttentionDescriptorBias;
 
-    std::optional<SafetensorsArchive> archive;
+    Optional<SafetensorsArchive> archive;
     if (!package.root.empty())
     {
         auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
@@ -391,7 +391,8 @@ Result<WeightMapping> GptOssModelAdapter::map_weights(const ModelPackage& packag
                 continue;
             }
             const std::string native_expert = experts_source + std::to_string(expert_id) + ".";
-            if (const auto* info = archive.find(native_expert + "gate_proj.weight"); info && info->ggml_type == 39)
+            const auto* info = archive.find(native_expert + "gate_proj.weight");
+            if (info && info->ggml_type == 39)
             {
                 auto gate_up = archive.load_mxfp4(native_expert + "gate_proj.weight", {},
                                                   native_expert + "up_proj.weight", {},

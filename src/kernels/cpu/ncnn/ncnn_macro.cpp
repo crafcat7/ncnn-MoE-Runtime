@@ -2,7 +2,9 @@
 
 #include "engine/cpu.h"
 #include "kernels/cpu/cpu_ops.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/runtime.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <cpu.h>
@@ -21,7 +23,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -355,7 +356,7 @@ static bool bind_norm_param(const TensorData& src,
         return false;
     if (src.dtype == DType::Float32)
     {
-        const std::span<const float> vals = src.float32_values();
+        const Span<const float> vals = src.float32_values();
         if (vals.size() != cols)
             return false;
         if (offset == 0.0f)
@@ -371,12 +372,12 @@ static bool bind_norm_param(const TensorData& src,
     }
     if (src.dtype == DType::BFloat16)
     {
-        const std::span<const uint16_t> vals = src.bfloat16_values();
+        const Span<const uint16_t> vals = src.bfloat16_values();
         if (vals.size() != cols)
             return false;
         buf.resize(cols);
         for (uint32_t i = 0; i < cols; ++i)
-            buf[i] = std::bit_cast<float>(static_cast<uint32_t>(vals[i]) << 16) + offset;
+            buf[i] = bit_cast_u32_to_f32(static_cast<uint32_t>(vals[i]) << 16) + offset;
         dst = mat_view_1d(buf.data(), cols);
         return true;
     }

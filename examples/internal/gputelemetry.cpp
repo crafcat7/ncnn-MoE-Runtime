@@ -1,6 +1,7 @@
 #include "gputelemetry.h"
 
 #include "graph/compiledmodel.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cctype>
@@ -128,7 +129,7 @@ struct GpuTelemetrySampler::Impl
             return;
         }
 
-        std::optional<uint32_t> device_index;
+        Optional<uint32_t> device_index;
         if (!opt.vulkan_device_indices.empty())
             device_index = opt.vulkan_device_indices.front();
         else if (opt.vulkan_device_index != automatic_vulkan_device_index)
@@ -162,7 +163,7 @@ struct GpuTelemetrySampler::Impl
             base.reason.clear();
     }
 
-    [[nodiscard]] bool load_symbols()
+    NCNN_MOE_NODISCARD bool load_symbols()
     {
         base.provider = "nvml";
         init = reinterpret_cast<NvmlInitFn>(load_symbol(library, "nvmlInit_v2"));
@@ -189,7 +190,7 @@ struct GpuTelemetrySampler::Impl
         return true;
     }
 
-    [[nodiscard]] bool initialize()
+    NCNN_MOE_NODISCARD bool initialize()
     {
         const NvmlReturn init_result = init();
         if (init_result != nvml_success)
@@ -208,7 +209,7 @@ struct GpuTelemetrySampler::Impl
         return true;
     }
 
-    [[nodiscard]] bool select_device(uint32_t device_index)
+    NCNN_MOE_NODISCARD bool select_device(uint32_t device_index)
     {
         const std::string target_name = lower_copy(base.device_name);
         for (unsigned int index = 0; index < device_count; ++index)
@@ -256,7 +257,7 @@ struct GpuTelemetrySampler::Impl
         unload_library(library);
     }
 
-    [[nodiscard]] std::string error_reason(const char* operation, NvmlReturn result) const
+    NCNN_MOE_NODISCARD std::string error_reason(const char* operation, NvmlReturn result) const
     {
         std::string reason = operation;
         reason += "_failed";
@@ -274,7 +275,7 @@ struct GpuTelemetrySampler::Impl
         return reason;
     }
 
-    [[nodiscard]] GpuTelemetrySample sample() const
+    NCNN_MOE_NODISCARD GpuTelemetrySample sample() const
     {
         GpuTelemetrySample result = base;
         if (!initialized || device == nullptr)
@@ -308,7 +309,7 @@ struct GpuTelemetrySampler::Impl
 };
 
 GpuTelemetrySampler::GpuTelemetrySampler(const RuntimeInfo& info, const EffectiveOption& opt)
-    : d(std::make_unique<Impl>(info, opt))
+    : d(std::unique_ptr<Impl>(new Impl(info, opt)))
 {
 }
 

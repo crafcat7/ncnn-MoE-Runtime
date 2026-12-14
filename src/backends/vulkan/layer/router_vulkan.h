@@ -4,6 +4,7 @@
 #include "graph/router.h"
 #include "kernels/activationbuffer.h"
 #include "backends/vulkan/core/context.h"
+#include "ncnn/moe/platform.h"
 
 #include <memory>
 
@@ -30,28 +31,28 @@ class Router_vulkan
 public:
     ~Router_vulkan();
 
-    [[nodiscard]] static std::shared_ptr<Router_vulkan>
+    NCNN_MOE_NODISCARD static std::shared_ptr<Router_vulkan>
     create(const TensorData& weight, const TensorData* bias,
            const TensorData* selection_bias, uint32_t device_index,
            const VulkanRuntimePtr& runtime, uint64_t optimization_flags);
 
-    [[nodiscard]] static uint32_t selected_columns(uint32_t top_k) noexcept;
+    NCNN_MOE_NODISCARD static uint32_t selected_columns(uint32_t top_k) noexcept;
     // Rows contain K ids, K weights, then a validation status. Only this
     // compact result needs to cross to the host ExpertStore scheduler.
-    [[nodiscard]] static Result<void>
+    NCNN_MOE_NODISCARD static Result<void>
     decode_selected(const ActivationBuffer& selected,
                     const ExpertDispatchOptions& options,
                     ExpertDispatchPlan& result);
 
 #if NCNN_MOE_WITH_VULKAN
-    [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
-    [[nodiscard]] const ncnn::Option& option() const noexcept;
+    NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
+    NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
     // Input is unpacked FP32 and already normalized. The caller owns the
     // context command lock and keeps workspace alive until submission ends.
-    [[nodiscard]] bool record(const ncnn::VkMat& input,
-                              const ExpertDispatchOptions& options,
-                              RouterWorkspace_vulkan& workspace,
-                              ncnn::VkCompute& cmd) const;
+    NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input,
+                                   const ExpertDispatchOptions& options,
+                                   RouterWorkspace_vulkan& workspace,
+                                   ncnn::VkCompute& cmd) const;
 #endif
 
 private:

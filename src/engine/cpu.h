@@ -38,12 +38,12 @@
 namespace ncnn {
 namespace moe {
 
-[[nodiscard]] uint64_t cpu_isa_flags() noexcept;
-[[nodiscard]] std::string cpu_isa_names(uint64_t flags);
-[[nodiscard]] uint32_t get_physical_cpu_count();
+NCNN_MOE_NODISCARD uint64_t cpu_isa_flags() noexcept;
+NCNN_MOE_NODISCARD std::string cpu_isa_names(uint64_t flags);
+NCNN_MOE_NODISCARD uint32_t get_physical_cpu_count();
 
-[[nodiscard]] uint64_t physical_memory_size() noexcept;
-[[nodiscard]] uint64_t available_memory_size() noexcept;
+NCNN_MOE_NODISCARD uint64_t physical_memory_size() noexcept;
+NCNN_MOE_NODISCARD uint64_t available_memory_size() noexcept;
 
 class CpuTaskWorker
 {
@@ -54,7 +54,7 @@ public:
     CpuTaskWorker(const CpuTaskWorker&) = delete;
     CpuTaskWorker& operator=(const CpuTaskWorker&) = delete;
 
-    [[nodiscard]] bool try_submit(std::function<void()> task);
+    NCNN_MOE_NODISCARD bool try_submit(std::function<void()> task);
 
 private:
     void worker_loop();
@@ -76,7 +76,7 @@ struct CpuThreadBudget
     uint32_t max_threads = 1;
 };
 
-[[nodiscard]] CpuThreadBudget resolve_cpu_thread_budget(uint32_t num_io_threads = 0) noexcept;
+NCNN_MOE_NODISCARD CpuThreadBudget resolve_cpu_thread_budget(uint32_t num_io_threads = 0) noexcept;
 
 // Scopes thread limits and parallel wait time; explicit wait settings win,
 // and prior runtime state is restored.
@@ -92,13 +92,13 @@ public:
     void set(uint32_t limit) noexcept;
 
 private:
-    [[maybe_unused]] uint32_t previous = 0;
-    [[maybe_unused]] int previous_blocktime = 0;
-    [[maybe_unused]] bool restore_blocktime = false;
+    uint32_t previous = 0;
+    int previous_blocktime = 0;
+    bool restore_blocktime = false;
 };
 
 // Returns the current thread's OpenMP limit.
-[[nodiscard]] uint32_t cpu_openmp_thread_limit() noexcept;
+NCNN_MOE_NODISCARD uint32_t cpu_openmp_thread_limit() noexcept;
 
 // Leases compute capacity without creating threads or managing I/O workers.
 class CpuThreadBudgetController
@@ -116,11 +116,11 @@ public:
         Lease(Lease&& other) noexcept;
         Lease& operator=(Lease&& other) noexcept;
 
-        [[nodiscard]] uint32_t size() const noexcept
+        NCNN_MOE_NODISCARD uint32_t size() const noexcept
         {
             return count;
         }
-        [[nodiscard]] bool empty() const noexcept
+        NCNN_MOE_NODISCARD bool empty() const noexcept
         {
             return count == 0;
         }
@@ -137,19 +137,19 @@ public:
 
     explicit CpuThreadBudgetController(CpuThreadBudget _thread_budget) noexcept;
 
-    [[nodiscard]] const CpuThreadBudget& budget() const noexcept
+    NCNN_MOE_NODISCARD const CpuThreadBudget& budget() const noexcept
     {
         return thread_budget;
     }
 
     // Acquires up to requested compute threads, blocking until at least one is available.
-    [[nodiscard]] Lease acquire_compute(uint32_t requested, bool use_extra_threads = true);
+    NCNN_MOE_NODISCARD Lease acquire_compute(uint32_t requested, bool use_extra_threads = true);
 
     // Attempts a lock-free non-blocking acquisition of up to requested compute threads.
-    [[nodiscard]] Lease try_acquire_compute(uint32_t requested, bool use_extra_threads = true) noexcept;
+    NCNN_MOE_NODISCARD Lease try_acquire_compute(uint32_t requested, bool use_extra_threads = true) noexcept;
 
     // Returns the number of currently available compute threads without locking.
-    [[nodiscard]] uint32_t available(bool use_extra_threads = true) const noexcept;
+    NCNN_MOE_NODISCARD uint32_t available(bool use_extra_threads = true) const noexcept;
 
 private:
     void release(const Lease& lease) noexcept;
@@ -167,10 +167,10 @@ private:
 void cpu_bind_thread() noexcept;
 
 // Select a team size for the given work shape.
-[[nodiscard]] uint32_t choose_cpu_team_size(uint64_t work_units,
-                                            uint32_t independent_work_items,
-                                            uint32_t threads_per_work_item,
-                                            uint32_t available_threads) noexcept;
+NCNN_MOE_NODISCARD uint32_t choose_cpu_team_size(uint64_t work_units,
+                                                 uint32_t independent_work_items,
+                                                 uint32_t threads_per_work_item,
+                                                 uint32_t available_threads) noexcept;
 
 } // namespace moe
 } // namespace ncnn

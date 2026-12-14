@@ -19,16 +19,16 @@
 #include "graph/memoryplan.h"
 #include "graph/submissionbudget.h"
 #include "kernels/statecache.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <layer.h>
 #include <layer_type.h>
 #include <paramdict.h>
 
 #include <algorithm>
-#include <bit>
 #include <limits>
 #include <mutex>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -578,7 +578,7 @@ public:
     size_t output_rows = 0;
     bool uploaded = false, standalone = false, produce_logits = false, last_row_only = false, fused_head = false;
 
-    std::span<std::unique_ptr<AttentionWork_vulkan>> active_attention_work() noexcept
+    Span<std::unique_ptr<AttentionWork_vulkan>> active_attention_work() noexcept
     {
         return {attention_work.data(), attention_work_used};
     }
@@ -696,37 +696,37 @@ public:
             if (d->attention)
             {
                 if (attention_work_used == attention_work.size())
-                    attention_work.push_back(std::make_unique<AttentionWork_vulkan>());
+                    attention_work.push_back(std::unique_ptr<AttentionWork_vulkan>(new AttentionWork_vulkan()));
                 auto& work = *attention_work[attention_work_used++];
                 if (!d->attention->record_forward(positions[first], *caches[first], source, attn_output, command, work, false))
                     return fail("Standard Attention device recording failed");
             }
             else if (d->delta)
             {
-                recurrent_work.push_back(std::make_unique<RecurrentWork_vulkan>());
+                recurrent_work.push_back(std::unique_ptr<RecurrentWork_vulkan>(new RecurrentWork_vulkan()));
                 if (positions[first] != caches[first]->recurrent_tokens
                     || !d->delta->record_forward(source, *caches[first], count, attn_output, command, *recurrent_work.back(), d->delta->has_input_rms_norm()))
                     return fail("GatedDeltaNet device recording failed");
             }
             else if (d->mamba2)
             {
-                recurrent_work.push_back(std::make_unique<RecurrentWork_vulkan>());
+                recurrent_work.push_back(std::unique_ptr<RecurrentWork_vulkan>(new RecurrentWork_vulkan()));
                 if (positions[first] != caches[first]->recurrent_tokens
                     || !d->mamba2->record_forward(source, *caches[first], count, attn_output, command, *recurrent_work.back(), d->mamba2->has_input_rms_norm()))
                     return fail("Mamba2 device recording failed");
             }
             else if (d->mla)
             {
-                mla_work.push_back(std::make_unique<LatentValueWork_vulkan>());
+                mla_work.push_back(std::unique_ptr<LatentValueWork_vulkan>(new LatentValueWork_vulkan()));
                 if (!d->mla->record_value_forward(source,
-                                                  std::span<const uint64_t>(positions).subspan(first, count),
-                                                  std::span<LayerCache* const>(caches).subspan(first, count),
+                                                  Span<const uint64_t>(positions).subspan(first, count),
+                                                  Span<LayerCache* const>(caches).subspan(first, count),
                                                   attn_output, command, *mla_work.back(), storage))
                     return fail("expanded-value latent attention device recording failed");
             }
             else
             {
-                qsa_work.push_back(std::make_unique<QsaAttentionWork_vulkan>());
+                qsa_work.push_back(std::unique_ptr<QsaAttentionWork_vulkan>(new QsaAttentionWork_vulkan()));
                 if (!d->qsa->record_forward(source, *caches[first], positions[first], attn_output, command, *qsa_work.back()))
                     return fail("QSA device recording failed");
             }
@@ -1026,7 +1026,7 @@ public:
     {
         const size_t index = work.size();
         if (index == slots.size())
-            slots.push_back(std::make_unique<GpuSegmentContinuation_vulkan::Implementation>());
+            slots.push_back(std::unique_ptr<GpuSegmentContinuation_vulkan::Implementation>(new GpuSegmentContinuation_vulkan::Implementation()));
         auto& result = *slots[index];
         // Publish the slot before assigning any target/cache owners, so an
         // allocation exception while preparing it is covered by retirement.
@@ -1108,8 +1108,8 @@ bool GpuSegmentContinuation_vulkan::record(const ncnn::VkMat& combined, ncnn::Vk
     return d->record_work(&combined, command);
 }
 
-std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_continuation(std::span<const uint64_t> positions,
-                                                                                       std::span<LayerCache* const> caches,
+std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_continuation(Span<const uint64_t> positions,
+                                                                                       Span<LayerCache* const> caches,
                                                                                        const ExpertDispatchOptions& options,
                                                                                        const GpuSegmentWorkspace_vulkan& workspace,
                                                                                        std::string& error) const
@@ -1293,8 +1293,8 @@ bool GpuSegmentContinuation_vulkan::publish_head(ActivationBuffer& logits, GpuSe
 }
 
 bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const ActivationBuffer& initial_hidden,
-                                         std::span<const uint64_t> positions, std::span<LayerCache* const> caches,
-                                         std::span<const ExpertDispatchOptions> options,
+                                         Span<const uint64_t> positions, Span<LayerCache* const> caches,
+                                         Span<const ExpertDispatchOptions> options,
                                          bool produce_logits, bool last_row_only, ActivationBuffer& logits, std::string& error,
                                          GpuSegmentWorkspace_vulkan* workspace, uint32_t layer_limit)
 {
@@ -1309,7 +1309,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
         || (limit < layers && produce_logits)
         || initial_hidden.dtype() != DType::Float32 || initial_hidden.rows() != rows
         || initial_hidden.columns() != model.descriptor.hidden_size
-        || std::any_of(caches.begin(), caches.end(), [](auto* cache) { return cache->vulkan_attention_state_unknown; }))
+        || std::any_of(caches.begin(), caches.end(), [](LayerCache* cache) { return cache->vulkan_attention_state_unknown; }))
     {
         error = "invalid resident graph chain inputs";
         return false;
@@ -1341,7 +1341,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
     }
 
     const uint32_t chunk_layers = std::max<uint32_t>(1, std::min<uint32_t>(resident_chunk_layers(model, static_cast<uint32_t>(rows)), static_cast<uint32_t>(limit)));
-    std::optional<GpuSegmentWorkspace_vulkan> local_workspace;
+    Optional<GpuSegmentWorkspace_vulkan> local_workspace;
     if (!workspace) local_workspace.emplace();
     auto& output_workspace = workspace ? *workspace : *local_workspace;
     if (!output_workspace.d->host_output) output_workspace.d->host_output = std::make_shared<VkHostOutput>();
@@ -1353,7 +1353,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
     {
         auto& head_implementation = *model.gpu_head->d;
         if (!head_implementation.resident_workspace)
-            head_implementation.resident_workspace = std::make_unique<Implementation::ResidentWorkspace>();
+            head_implementation.resident_workspace = std::unique_ptr<Implementation::ResidentWorkspace>(new Implementation::ResidentWorkspace());
         auto& pooled = *head_implementation.resident_workspace;
 
         ncnn::VkMat hidden;
@@ -1390,9 +1390,9 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             if (context_tokens < 2048)
                 divisor = 64.0;
             else if (context_tokens < 8192)
-                divisor = std::clamp(scaled, 256.0, 512.0);
+                divisor = clamp_f64(scaled, 256.0, 512.0);
             else
-                divisor = std::clamp(scaled, 512.0, 1024.0);
+                divisor = clamp_f64(scaled, 512.0, 1024.0);
         }
 
         GpuSubmissionBudget budget(total_work, divisor);
@@ -1441,7 +1441,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
 
                     const size_t end = std::min(limit, first + chunk_layers);
                     const bool routed = std::any_of(model.gpu_segments.begin() + first, model.gpu_segments.begin() + end,
-                                                    [](const auto& segment) { return !segment->d->dense; });
+                                                    [](const std::shared_ptr<GpuSegment_vulkan>& segment) { return !segment->d->dense; });
                     const auto& option = model.gpu_segments[first]->d->option;
                     if (routed)
                     {
@@ -1551,7 +1551,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
                     {
                         ActivationBuffer checked(1, 1);
                         if (!copy_staging_to_cpu_batch(validation_download, checked)
-                            || std::bit_cast<uint32_t>(checked.row(0)[0]) != 0)
+                            || bit_cast_f32_to_u32(checked.row(0)[0]) != 0)
                             return fail("resident Expert bank rejected invalid GPU routing data");
                     }
 
@@ -1640,8 +1640,8 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
     return resident_ok;
 }
 
-bool GpuSegment_vulkan::forward(const ActivationBuffer& initial_hidden, std::span<const uint64_t> positions,
-                                std::span<LayerCache* const> caches, const ExpertDispatchOptions& options,
+bool GpuSegment_vulkan::forward(const ActivationBuffer& initial_hidden, Span<const uint64_t> positions,
+                                Span<LayerCache* const> caches, const ExpertDispatchOptions& options,
                                 ExpertDispatchPlan& routes, GpuSegmentWorkspace_vulkan& workspace, std::string& error) const
 {
     if (d->head || !d->context || positions.empty() || positions.size() != caches.size()

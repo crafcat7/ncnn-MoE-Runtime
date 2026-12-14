@@ -7,6 +7,7 @@
 #include "kernels/vulkan/mxfp4_gate_up.comp.hex.h"
 #include "kernels/vulkan/mxfp4_projection.comp.hex.h"
 #include "kernels/vulkan/mxfp4_row_tile.comp.hex.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <command.h>
@@ -18,7 +19,6 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -172,8 +172,8 @@ std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create_with_allocator(co
         || scales_size > static_cast<size_t>(std::numeric_limits<int>::max()))
         return {};
 
-    std::span<const float> float_bias;
-    std::span<const uint16_t> bf16_bias;
+    Span<const float> float_bias;
+    Span<const uint16_t> bf16_bias;
     if (bias && bias->dtype == DType::Float32)
     {
         float_bias = bias->float32_values();
@@ -205,7 +205,7 @@ std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create_with_allocator(co
     const bool direct_staging = upload_batch
                                 && dynamic_cast<VkWeightAllocator*>(weight_allocator) != nullptr;
     ncnn::Mat combined;
-    std::span<uint8_t> packed_storage;
+    Span<uint8_t> packed_storage;
     if (direct_staging)
         packed_storage = upload_batch->prepare_storage(storage_size, weight_allocator);
     else

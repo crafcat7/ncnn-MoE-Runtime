@@ -2,9 +2,9 @@
 #define NCNN_MOE_GRAPHMEMORY_H
 
 #include "ncnn/moe/result.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstdint>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -58,8 +58,8 @@ struct GraphMemorySubmission
 // buffers have offset zero and consume no arena capacity.
 // Optional submission ranges extend every intersecting buffer's last use to
 // that submission's fence; callers supply the selected execution boundaries.
-[[nodiscard]] Result<GraphMemoryPlan> plan_graph_memory(std::span<const GraphMemoryBuffer> buffers,
-                                                        std::span<const GraphMemorySubmission> submissions = {});
+NCNN_MOE_NODISCARD Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
+                                                             Span<const GraphMemorySubmission> submissions = {});
 
 } // namespace moe
 } // namespace ncnn

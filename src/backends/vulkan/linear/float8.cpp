@@ -11,6 +11,7 @@
 #include "kernels/vulkan/float8_quantize.comp.hex.h"
 #include "kernels/vulkan/float8_rms_norm_quantize.comp.hex.h"
 #include "kernels/vulkan/float8_swiglu_quantize.comp.hex.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <command.h>
@@ -23,7 +24,6 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -50,7 +50,7 @@ static size_t align_float8_upload(size_t bytes) noexcept
     return (bytes + 3) & ~static_cast<size_t>(3);
 }
 
-static bool prepare_float8_upload(std::span<const uint8_t> source, ncnn::Mat& destination)
+static bool prepare_float8_upload(Span<const uint8_t> source, ncnn::Mat& destination)
 {
     const size_t padded_size = align_float8_upload(source.size());
     if (padded_size == 0 || padded_size > static_cast<size_t>(std::numeric_limits<int>::max()))
@@ -67,7 +67,7 @@ static bool copy_tensor_floats(const TensorData& source, uint32_t expected_count
 {
     if (source.dtype == DType::Float32)
     {
-        const std::span<const float> values = source.float32_values();
+        const Span<const float> values = source.float32_values();
         if (values.size() != expected_count)
             return false;
         std::copy(values.begin(), values.end(), destination);
@@ -75,7 +75,7 @@ static bool copy_tensor_floats(const TensorData& source, uint32_t expected_count
     }
     if (source.dtype == DType::BFloat16)
     {
-        const std::span<const uint16_t> values = source.bfloat16_values();
+        const Span<const uint16_t> values = source.bfloat16_values();
         if (values.size() != expected_count)
             return false;
         for (uint32_t index = 0; index < expected_count; ++index)
@@ -575,7 +575,7 @@ std::shared_ptr<Float8Linear_vulkan> Float8Linear_vulkan::create_with_allocator(
     const uint32_t block_count = input_columns / 128;
     const uint32_t output_block_count = output_columns / matrix.float8_scale_row_size
                                         + (output_columns % matrix.float8_scale_row_size != 0);
-    const std::span<const uint8_t> weights = matrix.float8_values();
+    const Span<const uint8_t> weights = matrix.float8_values();
     if (weights.size() != matrix.element_count()
         || matrix.quantization_scales.size() != static_cast<size_t>(output_block_count) * block_count)
     {
@@ -1276,8 +1276,8 @@ bool Float8Linear_vulkan::forward_input_rms_norm_chain_parallel(const Activation
 bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const ActivationBuffer& input,
                                                                    const Float8Linear_vulkan& next,
                                                                    const Float8Linear_vulkan& parallel_operator,
-                                                                   std::span<const Bfloat16Linear_vulkan*> extra_operators,
-                                                                   std::span<ActivationBuffer*> extra_outputs,
+                                                                   Span<const Bfloat16Linear_vulkan*> extra_operators,
+                                                                   Span<ActivationBuffer*> extra_outputs,
                                                                    ActivationBuffer& output,
                                                                    ActivationBuffer& parallel_output,
                                                                    DeviceTensor_vulkan* retained_output) const
@@ -1966,9 +1966,9 @@ bool Float8Expert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output,
                                         output, command, workspace, statistics);
 }
 
-bool Float8Expert_vulkan::forward_batch(std::span<const Float8Expert_vulkan*> experts,
-                                        std::span<const ActivationBuffer*> inputs,
-                                        std::span<ActivationBuffer*> outputs)
+bool Float8Expert_vulkan::forward_batch(Span<const Float8Expert_vulkan*> experts,
+                                        Span<const ActivationBuffer*> inputs,
+                                        Span<ActivationBuffer*> outputs)
 {
     if (experts.empty() || experts.size() != inputs.size() || experts.size() != outputs.size())
         return false;
@@ -2009,7 +2009,7 @@ bool Float8Expert_vulkan::forward_batch(std::span<const Float8Expert_vulkan*> ex
     ncnn::Mat mapped_input = transfer_slot.upload.mapped();
     if (mapped_input.empty())
         return false;
-    auto* mapped_input_data = static_cast<std::byte*>(mapped_input.data);
+    auto* mapped_input_data = static_cast<uint8_t*>(mapped_input.data);
     size_t row_offset = 0;
     for (const ActivationBuffer* input : inputs)
     {
