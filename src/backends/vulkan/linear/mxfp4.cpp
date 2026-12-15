@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -108,7 +107,9 @@ Mxfp4Linear_vulkan::Mxfp4Linear_vulkan()
 {
 }
 
-Mxfp4Linear_vulkan::~Mxfp4Linear_vulkan() = default;
+Mxfp4Linear_vulkan::~Mxfp4Linear_vulkan()
+{
+}
 
 std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create(const TensorData& matrix, const TensorData* bias,
                                                                uint32_t vulkan_device_index,
@@ -231,7 +232,7 @@ std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create_with_allocator(co
     }
     else
     {
-        std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+        Mutex& command_mutex = impl.vulkan_context->command_mutex();
         command_mutex.lock();
         const bool created = create_mxfp4_pipeline(impl.vulkan_context, impl.option, mxfp4_projection_shader, shader_len, impl.pipeline);
         command_mutex.unlock();
@@ -257,7 +258,7 @@ std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create_with_allocator(co
         upload_opt.staging_vkallocator = impl.weight_staging_allocator.get();
 
         // Serialize background weight uploads with foreground context compute users.
-        std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+        Mutex& command_mutex = impl.vulkan_context->command_mutex();
         command_mutex.lock();
         ncnn::VkTransfer cmd(device);
         cmd.record_upload(combined, impl.storage, upload_opt);
@@ -295,7 +296,7 @@ bool Mxfp4Linear_vulkan::forward(const ActivationBuffer& input, ActivationBuffer
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), impl.output_columns, false);
 
-    std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+    Mutex& command_mutex = impl.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& cmd = *slot.command;
@@ -367,7 +368,7 @@ bool Mxfp4Expert_vulkan::init_pipelines(Implementation& impl, uint64_t optimizat
     const int gate_len = static_cast<int>(sizeof(mxfp4_gate_up_shader) - 1);
     const int tile_len = static_cast<int>(sizeof(mxfp4_row_tile_shader) - 1);
 
-    std::mutex& command_mutex = gate.vulkan_context->command_mutex();
+    Mutex& command_mutex = gate.vulkan_context->command_mutex();
     if (hold_lock)
         command_mutex.lock();
 
@@ -397,7 +398,9 @@ Mxfp4Expert_vulkan::Mxfp4Expert_vulkan()
 {
 }
 
-Mxfp4Expert_vulkan::~Mxfp4Expert_vulkan() = default;
+Mxfp4Expert_vulkan::~Mxfp4Expert_vulkan()
+{
+}
 
 std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create(const TensorData& gate_up,
                                                                const TensorData* gate_up_bias,
@@ -560,7 +563,7 @@ std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create_from_device_stora
         ncnn::Option upload_opt = impl.option;
         upload_opt.staging_vkallocator = impl.weight_staging_allocator.get();
         {
-            std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+            Mutex& command_mutex = impl.vulkan_context->command_mutex();
             command_mutex.lock();
             const int shader_len = static_cast<int>(sizeof(mxfp4_projection_shader) - 1);
             bool ok = create_mxfp4_pipeline(impl.vulkan_context, impl.option, mxfp4_projection_shader, shader_len, impl.pipeline)
@@ -626,7 +629,7 @@ bool Mxfp4Expert_vulkan::forward(const ActivationBuffer& input, ActivationBuffer
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), down.output_columns, false);
 
-    std::mutex& command_mutex = gate.vulkan_context->command_mutex();
+    Mutex& command_mutex = gate.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& cmd = *slot.command;

@@ -8,7 +8,6 @@
 #include "ncnn/moe/types.h"
 
 #include <cstdint>
-#include <functional>
 #include <initializer_list>
 #include <map>
 #include <string>
@@ -105,6 +104,9 @@ NCNN_MOE_NODISCARD GpuResourceRequest ffn_resource_request(const CompiledModel& 
                                                            const CompiledLayerPlan& layer,
                                                            bool shared);
 
+typedef Result<void> (*ResourcePrepareFunc)(void* userdata);
+typedef bool (*ResourceSupportedFunc)(void* userdata);
+
 // Backend products are published as a complete group. A failed creation or a
 // driver-budget change must preserve both the CPU weights and earlier groups.
 NCNN_MOE_NODISCARD Result<bool> prepare_resource_group(CompiledModel& model,
@@ -113,8 +115,9 @@ NCNN_MOE_NODISCARD Result<bool> prepare_resource_group(CompiledModel& model,
                                                        GpuResourceRequest request,
                                                        CompiledLayerPlan* layer,
                                                        const std::string& operation,
-                                                       const std::function<Result<void>()>& prepare,
-                                                       const std::function<bool()>& supported,
+                                                       ResourcePrepareFunc prepare,
+                                                       ResourceSupportedFunc supported,
+                                                       void* userdata,
                                                        bool allow_budget_fallback = false);
 
 NCNN_MOE_NODISCARD uint64_t attn_vk_size(const CompiledModel& compiled,

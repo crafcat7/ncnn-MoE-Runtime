@@ -19,7 +19,7 @@
 namespace ncnn {
 namespace moe {
 
-constexpr int8_t kIq4NlTable[16] = {
+static const int8_t kIq4NlTable[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 static inline float load_f16(const uint8_t* data) noexcept
@@ -42,7 +42,7 @@ static inline int8x16_t high_nibbles(uint8x16_t packed) noexcept
 // Expand the four high-bit bytes of a Q5 block into 0x10 in the matching lane.
 static inline uint8x16_t q5_high_bits(const uint8_t* high, uint32_t half) noexcept
 {
-    alignas(16) static constexpr uint8_t lane_mask[16] = {
+    alignas(16) static const uint8_t lane_mask[16] = {
         1, 2, 4, 8, 16, 32, 64, static_cast<uint8_t>(0x80),
         1, 2, 4, 8, 16, 32, 64, static_cast<uint8_t>(0x80)};
     const uint8x16_t masks = vld1q_u8(lane_mask);

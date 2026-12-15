@@ -17,9 +17,6 @@ public:
     ExpertResidencyCoordinator();
     ~ExpertResidencyCoordinator();
 
-    ExpertResidencyCoordinator(const ExpertResidencyCoordinator&) = delete;
-    ExpertResidencyCoordinator& operator=(const ExpertResidencyCoordinator&) = delete;
-
     // Publish only successfully loaded/uploaded ready copies. A registration
     // is removed when the last owner of its token releases it; tokens retain
     // their registry state safely beyond this coordinator's lifetime. Empty
@@ -30,6 +27,8 @@ public:
     NCNN_MOE_NODISCARD bool device_resident(StringView key) const;
 
 private:
+    ExpertResidencyCoordinator(const ExpertResidencyCoordinator&);
+    ExpertResidencyCoordinator& operator=(const ExpertResidencyCoordinator&);
     struct State;
     NCNN_MOE_NODISCARD std::shared_ptr<const void> register_copy(StringView key, bool device) noexcept;
     std::shared_ptr<State> state;

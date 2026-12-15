@@ -10,6 +10,7 @@
 #include "kernels/vulkan/mxfp4_indexed.comp.hex.h"
 #include "kernels/vulkan/mxfp4_route_aggregation.comp.hex.h"
 #include "kernels/vulkan/qnk_expert_grouped.comp.hex.h"
+#include "kernels/vulkan/qnk_swiglu_grouped.comp.hex.h"
 #include "ncnn/moe/compat.h"
 
 #include <command.h>
@@ -21,17 +22,68 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
+static const uint32_t grouped_expert_chunk = 8;
+static const uint32_t grouped_expert_slots = 8;
+static const uint32_t grouped_expert_tile_rows = 8;
+static const uint32_t grouped_shader_unsupported = 0xffffffffu;
+
+struct GroupedExpertPass
+{
+    std::shared_ptr<ncnn::Pipeline> pipeline;
+    uint32_t weight_type = 0;
+    uint32_t block_count = 0;
+    uint32_t block_bytes = 0;
+    uint32_t bias_offset = 0;
+    uint32_t input_columns = 0;
+    uint32_t output_columns = 0;
+};
+
+struct GroupedExpertSlot
+{
+    ncnn::VkMat weight_storage;
+    QnkExpert_vulkan* expert = 0;
+    uint32_t request_index = 0;
+    uint32_t rows = 0;
+};
+
+struct GroupedSwiGLUPass
+{
+    std::shared_ptr<ncnn::Pipeline> pipeline;
+    uint32_t intermediate_columns = 0;
+    uint32_t packed_mode = 0;
+    float activation_limit = 0.0f;
+};
+
+struct GroupedExpertWave
+{
+    GroupedExpertPass gate_up;
+    GroupedExpertPass down;
+    GroupedSwiGLUPass swiglu;
+    std::vector<GroupedExpertSlot> gate_slots;
+    std::vector<GroupedExpertSlot> down_slots;
+    std::vector<uint32_t> order;
+    std::vector<uint32_t> chunk_rows;
+    uint32_t intermediate_columns = 0;
+    uint64_t dispatch_count = 0;
+    bool active = false;
+};
+
 static bool can_share_row(size_t available_rows, size_t request_count,
                           Span<const uint32_t> input_rows)
 {
-    return available_rows == 1 && request_count != 0 && input_rows.size() == request_count
-           && std::all_of(input_rows.begin(), input_rows.end(), [](uint32_t row) { return row == 0; });
+    if (available_rows != 1 || request_count == 0 || input_rows.size() != request_count)
+        return false;
+    for (size_t i = 0; i < input_rows.size(); ++i)
+    {
+        if (input_rows[i] != 0)
+            return false;
+    }
+    return true;
 }
 
 static bool create_indexed_pipeline(const std::shared_ptr<VulkanContext>& context,
@@ -152,7 +204,7 @@ bool VulkanExpertBackend::forward_batch(Span<const ExpertRequest> requests,
 
     if (use_indexed && !indexed_pipeline)
     {
-        std::mutex& command_mutex = first_gate.vulkan_context->command_mutex();
+        Mutex& command_mutex = first_gate.vulkan_context->command_mutex();
         command_mutex.lock();
         if (!create_indexed_pipeline(first_gate.vulkan_context, first_gate.option, indexed_pipeline))
         {
@@ -344,7 +396,7 @@ bool VulkanExpertBackend::forward_batch(Span<const ExpertRequest> requests,
 
     bool region_uploaded = false;
     bool region_downloaded = false;
-    std::mutex& command_mutex = first_gate.vulkan_context->command_mutex();
+    Mutex& command_mutex = first_gate.vulkan_context->command_mutex();
     command_mutex.lock();
     bool successful = false;
     const bool command_ok = [&]() -> bool {
@@ -751,50 +803,12 @@ bool VulkanExpertBackend::forward_batch(Span<const ExpertRequest> requests,
 
 // --- Grouped routed-Expert wave ---------------------------------------------
 // One dispatch covers up to eight Experts: gl_WorkGroupID.z selects the slot,
-// every slot binds its own weight storage, and a device row table maps the slot
-// to its contiguous slice of gathered activation rows. The shader reproduces
-// qnk_projection.comp's eight-row tile path, so a grouped dispatch is
-// bit-identical to the per-Expert dispatches it replaces.
-static constexpr uint32_t grouped_expert_chunk = 8;
-static constexpr uint32_t grouped_expert_slots = 8;
-static constexpr uint32_t grouped_expert_tile_rows = 8;
-static constexpr uint32_t grouped_shader_unsupported = 0xffffffffu;
+// grouped expert dispatch types are declared at the top of the namespace
 
-struct GroupedExpertPass
+static uint32_t grouped_expert_at(const GroupedExpertWave& wave, uint32_t position)
 {
-    std::shared_ptr<ncnn::Pipeline> pipeline;
-    uint32_t weight_type = 0;
-    uint32_t block_count = 0;
-    uint32_t block_bytes = 0;
-    uint32_t bias_offset = 0;
-    uint32_t input_columns = 0;
-    uint32_t output_columns = 0;
-};
-
-struct GroupedExpertSlot
-{
-    ncnn::VkMat weight_storage;
-    QnkExpert_vulkan* expert = nullptr;
-    uint32_t request_index = 0;
-    uint32_t rows = 0;
-};
-
-struct GroupedExpertWave
-{
-    GroupedExpertPass gate_up;
-    GroupedExpertPass down;
-    std::vector<GroupedExpertSlot> gate_slots;
-    std::vector<GroupedExpertSlot> down_slots;
-    // Chunk-major expert indices, ordered by descending row count so every
-    // chunk groups Experts of near-equal height and grid.y stays tight.
-    std::vector<uint32_t> order;
-    // Rows reserved per slot in each chunk's scratch buffers. Sizing per chunk
-    // instead of per wave keeps the retained scratch proportional to the work.
-    std::vector<uint32_t> chunk_rows;
-    uint32_t intermediate_columns = 0;
-    uint64_t dispatch_count = 0;
-    bool active = false;
-};
+    return wave.order.empty() ? position : wave.order[position];
+}
 
 // qnk_expert_grouped.comp weight-type slot for a dtype, or the unsupported
 // sentinel when the grouped decoder cannot reproduce the per-Expert result.
@@ -807,6 +821,8 @@ static uint32_t grouped_shader_type(DType dtype) noexcept
     case DType::IQ3S:
     case DType::Q4K:
     case DType::Q5K:
+    case DType::Q6K:
+    case DType::IQ4XS:
         return qnk_shader_type(dtype);
     default:
         return grouped_shader_unsupported;
@@ -823,6 +839,26 @@ static bool create_grouped_expert_pipeline(const std::shared_ptr<VulkanContext>&
     return create_pipeline(context, qnk_expert_grouped_shader,
                            static_cast<int>(sizeof(qnk_expert_grouped_shader) - 1),
                            option, 0, 0x100u + weight_type, 128, destination, specialization);
+}
+
+// Grouped gated activation: one dispatch covers every Expert slot of a chunk.
+static bool create_grouped_swiglu_pipeline(const std::shared_ptr<VulkanContext>& context,
+                                           const ncnn::Option& option,
+                                           uint32_t activation,
+                                           bool has_limit,
+                                           uint32_t packed_mode,
+                                           std::shared_ptr<ncnn::Pipeline>& destination)
+{
+    std::vector<ncnn::vk_specialization_type> specialization(3);
+    specialization[0].u32 = activation;
+    specialization[1].u32 = has_limit ? 1u : 0u;
+    specialization[2].u32 = packed_mode;
+    const uint64_t variant = static_cast<uint64_t>(activation)
+                             | (has_limit ? 8ull : 0ull)
+                             | (static_cast<uint64_t>(packed_mode) << 4);
+    return create_pipeline(context, qnk_swiglu_grouped_shader,
+                           static_cast<int>(sizeof(qnk_swiglu_grouped_shader) - 1),
+                           option, 0, 0x2000000000000000ull | variant, 128, destination, specialization);
 }
 
 // Fills the wave row table. Gate/up entries point at the gathered activation
@@ -906,9 +942,6 @@ static bool record_grouped_expert_wave(GroupedExpertWave& wave,
     // order for the downstream combine.
     if (outputs.size() < expert_count)
         outputs.resize(expert_count);
-    const auto expert_at = [&wave](uint32_t position) {
-        return wave.order.empty() ? position : wave.order[position];
-    };
 
     for (uint32_t chunk = 0; chunk < chunk_count; ++chunk)
     {
@@ -939,7 +972,7 @@ static bool record_grouped_expert_wave(GroupedExpertWave& wave,
         for (uint32_t slot = 0; slot < grouped_expert_slots; ++slot)
         {
             if (slot < count)
-                bindings[1 + slot] = wave.gate_slots[expert_at(first + slot)].weight_storage;
+                bindings[1 + slot] = wave.gate_slots[grouped_expert_at(wave, first + slot)].weight_storage;
             else
                 bindings[1 + slot].release();
         }
@@ -965,12 +998,32 @@ static bool record_grouped_expert_wave(GroupedExpertWave& wave,
         dispatch.c = static_cast<int>(count);
         cmd.record_pipeline_readonly(wave.gate_up.pipeline.get(), bindings, readonly, constants, dispatch);
 
+        if (wave.swiglu.pipeline)
+        {
+            swiglu_bindings.resize(4);
+            swiglu_bindings[0] = gate_chunk;
+            swiglu_bindings[1] = intermediate_chunk;
+            swiglu_bindings[2] = gate_chunk;
+            swiglu_bindings[3] = row_table_gpu;
+            swiglu_constants.resize(5);
+            swiglu_constants[0].u32 = wave.swiglu.intermediate_columns;
+            swiglu_constants[1].u32 = rows_per_slot;
+            swiglu_constants[2].f = wave.swiglu.activation_limit;
+            swiglu_constants[3].u32 = first;
+            swiglu_constants[4].u32 = count;
+            ncnn::VkMat swiglu_dispatch;
+            swiglu_dispatch.w = static_cast<int>(wave.swiglu.intermediate_columns);
+            swiglu_dispatch.h = static_cast<int>(rows_per_slot);
+            swiglu_dispatch.c = static_cast<int>(count);
+            cmd.record_pipeline_readonly(wave.swiglu.pipeline.get(), swiglu_bindings,
+                                         {1, 0, 1, 1}, swiglu_constants, swiglu_dispatch);
+        }
         // Per-Expert SwiGLU keeps the activation and packing of the existing
         // chain; the slot views are the only difference.
-        for (uint32_t slot = 0; slot < count; ++slot)
+        for (uint32_t slot = 0; slot < count && !wave.swiglu.pipeline; ++slot)
         {
             QnkExpert_vulkan::PhaseScratch& ps = scratches[slot];
-            const GroupedExpertSlot& expert_slot = wave.gate_slots[expert_at(first + slot)];
+            const GroupedExpertSlot& expert_slot = wave.gate_slots[grouped_expert_at(wave, first + slot)];
             const uint32_t rows = expert_slot.rows;
             ps.gate_gpu = row_view(gate_chunk, static_cast<size_t>(slot) * rows_per_slot, rows);
             ps.intermediate_gpu = row_view(intermediate_chunk,
@@ -989,7 +1042,7 @@ static bool record_grouped_expert_wave(GroupedExpertWave& wave,
         for (uint32_t slot = 0; slot < grouped_expert_slots; ++slot)
         {
             if (slot < count)
-                bindings[1 + slot] = wave.down_slots[expert_at(first + slot)].weight_storage;
+                bindings[1 + slot] = wave.down_slots[grouped_expert_at(wave, first + slot)].weight_storage;
             else
                 bindings[1 + slot].release();
         }
@@ -1013,7 +1066,7 @@ static bool record_grouped_expert_wave(GroupedExpertWave& wave,
 
         for (uint32_t slot = 0; slot < count; ++slot)
         {
-            const uint32_t expert_index = expert_at(first + slot);
+            const uint32_t expert_index = grouped_expert_at(wave, first + slot);
             const GroupedExpertSlot& expert_slot = wave.down_slots[expert_index];
             const ExpertRequest& request = requests[expert_slot.request_index];
             ncnn::VkMat output_view = row_view(output_chunk,
@@ -1027,7 +1080,9 @@ static bool record_grouped_expert_wave(GroupedExpertWave& wave,
         }
     }
 
-    wave.dispatch_count = static_cast<uint64_t>(chunk_count) * 2u + expert_count;
+    wave.dispatch_count = static_cast<uint64_t>(chunk_count) * 2u
+                          + (wave.swiglu.pipeline ? static_cast<uint64_t>(chunk_count)
+                                                  : static_cast<uint64_t>(expert_count));
     return true;
 }
 
@@ -1166,7 +1221,7 @@ bool VulkanExpertBackend::forward_device_batch(Span<const ExpertRequest> request
                                 rows_staging, slot.staging_allocator))
         return false;
 
-    std::mutex& command_mutex = context->command_mutex();
+    Mutex& command_mutex = context->command_mutex();
     command_mutex.lock();
     const bool wave_ok = [&]() -> bool {
         if (!shared_single_row && !input_gather_pipeline
@@ -1237,6 +1292,18 @@ bool VulkanExpertBackend::forward_device_batch(Span<const ExpertRequest> request
                                            return selection.entry->qnk_operation != nullptr
                                                   && !selection.entry->qnk_operation->has_router_gate();
                                        });
+
+            // Prefill waves write every routed Expert into one contiguous output
+            // buffer so the deferred MoeCombine can consume them as a single
+            // dispatch instead of one dispatch per active Expert.
+            ncnn::VkMat wave_output_storage;
+            if (phased_qnk && !shared_single_row && !region && total_rows != 0)
+            {
+                wave_output_storage.create(static_cast<int>(output_columns), static_cast<int>(total_rows),
+                                           sizeof(float), context->blob_allocator());
+                if (wave_output_storage.empty())
+                    return false;
+            }
 
             GroupedExpertWave grouped;
 
@@ -1338,7 +1405,10 @@ bool VulkanExpertBackend::forward_device_batch(Span<const ExpertRequest> request
                         const ExpertRequest& request = requests[selection.request_index];
                         const QnkExpert_vulkan::Implementation& expert = *selection.entry->qnk_operation->d;
                         bool matches = !expert.up && !expert.router_gate && expert.gate_up && expert.down
-                                       && expert.intermediate_columns == grouped.intermediate_columns;
+                                       && expert.intermediate_columns == grouped.intermediate_columns
+                                       && expert.activation == first_expert.activation
+                                       && expert.activation_limit == first_expert.activation_limit
+                                       && expert.interleave_gate_up_rows == first_expert.interleave_gate_up_rows;
                         if (matches && idx != 0)
                         {
                             GroupedExpertPass gate_plan;
@@ -1409,6 +1479,24 @@ bool VulkanExpertBackend::forward_device_batch(Span<const ExpertRequest> request
                                                                    grouped.gate_up.pipeline)
                                  && create_grouped_expert_pipeline(context, option, grouped.down.weight_type,
                                                                    grouped.down.pipeline);
+                if (grouped.active)
+                {
+                    const uint32_t act_code = first_expert.activation == ExpertActivation::GptOssSwiGlu ? 0u
+                                              : first_expert.activation == ExpertActivation::GeluTanh   ? 3u
+                                              : first_expert.activation == ExpertActivation::Relu2      ? 4u
+                                                                                                        : 1u;
+                    const bool has_limit = first_expert.activation_limit > 0.0f;
+                    const uint32_t packed_mode = first_expert.interleave_gate_up_rows ? 0u : 1u;
+                    // The grouped pass is an optimization; if the pipeline cannot be
+                    // created the wave keeps the per-Expert activation dispatch.
+                    if (create_grouped_swiglu_pipeline(context, option, act_code, has_limit, packed_mode,
+                                                       grouped.swiglu.pipeline))
+                    {
+                        grouped.swiglu.intermediate_columns = grouped.intermediate_columns;
+                        grouped.swiglu.packed_mode = packed_mode;
+                        grouped.swiglu.activation_limit = first_expert.activation_limit;
+                    }
+                }
                 if (!grouped.active)
                 {
                     grouped.gate_slots.clear();
@@ -1433,7 +1521,7 @@ bool VulkanExpertBackend::forward_device_batch(Span<const ExpertRequest> request
             }
             else if (phased_qnk)
             {
-                static constexpr size_t phased_chunk_size = 64;
+                static const size_t phased_chunk_size = 64;
                 std::vector<ncnn::VkMat> chunk_inputs;
                 std::vector<QnkExpert_vulkan::PhaseScratch> chunk_scratches;
                 chunk_inputs.reserve(phased_chunk_size);
@@ -1453,8 +1541,12 @@ bool VulkanExpertBackend::forward_device_batch(Span<const ExpertRequest> request
                         ncnn::VkMat input_view = aligned_row_view(input_gpu, shared_single_row ? 0 : offset,
                                                                   request.rows(), cmd, option, context,
                                                                   aligned_inputs, selected.size());
-                        ncnn::VkMat output_gpu(static_cast<int>(output_columns), static_cast<int>(request.rows()),
-                                               sizeof(float), context->blob_allocator());
+                        ncnn::VkMat output_gpu = wave_output_storage.empty()
+                                                     ? ncnn::VkMat()
+                                                     : row_view(wave_output_storage, offset, request.rows());
+                        if (wave_output_storage.empty())
+                            output_gpu.create(static_cast<int>(output_columns), static_cast<int>(request.rows()),
+                                              sizeof(float), context->blob_allocator());
                         if (input_view.empty() || output_gpu.empty())
                             return false;
                         chunk_inputs.push_back(input_view);

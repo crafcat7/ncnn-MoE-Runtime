@@ -10,7 +10,6 @@
 #include "backends/vulkan/net/layer_head.h"
 #include "ncnn/moe/compat.h"
 
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -148,7 +147,7 @@ void LatentLayerWorkspace_vulkan::reset()
     const auto post_owner = d->ffn_post;
     const auto combine_owner = d->combiner;
     {
-        std::mutex& command_mutex = context_owner->command_mutex();
+        Mutex& command_mutex = context_owner->command_mutex();
         command_mutex.lock();
         d->clear_buffers();
         command_mutex.unlock();
@@ -222,7 +221,7 @@ bool LatentLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     auto lease = context->acquire_transfer_slot();
     auto& slot = lease.slot();
     auto& state = context->runtime_state();
-    std::mutex& command_mutex = context->command_mutex();
+    Mutex& command_mutex = context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         std::vector<ncnn::VkMat> combine_storage;
@@ -350,7 +349,7 @@ bool LatentLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan> inputs
     if (!pending)
         return false;
 
-    std::mutex& command_mutex = workspace.d->context->command_mutex();
+    Mutex& command_mutex = workspace.d->context->command_mutex();
     command_mutex.lock();
     workspace.d->pending.clear();
     workspace.d->pending_device.reset();
@@ -369,7 +368,7 @@ bool LatentLayer_vulkan::defer_combine(ActivationBuffer& combined,
         return false;
     }
 
-    std::mutex& command_mutex = workspace.d->context->command_mutex();
+    Mutex& command_mutex = workspace.d->context->command_mutex();
     command_mutex.lock();
     workspace.d->pending_device.reset();
     workspace.d->pending_combine.reset();
@@ -384,7 +383,7 @@ bool LatentLayer_vulkan::defer_combine(std::shared_ptr<const DeviceTensor_vulkan
     if (!workspace.active())
         return false;
 
-    std::mutex& command_mutex = workspace.d->context->command_mutex();
+    Mutex& command_mutex = workspace.d->context->command_mutex();
     command_mutex.lock();
     workspace.d->pending.clear();
     workspace.d->pending_combine.reset();
@@ -404,7 +403,7 @@ bool LatentLayer_vulkan::materialize_hidden(LatentLayerWorkspace_vulkan& workspa
     auto lease = impl.context->acquire_transfer_slot();
     auto& slot = lease.slot();
     auto& state = impl.context->runtime_state();
-    std::mutex& command_mutex = impl.context->command_mutex();
+    Mutex& command_mutex = impl.context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         std::vector<ncnn::VkMat> combine_storage;
@@ -473,7 +472,7 @@ bool LatentLayer_vulkan::finish(LatentLayerWorkspace_vulkan& workspace,
     auto lease = impl.context->acquire_transfer_slot();
     auto& slot = lease.slot();
     auto& state = impl.context->runtime_state();
-    std::mutex& command_mutex = impl.context->command_mutex();
+    Mutex& command_mutex = impl.context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         std::vector<ncnn::VkMat> combine_storage;

@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <ctime>
 #include <fstream>
-#include <functional>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -1150,13 +1149,87 @@ struct Tokenizer::EncodeScratch
     std::string normalized;
 };
 
-Tokenizer::Tokenizer() = default;
+Tokenizer::Tokenizer()
+    : family(Family::None),
+      ignore_merges(false),
+      tiktoken_bpe(false),
+      merge_leading_system_messages(false),
+      plain(false),
+      gemma4_empty_thought_channel(false),
+      vision_start_id(0),
+      vision_count(0)
+{
+    byte_ids.fill(0);
+}
 
-Tokenizer::~Tokenizer() = default;
+Tokenizer::~Tokenizer()
+{
+}
 
-Tokenizer::Tokenizer(Tokenizer&&) noexcept = default;
+Tokenizer::Tokenizer(Tokenizer&& other) noexcept
+    : index(std::move(other.index)),
+      bytes(std::move(other.bytes)),
+      merges(std::move(other.merges)),
+      raw_piece_ids(std::move(other.raw_piece_ids)),
+      added_token_trie(std::move(other.added_token_trie)),
+      stops(std::move(other.stops)),
+      byte_ids(other.byte_ids),
+      rstrip(std::move(other.rstrip)),
+      char_ids(std::move(other.char_ids)),
+      family(other.family),
+      ignore_merges(other.ignore_merges),
+      tiktoken_bpe(other.tiktoken_bpe),
+      merge_leading_system_messages(other.merge_leading_system_messages),
+      plain(other.plain),
+      gemma4_empty_thought_channel(other.gemma4_empty_thought_channel),
+      vision_prefix(std::move(other.vision_prefix)),
+      vision_suffix(std::move(other.vision_suffix)),
+      vision_start_id(other.vision_start_id),
+      vision_count(other.vision_count)
+{
+    other.family = Family::None;
+    other.ignore_merges = false;
+    other.tiktoken_bpe = false;
+    other.merge_leading_system_messages = false;
+    other.plain = false;
+    other.gemma4_empty_thought_channel = false;
+    other.vision_start_id = 0;
+    other.vision_count = 0;
+}
 
-Tokenizer& Tokenizer::operator=(Tokenizer&&) noexcept = default;
+Tokenizer& Tokenizer::operator=(Tokenizer&& other) noexcept
+{
+    if (this == &other)
+        return *this;
+    index = std::move(other.index);
+    bytes = std::move(other.bytes);
+    merges = std::move(other.merges);
+    raw_piece_ids = std::move(other.raw_piece_ids);
+    added_token_trie = std::move(other.added_token_trie);
+    stops = std::move(other.stops);
+    byte_ids = other.byte_ids;
+    rstrip = std::move(other.rstrip);
+    char_ids = std::move(other.char_ids);
+    family = other.family;
+    ignore_merges = other.ignore_merges;
+    tiktoken_bpe = other.tiktoken_bpe;
+    merge_leading_system_messages = other.merge_leading_system_messages;
+    plain = other.plain;
+    gemma4_empty_thought_channel = other.gemma4_empty_thought_channel;
+    vision_prefix = std::move(other.vision_prefix);
+    vision_suffix = std::move(other.vision_suffix);
+    vision_start_id = other.vision_start_id;
+    vision_count = other.vision_count;
+    other.family = Family::None;
+    other.ignore_merges = false;
+    other.tiktoken_bpe = false;
+    other.merge_leading_system_messages = false;
+    other.plain = false;
+    other.gemma4_empty_thought_channel = false;
+    other.vision_start_id = 0;
+    other.vision_count = 0;
+    return *this;
+}
 
 bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size)
 {
@@ -1371,7 +1444,7 @@ bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_
         }
     }
 
-    constexpr size_t max_bytes = 64 * 1024 * 1024;
+    const size_t max_bytes = 64 * 1024 * 1024;
     std::array<int16_t, 512> byte_for_symbol;
     byte_for_symbol.fill(-1);
     std::array<uint32_t, 256> symbol_for_byte{};
@@ -1595,8 +1668,8 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
             }
             return value;
         }()};
-    static constexpr uint32_t max_id = 1000000;
-    static constexpr size_t max_bytes = 64 * 1024 * 1024;
+    static const uint32_t max_id = 1000000;
+    static const size_t max_bytes = 64 * 1024 * 1024;
 
     FilePath tokenizer_path = FilePath(asset_directory) / "tokenizer.json";
     uint64_t tokenizer_size = 0;
@@ -2777,10 +2850,10 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
 
 bool Tokenizer::load_qwen4(const std::string& model_directory, size_t vocabulary_size)
 {
-    static constexpr uint32_t max_id = 1000000;
-    static constexpr size_t max_bytes = 64 * 1024 * 1024;
-    static constexpr size_t base_vocab_size = 248044;
-    static constexpr size_t total_vocab_size = 248320;
+    static const uint32_t max_id = 1000000;
+    static const size_t max_bytes = 64 * 1024 * 1024;
+    static const size_t base_vocab_size = 248044;
+    static const size_t total_vocab_size = 248320;
     if (vocabulary_size != 0 && vocabulary_size != total_vocab_size)
         return false;
 
@@ -3594,9 +3667,9 @@ void Tokenizer::encode_impl(StringView text,
     if (text.empty())
         return;
 
-    constexpr size_t cache_entries = 256;
-    constexpr size_t cache_chunk_bytes = 256;
-    constexpr size_t cache_limit = 64 * 1024;
+    const size_t cache_entries = 256;
+    const size_t cache_chunk_bytes = 256;
+    const size_t cache_limit = 64 * 1024;
     auto& cache = scratch.cache;
 
     const bool markless = family == Family::Qwen3 || family == Family::Ling;

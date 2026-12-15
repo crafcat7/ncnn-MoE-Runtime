@@ -2,8 +2,6 @@
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <functional>
-#include <mutex>
 #include <unordered_map>
 #include <utility>
 
@@ -260,7 +258,7 @@ private:
     std::vector<std::shared_ptr<ExpertBackend>> backends;
     std::vector<uint32_t> residency_group_devices;
     std::unordered_map<uint32_t, size_t> device_to_backend;
-    mutable std::mutex placement_mutex;
+    mutable Mutex placement_mutex;
     std::unordered_map<std::string, size_t> key_placements;
     bool key_sharded = false;
 };

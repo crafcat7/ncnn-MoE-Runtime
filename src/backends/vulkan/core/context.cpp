@@ -11,22 +11,39 @@
 #include <layer.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <thread>
 #include <utility>
 
 namespace ncnn {
 namespace moe {
 
-// Lock-free MPSC stack node holding a deferred layer/pipeline cleanup callback.
 struct VulkanContext::RetiredCallbackNode
 {
-    std::function<void()> fn;
+    VulkanContext::RetireFunc fn;
+    void* userdata;
     RetiredCallbackNode* next;
 };
+
+struct RetiredLayerData
+{
+    ncnn::Layer* layer;
+    ncnn::Option opt;
+};
+
+static void destroy_retired_pipeline(void* userdata)
+{
+    delete static_cast<std::shared_ptr<ncnn::Pipeline>*>(userdata);
+}
+
+static void destroy_retired_layer(void* userdata)
+{
+    RetiredLayerData* data = static_cast<RetiredLayerData*>(userdata);
+    data->layer->destroy_pipeline(data->opt);
+    delete data->layer;
+    delete data;
+}
 
 static ncnn::Option source_act_opt(const ncnn::Option& opt, DType src_dtype)
 {
@@ -341,7 +358,7 @@ int wait_cmd(ncnn::VkCompute& cmd, const ncnn::VulkanDevice* probe_device,
         if (probe == VK_ERROR_DEVICE_LOST)
             return ret;
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        sleep_ms(1);
     }
 }
 
@@ -357,7 +374,7 @@ void drain_queue_family(const ncnn::VulkanDevice* device, uint32_t family,
     for (VkQueue& q : queues)
     {
         while (!(q = device->acquire_queue(family)))
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            sleep_ms(1);
     }
 
     for (VkQueue q : queues)
@@ -366,7 +383,7 @@ void drain_queue_family(const ncnn::VulkanDevice* device, uint32_t family,
              res != VK_SUCCESS && res != VK_ERROR_DEVICE_LOST;
              res = vkQueueWaitIdle(q))
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            sleep_ms(1);
         }
     }
 
@@ -416,7 +433,7 @@ bool create_pipeline(const std::shared_ptr<VulkanContext>& ctx,
 
     if (lock_create)
     {
-        std::mutex& cmd_mutex = ctx->command_mutex();
+        Mutex& cmd_mutex = ctx->command_mutex();
         cmd_mutex.lock();
         try
         {
@@ -498,10 +515,16 @@ std::shared_ptr<ncnn::Layer> own_vk_layer(const std::shared_ptr<VulkanContext>& 
     if (!layer)
         return {};
     return std::shared_ptr<ncnn::Layer>(layer, [ctx = ctx, opt](ncnn::Layer* l) mutable {
-        ctx->retire([l, opt]() {
+        try
+        {
+            RetiredLayerData* data = new RetiredLayerData{l, opt};
+            ctx->retire(&destroy_retired_layer, data);
+        }
+        catch (...)
+        {
             l->destroy_pipeline(opt);
             delete l;
-        });
+        }
         ctx.reset();
     });
 }
@@ -557,10 +580,40 @@ void compute_yarn_inv_freq(uint32_t rope_dim, uint32_t active_dim, float theta,
 
 // --- VkTransferLease / VulkanContext -----------------------------------------
 
-VkTransferLease::VkTransferLease(VkTransferSlot& slot, std::unique_lock<std::mutex> _lock)
-    : transfer_slot(&slot),
-      lock(std::move(_lock))
+VkTransferLease::VkTransferLease(VkTransferSlot& slot)
+    : transfer_slot(&slot)
 {
+}
+
+VkTransferLease::~VkTransferLease()
+{
+    release();
+}
+
+VkTransferLease::VkTransferLease(VkTransferLease&& other) noexcept
+    : transfer_slot(other.transfer_slot)
+{
+    other.transfer_slot = 0;
+}
+
+VkTransferLease& VkTransferLease::operator=(VkTransferLease&& other) noexcept
+{
+    if (this != &other)
+    {
+        release();
+        transfer_slot = other.transfer_slot;
+        other.transfer_slot = 0;
+    }
+    return *this;
+}
+
+void VkTransferLease::release() noexcept
+{
+    if (transfer_slot)
+    {
+        transfer_slot->in_use.store(0);
+        transfer_slot = 0;
+    }
 }
 
 VulkanContext::VulkanContext(ncnn::VulkanDevice* device, VulkanRuntimePtr _runtime, uint64_t opt_flags)
@@ -650,6 +703,8 @@ void VulkanContext::release_resources() noexcept
 
     blob_alloc = nullptr;
     cm2_scratch_buffer.release();
+    bf16_weight_scratch_buffer.release();
+    bf16_weight_alloc.reset();
     iq_grid_buffer.release();
     kv_alloc.reset();
     graph_allocator.reset();
@@ -677,7 +732,7 @@ void VulkanContext::load_iq_grids() noexcept
 {
     try
     {
-        constexpr size_t total_words = 5376;
+        const size_t total_words = 5376;
         if (!kv_alloc || !staging_alloc)
             return;
 
@@ -750,6 +805,43 @@ ncnn::VkMat VulkanContext::cm2_scratch(int w, int h, size_t elemsize)
     return view;
 }
 
+ncnn::VkMat VulkanContext::bf16_weight_scratch(uint64_t bytes)
+{
+    // One fixed allocation serves every decoded dense projection: a projection
+    // larger than the scratch keeps the scalar path, and the buffer never grows
+    // or gets freed mid-session (releasing a buffer the command buffer references
+    // produced VK_ERROR_DEVICE_LOST, and freeing/reallocating the block between
+    // generations collapsed Q4 prefill on the 16 GB card).
+    const uint64_t kScratchBytes = bf16_weight_scratch_capacity();
+    if (bytes == 0 || bytes > kScratchBytes)
+        return {};
+    if (bf16_weight_scratch_buffer.empty())
+    {
+        bf16_weight_alloc.reset(new VkWeightAllocator(device(), kScratchBytes));
+        bf16_weight_scratch_buffer.create(static_cast<int>(kScratchBytes), sizeof(uint8_t), 1,
+                                          bf16_weight_alloc.get());
+        if (bf16_weight_scratch_buffer.empty())
+        {
+            bf16_weight_alloc.reset();
+            return {};
+        }
+    }
+    ncnn::VkMat view = bf16_weight_scratch_buffer;
+    view.dims = 1;
+    view.w = static_cast<int>(bytes / sizeof(uint32_t));
+    view.h = 1;
+    view.d = 1;
+    view.c = 1;
+    view.elemsize = sizeof(uint32_t);
+    view.elempack = 1;
+    view.cstep = static_cast<size_t>(view.w);
+#if NCNN_BATCH
+    view.n = 1;
+    view.nstep = static_cast<size_t>(view.w);
+#endif
+    return view;
+}
+
 bool VulkanContext::reserve_graph_compute(uint64_t bytes)
 {
     if (graph_allocator->reserve(bytes))
@@ -778,9 +870,13 @@ std::shared_ptr<VulkanContext> VulkanContext::find(uint32_t requested_device,
                                       ? static_cast<uint32_t>(ncnn::get_default_gpu_index())
                                       : requested_device;
 
+    VulkanContextKey key;
+    key.device_index = device_index;
+    key.opt_flags = opt_flags;
+
     runtime->ctx_mutex.lock();
-    const auto it = runtime->contexts.find({device_index, opt_flags});
-    std::shared_ptr<VulkanContext> found = it == runtime->contexts.end() ? std::shared_ptr<VulkanContext>{} : it->second.lock();
+    std::unordered_map<VulkanContextKey, std::weak_ptr<VulkanContext>, VulkanContextKeyHash>::const_iterator it = runtime->contexts.find(key);
+    std::shared_ptr<VulkanContext> found = it == runtime->contexts.end() ? std::shared_ptr<VulkanContext>() : it->second.lock();
     runtime->ctx_mutex.unlock();
     return found;
 }
@@ -828,10 +924,11 @@ std::shared_ptr<VulkanContext> VulkanContext::acquire(uint32_t requested_device,
     std::shared_ptr<VulkanContext> ctx;
     try
     {
-        const auto it = runtime->contexts.find(key);
+        std::unordered_map<VulkanContextKey, std::weak_ptr<VulkanContext>, VulkanContextKeyHash>::iterator it = runtime->contexts.find(key);
         if (it != runtime->contexts.end())
         {
-            if (auto existing = it->second.lock())
+            std::shared_ptr<VulkanContext> existing = it->second.lock();
+            if (existing)
             {
                 runtime->ctx_mutex.unlock();
                 return existing;
@@ -861,7 +958,7 @@ std::shared_ptr<const std::vector<uint32_t>> VulkanContext::shader_binary(const 
     std::shared_ptr<const std::vector<uint32_t>> result;
     try
     {
-        const auto it = shader_binaries.find(key);
+        std::unordered_map<ShaderKey, std::shared_ptr<const std::vector<uint32_t>>, ShaderKeyHash>::const_iterator it = shader_binaries.find(key);
         if (it != shader_binaries.end())
         {
             result = it->second;
@@ -892,12 +989,16 @@ std::shared_ptr<const std::vector<uint32_t>> VulkanContext::shader_binary(const 
 
 std::shared_ptr<ncnn::Pipeline> VulkanContext::find_pipeline(const char* src, uint64_t variant) const
 {
+    ShaderKey key;
+    key.src = src;
+    key.variant = variant;
+
     pipeline_cache_mutex.lock();
     std::shared_ptr<ncnn::Pipeline> found;
     try
     {
-        const auto it = pipelines.find({src, variant});
-        found = it == pipelines.end() ? std::shared_ptr<ncnn::Pipeline>{} : it->second;
+        std::unordered_map<ShaderKey, std::shared_ptr<ncnn::Pipeline>, ShaderKeyHash>::const_iterator it = pipelines.find(key);
+        found = it == pipelines.end() ? std::shared_ptr<ncnn::Pipeline>() : it->second;
     }
     catch (...)
     {
@@ -916,14 +1017,14 @@ std::shared_ptr<ncnn::Pipeline> VulkanContext::cache_pipeline(const char* src, u
     try
     {
         const ShaderKey key{src, variant};
-        const auto existing = pipelines.find(key);
+        std::unordered_map<ShaderKey, std::shared_ptr<ncnn::Pipeline>, ShaderKeyHash>::iterator existing = pipelines.find(key);
         if (existing != pipelines.end())
         {
             out = existing->second;
         }
         else
         {
-            auto inserted = pipelines.emplace(key, std::move(pipe));
+            std::pair<std::unordered_map<ShaderKey, std::shared_ptr<ncnn::Pipeline>, ShaderKeyHash>::iterator, bool> inserted = pipelines.emplace(key, std::move(pipe));
             out = inserted.first->second;
         }
     }
@@ -935,19 +1036,25 @@ std::shared_ptr<ncnn::Pipeline> VulkanContext::cache_pipeline(const char* src, u
     pipeline_cache_mutex.unlock();
     if (pipe)
     {
-        std::shared_ptr<ncnn::Pipeline> dup = std::move(pipe);
-        retire([dup]() mutable { dup.reset(); });
+        try
+        {
+            std::shared_ptr<ncnn::Pipeline>* holder = new std::shared_ptr<ncnn::Pipeline>(std::move(pipe));
+            retire(&destroy_retired_pipeline, holder);
+        }
+        catch (...)
+        {
+        }
     }
     return out;
 }
 
-void VulkanContext::retire(std::function<void()> fn) noexcept
+void VulkanContext::retire(RetireFunc fn, void* userdata) noexcept
 {
     if (!fn)
         return;
     try
     {
-        RetiredCallbackNode* node = new RetiredCallbackNode{std::move(fn), 0};
+        RetiredCallbackNode* node = new RetiredCallbackNode{fn, userdata, 0};
         void* head = retired_head.load();
         for (;;)
         {
@@ -958,6 +1065,7 @@ void VulkanContext::retire(std::function<void()> fn) noexcept
     }
     catch (...)
     {
+        fn(userdata);
     }
 }
 
@@ -979,7 +1087,7 @@ void VulkanContext::drain_retired() noexcept
         RetiredCallbackNode* next = ordered->next;
         try
         {
-            ordered->fn();
+            ordered->fn(ordered->userdata);
         }
         catch (...)
         {
@@ -991,14 +1099,19 @@ void VulkanContext::drain_retired() noexcept
 
 VkTransferLease VulkanContext::acquire_transfer_slot()
 {
-    const size_t idx = static_cast<size_t>(next_transfer_slot.fetch_add(1)) % transfer_slots.size();
-    VkTransferSlot& slot = transfer_slots[idx];
-
-    std::unique_lock<std::mutex> lock(slot.mutex, std::try_to_lock);
-    if (!lock.owns_lock())
-        lock.lock();
-
-    return VkTransferLease(slot, std::move(lock));
+    const size_t n = transfer_slots.size();
+    const size_t start = static_cast<size_t>(next_transfer_slot.fetch_add(1)) % n;
+    for (;;)
+    {
+        for (size_t attempt = 0; attempt < n; ++attempt)
+        {
+            VkTransferSlot& slot = transfer_slots[(start + attempt) % n];
+            int32_t expected = 0;
+            if (slot.in_use.compare_exchange(&expected, 1))
+                return VkTransferLease(slot);
+        }
+        cpu_pause();
+    }
 }
 
 // --- Public vulkan.h entry points --------------------------------------------

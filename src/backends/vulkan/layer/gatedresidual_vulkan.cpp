@@ -9,7 +9,6 @@
 #include <pipeline.h>
 
 #include <limits>
-#include <mutex>
 #include <vector>
 
 namespace ncnn {
@@ -117,7 +116,7 @@ GatedResidual_vulkan::~GatedResidual_vulkan()
 {
     if (d->context)
     {
-        std::mutex& cmd_mutex = d->context->command_mutex();
+        Mutex& cmd_mutex = d->context->command_mutex();
         cmd_mutex.lock();
         d->norm.release();
         cmd_mutex.unlock();
@@ -165,7 +164,7 @@ std::shared_ptr<GatedResidual_vulkan> GatedResidual_vulkan::create(const WeightS
     impl.epsilon = descriptor.norm_epsilon;
     impl.offset = descriptor.norm_weight_offset;
 
-    std::mutex& cmd_mutex = impl.context->command_mutex();
+    Mutex& cmd_mutex = impl.context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try

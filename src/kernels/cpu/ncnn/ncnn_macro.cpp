@@ -22,12 +22,9 @@
 #include <platform.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <memory>
-#include <mutex>
 #include <vector>
 
 #if defined(_OPENMP)
@@ -135,48 +132,38 @@ public:
     }
 };
 
-static std::shared_ptr<const LinearPack> get_linear_pack(const float* w,
-                                                         uint32_t out_cols,
-                                                         uint32_t in_cols,
-                                                         std::shared_ptr<const CpuPack>* slot)
+static const LinearPack* get_linear_pack(const float* w,
+                                         uint32_t out_cols,
+                                         uint32_t in_cols,
+                                         AtomicPtr* slot)
 {
-    if (slot != nullptr)
-    {
-        const std::shared_ptr<const CpuPack> fast = std::atomic_load_explicit(slot, std::memory_order_acquire);
-        if (fast)
-        {
-            const auto* pack = static_cast<const LinearPack*>(fast.get());
-            if (pack->out_cols == out_cols && pack->in_cols == in_cols && pack->layer != nullptr)
-                return std::static_pointer_cast<const LinearPack>(fast);
-        }
-    }
+    if (slot == 0)
+        return 0;
+
+    const LinearPack* fast = static_cast<const LinearPack*>(slot->load());
+    if (fast != 0 && fast->out_cols == out_cols && fast->in_cols == in_cols && fast->layer != nullptr)
+        return fast;
 
     // Shard build mutexes by weight address to serialize only the cold pack.
-    static std::mutex build_locks[64];
+    static Mutex build_locks[64];
     const uintptr_t addr = reinterpret_cast<uintptr_t>(w);
-    std::mutex& build_mutex = build_locks[(addr >> 6) & 63u];
+    Mutex& build_mutex = build_locks[(addr >> 6) & 63u];
     build_mutex.lock();
+    LinearPack* built = 0;
     try
     {
-        if (slot != nullptr)
+        const LinearPack* cached = static_cast<const LinearPack*>(slot->load());
+        if (cached != 0 && cached->out_cols == out_cols && cached->in_cols == in_cols && cached->layer != nullptr)
         {
-            const std::shared_ptr<const CpuPack> cached = std::atomic_load_explicit(slot, std::memory_order_acquire);
-            if (cached)
-            {
-                const auto* pack = static_cast<const LinearPack*>(cached.get());
-                if (pack->out_cols == out_cols && pack->in_cols == in_cols && pack->layer != nullptr)
-                {
-                    build_mutex.unlock();
-                    return std::static_pointer_cast<const LinearPack>(cached);
-                }
-            }
+            build_mutex.unlock();
+            return cached;
         }
 
         // Always pack using canonical host threads so an OpenMP worker never pins nt = 1.
         const int nt = (static_cast<uint64_t>(out_cols) * in_cols >= 512ull * 1024)
                            ? ncnn_max_threads()
                            : 1;
-        auto built = std::make_shared<LinearPack>();
+        built = new LinearPack();
         built->out_cols = out_cols;
         built->in_cols = in_cols;
         built->nt = nt;
@@ -186,8 +173,9 @@ static std::shared_ptr<const LinearPack> get_linear_pack(const float* w,
         auto* raw = static_cast<ncnn::Gemm*>(ncnn::create_layer_cpu(ncnn::LayerType::Gemm));
         if (raw == nullptr)
         {
+            delete built;
             build_mutex.unlock();
-            return {};
+            return 0;
         }
         built->layer = raw;
         pd.set(0, 1.0f);
@@ -205,8 +193,9 @@ static std::shared_ptr<const LinearPack> get_linear_pack(const float* w,
         pd.set(13, 1);
         if (raw->load_param(pd) != 0)
         {
+            delete built;
             build_mutex.unlock();
-            return {};
+            return 0;
         }
         // Weight storage is immutable for the model lifetime; wrap without copy.
         raw->B_data = mat_view(w, out_cols, in_cols);
@@ -214,8 +203,9 @@ static std::shared_ptr<const LinearPack> get_linear_pack(const float* w,
         auto* raw = static_cast<ncnn::InnerProduct*>(ncnn::create_layer_cpu(ncnn::LayerType::InnerProduct));
         if (raw == nullptr)
         {
+            delete built;
             build_mutex.unlock();
-            return {};
+            return 0;
         }
         built->layer = raw;
         const int weight_size = static_cast<int>(static_cast<uint64_t>(out_cols) * in_cols);
@@ -224,8 +214,9 @@ static std::shared_ptr<const LinearPack> get_linear_pack(const float* w,
         pd.set(2, weight_size);
         if (raw->load_param(pd) != 0)
         {
+            delete built;
             build_mutex.unlock();
-            return {};
+            return 0;
         }
         // Weight storage is immutable for the model lifetime; wrap without copy.
         raw->weight_data = mat_view_1d(w, static_cast<size_t>(weight_size));
@@ -234,18 +225,19 @@ static std::shared_ptr<const LinearPack> get_linear_pack(const float* w,
         const ncnn::Option opt = make_opt(nt);
         if (raw->create_pipeline(opt) != 0)
         {
+            delete built;
             build_mutex.unlock();
-            return {};
+            return 0;
         }
 
         built->pack_bytes = static_cast<uint64_t>(out_cols) * in_cols * sizeof(float);
-        if (slot != nullptr)
-            std::atomic_store_explicit(slot, std::shared_ptr<const CpuPack>(built), std::memory_order_release);
+        slot->store(built);
         build_mutex.unlock();
         return built;
     }
     catch (...)
     {
+        delete built;
         build_mutex.unlock();
         throw;
     }
@@ -260,7 +252,7 @@ static bool f32_linear(const float* w,
                        float* out,
                        size_t out_stride,
                        int threads,
-                       std::shared_ptr<const CpuPack>* pack,
+                       AtomicPtr* pack,
                        bool allow_pack)
 {
     if (!allow_pack || pack == nullptr || w == nullptr || in == nullptr || out == nullptr)
@@ -286,7 +278,7 @@ static bool f32_linear(const float* w,
     if (elems > int_max || rows > int_max)
         return false;
 
-    const std::shared_ptr<const LinearPack> cached = get_linear_pack(w, out_cols, in_cols, pack);
+    const LinearPack* cached = get_linear_pack(w, out_cols, in_cols, pack);
     if (!cached)
         return false;
     // Bypass thread-local pool for large workspaces so peak buffers return immediately to the OS.
@@ -392,7 +384,8 @@ static bool run_norm_layer(const ncnn::Layer* layer, const float* in, size_t row
     {
         // Copy and normalize per-thread slices in one OpenMP region so ncnn does
         // not spawn a second barriered loop after a single-threaded memcpy.
-        std::atomic<bool> ok{true};
+        AtomicInt32 ok;
+        ok.init(1);
 #pragma omp parallel num_threads(team)
         {
             const size_t tid = static_cast<size_t>(omp_get_thread_num());
@@ -407,10 +400,10 @@ static bool run_norm_layer(const ncnn::Layer* layer, const float* in, size_t row
                 const ncnn::Option opt = make_opt(1);
                 ncnn::Mat mat = mat_view(out + off, count, cols);
                 if (layer->forward_inplace(mat, opt) != 0)
-                    ok.store(false, std::memory_order_relaxed);
+                    ok.store(0);
             }
         }
-        return ok.load(std::memory_order_relaxed);
+        return ok.load() != 0;
     }
 #endif
     if (out != in)

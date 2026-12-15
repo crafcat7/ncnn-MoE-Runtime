@@ -84,8 +84,6 @@ class CommandGraph_vulkan
 public:
     ~CommandGraph_vulkan();
 
-    CommandGraph_vulkan(const CommandGraph_vulkan&) = delete;
-    CommandGraph_vulkan& operator=(const CommandGraph_vulkan&) = delete;
     CommandGraph_vulkan(CommandGraph_vulkan&&) noexcept;
     CommandGraph_vulkan& operator=(CommandGraph_vulkan&&) noexcept;
 
@@ -99,6 +97,9 @@ public:
     NCNN_MOE_NODISCARD bool wait();
 
 private:
+    CommandGraph_vulkan(const CommandGraph_vulkan&);
+    CommandGraph_vulkan& operator=(const CommandGraph_vulkan&);
+
     class Implementation;
     std::unique_ptr<Implementation> d;
 

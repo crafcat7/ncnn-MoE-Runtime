@@ -99,14 +99,14 @@ class RecurrentWork_vulkan
 public:
     RecurrentWork_vulkan();
     ~RecurrentWork_vulkan();
-    RecurrentWork_vulkan(const RecurrentWork_vulkan&) = delete;
-    RecurrentWork_vulkan& operator=(const RecurrentWork_vulkan&) = delete;
     // Publish recurrent state and logical token counts only after a successful wait.
     NCNN_MOE_NODISCARD bool commit() noexcept;
     // A failed submit/wait may have partially changed authoritative device state.
     void mark_submit_failed() noexcept;
 
 private:
+    RecurrentWork_vulkan(const RecurrentWork_vulkan&);
+    RecurrentWork_vulkan& operator=(const RecurrentWork_vulkan&);
     friend class GatedDeltaNet_vulkan;
     friend class RecurrentState_vulkan;
     class Implementation;
@@ -115,14 +115,14 @@ private:
 
 // Layer entry point shared by the recurrent mixers; it records the forward pass
 // but must not submit the command buffer.
-using RecurrentRecord_vulkan = bool (*)(const void* layer,
-                                        const ncnn::VkMat& input,
-                                        LayerCache& cache,
-                                        size_t token_count,
-                                        ncnn::VkMat& projected,
-                                        ncnn::VkCompute& command,
-                                        RecurrentWork_vulkan& work,
-                                        bool apply_input_rms_norm);
+typedef bool (*RecurrentRecord_vulkan)(const void* layer,
+                                       const ncnn::VkMat& input,
+                                       LayerCache& cache,
+                                       size_t token_count,
+                                       ncnn::VkMat& projected,
+                                       ncnn::VkCompute& command,
+                                       RecurrentWork_vulkan& work,
+                                       bool apply_input_rms_norm);
 
 #if NCNN_MOE_WITH_VULKAN
 // Uploads the layer input, records `record`, downloads the projection and

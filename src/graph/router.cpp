@@ -335,7 +335,7 @@ Result<void> forward_router(Span<const float> router_logits,
 {
     if (options.score_function == RouterScoreFunction::SparseMixer)
         return dispatch_experts_general(router_logits, token_count, options, result);
-    static constexpr uint32_t stack_top_k = 16;
+    static const uint32_t stack_top_k = 16;
     if (token_count != 1
         || options.top_k > stack_top_k
         || options.group_count != 0

@@ -93,7 +93,7 @@ static const std::array<float, 256>& scale_table()
 
 static float scalar_dot(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input) noexcept
 {
-    static constexpr float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+    static const float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     const std::array<float, 256>& scales_by_exponent = scale_table();
     float sum = 0.0f;
     for (uint32_t block_index = 0; block_index < block_count; ++block_index)
@@ -115,7 +115,7 @@ static float scalar_dot(const uint8_t* packed, const uint8_t* scales, uint32_t b
 static void scalar_gemm_row(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input, size_t input_stride, size_t token_count,
                             float* output, size_t output_stride) noexcept
 {
-    static constexpr float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+    static const float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     const std::array<float, 256>& scales_by_exponent = scale_table();
     for (size_t token_index = 0; token_index < token_count; ++token_index)
         output[token_index * output_stride] = 0.0f;
@@ -144,7 +144,7 @@ static void scalar_matmul_rows2(const uint8_t* first_packed, const uint8_t* firs
                                 uint32_t block_count, const float* input, size_t input_stride, size_t token_count, float* first_output,
                                 size_t first_output_stride, float* second_output, size_t second_output_stride) noexcept
 {
-    static constexpr float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+    static const float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     const std::array<float, 256>& scales_by_exponent = scale_table();
     for (size_t token_index = 0; token_index < token_count; ++token_index)
     {
@@ -180,7 +180,7 @@ static void scalar_matmul_rows2(const uint8_t* first_packed, const uint8_t* firs
     }
 }
 
-static constexpr int8_t mxfp4_integer_values[16] = {
+static const int8_t mxfp4_integer_values[16] = {
     0, 1, 2, 3, 4, 6, 8, 12,
     0, -1, -2, -3, -4, -6, -8, -12};
 
@@ -230,12 +230,12 @@ static float scalar_mxfp4_q8_dot(const uint8_t* packed, const uint8_t* scales, u
     return sum;
 }
 
-static constexpr uint32_t mxfp4_q8_packed_block_bytes(uint32_t tile_rows) noexcept
+static inline uint32_t mxfp4_q8_packed_block_bytes(uint32_t tile_rows) noexcept
 {
     return tile_rows * (1 + 16);
 }
 
-static constexpr uint32_t mxfp4_q8_packed_chunk_bytes(uint32_t tile_rows) noexcept
+static inline uint32_t mxfp4_q8_packed_chunk_bytes(uint32_t tile_rows) noexcept
 {
     return tile_rows;
 }

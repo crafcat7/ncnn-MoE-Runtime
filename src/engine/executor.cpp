@@ -36,8 +36,6 @@
 #include <cassert>
 #include <cmath>
 #include <exception>
-#include <future>
-#include <functional>
 #include <limits>
 #include <string>
 #include <utility>
@@ -48,6 +46,105 @@
 
 namespace ncnn {
 namespace moe {
+
+struct RouterPredictionOutcome
+{
+    std::vector<uint32_t> predicted_expert_ids;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+};
+
+struct RouterPredictionJob
+{
+    RouterPredictionJob()
+        : model(0),
+          next_layer(0),
+          prefetch_width(0),
+          done(false),
+          result(Error{ErrorCode::InternalError, "Router prediction worker did not return a result"})
+    {
+    }
+
+    const CompiledModel* model;
+    const CompiledLayerPlan* next_layer;
+    ActivationBuffer input;
+    uint32_t prefetch_width;
+    Mutex mutex;
+    ConditionVariable cv;
+    bool done;
+    Result<RouterPredictionOutcome> result;
+};
+
+struct PendingRouterPrediction
+{
+    PendingRouterPrediction()
+        : target_layer_id(std::numeric_limits<uint32_t>::max()), job(0)
+    {
+    }
+
+    ~PendingRouterPrediction()
+    {
+        clear();
+    }
+
+    bool valid() const noexcept
+    {
+        return job != 0;
+    }
+
+    void clear() noexcept
+    {
+        if (!job)
+            return;
+        job->mutex.lock();
+        while (!job->done)
+            job->cv.wait(job->mutex);
+        job->mutex.unlock();
+        delete job;
+        job = 0;
+        target_layer_id = std::numeric_limits<uint32_t>::max();
+    }
+
+    Result<RouterPredictionOutcome> wait_and_take()
+    {
+        RouterPredictionJob* active = job;
+        job = 0;
+        target_layer_id = std::numeric_limits<uint32_t>::max();
+        active->mutex.lock();
+        while (!active->done)
+            active->cv.wait(active->mutex);
+        Result<RouterPredictionOutcome> out = std::move(active->result);
+        active->mutex.unlock();
+        delete active;
+        return out;
+    }
+
+    uint32_t target_layer_id;
+    RouterPredictionJob* job;
+};
+
+struct SharedOverlap
+{
+    const CompiledModel* model = 0;
+    const MoeBlockPlan* moe = 0;
+    LayerState* layer = 0;
+    bool retain_device_output = false;
+    ExecutionBackend backend = ExecutionBackend::Cpu;
+    Result<void> result;
+};
+
+static bool profile_phases(const CompiledModel& model) noexcept
+{
+    return has_flag(model.opt.flags, OptionProfileExpertTime);
+}
+
+static uint64_t profile_elapsed_microseconds(uint64_t start_us)
+{
+    if (start_us == 0)
+        return 0;
+    const uint64_t now_us = monotonic_time_us();
+    return now_us >= start_us ? now_us - start_us : 0;
+}
 
 void record_vulkan_delta(SessionStatistics& stats,
                          const VulkanStatistics& before,
@@ -97,31 +194,7 @@ static Result<void> open_region(const CompiledModel& model, LayerState& state,
     return {};
 }
 
-struct RouterPredictionOutcome
-{
-    std::vector<uint32_t> predicted_expert_ids;
-    uint64_t cache_hits = 0;
-    uint64_t cache_misses = 0;
-};
-
-struct PendingRouterPrediction
-{
-    ~PendingRouterPrediction()
-    {
-        if (!result.valid())
-            return;
-        try
-        {
-            result.wait();
-        }
-        catch (...)
-        {
-        }
-    }
-
-    uint32_t target_layer_id = std::numeric_limits<uint32_t>::max();
-    std::future<Result<RouterPredictionOutcome>> result;
-};
+// router prediction structs are declared at the top of the namespace
 
 static void begin_latent_layer_workspace(LatentLayerWorkspace_vulkan& workspace,
                                          std::vector<MoeCombineInput_vulkan>& combine_inputs) noexcept
@@ -341,15 +414,7 @@ NCNN_MOE_NODISCARD static Result<void> router_fwd(const CompiledModel& model,
     return {};
 }
 
-struct SharedOverlap
-{
-    const CompiledModel* model = nullptr;
-    const MoeBlockPlan* moe = nullptr;
-    LayerState* layer = nullptr;
-    bool retain_device_output = false;
-    ExecutionBackend backend = ExecutionBackend::Cpu;
-    Result<void> result;
-};
+// SharedOverlap is declared at the top of the namespace
 
 static void run_shared_overlap(void* raw)
 {
@@ -1118,7 +1183,10 @@ static Result<void> forward_model_impl(const CompiledModel& model,
             const bool host_layer = is_host_expert_layer(model, moe, layer.layer_id);
             const bool skip_download = hybrid_experts && host_layer
                                        && host_expert_gpu_offload_eligible(model, moe, input_ids.size(), layer.layer_id);
-            const bool download_normalized = hybrid_experts && !skip_download;
+            // Only host-placed Expert layers consume the host normalized copy; a
+            // GPU-only layer runs from device_input and materializes the host copy
+            // lazily if a CPU fallback actually needs it.
+            const bool download_normalized = hybrid_experts && host_layer && !skip_download;
             std::string device_error;
             if (!fused->forward(hidden, input_ids, position_offset, state.layers[layer.layer_id], options,
                                 layer_state.dispatch_plan, state.gated_residual_layer, device_error,
@@ -1674,6 +1742,9 @@ static Result<void> forward_model_impl(const CompiledModel& model,
         LayerState& layer_state = state.execution_state;
         const MoeBlockPlan& moe = layer.moe;
 
+        const bool profile_node = profile_phases(model);
+        const uint64_t node_start = profile_node ? monotonic_time_us() : 0;
+        const VulkanStatistics vulkan_before_node = profile_node && model.vulkan_runtime ? get_vulkan_statistics(model.vulkan_runtime) : VulkanStatistics();
         Result<void> stepped;
         switch (node->kind)
         {
@@ -1702,12 +1773,93 @@ static Result<void> forward_model_impl(const CompiledModel& model,
         default:
             return Error{ErrorCode::InternalError, "unsupported execution graph node"};
         }
+        if (profile_node)
+        {
+            const uint64_t node_microseconds = profile_elapsed_microseconds(node_start);
+            const VulkanStatistics vulkan_after_node = model.vulkan_runtime ? get_vulkan_statistics(model.vulkan_runtime) : VulkanStatistics();
+            const uint64_t node_dispatches = vulkan_after_node.dispatches >= vulkan_before_node.dispatches
+                                                 ? vulkan_after_node.dispatches - vulkan_before_node.dispatches
+                                                 : 0;
+            switch (node->kind)
+            {
+            case LayerKind::DenseFfn:
+                statistics.dense_ffn_microseconds += node_microseconds;
+                statistics.other_dispatches += node_dispatches;
+                break;
+            case LayerKind::Attention:
+                // Split recurrent GatedDeltaNet layers from the dense/QSA
+                // attention layers; both run through the same fused or resident
+                // segment node, so the node time is the only common attribution.
+                if (layer.attention.kind == AttentionKind::GatedDeltaNet)
+                {
+                    statistics.gated_delta_microseconds += node_microseconds;
+                    statistics.gated_delta_dispatches += node_dispatches;
+                }
+                else
+                {
+                    statistics.attention_microseconds += node_microseconds;
+                    statistics.attention_dispatches += node_dispatches;
+                }
+                break;
+            case LayerKind::Router:
+                statistics.router_microseconds += node_microseconds;
+                statistics.other_dispatches += node_dispatches;
+                break;
+            case LayerKind::ExpertDispatch:
+            case LayerKind::ExpertGroup:
+            case LayerKind::SharedExpertGroup:
+                statistics.expert_dispatches += node_dispatches;
+                break;
+            case LayerKind::Combine:
+                statistics.combine_microseconds += node_microseconds;
+                statistics.other_dispatches += node_dispatches;
+                break;
+            default:
+                break;
+            }
+            if (layer.layer_id < NCNN_MOE_PROFILE_MAX_LAYERS)
+            {
+                LayerProfileTiming& entry = statistics.layer_profile[layer.layer_id];
+                switch (node->kind)
+                {
+                case LayerKind::Attention:
+                    if (layer.attention.kind == AttentionKind::GatedDeltaNet)
+                    {
+                        entry.gated_delta_microseconds += node_microseconds;
+                        entry.gated_delta_dispatches += node_dispatches;
+                    }
+                    else
+                    {
+                        entry.attention_microseconds += node_microseconds;
+                        entry.attention_dispatches += node_dispatches;
+                    }
+                    break;
+                case LayerKind::ExpertDispatch:
+                case LayerKind::ExpertGroup:
+                case LayerKind::SharedExpertGroup:
+                    entry.expert_microseconds += node_microseconds;
+                    entry.expert_dispatches += node_dispatches;
+                    break;
+                case LayerKind::Router:
+                    entry.router_microseconds += node_microseconds;
+                    break;
+                case LayerKind::DenseFfn:
+                    entry.dense_ffn_microseconds += node_microseconds;
+                    break;
+                case LayerKind::Combine:
+                    entry.combine_microseconds += node_microseconds;
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
         if (!stepped) return stepped;
     }
 
     if (pending_continuation)
         return Error{ErrorCode::InternalError, "execution graph ended before its resident Vulkan continuation target"};
-    if (pending_predict.result.valid())
+    if (pending_predict.valid())
     {
         return Error{
             ErrorCode::InternalError,
@@ -1781,8 +1933,8 @@ static void cleanup_batch_workspace(BatchWorkspace& workspace) noexcept
     expert.backend_requests.clear();
     expert.decode_tasks.clear();
     expert.kernels.effective_tasks.clear();
-    for (std::shared_ptr<const Mxfp4Q8PackedMatrix>& packed : expert.kernels.q8_down_packed)
-        packed.reset();
+    for (size_t i = 0; i < expert.kernels.q8_down_packed.size(); ++i)
+        expert.kernels.q8_down_packed[i] = 0;
     expert.backend_aggregated_output_valid = false;
     workspace.gated_delta_entries.clear();
     workspace.gated_delta_device_entries.clear();
@@ -3338,7 +3490,7 @@ static Result<void> finish_predict(const CompiledModel& model,
                                    SessionStatistics& statistics,
                                    size_t token_count)
 {
-    if (!pending.result.valid())
+    if (!pending.valid())
         return {};
     if (pending.target_layer_id != layer_id)
     {
@@ -3349,12 +3501,13 @@ static Result<void> finish_predict(const CompiledModel& model,
             "Router prediction completed after its target layer"};
     }
 
+    const uint32_t target_layer_id = pending.target_layer_id;
     Result<RouterPredictionOutcome> completed = Error{
         ErrorCode::InternalError,
         "Router prediction worker did not return a result"};
     try
     {
-        completed = pending.result.get();
+        completed = pending.wait_and_take();
     }
     catch (const std::exception& error)
     {
@@ -3368,8 +3521,6 @@ static Result<void> finish_predict(const CompiledModel& model,
             ErrorCode::InternalError,
             "Router prediction worker failed"};
     }
-    const uint32_t target_layer_id = pending.target_layer_id;
-    pending.target_layer_id = std::numeric_limits<uint32_t>::max();
     if (!completed)
         return completed.error();
     auto applied = apply_predict(target_layer_id,
@@ -3388,6 +3539,35 @@ static Result<void> finish_predict(const CompiledModel& model,
                       token_count);
     }
     return {};
+}
+
+static void run_router_prediction_job(void* userdata)
+{
+    RouterPredictionJob* job = static_cast<RouterPredictionJob*>(userdata);
+    Result<RouterPredictionOutcome> outcome = Error{
+        ErrorCode::InternalError,
+        "Router prediction failed"};
+    try
+    {
+        outcome = run_predict(*job->model,
+                              *job->next_layer,
+                              job->input,
+                              job->prefetch_width);
+    }
+    catch (const std::exception& error)
+    {
+        outcome = Error{ErrorCode::InternalError,
+                        std::string("Router prediction failed: ") + error.what()};
+    }
+    catch (...)
+    {
+        outcome = Error{ErrorCode::InternalError, "Router prediction failed"};
+    }
+    job->mutex.lock();
+    job->result = std::move(outcome);
+    job->done = true;
+    job->mutex.unlock();
+    job->cv.signal();
 }
 
 static Result<void> prefetch_routes(const CompiledModel& model,
@@ -3411,46 +3591,30 @@ static Result<void> prefetch_routes(const CompiledModel& model,
 
     if (has_flag(model.opt.flags, OptionAsyncRouterPrediction))
     {
+        RouterPredictionJob* job = 0;
         try
         {
             if (!state.router_prediction_worker)
             {
                 state.router_prediction_worker = std::unique_ptr<CpuTaskWorker>(new CpuTaskWorker(2));
             }
-            ActivationBuffer copied_input = router_input;
-            auto promise = std::make_shared<std::promise<Result<RouterPredictionOutcome>>>();
-            std::future<Result<RouterPredictionOutcome>> future = promise->get_future();
-            if (state.router_prediction_worker->try_submit([&model,
-                                                            next_layer,
-                                                            copied_input = std::move(copied_input),
-                                                            prefetch_width,
-                                                            promise]() mutable {
-                    try
-                    {
-                        promise->set_value(run_predict(model,
-                                                       *next_layer,
-                                                       copied_input,
-                                                       prefetch_width));
-                    }
-                    catch (const std::exception& error)
-                    {
-                        promise->set_value(Error{ErrorCode::InternalError,
-                                                 std::string("Router prediction failed: ")
-                                                     + error.what()});
-                    }
-                    catch (...)
-                    {
-                        promise->set_value(Error{ErrorCode::InternalError, "Router prediction failed"});
-                    }
-                }))
+            job = new RouterPredictionJob();
+            job->model = &model;
+            job->next_layer = next_layer;
+            job->input = router_input;
+            job->prefetch_width = prefetch_width;
+            if (state.router_prediction_worker->try_submit(&run_router_prediction_job, job))
             {
                 pending.target_layer_id = next_layer->layer_id;
-                pending.result = std::move(future);
+                pending.job = job;
                 return {};
             }
+            delete job;
+            job = 0;
         }
         catch (...)
         {
+            delete job;
             // Fall back to synchronous prediction.
         }
     }

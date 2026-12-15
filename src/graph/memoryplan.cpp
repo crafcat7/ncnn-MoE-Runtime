@@ -38,8 +38,8 @@ struct MappedExpertSize
 
 Result<uint64_t> plan_host_output_slot_size(uint64_t rows, uint32_t columns)
 {
-    constexpr uint64_t alignment = 64;
-    constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
+    const uint64_t alignment = 64;
+    const uint64_t maximum = std::numeric_limits<uint64_t>::max();
     if (rows == 0 || columns == 0 || rows > static_cast<uint64_t>(std::numeric_limits<int>::max())
         || columns > static_cast<uint32_t>(std::numeric_limits<int>::max())
         || rows > maximum / columns / sizeof(float))
@@ -53,8 +53,8 @@ Result<uint64_t> plan_host_output_slot_size(uint64_t rows, uint32_t columns)
     return aligned;
 }
 
-static constexpr uint64_t gibibyte = 1024ull * 1024ull * 1024ull;
-static constexpr uint64_t mebibyte = 1024ull * 1024ull;
+static const uint64_t gibibyte = 1024ull * 1024ull * 1024ull;
+static const uint64_t mebibyte = 1024ull * 1024ull;
 
 static Result<uint64_t> checked_add(uint64_t left, uint64_t right, const char* name)
 {

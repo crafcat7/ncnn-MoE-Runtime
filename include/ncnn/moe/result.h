@@ -21,7 +21,18 @@ enum class ErrorCode
 
 struct Error
 {
-    ErrorCode code = ErrorCode::InternalError;
+    Error()
+        : code(ErrorCode::InternalError)
+    {
+    }
+
+    Error(ErrorCode err_code, const std::string& err_message)
+        : code(err_code),
+          message(err_message)
+    {
+    }
+
+    ErrorCode code;
     std::string message;
 };
 

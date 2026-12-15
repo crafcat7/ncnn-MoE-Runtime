@@ -78,9 +78,9 @@ static inline float qnk_x86_f16_to_f32(uint16_t value) noexcept
 // Expands 12 packed Q4_K/Q5_K scale bytes into [scale0..7][min0..7].
 static inline void qnk_x86_unpack_k4_scales(const uint8_t* packed, uint32_t output[4]) noexcept
 {
-    constexpr uint32_t kmask1 = 0x3f3f3f3f;
-    constexpr uint32_t kmask2 = 0x0f0f0f0f;
-    constexpr uint32_t kmask3 = 0x03030303;
+    const uint32_t kmask1 = 0x3f3f3f3f;
+    const uint32_t kmask2 = 0x0f0f0f0f;
+    const uint32_t kmask3 = 0x03030303;
     std::memcpy(output, packed, 12);
     output[3] = ((output[2] >> 4) & kmask2) | (((output[1] >> 6) & kmask3) << 4);
     const uint32_t scales = output[1] & kmask1;
@@ -92,8 +92,8 @@ static inline void qnk_x86_unpack_k4_scales(const uint8_t* packed, uint32_t outp
 // Expands 12 packed Q3_K scale bytes into 16 signed 6-bit scales.
 static inline void qnk_x86_unpack_k3_scales(const uint8_t* packed, int8_t output[16]) noexcept
 {
-    constexpr uint32_t kmask1 = 0x03030303;
-    constexpr uint32_t kmask2 = 0x0f0f0f0f;
+    const uint32_t kmask1 = 0x03030303;
+    const uint32_t kmask2 = 0x0f0f0f0f;
     uint32_t auxiliary[4] = {};
     std::memcpy(auxiliary, packed, 12);
     const uint32_t temporary = auxiliary[2];

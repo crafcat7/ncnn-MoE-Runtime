@@ -255,7 +255,7 @@ void avx512_mxfp4_q8_packed_gemm(const uint8_t* packed,
     if (!packed || !input || !input_scales || !output || row_count == 0 || block_count == 0 || token_count == 0)
         return;
 
-    constexpr size_t block_bytes = 8 * 17;
+    const size_t block_bytes = 8 * 17;
     const size_t group_stride = static_cast<size_t>(block_count) * block_bytes;
     const size_t group_count = (static_cast<size_t>(row_count) + 7) / 8;
     const std::array<float, 256>& scales_by_exponent = avx512_scale_table();
@@ -429,7 +429,7 @@ void avx512_mxfp4_matmul_row_pairs(const uint8_t* packed, const uint8_t* scales,
     if (token_count == 1)
     {
         const std::array<float, 256>& scales_by_exponent = avx512_scale_table();
-        static constexpr uint32_t pairs_per_group = 2;
+        static const uint32_t pairs_per_group = 2;
         for (; pair + pairs_per_group <= row_pair_count; pair += pairs_per_group)
         {
             __m512 totals[pairs_per_group * 2];
@@ -462,7 +462,7 @@ void avx512_mxfp4_matmul_row_pairs(const uint8_t* packed, const uint8_t* scales,
     else if (token_count == 2 && use_avx512_batch2_row_group())
     {
         const std::array<float, 256>& scales_by_exponent = avx512_scale_table();
-        static constexpr uint32_t pairs_per_group = 2;
+        static const uint32_t pairs_per_group = 2;
         for (; pair + pairs_per_group <= row_pair_count; pair += pairs_per_group)
         {
             __m512 totals[pairs_per_group * 4];

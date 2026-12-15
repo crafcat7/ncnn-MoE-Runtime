@@ -5,6 +5,7 @@
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/platform.h"
 #include "ncnn/moe/runtime.h"
+#include "ncnn/moe/sampler.h"
 #include "ncnn/moe/scheduler.h"
 #include "ncnn/moe/session.h"
 
@@ -14,7 +15,6 @@
 #include <string.h>
 
 #include <limits>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -128,22 +128,60 @@ struct SessionTestPackage
 
 struct StreamCapture
 {
-    int32_t stop_on_index = -1;
-    std::vector<StreamToken> tokens;
-
-    bool on_token(const StreamToken& token)
+    StreamCapture()
+        : stop_on_index(-1), busy_probe_session(0), busy_probe_rc(NCNN_MOE_OK)
     {
-        tokens.push_back(token);
-        if (stop_on_index >= 0 && static_cast<int32_t>(token.index) >= stop_on_index)
-            return false;
-        return true;
     }
+
+    int32_t stop_on_index;
+    Session* busy_probe_session;
+    int busy_probe_rc;
+    std::vector<StreamToken> tokens;
 };
+
+static int capture_stream_token(const StreamToken* token, void* userdata)
+{
+    StreamCapture* capture = static_cast<StreamCapture*>(userdata);
+    capture->tokens.push_back(*token);
+    if (capture->busy_probe_session)
+    {
+        Decode probe = capture->busy_probe_session->create_decode();
+        capture->busy_probe_rc = probe.step(0, 1);
+        capture->busy_probe_session = 0;
+    }
+    if (capture->stop_on_index >= 0 && static_cast<int32_t>(token->index) >= capture->stop_on_index)
+        return 0;
+    return 1;
+}
+
+static int decode_test_token_text(int32_t token_id, std::string* out_text, void*)
+{
+    *out_text = "tok_" + std::to_string(token_id);
+    return NCNN_MOE_OK;
+}
 
 static int compare_vectors(const std::vector<float>& actual, const std::vector<float>& expected, float tol, const char* tag)
 {
     TEST_CHECK(actual.size() == expected.size());
     return test_compare_floats(actual.data(), expected.data(), actual.size(), tol, tag);
+}
+
+static int extract_prefill_logits(const Prefill& prefill, std::vector<float>* out)
+{
+    const size_t n = prefill.logits_size();
+    out->resize(n);
+    if (n == 0)
+        return NCNN_MOE_OK;
+    return prefill.extract_logits(&(*out)[0], n);
+}
+
+static int extract_decode_logits(const Decode& decode, std::vector<float>* out)
+{
+    const size_t n = decode.logits_size();
+    out->resize(n);
+    if (n == 0)
+        return NCNN_MOE_OK;
+    return decode.extract_logits(&(*out)[0], n);
 }
 
 static int test_session_prefill_decode_and_transactional_errors()
@@ -152,71 +190,69 @@ static int test_session_prefill_decode_and_transactional_errors()
     TEST_CHECK(package.init("ncnn_moe_session_prefill_"));
 
     Runtime runtime;
-    runtime.register_adapter(std::make_shared<FixtureModelAdapter>());
+    runtime.register_adapter(new FixtureModelAdapter());
 
-    Option cpu_opt;
+    LoadOption cpu_opt;
     cpu_opt.hybrid_mode = HybridMode::CpuOnly;
-    Result<ModelPtr> model_res = runtime.load_model(package.dir, cpu_opt);
-    TEST_CHECK(static_cast<bool>(model_res));
-    const ModelPtr& model = model_res.value();
-    TEST_CHECK(model->descriptor().model_type == "test_moe");
-    TEST_CHECK(model->descriptor().layers.size() == 1);
+    Model model;
+    TEST_CHECK(runtime.load_model(package.dir.c_str(), &model, cpu_opt) == NCNN_MOE_OK);
+    TEST_CHECK(model.descriptor().model_type == "test_moe");
+    TEST_CHECK(model.descriptor().layers.size() == 1);
 
     SessionOptions full_opt;
     full_opt.prefill_chunk_size = 512;
     SessionOptions chunk_opt;
     chunk_opt.prefill_chunk_size = 1;
 
-    Result<SessionPtr> full_session_res = runtime.create_session(model, full_opt);
-    Result<SessionPtr> chunk_session_res = runtime.create_session(model, chunk_opt);
-    TEST_CHECK(static_cast<bool>(full_session_res));
-    TEST_CHECK(static_cast<bool>(chunk_session_res));
-    const SessionPtr& full_session = full_session_res.value();
-    const SessionPtr& chunk_session = chunk_session_res.value();
+    Session full_session;
+    Session chunk_session;
+    TEST_CHECK(runtime.create_session(&model, &full_session, full_opt) == NCNN_MOE_OK);
+    TEST_CHECK(runtime.create_session(&model, &chunk_session, chunk_opt) == NCNN_MOE_OK);
 
-    std::vector<int32_t> prompt;
-    prompt.push_back(0);
-    prompt.push_back(1);
-    prompt.push_back(2);
+    Prefill full_prefill = full_session.create_prefill();
+    Prefill chunk_prefill = chunk_session.create_prefill();
+    const int32_t prompt[3] = {0, 1, 2};
+    TEST_CHECK(full_prefill.run(prompt, 3, 1) == NCNN_MOE_OK);
+    TEST_CHECK(chunk_prefill.run(prompt, 3, 1) == NCNN_MOE_OK);
+    TEST_CHECK(full_prefill.processed_tokens() == 3);
+    TEST_CHECK(chunk_prefill.processed_tokens() == 3);
+    TEST_CHECK(full_session.sequence_length() == 3);
+    TEST_CHECK(chunk_session.sequence_length() == 3);
 
-    Result<PrefillResult> full_prefill = full_session->prefill(prompt);
-    Result<PrefillResult> chunk_prefill = chunk_session->prefill(prompt);
-    TEST_CHECK(static_cast<bool>(full_prefill));
-    TEST_CHECK(static_cast<bool>(chunk_prefill));
-    TEST_CHECK(full_prefill.value().processed_tokens == 3);
-    TEST_CHECK(chunk_prefill.value().processed_tokens == 3);
-    TEST_CHECK(full_session->sequence_length() == 3);
-    TEST_CHECK(chunk_session->sequence_length() == 3);
-    TEST_CHECK(compare_vectors(chunk_prefill.value().logits, full_prefill.value().logits, 1e-5f, "chunked_prefill") == 0);
+    std::vector<float> full_logits;
+    std::vector<float> chunk_logits;
+    TEST_CHECK(extract_prefill_logits(full_prefill, &full_logits) == NCNN_MOE_OK);
+    TEST_CHECK(extract_prefill_logits(chunk_prefill, &chunk_logits) == NCNN_MOE_OK);
+    TEST_CHECK(compare_vectors(chunk_logits, full_logits, 1e-5f, "chunked_prefill") == 0);
 
     // Invalid token IDs must fail transactionally without mutating session sequence length or KV state.
-    Result<DecodeResult> bad_decode = full_session->decode(99);
-    TEST_CHECK(!bad_decode);
-    TEST_CHECK(bad_decode.error().code == ErrorCode::InvalidArgument);
-    TEST_CHECK(full_session->sequence_length() == 3);
+    Decode full_decode = full_session.create_decode();
+    TEST_CHECK(full_decode.step(99, 1) == NCNN_MOE_ERR_INVALID_ARG);
+    TEST_CHECK(full_session.sequence_length() == 3);
 
-    std::vector<int32_t> bad_prompt;
-    bad_prompt.push_back(1);
-    bad_prompt.push_back(-1);
-    Result<PrefillResult> bad_chunk = chunk_session->prefill(bad_prompt);
-    TEST_CHECK(!bad_chunk);
-    TEST_CHECK(bad_chunk.error().code == ErrorCode::InvalidArgument);
-    TEST_CHECK(chunk_session->sequence_length() == 3);
+    const int32_t bad_prompt[2] = {1, -1};
+    TEST_CHECK(chunk_prefill.run(bad_prompt, 2, 1) == NCNN_MOE_ERR_INVALID_ARG);
+    TEST_CHECK(chunk_session.sequence_length() == 3);
 
-    Result<DecodeResult> full_step = full_session->decode(3);
-    Result<DecodeResult> chunk_step = chunk_session->decode(3);
-    TEST_CHECK(static_cast<bool>(full_step));
-    TEST_CHECK(static_cast<bool>(chunk_step));
-    TEST_CHECK(full_step.value().sequence_length == 4);
-    TEST_CHECK(chunk_step.value().sequence_length == 4);
-    TEST_CHECK(compare_vectors(chunk_step.value().logits, full_step.value().logits, 1e-5f, "post_error_decode") == 0);
+    Decode chunk_decode = chunk_session.create_decode();
+    TEST_CHECK(full_decode.step(3, 1) == NCNN_MOE_OK);
+    TEST_CHECK(chunk_decode.step(3, 1) == NCNN_MOE_OK);
+    TEST_CHECK(full_decode.sequence_length() == 4);
+    TEST_CHECK(chunk_decode.sequence_length() == 4);
+
+    std::vector<float> full_step_logits;
+    std::vector<float> chunk_step_logits;
+    TEST_CHECK(extract_decode_logits(full_decode, &full_step_logits) == NCNN_MOE_OK);
+    TEST_CHECK(extract_decode_logits(chunk_decode, &chunk_step_logits) == NCNN_MOE_OK);
+    TEST_CHECK(compare_vectors(chunk_step_logits, full_step_logits, 1e-5f, "post_error_decode") == 0);
 
     // Reset must restore sequence state cleanly for repeated execution.
-    TEST_CHECK(static_cast<bool>(full_session->reset()));
-    TEST_CHECK(full_session->sequence_length() == 0);
-    Result<PrefillResult> rerun_prefill = full_session->prefill(prompt);
-    TEST_CHECK(static_cast<bool>(rerun_prefill));
-    TEST_CHECK(compare_vectors(rerun_prefill.value().logits, full_prefill.value().logits, 1e-5f, "post_reset_prefill") == 0);
+    TEST_CHECK(full_session.reset() == NCNN_MOE_OK);
+    TEST_CHECK(full_session.sequence_length() == 0);
+    TEST_CHECK(full_prefill.run(prompt, 3, 1) == NCNN_MOE_OK);
+    std::vector<float> rerun_logits;
+    TEST_CHECK(extract_prefill_logits(full_prefill, &rerun_logits) == NCNN_MOE_OK);
+    TEST_CHECK(compare_vectors(rerun_logits, full_logits, 1e-5f, "post_reset_prefill") == 0);
 
     package.cleanup();
     return 0;
@@ -228,36 +264,27 @@ static int test_layered_roles_and_non_raii_session_flow()
     TEST_CHECK(package.init("ncnn_moe_session_roles_"));
 
     Runtime runtime;
-    runtime.register_adapter(std::make_shared<FixtureModelAdapter>());
+    runtime.register_adapter(new FixtureModelAdapter());
 
     LoadOption load_opt;
     load_opt.hybrid_mode = HybridMode::CpuOnly;
 
     Model model;
     Session session;
+    Session ref_session;
     TEST_CHECK(model.empty());
     TEST_CHECK(session.empty());
     TEST_CHECK(runtime.load_model(package.dir.c_str(), &model, load_opt) == NCNN_MOE_OK);
     TEST_CHECK(!model.empty());
     TEST_CHECK(runtime.create_session(&model, &session) == NCNN_MOE_OK);
+    TEST_CHECK(runtime.create_session(&model, &ref_session) == NCNN_MOE_OK);
     TEST_CHECK(!session.empty());
 
-    // Reference RAII path for numerical parity against Prefill/Decode role objects.
-    Option raii_opt;
-    raii_opt.hybrid_mode = HybridMode::CpuOnly;
-    Result<ModelPtr> ref_model_res = runtime.load_model(package.dir, raii_opt);
-    TEST_CHECK(static_cast<bool>(ref_model_res));
-    Result<SessionPtr> ref_session_res = runtime.create_session(ref_model_res.value());
-    TEST_CHECK(static_cast<bool>(ref_session_res));
-    const SessionPtr& ref_session = ref_session_res.value();
-
-    std::vector<int32_t> full_prompt;
-    full_prompt.push_back(0);
-    full_prompt.push_back(1);
-    full_prompt.push_back(2);
-    full_prompt.push_back(3);
-    Result<PrefillResult> ref_prefill = ref_session->prefill(full_prompt);
-    TEST_CHECK(static_cast<bool>(ref_prefill));
+    const int32_t full_prompt[4] = {0, 1, 2, 3};
+    Prefill ref_prefill = ref_session.create_prefill();
+    TEST_CHECK(ref_prefill.run(full_prompt, 4, 1) == NCNN_MOE_OK);
+    std::vector<float> ref_prefill_logits;
+    TEST_CHECK(extract_prefill_logits(ref_prefill, &ref_prefill_logits) == NCNN_MOE_OK);
 
     Prefill prefill = session.create_prefill();
     const int32_t prefix[2] = {0, 1};
@@ -272,15 +299,17 @@ static int test_layered_roles_and_non_raii_session_flow()
     TEST_CHECK(prefill.processed_tokens() == 2);
     TEST_CHECK(session.sequence_length() == 4);
     TEST_CHECK(prefill.logits() != 0);
-    TEST_CHECK(prefill.logits_size() == ref_prefill.value().logits.size());
+    TEST_CHECK(prefill.logits_size() == ref_prefill_logits.size());
 
-    std::vector<float> extracted_prefill(prefill.logits_size());
-    TEST_CHECK(prefill.extract_logits(&extracted_prefill[0], extracted_prefill.size()) == NCNN_MOE_OK);
-    TEST_CHECK(compare_vectors(extracted_prefill, ref_prefill.value().logits, 1e-5f, "role_prefill") == 0);
+    std::vector<float> extracted_prefill;
+    TEST_CHECK(extract_prefill_logits(prefill, &extracted_prefill) == NCNN_MOE_OK);
+    TEST_CHECK(compare_vectors(extracted_prefill, ref_prefill_logits, 1e-5f, "role_prefill") == 0);
 
-    Result<DecodeResult> ref_d1 = ref_session->decode(1);
-    Result<DecodeResult> ref_d2 = ref_session->decode(2);
-    TEST_CHECK(static_cast<bool>(ref_d1) && static_cast<bool>(ref_d2));
+    Decode ref_decode = ref_session.create_decode();
+    TEST_CHECK(ref_decode.step(1, 1) == NCNN_MOE_OK);
+    TEST_CHECK(ref_decode.step(2, 1) == NCNN_MOE_OK);
+    std::vector<float> ref_decode_logits;
+    TEST_CHECK(extract_decode_logits(ref_decode, &ref_decode_logits) == NCNN_MOE_OK);
 
     Decode decode = session.create_decode();
     TEST_CHECK(decode.step(1, 0) == NCNN_MOE_OK);
@@ -291,19 +320,21 @@ static int test_layered_roles_and_non_raii_session_flow()
     TEST_CHECK(decode.step(2, 1) == NCNN_MOE_OK);
     TEST_CHECK(decode.sequence_length() == 6);
     TEST_CHECK(decode.logits() != 0);
-    TEST_CHECK(decode.logits_size() == ref_d2.value().logits.size());
+    TEST_CHECK(decode.logits_size() == ref_decode_logits.size());
 
-    std::vector<float> extracted_decode(decode.logits_size());
-    TEST_CHECK(decode.extract_logits(&extracted_decode[0], extracted_decode.size()) == NCNN_MOE_OK);
-    TEST_CHECK(compare_vectors(extracted_decode, ref_d2.value().logits, 1e-5f, "role_decode") == 0);
+    std::vector<float> extracted_decode;
+    TEST_CHECK(extract_decode_logits(decode, &extracted_decode) == NCNN_MOE_OK);
+    TEST_CHECK(compare_vectors(extracted_decode, ref_decode_logits, 1e-5f, "role_decode") == 0);
 
+    Sampler sampler;
+    sampler.init(0);
     SamplingOptions greedy;
     greedy.temperature = 0.0f;
     SampledToken sampled;
-    TEST_CHECK(session.sample_token(decode.logits(), decode.logits_size(), greedy, &sampled) == NCNN_MOE_OK);
+    TEST_CHECK(sampler.sample(decode.logits(), decode.logits_size(), greedy, &sampled) == NCNN_MOE_OK);
     TEST_CHECK(sampled.token_id >= 0 && sampled.token_id < 4);
 
-    TEST_CHECK(session.reset_state() == NCNN_MOE_OK);
+    TEST_CHECK(session.reset() == NCNN_MOE_OK);
     TEST_CHECK(session.sequence_length() == 0);
     TEST_CHECK(runtime.synchronize_model_caches(&model) == NCNN_MOE_OK);
 
@@ -329,55 +360,60 @@ static int test_sampling_and_streaming_generation()
     TEST_CHECK(package.init("ncnn_moe_session_gen_"));
 
     Runtime runtime;
-    runtime.register_adapter(std::make_shared<FixtureModelAdapter>());
-    Option cpu_opt;
+    runtime.register_adapter(new FixtureModelAdapter());
+    LoadOption cpu_opt;
     cpu_opt.hybrid_mode = HybridMode::CpuOnly;
-    Result<ModelPtr> model_res = runtime.load_model(package.dir, cpu_opt);
-    TEST_CHECK(static_cast<bool>(model_res));
+    Model model;
+    TEST_CHECK(runtime.load_model(package.dir.c_str(), &model, cpu_opt) == NCNN_MOE_OK);
 
     SessionOptions sopt;
     sopt.sampling_seed = 1234;
-    Result<SessionPtr> session_res = runtime.create_session(model_res.value(), sopt);
-    TEST_CHECK(static_cast<bool>(session_res));
-    const SessionPtr& session = session_res.value();
+    Session session;
+    TEST_CHECK(runtime.create_session(&model, &session, sopt) == NCNN_MOE_OK);
 
     // Greedy argmax must skip NaN and break ties deterministically toward the lowest token index.
     std::vector<float> logits(4, 1.0f);
     logits[0] = std::numeric_limits<float>::quiet_NaN();
     logits[1] = 5.0f;
     logits[2] = 5.0f;
+    Sampler sampler;
+    sampler.init(sopt.sampling_seed);
     SamplingOptions greedy_opt;
     greedy_opt.temperature = 0.0f;
-    Result<SampledToken> sampled = session->sample(logits, greedy_opt);
-    TEST_CHECK(static_cast<bool>(sampled));
-    TEST_CHECK(sampled.value().token_id == 1);
-    TEST_CHECK_NEAR(sampled.value().probability, 1.0f, 1e-6f);
+    SampledToken sampled;
+    TEST_CHECK(sampler.sample(logits.data(), logits.size(), greedy_opt, &sampled) == NCNN_MOE_OK);
+    TEST_CHECK(sampled.token_id == 1);
+    TEST_CHECK_NEAR(sampled.probability, 1.0f, 1e-6f);
 
-    std::vector<int32_t> prompt;
-    prompt.push_back(0);
-    prompt.push_back(1);
+    const int32_t prompt[2] = {0, 1};
     GenerationOptions gen_opt;
     gen_opt.max_new_tokens = 4;
     gen_opt.sampling.temperature = 0.0f;
     gen_opt.use_speculative = false;
 
+    Generator generator = session.create_generator();
     StreamCapture full_capture;
-    Result<GenerationResult> full_gen = session->generate(prompt, gen_opt, [&full_capture](const StreamToken& token) { return full_capture.on_token(token); }, [](int32_t id) { return "tok_" + std::to_string(id); });
-    TEST_CHECK(static_cast<bool>(full_gen));
-    TEST_CHECK(full_gen.value().tokens.size() == 4);
+    full_capture.busy_probe_session = &session;
+    GenerationResult full_gen;
+    TEST_CHECK(generator.run(prompt, 2, gen_opt, &full_gen,
+                             &capture_stream_token, &full_capture,
+                             &decode_test_token_text, 0)
+               == NCNN_MOE_OK);
+    TEST_CHECK(full_capture.busy_probe_rc == NCNN_MOE_ERR_BUSY);
+    TEST_CHECK(full_gen.tokens.size() == 4);
     TEST_CHECK(full_capture.tokens.size() == 4);
-    TEST_CHECK(!full_gen.value().stopped_by_callback);
-    TEST_CHECK(full_gen.value().tokens[0].text == "tok_" + std::to_string(full_gen.value().tokens[0].token_id));
+    TEST_CHECK(!full_gen.stopped_by_callback);
+    TEST_CHECK(full_gen.tokens[0].text == "tok_" + std::to_string(full_gen.tokens[0].token_id));
 
-    TEST_CHECK(static_cast<bool>(session->reset()));
+    TEST_CHECK(session.reset() == NCNN_MOE_OK);
     StreamCapture early_capture;
     early_capture.stop_on_index = 1;
-    Result<GenerationResult> stopped_gen = session->generate(prompt,
-                                                             gen_opt,
-                                                             [&early_capture](const StreamToken& token) { return early_capture.on_token(token); });
-    TEST_CHECK(static_cast<bool>(stopped_gen));
-    TEST_CHECK(stopped_gen.value().stopped_by_callback);
-    TEST_CHECK(stopped_gen.value().tokens.size() == 2);
+    GenerationResult stopped_gen;
+    TEST_CHECK(generator.run(prompt, 2, gen_opt, &stopped_gen,
+                             &capture_stream_token, &early_capture)
+               == NCNN_MOE_OK);
+    TEST_CHECK(stopped_gen.stopped_by_callback);
+    TEST_CHECK(stopped_gen.tokens.size() == 2);
 
     package.cleanup();
     return 0;
@@ -389,77 +425,93 @@ static int test_batch_scheduler_and_memory_planner()
     TEST_CHECK(package.init("ncnn_moe_session_sched_"));
 
     Runtime runtime;
-    runtime.register_adapter(std::make_shared<FixtureModelAdapter>());
-    Option cpu_opt;
+    runtime.register_adapter(new FixtureModelAdapter());
+    LoadOption cpu_opt;
     cpu_opt.hybrid_mode = HybridMode::CpuOnly;
-    Result<ModelPtr> model_res = runtime.load_model(package.dir, cpu_opt);
-    TEST_CHECK(static_cast<bool>(model_res));
-    const ModelPtr& model = model_res.value();
+    Model model;
+    TEST_CHECK(runtime.load_model(package.dir.c_str(), &model, cpu_opt) == NCNN_MOE_OK);
 
-    Result<SessionPtr> s1 = runtime.create_session(model);
-    Result<SessionPtr> s2 = runtime.create_session(model);
-    Result<SessionPtr> ref1 = runtime.create_session(model);
-    Result<SessionPtr> ref2 = runtime.create_session(model);
-    TEST_CHECK(static_cast<bool>(s1) && static_cast<bool>(s2));
-    TEST_CHECK(static_cast<bool>(ref1) && static_cast<bool>(ref2));
+    Session s1;
+    Session s2;
+    Session ref1;
+    Session ref2;
+    TEST_CHECK(runtime.create_session(&model, &s1) == NCNN_MOE_OK);
+    TEST_CHECK(runtime.create_session(&model, &s2) == NCNN_MOE_OK);
+    TEST_CHECK(runtime.create_session(&model, &ref1) == NCNN_MOE_OK);
+    TEST_CHECK(runtime.create_session(&model, &ref2) == NCNN_MOE_OK);
 
     SchedulerOptions sched_opt;
     sched_opt.num_threads = 2;
     sched_opt.use_staged_decode = true;
-    Result<BatchSchedulerPtr> sched_res = runtime.create_scheduler(sched_opt);
-    TEST_CHECK(static_cast<bool>(sched_res));
-    const BatchSchedulerPtr& scheduler = sched_res.value();
+    BatchScheduler scheduler;
+    TEST_CHECK(runtime.create_scheduler(&scheduler, sched_opt) == NCNN_MOE_OK);
 
-    std::vector<int32_t> p1;
-    p1.push_back(0);
-    p1.push_back(1);
-    std::vector<int32_t> p2;
-    p2.push_back(2);
-    p2.push_back(3);
+    const int32_t p1[2] = {0, 1};
+    const int32_t p2[2] = {2, 3};
 
     std::vector<PrefillBatchRequest> prefill_reqs(2);
-    prefill_reqs[0].session = s1.value();
+    prefill_reqs[0].session = &s1;
     prefill_reqs[0].input_ids = p1;
-    prefill_reqs[1].session = s2.value();
+    prefill_reqs[0].input_count = 2;
+    prefill_reqs[1].session = &s2;
     prefill_reqs[1].input_ids = p2;
+    prefill_reqs[1].input_count = 2;
 
-    std::vector<Result<PrefillResult>> sched_prefill = scheduler->submit_prefill(prefill_reqs).get();
-    Result<PrefillResult> exp_p1 = ref1.value()->prefill(p1);
-    Result<PrefillResult> exp_p2 = ref2.value()->prefill(p2);
-    TEST_CHECK(sched_prefill.size() == 2 && static_cast<bool>(exp_p1) && static_cast<bool>(exp_p2));
-    TEST_CHECK(static_cast<bool>(sched_prefill[0]) && static_cast<bool>(sched_prefill[1]));
-    TEST_CHECK(compare_vectors(sched_prefill[0].value().logits, exp_p1.value().logits, 1e-5f, "sched_prefill_0") == 0);
-    TEST_CHECK(compare_vectors(sched_prefill[1].value().logits, exp_p2.value().logits, 1e-5f, "sched_prefill_1") == 0);
+    std::vector<PrefillBatchOutput> sched_prefill;
+    TEST_CHECK(scheduler.run_prefill(prefill_reqs.data(), prefill_reqs.size(), &sched_prefill) == NCNN_MOE_OK);
+
+    Prefill ref1_pre = ref1.create_prefill();
+    Prefill ref2_pre = ref2.create_prefill();
+    TEST_CHECK(ref1_pre.run(p1, 2, 1) == NCNN_MOE_OK);
+    TEST_CHECK(ref2_pre.run(p2, 2, 1) == NCNN_MOE_OK);
+    std::vector<float> exp_p1;
+    std::vector<float> exp_p2;
+    TEST_CHECK(extract_prefill_logits(ref1_pre, &exp_p1) == NCNN_MOE_OK);
+    TEST_CHECK(extract_prefill_logits(ref2_pre, &exp_p2) == NCNN_MOE_OK);
+
+    TEST_CHECK(sched_prefill.size() == 2);
+    TEST_CHECK(sched_prefill[0].status == NCNN_MOE_OK && sched_prefill[1].status == NCNN_MOE_OK);
+    TEST_CHECK(compare_vectors(sched_prefill[0].logits, exp_p1, 1e-5f, "sched_prefill_0") == 0);
+    TEST_CHECK(compare_vectors(sched_prefill[1].logits, exp_p2, 1e-5f, "sched_prefill_1") == 0);
 
     std::vector<DecodeBatchRequest> decode_reqs(2);
-    decode_reqs[0].session = s1.value();
+    decode_reqs[0].session = &s1;
     decode_reqs[0].input_id = 1;
-    decode_reqs[1].session = s2.value();
+    decode_reqs[1].session = &s2;
     decode_reqs[1].input_id = 0;
 
-    std::vector<Result<DecodeResult>> sched_decode = scheduler->submit_decode(decode_reqs).get();
-    Result<DecodeResult> exp_d1 = ref1.value()->decode(1);
-    Result<DecodeResult> exp_d2 = ref2.value()->decode(0);
-    TEST_CHECK(sched_decode.size() == 2 && static_cast<bool>(exp_d1) && static_cast<bool>(exp_d2));
-    TEST_CHECK(static_cast<bool>(sched_decode[0]) && static_cast<bool>(sched_decode[1]));
-    TEST_CHECK(compare_vectors(sched_decode[0].value().logits, exp_d1.value().logits, 1e-5f, "sched_decode_0") == 0);
-    TEST_CHECK(compare_vectors(sched_decode[1].value().logits, exp_d2.value().logits, 1e-5f, "sched_decode_1") == 0);
+    std::vector<DecodeBatchOutput> sched_decode;
+    TEST_CHECK(scheduler.run_decode(decode_reqs.data(), decode_reqs.size(), &sched_decode) == NCNN_MOE_OK);
 
-    const SchedulerStatistics stats = scheduler->statistics();
+    Decode ref1_dec = ref1.create_decode();
+    Decode ref2_dec = ref2.create_decode();
+    TEST_CHECK(ref1_dec.step(1, 1) == NCNN_MOE_OK);
+    TEST_CHECK(ref2_dec.step(0, 1) == NCNN_MOE_OK);
+    std::vector<float> exp_d1;
+    std::vector<float> exp_d2;
+    TEST_CHECK(extract_decode_logits(ref1_dec, &exp_d1) == NCNN_MOE_OK);
+    TEST_CHECK(extract_decode_logits(ref2_dec, &exp_d2) == NCNN_MOE_OK);
+
+    TEST_CHECK(sched_decode.size() == 2);
+    TEST_CHECK(sched_decode[0].status == NCNN_MOE_OK && sched_decode[1].status == NCNN_MOE_OK);
+    TEST_CHECK(compare_vectors(sched_decode[0].logits, exp_d1, 1e-5f, "sched_decode_0") == 0);
+    TEST_CHECK(compare_vectors(sched_decode[1].logits, exp_d2, 1e-5f, "sched_decode_1") == 0);
+
+    const SchedulerStatistics stats = scheduler.statistics();
     TEST_CHECK(stats.prefill_batches == 1);
     TEST_CHECK(stats.decode_batches == 1);
 
     // Invalid memory mode and truncated weight files must be rejected cleanly with Error.
-    Option bad_mem_opt;
+    LoadOption bad_mem_opt;
     bad_mem_opt.expert_memory_mode = static_cast<ExpertMemoryMode>(-1);
     static const uint64_t gi_b = 1024ull * 1024ull * 1024ull;
-    Result<ModelMemoryPlan> bad_plan = plan_model_memory(model->descriptor(), bad_mem_opt, 32 * gi_b);
+    Result<ModelMemoryPlan> bad_plan = plan_model_memory(model.descriptor(), bad_mem_opt, 32 * gi_b);
     TEST_CHECK(!bad_plan && bad_plan.error().code == ErrorCode::InvalidArgument);
 
     SessionTestPackage broken_package;
     TEST_CHECK(broken_package.init("ncnn_moe_session_broken_", true));
-    Result<ModelPtr> broken_res = runtime.load_model(broken_package.dir, cpu_opt);
-    TEST_CHECK(!broken_res);
+    Model broken_model;
+    TEST_CHECK(runtime.load_model(broken_package.dir.c_str(), &broken_model, cpu_opt) != NCNN_MOE_OK);
     broken_package.cleanup();
 
     package.cleanup();

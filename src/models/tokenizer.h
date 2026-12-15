@@ -20,8 +20,6 @@ public:
     ~Tokenizer();
     Tokenizer(Tokenizer&&) noexcept;
     Tokenizer& operator=(Tokenizer&&) noexcept;
-    Tokenizer(const Tokenizer&) = delete;
-    Tokenizer& operator=(const Tokenizer&) = delete;
 
     bool load(const std::string& model_directory, size_t vocabulary_size = 0);
 
@@ -49,6 +47,9 @@ public:
     }
 
 private:
+    Tokenizer(const Tokenizer&);
+    Tokenizer& operator=(const Tokenizer&);
+
     struct EncodeScratch;
 
     enum : uint8_t

@@ -631,32 +631,37 @@ static bool test_dynamic_gpu_cache(const FilePath& root, const GpuInfo& gpu)
     opt.optimization_flags &= ~OptimizationVulkanAttention;
     opt.expert_gpu_cache_size = entry_size;
     {
-        auto loaded = runtime.load_model(root, opt);
-        check(static_cast<bool>(loaded), loaded ? "" : loaded.error().message);
-        const CompiledModel& model = model_compiled(*loaded.value());
+        Model loaded;
+        const int load_status = runtime.load_model(root.c_str(), &loaded, opt);
+        check(load_status == NCNN_MOE_OK, load_status == NCNN_MOE_OK ? "" : runtime.last_error());
+        const CompiledModel& model = model_compiled(loaded);
         check_dynamic_dense_plan(model, entry_size, true);
         check(model.opt.expert_gpu_cache_size == entry_size, "explicit dense GPU cache budget was not preserved");
-        const auto cold = model.expert_backend->statistics();
+        const ExpertBackendStatistics cold = model.expert_backend->statistics();
         check(cold.resident_size == 0 && cold.bytes_uploaded == 0, "dense FFNs uploaded before their first demand");
-        auto session = runtime.create_session(loaded.value());
-        check(static_cast<bool>(session), "cannot create dynamically cached dense session");
+        Session session;
+        check(runtime.create_session(&loaded, &session) == NCNN_MOE_OK, "cannot create dynamically cached dense session");
         const std::array<int32_t, 2> ids = {1, 2};
-        auto prefill = session.value()->prefill(ids);
-        check(static_cast<bool>(prefill), prefill ? "" : prefill.error().message);
-        check_logits(prefill.value().logits, expected.prefill, context + " cold prefill");
-        const auto first_pass = model.expert_backend->statistics();
+        Prefill prefill = session.create_prefill();
+        const int prefill_status = prefill.run(&ids[0], ids.size(), 1);
+        check(prefill_status == NCNN_MOE_OK, prefill_status == NCNN_MOE_OK ? "" : prefill.last_error());
+        const std::vector<float> prefill_logits(prefill.logits(), prefill.logits() + prefill.logits_size());
+        check_logits(prefill_logits, expected.prefill, context + " cold prefill");
+        const ExpertBackendStatistics first_pass = model.expert_backend->statistics();
         check(first_pass.executions >= 2 && first_pass.stores >= 2 && first_pass.evictions >= 1
                   && first_pass.resident_size <= entry_size && first_pass.pending_size == 0,
               "one-entry dense cache did not execute and evict both cold layers");
-        auto decode = session.value()->decode(3);
-        check(static_cast<bool>(decode), decode ? "" : decode.error().message);
-        check_logits(decode.value().logits, expected.decode, context + " evicted decode");
-        const auto after = model.expert_backend->statistics();
+        Decode decode = session.create_decode();
+        const int decode_status = decode.step(3, 1);
+        check(decode_status == NCNN_MOE_OK, decode_status == NCNN_MOE_OK ? "" : decode.last_error());
+        const std::vector<float> decode_logits(decode.logits(), decode.logits() + decode.logits_size());
+        check_logits(decode_logits, expected.decode, context + " evicted decode");
+        const ExpertBackendStatistics after = model.expert_backend->statistics();
         check(after.executions >= first_pass.executions + 2 && after.evictions >= first_pass.evictions + 2
                   && after.stores >= first_pass.stores + 2 && after.bytes_uploaded >= entry_size * 4
                   && after.resident_size <= entry_size && after.pending_size == 0,
               "dense decode did not reload evicted FFNs within the one-entry cache");
-        const auto statistics = session.value()->statistics();
+        const SessionStatistics statistics = session.statistics();
         check(statistics.expert_assignments == 0 && statistics.expert_batches == 0,
               "dynamically cached dense FFNs recorded expert routes");
         check_dynamic_dense_plan(model, entry_size, true);
@@ -667,9 +672,10 @@ static bool test_dynamic_gpu_cache(const FilePath& root, const GpuInfo& gpu)
     {
         Option automatic = opt;
         automatic.expert_gpu_cache_size = 0;
-        auto loaded = runtime.load_model(root, automatic);
-        check(static_cast<bool>(loaded), loaded ? "" : loaded.error().message);
-        const CompiledModel& model = model_compiled(*loaded.value());
+        Model loaded;
+        const int load_status = runtime.load_model(root.c_str(), &loaded, automatic);
+        check(load_status == NCNN_MOE_OK, load_status == NCNN_MOE_OK ? "" : runtime.last_error());
+        const CompiledModel& model = model_compiled(loaded);
         check(!model.expert_backend && model.opt.expert_gpu_cache_size == 0,
               "fully resident dense FFNs retained an unnecessary demand cache");
         for (const CompiledLayerPlan& layer : model.net.layer_plans)
@@ -681,11 +687,11 @@ static bool test_dynamic_gpu_cache(const FilePath& root, const GpuInfo& gpu)
         }
         for (const GpuResourcePlan& plan : model.memory_plan.gpu_devices)
             check(plan.expert_cache_reserve == 0, "fully resident dense FFNs retained an automatic cache reservation");
-        const auto before = get_vulkan_statistics(model.vulkan_runtime);
+        const VulkanStatistics before = get_vulkan_statistics(model.vulkan_runtime);
         check_budget_trace(execute_budget_model(model), expected, context + " automatic residency");
         // A second pass must reuse the resident products instead of uploading them.
         (void)execute_budget_model(model);
-        const auto after = get_vulkan_statistics(model.vulkan_runtime);
+        const VulkanStatistics after = get_vulkan_statistics(model.vulkan_runtime);
         check(after.weight_upload_bytes == before.weight_upload_bytes
                   && after.weight_transfer_submissions == before.weight_transfer_submissions,
               "persistent dense execution uploaded model weights again");
@@ -693,9 +699,11 @@ static bool test_dynamic_gpu_cache(const FilePath& root, const GpuInfo& gpu)
     {
         Option insufficient = opt;
         insufficient.expert_gpu_cache_size = entry_size - 1;
-        auto loaded = runtime.load_model(root, insufficient);
-        check(!loaded, "an explicit dense GPU cache smaller than one entry silently selected CPU execution");
-        check(loaded.error().code == ErrorCode::InvalidArgument,
+        Model loaded;
+        const int load_status = runtime.load_model(root.c_str(), &loaded, insufficient);
+        check(load_status != NCNN_MOE_OK,
+              "an explicit dense GPU cache smaller than one entry silently selected CPU execution");
+        check(load_status == NCNN_MOE_ERR_INVALID_ARG,
               "an insufficient dense GPU cache did not return an admission error");
     }
     {
@@ -888,25 +896,36 @@ static void run_dense_package(const FilePath& root, bool tied, bool quantized = 
     Runtime runtime;
     Option opt;
     opt.hybrid_mode = HybridMode::CpuOnly;
-    auto model = runtime.load_model(root, opt);
-    check(static_cast<bool>(model), model ? "" : model.error().message);
-    auto session = runtime.create_session(model.value());
-    check(static_cast<bool>(session), "cannot create dense session");
+    Model model;
+    const int model_status = runtime.load_model(root.c_str(), &model, opt);
+    check(model_status == NCNN_MOE_OK, model_status == NCNN_MOE_OK ? "" : runtime.last_error());
+    Session session;
+    check(runtime.create_session(&model, &session) == NCNN_MOE_OK, "cannot create dense session");
     const std::vector<int32_t> ids = {1, 2};
-    auto prefill = session.value()->prefill(ids);
-    check(static_cast<bool>(prefill), prefill ? "" : prefill.error().message);
-    check(prefill.value().logits.size() == 8, "invalid dense prefill logits");
-    auto decode = session.value()->decode(3);
-    check(static_cast<bool>(decode), decode ? "" : decode.error().message);
-    for (float logit : decode.value().logits)
-        check(std::isfinite(logit), "dense decode returned non-finite logits");
-    const auto statistics = session.value()->statistics();
+    Prefill prefill = session.create_prefill();
+    const int prefill_status = prefill.run(&ids[0], ids.size(), 1);
+    check(prefill_status == NCNN_MOE_OK, prefill_status == NCNN_MOE_OK ? "" : prefill.last_error());
+    check(prefill.logits_size() == 8, "invalid dense prefill logits");
+    const std::vector<float> prefill_logits(prefill.logits(), prefill.logits() + prefill.logits_size());
+    Decode decode = session.create_decode();
+    const int decode_status = decode.step(3, 1);
+    check(decode_status == NCNN_MOE_OK, decode_status == NCNN_MOE_OK ? "" : decode.last_error());
+    const std::vector<float> decode_logits(decode.logits(), decode.logits() + decode.logits_size());
+    for (size_t i = 0; i < decode_logits.size(); ++i)
+        check(std::isfinite(decode_logits[i]), "dense decode returned non-finite logits");
+    const SessionStatistics statistics = session.statistics();
     check(statistics.expert_assignments == 0 && statistics.expert_batches == 0, "dense FFN recorded routing work");
-    const auto& gpu_infos = runtime.info().gpu_infos;
-    const auto gpu = std::find_if(gpu_infos.begin(), gpu_infos.end(), [](const GpuInfo& info) {
-        return info.type != VulkanDeviceType::Cpu && info.compute_queue_count > 0;
-    });
-    if (gpu != gpu_infos.end())
+    const std::vector<GpuInfo>& gpu_infos = runtime.info().gpu_infos;
+    const GpuInfo* gpu = 0;
+    for (size_t i = 0; i < gpu_infos.size(); ++i)
+    {
+        if (gpu_infos[i].type != VulkanDeviceType::Cpu && gpu_infos[i].compute_queue_count > 0)
+        {
+            gpu = &gpu_infos[i];
+            break;
+        }
+    }
+    if (gpu != 0)
     {
         if (!quantized)
             check_budget_admission(descriptor.value(), mapping.value(), gpu->device_index);
@@ -916,9 +935,10 @@ static void run_dense_package(const FilePath& root, bool tied, bool quantized = 
         hybrid.optimization_flags &= ~OptimizationVulkanAttention;
         hybrid.vulkan_device_index = gpu->device_index;
         hybrid.vulkan_device_indices = {gpu->device_index};
-        auto hybrid_model = runtime.load_model(root, hybrid);
-        check(static_cast<bool>(hybrid_model), hybrid_model ? "" : hybrid_model.error().message);
-        const CompiledModel& compiled = model_compiled(*hybrid_model.value());
+        Model hybrid_model;
+        const int hybrid_status = runtime.load_model(root.c_str(), &hybrid_model, hybrid);
+        check(hybrid_status == NCNN_MOE_OK, hybrid_status == NCNN_MOE_OK ? "" : runtime.last_error());
+        const CompiledModel& compiled = model_compiled(hybrid_model);
         size_t vulkan_ffn_count = 0;
         size_t cached_ffn_count = 0;
         size_t static_ffn_count = 0;
@@ -947,20 +967,28 @@ static void run_dense_package(const FilePath& root, bool tied, bool quantized = 
             ++vulkan_ffn_count;
         }
         check(dense_ffn_nodes == compiled.descriptor.layers.size(), "dense FFN missing from schedule");
-        auto hybrid_session = runtime.create_session(hybrid_model.value());
-        check(static_cast<bool>(hybrid_session), "cannot create hybrid dense session");
-        auto hybrid_prefill = hybrid_session.value()->prefill(ids);
-        check(static_cast<bool>(hybrid_prefill), hybrid_prefill ? "" : hybrid_prefill.error().message);
+        Session hybrid_session;
+        check(runtime.create_session(&hybrid_model, &hybrid_session) == NCNN_MOE_OK, "cannot create hybrid dense session");
+        Prefill hybrid_prefill = hybrid_session.create_prefill();
+        const int hybrid_prefill_status = hybrid_prefill.run(&ids[0], ids.size(), 1);
+        check(hybrid_prefill_status == NCNN_MOE_OK,
+              hybrid_prefill_status == NCNN_MOE_OK ? "" : hybrid_prefill.last_error());
+        const std::vector<float> hybrid_prefill_logits(hybrid_prefill.logits(),
+                                                       hybrid_prefill.logits() + hybrid_prefill.logits_size());
         const std::string context = std::string("hybrid dense tied=") + (tied ? "true" : "false")
                                     + " quantized=" + (quantized ? "true" : "false");
-        check_logits(hybrid_prefill.value().logits, prefill.value().logits, context + " prefill");
-        auto hybrid_decode = hybrid_session.value()->decode(3);
-        check(static_cast<bool>(hybrid_decode), hybrid_decode ? "" : hybrid_decode.error().message);
+        check_logits(hybrid_prefill_logits, prefill_logits, context + " prefill");
+        Decode hybrid_decode = hybrid_session.create_decode();
+        const int hybrid_decode_status = hybrid_decode.step(3, 1);
+        check(hybrid_decode_status == NCNN_MOE_OK,
+              hybrid_decode_status == NCNN_MOE_OK ? "" : hybrid_decode.last_error());
+        const std::vector<float> hybrid_decode_logits(hybrid_decode.logits(),
+                                                      hybrid_decode.logits() + hybrid_decode.logits_size());
         // GPU/CPU numeric drift grows with the logit magnitude, so the hybrid
         // comparison keeps the relative term of the Vulkan tolerance.
-        check_logits(hybrid_decode.value().logits, decode.value().logits, context + " decode");
+        check_logits(hybrid_decode_logits, decode_logits, context + " decode");
 
-        const SessionStatistics hybrid_statistics = hybrid_session.value()->statistics();
+        const SessionStatistics hybrid_statistics = hybrid_session.statistics();
         check(hybrid_statistics.expert_assignments == 0, "hybrid dense FFN recorded routes");
         if (cached_ffn_count != 0)
             check(compiled.expert_backend->statistics().executions > 0,
@@ -979,9 +1007,10 @@ static void run_dense_package(const FilePath& root, bool tied, bool quantized = 
     {
         Option packed = opt;
         packed.optimization_flags |= OptimizationCpuPackedWeights;
-        auto unsupported = runtime.load_model(root, packed);
-        check(!unsupported && unsupported.error().code == ErrorCode::UnsupportedModel
-                  && unsupported.error().message.find("OptimizationCpuPackedWeights") != std::string::npos,
+        Model unsupported;
+        const int unsupported_status = runtime.load_model(root.c_str(), &unsupported, packed);
+        check(unsupported_status == NCNN_MOE_ERR_UNSUPPORTED
+                  && std::string(runtime.last_error()).find("OptimizationCpuPackedWeights") != std::string::npos,
               "dense packed weights must be rejected before loading");
     }
 
@@ -992,8 +1021,11 @@ static void run_dense_package(const FilePath& root, bool tied, bool quantized = 
         cfg << package.manifest.raw_json;
     }
     write_weights(missing_root, tied, true, quantized);
-    auto missing = runtime.load_model(missing_root, opt);
-    check(!missing && missing.error().message.find("down_proj") != std::string::npos, "missing dense FFN tensor was accepted");
+    Model missing;
+    const int missing_status = runtime.load_model(missing_root.c_str(), &missing, opt);
+    check(missing_status != NCNN_MOE_OK
+              && std::string(runtime.last_error()).find("down_proj") != std::string::npos,
+          "missing dense FFN tensor was accepted");
 }
 
 static void check_mxfp4_row_selection()

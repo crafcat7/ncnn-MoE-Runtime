@@ -1,16 +1,14 @@
 #ifndef NCNN_MOE_RUNTIME_H
 #define NCNN_MOE_RUNTIME_H
 
-#include "ncnn/moe/compat.h"
 #include "ncnn/moe/model.h"
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/platform.h"
-#include "ncnn/moe/result.h"
 #include "ncnn/moe/scheduler.h"
 #include "ncnn/moe/session.h"
 #include "ncnn/moe/types.h"
 
-#include <memory>
+#include <stdint.h>
 #include <vector>
 
 // Runtime capability bit positions.
@@ -97,68 +95,70 @@ enum CpuIsaFlag : uint64_t
 
 struct RuntimeInfo
 {
-    uint64_t physical_memory_size = 0;
-    uint64_t available_memory_size = 0;
+    RuntimeInfo()
+        : physical_memory_size(0),
+          available_memory_size(0),
+          cpu_count(1),
+          physical_cpu_count(1),
+          num_threads(1),
+          cpu_linear_num_threads(1),
+          float8_linear_row_group_size(1),
+          mxfp4_decode_row_pair_group_size(1),
+          cpu_isa_flags(0),
+          default_gpu_index(0),
+          flags(RuntimeCpu | RuntimeMxfp4Cpu | RuntimeCrossSession)
+    {
+    }
 
-    uint32_t cpu_count = 1;
-    uint32_t physical_cpu_count = 1;
-    uint32_t num_threads = 1;
-    uint32_t cpu_linear_num_threads = 1;
-    uint32_t float8_linear_row_group_size = 1;
-    uint32_t mxfp4_decode_row_pair_group_size = 1;
-    uint64_t cpu_isa_flags = 0;
+    uint64_t physical_memory_size;
+    uint64_t available_memory_size;
 
-    uint32_t default_gpu_index = 0;
+    uint32_t cpu_count;
+    uint32_t physical_cpu_count;
+    uint32_t num_threads;
+    uint32_t cpu_linear_num_threads;
+    uint32_t float8_linear_row_group_size;
+    uint32_t mxfp4_decode_row_pair_group_size;
+    uint64_t cpu_isa_flags;
+
+    uint32_t default_gpu_index;
     std::vector<GpuInfo> gpu_infos;
 
-    uint32_t flags = RuntimeCpu | RuntimeMxfp4Cpu | RuntimeCrossSession;
+    uint32_t flags;
 };
 
-// Discovers hardware capabilities, loads models, and creates sessions.
+// discovers hardware capabilities, loads models, and creates sessions
 class Runtime
 {
 public:
-    // Constructs the runtime and probes CPU/Vulkan capabilities.
     Runtime();
-
-    // Releases registered adapters and destroys internal state.
     virtual ~Runtime();
 
-    // Clears registered adapters and last error state.
+    // release adapters and error state
     void clear();
 
-    // Returns probed host and Vulkan device capability info.
-    NCNN_MOE_NODISCARD const RuntimeInfo& info() const noexcept;
+    const RuntimeInfo& info() const;
 
-    // Registers an additional model adapter for format detection.
-    void register_adapter(std::shared_ptr<ModelAdapter> adapter);
+    // register model adapter and transfer ownership to Runtime
+    void register_adapter(ModelAdapter* adapter);
 
-    // Loads a model package into out_model using explicit non-RAII ownership.
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // load model package into out_model
+    // return 0 if success
     int load_model(const char* model_path, Model* out_model, const LoadOption& opt = LoadOption());
 
-    // Waits for background expert cache/upload work on model.
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // wait for background expert cache/upload work on model
+    // return 0 if success
     int synchronize_model_caches(const Model* model);
 
-    // Initializes out_session for model using explicit non-RAII ownership.
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // create session for model
+    // return 0 if success
     int create_session(const Model* model, Session* out_session, const SessionOptions& opt = SessionOptions());
 
-    // Returns the latest error message from non-RAII Runtime calls.
+    // create batch scheduler
+    // return 0 if success
+    int create_scheduler(BatchScheduler* out_scheduler, const SchedulerOptions& opt = SchedulerOptions());
+
     const char* last_error() const;
-
-    // Loads a model package and returns an owning ModelPtr.
-    NCNN_MOE_NODISCARD Result<ModelPtr> load_model(const FilePath& model_path, const Option& opt = {});
-
-    // Waits for background expert cache/upload work on model.
-    NCNN_MOE_NODISCARD Result<void> synchronize_model_caches(const ModelPtr& model);
-
-    // Creates a heap-allocated session for model.
-    NCNN_MOE_NODISCARD Result<SessionPtr> create_session(const ModelPtr& model, const SessionOptions& opt = {});
-
-    // Creates a cross-session batch scheduler.
-    NCNN_MOE_NODISCARD Result<BatchSchedulerPtr> create_scheduler(const SchedulerOptions& opt = {});
 
 private:
     Runtime(const Runtime&);

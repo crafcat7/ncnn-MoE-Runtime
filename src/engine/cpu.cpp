@@ -75,14 +75,14 @@ CpuTaskWorker::~CpuTaskWorker()
     mutex.lock();
     stop = true;
     mutex.unlock();
-    task_ready.notify_all();
+    task_ready.broadcast();
     if (worker.joinable())
         worker.join();
 }
 
-bool CpuTaskWorker::try_submit(std::function<void()> task)
+bool CpuTaskWorker::try_submit(CpuTaskFunc fn, void* userdata)
 {
-    if (!task)
+    if (!fn)
         return false;
     mutex.lock();
     if (stop || outstanding_tasks >= task_limit)
@@ -90,10 +90,13 @@ bool CpuTaskWorker::try_submit(std::function<void()> task)
         mutex.unlock();
         return false;
     }
-    tasks.push_back(std::move(task));
+    CpuTaskItem item;
+    item.fn = fn;
+    item.userdata = userdata;
+    tasks.push_back(item);
     ++outstanding_tasks;
     mutex.unlock();
-    task_ready.notify_one();
+    task_ready.signal();
     return true;
 }
 
@@ -101,20 +104,25 @@ void CpuTaskWorker::worker_loop()
 {
     for (;;)
     {
-        std::function<void()> task;
+        CpuTaskItem task;
+        task.fn = 0;
+        task.userdata = 0;
         {
-            std::unique_lock<std::mutex> lock(mutex);
-            task_ready.wait(lock, [this] {
-                return stop || !tasks.empty();
-            });
+            mutex.lock();
+            while (!stop && tasks.empty())
+                task_ready.wait(mutex);
             if (stop && tasks.empty())
+            {
+                mutex.unlock();
                 return;
-            task = std::move(tasks.front());
+            }
+            task = tasks.front();
             tasks.pop_front();
+            mutex.unlock();
         }
         try
         {
-            task();
+            task.fn(task.userdata);
         }
         catch (...)
         {
@@ -659,17 +667,17 @@ CpuThreadBudgetController::Lease CpuThreadBudgetController::acquire_compute(uint
         return lease;
 
     waiters.fetch_add(1);
-    std::unique_lock<std::mutex> lock(wait_mutex);
+    wait_mutex.lock();
     for (;;)
     {
         lease = try_acquire_compute(requested, use_extra_threads);
         if (!lease.empty())
         {
-            lock.unlock();
+            wait_mutex.unlock();
             waiters.fetch_sub(1);
             return lease;
         }
-        changed.wait(lock);
+        changed.wait(wait_mutex);
     }
 }
 
@@ -719,7 +727,7 @@ void CpuThreadBudgetController::release(const Lease& lease) noexcept
     {
         wait_mutex.lock();
         wait_mutex.unlock();
-        changed.notify_all();
+        changed.broadcast();
     }
 }
 

@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -63,7 +62,9 @@ struct ExpertKeySize
 class ExpertVictimCache
 {
 public:
-    virtual ~ExpertVictimCache() = default;
+    virtual ~ExpertVictimCache()
+    {
+    }
 
     // Only concrete device caches publish successfully completed resident
     // copies. Wrappers forward the same coordinator without fabricating
@@ -112,7 +113,7 @@ private:
 
     std::shared_ptr<ExpertVictimCache> inner;
     uint32_t reuse_probe_interval = 1;
-    std::mutex history_mutex;
+    Mutex history_mutex;
     std::list<ExpertKeySize> history;
     std::unordered_map<std::string, std::list<ExpertKeySize>::iterator> history_index;
     uint64_t history_size = 0;

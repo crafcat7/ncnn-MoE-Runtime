@@ -26,8 +26,8 @@
 namespace ncnn {
 namespace moe {
 
-using CompiledOperatorHandle = uint32_t;
-static constexpr CompiledOperatorHandle invalid_compiled_operator_handle = std::numeric_limits<CompiledOperatorHandle>::max();
+typedef uint32_t CompiledOperatorHandle;
+static const CompiledOperatorHandle invalid_compiled_operator_handle = 0xffffffffu;
 
 struct ExpertPlan
 {

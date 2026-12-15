@@ -26,7 +26,6 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -162,7 +161,7 @@ PleState_vulkan::~PleState_vulkan()
 {
     if (d->context)
     {
-        std::mutex& command_mutex = d->context->command_mutex();
+        Mutex& command_mutex = d->context->command_mutex();
         command_mutex.lock();
         d->convolution.release();
         d->tx_initial.release();
@@ -188,7 +187,7 @@ bool PleState_vulkan::begin_transaction(size_t expected_rows) noexcept
 {
     if (!d->context)
         return false;
-    std::mutex& command_mutex = d->context->command_mutex();
+    Mutex& command_mutex = d->context->command_mutex();
     command_mutex.lock();
     const bool ok = d->begin_transaction_locked(expected_rows, true);
     command_mutex.unlock();
@@ -213,7 +212,7 @@ bool PleState_vulkan::prepare_transaction_finish(size_t committed_rows, size_t r
             d->slot = d->tx_initial_slot;
             return true;
         }
-        std::mutex& command_mutex = d->context->command_mutex();
+        Mutex& command_mutex = d->context->command_mutex();
         command_mutex.lock();
         ncnn::VkCompute cmd(d->context->device());
         rearm_read(d->tx_initial);
@@ -228,7 +227,7 @@ bool PleState_vulkan::prepare_transaction_finish(size_t committed_rows, size_t r
     const size_t snapshot_index = committed_rows - 1;
     if (snapshot_index >= d->tx_rows.size() || d->tx_rows[snapshot_index].empty())
         return false;
-    std::mutex& command_mutex = d->context->command_mutex();
+    Mutex& command_mutex = d->context->command_mutex();
     command_mutex.lock();
     ncnn::VkCompute cmd(d->context->device());
     rearm_read(d->tx_rows[snapshot_index]);
@@ -245,7 +244,7 @@ void PleState_vulkan::complete_transaction() noexcept
 {
     if (d->context)
     {
-        std::mutex& command_mutex = d->context->command_mutex();
+        Mutex& command_mutex = d->context->command_mutex();
         command_mutex.lock();
         d->tx_initial.release();
         d->tx_rows.clear();
@@ -330,7 +329,7 @@ void GatedResidualWorkspace_vulkan::reset()
     const auto combiner = d->combiner;
     if (context)
     {
-        std::mutex& command_mutex = context->command_mutex();
+        Mutex& command_mutex = context->command_mutex();
         command_mutex.lock();
         d->clear();
         command_mutex.unlock();
@@ -408,7 +407,7 @@ GatedResidualLayer_vulkan::~GatedResidualLayer_vulkan()
 {
     if (d->context)
     {
-        std::mutex& command_mutex = d->context->command_mutex();
+        Mutex& command_mutex = d->context->command_mutex();
         command_mutex.lock();
         d->key_norm.release();
         d->query_norm.release();
@@ -483,7 +482,7 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
                 return {};
         }
 
-        std::mutex& command_mutex = impl.context->command_mutex();
+        Mutex& command_mutex = impl.context->command_mutex();
         command_mutex.lock();
         const bool ok = [&]() -> bool {
             impl.pipeline = residual_pipeline(impl.context, impl.opt, ple_encoding);
@@ -880,7 +879,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     const auto previous_combiner = previous.combiner;
     const uint64_t previous_dispatches = has_previous ? previous.pending_dispatches + 1 : 0;
     auto ple_state = cache.ple_device_state;
-    std::mutex& command_mutex = impl.context->command_mutex();
+    Mutex& command_mutex = impl.context->command_mutex();
     command_mutex.lock();
     bool ok = false;
     try
@@ -1265,7 +1264,7 @@ bool GatedResidualLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan>
     if (!pending)
         return false;
 
-    std::mutex& command_mutex = workspace.d->context->command_mutex();
+    Mutex& command_mutex = workspace.d->context->command_mutex();
     command_mutex.lock();
     workspace.d->pending = std::move(pending);
     workspace.d->pending_dispatches = inputs.size() + (has_shared ? 1 : 0);
@@ -1294,7 +1293,7 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel& model,
 
     auto transfer = head.context->acquire_transfer_slot();
     auto& slot = transfer.slot();
-    std::mutex& command_mutex = head.context->command_mutex();
+    Mutex& command_mutex = head.context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         if (slot.command_used && slot.command->reset() != 0)

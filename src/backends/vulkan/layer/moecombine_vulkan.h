@@ -53,8 +53,6 @@ class MoeCombine_vulkan
 {
 public:
     ~MoeCombine_vulkan();
-    MoeCombine_vulkan(const MoeCombine_vulkan&) = delete;
-    MoeCombine_vulkan& operator=(const MoeCombine_vulkan&) = delete;
     NCNN_MOE_NODISCARD static std::shared_ptr<MoeCombine_vulkan> create(std::shared_ptr<VulkanContext> context);
     NCNN_MOE_NODISCARD bool supports_grouped_single_row() const noexcept;
     NCNN_MOE_NODISCARD bool combine(Span<const MoeCombineInput_vulkan> inputs,
@@ -105,6 +103,8 @@ private:
 #endif
     class Implementation;
     MoeCombine_vulkan();
+    MoeCombine_vulkan(const MoeCombine_vulkan&);
+    MoeCombine_vulkan& operator=(const MoeCombine_vulkan&);
     std::unique_ptr<Implementation> d;
 };
 } // namespace moe

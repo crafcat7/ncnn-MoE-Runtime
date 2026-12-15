@@ -179,7 +179,7 @@ static uint64_t sum_sizes(const std::vector<uint64_t>& sizes) noexcept
 }
 
 ModelLoader::ModelLoader(const RuntimeInfo& _info,
-                         const std::vector<std::shared_ptr<ModelAdapter>>& _adapters,
+                         const std::vector<ModelAdapter*>& _adapters,
                          const Option& _opt,
                          CompiledModel& _model)
     : info(_info),
@@ -331,15 +331,20 @@ Result<void> ModelLoader::load_package(const FilePath& model_path)
     if (!model_type)
         return model_type.error();
 
-    package = ModelPackage{root, ModelManifest{std::move(model_type).value(), std::move(manifest_json).value()}, 0};
+    package = ModelPackage();
+    package.root = root;
+    package.manifest.model_type = std::move(model_type).value();
+    package.manifest.raw_json = std::move(manifest_json).value();
+    package.flags = 0;
     if (gguf)
         package.weights_path = resolved_model_path;
 
-    for (const auto& candidate : adapters)
+    for (size_t i = 0; i < adapters.size(); ++i)
     {
-        if (candidate->can_load(package.manifest))
+        ModelAdapter* candidate = adapters[i];
+        if (candidate && candidate->can_load(package.manifest))
         {
-            adapter = candidate.get();
+            adapter = candidate;
             break;
         }
     }

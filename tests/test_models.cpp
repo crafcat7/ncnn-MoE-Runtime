@@ -852,28 +852,32 @@ static int test_nemotronh_mamba2_and_hybrid()
     Runtime runtime;
     Option cpu_opt;
     cpu_opt.hybrid_mode = HybridMode::CpuOnly;
-    Result<ModelPtr> model_res = runtime.load_model(ckpt.dir, cpu_opt);
-    TEST_CHECK(static_cast<bool>(model_res));
-    TEST_CHECK(model_res.value()->descriptor().model_type == "nemotron_h");
-    TEST_CHECK(model_res.value()->descriptor().layers[0].attention.kind == AttentionKind::Mamba2);
+    Model model;
+    TEST_CHECK(runtime.load_model(ckpt.dir.c_str(), &model, cpu_opt) == NCNN_MOE_OK);
+    TEST_CHECK(model.descriptor().model_type == "nemotron_h");
+    TEST_CHECK(model.descriptor().layers[0].attention.kind == AttentionKind::Mamba2);
 
-    Result<SessionPtr> s_prefill = runtime.create_session(model_res.value());
-    Result<SessionPtr> s_decode = runtime.create_session(model_res.value());
-    TEST_CHECK(static_cast<bool>(s_prefill) && static_cast<bool>(s_decode));
+    Session s_prefill;
+    Session s_decode;
+    TEST_CHECK(runtime.create_session(&model, &s_prefill) == NCNN_MOE_OK);
+    TEST_CHECK(runtime.create_session(&model, &s_decode) == NCNN_MOE_OK);
 
     static const int32_t tokens[4] = {1, 5, 12, 7};
-    Result<PrefillResult> pr = s_prefill.value()->prefill(tokens);
-    TEST_CHECK(static_cast<bool>(pr));
-    TEST_CHECK(pr.value().logits.size() == vocab);
+    Prefill prefill = s_prefill.create_prefill();
+    TEST_CHECK(prefill.run(tokens, 4, 1) == NCNN_MOE_OK);
+    TEST_CHECK(prefill.logits_size() == vocab);
+    std::vector<float> prefill_logits(vocab);
+    TEST_CHECK(prefill.extract_logits(&prefill_logits[0], vocab) == NCNN_MOE_OK);
 
-    std::vector<float> stepped_logits;
+    Decode decode = s_decode.create_decode();
+    std::vector<float> stepped_logits(vocab);
     for (size_t i = 0; i < 4; ++i)
     {
-        Result<DecodeResult> dr = s_decode.value()->decode(tokens[i]);
-        TEST_CHECK(static_cast<bool>(dr));
-        stepped_logits = dr.value().logits;
+        TEST_CHECK(decode.step(tokens[i], 1) == NCNN_MOE_OK);
+        TEST_CHECK(decode.logits_size() == vocab);
+        TEST_CHECK(decode.extract_logits(&stepped_logits[0], vocab) == NCNN_MOE_OK);
     }
-    TEST_CHECK(test_compare_floats(stepped_logits.data(), pr.value().logits.data(), vocab, 1e-4f, "nemotronh_parity") == 0);
+    TEST_CHECK(test_compare_floats(stepped_logits.data(), prefill_logits.data(), vocab, 1e-4f, "nemotronh_parity") == 0);
 
     ckpt.cleanup();
     return 0;

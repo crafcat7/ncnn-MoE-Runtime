@@ -7,6 +7,7 @@
 #include "backends/vulkan/linear/qnk.h"
 #include "kernels/statecache.h"
 #include "kernels/vulkan/qsa_attention.comp.hex.h"
+#include "kernels/vulkan/qsa_attention_prefill.comp.hex.h"
 #include "kernels/vulkan/qsa_attention_merge.comp.hex.h"
 #include "kernels/vulkan/qsa_cache_write.comp.hex.h"
 #include "kernels/vulkan/qsa_copy.comp.hex.h"
@@ -18,11 +19,11 @@
 #include "storage/weightstore.h"
 #include "ncnn/moe/compat.h"
 
+#include <gpu.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
-#include <mutex>
 #include <vector>
 
 namespace ncnn {
@@ -71,6 +72,10 @@ public:
     std::shared_ptr<ncnn::Pipeline> scores_pipeline;
     std::shared_ptr<ncnn::Pipeline> select_pipeline;
     std::shared_ptr<ncnn::Pipeline> attention_pipeline;
+    // Dense causal prefill flash attention (query-tiled cooperative matrices).
+    std::shared_ptr<ncnn::Pipeline> prefill_pipeline;
+    uint32_t prefill_br = 0;
+    uint32_t prefill_bc = 0;
     std::shared_ptr<ncnn::Pipeline> merge_pipeline;
     std::shared_ptr<ncnn::Pipeline> copy_pipeline;
     // Reused by record_forward under context->command_mutex().
@@ -85,14 +90,18 @@ QsaAttention_vulkan::QsaAttention_vulkan()
 {
 }
 
-QsaAttention_vulkan::~QsaAttention_vulkan() = default;
+QsaAttention_vulkan::~QsaAttention_vulkan()
+{
+}
 
 QsaAttentionWork_vulkan::QsaAttentionWork_vulkan()
     : d(new Implementation)
 {
 }
 
-QsaAttentionWork_vulkan::~QsaAttentionWork_vulkan() = default;
+QsaAttentionWork_vulkan::~QsaAttentionWork_vulkan()
+{
+}
 
 uint64_t QsaCache_vulkan::allocated_bytes() const noexcept
 {
@@ -158,6 +167,67 @@ static bool qsa_matrix(ncnn::VkMat& target, uint32_t columns, uint32_t rows, Vul
                                        : context.blob_allocator();
     target.create(static_cast<int>(columns), static_cast<int>(rows), sizeof(float), allocator);
     return !target.empty();
+}
+
+static bool supports_qsa_prefill_cm2_matrix(const ncnn::GpuInfo& info, uint32_t workgroup_size,
+                                            uint32_t m, uint32_t n, uint32_t k) noexcept
+{
+    if (!info.support_VK_KHR_cooperative_matrix() || !info.support_bf16_storage()
+        || !info.support_VK_KHR_shader_bfloat16() || !info.support_bf16_cooperative_matrix()
+        || !info.support_VK_NV_cooperative_matrix2())
+        return false;
+    const auto& features = info.queryCooperativeMatrix2FeaturesNV();
+    const auto& properties = info.queryCooperativeMatrix2PropertiesNV();
+    if (!features.cooperativeMatrixWorkgroupScope
+        || !features.cooperativeMatrixFlexibleDimensions
+        || !features.cooperativeMatrixReductions
+        || !features.cooperativeMatrixConversions
+        || !features.cooperativeMatrixPerElementOperations
+        || !features.cooperativeMatrixTensorAddressing
+        || properties.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize < workgroup_size
+        || properties.cooperativeMatrixWorkgroupScopeReservedSharedMemory > info.max_shared_memory_size()
+        || properties.cooperativeMatrixFlexibleDimensionsMaxDimension < std::max(m, std::max(n, k))
+        || info.max_workgroup_invocations() < workgroup_size
+        || info.max_workgroup_size_x() < workgroup_size
+        || (info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_BASIC_BIT) == 0)
+        return false;
+    for (const auto& property : info.queryCooperativeMatrixFlexibleDimensionsSubPropertiesNV())
+    {
+        if (property.scope == VK_SCOPE_WORKGROUP_KHR
+            && property.workgroupInvocations == workgroup_size
+            && property.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR
+            && property.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR
+            && property.CType == VK_COMPONENT_TYPE_FLOAT32_KHR
+            && property.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR
+            && property.MGranularity != 0 && property.NGranularity != 0 && property.KGranularity != 0
+            && m % property.MGranularity == 0 && n % property.NGranularity == 0
+            && k % property.KGranularity == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool create_qsa_prefill_cm2_pipeline(const std::shared_ptr<VulkanContext>& context,
+                                            const ncnn::Option& option,
+                                            uint32_t br, uint32_t bc, uint32_t head_dimension,
+                                            bool kv_bfloat16,
+                                            std::shared_ptr<ncnn::Pipeline>& destination)
+{
+    const uint64_t variant = UINT64_C(0x4000000000000000)
+                             | static_cast<uint64_t>(head_dimension)
+                             | (static_cast<uint64_t>(br) << 12)
+                             | (static_cast<uint64_t>(bc) << 24)
+                             | (static_cast<uint64_t>(kv_bfloat16 ? 1u : 0u) << 36);
+    ncnn::Option compile_option = make_vk_opt(*context);
+    compile_option.use_bf16_storage = true;
+    std::vector<ncnn::vk_specialization_type> specs(4);
+    specs[0].u32 = br;
+    specs[1].u32 = bc;
+    specs[2].u32 = head_dimension;
+    specs[3].u32 = kv_bfloat16 ? 1u : 0u;
+    return create_pipeline(context, qsa_attention_prefill_shader,
+                           static_cast<int>(sizeof(qsa_attention_prefill_shader) - 1),
+                           compile_option, 0, variant, 128, destination, specs, 32);
 }
 
 std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightStore& weights,
@@ -286,11 +356,29 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
         frequencies[index] = inverse;
     }
 
-    std::mutex& cmd_mutex = impl.context->command_mutex();
+    Mutex& cmd_mutex = impl.context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try
     {
+        const auto& prefill_info = impl.context->device()->info;
+        if ((plan.kv_cache_dtype == DType::BFloat16 || plan.kv_cache_dtype == DType::Float32)
+            && plan.head_dimension != 0 && plan.head_count != 0 && plan.kv_head_count != 0
+            && plan.head_count % plan.kv_head_count == 0 && prefill_info.subgroup_size() == 32)
+        {
+            const uint32_t br = plan.head_dimension >= 256u ? 32u : 64u;
+            const uint32_t bc = br;
+            if (supports_qsa_prefill_cm2_matrix(prefill_info, 128u, br, bc, plan.head_dimension)
+                && supports_qsa_prefill_cm2_matrix(prefill_info, 128u, br, plan.head_dimension, bc)
+                && supports_qsa_prefill_cm2_matrix(prefill_info, 128u, br, bc, bc)
+                && create_qsa_prefill_cm2_pipeline(impl.context, impl.opt, br, bc, plan.head_dimension,
+                                                   plan.kv_cache_dtype == DType::BFloat16,
+                                                   impl.prefill_pipeline))
+            {
+                impl.prefill_br = br;
+                impl.prefill_bc = bc;
+            }
+        }
         if (create_pipeline(impl.context, qsa_norm_rope_shader, static_cast<int>(sizeof(qsa_norm_rope_shader) - 1),
                             impl.opt, 0, 0, 32, impl.norm_rope_pipeline)
             && create_pipeline(impl.context, qsa_cache_write_shader, static_cast<int>(sizeof(qsa_cache_write_shader) - 1),
@@ -373,7 +461,7 @@ std::vector<uint64_t> QsaAttention_vulkan::scratch_elements(const AttentionBlock
 
 uint64_t QsaAttention_vulkan::initial_state_bytes() const noexcept
 {
-    constexpr uint64_t capacity = 16;
+    const uint64_t capacity = 16;
     const uint64_t columns = static_cast<uint64_t>(d->plan.kv_head_count) * d->plan.head_dimension;
     const uint64_t element_size = d->plan.kv_cache_dtype == DType::BFloat16 ? sizeof(uint16_t) : sizeof(float);
     const uint64_t index_raw_element = (d->plan.kv_cache_dtype == DType::BFloat16
@@ -687,14 +775,34 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     }
 
     const ncnn::VkMat& attention_output_target = split_count > 1 ? partial_out : attended;
-    record(impl.attention_pipeline,
-           {rotated_query, next->keys, next->values, selected_blocks, gate, attention_output_target, partial_lse},
-           {1, 1, 1, 1, 1, 0, 0},
-           uints({rows, plan.head_count, plan.kv_head_count, plan.head_dimension, previous, plan.compression_ratio,
-                  blocks, plan.index_top_k, plan.kv_cache_dtype == DType::BFloat16 ? 1u : 0u,
-                  has_gate ? 1u : 0u, g_columns, g_offset, split_count}),
-           plan.head_count, split_count > 1 ? split_count : rows);
-    ++ticket.dispatches;
+    bool attention_recorded = false;
+    // Dense causal prefill (no sparse block selection, single KV split): query-tiled
+    // cooperative-matrix flash attention over the same KV cache.
+    if (impl.prefill_pipeline && split_count == 1 && !need_selection && rows >= 32u)
+    {
+        const uint32_t prefill_query_tiles = (rows + impl.prefill_br - 1u) / impl.prefill_br;
+        auto& push = uints({rows, previous, total, plan.head_count, plan.kv_head_count,
+                            plan.head_dimension, query_columns, columns,
+                            has_gate ? g_columns : 0u, has_gate ? g_offset : 0u,
+                            has_gate ? 1u : 0u, 0u});
+        push[11].f = 1.0f / std::sqrt(static_cast<float>(plan.head_dimension));
+        record(impl.prefill_pipeline,
+               {rotated_query, next->keys, next->values, gate, attended},
+               {1, 1, 1, 1, 0}, push, plan.head_count, prefill_query_tiles);
+        ++ticket.dispatches;
+        attention_recorded = true;
+    }
+    if (!attention_recorded)
+    {
+        record(impl.attention_pipeline,
+               {rotated_query, next->keys, next->values, selected_blocks, gate, attention_output_target, partial_lse},
+               {1, 1, 1, 1, 1, 0, 0},
+               uints({rows, plan.head_count, plan.kv_head_count, plan.head_dimension, previous, plan.compression_ratio,
+                      blocks, plan.index_top_k, plan.kv_cache_dtype == DType::BFloat16 ? 1u : 0u,
+                      has_gate ? 1u : 0u, g_columns, g_offset, split_count}),
+               plan.head_count, split_count > 1 ? split_count : rows);
+        ++ticket.dispatches;
+    }
 
     if (split_count > 1)
     {

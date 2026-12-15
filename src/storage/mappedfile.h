@@ -19,9 +19,6 @@ public:
 
     ~MappedFileRange();
 
-    MappedFileRange(const MappedFileRange&) = delete;
-    MappedFileRange& operator=(const MappedFileRange&) = delete;
-
     NCNN_MOE_NODISCARD const uint8_t* data() const noexcept
     {
         return data_ptr;
@@ -37,6 +34,8 @@ public:
     void prefault() const noexcept;
 
 private:
+    MappedFileRange(const MappedFileRange&);
+    MappedFileRange& operator=(const MappedFileRange&);
     MappedFileRange();
 
     void* view = nullptr;

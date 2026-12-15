@@ -49,41 +49,35 @@ struct SampledToken
     float probability;
 };
 
-// Selects tokens from logit vectors using explicit scratch buffers and PRNG state.
+// token sampling over logits with reusable scratch and PRNG state
 class Sampler
 {
 public:
-    // Constructs an unseeded sampler with empty scratch buffers.
     Sampler();
 
-    // Seeds the deterministic PRNG state and resets error status.
+    // seed deterministic PRNG state and clear error
     void init(uint64_t seed);
 
-    // Releases internal scratch buffers and clears PRNG state.
+    // release scratch buffers and clear PRNG state
     void clear();
 
-    // Validates sampling parameters.
-    // Returns NCNN_MOE_OK if valid, or NCNN_MOE_ERR_INVALID_ARG on error.
+    // validate sampling parameters; return 0 if valid
     static int validate_options(const SamplingOptions& opt);
 
-    // Validates sampling parameters and returns a static diagnostic string on error.
-    // Returns 0 when options are valid.
+    // validate sampling parameters; return static error string or 0 if valid
     static const char* validate_options_error(const SamplingOptions& opt);
 
-    // Samples one token from logits[0..vocab_size).
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // sample one token from logits[0..vocab_size); return 0 if success
     int sample(const float* logits, size_t vocab_size, const SamplingOptions& opt, SampledToken* out);
 
-    // Builds a filtered probability distribution into out_candidates.
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // build filtered probability distribution; return 0 if success
     int build_distribution(const float* logits,
                            size_t vocab_size,
                            const SamplingOptions& opt,
                            std::vector<SampledToken>& out_candidates,
                            float* normalizer_out);
 
-    // Samples from the positive residual (target - draft) distribution.
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // sample from positive residual (target - draft) distribution; return 0 if success
     int sample_residual(const SampledToken* target,
                         size_t target_count,
                         const SampledToken* draft,
@@ -91,13 +85,13 @@ public:
                         size_t vocab_size,
                         SampledToken* out);
 
-    // Looks up token_id in a candidate list. Returns 0.0f if absent.
+    // lookup token_id probability in candidate list, or 0.0f if absent
     static float candidate_probability(const SampledToken* candidates, size_t count, int32_t token_id);
 
-    // Generates a uniform float in [0.0f, 1.0f).
+    // return uniform float in [0.0f, 1.0f)
     float next_unit_float();
 
-    // Returns the latest error message, or an empty string if none.
+    // return last error string, or empty string if none
     const char* last_error() const;
 
 private:

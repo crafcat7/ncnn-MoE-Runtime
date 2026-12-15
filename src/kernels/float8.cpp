@@ -310,7 +310,7 @@ void quantize_float8_e4m3_inplace(float* values,
 
 void quantize_float4_e2m1_inplace(float* values, uint32_t count, uint32_t block_size) noexcept
 {
-    static constexpr std::array<float, 8> positive_e2m1 = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    static const std::array<float, 8> positive_e2m1 = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     for (uint32_t block_begin = 0; block_begin < count; block_begin += block_size)
     {
         const uint32_t block_end = std::min(count, block_begin + block_size);

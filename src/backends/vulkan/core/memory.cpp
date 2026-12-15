@@ -7,8 +7,8 @@
 namespace ncnn {
 namespace moe {
 
-static constexpr size_t k_small_max = 256 * 1024;
-static constexpr size_t k_small_slab = 4 * 1024 * 1024;
+static const size_t k_small_max = 256 * 1024;
+static const size_t k_small_slab = 4 * 1024 * 1024;
 
 VkWeightAllocator::VkWeightAllocator(const ncnn::VulkanDevice* device, size_t _block_size,
                                      uint64_t physical_limit_bytes)
@@ -470,7 +470,9 @@ VkGraphAllocator::VkGraphAllocator(const ncnn::VulkanDevice* device)
     pool->set_graph_mode(true);
 }
 
-VkGraphAllocator::~VkGraphAllocator() = default;
+VkGraphAllocator::~VkGraphAllocator()
+{
+}
 
 ncnn::VkBufferMemory* VkGraphAllocator::fastMalloc(size_t size)
 {

@@ -106,7 +106,7 @@ struct SpeculativeModelPlan
 // command chains, Expert banks, per-session KV) before a Session exists. The
 // public SessionOptions default is zero, which resolves to this value (or 128
 // for CPU Gated DeltaNet prefill) inside Session.
-static constexpr uint32_t default_prefill_rows = 512;
+static const uint32_t default_prefill_rows = 512;
 struct CompiledModel
 {
     MoeModelDescriptor descriptor;

@@ -2,12 +2,11 @@
 #define NCNN_MOE_GRAPHRESOURCES_H
 
 #include "graph/memoryplan.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/result.h"
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 
 namespace ncnn {
 namespace moe {
@@ -19,9 +18,14 @@ struct CompiledModel;
 class GraphResources
 {
 public:
-    std::mutex mutex;
+    GraphResources()
+    {
+        resident_submission_rows.init(0);
+    }
+
+    Mutex mutex;
     ModelGraphMemoryPlan plan;
-    std::atomic<uint32_t> resident_submission_rows{0};
+    AtomicInt32 resident_submission_rows;
     std::vector<std::shared_ptr<void>> contexts;
 };
 

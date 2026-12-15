@@ -52,12 +52,12 @@ class QsaAttentionWork_vulkan
 public:
     QsaAttentionWork_vulkan();
     ~QsaAttentionWork_vulkan();
-    QsaAttentionWork_vulkan(const QsaAttentionWork_vulkan&) = delete;
-    QsaAttentionWork_vulkan& operator=(const QsaAttentionWork_vulkan&) = delete;
     // The caller must successfully wait for the recorded command first.
     NCNN_MOE_NODISCARD bool commit();
 
 private:
+    QsaAttentionWork_vulkan(const QsaAttentionWork_vulkan&);
+    QsaAttentionWork_vulkan& operator=(const QsaAttentionWork_vulkan&);
     friend class QsaAttention_vulkan;
     class Implementation;
     std::unique_ptr<Implementation> d;

@@ -586,7 +586,7 @@ void avx2_mxfp4_matmul_row_pairs(const uint8_t* packed, const uint8_t* scales, u
     if (token_count == 1)
     {
         const std::array<float, 256>& scales_by_exponent = avx2_scale_table();
-        static constexpr uint32_t pairs_per_group = 2;
+        static const uint32_t pairs_per_group = 2;
         for (; pair + pairs_per_group <= row_pair_count; pair += pairs_per_group)
         {
             __m256 totals[pairs_per_group * 2];

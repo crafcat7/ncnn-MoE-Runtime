@@ -47,7 +47,7 @@ NCNN_MOE_NODISCARD ncnn::VkMat aligned_row_view(const ncnn::VkMat& source,
 NCNN_MOE_NODISCARD bool record_row_copy(const ncnn::VkMat& source, ncnn::VkMat& destination,
                                         ncnn::VkCompute& command, const ncnn::Option& option);
 
-static constexpr uint32_t indexed_max_experts = 8;
+static const uint32_t indexed_max_experts = 8;
 
 struct TileShape
 {
@@ -97,6 +97,26 @@ NCNN_MOE_NODISCARD bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
                                         const ncnn::VkMat* res = nullptr,
                                         bool* res_fused = nullptr,
                                         bool out_bf16 = false);
+
+// F16 counterpart of the cooperative-matrix GEMM: the dense weight decoder
+// materialises F16 rows and the GEMM consumes native F16 operands (smaller
+// rounding error than BF16, which can flip a marginal greedy token).
+NCNN_MOE_NODISCARD bool create_f16_cm2_gemm(const std::shared_ptr<VulkanContext>& context,
+                                            const ncnn::Option& option,
+                                            Cm2Gemm (&pipes)[4]);
+NCNN_MOE_NODISCARD bool record_f16_cm2_gemm(const Cm2Gemm (&pipes)[4],
+                                            const ncnn::VkMat& in,
+                                            const ncnn::VkMat& w,
+                                            const ncnn::VkMat& bias,
+                                            bool has_bias,
+                                            ncnn::VkMat& out,
+                                            const TileShape& shape,
+                                            VulkanContext* context,
+                                            ncnn::VkCompute& cmd,
+                                            std::vector<ncnn::VkMat>& bindings,
+                                            std::vector<ncnn::vk_constant_type>& constants,
+                                            const ncnn::VkMat* res = nullptr,
+                                            bool* res_fused = nullptr);
 
 NCNN_MOE_NODISCARD bool create_qnk_swiglu_pipe(const std::shared_ptr<VulkanContext>& context,
                                                const ncnn::Option& option,
@@ -293,9 +313,12 @@ public:
     std::shared_ptr<ncnn::Pipeline> prefill_pipeline_8;
     std::shared_ptr<ncnn::Pipeline> decode_q8_pipeline;
     std::shared_ptr<ncnn::Pipeline> decode_bf16_pipeline;
+    // Quantized dense-weight decoder feeding the cooperative-matrix prefill GEMM.
+    std::shared_ptr<ncnn::Pipeline> decode_matrix_f16_pipeline;
     TileGemm tile_gemm[2];
     Cm2Gemm gemm_cm2[4];
     Cm2Gemm gemm_cm2_bf16[4];
+    Cm2Gemm gemm_f16[4];
     bool cm2_ok = false;
     bool cm2_bf16_ok = false;
     bool has_nonzero_bias = false;

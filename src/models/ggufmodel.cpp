@@ -287,7 +287,7 @@ std::string gguf_storage_dtype(uint32_t type)
 
 static Result<std::unordered_map<std::string, SafetensorInfo>> deepseek_gguf_tensors(const GgufArchive& archive)
 {
-    constexpr size_t maximum_tensor_aliases = 1024 * 1024;
+    const size_t maximum_tensor_aliases = 1024 * 1024;
     auto manifest = deepseek_gguf_manifest(archive);
     if (!manifest)
         return manifest.error();

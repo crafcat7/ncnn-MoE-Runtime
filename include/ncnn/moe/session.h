@@ -3,129 +3,144 @@
 
 #include "ncnn/moe/model.h"
 #include "ncnn/moe/platform.h"
-#include "ncnn/moe/result.h"
 #include "ncnn/moe/sampler.h"
 #include "ncnn/moe/statistics.h"
-#include "ncnn/moe/compat.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
-#include <functional>
-#include <memory>
 #include <string>
 #include <vector>
 
-// Fixed buffer capacity for session role diagnostic messages.
 #define NCNN_MOE_SESSION_ERROR_CAPACITY 160
 
 namespace ncnn {
 namespace moe {
 
 class BatchSchedulerPrivate;
-struct CompiledModel;
 class Session;
 class SessionPrivate;
 
-struct PrefillResult
-{
-    std::vector<float> logits;
-    uint32_t processed_tokens = 0;
-};
-
-struct DecodeResult
-{
-    std::vector<float> logits;
-    uint64_t sequence_length = 0;
-};
-
 struct StreamToken
 {
-    uint32_t index = 0;
-    int32_t token_id = -1;
-    float probability = 0.0f;
+    StreamToken()
+        : index(0), token_id(-1), probability(0.0f), is_stop_token(false)
+    {
+    }
+
+    uint32_t index;
+    int32_t token_id;
+    float probability;
     std::string text;
-    bool is_stop_token = false;
+    bool is_stop_token;
 };
 
-// Controls token-ID generation; callers pass Model::stop_tokens() for text.
+// token-ID generation controls
 struct GenerationOptions
 {
-    uint32_t max_new_tokens = 1;
+    GenerationOptions()
+        : max_new_tokens(1),
+          use_speculative(true),
+          speculative_confidence_threshold(0.5f),
+          speculative_max_draft_tokens(0)
+    {
+    }
+
+    uint32_t max_new_tokens;
     SamplingOptions sampling;
     std::vector<int32_t> stop_tokens;
-    bool use_speculative = true;
-    float speculative_confidence_threshold = 0.5f;
-    uint32_t speculative_max_draft_tokens = 0;
+    bool use_speculative;
+    float speculative_confidence_threshold;
+    uint32_t speculative_max_draft_tokens;
 };
 
 struct GenerationResult
 {
+    GenerationResult()
+        : stopped_by_stop_token(false), stopped_by_callback(false)
+    {
+    }
+
     std::vector<StreamToken> tokens;
-    bool stopped_by_stop_token = false;
-    bool stopped_by_callback = false;
+    bool stopped_by_stop_token;
+    bool stopped_by_callback;
 };
 
-using TokenTextDecoder = std::function<std::string(int32_t token_id)>;
-using TokenStreamCallback = std::function<bool(const StreamToken& token)>;
+typedef int (*TokenStreamFunc)(const StreamToken* token, void* userdata);
+typedef int (*TokenTextDecodeFunc)(int32_t token_id, std::string* out_text, void* userdata);
 
 struct SessionOptions
 {
-    uint64_t sampling_seed = 0;
-    // Prompt rows per prefill chunk; zero prefills the whole prompt in one batch.
-    uint32_t prefill_chunk_size = 512;
-    bool use_speculative_context = true;
+    SessionOptions()
+        : sampling_seed(0), prefill_chunk_size(512), use_speculative_context(true)
+    {
+    }
+
+    uint64_t sampling_seed;
+    // prompt rows per prefill chunk; 0 prefills whole prompt in one batch
+    uint32_t prefill_chunk_size;
+    bool use_speculative_context;
 };
 
-// Contiguous range of prompt rows replaced by caller-supplied embeddings.
+// contiguous prompt rows replaced by caller embeddings
 struct MultimodalEmbeddingSpan
 {
-    uint32_t row_begin = 0;
-    Span<const float> values;
-    uint32_t modality = 0;
+    MultimodalEmbeddingSpan()
+        : row_begin(0), values(0), value_count(0), modality(0)
+    {
+    }
+
+    uint32_t row_begin;
+    const float* values;
+    size_t value_count;
+    uint32_t modality;
 };
 
-// Multimodal prefill payload carrying embedding overrides and mRoPE positions.
+// multimodal prefill payload
 struct MultimodalPrefill
 {
-    Span<const MultimodalEmbeddingSpan> embedding_spans;
-    Span<const int64_t> mrope_positions;
+    MultimodalPrefill()
+        : embedding_spans(0), embedding_span_count(0), mrope_positions(0), mrope_position_count(0)
+    {
+    }
+
+    const MultimodalEmbeddingSpan* embedding_spans;
+    size_t embedding_span_count;
+    const int64_t* mrope_positions;
+    size_t mrope_position_count;
 };
 
-// Runs prompt prefill on a bound Session and optionally computes final logits.
+// prompt prefill role bound to Session
 class Prefill
 {
 public:
-    // Constructs an unbound prefill role.
     Prefill();
 
-    // Binds this prefill role to a target session and clears status.
+    // bind target session
     void init(Session* session);
 
-    // Unbinds the session and clears cached status and error state.
+    // unbind session and clear status
     void clear();
 
-    // Executes prefill over input_ids[0..count). Computes final logits when compute_logits != 0.
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // run prefill over input_ids[0..count); compute final logits when compute_logits != 0
+    // return 0 if success
     int run(const int32_t* input_ids,
             size_t count,
             int compute_logits,
             const MultimodalPrefill* multimodal = 0);
 
-    // Returns a pointer to the session logits buffer, or 0 if unavailable.
+    // return read-only logits pointer, or 0 if unavailable
     const float* logits() const;
 
-    // Returns the number of floats available in logits(), or 0 if unavailable.
+    // return float count in logits(), or 0 if unavailable
     size_t logits_size() const;
 
-    // Copies the last computed logits into out[0..capacity).
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // copy last computed logits into out[0..capacity)
+    // return 0 if success
     int extract_logits(float* out, size_t capacity) const;
 
-    // Returns the token count processed by the latest successful run().
     uint32_t processed_tokens() const;
 
-    // Returns the latest error message, or an empty string if none.
     const char* last_error() const;
 
 private:
@@ -135,37 +150,34 @@ private:
     char error_message[NCNN_MOE_SESSION_ERROR_CAPACITY];
 };
 
-// Runs single-token autoregressive decode on a bound Session.
+// single-token decode role bound to Session
 class Decode
 {
 public:
-    // Constructs an unbound decode role.
     Decode();
 
-    // Binds this decode role to a target session and clears status.
+    // bind target session
     void init(Session* session);
 
-    // Unbinds the session and clears cached status and error state.
+    // unbind session and clear status
     void clear();
 
-    // Advances the session by one token. Computes logits when compute_logits != 0.
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // advance session by one token; compute logits when compute_logits != 0
+    // return 0 if success
     int step(int32_t input_id, int compute_logits = 1);
 
-    // Returns a pointer to the session logits buffer, or 0 if unavailable.
+    // return read-only logits pointer, or 0 if unavailable
     const float* logits() const;
 
-    // Returns the number of floats available in logits(), or 0 if unavailable.
+    // return float count in logits(), or 0 if unavailable
     size_t logits_size() const;
 
-    // Copies the last computed logits into out[0..capacity).
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // copy last computed logits into out[0..capacity)
+    // return 0 if success
     int extract_logits(float* out, size_t capacity) const;
 
-    // Returns the current sequence length of the bound session.
     uint64_t sequence_length() const;
 
-    // Returns the latest error message, or an empty string if none.
     const char* last_error() const;
 
 private:
@@ -174,87 +186,81 @@ private:
     char error_message[NCNN_MOE_SESSION_ERROR_CAPACITY];
 };
 
-// Holds per-conversation KV/recurrent state and creates Prefill/Decode roles.
+// autoregressive / speculative generation loop bound to Session
+class Generator
+{
+public:
+    Generator();
+
+    // bind target session
+    void init(Session* session);
+
+    // unbind session and clear status
+    void clear();
+
+    // run prefill and generation loop
+    // return 0 if success
+    int run(const int32_t* input_ids,
+            size_t count,
+            const GenerationOptions& opt,
+            GenerationResult* out_result,
+            TokenStreamFunc on_token = 0,
+            void* on_token_userdata = 0,
+            TokenTextDecodeFunc decode_text = 0,
+            void* decode_text_userdata = 0,
+            const MultimodalPrefill* multimodal = 0);
+
+    const char* last_error() const;
+
+private:
+    Session* session;
+    char error_message[NCNN_MOE_SESSION_ERROR_CAPACITY];
+};
+
+// per-conversation KV/recurrent state container and role factory
 class Session
 {
 public:
-    // Constructs an empty unbound session.
+    // empty init
     Session();
-
-    // Releases session state and destroys internal storage.
+    // clear and destroy
     ~Session();
 
-    // Returns true if the session is unbound or cleared.
     bool empty() const;
 
-    // Releases KV/recurrent caches and unbinds the model.
+    // release caches and unbind model
     void clear();
 
-    // Resets KV/recurrent caches and execution state while keeping reusable scratch.
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
-    int reset_state();
+    // reset KV/recurrent caches while keeping scratch
+    // return 0 if success
+    int reset();
 
-    // Samples one token from logits[0..vocab_size) into out.
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
-    int sample_token(const float* logits, size_t vocab_size, const SamplingOptions& opt, SampledToken* out);
+    // return committed token count without locking
+    uint64_t sequence_length() const;
 
-    // Creates a Prefill role bound to this session.
+    SessionStatistics statistics() const;
+
+    SessionMetrics metrics() const;
+
+    const char* last_error() const;
+
+    // construct bound execution roles
     Prefill create_prefill();
-
-    // Creates a Decode role bound to this session.
     Decode create_decode();
-
-    // Returns a read-only pointer to the reusable logits buffer, or 0 if empty.
-    const float* logits() const;
-
-    // Returns the number of floats currently stored in logits().
-    size_t logits_size() const;
-
-    // Runs prefill and returns the final token logits.
-    NCNN_MOE_NODISCARD Result<PrefillResult> prefill(Span<const int32_t> input_ids,
-                                                     const MultimodalPrefill* multimodal = nullptr);
-
-    // Runs one decode step and returns the token logits.
-    NCNN_MOE_NODISCARD Result<DecodeResult> decode(int32_t input_id);
-
-    // Samples one token from logits using the session sampler.
-    NCNN_MOE_NODISCARD Result<SampledToken> sample(Span<const float> logits, const SamplingOptions& opt = {});
-
-    // Runs prefill followed by autoregressive or speculative generation.
-    NCNN_MOE_NODISCARD Result<GenerationResult> generate(Span<const int32_t> input_ids,
-                                                         const GenerationOptions& opt = {},
-                                                         TokenStreamCallback on_token = {},
-                                                         TokenTextDecoder decode_text = {},
-                                                         const MultimodalPrefill* multimodal = nullptr);
-
-    // Resets KV/recurrent caches and execution state while keeping reusable scratch.
-    NCNN_MOE_NODISCARD Result<void> reset();
-
-    // Returns the committed token count without acquiring the session mutex.
-    NCNN_MOE_NODISCARD uint64_t sequence_length() const noexcept;
-
-    // Returns a snapshot of session and cache statistics.
-    NCNN_MOE_NODISCARD SessionStatistics statistics() const;
-
-    // Returns timing and counter metrics for the latest generation.
-    NCNN_MOE_NODISCARD SessionMetrics metrics() const;
+    Generator create_generator();
 
 private:
-    explicit Session(std::shared_ptr<const CompiledModel> _compiled, const SessionOptions& opt);
     Session(const Session&);
     Session& operator=(const Session&);
 
-    void init_compiled(const std::shared_ptr<const CompiledModel>& _compiled, const SessionOptions& opt);
-
     SessionPrivate* const d;
 
-    friend class Prefill;
-    friend class Decode;
     friend class Runtime;
     friend class BatchSchedulerPrivate;
+    friend class Prefill;
+    friend class Decode;
+    friend class Generator;
 };
-
-using SessionPtr = std::shared_ptr<Session>;
 
 } // namespace moe
 } // namespace ncnn

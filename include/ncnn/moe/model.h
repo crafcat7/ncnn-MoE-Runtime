@@ -3,14 +3,12 @@
 
 #include "ncnn/moe/modeldescriptor.h"
 #include "ncnn/moe/multimodal.h"
-#include "ncnn/moe/result.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/types.h"
-#include "ncnn/moe/compat.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,88 +18,95 @@ namespace moe {
 struct CompiledModel;
 class ModelPrivate;
 
-// Virtual visual-token range exposed by a multimodal tokenizer.
+// virtual visual-token range exposed by multimodal tokenizer
 struct VisionTokens
 {
-    uint32_t start = 0;
-    uint32_t count = 0;
+    VisionTokens()
+        : start(0), count(0)
+    {
+    }
 
-    NCNN_MOE_NODISCARD bool enabled() const noexcept
+    VisionTokens(uint32_t _start, uint32_t _count)
+        : start(_start), count(_count)
+    {
+    }
+
+    uint32_t start;
+    uint32_t count;
+
+    bool enabled() const
     {
         return count != 0;
     }
 };
 
-// Holds a compiled MoE model, shared weights, and tokenizer/multimodal assets.
+// compiled model, shared weights, and tokenizer/multimodal assets
 class Model
 {
 public:
-    // Constructs an empty unloaded model.
+    // empty init
     Model();
-
-    // Releases model references and destroys internal state.
+    // clear and destroy
     ~Model();
 
-    // Returns true if no compiled model is loaded.
     bool empty() const;
 
-    // Releases the compiled model and shared caches.
+    // unload model weights and caches
     void clear();
 
-    // Encodes plain UTF-8 text into out_tokens without chat framing.
-    // Returns NCNN_MOE_OK on success, or a negative NCNN_MOE_ERR_* code on failure.
+    // return last error string, or empty string if none
+    const char* last_error() const;
+
+    const MoeModelDescriptor& descriptor() const;
+
+    HybridMode hybrid_mode() const;
+
+    uint32_t vulkan_device_index() const;
+
+    const std::vector<uint32_t>& vulkan_device_indices() const;
+
+    const std::vector<int32_t>& stop_tokens() const;
+
+    bool plain_chat() const;
+
+    VisionTokens vision_tokens() const;
+
+    const MmInfo& mm_info() const;
+
+    // encode plain UTF-8 text without chat framing
+    // return 0 if success
     int encode_text(const char* text, size_t text_len, std::vector<int32_t>* out_tokens) const;
 
-    // Returns the parsed model architecture descriptor.
-    NCNN_MOE_NODISCARD const MoeModelDescriptor& descriptor() const noexcept;
+    // encode UTF-8 JSON message array with chat template
+    // return 0 if success
+    int encode_chat(const char* messages,
+                    size_t messages_len,
+                    std::vector<int32_t>* out_tokens,
+                    bool enable_thinking = true,
+                    const char* reasoning_effort = 0,
+                    bool preserve_thinking = true) const;
 
-    // Returns the active hybrid CPU/Vulkan execution mode.
-    NCNN_MOE_NODISCARD HybridMode hybrid_mode() const noexcept;
+    // decode one token id with caller-owned pending UTF-8 state
+    // return 0 if success
+    int decode_token(int32_t token_id, std::string* pending, std::string* out_text, bool final = false) const;
 
-    // Returns the primary Vulkan device index.
-    NCNN_MOE_NODISCARD uint32_t vulkan_device_index() const noexcept;
+    // encode uncompressed 24/32-bit BMP image
+    // return 0 if success
+    int encode_bmp(const uint8_t* bmp_data, size_t bmp_size, VisOut* out) const;
 
-    // Returns all Vulkan device indices configured for this model.
-    NCNN_MOE_NODISCARD const std::vector<uint32_t>& vulkan_device_indices() const noexcept;
+    // encode sequence of uncompressed 24/32-bit BMP frames
+    // return 0 if success
+    int encode_bmp_frames(const uint8_t* const* frames, const size_t* frame_sizes, size_t frame_count, VisOut* out) const;
 
-    // Formats a UTF-8 JSON array of text messages with the model chat template.
-    NCNN_MOE_NODISCARD Result<std::vector<int32_t>> encode(StringView messages,
-                                                           bool enable_thinking = true,
-                                                           StringView reasoning_effort = {},
-                                                           bool preserve_thinking = true) const;
+    // decode discrete visual codes into 24-bit BMP buffer
+    // return 0 if success
+    int decode_bmp(const int32_t* codes, size_t code_count, uint32_t h, uint32_t w, std::vector<uint8_t>* out_bmp) const;
 
-    // Encodes plain text with the model tokenizer without chat framing.
-    NCNN_MOE_NODISCARD Result<std::vector<int32_t>> encode_text(StringView text) const;
-
-    // Decodes one token ID with caller-owned pending UTF-8 state.
-    NCNN_MOE_NODISCARD Result<std::string> decode(int32_t token_id, std::string& pending, bool final = false) const;
-
-    // Returns token IDs that terminate generation.
-    NCNN_MOE_NODISCARD const std::vector<int32_t>& stop_tokens() const noexcept;
-
-    // Returns true when chat formatting uses plain text fallback.
-    NCNN_MOE_NODISCARD bool plain_chat() const noexcept;
-
-    // Returns the virtual visual-token range for multimodal prompts.
-    NCNN_MOE_NODISCARD VisionTokens vision_tokens() const noexcept;
-
-    // Returns multimodal capability metadata.
-    NCNN_MOE_NODISCARD const MmInfo& mm_info() const noexcept;
-
-    // Encodes an uncompressed 24/32-bit BMP image.
-    NCNN_MOE_NODISCARD Result<VisOut> encode_bmp(Span<const uint8_t> bmp) const;
-
-    // Encodes a sequence of uncompressed 24/32-bit BMP video frames.
-    NCNN_MOE_NODISCARD Result<VisOut> encode_bmp_frames(Span<const Span<const uint8_t>> bmps) const;
-
-    // Decodes discrete visual codes into a 24-bit BMP image buffer.
-    NCNN_MOE_NODISCARD Result<std::vector<uint8_t>> decode_bmp(Span<const int32_t> codes, uint32_t h, uint32_t w) const;
-
-    // Encodes an uncompressed 16-bit PCM WAV audio clip.
-    NCNN_MOE_NODISCARD Result<AudOut> encode_wav(Span<const uint8_t> wav) const;
+    // encode uncompressed 16-bit PCM WAV audio
+    // return 0 if success
+    int encode_wav(const uint8_t* wav_data, size_t wav_size, AudOut* out) const;
 
 private:
-    explicit Model(std::shared_ptr<const CompiledModel> _compiled);
     Model(const Model&);
     Model& operator=(const Model&);
 
@@ -110,8 +115,6 @@ private:
     friend class Runtime;
     friend const CompiledModel& model_compiled(const Model& model) noexcept;
 };
-
-using ModelPtr = std::shared_ptr<Model>;
 
 } // namespace moe
 } // namespace ncnn

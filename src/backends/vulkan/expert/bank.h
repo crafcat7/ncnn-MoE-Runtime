@@ -8,7 +8,6 @@
 #include "ncnn/moe/compat.h"
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <vector>
 
@@ -38,7 +37,7 @@ struct ExpertBankWeights_vulkan
     std::shared_ptr<const void> owner;
 };
 
-using ExpertBankLoader_vulkan = std::function<Result<ExpertBankWeights_vulkan>(uint32_t expert)>;
+typedef Result<ExpertBankWeights_vulkan> (*ExpertBankLoaderFunc_vulkan)(uint32_t expert, void* userdata);
 
 // Immutable full-layer expert weights. Unsupported capability is decided by
 // plan before selection; failure to create or record a selected bank is an error.
@@ -54,7 +53,8 @@ public:
                                                                      uint64_t rows, uint32_t top_k);
     NCNN_MOE_NODISCARD static Result<std::shared_ptr<ExpertBank_vulkan>> create(const ExpertBankPlan_vulkan& plan,
                                                                                 const std::shared_ptr<VulkanContext>& context,
-                                                                                const ExpertBankLoader_vulkan& loader);
+                                                                                ExpertBankLoaderFunc_vulkan loader,
+                                                                                void* userdata);
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
     NCNN_MOE_NODISCARD const ExpertBankPlan_vulkan& description() const noexcept;
     NCNN_MOE_NODISCARD uint64_t physical_size() const noexcept;

@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -114,7 +113,9 @@ HyperConnection_vulkan::HyperConnection_vulkan()
 {
 }
 
-HyperConnection_vulkan::~HyperConnection_vulkan() = default;
+HyperConnection_vulkan::~HyperConnection_vulkan()
+{
+}
 
 uint64_t HyperConnection_vulkan::device_bytes() const noexcept
 {
@@ -176,7 +177,7 @@ std::shared_ptr<HyperConnection_vulkan> HyperConnection_vulkan::create(const Ten
             return {};
     }
 
-    std::mutex& cmd_mutex = context->command_mutex();
+    Mutex& cmd_mutex = context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try

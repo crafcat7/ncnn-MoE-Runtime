@@ -11,12 +11,9 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <future>
 #include <limits>
-#include <mutex>
 #include <utility>
 
 #if defined(__APPLE__)
@@ -200,20 +197,20 @@ struct ExpertCache::Entry
 
 struct ExpertCache::FileRangeReader
 {
-    using LoadedRange = ExpertLoadedRange;
+    typedef ExpertLoadedRange LoadedRange;
 
-    static constexpr uint32_t ReadPolicySampling = 0;
-    static constexpr uint32_t ReadPolicyBuffered = 1;
-    static constexpr uint32_t ReadPolicyDirect = 2;
+    static const uint32_t ReadPolicySampling = 0;
+    static const uint32_t ReadPolicyBuffered = 1;
+    static const uint32_t ReadPolicyDirect = 2;
 
 #if defined(_WIN32)
-    using Handle = HANDLE;
+    typedef HANDLE Handle;
     static Handle invalid_handle() noexcept
     {
         return INVALID_HANDLE_VALUE;
     }
 #else
-    using Handle = int;
+    typedef int Handle;
     static Handle invalid_handle() noexcept
     {
         return -1;
@@ -243,13 +240,14 @@ struct ExpertCache::FileRangeReader
 
     ~FileRangeReader()
     {
-        std::unique_lock<std::mutex> lock(handle_mutex);
+        handle_mutex.lock();
         for (const auto& item : handles)
             close_handle(item.second);
 #if defined(_WIN32)
         for (const auto& item : direct_handles)
             close_handle(item.second);
 #endif
+        handle_mutex.unlock();
     }
 
     Result<LoadedRange> load(const std::string& path, uint64_t offset, uint64_t size, ExpertIoMode io_mode)
@@ -290,8 +288,7 @@ struct ExpertCache::FileRangeReader
                                         || (sample && adaptive_sample_ticket.fetch_add(1) % 2 == 1)));
         if (try_direct)
         {
-            const auto started = sample ? std::chrono::steady_clock::now()
-                                        : std::chrono::steady_clock::time_point{};
+            const uint64_t started_us = sample ? monotonic_time_us() : 0;
             auto direct = read_direct(path, offset, size, scratch, scratch_limit);
             if (direct)
             {
@@ -299,7 +296,9 @@ struct ExpertCache::FileRangeReader
                 direct_read_bytes.fetch_add(size);
                 if (sample)
                 {
-                    const uint64_t elapsed = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+                    const uint64_t ended_us = monotonic_time_us();
+                    const uint64_t elapsed_us = ended_us > started_us ? ended_us - started_us : 0;
+                    const uint64_t elapsed = std::max<uint64_t>(1, elapsed_us * 1000u);
                     record_adaptive_sample(true, size, elapsed);
                 }
                 LoadedRange loaded;
@@ -315,8 +314,7 @@ struct ExpertCache::FileRangeReader
 #endif
 
 #if defined(_WIN32)
-        const auto buffered_started = sample ? std::chrono::steady_clock::now()
-                                             : std::chrono::steady_clock::time_point{};
+        const uint64_t buffered_started_us = sample ? monotonic_time_us() : 0;
 #endif
         LoadedRange loaded;
         if (scratch && size <= scratch_limit)
@@ -335,7 +333,9 @@ struct ExpertCache::FileRangeReader
 #if defined(_WIN32)
         if (sample)
         {
-            const uint64_t buffered_elapsed = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - buffered_started).count());
+            const uint64_t buffered_ended_us = monotonic_time_us();
+            const uint64_t buffered_us = buffered_ended_us > buffered_started_us ? buffered_ended_us - buffered_started_us : 0;
+            const uint64_t buffered_elapsed = std::max<uint64_t>(1, buffered_us * 1000u);
             record_adaptive_sample(false, size, buffered_elapsed);
         }
 #endif
@@ -384,7 +384,7 @@ struct ExpertCache::FileRangeReader
     }
 
 #if defined(_WIN32)
-    static constexpr uint64_t direct_alignment = 64 * 1024;
+    static const uint64_t direct_alignment = 64 * 1024;
     struct DirectPlan
     {
         uint64_t aligned_offset = 0;
@@ -551,7 +551,7 @@ struct ExpertCache::FileRangeReader
         }
     }
 
-    using DirectConverter = Result<void> (*)(const void*, size_t, Span<const uint8_t>);
+    typedef Result<void> (*DirectConverter)(const void*, size_t, Span<const uint8_t>);
 
     Result<void> load_direct_batch_impl(Span<const DirectRange> ranges,
                                         size_t cursor,
@@ -950,10 +950,15 @@ private:
     Result<Handle> direct_handle_for(const std::string& path)
     {
         {
-            std::unique_lock<std::mutex> lock(handle_mutex);
+            handle_mutex.lock();
             const auto existing = direct_handles.find(path);
             if (existing != direct_handles.end())
-                return existing->second;
+            {
+                const Handle found = existing->second;
+                handle_mutex.unlock();
+                return found;
+            }
+            handle_mutex.unlock();
         }
 
         const std::wstring native_path = FilePath(path).wstring();
@@ -970,24 +975,40 @@ private:
                 ErrorCode::IoError,
                 "cannot open direct Expert shard: " + path};
         }
-        std::unique_lock<std::mutex> lock(handle_mutex);
-        const auto inserted = direct_handles.emplace(path, handle);
-        if (!inserted.second)
+        handle_mutex.lock();
+        Handle result_handle = handle;
+        try
         {
-            close_handle(handle);
-            return inserted.first->second;
+            const auto inserted = direct_handles.emplace(path, handle);
+            if (!inserted.second)
+            {
+                close_handle(handle);
+                result_handle = inserted.first->second;
+            }
         }
-        return handle;
+        catch (...)
+        {
+            handle_mutex.unlock();
+            close_handle(handle);
+            throw;
+        }
+        handle_mutex.unlock();
+        return result_handle;
     }
 #endif
 
     Result<Handle> handle_for(const std::string& path)
     {
         {
-            std::unique_lock<std::mutex> lock(handle_mutex);
+            handle_mutex.lock();
             const auto existing = handles.find(path);
             if (existing != handles.end())
-                return existing->second;
+            {
+                const Handle found = existing->second;
+                handle_mutex.unlock();
+                return found;
+            }
+            handle_mutex.unlock();
         }
 
 #if defined(_WIN32)
@@ -1008,17 +1029,45 @@ private:
 #if defined(__APPLE__) && defined(F_NOCACHE)
         (void)fcntl(handle, F_NOCACHE, 1);
 #endif
-        std::unique_lock<std::mutex> lock(handle_mutex);
-        const auto inserted = handles.emplace(path, handle);
-        if (!inserted.second)
+        handle_mutex.lock();
+        Handle result_handle = handle;
+        try
         {
-            close_handle(handle);
-            return inserted.first->second;
+            const auto inserted = handles.emplace(path, handle);
+            if (!inserted.second)
+            {
+                close_handle(handle);
+                result_handle = inserted.first->second;
+            }
         }
-        return handle;
+        catch (...)
+        {
+            handle_mutex.unlock();
+            close_handle(handle);
+            throw;
+        }
+        handle_mutex.unlock();
+        return result_handle;
     }
 
-    std::mutex handle_mutex;
+    static void run_load_task(FileRangeReader* reader,
+                              const std::string* path,
+                              uint64_t offset,
+                              uint64_t size,
+                              ExpertIoMode io_mode,
+                              Result<LoadedRange>* out)
+    {
+        try
+        {
+            *out = reader->load(*path, offset, size, io_mode);
+        }
+        catch (...)
+        {
+            *out = Error{ErrorCode::IoError, "parallel shard range read failed: " + *path};
+        }
+    }
+
+    Mutex handle_mutex;
     std::unordered_map<std::string, Handle> handles;
 #if defined(_WIN32)
     std::unordered_map<std::string, Handle> direct_handles;
@@ -1113,7 +1162,7 @@ void ExpertCache::stop_workers()
     stopping = true;
     low_priority.clear();
     mutex.unlock();
-    work_available.notify_all();
+    work_available.broadcast();
     for (std::thread& worker : workers)
     {
         if (worker.joinable())
@@ -1160,7 +1209,7 @@ void ExpertCache::resolve_predictions(uint32_t residency_group, Span<const Strin
             iterator = entries.erase(iterator);
         }
         if (high_priority.empty() && active_jobs == 0)
-            idle.notify_all();
+            idle.broadcast();
     }
     catch (...)
     {
@@ -1172,10 +1221,10 @@ void ExpertCache::resolve_predictions(uint32_t residency_group, Span<const Strin
 
 void ExpertCache::wait_for_background_work()
 {
-    std::unique_lock<std::mutex> lock(mutex);
-    idle.wait(lock, [this] {
-        return high_priority.empty() && low_priority.empty() && active_jobs == 0;
-    });
+    mutex.lock();
+    while (!high_priority.empty() || !low_priority.empty() || active_jobs != 0)
+        idle.wait(mutex);
+    mutex.unlock();
 
     if (victim_cache)
         victim_cache->wait_for_background_work();
@@ -1842,12 +1891,27 @@ Result<std::shared_ptr<TensorData>> ExpertCache::load_tensor(const TensorData& s
     // its independent blocks and scales.  That keeps the physical read fanout
     // fixed at four per cache worker instead of tying storage latency to four
     // serial ranges.
-    auto blocks_future = std::async(std::launch::async,
-                                    [this, &file] {
-                                        return reader->load(file.blocks_path, file.blocks_offset, file.blocks_size, io_mode);
-                                    });
-    auto scales = reader->load(file.scales_path, file.scales_offset, file.scales_size, io_mode);
-    auto blocks = blocks_future.get();
+    Result<FileRangeReader::LoadedRange> blocks = Error{ErrorCode::IoError, "parallel block read failed"};
+    Result<FileRangeReader::LoadedRange> scales = Error{ErrorCode::IoError, "scales read failed"};
+    std::thread blocks_thread(&FileRangeReader::run_load_task,
+                              reader.get(),
+                              &file.blocks_path,
+                              file.blocks_offset,
+                              file.blocks_size,
+                              io_mode,
+                              &blocks);
+    try
+    {
+        scales = reader->load(file.scales_path, file.scales_offset, file.scales_size, io_mode);
+    }
+    catch (...)
+    {
+        if (blocks_thread.joinable())
+            blocks_thread.join();
+        throw;
+    }
+    if (blocks_thread.joinable())
+        blocks_thread.join();
     if (!blocks)
         return blocks.error();
     if (!scales)
@@ -1895,16 +1959,45 @@ Result<std::shared_ptr<TensorData>> ExpertCache::load_tensor(const TensorData& s
     return loaded;
 }
 
+void ExpertCache::load_tensor_task(const TensorData* source,
+                                   uint64_t* mapped_range_count,
+                                   uint64_t* mapped_size,
+                                   Result<std::shared_ptr<TensorData>>* out)
+{
+    try
+    {
+        *out = load_tensor(*source, *mapped_range_count, *mapped_size);
+    }
+    catch (...)
+    {
+        *out = Error{ErrorCode::IoError, "parallel tensor read failed"};
+    }
+}
+
 Result<ExpertVictimPair> ExpertCache::load_independent_pair(const TensorData& gate_up, const TensorData& down, uint64_t& mapped_range_count, uint64_t& mapped_size)
 {
     uint64_t down_mapped_range_count = 0;
     uint64_t down_mapped_size = 0;
-    auto gate_future = std::async(std::launch::async,
-                                  [this, &gate_up, &mapped_range_count, &mapped_size] {
-                                      return load_tensor(gate_up, mapped_range_count, mapped_size);
-                                  });
-    auto loaded_down = load_tensor(down, down_mapped_range_count, down_mapped_size);
-    auto loaded_gate = gate_future.get();
+    Result<std::shared_ptr<TensorData>> loaded_gate = Error{ErrorCode::IoError, "parallel gate tensor read failed"};
+    Result<std::shared_ptr<TensorData>> loaded_down = Error{ErrorCode::IoError, "down tensor read failed"};
+    std::thread gate_thread(&ExpertCache::load_tensor_task,
+                            this,
+                            &gate_up,
+                            &mapped_range_count,
+                            &mapped_size,
+                            &loaded_gate);
+    try
+    {
+        loaded_down = load_tensor(down, down_mapped_range_count, down_mapped_size);
+    }
+    catch (...)
+    {
+        if (gate_thread.joinable())
+            gate_thread.join();
+        throw;
+    }
+    if (gate_thread.joinable())
+        gate_thread.join();
     if (!loaded_gate)
         return loaded_gate.error();
     if (!loaded_down)
@@ -2158,7 +2251,7 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(Span<con
                                                                         uint64_t& saved_range_count,
                                                                         bool& coalesced)
 {
-    static constexpr uint64_t maximum_cluster_size = UINT64_C(64) * 1024 * 1024;
+    static const uint64_t maximum_cluster_size = UINT64_C(64) * 1024 * 1024;
 
     coalesced = false;
     saved_range_count = 0;
@@ -2895,7 +2988,7 @@ Result<std::shared_ptr<ExpertCache::Entry>> ExpertCache::enqueue_pair(const Tens
                 // Adaptive worker throttling is keyed by worker index.  Wake all
                 // workers so an inactive worker cannot consume the only signal
                 // while every eligible worker remains asleep.
-                work_available.notify_all();
+                work_available.broadcast();
             }
             mutex.unlock();
             return entry;
@@ -2952,7 +3045,7 @@ Result<std::shared_ptr<ExpertCache::Entry>> ExpertCache::enqueue_pair(const Tens
             ++misses;
             high_priority.push_back(entry);
         }
-        work_available.notify_all();
+        work_available.broadcast();
         mutex.unlock();
         return entry;
     }
@@ -2991,7 +3084,7 @@ Result<size_t> ExpertCache::request_pairs(Span<const ExpertCachePairRequest> req
 
     // Keep the admitted prefix pinned until all submissions finish. Even if
     // an early read completes immediately, a later request must not evict it.
-    static constexpr size_t inline_entry_count = 16;
+    static const size_t inline_entry_count = 16;
     std::array<std::shared_ptr<Entry>, inline_entry_count> inline_entries;
     std::vector<std::shared_ptr<Entry>> overflow_entries;
     std::shared_ptr<Entry>* admitted = inline_entries.data();
@@ -3037,7 +3130,7 @@ Result<bool> ExpertCache::prefetch_pair(const TensorData& gate_up,
 
 void ExpertCache::worker_loop()
 {
-    static constexpr size_t maximum_batch_size = 8;
+    static const size_t maximum_batch_size = 8;
     const auto collect_ranges = [](const Entry& entry, std::array<ExpertPhysicalRange, 8>& ranges) {
         size_t count = 0;
         const auto append = [&ranges, &count](const std::string& path, uint64_t offset, uint64_t size) {
@@ -3117,12 +3210,14 @@ void ExpertCache::worker_loop()
     {
         batch.clear();
         {
-            std::unique_lock<std::mutex> lock(mutex);
-            work_available.wait(lock, [this] {
-                return stopping || !high_priority.empty() || !low_priority.empty();
-            });
+            mutex.lock();
+            while (!stopping && high_priority.empty() && low_priority.empty())
+                work_available.wait(mutex);
             if (stopping && high_priority.empty() && low_priority.empty())
+            {
+                mutex.unlock();
                 return;
+            }
             const bool high_priority_batch = !high_priority.empty();
             std::deque<std::shared_ptr<Entry>>& queue = high_priority_batch ? high_priority : low_priority;
             while (!queue.empty())
@@ -3140,12 +3235,8 @@ void ExpertCache::worker_loop()
                 && has_flag(flags, ExpertCacheCrossExpertReadCoalescing)
                 && io_mode != ExpertIoMode::Mmap)
             {
-                if (queue.empty())
-                {
-                    work_available.wait_for(lock, std::chrono::microseconds(50), [&] {
-                        return stopping || !queue.empty();
-                    });
-                }
+                if (queue.empty() && !stopping)
+                    work_available.wait_for_us(mutex, 50);
                 for (auto iterator = queue.begin(); iterator != queue.end() && batch.size() < maximum_batch_size;)
                 {
                     const std::shared_ptr<Entry>& candidate = *iterator;
@@ -3171,12 +3262,12 @@ void ExpertCache::worker_loop()
             if (batch.empty())
             {
                 if (high_priority.empty() && low_priority.empty() && active_jobs == 0)
-                {
-                    idle.notify_all();
-                }
+                    idle.broadcast();
+                mutex.unlock();
                 continue;
             }
             active_jobs += static_cast<uint32_t>(batch.size());
+            mutex.unlock();
         }
 
         loaded_pairs.clear();
@@ -3333,9 +3424,9 @@ void ExpertCache::worker_loop()
         mutex.lock();
         active_jobs -= completed_jobs;
         if (high_priority.empty() && low_priority.empty() && active_jobs == 0)
-            idle.notify_all();
+            idle.broadcast();
         mutex.unlock();
-        ready.notify_all();
+        ready.broadcast();
     }
 }
 
@@ -3355,12 +3446,15 @@ Result<ExpertCacheLease> ExpertCache::acquire_pair(const TensorData& gate_up,
         return queued.error();
     std::shared_ptr<Entry> entry = std::move(queued).value();
 
-    std::unique_lock<std::mutex> lock(mutex);
-    ready.wait(lock, [&entry] {
-        return entry->state == Entry::State::Ready || entry->state == Entry::State::Failed;
-    });
+    mutex.lock();
+    while (entry->state != Entry::State::Ready && entry->state != Entry::State::Failed)
+        ready.wait(mutex);
     if (entry->state == Entry::State::Failed)
-        return entry->error;
+    {
+        Error err = entry->error;
+        mutex.unlock();
+        return err;
+    }
 
     touch_resident_locked(*entry, entry->has_exact_access);
     entry->has_exact_access = true;
@@ -3375,6 +3469,7 @@ Result<ExpertCacheLease> ExpertCache::acquire_pair(const TensorData& gate_up,
     lease.down = std::shared_ptr<const TensorData>(entry, entry->down.get());
     lease.gate_up_operator = &entry->gate_up_operator;
     lease.down_operator = &entry->down_operator;
+    mutex.unlock();
     return lease;
 }
 
@@ -3429,7 +3524,7 @@ Result<bool> ExpertCache::try_acquire_ready_pairs(Span<const ExpertCachePairRequ
         }
     }
 
-    static constexpr size_t inline_entry_count = 16;
+    static const size_t inline_entry_count = 16;
     std::array<const std::shared_ptr<Entry>*, inline_entry_count> inline_entries;
     std::vector<const std::shared_ptr<Entry>*> overflow_entries;
     const std::shared_ptr<Entry>** ready_entries = inline_entries.data();
@@ -3530,7 +3625,7 @@ Result<size_t> ExpertCache::wait_acquire_ready_pairs(Span<const ExpertCachePairR
     for (ExpertCacheLease& lease : leases)
         lease = {};
 
-    static constexpr size_t inline_entry_count = 16;
+    static const size_t inline_entry_count = 16;
     std::array<std::shared_ptr<Entry>, inline_entry_count> inline_entries;
     std::vector<std::shared_ptr<Entry>> overflow_entries;
     std::shared_ptr<Entry>* ready_entries = inline_entries.data();
@@ -3574,10 +3669,14 @@ Result<size_t> ExpertCache::wait_acquire_ready_pairs(Span<const ExpertCachePairR
             // not turn that transient state into a hard failure when the
             // first exact request arrives; wait briefly for a read or lease
             // to become reclaimable, then retry the admission.
-            std::unique_lock<std::mutex> wait_lock(mutex);
+            mutex.lock();
             if (stopping)
+            {
+                mutex.unlock();
                 return Error{ErrorCode::InternalError, "expert cache is stopping"};
-            ready.wait_for(wait_lock, std::chrono::milliseconds(1));
+            }
+            ready.wait_for_ms(mutex, 1);
+            mutex.unlock();
         }
         if (capacity_exhausted)
         {
@@ -3591,57 +3690,82 @@ Result<size_t> ExpertCache::wait_acquire_ready_pairs(Span<const ExpertCachePairR
     if (enqueued_count == 0)
         return size_t{0};
 
-    std::unique_lock<std::mutex> lock(mutex);
+    mutex.lock();
     if (wait_for_ready)
-        ready.wait(lock, [ready_entries,
-                          request_count = enqueued_count,
-                          target_count = std::min(target_ready_count, enqueued_count),
-                          coalesce_ready = target_ready_count > 1,
-                          wait_for_any] {
+    {
+        const size_t target_count = std::min(target_ready_count, enqueued_count);
+        const bool coalesce_ready = target_ready_count > 1;
+        for (;;)
+        {
+            bool satisfied = false;
             if (!coalesce_ready && !wait_for_any)
             {
-                return ready_entries[0]->state == Entry::State::Ready
-                       || ready_entries[0]->state == Entry::State::Failed;
+                satisfied = ready_entries[0]->state == Entry::State::Ready
+                            || ready_entries[0]->state == Entry::State::Failed;
             }
-            size_t ready_count = 0;
-            for (size_t index = 0; index < request_count; ++index)
+            else
             {
-                if (ready_entries[index]->state == Entry::State::Failed)
-                    return true;
-                if (ready_entries[index]->state == Entry::State::Ready)
-                    ++ready_count;
+                size_t ready_count = 0;
+                for (size_t index = 0; index < enqueued_count; ++index)
+                {
+                    if (ready_entries[index]->state == Entry::State::Failed)
+                    {
+                        satisfied = true;
+                        break;
+                    }
+                    if (ready_entries[index]->state == Entry::State::Ready)
+                        ++ready_count;
+                }
+                if (!satisfied)
+                    satisfied = ready_count >= target_count;
             }
-            return ready_count >= target_count;
-        });
+            if (satisfied)
+                break;
+            ready.wait(mutex);
+        }
+    }
 
     for (size_t index = 0; index < enqueued_count; ++index)
     {
         const std::shared_ptr<Entry>& entry = ready_entries[index];
         if (entry->state == Entry::State::Failed)
-            return entry->error;
+        {
+            Error err = entry->error;
+            mutex.unlock();
+            return err;
+        }
     }
 
     size_t acquired = 0;
-    for (size_t index = 0; index < enqueued_count; ++index)
+    try
     {
-        const std::shared_ptr<Entry>& entry = ready_entries[index];
-        if (entry->state != Entry::State::Ready)
-            continue;
-        touch_resident_locked(*entry, entry->has_exact_access);
-        entry->has_exact_access = true;
-        entry->flags &= ~Entry::Speculative;
-        const bool cache_hit = !has_flag(entry->flags, Entry::FirstExactMiss);
-        if (cache_hit)
-            ++hits;
-        entry->flags &= ~Entry::FirstExactMiss;
+        for (size_t index = 0; index < enqueued_count; ++index)
+        {
+            const std::shared_ptr<Entry>& entry = ready_entries[index];
+            if (entry->state != Entry::State::Ready)
+                continue;
+            touch_resident_locked(*entry, entry->has_exact_access);
+            entry->has_exact_access = true;
+            entry->flags &= ~Entry::Speculative;
+            const bool cache_hit = !has_flag(entry->flags, Entry::FirstExactMiss);
+            if (cache_hit)
+                ++hits;
+            entry->flags &= ~Entry::FirstExactMiss;
 
-        ExpertCacheLease& lease = leases[index];
-        lease.gate_up = std::shared_ptr<const TensorData>(entry, entry->gate_up.get());
-        lease.down = std::shared_ptr<const TensorData>(entry, entry->down.get());
-        lease.gate_up_operator = &entry->gate_up_operator;
-        lease.down_operator = &entry->down_operator;
-        ++acquired;
+            ExpertCacheLease& lease = leases[index];
+            lease.gate_up = std::shared_ptr<const TensorData>(entry, entry->gate_up.get());
+            lease.down = std::shared_ptr<const TensorData>(entry, entry->down.get());
+            lease.gate_up_operator = &entry->gate_up_operator;
+            lease.down_operator = &entry->down_operator;
+            ++acquired;
+        }
     }
+    catch (...)
+    {
+        mutex.unlock();
+        throw;
+    }
+    mutex.unlock();
     return acquired;
 }
 

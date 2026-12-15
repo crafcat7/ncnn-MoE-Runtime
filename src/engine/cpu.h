@@ -3,12 +3,9 @@
 
 #include "ncnn/moe/platform.h"
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
-#include <mutex>
 #include <string>
 #include <thread>
 
@@ -45,24 +42,32 @@ NCNN_MOE_NODISCARD uint32_t get_physical_cpu_count();
 NCNN_MOE_NODISCARD uint64_t physical_memory_size() noexcept;
 NCNN_MOE_NODISCARD uint64_t available_memory_size() noexcept;
 
+typedef void (*CpuTaskFunc)(void* userdata);
+
+struct CpuTaskItem
+{
+    CpuTaskFunc fn;
+    void* userdata;
+};
+
 class CpuTaskWorker
 {
 public:
     explicit CpuTaskWorker(size_t maximum_outstanding_tasks);
     ~CpuTaskWorker();
 
-    CpuTaskWorker(const CpuTaskWorker&) = delete;
-    CpuTaskWorker& operator=(const CpuTaskWorker&) = delete;
-
-    NCNN_MOE_NODISCARD bool try_submit(std::function<void()> task);
+    NCNN_MOE_NODISCARD bool try_submit(CpuTaskFunc fn, void* userdata);
 
 private:
+    CpuTaskWorker(const CpuTaskWorker&);
+    CpuTaskWorker& operator=(const CpuTaskWorker&);
+
     void worker_loop();
 
     const size_t task_limit;
-    std::mutex mutex;
-    std::condition_variable task_ready;
-    std::deque<std::function<void()>> tasks;
+    Mutex mutex;
+    ConditionVariable task_ready;
+    std::deque<CpuTaskItem> tasks;
     std::thread worker;
     size_t outstanding_tasks = 0;
     bool stop = false;
@@ -86,12 +91,12 @@ public:
     CpuOpenMpThreadLimitScope() noexcept;
     ~CpuOpenMpThreadLimitScope() noexcept;
 
-    CpuOpenMpThreadLimitScope(const CpuOpenMpThreadLimitScope&) = delete;
-    CpuOpenMpThreadLimitScope& operator=(const CpuOpenMpThreadLimitScope&) = delete;
-
     void set(uint32_t limit) noexcept;
 
 private:
+    CpuOpenMpThreadLimitScope(const CpuOpenMpThreadLimitScope&);
+    CpuOpenMpThreadLimitScope& operator=(const CpuOpenMpThreadLimitScope&);
+
     uint32_t previous = 0;
     int previous_blocktime = 0;
     bool restore_blocktime = false;
@@ -107,11 +112,13 @@ public:
     class Lease
     {
     public:
-        Lease() = default;
+        Lease()
+            : owner(0),
+              count(0),
+              base_count(0)
+        {
+        }
         ~Lease();
-
-        Lease(const Lease&) = delete;
-        Lease& operator=(const Lease&) = delete;
 
         Lease(Lease&& other) noexcept;
         Lease& operator=(Lease&& other) noexcept;
@@ -127,12 +134,14 @@ public:
 
     private:
         friend class CpuThreadBudgetController;
+        Lease(const Lease&);
+        Lease& operator=(const Lease&);
         Lease(CpuThreadBudgetController* _owner, uint32_t _count, uint32_t _base_count) noexcept;
         void release() noexcept;
 
-        CpuThreadBudgetController* owner = nullptr;
-        uint32_t count = 0;
-        uint32_t base_count = 0;
+        CpuThreadBudgetController* owner;
+        uint32_t count;
+        uint32_t base_count;
     };
 
     explicit CpuThreadBudgetController(CpuThreadBudget _thread_budget) noexcept;
@@ -157,8 +166,8 @@ private:
     CpuThreadBudget thread_budget;
     AtomicUint64 packed_state;
     AtomicInt32 waiters;
-    mutable std::mutex wait_mutex;
-    std::condition_variable changed;
+    mutable Mutex wait_mutex;
+    ConditionVariable changed;
 };
 
 // Pin the calling OpenMP worker to a distinct physical CPU core.  On Windows

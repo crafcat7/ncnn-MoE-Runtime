@@ -21,10 +21,25 @@ public:
     uint32_t columns = 0;
 };
 
-DeviceTensor_vulkan::DeviceTensor_vulkan() = default;
-DeviceTensor_vulkan::~DeviceTensor_vulkan() = default;
-DeviceTensor_vulkan::DeviceTensor_vulkan(DeviceTensor_vulkan&&) noexcept = default;
-DeviceTensor_vulkan& DeviceTensor_vulkan::operator=(DeviceTensor_vulkan&&) noexcept = default;
+DeviceTensor_vulkan::DeviceTensor_vulkan()
+{
+}
+
+DeviceTensor_vulkan::~DeviceTensor_vulkan()
+{
+}
+
+DeviceTensor_vulkan::DeviceTensor_vulkan(DeviceTensor_vulkan&& other) noexcept
+    : d(std::move(other.d))
+{
+}
+
+DeviceTensor_vulkan& DeviceTensor_vulkan::operator=(DeviceTensor_vulkan&& other) noexcept
+{
+    if (this != &other)
+        d = std::move(other.d);
+    return *this;
+}
 
 bool DeviceTensor_vulkan::empty() const noexcept
 {
@@ -134,7 +149,7 @@ bool DeviceTensor_vulkan::materialize(ActivationBuffer& output) const
         return false;
 
     const ncnn::Option opt = make_vk_opt(*ctx);
-    std::mutex& cmd_mutex = ctx->command_mutex();
+    Mutex& cmd_mutex = ctx->command_mutex();
     cmd_mutex.lock();
     try
     {
@@ -256,8 +271,13 @@ struct VkHostOutput::Storage
     ncnn::VkMat buffer;
 };
 
-VkHostOutput::VkHostOutput() = default;
-VkHostOutput::~VkHostOutput() = default;
+VkHostOutput::VkHostOutput()
+{
+}
+
+VkHostOutput::~VkHostOutput()
+{
+}
 
 bool VkHostOutput::prepare(const std::shared_ptr<VulkanContext>& ctx,
                            size_t rows, uint32_t cols, uint64_t slot_limit,

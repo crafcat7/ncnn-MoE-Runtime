@@ -16,7 +16,7 @@ class ModelLoader
 public:
     // The caller supplies a fresh unpublished model and discards it on failure.
     ModelLoader(const RuntimeInfo& _info,
-                const std::vector<std::shared_ptr<ModelAdapter>>& _adapters,
+                const std::vector<ModelAdapter*>& _adapters,
                 const Option& _opt,
                 CompiledModel& _model);
 
@@ -41,7 +41,7 @@ private:
     NCNN_MOE_NODISCARD uint32_t resolve_expert_io_threads() const;
 
     const RuntimeInfo& info;
-    const std::vector<std::shared_ptr<ModelAdapter>>& adapters;
+    const std::vector<ModelAdapter*>& adapters;
     Option opt;
     ModelPackage package;
     const ModelAdapter* adapter = nullptr;

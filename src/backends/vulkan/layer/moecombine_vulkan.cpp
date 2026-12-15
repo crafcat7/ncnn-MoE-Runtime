@@ -8,7 +8,6 @@
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <mutex>
 #include <new>
 #include <utility>
 #include <vector>
@@ -40,7 +39,9 @@ MoeCombinePending_vulkan::MoeCombinePending_vulkan()
 {
 }
 
-MoeCombinePending_vulkan::~MoeCombinePending_vulkan() = default;
+MoeCombinePending_vulkan::~MoeCombinePending_vulkan()
+{
+}
 
 size_t MoeCombinePending_vulkan::rows() const noexcept
 {
@@ -66,7 +67,9 @@ MoeCombine_vulkan::MoeCombine_vulkan()
 {
 }
 
-MoeCombine_vulkan::~MoeCombine_vulkan() = default;
+MoeCombine_vulkan::~MoeCombine_vulkan()
+{
+}
 
 std::shared_ptr<MoeCombine_vulkan> MoeCombine_vulkan::create(std::shared_ptr<VulkanContext> context)
 {
@@ -80,7 +83,7 @@ std::shared_ptr<MoeCombine_vulkan> MoeCombine_vulkan::create(std::shared_ptr<Vul
     impl.context = std::move(context);
     impl.opt = make_vk_opt(*impl.context);
 
-    std::mutex& cmd_mutex = impl.context->command_mutex();
+    Mutex& cmd_mutex = impl.context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try
@@ -290,6 +293,116 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
         return true;
     }
 
+    ncnn::VkMat dispatcher;
+    dispatcher.w = static_cast<int>(columns);
+    dispatcher.h = static_cast<int>(std::min(rows, size_t(65535)));
+    dispatcher.c = static_cast<int>((rows + 65534) / 65535);
+
+    // Fast path: every routed Expert output is a row view of one contiguous wave
+    // buffer. Build one global-route CSR (pairs hold the global source row) and
+    // combine all Experts with a single dispatch instead of one per Expert.
+    if (rows > 1 && inputs.size() > 1)
+    {
+        const size_t row_bytes = static_cast<size_t>(columns) * sizeof(float);
+        const ncnn::VkMat* first_value = inputs.front().value;
+        bool contiguous = row_bytes != 0 && first_value != nullptr && !first_value->empty()
+                          && first_value->dims == 2 && first_value->w == static_cast<int>(columns)
+                          && first_value->elemsize == sizeof(float) && first_value->elempack == 1;
+        std::vector<size_t> row_offsets(inputs.size());
+        size_t total_source_rows = 0;
+        size_t total_routes = 0;
+        if (contiguous)
+        {
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                const ncnn::VkMat* value = inputs[i].value;
+                if (value == nullptr || value->empty() || value->data != first_value->data
+                    || value->dims != 2 || value->w != static_cast<int>(columns) || value->h <= 0
+                    || value->h != static_cast<int>(inputs[i].routes.size())
+                    || (value->offset % row_bytes) != 0)
+                {
+                    contiguous = false;
+                    break;
+                }
+                row_offsets[i] = value->offset / row_bytes;
+                total_source_rows = std::max(total_source_rows, row_offsets[i] + static_cast<size_t>(value->h));
+                total_routes += inputs[i].routes.size();
+            }
+        }
+        if (contiguous && total_source_rows >= rows)
+        {
+            const size_t offset_words = rows + 1;
+            ncnn::VkMat staging;
+            staging.create(static_cast<int>(offset_words + total_routes * 2), sizeof(uint32_t),
+                           d->context->staging_allocator());
+            if (staging.empty() || !staging.mapped_ptr())
+                return false;
+            uint32_t* values = static_cast<uint32_t*>(staging.mapped_ptr());
+            std::fill_n(values, offset_words, uint32_t(0));
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                const MoeCombineDeviceInput_vulkan& input = inputs[i];
+                for (size_t j = 0; j < input.routes.size(); ++j)
+                    ++values[input.routes[j].token_index + 1];
+            }
+            for (size_t row = 1; row <= rows; ++row)
+                values[row] += values[row - 1];
+            std::vector<uint32_t> next(rows);
+            std::copy_n(values, rows, next.begin());
+            for (size_t i = 0; i < inputs.size(); ++i)
+            {
+                for (size_t index = 0; index < inputs[i].routes.size(); ++index)
+                {
+                    const ExpertRoute& route = inputs[i].routes[index];
+                    // Stable insertion keeps the per-token summation order
+                    // identical to the per-Expert dispatch sequence.
+                    const size_t destination = offset_words + next[route.token_index]++ * size_t(2);
+                    values[destination] = static_cast<uint32_t>(row_offsets[i] + index);
+                    values[destination + 1] = bit_cast_f32_to_u32(route.weight);
+                }
+            }
+            ncnn::VkMat routes;
+            if (!record_mapped_upload(staging, routes, command, d->opt))
+                return false;
+            storage.push_back(staging);
+            storage.push_back(routes);
+
+            ncnn::VkMat source = *first_value;
+            source.offset = 0;
+            source.h = static_cast<int>(total_source_rows);
+            source.cstep = static_cast<size_t>(source.w) * total_source_rows;
+#if NCNN_BATCH
+            source.nstep = source.cstep;
+#endif
+            std::vector<ncnn::VkMat> bindings(3);
+            bindings[0] = source;
+            bindings[1] = routes;
+            bindings[2] = output;
+            std::vector<unsigned char> readonly(3, 1);
+            readonly[2] = 0;
+            std::vector<ncnn::vk_constant_type> constants(5);
+            constants[0].u32 = columns;
+            constants[1].u32 = static_cast<uint32_t>(rows);
+            constants[2].u32 = static_cast<uint32_t>(total_routes);
+            constants[3].u32 = 2;
+            constants[4].u32 = 1;
+            command.record_pipeline_readonly(d->pipeline.get(), bindings, readonly, constants, dispatcher);
+            uint64_t dispatches = 1;
+            if (shared)
+            {
+                constants[2].u32 = 0;
+                constants[3].u32 = 1;
+                constants[4].u32 = 0;
+                command.record_pipeline_readonly(d->pipeline.get(), {*shared, *shared, output}, {1, 1, 0},
+                                                 constants, dispatcher);
+                ++dispatches;
+            }
+            if (recorded_dispatches)
+                *recorded_dispatches = dispatches;
+            return true;
+        }
+    }
+
     storage.reserve(storage.size() + inputs.size() * 2);
     std::vector<ncnn::vk_constant_type> constants(5);
     constants[0].u32 = columns;
@@ -298,31 +411,33 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
     // by (source row, weight) pairs. Each output visits only its own routes.
     constants[3].u32 = 2;
 
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(columns);
-    dispatcher.h = static_cast<int>(std::min(rows, size_t(65535)));
-    dispatcher.c = static_cast<int>((rows + 65534) / 65535);
-
-    bool initialize = true;
-    std::vector<uint32_t> next(rows);
-    for (const auto& input : inputs)
+    // Pack every input's CSR route table into one host staging buffer and upload
+    // it with a single clone: the per-Expert upload used to record one extra copy
+    // dispatch per active Expert (~125/layer in prefill).
+    const size_t offset_words = rows + 1;
+    std::vector<size_t> route_offsets(inputs.size());
+    size_t total_words = 0;
+    for (size_t i = 0; i < inputs.size(); ++i)
     {
-        storage.emplace_back();
-        auto& staging = storage.back();
-        const size_t offset_words = rows + 1;
-        staging.create(static_cast<int>(offset_words + input.routes.size() * 2),
-                       sizeof(uint32_t), d->context->staging_allocator());
-        if (staging.empty() || !staging.mapped_ptr())
-            return false;
-
-        auto* values = static_cast<uint32_t*>(staging.mapped_ptr());
+        route_offsets[i] = total_words;
+        total_words += offset_words + inputs[i].routes.size() * 2;
+    }
+    ncnn::VkMat all_staging;
+    all_staging.create(static_cast<int>(total_words), sizeof(uint32_t), d->context->staging_allocator());
+    if (all_staging.empty() || !all_staging.mapped_ptr())
+        return false;
+    auto* all_values = static_cast<uint32_t*>(all_staging.mapped_ptr());
+    std::vector<uint32_t> next(rows);
+    for (size_t i = 0; i < inputs.size(); ++i)
+    {
+        const MoeCombineDeviceInput_vulkan& input = inputs[i];
+        uint32_t* values = all_values + route_offsets[i];
         std::fill_n(values, offset_words, uint32_t(0));
         for (const auto& route : input.routes)
             ++values[route.token_index + 1];
         for (size_t row = 1; row <= rows; ++row)
             values[row] += values[row - 1];
         std::copy_n(values, rows, next.begin());
-
         for (size_t index = 0; index < input.routes.size(); ++index)
         {
             // Stable insertion preserves repeated routes' original summation
@@ -331,15 +446,22 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
             values[destination] = static_cast<uint32_t>(index);
             values[destination + 1] = bit_cast_f32_to_u32(input.routes[index].weight);
         }
+    }
+    ncnn::VkMat all_routes;
+    if (!record_mapped_upload(all_staging, all_routes, command, d->opt))
+        return false;
+    storage.push_back(all_staging);
+    storage.push_back(all_routes);
 
-        ncnn::VkMat routes;
-        if (!record_mapped_upload(staging, routes, command, d->opt))
-            return false;
-        storage.push_back(routes);
-
-        constants[2].u32 = static_cast<uint32_t>(input.routes.size());
+    bool initialize = true;
+    for (size_t i = 0; i < inputs.size(); ++i)
+    {
+        ncnn::VkMat routes = all_routes;
+        routes.offset += route_offsets[i] * sizeof(uint32_t);
+        constants[2].u32 = static_cast<uint32_t>(inputs[i].routes.size());
         constants[4].u32 = static_cast<uint32_t>(initialize);
-        command.record_pipeline_readonly(d->pipeline.get(), {*input.value, routes, output}, {1, 1, 0}, constants, dispatcher);
+        command.record_pipeline_readonly(d->pipeline.get(), {*inputs[i].value, routes, output}, {1, 1, 0},
+                                         constants, dispatcher);
         initialize = false;
     }
 
@@ -406,7 +528,7 @@ bool MoeCombine_vulkan::combine(Span<const MoeCombineInput_vulkan> inputs,
     VkTransferLease lease = d->context->acquire_transfer_slot();
     VkTransferSlot& slot = lease.slot();
     VulkanRuntimeState& state = d->context->runtime_state();
-    std::mutex& cmd_mutex = d->context->command_mutex();
+    Mutex& cmd_mutex = d->context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try

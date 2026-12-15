@@ -8,25 +8,25 @@
 namespace ncnn {
 namespace moe {
 
-using FloatGemmTileKernel = void (*)(const float* weights,
-                                     size_t weight_stride,
-                                     const float* input,
-                                     size_t input_stride,
-                                     uint32_t input_columns,
-                                     uint32_t output_count,
-                                     uint32_t token_count,
-                                     float* output,
-                                     size_t output_stride);
+typedef void (*FloatGemmTileKernel)(const float* weights,
+                                    size_t weight_stride,
+                                    const float* input,
+                                    size_t input_stride,
+                                    uint32_t input_columns,
+                                    uint32_t output_count,
+                                    uint32_t token_count,
+                                    float* output,
+                                    size_t output_stride);
 
-using Bfloat16GemmTileKernel = void (*)(const uint16_t* weights,
-                                        size_t weight_stride,
-                                        const float* input,
-                                        size_t input_stride,
-                                        uint32_t input_columns,
-                                        uint32_t output_count,
-                                        uint32_t token_count,
-                                        float* output,
-                                        size_t output_stride);
+typedef void (*Bfloat16GemmTileKernel)(const uint16_t* weights,
+                                       size_t weight_stride,
+                                       const float* input,
+                                       size_t input_stride,
+                                       uint32_t input_columns,
+                                       uint32_t output_count,
+                                       uint32_t token_count,
+                                       float* output,
+                                       size_t output_stride);
 
 inline void run_tiled_float_gemm(uint32_t tile_tokens,
                                  uint32_t tile_outputs,

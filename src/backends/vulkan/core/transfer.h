@@ -13,7 +13,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace ncnn {
@@ -29,13 +28,13 @@ public:
     explicit VkTransferPool(const ncnn::VulkanDevice* device);
     ~VkTransferPool();
 
-    VkTransferPool(const VkTransferPool&) = delete;
-    VkTransferPool& operator=(const VkTransferPool&) = delete;
-
     NCNN_MOE_NODISCARD Lane* acquire();
     void release(Lane* lane, bool reusable) noexcept;
 
 private:
+    VkTransferPool(const VkTransferPool&);
+    VkTransferPool& operator=(const VkTransferPool&);
+
     struct Impl;
     std::unique_ptr<Impl> d;
 };
@@ -70,9 +69,6 @@ public:
                            ncnn::Mat* borrowed_scratch = nullptr);
     ~VkWeightBatch();
 
-    VkWeightBatch(const VkWeightBatch&) = delete;
-    VkWeightBatch& operator=(const VkWeightBatch&) = delete;
-
     NCNN_MOE_NODISCARD bool record(const ncnn::Mat& src, ncnn::VkMat& dst,
                                    const ncnn::Option& opt, ncnn::VkAllocator* weight_alloc);
     NCNN_MOE_NODISCARD Span<uint8_t> prepare_storage(size_t bytes, ncnn::VkAllocator* weight_alloc);
@@ -86,6 +82,9 @@ public:
     void retain_owner(std::shared_ptr<const void> owner);
 
 private:
+    VkWeightBatch(const VkWeightBatch&);
+    VkWeightBatch& operator=(const VkWeightBatch&);
+
     void settle_legacy_upload() noexcept;
 
     std::shared_ptr<VulkanContext> context;
@@ -96,8 +95,7 @@ private:
     ncnn::Mat* borrowed_upload_scratch = nullptr;
     ncnn::Mat upload_scratch;
     std::vector<std::shared_ptr<const void>> retained_owners;
-    // Destroy cmd before unlocking command_lock.
-    std::unique_lock<std::mutex> command_lock;
+    Mutex* command_lock_ptr = 0;
     std::unique_ptr<ncnn::VkTransfer> cmd;
     std::unique_ptr<VkWeightTransfer> independent_cmd;
     bool failed = false;

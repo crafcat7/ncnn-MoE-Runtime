@@ -96,9 +96,9 @@
 namespace ncnn {
 namespace moe {
 
-static constexpr uint32_t q8k_values_offset = 4;
-static constexpr uint32_t q8k_bsums_offset = 260;
-static constexpr uint32_t q8k_block_bytes = 292;
+static const uint32_t q8k_values_offset = 4;
+static const uint32_t q8k_bsums_offset = 260;
+static const uint32_t q8k_block_bytes = 292;
 
 static float horizontal_sum(__m256 value) noexcept
 {
@@ -1276,7 +1276,7 @@ static __m256 iq_ternary_digits8(const uint8_t* source, uint32_t multiplier) noe
 
 static void avx2_dequant_tq1_0(const uint8_t* block, float* output) noexcept
 {
-    static constexpr uint32_t pow3[5] = {1, 3, 9, 27, 81};
+    static const uint32_t pow3[5] = {1, 3, 9, 27, 81};
     const float d = load_f16(block + 52);
     const __m256 scale = _mm256_set1_ps(d);
     float* destination = output;

@@ -15,8 +15,8 @@
 namespace ncnn {
 namespace moe {
 
-using TensorHandle = uint32_t;
-static constexpr TensorHandle invalid_tensor_handle = std::numeric_limits<TensorHandle>::max();
+typedef uint32_t TensorHandle;
+static const TensorHandle invalid_tensor_handle = 0xffffffffu;
 
 // Immutable model weights are owned by this store.  Backend compilation
 // products are deliberately kept in CompiledOperatorTable and never attached

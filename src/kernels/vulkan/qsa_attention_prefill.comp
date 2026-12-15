@@ -1,0 +1,233 @@
+#version 450
+
+// Workgroup-scope NV cooperative_matrix2 flash prefill for QSA (dense causal,
+// no sparse block selection). Query is tiled by BR rows; the KV cache is read
+// in BC-token blocks with the token-major [token][kv_head][dim] layout used by
+// qsa_cache_write. Output is the normalized, output-gated attended tensor.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+
+layout(constant_id = 0) const uint BR = 32;
+layout(constant_id = 1) const uint BC = 32;
+layout(constant_id = 2) const uint HEAD_DIM = 256;
+layout(constant_id = 3) const uint KV_BF16 = 1;
+
+layout(binding = 0) readonly buffer query_blob
+{
+    float query_data[];
+};
+layout(binding = 1) readonly buffer key_blob
+{
+    uint key_data[];
+};
+layout(binding = 2) readonly buffer value_blob
+{
+    uint value_data[];
+};
+layout(binding = 3) readonly buffer gate_blob
+{
+    float gate_data[];
+};
+layout(binding = 4) writeonly buffer output_blob
+{
+    float output_data[];
+};
+
+layout(push_constant) uniform parameter
+{
+    uint rows;
+    uint previous_tokens;
+    uint destination_count;
+    uint heads;
+    uint kv_heads;
+    uint dimension;
+    uint query_stride;
+    uint key_value_stride;
+    uint gate_columns;
+    uint gate_offset;
+    uint has_gate;
+    float scale;
+}
+p;
+
+const float LOG2E = 1.4426950408889634;
+const float NEG_INF = -1.0e30;
+
+float round_bfloat16(const in uint row, const in uint col, const in float value)
+{
+    const uint bits = floatBitsToUint(value);
+    const uint rounded = bits + 0x7fffu + ((bits >> 16) & 1u);
+    return uintBitsToFloat(rounded & 0xffff0000u);
+}
+
+float reduce_add(const in float a, const in float b)
+{
+    return a + b;
+}
+
+float apply_causal_mask(const in uint row, const in uint col, const in float v,
+                        const in uint q_base, const in uint k_off)
+{
+    const uint g_row = q_base + row;
+    const uint key = k_off + col;
+    if (g_row >= p.rows || key >= p.destination_count)
+        return NEG_INF;
+    if (key > p.previous_tokens + g_row)
+        return NEG_INF;
+    return v;
+}
+
+float elem_exp2(const in uint row, const in uint col, const in float v)
+{
+    return exp2(min(v, 80.0));
+}
+
+shared float row_sum_s[64];
+
+float write_row_sum(const in uint row, const in uint col, const in float v,
+                    const in uint unused)
+{
+    if (col == 0u && row < BR)
+        row_sum_s[row] = v;
+    return v;
+}
+
+float finish_row(const in uint row, const in uint col, const in float v,
+                 const in uint q_base, const in uint head)
+{
+    const uint g_row = q_base + row;
+    if (g_row >= p.rows)
+        return 0.0;
+    const float sum = row < BR ? row_sum_s[row] : 0.0;
+    float out_v = sum > 0.0 ? (v / sum) : 0.0;
+    if (p.has_gate != 0u)
+    {
+        const uint gate_index = g_row * p.gate_columns + p.gate_offset + head * HEAD_DIM + col;
+        out_v *= 1.0 / (1.0 + exp(-gate_data[gate_index]));
+    }
+    return out_v;
+}
+
+#define WG   gl_ScopeWorkgroup
+#define MUA  gl_MatrixUseA
+#define MUB  gl_MatrixUseB
+#define MACC gl_MatrixUseAccumulator
+
+void main()
+{
+    const uint unit = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    const uint query_tiles = (p.rows + BR - 1u) / BR;
+    if (unit >= p.heads * query_tiles)
+        return;
+    const uint head = unit % p.heads;
+    const uint q_tile = unit / p.heads;
+    // Later query tiles own more visible keys; schedule them first.
+    const uint q_base = (query_tiles - 1u - q_tile) * BR;
+    const uint tile_rows = min(BR, p.rows - q_base);
+    const uint group_size = p.heads / p.kv_heads;
+    const uint kv_head = head / group_size;
+
+    tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
+
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> q_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    q_layout = setTensorLayoutDimensionNV(q_layout, p.rows, HEAD_DIM);
+    q_layout = setTensorLayoutStrideNV(q_layout, p.query_stride, 1);
+
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> out_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    out_layout = setTensorLayoutDimensionNV(out_layout, p.rows, HEAD_DIM);
+    out_layout = setTensorLayoutStrideNV(out_layout, p.query_stride, 1);
+
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeUndefinedNV> kv_fast = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeUndefinedNV);
+    kv_fast = setTensorLayoutDimensionNV(kv_fast, p.destination_count, HEAD_DIM);
+    kv_fast = setTensorLayoutStrideNV(kv_fast, p.key_value_stride, 1);
+
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> kv_clamp = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    kv_clamp = setTensorLayoutDimensionNV(kv_clamp, p.destination_count, HEAD_DIM);
+    kv_clamp = setTensorLayoutStrideNV(kv_clamp, p.key_value_stride, 1);
+    kv_clamp = setTensorLayoutClampValueNV(kv_clamp, 0u);
+
+    // Buffer element offsets: uint words for the BF16 cache, FP32 elements for
+    // the FP32 cache (both are 4-byte units in the uint buffer declaration).
+    const uint kv_offset = (KV_BF16 != 0u) ? ((kv_head * HEAD_DIM) >> 1u) : (kv_head * HEAD_DIM);
+
+    // Two-term BF16 decomposition keeps the FP32 query's ~16-bit mantissa so the
+    // softmax matches the FP32 reference closely enough for greedy parity.
+    coopmat<float, WG, BR, HEAD_DIM, MACC> q_f32;
+    coopMatLoadTensorNV(q_f32, query_data, head * HEAD_DIM,
+                        sliceTensorLayoutNV(q_layout, int(q_base), BR, 0, HEAD_DIM));
+    coopmat<float, WG, BR, HEAD_DIM, MACC> q_hi_f;
+    coopMatPerElementNV(q_hi_f, q_f32, round_bfloat16);
+    coopmat<float, WG, BR, HEAD_DIM, MACC> q_lo_f = q_f32 - q_hi_f;
+    coopmat<bfloat16_t, WG, BR, HEAD_DIM, MUA> q_hi = coopmat<bfloat16_t, WG, BR, HEAD_DIM, MUA>(q_hi_f);
+    coopmat<bfloat16_t, WG, BR, HEAD_DIM, MUA> q_lo = coopmat<bfloat16_t, WG, BR, HEAD_DIM, MUA>(q_lo_f);
+
+    coopmat<float, WG, BR, HEAD_DIM, MACC> acc = coopmat<float, WG, BR, HEAD_DIM, MACC>(0.0);
+    coopmat<float, WG, BR, BC, MACC> row_running = coopmat<float, WG, BR, BC, MACC>(0.0);
+
+    const uint max_key = min(p.destination_count, p.previous_tokens + q_base + tile_rows);
+    const uint fast_end = min(((p.previous_tokens + q_base + 1u) / BC) * BC, max_key);
+
+#define QSA_KV_STEP(LAYOUT, KEY_OFF, MASKED)                                                                  \
+    {                                                                                                         \
+        coopmat<bfloat16_t, WG, HEAD_DIM, BC, MUB> k_t;                                                       \
+        if (KV_BF16 != 0u)                                                                                    \
+        {                                                                                                     \
+            coopMatLoadTensorNV(k_t, key_data, kv_offset,                                                     \
+                                sliceTensorLayoutNV(LAYOUT, int(KEY_OFF), BC, 0, HEAD_DIM), transpose);       \
+        }                                                                                                     \
+        else                                                                                                  \
+        {                                                                                                     \
+            coopmat<float, WG, HEAD_DIM, BC, MACC> k_f;                                                       \
+            coopMatLoadTensorNV(k_f, key_data, kv_offset,                                                     \
+                                sliceTensorLayoutNV(LAYOUT, int(KEY_OFF), BC, 0, HEAD_DIM), transpose);       \
+            k_t = coopmat<bfloat16_t, WG, HEAD_DIM, BC, MUB>(k_f);                                            \
+        }                                                                                                     \
+        coopmat<float, WG, BR, BC, MACC> s = coopMatMulAdd(q_hi, k_t, coopmat<float, WG, BR, BC, MACC>(0.0)); \
+        s = coopMatMulAdd(q_lo, k_t, s);                                                                      \
+        s *= (p.scale * LOG2E);                                                                               \
+        if (MASKED)                                                                                           \
+            coopMatPerElementNV(s, s, apply_causal_mask, q_base, KEY_OFF);                                    \
+        coopMatPerElementNV(s, s, elem_exp2);                                                                 \
+        coopmat<float, WG, BR, BC, MACC> row_sum;                                                             \
+        coopMatReduceNV(row_sum, s, gl_CooperativeMatrixReduceRowNV, reduce_add);                             \
+        row_running += row_sum;                                                                               \
+        coopmat<float, WG, BR, BC, MACC> p_hi_f;                                                              \
+        coopMatPerElementNV(p_hi_f, s, round_bfloat16);                                                       \
+        coopmat<float, WG, BR, BC, MACC> p_lo_f = s - p_hi_f;                                                 \
+        coopmat<bfloat16_t, WG, BR, BC, MUA> p_hi = coopmat<bfloat16_t, WG, BR, BC, MUA>(p_hi_f);             \
+        coopmat<bfloat16_t, WG, BR, BC, MUA> p_lo = coopmat<bfloat16_t, WG, BR, BC, MUA>(p_lo_f);             \
+        coopmat<bfloat16_t, WG, BC, HEAD_DIM, MUB> v;                                                         \
+        if (KV_BF16 != 0u)                                                                                    \
+        {                                                                                                     \
+            coopMatLoadTensorNV(v, value_data, kv_offset,                                                     \
+                                sliceTensorLayoutNV(LAYOUT, int(KEY_OFF), BC, 0, HEAD_DIM));                  \
+        }                                                                                                     \
+        else                                                                                                  \
+        {                                                                                                     \
+            coopmat<float, WG, BC, HEAD_DIM, MACC> v_f;                                                       \
+            coopMatLoadTensorNV(v_f, value_data, kv_offset,                                                   \
+                                sliceTensorLayoutNV(LAYOUT, int(KEY_OFF), BC, 0, HEAD_DIM));                  \
+            v = coopmat<bfloat16_t, WG, BC, HEAD_DIM, MUB>(v_f);                                              \
+        }                                                                                                     \
+        acc = coopMatMulAdd(p_hi, v, acc);                                                                    \
+        acc = coopMatMulAdd(p_lo, v, acc);                                                                    \
+    }
+
+    [[dont_unroll]]
+    for (uint k_off = 0u; k_off < fast_end; k_off += BC)
+        QSA_KV_STEP(kv_fast, k_off, false);
+    [[dont_unroll]]
+    for (uint k_off = fast_end; k_off < max_key; k_off += BC)
+        QSA_KV_STEP(kv_clamp, k_off, true);
+
+    coopMatPerElementNV(row_running, row_running, write_row_sum, 0u);
+    barrier();
+    coopMatPerElementNV(acc, acc, finish_row, q_base, head);
+    coopMatStoreTensorNV(acc, output_data, head * HEAD_DIM,
+                         sliceTensorLayoutNV(out_layout, int(q_base), BR, 0, HEAD_DIM));
+}

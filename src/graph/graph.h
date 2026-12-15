@@ -22,11 +22,11 @@ namespace moe {
 
 struct CompiledModel;
 
-using LayerId = uint32_t;
-using BlobId = uint32_t;
-static constexpr LayerId invalid_layer_id = std::numeric_limits<LayerId>::max();
-static constexpr BlobId invalid_blob_id = std::numeric_limits<BlobId>::max();
-static constexpr uint32_t invalid_plan_index = std::numeric_limits<uint32_t>::max();
+typedef uint32_t LayerId;
+typedef uint32_t BlobId;
+static const LayerId invalid_layer_id = 0xffffffffu;
+static const BlobId invalid_blob_id = 0xffffffffu;
+static const uint32_t invalid_plan_index = 0xffffffffu;
 
 enum class LayerKind
 {

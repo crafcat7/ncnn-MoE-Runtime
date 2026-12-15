@@ -58,8 +58,6 @@ class AttentionWork_vulkan
 public:
     AttentionWork_vulkan();
     ~AttentionWork_vulkan();
-    AttentionWork_vulkan(const AttentionWork_vulkan&) = delete;
-    AttentionWork_vulkan& operator=(const AttentionWork_vulkan&) = delete;
     NCNN_MOE_NODISCARD bool commit() noexcept;
     void mark_submit_failed() noexcept;
     // The owner has drained/reset every referencing command and handled cache
@@ -68,6 +66,8 @@ public:
     void retire() noexcept;
 
 private:
+    AttentionWork_vulkan(const AttentionWork_vulkan&);
+    AttentionWork_vulkan& operator=(const AttentionWork_vulkan&);
     friend class Attention_vulkan;
     class Implementation;
     std::unique_ptr<Implementation> d;

@@ -30,7 +30,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -209,7 +208,7 @@ static bool record_latent_parallel_topk(const std::shared_ptr<ncnn::Pipeline>& s
         constants[2].u32 = runs;
         constants[3].u32 = span;
         const uint32_t candidates = runs * top_k;
-        constexpr uint32_t row_width = 65535u * 128u;
+        const uint32_t row_width = 65535u * 128u;
         dispatcher.w = static_cast<int>(std::min(candidates, row_width));
         dispatcher.h = static_cast<int>((candidates + row_width - 1u) / row_width);
         cmd.record_pipeline(merge_pipeline.get(), {scores, sorted, merged}, constants, dispatcher);
@@ -326,7 +325,9 @@ LatentAttention_vulkan::LatentAttention_vulkan()
 {
 }
 
-LatentAttention_vulkan::~LatentAttention_vulkan() = default;
+LatentAttention_vulkan::~LatentAttention_vulkan()
+{
+}
 
 static DenseProjection latent_projection(const CompiledOperator& op)
 {
@@ -368,7 +369,7 @@ std::shared_ptr<LatentAttention_vulkan> LatentAttention_vulkan::create(const Att
         implementation.host_sinks.assign(plan.head_count, -1.0e30f);
 
     {
-        std::mutex& cmd_mutex = implementation.context->command_mutex();
+        Mutex& cmd_mutex = implementation.context->command_mutex();
         cmd_mutex.lock();
         const LatentPipelineSpec required[] = {
             {latent_attention_query_shader, static_cast<int>(sizeof(latent_attention_query_shader) - 1), &implementation.query_pipeline},
@@ -703,7 +704,7 @@ bool LatentAttention_vulkan::forward_batch(Span<const uint64_t> positions,
     VulkanRuntimeState& runtime_state = implementation.context->runtime_state();
     VkTransferLease transfer_lease = implementation.context->acquire_transfer_slot();
     VkTransferSlot& transfer_slot = transfer_lease.slot();
-    std::mutex& cmd_mutex = implementation.context->command_mutex();
+    Mutex& cmd_mutex = implementation.context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try
@@ -886,7 +887,9 @@ LatentValueWork_vulkan::LatentValueWork_vulkan()
 {
 }
 
-LatentValueWork_vulkan::~LatentValueWork_vulkan() = default;
+LatentValueWork_vulkan::~LatentValueWork_vulkan()
+{
+}
 
 bool LatentValueWork_vulkan::commit() noexcept
 {
@@ -948,7 +951,9 @@ LatentAttentionWork_vulkan::LatentAttentionWork_vulkan()
 {
 }
 
-LatentAttentionWork_vulkan::~LatentAttentionWork_vulkan() = default;
+LatentAttentionWork_vulkan::~LatentAttentionWork_vulkan()
+{
+}
 
 bool LatentAttentionWork_vulkan::commit()
 {
@@ -1249,7 +1254,7 @@ bool LatentAttention_vulkan::forward_value_batch(Span<const uint64_t> positions,
 
     VkTransferLease transfer_lease = implementation.context->acquire_transfer_slot();
     VkTransferSlot& transfer_slot = transfer_lease.slot();
-    std::mutex& cmd_mutex = implementation.context->command_mutex();
+    Mutex& cmd_mutex = implementation.context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try
@@ -1273,7 +1278,7 @@ bool LatentAttention_vulkan::forward_projected_batch(const ActivationBuffer& inp
                                                      Span<LayerCache* const> caches,
                                                      ActivationBuffer& output) const
 {
-    std::mutex& cmd_mutex = d->context->command_mutex();
+    Mutex& cmd_mutex = d->context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try
@@ -1404,7 +1409,7 @@ bool LatentAttention_vulkan::prepare(const WeightStore& weights, const CompiledO
         }
     }
 
-    std::mutex& cmd_mutex = implementation.context->command_mutex();
+    Mutex& cmd_mutex = implementation.context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try
@@ -1540,7 +1545,7 @@ bool LatentAttention_vulkan::prepare_value(const WeightStore& weights,
         return false;
     }
 
-    std::mutex& cmd_mutex = implementation.context->command_mutex();
+    Mutex& cmd_mutex = implementation.context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try

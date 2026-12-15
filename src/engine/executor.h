@@ -7,7 +7,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <vector>
 
 namespace ncnn {
@@ -49,7 +48,7 @@ struct SpeculativeProposal
     size_t committed_context_rows = 0;
 };
 
-using SpeculativeSampler = std::function<Result<int32_t>(Span<const float> logits)>;
+typedef Result<int32_t> (*SpeculativeSamplerFunc)(const float* logits, size_t vocab_size, void* userdata);
 
 // Publish the Vulkan interval delta into the session counters.
 void record_vulkan_delta(SessionStatistics& stats,
@@ -107,7 +106,8 @@ NCNN_MOE_NODISCARD Result<void> propose_speculative(const CompiledModel& model,
                                                     SessionState& state,
                                                     uint64_t position_offset,
                                                     SpeculativeProposal& proposal,
-                                                    const SpeculativeSampler& sampler);
+                                                    SpeculativeSamplerFunc sampler,
+                                                    void* sampler_userdata);
 
 } // namespace moe
 } // namespace ncnn

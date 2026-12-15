@@ -33,8 +33,6 @@ public:
 
     DeviceTensor_vulkan(DeviceTensor_vulkan&&) noexcept;
     DeviceTensor_vulkan& operator=(DeviceTensor_vulkan&&) noexcept;
-    DeviceTensor_vulkan(const DeviceTensor_vulkan&) = delete;
-    DeviceTensor_vulkan& operator=(const DeviceTensor_vulkan&) = delete;
 
     NCNN_MOE_NODISCARD bool empty() const noexcept;
     NCNN_MOE_NODISCARD size_t rows() const noexcept;
@@ -61,6 +59,9 @@ public:
 #endif
 
 private:
+    DeviceTensor_vulkan(const DeviceTensor_vulkan&);
+    DeviceTensor_vulkan& operator=(const DeviceTensor_vulkan&);
+
     class Impl;
     std::unique_ptr<Impl> d;
 };
@@ -74,9 +75,6 @@ class VkComputeBatch
 public:
     explicit VkComputeBatch(VulkanContext& ctx);
     ~VkComputeBatch();
-
-    VkComputeBatch(const VkComputeBatch&) = delete;
-    VkComputeBatch& operator=(const VkComputeBatch&) = delete;
 
     NCNN_MOE_NODISCARD ncnn::VkCompute* next();
     NCNN_MOE_NODISCARD int submit();
@@ -100,9 +98,6 @@ public:
     VkHostOutput();
     ~VkHostOutput();
 
-    VkHostOutput(const VkHostOutput&) = delete;
-    VkHostOutput& operator=(const VkHostOutput&) = delete;
-
     NCNN_MOE_NODISCARD bool prepare(const std::shared_ptr<VulkanContext>& ctx,
                                     size_t rows, uint32_t cols, uint64_t slot_limit,
                                     ncnn::VkMat& dst, ActivationBuffer& pending);
@@ -112,6 +107,9 @@ public:
     { return slot_capacity; }
 
 private:
+    VkHostOutput(const VkHostOutput&);
+    VkHostOutput& operator=(const VkHostOutput&);
+
     struct Storage;
     std::array<std::shared_ptr<Storage>, 2> slots;
     uint64_t slot_capacity = 0;

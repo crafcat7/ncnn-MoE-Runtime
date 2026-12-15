@@ -41,7 +41,7 @@ struct GgufMetadataValue
         String,
         Array
     };
-    using Array = std::vector<GgufMetadataValue>;
+    typedef std::vector<GgufMetadataValue> Array;
     GgufMetadataType type = GgufMetadataType::Uint8;
     GgufMetadataType array_type = GgufMetadataType::Uint8;
     ValueKind value_kind = ValueKind::Uint64;

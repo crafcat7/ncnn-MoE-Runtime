@@ -28,7 +28,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -56,7 +55,7 @@ static std::shared_ptr<ncnn::Layer> segment_add(const std::shared_ptr<VulkanCont
     auto result = own_vk_layer(context, ncnn::create_layer_vulkan(ncnn::LayerType::BinaryOp), option);
     if (!result) return {};
 
-    std::mutex& command_mutex = context->command_mutex();
+    Mutex& command_mutex = context->command_mutex();
     command_mutex.lock();
     result->vkdev = context->device();
     ncnn::ParamDict parameters;
@@ -101,7 +100,7 @@ static bool segment_norm_supported(const CompiledModel& model, TensorHandle weig
 uint32_t resident_chunk_layers(const CompiledModel& model, uint32_t rows) noexcept
 {
     uint32_t submission_rows = model.graph_resources
-                                   ? model.graph_resources->resident_submission_rows.load(std::memory_order_acquire)
+                                   ? static_cast<uint32_t>(model.graph_resources->resident_submission_rows.load())
                                    : 0u;
     // Live replanning may narrow the budget; a copied model that overrides the
     // prepared value must not inherit a wider one from the source model's arena.
@@ -188,7 +187,9 @@ GpuSegmentWorkspace_vulkan::GpuSegmentWorkspace_vulkan()
 {
 }
 
-GpuSegmentWorkspace_vulkan::~GpuSegmentWorkspace_vulkan() = default;
+GpuSegmentWorkspace_vulkan::~GpuSegmentWorkspace_vulkan()
+{
+}
 
 void GpuSegmentWorkspace_vulkan::reset()
 {
@@ -228,7 +229,9 @@ GpuSegment_vulkan::GpuSegment_vulkan()
 {
 }
 
-GpuSegment_vulkan::~GpuSegment_vulkan() = default;
+GpuSegment_vulkan::~GpuSegment_vulkan()
+{
+}
 
 const std::shared_ptr<VulkanContext>& GpuSegment_vulkan::context() const noexcept
 {
@@ -919,7 +922,7 @@ public:
     {
         VkTransferLease lease = ctx->acquire_transfer_slot();
         VkTransferSlot& slot = lease.slot();
-        std::mutex& command_mutex = ctx->command_mutex();
+        Mutex& command_mutex = ctx->command_mutex();
         command_mutex.lock();
         const bool ok = [&]() -> bool {
             if (slot.command_used && slot.command->reset() != 0)
@@ -1042,8 +1045,13 @@ public:
     }
 };
 
-GpuSegment_vulkan::Implementation::Implementation() = default;
-GpuSegment_vulkan::Implementation::~Implementation() = default;
+GpuSegment_vulkan::Implementation::Implementation()
+{
+}
+
+GpuSegment_vulkan::Implementation::~Implementation()
+{
+}
 
 GpuSegmentContinuation_vulkan::GpuSegmentContinuation_vulkan()
     : d(new Implementation)
@@ -1060,7 +1068,7 @@ GpuSegmentContinuation_vulkan::~GpuSegmentContinuation_vulkan()
         const auto target = d->target;
         const auto add = d->previous.add;
         const auto shared = d->previous.shared;
-        std::mutex& command_mutex = target->context->command_mutex();
+        Mutex& command_mutex = target->context->command_mutex();
         command_mutex.lock();
         d.reset();
         command_mutex.unlock();
@@ -1165,7 +1173,7 @@ bool GpuSegmentContinuation_vulkan::publish(ExpertDispatchPlan& routes, GpuSegme
     }
 
     const auto& target = *d->target;
-    std::mutex& command_mutex = target.context->command_mutex();
+    Mutex& command_mutex = target.context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         auto fail = [&](const char* reason) {
@@ -1255,7 +1263,7 @@ bool GpuSegmentContinuation_vulkan::publish_head(ActivationBuffer& logits, GpuSe
     }
 
     const auto& target = *d->target;
-    std::mutex& command_mutex = target.context->command_mutex();
+    Mutex& command_mutex = target.context->command_mutex();
     command_mutex.lock();
     if (d->produce_logits && !VkHostOutput::complete(d->selected_staging, d->pending_logits))
     {
@@ -1346,7 +1354,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
     auto& output_workspace = workspace ? *workspace : *local_workspace;
     if (!output_workspace.d->host_output) output_workspace.d->host_output = std::make_shared<VkHostOutput>();
 
-    std::mutex& command_mutex = context->command_mutex();
+    Mutex& command_mutex = context->command_mutex();
     command_mutex.lock();
     bool resident_ok = false;
     try
@@ -1698,7 +1706,7 @@ bool GpuSegment_vulkan::materialize_hidden(GpuSegmentWorkspace_vulkan& workspace
     const auto shared_owner = current.shared;
     VkTransferLease lease = context->acquire_transfer_slot();
     VkTransferSlot& slot = lease.slot();
-    std::mutex& command_mutex = context->command_mutex();
+    Mutex& command_mutex = context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         if (slot.command_used && slot.command->reset() != 0)

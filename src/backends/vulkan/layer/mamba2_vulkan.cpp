@@ -16,7 +16,6 @@
 
 #include <cmath>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -68,7 +67,9 @@ Mamba2_vulkan::Mamba2_vulkan()
 {
 }
 
-Mamba2_vulkan::~Mamba2_vulkan() = default;
+Mamba2_vulkan::~Mamba2_vulkan()
+{
+}
 
 std::vector<uint64_t> Mamba2_vulkan::scratch_elements(uint32_t head_count,
                                                       uint32_t kv_head_count,
@@ -188,7 +189,7 @@ std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloa
     impl.norm_constants[2].f = norm_epsilon;
 
     {
-        std::mutex& cmd_mutex = impl.vulkan_context->command_mutex();
+        Mutex& cmd_mutex = impl.vulkan_context->command_mutex();
         cmd_mutex.lock();
         bool pipelines_ok = false;
         try
@@ -249,7 +250,7 @@ std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloa
     upload_option.workspace_vkallocator = impl.weight_allocator.get();
     upload_option.staging_vkallocator = impl.weight_staging_allocator.get();
     {
-        std::mutex& cmd_mutex = impl.vulkan_context->command_mutex();
+        Mutex& cmd_mutex = impl.vulkan_context->command_mutex();
         cmd_mutex.lock();
         bool upload_ok = false;
         try

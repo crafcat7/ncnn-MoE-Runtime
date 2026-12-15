@@ -29,19 +29,18 @@
 #include <array>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <utility>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
-constexpr uint32_t kDefaultMinRows = 32u;
-constexpr uint64_t kDefaultSlabBytes = uint64_t(96) * 1024u * 1024u;
-constexpr uint64_t kMinSlabBytes = uint64_t(8) * 1024u * 1024u;
-constexpr uint64_t kMinFreeVramBytes = uint64_t(16) * 1024u * 1024u;
-constexpr uint64_t kIntermediatesReserveBytes = uint64_t(48) * 1024u * 1024u;
-constexpr uint32_t kTileRows = 8u;
+static const uint32_t kDefaultMinRows = 32u;
+static const uint64_t kDefaultSlabBytes = uint64_t(96) * 1024u * 1024u;
+static const uint64_t kMinSlabBytes = uint64_t(8) * 1024u * 1024u;
+static const uint64_t kMinFreeVramBytes = uint64_t(16) * 1024u * 1024u;
+static const uint64_t kIntermediatesReserveBytes = uint64_t(48) * 1024u * 1024u;
+static const uint32_t kTileRows = 8u;
 
 static bool shader_weight_type(DType dtype, uint32_t& type_out, uint32_t& block_size_out, uint32_t& block_bytes_out) noexcept
 {
@@ -561,7 +560,7 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
     if (jobs.empty())
         return false;
 
-    std::mutex& ctx_mutex = ctx->command_mutex();
+    Mutex& ctx_mutex = ctx->command_mutex();
     ctx_mutex.lock();
     const bool ok = [&]() -> bool {
         std::shared_ptr<HostOffloadPool> pool = std::static_pointer_cast<HostOffloadPool>(ctx->host_offload_state());
@@ -728,7 +727,7 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
 
             // Gather as many consecutive jobs from this bucket as fit into half_slab_bytes
             // and the per-slot intermediate activation cap (16 MiB).
-            constexpr size_t kMaxWaveInterBytes = size_t(16) * 1024u * 1024u;
+            const size_t kMaxWaveInterBytes = size_t(16) * 1024u * 1024u;
             const size_t route_elem_bytes = static_cast<size_t>(bucket.inter_cols + hidden_cols) * sizeof(float);
             size_t wave_end = cursor;
             size_t slab_bytes = 0;

@@ -54,13 +54,13 @@ class LatentValueWork_vulkan
 public:
     LatentValueWork_vulkan();
     ~LatentValueWork_vulkan();
-    LatentValueWork_vulkan(const LatentValueWork_vulkan&) = delete;
-    LatentValueWork_vulkan& operator=(const LatentValueWork_vulkan&) = delete;
     // Publish the appended latent rows only after the segment fence.
     NCNN_MOE_NODISCARD bool commit() noexcept;
     void abort() noexcept;
 
 private:
+    LatentValueWork_vulkan(const LatentValueWork_vulkan&);
+    LatentValueWork_vulkan& operator=(const LatentValueWork_vulkan&);
     friend class LatentAttention_vulkan;
     class Implementation;
     std::unique_ptr<Implementation> d;
@@ -71,12 +71,12 @@ class LatentAttentionWork_vulkan
 public:
     LatentAttentionWork_vulkan();
     ~LatentAttentionWork_vulkan();
-    LatentAttentionWork_vulkan(const LatentAttentionWork_vulkan&) = delete;
-    LatentAttentionWork_vulkan& operator=(const LatentAttentionWork_vulkan&) = delete;
     // Publish cache shadows only after the caller has successfully waited.
     NCNN_MOE_NODISCARD bool commit();
 
 private:
+    LatentAttentionWork_vulkan(const LatentAttentionWork_vulkan&);
+    LatentAttentionWork_vulkan& operator=(const LatentAttentionWork_vulkan&);
     friend class LatentAttention_vulkan;
     class Implementation;
     std::unique_ptr<Implementation> d;

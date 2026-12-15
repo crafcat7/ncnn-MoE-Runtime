@@ -85,10 +85,10 @@ bool GgufMetadataValue::operator!=(const GgufMetadataValue& other) const
     return !(*this == other);
 }
 
-constexpr uint64_t maximum_header_size = UINT64_C(256) * 1024 * 1024;
-constexpr uint64_t maximum_string_size = UINT64_C(16) * 1024 * 1024;
-constexpr uint64_t maximum_metadata_values = UINT64_C(4) * 1024 * 1024;
-constexpr uint64_t maximum_tensor_count = UINT64_C(1024) * 1024;
+static const uint64_t maximum_header_size = UINT64_C(256) * 1024 * 1024;
+static const uint64_t maximum_string_size = UINT64_C(16) * 1024 * 1024;
+static const uint64_t maximum_metadata_values = UINT64_C(4) * 1024 * 1024;
+static const uint64_t maximum_tensor_count = UINT64_C(1024) * 1024;
 
 class GgufReader
 {
@@ -211,7 +211,7 @@ static bool read_metadata_value(GgufReader& reader, uint64_t type,
         result.arr_val = std::move(values);
         return true;
     }
-    static constexpr size_t scalar_sizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+    static const size_t scalar_sizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
     uint64_t raw = 0;
     if (!reader.read_unsigned(raw, scalar_sizes[type]))
         return false;
@@ -263,7 +263,7 @@ struct ParsedGguf
 
 static Result<std::pair<DType, std::pair<uint64_t, uint64_t>>> tensor_encoding(uint64_t type)
 {
-    using Encoding = std::pair<DType, std::pair<uint64_t, uint64_t>>;
+    typedef std::pair<DType, std::pair<uint64_t, uint64_t>> Encoding;
     switch (type)
     {
     case 0: return Encoding{DType::Float32, {1, 4}};
@@ -420,7 +420,7 @@ static bool gguf_extension(const FilePath& path)
 static bool gguf_split(StringView name, uint32_t& count,
                        StringView* prefix = nullptr, uint32_t* index = nullptr)
 {
-    constexpr size_t suffix_size = 20;
+    const size_t suffix_size = 20;
     if (name.size() <= suffix_size)
         return false;
     const size_t prefix_size = name.size() - suffix_size;

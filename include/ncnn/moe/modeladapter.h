@@ -25,9 +25,14 @@ enum ModelPackageFlag : uint32_t
 
 struct ModelPackage
 {
+    ModelPackage()
+        : flags(0)
+    {
+    }
+
     FilePath root;
     ModelManifest manifest;
-    uint32_t flags = 0;
+    uint32_t flags;
     // Optional explicit weight source, including a selected GGUF split shard.
     FilePath weights_path;
 };
@@ -35,7 +40,9 @@ struct ModelPackage
 class ModelAdapter
 {
 public:
-    virtual ~ModelAdapter() = default;
+    virtual ~ModelAdapter()
+    {
+    }
 
     NCNN_MOE_NODISCARD virtual bool can_load(const ModelManifest& manifest) const = 0;
 

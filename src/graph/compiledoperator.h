@@ -94,8 +94,9 @@ public:
         uint64_t total = 0;
         for (const CompiledOperator& entry : entries)
         {
-            if (entry.cpu.packed)
-                total += entry.cpu.packed->bytes();
+            const CpuPack* packed = static_cast<const CpuPack*>(entry.cpu.packed.load());
+            if (packed)
+                total += packed->bytes();
         }
         return total;
     }

@@ -11,13 +11,10 @@
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -58,7 +55,7 @@ static float mxfp4_gated(float gate,
 static int mxfp4_group_threads(uint64_t operation_count) noexcept
 {
 #if defined(_OPENMP)
-    static constexpr uint64_t minimum_operations_per_thread = 128 * 1024;
+    static const uint64_t minimum_operations_per_thread = 128 * 1024;
     const int maximum_threads = static_cast<int>(cpu_linear_num_threads());
     const uint64_t useful_threads = std::max<uint64_t>(1, (operation_count + minimum_operations_per_thread - 1) / minimum_operations_per_thread);
     return std::max(1, std::min(maximum_threads, static_cast<int>(std::min<uint64_t>(useful_threads, static_cast<uint64_t>(std::numeric_limits<int>::max())))));
@@ -168,56 +165,74 @@ static size_t find_q8_owner(Span<const Mxfp4Task> tasks,
 
 static void clear_mxfp4_packed_weights(Mxfp4Scratch& scratch) noexcept
 {
-    for (std::shared_ptr<const Mxfp4Q8PackedMatrix>& packed : scratch.q8_down_packed)
-        packed.reset();
+    for (size_t i = 0; i < scratch.q8_down_packed.size(); ++i)
+        scratch.q8_down_packed[i] = 0;
 }
 
-std::shared_ptr<const Mxfp4Q8PackedMatrix>
+const Mxfp4Q8PackedMatrix*
 get_mxfp4_q8_packed_weights(const TensorData& matrix,
-                            std::shared_ptr<const Mxfp4Q8PackedMatrix>* sidecar,
+                            AtomicPtr* sidecar,
+                            Mxfp4Q8PackedMatrix* fallback_storage,
                             uint32_t block_count,
                             size_t row_count)
 {
-    // Published packs are immutable, so the steady-state read is lock-free.
-    if (sidecar != nullptr)
+    // steady-state read is lock-free via AtomicPtr
+    if (sidecar != 0)
     {
-        const std::shared_ptr<const Mxfp4Q8PackedMatrix> fast = std::atomic_load_explicit(sidecar, std::memory_order_acquire);
-        if (fast && fast->valid() && fast->rows == row_count && fast->block_count == block_count)
+        const Mxfp4Q8PackedMatrix* fast = static_cast<const Mxfp4Q8PackedMatrix*>(sidecar->load());
+        if (fast != 0 && fast->valid() && fast->rows == row_count && fast->block_count == block_count)
             return fast;
     }
-    // Protect the first immutable sidecar build.
-    static std::mutex build_locks[64];
+    else
+    {
+        if (fallback_storage == 0)
+            return 0;
+        if (!mxfp4_q8_pack_weights(matrix.mxfp4_blocks.data(),
+                                   matrix.mxfp4_scales.data(),
+                                   block_count,
+                                   row_count,
+                                   *fallback_storage))
+        {
+            return 0;
+        }
+        return fallback_storage;
+    }
+
+    static Mutex build_locks[64];
     const uintptr_t storage_key = reinterpret_cast<uintptr_t>(matrix.mxfp4_blocks.data());
-    std::mutex& build_mutex = build_locks[(storage_key >> 6) & 63u];
+    Mutex& build_mutex = build_locks[(storage_key >> 6) & 63u];
     build_mutex.lock();
-    std::shared_ptr<const Mxfp4Q8PackedMatrix> result;
+    const Mxfp4Q8PackedMatrix* result = 0;
+    Mxfp4Q8PackedMatrix* packed = 0;
     try
     {
-        std::shared_ptr<const Mxfp4Q8PackedMatrix> cached = sidecar ? std::atomic_load_explicit(sidecar, std::memory_order_acquire) : nullptr;
-        if (cached && cached->valid() && cached->rows == row_count && cached->block_count == block_count)
+        const Mxfp4Q8PackedMatrix* cached = static_cast<const Mxfp4Q8PackedMatrix*>(sidecar->load());
+        if (cached != 0 && cached->valid() && cached->rows == row_count && cached->block_count == block_count)
         {
             result = cached;
         }
         else
         {
-            auto packed = std::make_shared<Mxfp4Q8PackedMatrix>();
+            packed = new Mxfp4Q8PackedMatrix();
             if (mxfp4_q8_pack_weights(matrix.mxfp4_blocks.data(),
                                       matrix.mxfp4_scales.data(),
                                       block_count,
                                       row_count,
                                       *packed))
             {
-                if (sidecar)
-                    std::atomic_store_explicit(sidecar, std::shared_ptr<const Mxfp4Q8PackedMatrix>(packed), std::memory_order_release);
-                result = std::move(packed);
+                sidecar->store(packed);
+                result = packed;
+                packed = 0;
             }
         }
     }
     catch (...)
     {
+        delete packed;
         build_mutex.unlock();
         throw;
     }
+    delete packed;
     build_mutex.unlock();
     return result;
 }
@@ -241,13 +256,16 @@ static bool forward_mxfp4_decode_impl(Span<const Mxfp4Task> tasks,
     std::vector<Mxfp4Q8Batch>& q8_activated = buffers.q8_activated;
     std::vector<uint8_t>& q8_down_enabled = buffers.q8_down_enabled;
     std::vector<uint8_t>& q8_gate_packed = buffers.q8_gate_packed;
-    std::vector<std::shared_ptr<const Mxfp4Q8PackedMatrix>>& q8_down_packed = buffers.q8_down_packed;
+    std::vector<const Mxfp4Q8PackedMatrix*>& q8_down_packed = buffers.q8_down_packed;
+    std::vector<Mxfp4Q8PackedMatrix>& q8_down_fallback = buffers.q8_down_fallback;
     if (q8_down_enabled.size() < tasks.size())
         q8_down_enabled.resize(tasks.size(), 0);
     if (q8_gate_packed.size() < tasks.size())
         q8_gate_packed.resize(tasks.size(), 0);
     if (q8_down_packed.size() < tasks.size())
-        q8_down_packed.resize(tasks.size());
+        q8_down_packed.resize(tasks.size(), 0);
+    if (q8_down_fallback.size() < tasks.size())
+        q8_down_fallback.resize(tasks.size());
     std::fill(q8_down_enabled.begin(), q8_down_enabled.end(), uint8_t{0});
     std::fill(q8_gate_packed.begin(), q8_gate_packed.end(), uint8_t{0});
     if (use_q8)
@@ -283,7 +301,8 @@ static bool forward_mxfp4_decode_impl(Span<const Mxfp4Task> tasks,
                 && mxfp4_q8_ready())
             {
                 q8_down_packed[task_index] = get_mxfp4_q8_packed_weights(*task.down,
-                                                                         down_art ? &down_art->mxfp4_q8_packed : nullptr,
+                                                                         down_art ? &down_art->mxfp4_q8_packed : 0,
+                                                                         &q8_down_fallback[task_index],
                                                                          intermediate_size / 32,
                                                                          task.down->shape[0]);
             }
@@ -364,9 +383,11 @@ static bool forward_mxfp4_decode_impl(Span<const Mxfp4Task> tasks,
             const Mxfp4Task& task = tasks[static_cast<size_t>(task_index)];
             const size_t input_owner = q8_input_owner[static_cast<size_t>(task_index)];
             const CpuOperatorArtifacts* gate_art = cpu_artifacts(task.gate_up_operator);
-            const std::shared_ptr<const Mxfp4Q8PackedMatrix>
+            Mxfp4Q8PackedMatrix gate_fallback;
+            const Mxfp4Q8PackedMatrix*
                 packed_weights = get_mxfp4_q8_packed_weights(*task.gate_up,
-                                                             gate_art ? &gate_art->mxfp4_q8_packed : nullptr,
+                                                             gate_art ? &gate_art->mxfp4_q8_packed : 0,
+                                                             &gate_fallback,
                                                              task.input->columns() / 32,
                                                              task.gate_up->shape[0]);
             if (!packed_weights)
@@ -1203,7 +1224,7 @@ void forward_gate_up_mxfp4(const TensorData& matrix, const TensorData* bias, con
     // Keep the row-pair producer and apply the activation epilogue in chunks.
     if (input.rows() == 1)
     {
-        constexpr uint32_t pair_chunk_size = 16;
+        const uint32_t pair_chunk_size = 16;
         const int64_t pair_group_count = (static_cast<int64_t>(intermediate_size) + pair_chunk_size - 1)
                                          / pair_chunk_size;
 #pragma omp parallel for if (allow_openmp_parallel_region())

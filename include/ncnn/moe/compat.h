@@ -383,68 +383,6 @@ private:
     bool present;
 };
 
-template<typename T>
-inline bool operator==(const Optional<T>& lhs, const Optional<T>& rhs)
-{
-    if (lhs.has_value() != rhs.has_value())
-        return false;
-    return !lhs.has_value() || *lhs == *rhs;
-}
-
-template<typename T>
-inline bool operator!=(const Optional<T>& lhs, const Optional<T>& rhs)
-{
-    return !(lhs == rhs);
-}
-
-template<typename T>
-inline bool operator==(const Optional<T>& lhs, NullOpt) noexcept
-{
-    return !lhs.has_value();
-}
-
-template<typename T>
-inline bool operator!=(const Optional<T>& lhs, NullOpt) noexcept
-{
-    return lhs.has_value();
-}
-
-template<typename T>
-inline bool operator==(NullOpt, const Optional<T>& rhs) noexcept
-{
-    return !rhs.has_value();
-}
-
-template<typename T>
-inline bool operator!=(NullOpt, const Optional<T>& rhs) noexcept
-{
-    return rhs.has_value();
-}
-
-template<typename T, typename U>
-inline bool operator==(const Optional<T>& lhs, const U& rhs)
-{
-    return lhs.has_value() && *lhs == rhs;
-}
-
-template<typename T, typename U>
-inline bool operator!=(const Optional<T>& lhs, const U& rhs)
-{
-    return !(lhs == rhs);
-}
-
-template<typename U, typename T>
-inline bool operator==(const U& lhs, const Optional<T>& rhs)
-{
-    return rhs.has_value() && lhs == *rhs;
-}
-
-template<typename U, typename T>
-inline bool operator!=(const U& lhs, const Optional<T>& rhs)
-{
-    return !(lhs == rhs);
-}
-
 // C++11 non-owning byte-string view replacing std::string_view.
 class StringView
 {
@@ -654,75 +592,21 @@ private:
     size_t len;
 };
 
-inline bool operator==(StringView lhs, StringView rhs) noexcept
-{
-    return lhs.size() == rhs.size() && (lhs.empty() || memcmp(lhs.data(), rhs.data(), lhs.size()) == 0);
-}
-
-inline bool operator!=(StringView lhs, StringView rhs) noexcept
-{
-    return !(lhs == rhs);
-}
-
-inline bool operator<(StringView lhs, StringView rhs) noexcept
-{
-    return lhs.compare(rhs) < 0;
-}
-
-inline bool operator<=(StringView lhs, StringView rhs) noexcept
-{
-    return lhs.compare(rhs) <= 0;
-}
-
-inline bool operator>(StringView lhs, StringView rhs) noexcept
-{
-    return lhs.compare(rhs) > 0;
-}
-
-inline bool operator>=(StringView lhs, StringView rhs) noexcept
-{
-    return lhs.compare(rhs) >= 0;
-}
-
-inline std::ostream& operator<<(std::ostream& os, StringView sv)
-{
-    if (!sv.empty())
-        os.write(sv.data(), static_cast<std::streamsize>(sv.size()));
-    return os;
-}
-
-inline std::string& append_string_view(std::string& dst, StringView sv)
-{
-    if (!sv.empty())
-        dst.append(sv.data(), sv.size());
-    return dst;
-}
-
-inline std::string& operator+=(std::string& dst, StringView sv)
-{
-    return append_string_view(dst, sv);
-}
-
-inline size_t hash_string_view(StringView value) noexcept
-{
-    size_t hash = sizeof(size_t) == 8 ? static_cast<size_t>(14695981039346656037ULL)
-                                      : static_cast<size_t>(2166136261U);
-    const size_t prime = sizeof(size_t) == 8 ? static_cast<size_t>(1099511628211ULL)
-                                             : static_cast<size_t>(16777619U);
-    for (size_t i = 0; i < value.size(); ++i)
-    {
-        hash ^= static_cast<unsigned char>(value[i]);
-        hash *= prime;
-    }
-    return hash;
-}
-
 // Concrete non-template hash functor for StringView keys in C++11 unordered containers.
 struct StringViewHash
 {
     size_t operator()(StringView value) const noexcept
     {
-        return hash_string_view(value);
+        size_t hash = sizeof(size_t) == 8 ? static_cast<size_t>(14695981039346656037ULL)
+                                          : static_cast<size_t>(2166136261U);
+        const size_t prime = sizeof(size_t) == 8 ? static_cast<size_t>(1099511628211ULL)
+                                                 : static_cast<size_t>(16777619U);
+        for (size_t i = 0; i < value.size(); ++i)
+        {
+            hash ^= static_cast<unsigned char>(value[i]);
+            hash *= prime;
+        }
+        return hash;
     }
 };
 
@@ -857,6 +741,122 @@ private:
 
     std::string value;
 };
+
+template<typename T>
+inline bool operator==(const Optional<T>& lhs, const Optional<T>& rhs)
+{
+    if (lhs.has_value() != rhs.has_value())
+        return false;
+    return !lhs.has_value() || *lhs == *rhs;
+}
+
+template<typename T>
+inline bool operator!=(const Optional<T>& lhs, const Optional<T>& rhs)
+{
+    return !(lhs == rhs);
+}
+
+template<typename T>
+inline bool operator==(const Optional<T>& lhs, NullOpt) noexcept
+{
+    return !lhs.has_value();
+}
+
+template<typename T>
+inline bool operator!=(const Optional<T>& lhs, NullOpt) noexcept
+{
+    return lhs.has_value();
+}
+
+template<typename T>
+inline bool operator==(NullOpt, const Optional<T>& rhs) noexcept
+{
+    return !rhs.has_value();
+}
+
+template<typename T>
+inline bool operator!=(NullOpt, const Optional<T>& rhs) noexcept
+{
+    return rhs.has_value();
+}
+
+template<typename T, typename U>
+inline bool operator==(const Optional<T>& lhs, const U& rhs)
+{
+    return lhs.has_value() && *lhs == rhs;
+}
+
+template<typename T, typename U>
+inline bool operator!=(const Optional<T>& lhs, const U& rhs)
+{
+    return !(lhs == rhs);
+}
+
+template<typename U, typename T>
+inline bool operator==(const U& lhs, const Optional<T>& rhs)
+{
+    return rhs.has_value() && lhs == *rhs;
+}
+
+template<typename U, typename T>
+inline bool operator!=(const U& lhs, const Optional<T>& rhs)
+{
+    return !(lhs == rhs);
+}
+
+inline bool operator==(StringView lhs, StringView rhs) noexcept
+{
+    return lhs.size() == rhs.size() && (lhs.empty() || memcmp(lhs.data(), rhs.data(), lhs.size()) == 0);
+}
+
+inline bool operator!=(StringView lhs, StringView rhs) noexcept
+{
+    return !(lhs == rhs);
+}
+
+inline bool operator<(StringView lhs, StringView rhs) noexcept
+{
+    return lhs.compare(rhs) < 0;
+}
+
+inline bool operator<=(StringView lhs, StringView rhs) noexcept
+{
+    return lhs.compare(rhs) <= 0;
+}
+
+inline bool operator>(StringView lhs, StringView rhs) noexcept
+{
+    return lhs.compare(rhs) > 0;
+}
+
+inline bool operator>=(StringView lhs, StringView rhs) noexcept
+{
+    return lhs.compare(rhs) >= 0;
+}
+
+inline std::ostream& operator<<(std::ostream& os, StringView sv)
+{
+    if (!sv.empty())
+        os.write(sv.data(), static_cast<std::streamsize>(sv.size()));
+    return os;
+}
+
+inline std::string& append_string_view(std::string& dst, StringView sv)
+{
+    if (!sv.empty())
+        dst.append(sv.data(), sv.size());
+    return dst;
+}
+
+inline std::string& operator+=(std::string& dst, StringView sv)
+{
+    return append_string_view(dst, sv);
+}
+
+inline size_t hash_string_view(StringView value) noexcept
+{
+    return StringViewHash()(value);
+}
 
 inline bool operator==(const FilePath& lhs, const FilePath& rhs) noexcept
 {

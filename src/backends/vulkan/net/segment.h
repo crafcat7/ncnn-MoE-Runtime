@@ -25,8 +25,6 @@ class GpuSegmentWorkspace_vulkan
 public:
     GpuSegmentWorkspace_vulkan();
     ~GpuSegmentWorkspace_vulkan();
-    GpuSegmentWorkspace_vulkan(const GpuSegmentWorkspace_vulkan&) = delete;
-    GpuSegmentWorkspace_vulkan& operator=(const GpuSegmentWorkspace_vulkan&) = delete;
     void reset();
     void reserve_host_output(uint64_t slot_capacity) noexcept;
     NCNN_MOE_NODISCARD bool active() const noexcept;
@@ -34,6 +32,8 @@ public:
     NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_input() const noexcept;
 
 private:
+    GpuSegmentWorkspace_vulkan(const GpuSegmentWorkspace_vulkan&);
+    GpuSegmentWorkspace_vulkan& operator=(const GpuSegmentWorkspace_vulkan&);
     friend class GpuSegment_vulkan;
     friend class GpuSegmentContinuation_vulkan;
     class Implementation;

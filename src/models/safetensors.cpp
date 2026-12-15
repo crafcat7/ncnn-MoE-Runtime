@@ -620,7 +620,7 @@ static Result<std::array<int64_t, 3>> read_quantized_shape(const SafetensorsArch
     return values;
 }
 
-static constexpr DType gguf_quantized_dtypes[] = {
+static const DType gguf_quantized_dtypes[] = {
     DType::Q2K,
     DType::Q3K,
     DType::Q4K,
@@ -972,7 +972,7 @@ Result<TensorData> SafetensorsArchive::load_int4_tensor(const std::string& name)
     if (!zeros)
         return zeros.error();
     const bool awq = quant_method == "awq";
-    constexpr std::array<uint32_t, 8> awq_reverse_order = {0, 4, 1, 5, 2, 6, 3, 7};
+    static const std::array<uint32_t, 8> awq_reverse_order = {0, 4, 1, 5, 2, 6, 3, 7};
     const size_t metadata_count = static_cast<size_t>(info.rows) * info.groups;
     tensor.quantization_scales.resize(metadata_count);
     tensor.quantization_zero_points.resize(metadata_count);

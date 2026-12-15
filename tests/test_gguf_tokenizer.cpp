@@ -16,6 +16,15 @@
 namespace ncnn {
 namespace moe {
 
+struct ChatGolden
+{
+    const char* name;
+    const char* messages;
+    bool thinking;
+    const char* unsloth;
+    const char* canonical;
+};
+
 static void check(bool condition, const std::string& message)
 {
     if (!condition)
@@ -894,14 +903,6 @@ static void check_unsloth_profile(const FilePath& root)
     write_fixture(path, value);
     Tokenizer tokenizer;
     check(tokenizer.load(path.string()), "known Unsloth GGUF profile was rejected");
-    struct ChatGolden
-    {
-        const char* name;
-        const char* messages;
-        bool thinking;
-        const char* unsloth;
-        const char* canonical;
-    };
     const ChatGolden cases[] = {
         {"single-user", R"CHAT([{"role":"user","content":" U "}])CHAT", false, R"CHAT(<|im_start|>user
 U<|im_end|>

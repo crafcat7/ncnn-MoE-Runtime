@@ -36,7 +36,7 @@ static void fft_radix2(float* re, float* im, uint32_t n) noexcept
             std::swap(im[i], im[j]);
         }
     }
-    constexpr float two_pi = 6.28318530717958647692f;
+    const float two_pi = 6.28318530717958647692f;
     for (uint32_t len = 2; len <= n; len <<= 1)
     {
         const uint32_t half = len >> 1;
@@ -128,7 +128,7 @@ Result<std::vector<float>> wav_to_mel(Span<const uint8_t> wav, uint32_t mel_bins
         mono[i] = sum * inv_norm;
     }
 
-    constexpr uint32_t target_rate = 16000;
+    const uint32_t target_rate = 16000;
     std::vector<float> samples;
     if (sample_rate != target_rate)
     {
@@ -149,17 +149,17 @@ Result<std::vector<float>> wav_to_mel(Span<const uint8_t> wav, uint32_t mel_bins
         samples.swap(mono);
     }
 
-    constexpr uint32_t win_len = 400;
-    constexpr uint32_t hop_len = 160;
-    constexpr uint32_t n_fft = 512;
-    constexpr uint32_t spec_bins = n_fft / 2 + 1;
+    const uint32_t win_len = 400;
+    const uint32_t hop_len = 160;
+    const uint32_t n_fft = 512;
+    const uint32_t spec_bins = n_fft / 2 + 1;
     if (samples.size() < win_len)
         samples.resize(win_len, 0.0f);
 
     frames = static_cast<uint32_t>(1 + (samples.size() - win_len) / hop_len);
 
     std::vector<float> hann(win_len);
-    constexpr float two_pi = 6.28318530717958647692f;
+    const float two_pi = 6.28318530717958647692f;
     for (uint32_t i = 0; i < win_len; ++i)
         hann[i] = 0.5f - 0.5f * std::cos(two_pi * static_cast<float>(i) / static_cast<float>(win_len));
 

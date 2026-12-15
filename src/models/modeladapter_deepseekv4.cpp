@@ -37,8 +37,8 @@ static Result<void> inspect_deepseek_experts(const SafetensorsArchive& archive,
         return Error{ErrorCode::InvalidModel, "duplicate DeepSeek Expert projection encodings: " + experts};
     moe.layout = fp4 || fused ? ExpertLayout::InterleavedGateUpDown : ExpertLayout::GateUpDown;
     moe.expert_weight_dtype = fp4 ? DType::MxFp4 : DType::BFloat16;
-    constexpr const char* fused_projections[] = {"gate_up_proj", "w2"};
-    constexpr const char* separate_projections[] = {"w1", "w3", "w2"};
+    static const char* const fused_projections[] = {"gate_up_proj", "w2"};
+    static const char* const separate_projections[] = {"w1", "w3", "w2"};
     const char* const* projections = fused ? fused_projections : separate_projections;
     const size_t projection_count = fused ? 2 : 3;
     for (uint32_t expert_id = 0; expert_id < moe.expert_count; ++expert_id)
@@ -66,10 +66,10 @@ static Result<void> add_experts(WeightMapping& mapping, const SafetensorsArchive
                                 const std::string& source, const std::string& target,
                                 uint32_t expert_count, uint32_t hidden_size, uint32_t intermediate_size, uint32_t flags)
 {
-    constexpr std::pair<const char*, const char*> fused_projections[] = {
+    static const std::pair<const char*, const char*> fused_projections[] = {
         {"gate_up", "gate_up_proj"},
         {"down", "w2"}};
-    constexpr std::pair<const char*, const char*> separate_projections[] = {
+    static const std::pair<const char*, const char*> separate_projections[] = {
         {"gate", "w1"},
         {"up", "w3"},
         {"down", "w2"}};

@@ -10,15 +10,11 @@
 #include <mat.h>
 
 #include <array>
-#include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -77,6 +73,7 @@ public:
     uint64_t capacity() const noexcept override;
 
 private:
+    static uint64_t reclaim_vram_callback(uint64_t target, void* userdata);
     uint64_t reclaim_vram(uint64_t target);
     struct DeviceEntry
     {
@@ -124,7 +121,7 @@ private:
 
     struct DownloadSlot
     {
-        std::mutex mutex;
+        Mutex mutex;
         ncnn::VkAllocator* staging_allocator = nullptr;
         ncnn::VkMat staging;
     };
@@ -148,9 +145,9 @@ private:
     // Bounds both resident data and queued host-weight references.
     uint64_t cache_size = 0;
     ncnn::VkAllocator* upload_staging_allocator = nullptr;
-    mutable std::mutex mutex;
-    std::condition_variable work_available;
-    std::condition_variable idle;
+    mutable Mutex mutex;
+    ConditionVariable work_available;
+    ConditionVariable idle;
     std::deque<PendingAdmission> pending;
     std::unordered_set<std::string> pending_keys;
     std::unordered_map<std::string, std::shared_ptr<DeviceEntry>> entries;
@@ -171,7 +168,7 @@ private:
     uint64_t mapped_restores = 0;
     bool stopping = false;
     std::array<DownloadSlot, 2> download_slots;
-    std::atomic<size_t> next_download_slot{0};
+    AtomicUint64 next_download_slot;
     uint64_t reclaim_id = 0;
     std::thread worker;
 };
@@ -217,6 +214,7 @@ public:
     NCNN_MOE_NODISCARD uint64_t physical_limit_rejections() const;
 
 private:
+    static uint64_t reclaim_vram_callback(uint64_t target, void* userdata);
     uint64_t reclaim_vram(uint64_t target);
     enum class ArcList
     {
@@ -264,8 +262,8 @@ private:
         std::vector<ActivationBuffer*> outputs;
         std::vector<ExpertStatus> planned;
         std::vector<ExpertStatus> final;
-        std::mutex mutex;
-        std::condition_variable completed;
+        Mutex mutex;
+        ConditionVariable completed;
         bool done = false;
 
         // The pool keeps Host capacity, never cache pins or device activations.
@@ -305,8 +303,8 @@ private:
         std::vector<std::shared_ptr<const TensorData>> biases;
         std::vector<ExpertDemandRequest> requests;
         std::vector<std::shared_ptr<const void>> pins;
-        std::mutex mutex;
-        std::condition_variable completed;
+        Mutex mutex;
+        ConditionVariable completed;
         size_t prefix = 0;
         bool done = false;
         bool aborted = false;
@@ -345,8 +343,8 @@ private:
     std::shared_ptr<Entry> create_entry(const PendingAdmission& admission, VkWeightBatch* upload_batch);
     bool install_entry_locked(std::shared_ptr<Entry>& entry);
 
-    using GhostList = std::list<ExpertKeySize>;
-    using GhostIndex = std::unordered_map<std::string, GhostList::iterator>;
+    typedef std::list<ExpertKeySize> GhostList;
+    typedef std::unordered_map<std::string, GhostList::iterator> GhostIndex;
 
     static bool route_aggregation_enabled(Span<const ExpertRequest> requests,
                                           Span<const Selection> selected,
@@ -354,6 +352,12 @@ private:
                                           ActivationBuffer*& output,
                                           uint32_t& token_count,
                                           uint64_t optimization_flags);
+
+    static bool aggregate_host_routes(Span<const ExpertRequest> requests,
+                                      Span<const Selection> selected,
+                                      uint32_t output_columns,
+                                      ActivationBuffer* aggregated_output,
+                                      uint32_t aggregated_token_count);
 
     static bool build_ra_meta(Span<const ExpertRequest> requests,
                               Span<const Selection> selected,
@@ -428,14 +432,14 @@ private:
     std::shared_ptr<MoeCombine_vulkan> resident_combiner;
     std::shared_ptr<VulkanExpertVictimCache> device_weight_source;
     // Always acquired before mutex and never held by command execution.
-    std::mutex admission_mutex;
-    mutable std::mutex mutex;
-    std::condition_variable work_available;
-    std::condition_variable execution_available;
-    std::condition_variable demand_available;
+    Mutex admission_mutex;
+    mutable Mutex mutex;
+    ConditionVariable work_available;
+    ConditionVariable execution_available;
+    ConditionVariable demand_available;
     // Wakes a demand producer blocked on the bounded in-flight window queue.
-    std::condition_variable demand_slot;
-    std::condition_variable admission_idle;
+    ConditionVariable demand_slot;
+    ConditionVariable admission_idle;
     bool stopping = false;
     uint32_t foreground_depth = 0;
     uint32_t admission_drain_waiters = 0;

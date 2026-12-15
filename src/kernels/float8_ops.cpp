@@ -131,7 +131,7 @@ void float8_linear_quantized_into(const TensorData& matrix,
     const uint32_t output_columns = matrix.shape[0];
     const uint32_t input_columns = matrix.shape[1];
     assert(quantized_input.columns() == input_columns);
-    constexpr uint32_t block_size = 128;
+    const uint32_t block_size = 128;
     const uint32_t input_blocks = (input_columns + block_size - 1) / block_size;
     const uint32_t output_blocks = (output_columns + matrix.float8_scale_row_size - 1) / matrix.float8_scale_row_size;
     assert(matrix.float8_values().size() == matrix.element_count());
@@ -185,7 +185,7 @@ bool forward_gate_up_float8(const TensorData& gate,
         return false;
     }
 
-    constexpr uint32_t block_size = 128;
+    const uint32_t block_size = 128;
     const uint32_t output_columns = gate.shape[0];
     const uint32_t input_columns = gate.shape[1];
     const uint32_t input_blocks = (input_columns + block_size - 1) / block_size;

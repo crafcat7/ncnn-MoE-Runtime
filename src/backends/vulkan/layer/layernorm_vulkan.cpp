@@ -8,8 +8,6 @@
 #include <layernorm.h>
 #include <paramdict.h>
 
-#include <mutex>
-
 namespace ncnn {
 namespace moe {
 
@@ -27,7 +25,9 @@ LayerNorm_vulkan::LayerNorm_vulkan()
 {
 }
 
-LayerNorm_vulkan::~LayerNorm_vulkan() = default;
+LayerNorm_vulkan::~LayerNorm_vulkan()
+{
+}
 
 std::shared_ptr<LayerNorm_vulkan> LayerNorm_vulkan::create(const TensorData& weight,
                                                            const TensorData& bias,
@@ -73,7 +73,7 @@ std::shared_ptr<LayerNorm_vulkan> LayerNorm_vulkan::create(const TensorData& wei
     norm->gamma_data = gamma;
     norm->beta_data = beta;
 
-    std::mutex& cmd_mutex = impl.context->command_mutex();
+    Mutex& cmd_mutex = impl.context->command_mutex();
     cmd_mutex.lock();
     int create_status = -1;
     try

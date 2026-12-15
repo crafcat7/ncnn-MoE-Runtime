@@ -4,6 +4,7 @@
 #include "kernels/activationbuffer.h"
 
 #include "graph/router.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 #include "ncnn/moe/option.h"
@@ -11,7 +12,6 @@
 
 #include <cstdint>
 #include <cstddef>
-#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -31,12 +31,12 @@ enum class ExpertStatus : uint8_t
     Failed
 };
 
-static constexpr size_t vulkan_expert_gpu_min_rows = 2;
+static const size_t vulkan_expert_gpu_min_rows = 2;
 
 // Admission is asynchronous; independent work can proceed while weights upload.
-static constexpr size_t vulkan_expert_gpu_admission_min_rows = 2;
+static const size_t vulkan_expert_gpu_admission_min_rows = 2;
 
-static constexpr size_t vulkan_expert_gpu_victim_min_rows = 32;
+static const size_t vulkan_expert_gpu_victim_min_rows = 32;
 
 // Physical residency and execution counters for the shared FFN cache.
 // Dense FFNs contribute here without creating Expert routes or assignments.
@@ -148,7 +148,9 @@ struct ExpertDemandRequest
 class ExpertDemandSubmission
 {
 public:
-    virtual ~ExpertDemandSubmission() = default;
+    virtual ~ExpertDemandSubmission()
+    {
+    }
 
     // The pin span must match the submitted request count. Return a prepared
     // contiguous prefix; every successful pin is nonempty and the tail empty.
@@ -164,7 +166,9 @@ public:
 class ExpertSubmission
 {
 public:
-    virtual ~ExpertSubmission() = default;
+    virtual ~ExpertSubmission()
+    {
+    }
 
     // The reservation span has exactly one entry per request and remains
     // stable until wait() returns. It is only a scheduling decision: backend
@@ -194,7 +198,9 @@ public:
 class ExpertBackend
 {
 public:
-    virtual ~ExpertBackend() = default;
+    virtual ~ExpertBackend()
+    {
+    }
 
     NCNN_MOE_NODISCARD virtual bool supports_resident_region() const noexcept
     {

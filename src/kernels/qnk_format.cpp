@@ -140,8 +140,8 @@ static void dequantize_q2(const uint8_t* block, QnKOutput& output) noexcept
 
 static void dequantize_q3(const uint8_t* block, QnKOutput& output) noexcept
 {
-    constexpr uint32_t kmask1 = 0x03030303u;
-    constexpr uint32_t kmask2 = 0x0f0f0f0fu;
+    const uint32_t kmask1 = 0x03030303u;
+    const uint32_t kmask2 = 0x0f0f0f0fu;
     uint32_t auxiliary[4] = {};
     std::memcpy(auxiliary, block + 96, 12);
     const uint32_t temporary = auxiliary[2];
@@ -383,8 +383,8 @@ static float ue4m3_to_float(uint8_t value) noexcept
 
 static void dequantize_nvfp4(const uint8_t* block, QnKOutput& output) noexcept
 {
-    static constexpr float doubled_e2m1[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-                                               -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+    static const float doubled_e2m1[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+                                           -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     for (uint32_t subblock = 0; subblock < 4; ++subblock)
     {
         const float scale = ue4m3_to_float(block[subblock]);
@@ -787,7 +787,7 @@ static void dequantize_iq1_m(const uint8_t* block, float* output) noexcept
 // per qh byte come after the 240 qs values.
 static void dequantize_tq1_0(const uint8_t* block, float* output) noexcept
 {
-    static constexpr uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    static const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
     const float d = load_f16(block + 52);
     float* destination = output;
     for (uint32_t n = 0; n < 5; ++n)

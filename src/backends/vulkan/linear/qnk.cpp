@@ -10,6 +10,7 @@
 #include "kernels/qnk.h"
 #include "kernels/vulkan/qnk_decode_bf16.comp.hex.h"
 #include "kernels/vulkan/qnk_decode_q8.comp.hex.h"
+#include "kernels/vulkan/qnk_matrix_decode_f16.comp.hex.h"
 #include "kernels/vulkan/qnk_projection.comp.hex.h"
 #include "kernels/vulkan/qnk_swiglu.comp.hex.h"
 #include "ncnn/moe/compat.h"
@@ -28,7 +29,6 @@
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -123,6 +123,43 @@ static bool create_decode_pipeline(const std::shared_ptr<VulkanContext>& context
     ncnn::Option compile_option = option;
     compile_option.use_subgroup_ops = true;
     return create_pipeline(context, shader, shader_size, compile_option, 0, 0, 128, destination);
+}
+
+// Shader slot for the dense weight decoder, or zero when the layout must stay on
+// the scalar projection path.
+static uint32_t matrix_decode_shader_type(DType dtype) noexcept
+{
+    switch (dtype)
+    {
+    case DType::Q4K:
+        return 2u;
+    case DType::Q5K:
+        return 3u;
+    case DType::Q6K:
+        return 4u;
+    case DType::Q8_0:
+        return 9u;
+    default:
+        return 0u;
+    }
+}
+
+static bool create_matrix_decode_pipeline(const std::shared_ptr<VulkanContext>& context,
+                                          const ncnn::Option& option,
+                                          uint32_t shader_type,
+                                          std::shared_ptr<ncnn::Pipeline>& destination)
+{
+    ncnn::Option compile_option = option;
+    compile_option.use_subgroup_ops = true;
+    // weight_type is a push constant, so the pipeline has no specialization.
+    return create_pipeline(context,
+                           qnk_matrix_decode_f16_shader,
+                           static_cast<int>(sizeof(qnk_matrix_decode_f16_shader) - 1),
+                           compile_option,
+                           0,
+                           static_cast<uint64_t>(shader_type),
+                           32,
+                           destination);
 }
 
 bool create_qnk_swiglu_pipe(const std::shared_ptr<VulkanContext>& context,
@@ -330,7 +367,9 @@ QnkLinear_vulkan::QnkLinear_vulkan()
 {
 }
 
-QnkLinear_vulkan::~QnkLinear_vulkan() = default;
+QnkLinear_vulkan::~QnkLinear_vulkan()
+{
+}
 
 uint64_t QnkLinear_vulkan::storage_bytes(const TensorData& matrix, uint64_t alignment) noexcept
 {
@@ -565,7 +604,10 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(Span<const Tens
                                  nullptr,
                                  vulkan_runtime,
                                  optimization_flags,
-                                 1);
+                                 1,
+                                 nullptr,
+                                 nullptr,
+                                 true);
 }
 
 std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create(const TensorData& matrix,
@@ -587,7 +629,10 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create(const TensorData& mat
                                             nullptr,
                                             vulkan_runtime,
                                             optimization_flags,
-                                            input_group_count);
+                                            input_group_count,
+                                            nullptr,
+                                            nullptr,
+                                            true);
         if (result)
             result->d->dtype = matrix.dtype;
         return result;
@@ -600,7 +645,10 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create(const TensorData& mat
                                  nullptr,
                                  vulkan_runtime,
                                  optimization_flags,
-                                 input_group_count);
+                                 input_group_count,
+                                 nullptr,
+                                 nullptr,
+                                 true);
 }
 
 std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const TensorData& matrix,
@@ -612,7 +660,8 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                                                           uint64_t optimization_flags,
                                                                           uint32_t input_group_count,
                                                                           const TensorData* extra,
-                                                                          VkWeightBatch* upload_batch)
+                                                                          VkWeightBatch* upload_batch,
+                                                                          bool allow_decode_prefill)
 {
     if (matrix.shape.size() != 2 || matrix.shape[0] == 0 || matrix.shape[1] == 0)
         return {};
@@ -850,7 +899,7 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     const uint32_t smem_tile = qnk_smem_tile_for(matrix.dtype, implementation.output_level, 8u);
     bool pipelines_ready = false;
     {
-        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
         if (create_qnk_projection_pipeline(implementation.vulkan_context, implementation.option, matrix.dtype,
                                            implementation.columns_offset != 0, 1, implementation.pipeline,
@@ -863,6 +912,26 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                               implementation.output_level, smem_tile))
         {
             pipelines_ready = true;
+            // Quantized dense weights can feed the cooperative-matrix prefill GEMM
+            // after a one-shot F16 decode when the storage layout is native block
+            // rows (optionally with a grouped input-column permutation, which the
+            // decoder applies while writing). The pipelines stay separate from
+            // cm2_ok, which advertises BF16 storage to the attention/Expert paths.
+            const uint32_t matrix_decode_type = matrix_decode_shader_type(matrix.dtype);
+            if (allow_decode_prefill && matrix_decode_type != 0u
+                && has_flag(implementation.optimization_flags, OptimizationVulkanDenseDecodeF16)
+                && implementation.input_group_count == 1 && implementation.groups_offset == 0
+                && implementation.input_columns % 256u == 0u
+                && implementation.block_size != 0u)
+            {
+                if (create_f16_cm2_gemm(implementation.vulkan_context, implementation.option,
+                                        implementation.gemm_f16))
+                {
+                    (void)create_matrix_decode_pipeline(implementation.vulkan_context, implementation.option,
+                                                        matrix_decode_type,
+                                                        implementation.decode_matrix_f16_pipeline);
+                }
+            }
             if (matrix.dtype == DType::Q8_0 && implementation.columns_offset == 0
                 && implementation.input_group_count == 1 && implementation.input_columns % 128u == 0u)
             {
@@ -942,7 +1011,7 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     }
     else
     {
-        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
         ncnn::Option upload_option = implementation.option;
         upload_option.blob_vkallocator = weight_allocator;
@@ -1023,7 +1092,84 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input,
 
     const Implementation& implementation = *d;
     const uint32_t rows = input.dims == 1 ? 1u : static_cast<uint32_t>(input.h);
-    if (rows >= 8u && implementation.cm2_ok)
+    // Quantized dense prefill: decode the native rows into the persistent F16
+    // scratch matrix and consume it with the cooperative-matrix GEMM. The decode
+    // and GEMM are ordered inside one command buffer, and the next recording
+    // reuses the scratch only after the previous submission completed. Output
+    // rows are chunked to the scratch capacity and the GEMM writes at
+    // output_column_offset, so fused projections (GDN q/k/v/gate slices, the
+    // hyper-connection slices) and the largest projections (qkv_gate 12288x2048,
+    // attn_q 8192x2048) also get tensor cores.
+    const bool decode_prefill_eligible = !bf16_out && rows >= 64u
+                                         && implementation.decode_matrix_f16_pipeline
+                                         && output.elemsize == sizeof(float) && output.elempack == 1
+                                         && implementation.output_columns <= 65535u
+                                         && implementation.input_columns % 256u == 0u;
+    if (decode_prefill_eligible)
+    {
+        const uint64_t scratch_words = implementation.vulkan_context->bf16_weight_scratch_capacity()
+                                       / sizeof(uint32_t);
+        const uint64_t chunk_capacity = scratch_words * 2u / implementation.input_columns;
+        uint64_t rows_per_chunk_limit = implementation.output_columns;
+        if (rows_per_chunk_limit > chunk_capacity)
+            rows_per_chunk_limit = chunk_capacity;
+        const uint32_t rows_per_chunk = static_cast<uint32_t>(rows_per_chunk_limit);
+        bool decoded_ok = rows_per_chunk != 0;
+        for (uint32_t chunk_start = 0; decoded_ok && chunk_start < implementation.output_columns;
+             chunk_start += rows_per_chunk)
+        {
+            const uint32_t chunk_rows = std::min(rows_per_chunk, implementation.output_columns - chunk_start);
+            const uint64_t chunk_bytes = static_cast<uint64_t>(chunk_rows) * implementation.input_columns
+                                         * sizeof(uint16_t);
+            ncnn::VkMat decoded = implementation.vulkan_context->bf16_weight_scratch(chunk_bytes);
+            if (decoded.empty())
+            {
+                decoded_ok = false;
+                break;
+            }
+            std::vector<ncnn::VkMat> decode_bindings(2);
+            decode_bindings[0] = implementation.quantized;
+            decode_bindings[1] = decoded;
+            std::vector<ncnn::vk_constant_type> decode_constants(7);
+            decode_constants[0].u32 = implementation.input_columns;
+            decode_constants[1].u32 = implementation.output_columns;
+            decode_constants[2].u32 = implementation.block_count;
+            decode_constants[3].u32 = implementation.block_size;
+            decode_constants[4].u32 = matrix_decode_shader_type(implementation.dtype);
+            decode_constants[5].u32 = chunk_start;
+            decode_constants[6].u32 = implementation.columns_offset;
+            ncnn::VkMat decode_dispatcher;
+            decode_dispatcher.w = static_cast<int>((implementation.input_columns / 256u) * 32u);
+            decode_dispatcher.h = static_cast<int>(chunk_rows);
+            decode_dispatcher.c = 1;
+            command.record_pipeline_readonly(implementation.decode_matrix_f16_pipeline.get(), decode_bindings,
+                                             {0, 0}, decode_constants, decode_dispatcher);
+
+            // Each chunk reads its slice of the f32 bias segment.
+            ncnn::VkMat chunk_bias = implementation.bias;
+            chunk_bias.offset += static_cast<size_t>(chunk_start) * sizeof(float);
+            const TileShape shape{rows,
+                                  implementation.input_columns,
+                                  chunk_rows,
+                                  static_cast<uint32_t>(output.w),
+                                  output_column_offset + chunk_start,
+                                  1};
+            if (!record_f16_cm2_gemm(implementation.gemm_f16, input, decoded, chunk_bias, true,
+                                     output, shape, implementation.vulkan_context.get(), command,
+                                     bindings, constants, res, res_fused))
+            {
+                decoded_ok = false;
+                break;
+            }
+        }
+        if (decoded_ok)
+            return;
+        // A failed chunk leaves the output partially written; the scalar path
+        // below overwrites it completely.
+        if (res_fused)
+            *res_fused = false;
+    }
+    if (rows >= 8u && implementation.cm2_ok && !implementation.decode_matrix_f16_pipeline)
     {
         const TileShape shape{rows,
                               implementation.input_columns,
@@ -1196,7 +1342,7 @@ bool QnkLinear_vulkan::forward(const ActivationBuffer& input, ActivationBuffer& 
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), implementation.output_columns, false);
 
-    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -1278,7 +1424,9 @@ QnkExpert_vulkan::QnkExpert_vulkan()
 {
 }
 
-QnkExpert_vulkan::~QnkExpert_vulkan() = default;
+QnkExpert_vulkan::~QnkExpert_vulkan()
+{
+}
 
 uint32_t QnkExpert_vulkan::output_columns() const noexcept
 {
@@ -1301,11 +1449,12 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create(const TensorData& gat
                                                            uint32_t vulkan_device_index,
                                                            ExpertActivation activation,
                                                            const VulkanRuntimePtr& vulkan_runtime,
-                                                           uint64_t optimization_flags)
+                                                           uint64_t optimization_flags,
+                                                           bool allow_decode_prefill)
 {
     return create_impl(gate_up, gate_up_bias, nullptr, nullptr, down, down_bias,
                        activation_limit, vulkan_device_index, nullptr, nullptr, activation,
-                       vulkan_runtime, optimization_flags);
+                       vulkan_runtime, optimization_flags, false, nullptr, allow_decode_prefill);
 }
 
 std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_separate(const TensorData& gate,
@@ -1318,11 +1467,12 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_separate(const Tensor
                                                                     uint32_t vulkan_device_index,
                                                                     ExpertActivation activation,
                                                                     const VulkanRuntimePtr& vulkan_runtime,
-                                                                    uint64_t optimization_flags)
+                                                                    uint64_t optimization_flags,
+                                                                    bool allow_decode_prefill)
 {
     return create_impl(gate, gate_bias, &up, up_bias, down, down_bias,
                        activation_limit, vulkan_device_index, nullptr, nullptr, activation,
-                       vulkan_runtime, optimization_flags);
+                       vulkan_runtime, optimization_flags, false, nullptr, allow_decode_prefill);
 }
 
 std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData& gate_up,
@@ -1339,7 +1489,8 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                                                 const VulkanRuntimePtr& vulkan_runtime,
                                                                 uint64_t optimization_flags,
                                                                 bool interleaved_gate_up_rows,
-                                                                VkWeightBatch* upload_batch)
+                                                                VkWeightBatch* upload_batch,
+                                                                bool allow_decode_prefill)
 {
     const auto supported_dtype = [](DType dtype) {
         return dtype == DType::Int4 || is_qnk_dtype(dtype) || dtype == DType::MxFp4
@@ -1395,7 +1546,8 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                                                          optimization_flags,
                                                                          1,
                                                                          up,
-                                                                         upload_batch);
+                                                                         upload_batch,
+                                                                         allow_decode_prefill);
         if (upload_batch && !implementation.gate_up)
             return {};
         fuse_gate_up = static_cast<bool>(implementation.gate_up);
@@ -1411,7 +1563,8 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                                                          optimization_flags,
                                                                          1,
                                                                          nullptr,
-                                                                         upload_batch);
+                                                                         upload_batch,
+                                                                         allow_decode_prefill);
     }
     implementation.down = QnkLinear_vulkan::create_with_allocator(down,
                                                                   down_bias,
@@ -1422,7 +1575,8 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                                                   optimization_flags,
                                                                   1,
                                                                   nullptr,
-                                                                  upload_batch);
+                                                                  upload_batch,
+                                                                  allow_decode_prefill);
     if (up && !fuse_gate_up)
     {
         implementation.up = QnkLinear_vulkan::create_with_allocator(*up,
@@ -1434,7 +1588,8 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                                                     optimization_flags,
                                                                     1,
                                                                     nullptr,
-                                                                    upload_batch);
+                                                                    upload_batch,
+                                                                    allow_decode_prefill);
         if (!implementation.up)
             return {};
     }
@@ -1470,7 +1625,7 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                      : (implementation.interleave_gate_up_rows ? 0u : 1u);
     bool swiglu_ready = false;
     {
-        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
         if (create_qnk_swiglu_pipe(implementation.vulkan_context,
                                    implementation.option,
@@ -1508,7 +1663,7 @@ bool QnkExpert_vulkan::prepare_router_gate(const TensorData& weight)
     if (!prepared)
         return false;
     {
-        std::mutex& command_mutex = d->vulkan_context->command_mutex();
+        Mutex& command_mutex = d->vulkan_context->command_mutex();
         command_mutex.lock();
         const bool created = create_qnk_swiglu_pipe(d->vulkan_context, d->option, d->router_gate_pipe,
                                                     false, false, 2u, false, 2u);
@@ -1817,7 +1972,7 @@ bool QnkExpert_vulkan::forward_batch(Span<const QnkExpert_vulkan*> experts,
         row_offset += input->rows();
     }
 
-    std::mutex& command_mutex = first_expert.vulkan_context->command_mutex();
+    Mutex& command_mutex = first_expert.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -1945,7 +2100,7 @@ bool QnkExpert_vulkan::forward(const ActivationBuffer& input, ActivationBuffer& 
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), down.output_columns, false);
 
-    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -2021,7 +2176,7 @@ bool QnkExpert_vulkan::forward_device(const DeviceTensor_vulkan& input, DeviceTe
 
     auto lease = implementation.vulkan_context->acquire_transfer_slot();
     auto& slot = lease.slot();
-    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         if (slot.command_used && slot.command->reset() != 0)

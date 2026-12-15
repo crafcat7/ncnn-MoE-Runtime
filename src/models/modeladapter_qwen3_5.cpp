@@ -12,7 +12,7 @@
 namespace ncnn {
 namespace moe {
 
-static constexpr const char* mxfp4_artifact_name = "ncnn-moe-qwen3.6-mxfp4.safetensors";
+static const char* const mxfp4_artifact_name = "ncnn-moe-qwen3.6-mxfp4.safetensors";
 
 static std::string mxfp4_expert_prefix(uint32_t layer_id)
 {

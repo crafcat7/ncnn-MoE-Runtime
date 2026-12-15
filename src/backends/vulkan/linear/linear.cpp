@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -213,7 +212,7 @@ public:
     {
         if (layer)
         {
-            std::mutex& command_mutex = vulkan_context->command_mutex();
+            Mutex& command_mutex = vulkan_context->command_mutex();
             command_mutex.lock();
             if (pipeline_created)
                 layer->destroy_pipeline(option);
@@ -242,7 +241,9 @@ Linear::Linear()
 {
 }
 
-Linear::~Linear() = default;
+Linear::~Linear()
+{
+}
 
 std::shared_ptr<Linear> Linear::create(const TensorData& matrix, const TensorData* bias,
                                        uint32_t vulkan_device_index,
@@ -290,7 +291,7 @@ std::shared_ptr<Linear> Linear::create(const TensorData& matrix, const TensorDat
     impl.weight_allocator.reset(new ncnn::VkWeightAllocator(vkdev));
     impl.weight_staging_allocator.reset(new ncnn::VkWeightStagingAllocator(vkdev));
     {
-        std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+        Mutex& command_mutex = impl.vulkan_context->command_mutex();
         command_mutex.lock();
         ncnn::VkTransfer cmd(vkdev);
         ncnn::Option upload_opt = impl.option;
@@ -412,7 +413,7 @@ bool Linear::forward(const ActivationBuffer& input, ActivationBuffer& output) co
         return false;
 
     output.reset(input.rows(), impl.output_columns, false);
-    std::mutex& command_mutex = impl.vulkan_context->command_mutex();
+    Mutex& command_mutex = impl.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VulkanDevice* vkdev = impl.vulkan_context->device();
@@ -531,14 +532,17 @@ CommandGraph_vulkan::~CommandGraph_vulkan()
         (void)wait();
     if (d && !d->submitted && d->context && d->transfer_lease)
     {
-        std::mutex& command_mutex = d->context->command_mutex();
+        Mutex& command_mutex = d->context->command_mutex();
         command_mutex.lock();
         (void)d->transfer_lease->slot().command->reset();
         command_mutex.unlock();
     }
 }
 
-CommandGraph_vulkan::CommandGraph_vulkan(CommandGraph_vulkan&&) noexcept = default;
+CommandGraph_vulkan::CommandGraph_vulkan(CommandGraph_vulkan&& other) noexcept
+    : d(std::move(other.d))
+{
+}
 
 CommandGraph_vulkan& CommandGraph_vulkan::operator=(CommandGraph_vulkan&& other) noexcept
 {
@@ -564,7 +568,7 @@ std::unique_ptr<CommandGraph_vulkan> CommandGraph_vulkan::create(const Linear& s
     impl->transfer_lease = std::unique_ptr<VkTransferLease>(new VkTransferLease(impl->context->acquire_transfer_slot()));
 
     VkTransferSlot& slot = impl->transfer_lease->slot();
-    std::mutex& command_mutex = impl->context->command_mutex();
+    Mutex& command_mutex = impl->context->command_mutex();
     command_mutex.lock();
     if (slot.command_used && slot.command->reset() != 0)
     {
@@ -589,7 +593,7 @@ bool CommandGraph_vulkan::upload(const ActivationBuffer& input, DeviceTensor_vul
 
     ncnn::VkMat device_input;
     {
-        std::mutex& command_mutex = d->context->command_mutex();
+        Mutex& command_mutex = d->context->command_mutex();
         command_mutex.lock();
         const bool ok = record_prepared_staging_upload(staging, input.rows(), device_input,
                                                        *d->transfer_lease->slot().command,
@@ -622,7 +626,7 @@ bool CommandGraph_vulkan::linear(const Linear& op, const DeviceTensor_vulkan& in
     const std::shared_ptr<CommandGraphState_vulkan>& input_graph = input.graph_state();
     ncnn::VkMat device_output;
     {
-        std::mutex& command_mutex = d->context->command_mutex();
+        Mutex& command_mutex = d->context->command_mutex();
         command_mutex.lock();
         if (input_graph.get() != d->state.get())
             input.prepare_read();
@@ -663,7 +667,7 @@ bool CommandGraph_vulkan::download(const DeviceTensor_vulkan& input, ActivationB
 
     output.reset(input.rows(), input.columns(), false);
     {
-        std::mutex& command_mutex = d->context->command_mutex();
+        Mutex& command_mutex = d->context->command_mutex();
         command_mutex.lock();
         if (input_graph.get() != d->state.get())
             input.prepare_read();
@@ -688,7 +692,7 @@ bool CommandGraph_vulkan::submit()
         return false;
 
     ncnn::VkCompute& cmd = *d->transfer_lease->slot().command;
-    std::mutex& command_mutex = d->context->command_mutex();
+    Mutex& command_mutex = d->context->command_mutex();
     command_mutex.lock();
     VulkanRuntimeState& state = d->context->runtime_state();
     if (cmd.submit() != 0)
@@ -715,7 +719,7 @@ bool CommandGraph_vulkan::wait()
 
     ncnn::VkCompute& cmd = *d->transfer_lease->slot().command;
     {
-        std::mutex& command_mutex = d->context->command_mutex();
+        Mutex& command_mutex = d->context->command_mutex();
         command_mutex.lock();
         const int wait_result = wait_cmd(cmd, d->context->device());
         // Native CB is now complete (or lost); avoid a second wait on CPU copy errors.

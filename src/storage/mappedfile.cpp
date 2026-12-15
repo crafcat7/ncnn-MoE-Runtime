@@ -238,7 +238,7 @@ void MappedFileRange::prefault() const noexcept
     (void)madvise(view, view_size, MADV_WILLNEED);
 #endif
     uint8_t checksum = 0;
-    constexpr size_t page_size = 4096;
+    const size_t page_size = 4096;
     for (size_t offset = 0; offset < data_size; offset += page_size)
         checksum ^= data_ptr[offset];
     checksum ^= data_ptr[data_size - 1];

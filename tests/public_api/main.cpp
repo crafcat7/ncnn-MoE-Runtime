@@ -1,51 +1,21 @@
-#include "ncnn/moe/compat.h"
+#include "ncnn/moe/model.h"
 #include "ncnn/moe/modeladapter.h"
 #include "ncnn/moe/modeldescriptor.h"
-#include "ncnn/moe/model.h"
 #include "ncnn/moe/multimodal.h"
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/platform.h"
-#include "ncnn/moe/result.h"
 #include "ncnn/moe/runtime.h"
 #include "ncnn/moe/sampler.h"
 #include "ncnn/moe/scheduler.h"
 #include "ncnn/moe/session.h"
+#include "ncnn/moe/statistics.h"
 #include "ncnn/moe/types.h"
 
 #include <iostream>
-#include <type_traits>
-#include <utility>
+#include <vector>
 
 namespace ncnn {
 namespace moe {
-
-static_assert(std::is_same<
-                  decltype(std::declval<ModelAdapter&>().parse_model(std::declval<const ModelPackage&>())),
-                  Result<MoeModelDescriptor>>::value,
-              "ModelAdapter::parse_model signature mismatch");
-static_assert(std::is_same<
-                  decltype(std::declval<ModelAdapter&>().map_weights(std::declval<const ModelPackage&>(),
-                                                                     std::declval<const MoeModelDescriptor&>())),
-                  Result<WeightMapping>>::value,
-              "ModelAdapter::map_weights signature mismatch");
-static_assert(std::is_same<decltype(std::declval<const Model&>().encode(StringView())),
-                           Result<std::vector<int32_t>>>::value,
-              "Model::encode signature mismatch");
-static_assert(std::is_same<decltype(std::declval<const Model&>().decode(0, std::declval<std::string&>())),
-                           Result<std::string>>::value,
-              "Model::decode signature mismatch");
-static_assert(std::is_same<decltype(std::declval<const Model&>().stop_tokens()),
-                           const std::vector<int32_t>&>::value,
-              "Model::stop_tokens signature mismatch");
-static_assert(std::is_same<decltype(std::declval<const Model&>().mm_info()),
-                           const MmInfo&>::value,
-              "Model::mm_info signature mismatch");
-static_assert(std::is_same<decltype(std::declval<const Model&>().encode_bmp(std::declval<Span<const uint8_t>>())),
-                           Result<VisOut>>::value,
-              "Model::encode_bmp signature mismatch");
-static_assert(std::is_same<decltype(std::declval<Session&>().prefill(std::declval<Span<const int32_t>>())),
-                           Result<PrefillResult>>::value,
-              "Session::prefill signature mismatch");
 
 static int test_platform_atomics()
 {
@@ -103,6 +73,29 @@ static int test_platform_atomics()
     ptr.store(0);
     if (ptr.load() != 0)
         return 1;
+    return 0;
+}
+
+static int test_platform_sync()
+{
+    Mutex mutex;
+    ConditionVariable cv;
+    mutex.lock();
+    const bool signaled = cv.wait_for_ms(mutex, 5);
+    mutex.unlock();
+    if (signaled)
+    {
+        std::cerr << "un-signaled wait_for_ms must time out\n";
+        return 1;
+    }
+
+    const uint64_t t0 = monotonic_time_us();
+    const uint64_t t1 = monotonic_time_us();
+    if (t1 < t0)
+    {
+        std::cerr << "monotonic_time_us moved backwards\n";
+        return 1;
+    }
     return 0;
 }
 
@@ -195,60 +188,74 @@ static int test_non_raii_api_guards()
         std::cerr << "synchronize_model_caches with empty Model must fail with invalid argument\n";
         return 1;
     }
-    if (session.reset_state() != NCNN_MOE_ERR_INVALID_ARG)
+    if (session.reset() != NCNN_MOE_ERR_INVALID_ARG)
     {
-        std::cerr << "reset_state on empty Session must fail with invalid argument\n";
+        std::cerr << "reset on empty Session must fail with invalid argument\n";
         return 1;
     }
+
+    Prefill prefill = session.create_prefill();
+    Decode decode = session.create_decode();
+    Generator generator = session.create_generator();
+    const int32_t dummy = 0;
+    GenerationResult gen_out;
+    if (prefill.run(&dummy, 1, 1) != NCNN_MOE_ERR_INVALID_ARG || prefill.last_error()[0] == '\0')
+        return 1;
+    if (decode.step(0, 1) != NCNN_MOE_ERR_INVALID_ARG || decode.last_error()[0] == '\0')
+        return 1;
+    if (generator.run(&dummy, 1, GenerationOptions(), &gen_out) != NCNN_MOE_ERR_INVALID_ARG || generator.last_error()[0] == '\0')
+        return 1;
+
     return 0;
 }
 
-static int test_public_api()
+static int test_public_scheduler_api()
 {
     Runtime runtime;
-    ModelPtr model;
-    auto session = runtime.create_session(model);
-    if (session || session.error().code != ErrorCode::InvalidArgument)
+    BatchScheduler scheduler;
+    if (!scheduler.empty())
     {
-        std::cerr << "creating a session without a model must fail\n";
-        return 1;
-    }
-
-    auto sync = runtime.synchronize_model_caches(model);
-    if (sync || sync.error().code != ErrorCode::InvalidArgument)
-    {
-        std::cerr << "synchronizing a null model must fail\n";
+        std::cerr << "default BatchScheduler must start empty\n";
         return 1;
     }
 
     SchedulerOptions opt;
     opt.num_threads = 1;
-    auto ret = runtime.create_scheduler(opt);
-    if (!ret)
+    if (runtime.create_scheduler(&scheduler, opt) != NCNN_MOE_OK || scheduler.empty())
     {
-        std::cerr << ret.error().message << '\n';
+        std::cerr << "create_scheduler failed\n";
         return 1;
     }
 
-    BatchSchedulerPtr scheduler = std::move(ret).value();
-    auto prefill = scheduler->submit_prefill({}).get();
-    if (!prefill.empty())
+    std::vector<PrefillBatchOutput> prefill_out;
+    if (scheduler.run_prefill(0, 0, &prefill_out) != NCNN_MOE_OK || !prefill_out.empty())
     {
-        std::cerr << "an empty prefill batch must return no results\n";
+        std::cerr << "empty prefill batch must succeed with empty output\n";
         return 1;
     }
 
-    auto decode = scheduler->submit_decode({DecodeBatchRequest{nullptr, 0}}).get();
-    if (decode.size() != 1 || decode.front() || decode.front().error().code != ErrorCode::InvalidArgument)
+    DecodeBatchRequest bad_req;
+    bad_req.session = 0;
+    bad_req.input_id = 0;
+    std::vector<DecodeBatchOutput> decode_out;
+    if (scheduler.run_decode(&bad_req, 1, &decode_out) != NCNN_MOE_ERR_INVALID_ARG
+        || decode_out.size() != 1
+        || decode_out[0].status != NCNN_MOE_ERR_INVALID_ARG)
     {
-        std::cerr << "a decode request without a session must fail\n";
+        std::cerr << "decode request without a session must fail\n";
         return 1;
     }
 
-    const SchedulerStatistics stats = scheduler->statistics();
+    const SchedulerStatistics stats = scheduler.statistics();
     if (stats.num_threads != 1 || stats.prefill_batches != 1 || stats.decode_batches != 1)
     {
-        std::cerr << "scheduler statistics must reflect the submitted batches\n";
+        std::cerr << "scheduler statistics must reflect submitted batches\n";
+        return 1;
+    }
+    scheduler.clear();
+    if (!scheduler.empty())
+    {
+        std::cerr << "cleared BatchScheduler must be empty\n";
         return 1;
     }
     return 0;
@@ -264,9 +271,11 @@ int main()
         std::cerr << "platform atomics test failed\n";
         return 1;
     }
+    if (ncnn::moe::test_platform_sync() != 0)
+        return 1;
     if (ncnn::moe::test_standalone_sampler() != 0)
         return 1;
     if (ncnn::moe::test_non_raii_api_guards() != 0)
         return 1;
-    return ncnn::moe::test_public_api();
+    return ncnn::moe::test_public_scheduler_api();
 }

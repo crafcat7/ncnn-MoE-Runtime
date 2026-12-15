@@ -28,9 +28,6 @@ public:
     LatentLayerWorkspace_vulkan();
     ~LatentLayerWorkspace_vulkan();
 
-    LatentLayerWorkspace_vulkan(const LatentLayerWorkspace_vulkan&) = delete;
-    LatentLayerWorkspace_vulkan& operator=(const LatentLayerWorkspace_vulkan&) = delete;
-
     // End an active segment without discarding reusable Host publication storage.
     void reset();
     // Explicit session/budget boundary: also discard retained Host capacities.
@@ -41,6 +38,8 @@ public:
     NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_input() const noexcept;
 
 private:
+    LatentLayerWorkspace_vulkan(const LatentLayerWorkspace_vulkan&);
+    LatentLayerWorkspace_vulkan& operator=(const LatentLayerWorkspace_vulkan&);
     friend class LatentLayer_vulkan;
 
     class Implementation;

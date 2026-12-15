@@ -23,6 +23,8 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <math.h>
 #include <string>
@@ -30,6 +32,16 @@
 
 namespace ncnn {
 namespace moe {
+
+#if NCNN_MOE_WITH_VULKAN
+struct BenchCase
+{
+    uint32_t out_cols;
+    uint32_t in_cols;
+    DType dtype;
+    const char* name;
+};
+#endif
 
 struct LinearShapeCase
 {
@@ -552,6 +564,86 @@ static int compare_buffer_relative(const ActivationBuffer& actual,
     return 0;
 }
 
+#if NCNN_MOE_WITH_VULKAN
+static bool run_gemm_bench_once(const std::shared_ptr<QnkLinear_vulkan>& op,
+                                const std::shared_ptr<VulkanContext>& ctx,
+                                const ncnn::VkMat& input)
+{
+    ncnn::VkCompute cmd(ctx->device());
+    ncnn::VkMat output;
+    if (!op->record_forward(input, output, cmd))
+        return false;
+    return cmd.submit_and_wait() == 0;
+}
+
+// benchmark f16 dense gemm throughput (decode + cast + gemm) under NMR_BENCH_GEMM=1
+static int test_linear_gemm_bench()
+{
+    const VulkanRuntimePtr vk_runtime = get_gpu_count() > 0 ? create_vulkan_runtime() : VulkanRuntimePtr();
+    if (!vk_runtime)
+        return 0;
+    const BenchCase cases[] = {
+        {8192, 2048, DType::Q4K, "gdn_in_proj_qkv_8192x2048_q4k"},
+        {4096, 2048, DType::Q4K, "gdn_in_proj_z_4096x2048_q4k"},
+        {2048, 4096, DType::Q6K, "gdn_ssm_out_2048x4096_q6k"},
+        {9856, 2048, DType::Q8_0, "qsa_qkvgi_9856x2048_q8_0"},
+        {2048, 4096, DType::Q8_0, "qsa_out_2048x4096_q8_0"},
+        {256, 8192, DType::Q6K, "hc_up_256x8192_q6k"},
+        {260, 8192, DType::Q8_0, "hc_down_inject_260x8192_q8_0"},
+        {1024, 2048, DType::Q5K, "shared_gate_up_1024x2048_q5k"},
+        {2048, 512, DType::Q5K, "shared_down_2048x512_q5k"},
+        {8192, 2048, DType::Q8_0, "attn_q_8192x2048_q8_0"},
+    };
+    const size_t row_cases[2] = {64, 512};
+    const int warmup = 3;
+    const int iters = 10;
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci)
+    {
+        const BenchCase& item = cases[ci];
+        const TensorData mat = test_make_qnk_tensor(item.dtype, item.out_cols, item.in_cols);
+        const std::shared_ptr<QnkLinear_vulkan> op = QnkLinear_vulkan::create(mat, 0, automatic_vulkan_device_index,
+                                                                              vk_runtime, OptimizationDefaultFlags);
+        if (!op)
+        {
+            std::printf("[gemm] %s: create failed\n", item.name);
+            continue;
+        }
+        const std::shared_ptr<VulkanContext> ctx = op->context();
+        double times[2] = {0.0, 0.0};
+        for (size_t ri = 0; ri < 2; ++ri)
+        {
+            const size_t rows = row_cases[ri];
+            ncnn::VkWeightAllocator alloc(ctx->device());
+            ncnn::VkMat input;
+            input.create(static_cast<int>(item.in_cols), static_cast<int>(rows), sizeof(float), &alloc);
+            if (input.empty())
+            {
+                std::printf("[gemm] %s: input alloc failed\n", item.name);
+                break;
+            }
+            for (int i = 0; i < warmup; ++i)
+                run_gemm_bench_once(op, ctx, input);
+            const uint64_t start_us = monotonic_time_us();
+            for (int i = 0; i < iters; ++i)
+                run_gemm_bench_once(op, ctx, input);
+            const uint64_t stop_us = monotonic_time_us();
+            times[ri] = static_cast<double>(stop_us - start_us) / (1000.0 * static_cast<double>(iters));
+        }
+        const double t64 = times[0];
+        const double t512 = times[1];
+        // t(r) = decode + r * gemm_per_row
+        const double gemm_per_row = (t512 - t64) / static_cast<double>(row_cases[1] - row_cases[0]);
+        const double decode_ms = t64 - gemm_per_row * static_cast<double>(row_cases[0]);
+        const double gemm_ms = gemm_per_row * static_cast<double>(row_cases[1]);
+        const double tflops = 2.0 * static_cast<double>(row_cases[1]) * item.out_cols * item.in_cols / (gemm_ms * 1e9);
+        std::printf("[gemm] %-32s out=%5u in=%4u: rows512=%.3f ms (decode~%.3f + gemm~%.3f = %.2f TFLOPS)\n",
+                    item.name, item.out_cols, item.in_cols, t512, decode_ms, gemm_ms, tflops);
+        std::fflush(stdout);
+    }
+    return 0;
+}
+#endif
+
 static int test_linear_qnk_matrix()
 {
     static const DType dtypes[25] = {
@@ -714,6 +806,10 @@ static int test_dense_ffn_layouts()
 int main()
 {
     ncnn::moe::test_srand(7767517);
+#if NCNN_MOE_WITH_VULKAN
+    if (std::getenv("NMR_BENCH_GEMM") != nullptr)
+        return ncnn::moe::test_linear_gemm_bench();
+#endif
     return 0
            || ncnn::moe::test_linear_f32_bf16()
            || ncnn::moe::test_linear_int8_float8()

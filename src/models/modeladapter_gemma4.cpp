@@ -21,13 +21,13 @@ namespace moe {
 // - Gemma4TextAttention hardcodes self.scaling = 1.0 (not 1/sqrt(head_dim)).
 // - Gemma4TextScaledWordEmbedding multiplies embeddings by sqrt(hidden_size).
 // - final_logit_softcapping defaults to None, i.e. no soft cap when absent.
-static constexpr float attn_scale = 1.0f;
-static constexpr float softcap_default = 0.0f;
+static const float attn_scale = 1.0f;
+static const float softcap_default = 0.0f;
 
 // The Vulkan gated-down kernel tiles the intermediate dimension by 128.
 // TODO: this is a backend tiling detail; move the padding into the Vulkan
 // weight preparation once the backend can pad internally.
-static constexpr uint32_t ffn_tile = 128;
+static const uint32_t ffn_tile = 128;
 
 static bool opt_bool(const std::string& json, const char* key, bool fallback)
 {
@@ -121,9 +121,9 @@ static Result<RopeConfig> read_rope(const std::string& json, const char* name)
     return result;
 }
 
-static constexpr const char* artifact_name = "ncnn-moe-gemma4-26b-a4b-mxfp4.safetensors";
-static constexpr const char* artifact_prefix = "__ncnn_moe_gemma4_mxfp4__";
-static constexpr const char* artifact_version = "v1";
+static const char* const artifact_name = "ncnn-moe-gemma4-26b-a4b-mxfp4.safetensors";
+static const char* const artifact_prefix = "__ncnn_moe_gemma4_mxfp4__";
+static const char* const artifact_version = "v1";
 
 static std::string expert_prefix(uint32_t layer_id)
 {

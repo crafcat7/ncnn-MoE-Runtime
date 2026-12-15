@@ -25,7 +25,9 @@ namespace moe {
 class DenseOperator
 {
 public:
-    virtual ~DenseOperator() = default;
+    virtual ~DenseOperator()
+    {
+    }
 
     NCNN_MOE_NODISCARD virtual bool valid() const noexcept = 0;
     NCNN_MOE_NODISCARD virtual DType dtype() const noexcept = 0;

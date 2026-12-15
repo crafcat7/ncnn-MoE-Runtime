@@ -1,0 +1,274 @@
+#version 450
+
+// Decode one native quantized (GGUF) weight matrix into plain F16 row-major
+// words so the cooperative-matrix GEMM can consume it with tensor cores.
+//
+// Dense (non Expert) projections in GGUF packages are Q8_0/Q4_K/Q5_K/Q6_K, and
+// the runtime otherwise evaluates them with qnk_projection.comp's scalar block
+// decoder. The block decoders below mirror that shader exactly; the only extra
+// rounding is the F16 destination, the same trade-off the INT8 dense path makes
+// when it materialises F16 device copies.
+//
+// One 32-lane workgroup decodes one 256-value span of one output row, eight
+// values per lane, matching the scalar path's lane mapping.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer quantized_blob
+{
+    uint quantized_words[];
+};
+layout(binding = 1) writeonly buffer output_blob
+{
+    uint output_words[];
+};
+
+layout(push_constant) uniform parameter
+{
+    uint input_columns;
+    uint output_columns;
+    uint block_count;
+    uint block_bytes;
+    // qnk shader slot id: 2/3 = Q4_K/Q5_K, 4 = Q6_K, 9 = Q8_0.
+    uint weight_type;
+    // First output row of this chunk; larger projections decode in row chunks.
+    uint row_offset;
+    // Non-zero for a permuted-input projection: columns[physical] gives the
+    // logical destination column in the decoded matrix (grouped rows keep
+    // eight-column lanes contiguous, so the store stays word aligned).
+    uint columns_offset;
+}
+p;
+
+uint qnk_byte(uint index)
+{
+    const uint word = quantized_words[index >> 2];
+    return (word >> ((index & 3u) * 8u)) & 255u;
+}
+
+uint qnk_u16(uint index)
+{
+    const uint shift = (index & 3u) * 8u;
+    const uint first = quantized_words[index >> 2u] >> shift;
+    return (shift <= 16u ? first : first | (quantized_words[(index >> 2u) + 1u] << 8u)) & 65535u;
+}
+
+uint qnk_u32(uint index)
+{
+    const uint shift = (index & 3u) * 8u;
+    const uint first = quantized_words[index >> 2u];
+    return shift == 0u ? first : (first >> shift) | (quantized_words[(index >> 2u) + 1u] << (32u - shift));
+}
+
+float qnk_f16(uint index)
+{
+    return unpackHalf2x16(qnk_u16(index)).x;
+}
+
+// Byte selector over three already-loaded header words (12 packed bytes).
+uint qnk_packed_byte(uint w0, uint w1, uint w2, uint index)
+{
+    const uint word = index < 4u ? w0 : (index < 8u ? w1 : w2);
+    return (word >> ((index & 3u) * 8u)) & 255u;
+}
+
+int qnk_signed_byte(uint value)
+{
+    return value < 128u ? int(value) : int(value) - 256;
+}
+
+// One Q8_0 value of the eight consecutive columns a lane owns.
+float qnk_q8_unit(uint w0, uint w1, float scale, uint offset)
+{
+    const uint byte = ((offset < 4u ? w0 : w1) >> ((offset & 3u) * 8u)) & 255u;
+    return scale * float(qnk_signed_byte(byte));
+}
+
+// One Q6_K value of the eight consecutive columns a lane owns.
+float qnk_q6_unit(uvec2 low_w, uvec2 high_w, uint low_shift, uint high_shift,
+                  float scale, uint offset)
+{
+    const uint shift = (offset & 3u) * 8u;
+    const uint low_b = ((offset < 4u ? low_w.x : low_w.y) >> shift) & 255u;
+    const uint high_b = ((offset < 4u ? high_w.x : high_w.y) >> shift) & 255u;
+    const uint val = ((low_b >> low_shift) & 15u) | (((high_b >> high_shift) & 3u) << 4u);
+    return scale * float(int(val) - 32);
+}
+
+// One Q4_K/Q5_K value of the eight consecutive columns a lane owns.
+float qnk_k4_unit(uint qw0, uint qw1, uint hw0, uint hw1, bool has_high,
+                  float scale, float min_val, uint nibble_shift, uint high_bit_shift, uint offset)
+{
+    const uint shift = (offset & 3u) * 8u;
+    const uint qbyte = ((offset < 4u ? qw0 : qw1) >> shift) & 255u;
+    uint value = (qbyte >> nibble_shift) & 15u;
+    if (has_high)
+    {
+        const uint hbyte = ((offset < 4u ? hw0 : hw1) >> shift) & 255u;
+        value += ((hbyte >> high_bit_shift) & 1u) << 4u;
+    }
+    return scale * float(value) - min_val;
+}
+
+void qnk_decode_q8_row(uint base, uint byte_base, out vec4 low, out vec4 high)
+{
+    const float scale = qnk_f16(base);
+    const uint w0 = qnk_u32(base + 2u + byte_base);
+    const uint w1 = qnk_u32(base + 6u + byte_base);
+    low = vec4(qnk_q8_unit(w0, w1, scale, 0u),
+               qnk_q8_unit(w0, w1, scale, 1u),
+               qnk_q8_unit(w0, w1, scale, 2u),
+               qnk_q8_unit(w0, w1, scale, 3u));
+    high = vec4(qnk_q8_unit(w0, w1, scale, 4u),
+                qnk_q8_unit(w0, w1, scale, 5u),
+                qnk_q8_unit(w0, w1, scale, 6u),
+                qnk_q8_unit(w0, w1, scale, 7u));
+}
+
+void qnk_decode_k4_row(uint base, uint type, uint lane, out vec4 low, out vec4 high)
+{
+    const uint group_id = lane >> 3u;
+    const uint part_id = (lane >> 2u) & 1u;
+    const uint sublane_base = (lane & 3u) * 8u;
+    const uint scale_index = lane >> 2u;
+    const bool upper_scale = scale_index >= 4u;
+    const uint nibble_shift = part_id * 4u;
+    const uint high_bit_shift = lane >> 2u;
+    const uint q_lane_off = (type == 2u ? 16u : 48u) + group_id * 32u + sublane_base;
+    const uint dmin_word = quantized_words[base >> 2u];
+    const uint s0 = quantized_words[(base >> 2u) + 1u];
+    const uint s1 = quantized_words[(base >> 2u) + 2u];
+    const uint s2 = quantized_words[(base >> 2u) + 3u];
+    const uint low_index = upper_scale ? scale_index - 4u : scale_index;
+    const uint low_byte = qnk_packed_byte(s0, s1, s2, low_index);
+    const uint hi_byte = qnk_packed_byte(s0, s1, s2, scale_index + 4u);
+    const uint sc = upper_scale
+                        ? ((hi_byte & 15u) | ((low_byte >> 6u) << 4u))
+                        : (low_byte & 63u);
+    const uint mn = upper_scale
+                        ? ((hi_byte >> 4u) | ((qnk_packed_byte(s0, s1, s2, scale_index) >> 6u) << 4u))
+                        : (hi_byte & 63u);
+    const vec2 dmin_pair = unpackHalf2x16(dmin_word);
+    const float scale = dmin_pair.x * float(sc);
+    const float min_val = dmin_pair.y * float(mn);
+    const uint qw0 = qnk_u32(base + q_lane_off);
+    const uint qw1 = qnk_u32(base + q_lane_off + 4u);
+    uint hw0 = 0u;
+    uint hw1 = 0u;
+    if (type == 3u)
+    {
+        const uint h_base = base + 16u + sublane_base;
+        hw0 = qnk_u32(h_base);
+        hw1 = qnk_u32(h_base + 4u);
+    }
+    const bool has_high = type == 3u;
+    low = vec4(qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 0u),
+               qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 1u),
+               qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 2u),
+               qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 3u));
+    high = vec4(qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 4u),
+                qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 5u),
+                qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 6u),
+                qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 7u));
+}
+
+void qnk_decode_q6_row(uint base, uint lane, out vec4 low, out vec4 high)
+{
+    const uint super_id = lane >> 4u;
+    const uint group_id = (lane >> 2u) & 3u;
+    const uint sublane_base = (lane & 3u) * 8u;
+    const uint low_off = super_id * 64u + ((group_id & 1u) != 0u ? 32u : 0u) + sublane_base;
+    const uint high_off = 128u + super_id * 32u + sublane_base;
+    const uint low_shift = group_id >= 2u ? 4u : 0u;
+    const uint high_shift = group_id * 2u;
+    const uint scale_off = 192u + (lane >> 1u);
+    const float scale = qnk_f16(base + 208u) * float(qnk_signed_byte(qnk_byte(base + scale_off)));
+    const uvec2 low_w = uvec2(qnk_u32(base + low_off), qnk_u32(base + low_off + 4u));
+    const uvec2 high_w = uvec2(qnk_u32(base + high_off), qnk_u32(base + high_off + 4u));
+    low = vec4(qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 0u),
+               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 1u),
+               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 2u),
+               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 3u));
+    high = vec4(qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 4u),
+                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 5u),
+                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 6u),
+                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 7u));
+}
+
+// Round-to-nearest-even F16 word for the decoded value.
+uint f32_to_f16_rne(float v)
+{
+    const uint bits = floatBitsToUint(v);
+    const uint sign = (bits >> 16u) & 0x8000u;
+    const uint exponent = (bits >> 23u) & 0xffu;
+    const uint mantissa = bits & 0x7fffffu;
+    if (exponent == 0xffu)
+        return sign | 0x7c00u | (mantissa != 0u ? 0x200u : 0u);
+    const int half_exponent = int(exponent) - 112;
+    if (half_exponent >= 31)
+        return sign | 0x7c00u;
+    if (half_exponent <= 0)
+    {
+        if (half_exponent < -10)
+            return sign;
+        const uint shifted = mantissa | 0x800000u;
+        const uint shift = uint(14 - half_exponent);
+        const uint half_bits = shifted >> shift;
+        const uint remainder = shifted & ((1u << shift) - 1u);
+        const uint halfway = 1u << (shift - 1u);
+        return sign | (half_bits + ((remainder > halfway || (remainder == halfway && (half_bits & 1u) != 0u)) ? 1u : 0u));
+    }
+    const uint shifted = mantissa + 0xfffu + ((mantissa >> 13u) & 1u);
+    return sign | ((uint(half_exponent) << 10u) | (shifted >> 13u));
+}
+
+void store_f16(uint base_value, vec4 low, vec4 high)
+{
+    const uint word_base = (base_value >> 1u);
+    output_words[word_base + 0u] = f32_to_f16_rne(low.x) | (f32_to_f16_rne(low.y) << 16u);
+    output_words[word_base + 1u] = f32_to_f16_rne(low.z) | (f32_to_f16_rne(low.w) << 16u);
+    output_words[word_base + 2u] = f32_to_f16_rne(high.x) | (f32_to_f16_rne(high.y) << 16u);
+    output_words[word_base + 3u] = f32_to_f16_rne(high.z) | (f32_to_f16_rne(high.w) << 16u);
+}
+
+void main()
+{
+    const uint lane = gl_LocalInvocationID.x;
+    const uint span = gl_WorkGroupID.x;
+    const uint local_row = gl_WorkGroupID.y;
+    const uint row = p.row_offset + local_row;
+    if (row >= p.output_columns)
+        return;
+
+    const uint value_base = span * 256u + lane * 8u;
+    vec4 low;
+    vec4 high;
+    if (p.weight_type == 9u)
+    {
+        // Q8_0: eight 32-value blocks per 256-value span, four lanes per block.
+        const uint block_index = span * 8u + (lane >> 2u);
+        const uint block_base = (row * p.block_count + block_index) * p.block_bytes;
+        qnk_decode_q8_row(block_base, (lane & 3u) * 8u, low, high);
+    }
+    else if (p.weight_type == 2u || p.weight_type == 3u)
+    {
+        const uint block_base = (row * p.block_count + span) * p.block_bytes;
+        qnk_decode_k4_row(block_base, p.weight_type, lane, low, high);
+    }
+    else if (p.weight_type == 4u)
+    {
+        const uint block_base = (row * p.block_count + span) * p.block_bytes;
+        qnk_decode_q6_row(block_base, lane, low, high);
+    }
+    else
+    {
+        return;
+    }
+
+    // Permuted-input projections keep the weight columns in grouped order; write
+    // each eight-column lane at its logical destination column instead.
+    uint dest_base = local_row * p.input_columns + value_base;
+    if (p.columns_offset != 0u)
+        dest_base = local_row * p.input_columns + qnk_u32(p.columns_offset + value_base * 4u);
+    store_f16(dest_base, low, high);
+}

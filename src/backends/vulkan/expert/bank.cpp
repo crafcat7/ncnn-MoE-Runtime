@@ -15,7 +15,6 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <string>
 
 namespace ncnn {
@@ -47,7 +46,7 @@ ExpertBank_vulkan::~ExpertBank_vulkan()
         const auto gate_up = d->gate_up;
         const auto down = d->down;
         const auto combine = d->combine;
-        std::mutex& cmd_mutex = context->command_mutex();
+        Mutex& cmd_mutex = context->command_mutex();
         cmd_mutex.lock();
         d.reset();
         cmd_mutex.unlock();
@@ -742,14 +741,15 @@ Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(Span<const ExpertBankWeigh
 
 Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const ExpertBankPlan_vulkan& plan,
                                                                      const std::shared_ptr<VulkanContext>& context,
-                                                                     const ExpertBankLoader_vulkan& loader)
+                                                                     ExpertBankLoaderFunc_vulkan loader,
+                                                                     void* userdata)
 {
     if (!context || !loader || plan.expert_count == 0 || plan.physical_size == 0 || plan.storage_size == 0
         || plan.device_index >= static_cast<uint32_t>(ncnn::get_gpu_count())
         || ncnn::get_gpu_device(static_cast<int>(plan.device_index)) != context->device())
         return Error{ErrorCode::InvalidArgument, "invalid selected full-resident Expert bank plan"};
 
-    auto first = loader(0);
+    auto first = loader(0, userdata);
     if (!first)
         return first.error();
     auto desc = std::move(first).value();
@@ -793,7 +793,7 @@ Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const Exper
     {
         if (expert != 0)
         {
-            auto loaded = loader(expert);
+            auto loaded = loader(expert, userdata);
             if (!loaded)
                 return loaded.error();
             desc = std::move(loaded).value();

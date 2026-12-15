@@ -4,7 +4,6 @@
 #include "kernels/vulkan/activation_rms_norm.comp.hex.h"
 #include "ncnn/moe/types.h"
 
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -30,7 +29,9 @@ RmsNorm_vulkan::RmsNorm_vulkan()
 {
 }
 
-RmsNorm_vulkan::~RmsNorm_vulkan() = default;
+RmsNorm_vulkan::~RmsNorm_vulkan()
+{
+}
 
 std::shared_ptr<RmsNorm_vulkan> RmsNorm_vulkan::create(const TensorData& weight,
                                                        float epsilon,
@@ -65,7 +66,7 @@ std::shared_ptr<RmsNorm_vulkan> RmsNorm_vulkan::create(const TensorData& weight,
     impl.constants[3].f = weight_offset;
     impl.constants[4].u32 = workgroup_size;
 
-    constexpr uint32_t required_subgroup_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    const uint32_t required_subgroup_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     ncnn::Option compile_opt = opt;
     compile_opt.use_subgroup_ops = opt.use_subgroup_ops
                                    && (impl.context->device()->info.support_subgroup_ops() & required_subgroup_ops)
@@ -92,7 +93,7 @@ std::shared_ptr<RmsNorm_vulkan> RmsNorm_vulkan::create(const TensorData& weight,
     if (f32_src.empty())
         return {};
 
-    std::mutex& cmd_mutex = impl.context->command_mutex();
+    Mutex& cmd_mutex = impl.context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try

@@ -1,13 +1,11 @@
 #include "backends/vulkan/core/transfer.h"
 #include "ncnn/moe/compat.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
-#include <condition_variable>
 #include <cstring>
 #include <limits>
-#include <thread>
 #include <utility>
 
 namespace ncnn {
@@ -140,8 +138,8 @@ struct VkTransferPool::Impl
 
     const ncnn::VulkanDevice* device;
     std::array<Slot, 2> slots;
-    mutable std::mutex mutex;
-    std::condition_variable available;
+    mutable Mutex mutex;
+    ConditionVariable available;
 
     explicit Impl(const ncnn::VulkanDevice* dev)
         : device(dev)
@@ -154,16 +152,17 @@ VkTransferPool::VkTransferPool(const ncnn::VulkanDevice* device)
 {
 }
 
-VkTransferPool::~VkTransferPool() = default;
+VkTransferPool::~VkTransferPool()
+{
+}
 
 VkTransferPool::Lane* VkTransferPool::acquire()
 {
-    std::unique_lock<std::mutex> lock(d->mutex);
-    d->available.wait(lock, [&] {
-        return !d->slots[0].in_use || !d->slots[1].in_use;
-    });
+    d->mutex.lock();
+    while (d->slots[0].in_use && d->slots[1].in_use)
+        d->available.wait(d->mutex);
 
-    auto& slot = !d->slots[0].in_use ? d->slots[0] : d->slots[1];
+    Impl::Slot& slot = !d->slots[0].in_use ? d->slots[0] : d->slots[1];
     try
     {
         if (!slot.lane)
@@ -172,6 +171,7 @@ VkTransferPool::Lane* VkTransferPool::acquire()
             if (!slot.lane->init())
             {
                 slot.lane.reset();
+                d->mutex.unlock();
                 return nullptr;
             }
         }
@@ -179,15 +179,19 @@ VkTransferPool::Lane* VkTransferPool::acquire()
         if (!slot.lane->begin())
         {
             slot.lane.reset();
+            d->mutex.unlock();
             return nullptr;
         }
 
         slot.in_use = true;
-        return slot.lane.get();
+        Lane* out = slot.lane.get();
+        d->mutex.unlock();
+        return out;
     }
     catch (...)
     {
         slot.lane.reset();
+        d->mutex.unlock();
         return nullptr;
     }
 }
@@ -198,8 +202,9 @@ void VkTransferPool::release(Lane* lane, bool reusable) noexcept
         return;
 
     d->mutex.lock();
-    for (auto& slot : d->slots)
+    for (size_t i = 0; i < d->slots.size(); ++i)
     {
+        Impl::Slot& slot = d->slots[i];
         if (slot.lane.get() != lane)
             continue;
         if (!reusable)
@@ -209,7 +214,7 @@ void VkTransferPool::release(Lane* lane, bool reusable) noexcept
     }
     d->mutex.unlock();
 
-    d->available.notify_one();
+    d->available.signal();
 }
 
 // --- VkWeightTransfer --------------------------------------------------------
@@ -290,7 +295,7 @@ struct VkWeightTransfer::Impl
         {
             res = vkQueueWaitIdle(queue);
             if (res != VK_SUCCESS && res != VK_ERROR_DEVICE_LOST)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                sleep_ms(1);
         }
 
         context->device()->reclaim_queue(family, queue);
@@ -404,7 +409,9 @@ VkWeightTransfer::VkWeightTransfer(std::shared_ptr<VulkanContext> ctx, ncnn::VkA
 {
 }
 
-VkWeightTransfer::~VkWeightTransfer() = default;
+VkWeightTransfer::~VkWeightTransfer()
+{
+}
 
 Span<uint8_t> VkWeightTransfer::prepare_storage(size_t bytes, VkWeightAllocator* weight_alloc)
 {
@@ -593,7 +600,7 @@ bool VkWeightTransfer::submit_and_wait()
 
 // --- VkWeightBatch -----------------------------------------------------------
 
-static std::mutex legacy_queue_drain_mutex;
+static Mutex legacy_queue_drain_mutex;
 
 VkWeightBatch::VkWeightBatch(const std::shared_ptr<VulkanContext>& ctx,
                              ncnn::VkAllocator* borrowed_staging,
@@ -604,14 +611,24 @@ VkWeightBatch::VkWeightBatch(const std::shared_ptr<VulkanContext>& ctx,
 {
 }
 
-VkWeightBatch::~VkWeightBatch() = default;
+VkWeightBatch::~VkWeightBatch()
+{
+    independent_cmd.reset();
+    cmd.reset();
+    if (command_lock_ptr)
+    {
+        command_lock_ptr->unlock();
+        command_lock_ptr = 0;
+    }
+    retained_owners.clear();
+}
 
 ncnn::Mat VkWeightBatch::host_storage(size_t bytes)
 {
     if (failed || submitted || bytes == 0 || bytes > static_cast<size_t>(std::numeric_limits<int>::max()))
         return {};
 
-    constexpr size_t max_cached = 16 * 1024 * 1024;
+    const size_t max_cached = 16 * 1024 * 1024;
     if (bytes > max_cached)
         return ncnn::Mat(static_cast<int>(bytes), sizeof(uint8_t));
 
@@ -716,7 +733,8 @@ bool VkWeightBatch::record(const ncnn::Mat& src, ncnn::VkMat& dst,
 
                 // Preallocate before submit so error recovery never allocates.
                 legacy_queue_scratch.resize(qcount, VK_NULL_HANDLE);
-                command_lock = std::unique_lock<std::mutex>(context->command_mutex());
+                context->command_mutex().lock();
+                command_lock_ptr = &context->command_mutex();
                 cmd = std::unique_ptr<ncnn::VkTransfer>(new ncnn::VkTransfer(context->device()));
             }
 

@@ -488,18 +488,19 @@ static int test_mm_multispan_prefill()
     fclose(wf);
 
     Runtime runtime;
-    runtime.register_adapter(std::make_shared<FixtureModelAdapter>());
+    runtime.register_adapter(new FixtureModelAdapter());
     Option cpu_options;
     cpu_options.hybrid_mode = HybridMode::CpuOnly;
-    Result<ModelPtr> model = runtime.load_model(package.dir, cpu_options);
-    TEST_CHECK(static_cast<bool>(model));
+    Model model;
+    TEST_CHECK(runtime.load_model(package.dir.c_str(), &model, cpu_options) == NCNN_MOE_OK);
 
-    const uint32_t hidden = model.value()->descriptor().hidden_size;
+    const uint32_t hidden = model.descriptor().hidden_size;
     SessionOptions session_options;
     session_options.prefill_chunk_size = 2;
-    Result<SessionPtr> session = runtime.create_session(model.value(), session_options);
-    Result<SessionPtr> plain_session = runtime.create_session(model.value(), session_options);
-    TEST_CHECK(static_cast<bool>(session) && static_cast<bool>(plain_session));
+    Session session;
+    Session plain_session;
+    TEST_CHECK(runtime.create_session(&model, &session, session_options) == NCNN_MOE_OK);
+    TEST_CHECK(runtime.create_session(&model, &plain_session, session_options) == NCNN_MOE_OK);
 
     std::vector<int32_t> tokens;
     tokens.push_back(0);
@@ -512,26 +513,38 @@ static int test_mm_multispan_prefill()
     const std::vector<float> span1(static_cast<size_t>(hidden) * 2, -0.15f);
     std::vector<MultimodalEmbeddingSpan> spans(2);
     spans[0].row_begin = 1;
-    spans[0].values = span0;
+    spans[0].values = span0.data();
+    spans[0].value_count = span0.size();
     spans[0].modality = MmModImage;
     spans[1].row_begin = 3;
-    spans[1].values = span1;
+    spans[1].values = span1.data();
+    spans[1].value_count = span1.size();
     spans[1].modality = MmModAudio;
 
     static const int64_t mrope[15] = {0, 0, 0, 1, 0, 0, 2, 2, 2, 3, 3, 3, 4, 4, 4};
     MultimodalPrefill mm_prefill;
-    mm_prefill.embedding_spans = spans;
+    mm_prefill.embedding_spans = spans.data();
+    mm_prefill.embedding_span_count = spans.size();
     mm_prefill.mrope_positions = mrope;
+    mm_prefill.mrope_position_count = 15;
 
-    Result<PrefillResult> prefilled = session.value()->prefill(tokens, &mm_prefill);
-    Result<PrefillResult> plain = plain_session.value()->prefill(tokens);
-    TEST_CHECK(static_cast<bool>(prefilled) && static_cast<bool>(plain));
-    TEST_CHECK(session.value()->sequence_length() == tokens.size());
+    Prefill mm_role = session.create_prefill();
+    Prefill plain_role = plain_session.create_prefill();
+    TEST_CHECK(mm_role.run(tokens.data(), tokens.size(), 1, &mm_prefill) == NCNN_MOE_OK);
+    TEST_CHECK(plain_role.run(tokens.data(), tokens.size(), 1) == NCNN_MOE_OK);
+    TEST_CHECK(session.sequence_length() == tokens.size());
+
+    const size_t logits_count = mm_role.logits_size();
+    TEST_CHECK(logits_count == plain_role.logits_size() && logits_count > 0);
+    std::vector<float> mm_logits(logits_count);
+    std::vector<float> plain_logits(logits_count);
+    TEST_CHECK(mm_role.extract_logits(&mm_logits[0], logits_count) == NCNN_MOE_OK);
+    TEST_CHECK(plain_role.extract_logits(&plain_logits[0], logits_count) == NCNN_MOE_OK);
 
     double difference = 0.0;
-    for (size_t index = 0; index < prefilled.value().logits.size(); ++index)
+    for (size_t index = 0; index < logits_count; ++index)
     {
-        const double d = fabs(static_cast<double>(prefilled.value().logits[index]) - static_cast<double>(plain.value().logits[index]));
+        const double d = fabs(static_cast<double>(mm_logits[index]) - static_cast<double>(plain_logits[index]));
         if (d > difference)
             difference = d;
     }

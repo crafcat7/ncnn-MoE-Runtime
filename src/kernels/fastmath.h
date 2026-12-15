@@ -27,8 +27,8 @@ inline float float_approximate_exp(float value) noexcept
     // exp(value) = 2^i * exp(f), f in approximately [-log(2)/2, log(2)/2].
     // The magic rounding constant is the same technique used by ncnn's x86
     // exp kernels and avoids a scalar libm round call.
-    constexpr float inverse_log_two = 0x1.715476p+0f;
-    constexpr float rounding = 0x1.8p23f;
+    const float inverse_log_two = 0x1.715476p+0f;
+    const float rounding = 0x1.8p23f;
     const float exponent = std::fma(value, inverse_log_two, rounding) - rounding;
     const float remainder = std::fma(exponent,
                                      -0x1.62e4p-1f,

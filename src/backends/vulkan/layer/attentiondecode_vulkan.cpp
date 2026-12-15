@@ -10,31 +10,47 @@
 namespace ncnn {
 namespace moe {
 
+struct ShaderSmProperties
+{
+    ShaderSmProperties()
+        : sType(static_cast<VkStructureType>(1000154001)), pNext(0), shaderSMCount(0), shaderWarpsPerSM(0)
+    {
+    }
+
+    VkStructureType sType;
+    void* pNext;
+    uint32_t shaderSMCount;
+    uint32_t shaderWarpsPerSM;
+};
+
+struct ShaderCoreProperties
+{
+    ShaderCoreProperties()
+        : sType(static_cast<VkStructureType>(1000227000)), pNext(0), shaderCoreFeatures(0), activeComputeUnitCount(0)
+    {
+    }
+
+    VkStructureType sType;
+    void* pNext;
+    VkFlags shaderCoreFeatures;
+    uint32_t activeComputeUnitCount;
+};
+
 static bool has_extension(const ncnn::GpuInfo& info, const char* name)
 {
-    const auto& extensions = info.deviceExtensionProperties();
-    return std::any_of(extensions.begin(), extensions.end(), [name](const VkExtensionProperties& ext) {
-        return std::strcmp(ext.extensionName, name) == 0;
-    });
+    const std::vector<VkExtensionProperties>& extensions = info.deviceExtensionProperties();
+    for (size_t i = 0; i < extensions.size(); ++i)
+    {
+        if (std::strcmp(extensions[i].extensionName, name) == 0)
+            return true;
+    }
+    return false;
 }
 
 uint32_t query_attention_device_parallelism(const ncnn::GpuInfo& info)
 {
-    struct ShaderSmProperties
-    {
-        VkStructureType sType = static_cast<VkStructureType>(1000154001);
-        void* pNext = nullptr;
-        uint32_t shaderSMCount = 0;
-        uint32_t shaderWarpsPerSM = 0;
-    } sm;
-
-    struct ShaderCoreProperties
-    {
-        VkStructureType sType = static_cast<VkStructureType>(1000227000);
-        void* pNext = nullptr;
-        VkFlags shaderCoreFeatures = 0;
-        uint32_t activeComputeUnitCount = 0;
-    } cores;
+    ShaderSmProperties sm;
+    ShaderCoreProperties cores;
 
     VkPhysicalDeviceProperties2 properties{};
     properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;

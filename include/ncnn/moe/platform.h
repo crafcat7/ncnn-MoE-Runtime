@@ -11,6 +11,10 @@
 #include <intrin.h>
 #endif
 
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
+
 // Common status codes returned by C++03 runtime interfaces.
 #define NCNN_MOE_OK                0
 #define NCNN_MOE_ERR_INVALID_ARG   (-1)
@@ -318,7 +322,7 @@ struct AtomicPtr
     }
 };
 
-// Emits a short spin-wait hint inside lock-free retry loops.
+// spin-wait hint for lock-free loops
 static NCNN_MOE_FORCEINLINE void cpu_pause()
 {
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
@@ -331,6 +335,59 @@ static NCNN_MOE_FORCEINLINE void cpu_pause()
     __asm__ __volatile__("yield" : : : "memory");
 #endif
 }
+
+class ConditionVariable;
+
+// mutual exclusion lock
+class Mutex
+{
+public:
+    Mutex();
+    ~Mutex();
+    void lock();
+    void unlock();
+
+private:
+    Mutex(const Mutex&);
+    Mutex& operator=(const Mutex&);
+    friend class ConditionVariable;
+
+#if defined(_WIN32)
+    void* handle;
+#else
+    pthread_mutex_t mutex;
+#endif
+};
+
+// condition variable paired with Mutex
+class ConditionVariable
+{
+public:
+    ConditionVariable();
+    ~ConditionVariable();
+    void wait(Mutex& mutex);
+    // return true if signaled, false on timeout
+    bool wait_for_ms(Mutex& mutex, uint32_t timeout_ms);
+    bool wait_for_us(Mutex& mutex, uint32_t timeout_us);
+    void signal();
+    void broadcast();
+
+private:
+    ConditionVariable(const ConditionVariable&);
+    ConditionVariable& operator=(const ConditionVariable&);
+
+#if defined(_WIN32)
+    void* handle;
+#else
+    pthread_cond_t cond;
+#endif
+};
+
+// return monotonic timestamp in microseconds
+uint64_t monotonic_time_us();
+
+// sleep current thread for milliseconds
+void sleep_ms(uint32_t ms);
 
 // Reinterprets 32-bit float bits as an unsigned integer without strict-aliasing UB.
 static NCNN_MOE_FORCEINLINE uint32_t bit_cast_f32_to_u32(float value) noexcept

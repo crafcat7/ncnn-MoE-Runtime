@@ -25,7 +25,9 @@ class DeviceTensor_vulkan;
 class ResidentFfnContinuation_vulkan
 {
 public:
-    virtual ~ResidentFfnContinuation_vulkan() = default;
+    virtual ~ResidentFfnContinuation_vulkan()
+    {
+    }
     NCNN_MOE_NODISCARD virtual const std::shared_ptr<VulkanContext>& context() const noexcept = 0;
 #if NCNN_MOE_WITH_VULKAN
     // Caller holds the context command lock and retains combined until the fence settles.

@@ -4,11 +4,11 @@
 #include "kernels/activationbuffer.h"
 #include "ncnn/moe/compat.h"
 #include "ncnn/moe/multimodal.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 
 #include <cstdint>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -301,7 +301,7 @@ private:
     MmCfg m_cfg;
     FilePath m_root;
     uint64_t m_opt = 0;
-    std::mutex m_mu;
+    Mutex m_mu;
 
     bool m_cb_ready = false;
     bool m_enc_ready = false;

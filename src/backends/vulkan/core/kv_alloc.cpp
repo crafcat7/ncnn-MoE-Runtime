@@ -21,7 +21,9 @@ VkKvAllocator::VkKvAllocator(const ncnn::VulkanDevice* device, size_t block_size
     cached = false;
 }
 
-VkKvAllocator::~VkKvAllocator() = default;
+VkKvAllocator::~VkKvAllocator()
+{
+}
 
 ncnn::VkBufferMemory* VkKvAllocator::fastMalloc(size_t size)
 {
@@ -56,7 +58,7 @@ void VkKvAllocator::clear()
     pool->clear();
 }
 
-uint64_t VkKvAllocator::add_reclaimer(ReclaimFn fn)
+uint64_t VkKvAllocator::add_reclaimer(ReclaimFunc fn, void* userdata)
 {
     if (!fn)
         return 0;
@@ -65,7 +67,11 @@ uint64_t VkKvAllocator::add_reclaimer(ReclaimFn fn)
     try
     {
         id = next_id++;
-        reclaimers.push_back({id, std::move(fn)});
+        Reclaimer entry;
+        entry.id = id;
+        entry.fn = fn;
+        entry.userdata = userdata;
+        reclaimers.push_back(entry);
     }
     catch (...)
     {
@@ -80,11 +86,17 @@ void VkKvAllocator::remove_reclaimer(uint64_t id) noexcept
 {
     if (id == 0)
         return;
-    std::unique_lock<std::mutex> guard(lock);
-    reclaimers.erase(std::remove_if(reclaimers.begin(), reclaimers.end(),
-                                    [id](const Reclaimer& entry) { return entry.id == id; }),
-                     reclaimers.end());
-    cv.wait(guard, [this]() { return active == 0; });
+    lock.lock();
+    size_t write = 0;
+    for (size_t read = 0; read < reclaimers.size(); ++read)
+    {
+        if (reclaimers[read].id != id)
+            reclaimers[write++] = reclaimers[read];
+    }
+    reclaimers.resize(write);
+    while (active != 0)
+        cv.wait(lock);
+    lock.unlock();
 }
 
 uint64_t VkKvAllocator::reclaim(uint64_t target) noexcept
@@ -94,9 +106,9 @@ uint64_t VkKvAllocator::reclaim(uint64_t target) noexcept
         return freed;
 
     // Avoid heap allocation on the common path of <= 8 registered pools.
-    std::array<ReclaimFn, 8> local;
+    Reclaimer local[8];
     size_t local_n = 0;
-    std::vector<ReclaimFn> extra;
+    std::vector<Reclaimer> extra;
     lock.lock();
     if (reclaimers.empty())
     {
@@ -106,29 +118,29 @@ uint64_t VkKvAllocator::reclaim(uint64_t target) noexcept
     try
     {
         ++active;
-        if (reclaimers.size() <= local.size())
+        if (reclaimers.size() <= 8)
         {
-            for (const Reclaimer& entry : reclaimers)
-                local[local_n++] = entry.fn;
+            for (size_t i = 0; i < reclaimers.size(); ++i)
+                local[local_n++] = reclaimers[i];
         }
         else
         {
             extra.reserve(reclaimers.size());
-            for (const Reclaimer& entry : reclaimers)
-                extra.push_back(entry.fn);
+            for (size_t i = 0; i < reclaimers.size(); ++i)
+                extra.push_back(reclaimers[i]);
         }
     }
     catch (...)
     {
         --active;
         if (active == 0)
-            cv.notify_all();
+            cv.broadcast();
         lock.unlock();
         return freed;
     }
     lock.unlock();
 
-    const ReclaimFn* fns = extra.empty() ? local.data() : extra.data();
+    const Reclaimer* fns = extra.empty() ? local : &extra[0];
     const size_t n = extra.empty() ? local_n : extra.size();
     for (size_t i = 0; i < n; ++i)
     {
@@ -137,7 +149,7 @@ uint64_t VkKvAllocator::reclaim(uint64_t target) noexcept
         const uint64_t rem = target != 0 ? target - freed : 0;
         try
         {
-            freed += fns[i](rem);
+            freed += fns[i].fn(rem, fns[i].userdata);
         }
         catch (...)
         {
@@ -147,7 +159,7 @@ uint64_t VkKvAllocator::reclaim(uint64_t target) noexcept
     lock.lock();
     --active;
     if (active == 0)
-        cv.notify_all();
+        cv.broadcast();
     lock.unlock();
     return freed;
 }

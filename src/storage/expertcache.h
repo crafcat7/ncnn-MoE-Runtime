@@ -9,12 +9,10 @@
 #include "ncnn/moe/types.h"
 #include "ncnn/moe/compat.h"
 
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -105,9 +103,6 @@ public:
                          bool _reserve_cpu_packed_weights = false);
     ~ExpertCache();
 
-    ExpertCache(const ExpertCache&) = delete;
-    ExpertCache& operator=(const ExpertCache&) = delete;
-
     // Queues an exact read and reports readiness at the same lock point.
     NCNN_MOE_NODISCARD Result<bool> request_pair(const TensorData& gate_up,
                                                  const TensorData& down,
@@ -165,11 +160,14 @@ public:
     }
 
 private:
-    static constexpr uint32_t invalid_residency_group = std::numeric_limits<uint32_t>::max();
+    ExpertCache(const ExpertCache&);
+    ExpertCache& operator=(const ExpertCache&);
+
+    static const uint32_t invalid_residency_group = 0xffffffffu;
 
     struct Entry;
     struct FileRangeReader;
-    using GhostList = std::list<ExpertKeySize>;
+    typedef std::list<ExpertKeySize> GhostList;
     struct EntryKeyHash
     {
         size_t operator()(StringView value) const noexcept
@@ -177,9 +175,9 @@ private:
             return hash_string_view(value);
         }
     };
-    // Entry keys are immutable after insertion; mapped shared_ptrs own each view's backing.
-    using EntryMap = std::unordered_map<StringView, std::shared_ptr<Entry>, EntryKeyHash>;
-    using GhostIndex = std::unordered_map<std::string, GhostList::iterator>;
+    // Entry keys are immutable after insertion; mapped shared_ptrs own each view's view backing.
+    typedef std::unordered_map<StringView, std::shared_ptr<Entry>, EntryKeyHash> EntryMap;
+    typedef std::unordered_map<std::string, GhostList::iterator> GhostIndex;
 
     NCNN_MOE_NODISCARD Result<std::shared_ptr<TensorData>> load_tensor(const TensorData& source, uint64_t& mapped_range_count, uint64_t& mapped_size);
     NCNN_MOE_NODISCARD Result<std::shared_ptr<TensorData>> load_gguf_tensor(const TensorData& source, uint64_t& mapped_range_count, uint64_t& mapped_size);
@@ -220,6 +218,10 @@ private:
                                                  bool allow_predicted_victim = false);
     void stop_workers();
     void worker_loop();
+    void load_tensor_task(const TensorData* source,
+                          uint64_t* mapped_range_count,
+                          uint64_t* mapped_size,
+                          Result<std::shared_ptr<TensorData>>* out);
 
     uint64_t cache_size = 0;
     uint64_t resident_size = 0;
@@ -246,10 +248,10 @@ private:
     uint64_t mapped_ranges = 0;
     uint64_t mapped_bytes = 0;
     bool stopping = false;
-    mutable std::mutex mutex;
-    std::condition_variable ready;
-    std::condition_variable work_available;
-    std::condition_variable idle;
+    mutable Mutex mutex;
+    ConditionVariable ready;
+    ConditionVariable work_available;
+    ConditionVariable idle;
     uint32_t active_jobs = 0;
     EntryMap entries;
     std::list<Entry*> arc_recent;

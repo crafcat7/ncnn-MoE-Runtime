@@ -101,7 +101,7 @@ NCNN_MOE_NODISCARD inline bool make_attention_decode_plan(const AttentionDecodeC
     const uint64_t base_groups = query_groups * shape.kv_heads;
     const uint64_t blocks = divide_up(shape.kv_tokens, capabilities.kv_tile);
     // Multiple resident workgroups per SM hide K/V load latency.
-    constexpr uint64_t resident_workgroups_per_sm = 4;
+    const uint64_t resident_workgroups_per_sm = 4;
     const uint64_t desired_splits = divide_up(capabilities.device_parallelism * resident_workgroups_per_sm,
                                               base_groups);
     const uint64_t split_capacity = std::min({blocks, desired_splits,

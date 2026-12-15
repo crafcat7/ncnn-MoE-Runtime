@@ -91,15 +91,15 @@ public:
     HostOverlapLane();
     ~HostOverlapLane();
 
-    HostOverlapLane(const HostOverlapLane&) = delete;
-    HostOverlapLane& operator=(const HostOverlapLane&) = delete;
-
     // Queue `overlap` on the worker. Returns true when running asynchronously,
     // false when there is no work or the callback ran inline.
     NCNN_MOE_NODISCARD bool start(MoEOverlap overlap);
     void wait();
 
 private:
+    HostOverlapLane(const HostOverlapLane&);
+    HostOverlapLane& operator=(const HostOverlapLane&);
+
     class Executor;
     Executor* executor = nullptr;
     bool queued = false;

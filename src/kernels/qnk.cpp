@@ -5,21 +5,20 @@
 
 #include "activationbuffer.h"
 #include "bfloat16.h"
+#include "kernels/cpu/cpu_macro_ops.h"
 #include "kernels/cpu/cpu_ops.h"
 #include "ops.h"
 #include "vector.h"
 #include "ncnn/moe/compat.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <memory>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -693,138 +692,179 @@ static bool build_q8_pack(const uint8_t* raw,
     return true;
 }
 
-static std::shared_ptr<const QnKPack> get_qnk_packed_weights(const TensorData& matrix,
-                                                             std::shared_ptr<const QnKPack>* sidecar,
-                                                             size_t rows,
-                                                             uint32_t columns,
-                                                             uint32_t need) noexcept
+static bool qnk_pack_satisfied(const QnKPack* pack,
+                               DType dtype,
+                               size_t rows,
+                               uint32_t columns,
+                               uint32_t need) noexcept
 {
-    static std::mutex build_locks[64];
+    if (!pack || !pack->valid_shape(dtype, rows, columns))
+        return false;
+    if ((need & QnKNeedNative) != 0 && !pack->valid())
+        return false;
+    if ((need & QnKNeedQ8) != 0 && pack->q8_compat.empty() && pack->q8_pack.empty())
+        return false;
+    if ((need & QnKNeedRepack) != 0 && pack->repack.empty())
+        return false;
+    return true;
+}
+
+static bool fill_qnk_pack(const TensorData& matrix,
+                          const Span<const uint8_t>& raw,
+                          const QnKPack* cached,
+                          bool shape_ok,
+                          size_t rows,
+                          uint32_t columns,
+                          uint32_t need,
+                          QnKPack* packed)
+{
+    const bool want_native = (need & QnKNeedNative) != 0 || (shape_ok && cached->valid());
+    const bool want_q8 = (need & QnKNeedQ8) != 0
+                         || (shape_ok && (!cached->q8_compat.empty() || !cached->q8_pack.empty()));
+    const bool want_repack = (need & QnKNeedRepack) != 0 || (shape_ok && !cached->repack.empty());
+    const bool copy_native = shape_ok && cached->valid();
+    const bool copy_q8_compat = shape_ok && !cached->q8_compat.empty();
+    const bool copy_q8_pack = shape_ok && !cached->q8_pack.empty();
+    const bool copy_repack = shape_ok && !cached->repack.empty();
+
+    if (copy_native)
+    {
+        packed->dtype = cached->dtype;
+        packed->rows = cached->rows;
+        packed->columns = cached->columns;
+        packed->block_count = cached->block_count;
+        packed->storage = cached->storage;
+    }
+    else if (want_native)
+    {
+        if (!qnk_pack_weights(raw.data(), raw.size(), matrix.dtype, rows, columns, *packed))
+            return false;
+    }
+    else
+    {
+        packed->dtype = matrix.dtype;
+        packed->rows = rows;
+        packed->columns = columns;
+        packed->block_count = columns / qnk_block_size(matrix.dtype);
+    }
+    if (copy_q8_compat)
+        packed->q8_compat = cached->q8_compat;
+    if (copy_q8_pack)
+        packed->q8_pack = cached->q8_pack;
+    if (want_q8 && !copy_q8_compat && !copy_q8_pack)
+    {
+        if (qnk_block_size(matrix.dtype) == 32)
+        {
+            if (matrix.dtype != DType::Q8_0
+                || !build_q8_pack(raw.data(), rows, columns, packed->q8_pack))
+                return false;
+        }
+        else if (!build_q8_compat(raw.data(), matrix.dtype, rows, columns, packed->q8_compat))
+        {
+            return false;
+        }
+    }
+    if (copy_repack)
+        packed->repack = cached->repack;
+    else if (want_repack && !qnk_repack_weights(raw.data(), raw.size(), matrix.dtype, rows, columns, packed->repack))
+        return false;
+    return true;
+}
+
+static const QnKPack* get_qnk_packed_weights(const TensorData& matrix,
+                                             CpuQnkSidecar* sidecar,
+                                             QnKPack* fallback_storage,
+                                             size_t rows,
+                                             uint32_t columns,
+                                             uint32_t need) noexcept
+{
+    static Mutex build_locks[64];
     const Span<const uint8_t> raw = matrix.qnk_values();
     if (raw.empty())
-        return {};
-    const auto satisfied = [&](const std::shared_ptr<const QnKPack>& pack) noexcept {
-        if (!pack || !pack->valid_shape(matrix.dtype, rows, columns))
-            return false;
-        if ((need & QnKNeedNative) != 0 && !pack->valid())
-            return false;
-        if ((need & QnKNeedQ8) != 0 && pack->q8_compat.empty() && pack->q8_pack.empty())
-            return false;
-        if ((need & QnKNeedRepack) != 0 && pack->repack.empty())
-            return false;
-        return true;
-    };
-    if (sidecar != nullptr)
+        return 0;
+
+    if (sidecar != 0)
     {
-        const std::shared_ptr<const QnKPack> fast = std::atomic_load_explicit(sidecar, std::memory_order_acquire);
-        if (satisfied(fast))
+        const QnKPack* fast = static_cast<const QnKPack*>(sidecar->active.load());
+        if (qnk_pack_satisfied(fast, matrix.dtype, rows, columns, need))
             return fast;
     }
+    else
+    {
+        if (fallback_storage == 0)
+            return 0;
+        fallback_storage->clear();
+        try
+        {
+            if (!fill_qnk_pack(matrix, raw, 0, false, rows, columns, need, fallback_storage))
+                return 0;
+            return fallback_storage;
+        }
+        catch (...)
+        {
+            return 0;
+        }
+    }
+
     const uintptr_t storage_key = reinterpret_cast<uintptr_t>(raw.data());
-    std::mutex& build_mutex = build_locks[(storage_key >> 6) & 63u];
+    Mutex& build_mutex = build_locks[(storage_key >> 6) & 63u];
     build_mutex.lock();
+    QnKPack* packed = 0;
     try
     {
-        const std::shared_ptr<const QnKPack> cached = sidecar ? std::atomic_load_explicit(sidecar, std::memory_order_acquire) : nullptr;
+        const QnKPack* cached = static_cast<const QnKPack*>(sidecar->active.load());
         const bool shape_ok = cached && cached->valid_shape(matrix.dtype, rows, columns);
-        const bool want_native = (need & QnKNeedNative) != 0 || (shape_ok && cached->valid());
-        const bool want_q8 = (need & QnKNeedQ8) != 0
-                             || (shape_ok && (!cached->q8_compat.empty() || !cached->q8_pack.empty()));
-        const bool want_repack = (need & QnKNeedRepack) != 0 || (shape_ok && !cached->repack.empty());
-        if (shape_ok && (!want_native || cached->valid())
-            && (!want_q8 || !cached->q8_compat.empty() || !cached->q8_pack.empty())
-            && (!want_repack || !cached->repack.empty()))
+        if (qnk_pack_satisfied(cached, matrix.dtype, rows, columns, need))
         {
             build_mutex.unlock();
             return cached;
         }
 
-        auto packed = std::make_shared<QnKPack>();
-        const bool copy_native = shape_ok && cached->valid();
-        const bool copy_q8_compat = shape_ok && !cached->q8_compat.empty();
-        const bool copy_q8_pack = shape_ok && !cached->q8_pack.empty();
-        const bool copy_repack = shape_ok && !cached->repack.empty();
-        if (copy_native)
+        packed = new QnKPack();
+        if (!fill_qnk_pack(matrix, raw, cached, shape_ok, rows, columns, need, packed))
         {
-            packed->dtype = cached->dtype;
-            packed->rows = cached->rows;
-            packed->columns = cached->columns;
-            packed->block_count = cached->block_count;
-            packed->storage = cached->storage;
-        }
-        else if (want_native)
-        {
-            if (!qnk_pack_weights(raw.data(), raw.size(), matrix.dtype, rows, columns, *packed))
-            {
-                build_mutex.unlock();
-                return {};
-            }
-        }
-        else
-        {
-            packed->dtype = matrix.dtype;
-            packed->rows = rows;
-            packed->columns = columns;
-            packed->block_count = columns / qnk_block_size(matrix.dtype);
-        }
-        if (copy_q8_compat)
-            packed->q8_compat = cached->q8_compat;
-        if (copy_q8_pack)
-            packed->q8_pack = cached->q8_pack;
-        if (want_q8 && !copy_q8_compat && !copy_q8_pack)
-        {
-            if (qnk_block_size(matrix.dtype) == 32)
-            {
-                if (matrix.dtype != DType::Q8_0
-                    || !build_q8_pack(raw.data(), rows, columns, packed->q8_pack))
-                {
-                    build_mutex.unlock();
-                    return {};
-                }
-            }
-            else if (!build_q8_compat(raw.data(), matrix.dtype, rows, columns, packed->q8_compat))
-            {
-                build_mutex.unlock();
-                return {};
-            }
-        }
-        if (copy_repack)
-            packed->repack = cached->repack;
-        else if (want_repack && !qnk_repack_weights(raw.data(), raw.size(), matrix.dtype, rows, columns, packed->repack))
-        {
+            delete packed;
             build_mutex.unlock();
-            return {};
+            return 0;
         }
-        if (sidecar)
-            std::atomic_store_explicit(sidecar, std::shared_ptr<const QnKPack>(packed), std::memory_order_release);
+        if (cached != 0)
+            sidecar->retired.push_back(cached);
+        sidecar->active.store(packed);
         build_mutex.unlock();
         return packed;
     }
     catch (...)
     {
+        delete packed;
         build_mutex.unlock();
-        return {};
+        return 0;
     }
 }
 
 struct Q8Payload
 {
-    std::shared_ptr<const QnKPack> pack;
-    const std::vector<uint8_t>* data = nullptr;
+    const QnKPack* pack;
+    const std::vector<uint8_t>* data;
+
+    Q8Payload()
+        : pack(0), data(0)
+    {
+    }
 
     NCNN_MOE_NODISCARD bool valid() const noexcept
     {
-        return data != nullptr && !data->empty();
+        return data != 0 && !data->empty();
     }
 };
 
 static Q8Payload q8_payload(const TensorData& matrix,
-                            std::shared_ptr<const QnKPack>* sidecar,
+                            CpuQnkSidecar* sidecar,
+                            QnKPack* fallback_storage,
                             size_t rows,
                             uint32_t columns)
 {
     Q8Payload payload;
-    payload.pack = get_qnk_packed_weights(matrix, sidecar, rows, columns, QnKNeedQ8);
+    payload.pack = get_qnk_packed_weights(matrix, sidecar, fallback_storage, rows, columns, QnKNeedQ8);
     if (!payload.pack)
         return payload;
     payload.data = !payload.pack->q8_compat.empty() ? &payload.pack->q8_compat : &payload.pack->q8_pack;
@@ -1013,7 +1053,7 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
                             const ActivationBuffer& input,
                             std::initializer_list<ActivationBuffer*> outputs,
                             bool use_packed_weights,
-                            Span<std::shared_ptr<const QnKPack>* const> sidecars,
+                            Span<CpuQnkSidecar* const> sidecars,
                             bool use_q8_activations,
                             QnkQ8Input* q8_input)
 {
@@ -1124,15 +1164,17 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
             return nullptr;
         return &q8_scratch;
     };
-    const auto matrix_sidecar = [&](size_t i) -> std::shared_ptr<const QnKPack>* {
-        return i < sidecars.size() ? sidecars[i] : nullptr;
+    QnKPack fallback_packs[2];
+    QnKPack q8_fallback_packs[2];
+    const auto matrix_sidecar = [&](size_t i) -> CpuQnkSidecar* {
+        return i < sidecars.size() ? sidecars[i] : 0;
     };
-    const auto acquire_native_packs = [&](std::array<std::shared_ptr<const QnKPack>, 2>& packs) -> bool {
+    const auto acquire_native_packs = [&](const QnKPack*(&packs)[2]) -> bool {
         if (!use_packed_weights)
             return true;
         for (size_t i = 0; i < matrix_count; ++i)
         {
-            packs[i] = get_qnk_packed_weights(*weights[i], matrix_sidecar(i), weights[i]->shape[0], columns, QnKNeedNative);
+            packs[i] = get_qnk_packed_weights(*weights[i], matrix_sidecar(i), &fallback_packs[i], weights[i]->shape[0], columns, QnKNeedNative);
             if (!packs[i])
                 return false;
         }
@@ -1145,11 +1187,11 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
         && matrix_sidecar(0) != nullptr
         && (matrix_count == 1 || matrix_sidecar(1) != nullptr))
     {
-        std::array<std::shared_ptr<const QnKPack>, 2> repacks;
+        const QnKPack* repacks[2] = {0, 0};
         bool ok = true;
         for (size_t i = 0; i < matrix_count; ++i)
         {
-            repacks[i] = get_qnk_packed_weights(*weights[i], matrix_sidecar(i), weights[i]->shape[0], columns, QnKNeedRepack);
+            repacks[i] = get_qnk_packed_weights(*weights[i], matrix_sidecar(i), &fallback_packs[i], weights[i]->shape[0], columns, QnKNeedRepack);
             ok = ok && repacks[i] && repacks[i]->valid_repack();
         }
         if (ok)
@@ -1168,13 +1210,13 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
 
     if (const uint8_t* q8k = q8k_get())
     {
-        std::array<std::shared_ptr<const QnKPack>, 2> packs;
+        const QnKPack* packs[2] = {0, 0};
         if (acquire_native_packs(packs))
         {
             for (size_t i = 0; i < matrix_count; ++i)
             {
                 qnk_q8k_gemm(use_packed_weights ? nullptr : weights[i]->qnk_values().data(),
-                             packs[i].get(), dtype, weights[i]->shape[0], columns, q8k, input.rows(),
+                             packs[i], dtype, weights[i]->shape[0], columns, q8k, input.rows(),
                              results[i]->row(0), results[i]->columns());
             }
             return true;
@@ -1186,7 +1228,7 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
         && (caps.active_isa_flags & (CpuIsaX86Avx2Fma | CpuIsaX86Avx512)) != 0
         && columns % 32 == 0)
     {
-        std::array<std::shared_ptr<const QnKPack>, 2> packs;
+        const QnKPack* packs[2] = {0, 0};
         if (acquire_native_packs(packs))
         {
             const QnkQ8Row view = q8_row();
@@ -1195,7 +1237,7 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
                 for (size_t i = 0; i < matrix_count; ++i)
                 {
                     qnk_q8_gemm(use_packed_weights ? nullptr : weights[i]->qnk_values().data(),
-                                packs[i].get(), dtype, weights[i]->shape[0], columns,
+                                packs[i], dtype, weights[i]->shape[0], columns,
                                 view.codes, view.scales, view.sums, input.rows(),
                                 results[i]->row(0), results[i]->columns());
                 }
@@ -1216,11 +1258,11 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
     if (use_q8_activations && input.rows() > 1 && is_qnk_dtype(dtype)
         && qnk_block_size(dtype) != 32 && has_arm_q8_prefill)
     {
-        std::array<Q8Payload, 2> fallbacks;
+        Q8Payload fallbacks[2];
         bool ok = true;
         for (size_t i = 0; i < matrix_count; ++i)
         {
-            fallbacks[i] = q8_payload(*weights[i], matrix_sidecar(i), weights[i]->shape[0], columns);
+            fallbacks[i] = q8_payload(*weights[i], matrix_sidecar(i), &q8_fallback_packs[i], weights[i]->shape[0], columns);
             ok = ok && fallbacks[i].valid();
         }
         if (ok)
@@ -1263,11 +1305,11 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
             && ops.qnk_prefill_q8_0_gemm4 != nullptr
             && (matrix_count == 1 || ops.qnk_prefill_q8_0_gemm16 != nullptr))
         {
-            std::array<Q8Payload, 2> weight_packs;
+            Q8Payload weight_packs[2];
             bool ok = true;
             for (size_t i = 0; i < matrix_count; ++i)
             {
-                weight_packs[i] = q8_payload(*weights[i], matrix_sidecar(i), weights[i]->shape[0], columns);
+                weight_packs[i] = q8_payload(*weights[i], matrix_sidecar(i), &q8_fallback_packs[i], weights[i]->shape[0], columns);
                 ok = ok && weight_packs[i].valid();
             }
             if (ok)
@@ -1345,11 +1387,11 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
         && use_q8_activations && input.rows() == 1 && is_qnk_dtype(dtype)
         && qnk_block_size(dtype) != 32 && caps.qnk_q8_supported)
     {
-        std::array<Q8Payload, 2> fallbacks;
+        Q8Payload fallbacks[2];
         bool ok = true;
         for (size_t i = 0; i < matrix_count; ++i)
         {
-            fallbacks[i] = q8_payload(*weights[i], matrix_sidecar(i), weights[i]->shape[0], columns);
+            fallbacks[i] = q8_payload(*weights[i], matrix_sidecar(i), &q8_fallback_packs[i], weights[i]->shape[0], columns);
             ok = ok && fallbacks[i].valid();
         }
         if (ok)
@@ -1383,23 +1425,23 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
         q8_enabled = q8.codes != nullptr;
     }
 
-    std::array<std::shared_ptr<const QnKPack>, 2> packs;
+    const QnKPack* packs[2] = {0, 0};
     if (!acquire_native_packs(packs))
         return false;
 
     const uint8_t* raw0 = use_packed_weights ? nullptr : weights[0]->qnk_values().data();
     if (matrix_count == 1)
     {
-        qnk_gemm<false>(raw0, packs[0].get(), dtype, weights[0]->shape[0], columns,
+        qnk_gemm<false>(raw0, packs[0], dtype, weights[0]->shape[0], columns,
                         input.row(0), columns, input.rows(), results[0]->row(0), results[0]->columns(),
                         nullptr, nullptr, nullptr, q8_enabled ? &q8 : nullptr);
     }
     else
     {
         qnk_gemm<true>(use_packed_weights ? weights[0]->qnk_values().data() : raw0,
-                       packs[0].get(), dtype, weights[0]->shape[0], columns,
+                       packs[0], dtype, weights[0]->shape[0], columns,
                        input.row(0), columns, input.rows(), results[0]->row(0), results[0]->columns(),
-                       weights[1], packs[1].get(), results[1], q8_enabled ? &q8 : nullptr);
+                       weights[1], packs[1], results[1], q8_enabled ? &q8 : nullptr);
     }
     return true;
 }
@@ -1408,7 +1450,7 @@ bool forward_linear_qnk(std::initializer_list<const TensorData*> matrices,
                         const ActivationBuffer& input,
                         std::initializer_list<ActivationBuffer*> outputs,
                         bool use_packed_weights,
-                        Span<std::shared_ptr<const QnKPack>* const> sidecars,
+                        Span<CpuQnkSidecar* const> sidecars,
                         bool use_q8_activations,
                         QnkQ8Input* q8_input)
 {

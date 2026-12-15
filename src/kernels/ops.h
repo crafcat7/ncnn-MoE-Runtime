@@ -55,7 +55,8 @@ struct Mxfp4Scratch
     std::vector<uint64_t> representative_hashes;
     std::vector<uint8_t> q8_down_enabled;
     std::vector<uint8_t> q8_gate_packed;
-    std::vector<std::shared_ptr<const Mxfp4Q8PackedMatrix>> q8_down_packed;
+    std::vector<const Mxfp4Q8PackedMatrix*> q8_down_packed;
+    std::vector<Mxfp4Q8PackedMatrix> q8_down_fallback;
 };
 
 NCNN_MOE_NODISCARD float scaled_silu(float value,

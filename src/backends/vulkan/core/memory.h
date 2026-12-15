@@ -13,7 +13,6 @@
 #include <cstdint>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace ncnn {
@@ -84,7 +83,7 @@ private:
     bool retain_free_blocks = false;
     bool allow_physical_growth = true;
 
-    mutable std::mutex mutex;
+    mutable Mutex mutex;
     std::vector<std::unique_ptr<Block>> blocks;
 
     // Intrusive freelist bounded by peak_live_allocations (or 4096 outside graph mode).
@@ -114,7 +113,7 @@ public:
     NCNN_MOE_NODISCARD bool sealed() const;
 
 private:
-    mutable std::mutex mutex;
+    mutable Mutex mutex;
     std::unique_ptr<VkWeightAllocator> pool;
     uint64_t preparation_physical_size = 0;
     uint64_t reserved_compute_size = 0;

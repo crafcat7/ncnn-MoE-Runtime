@@ -54,7 +54,7 @@ static const std::array<float, 256>& scale_table()
 
 float neon_mxfp4_dot(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input) noexcept
 {
-    static constexpr int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    static const int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     const int8x16_t value_table = vld1q_s8(value_bytes);
     const uint8x16_t nibble_mask = vdupq_n_u8(0x0f);
     const std::array<float, 256>& scales_by_exponent = scale_table();
@@ -88,7 +88,7 @@ float neon_mxfp4_dot(const uint8_t* packed, const uint8_t* scales, uint32_t bloc
 void neon_mxfp4_gemm_row(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input, size_t input_stride, size_t token_count,
                          float* output, size_t output_stride) noexcept
 {
-    static constexpr int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    static const int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     const int8x16_t value_table = vld1q_s8(value_bytes);
     const uint8x16_t nibble_mask = vdupq_n_u8(0x0f);
     const std::array<float, 256>& scales_by_exponent = scale_table();
@@ -129,7 +129,7 @@ void neon_mxfp4_matmul_rows2(const uint8_t* first_packed, const uint8_t* first_s
                              uint32_t block_count, const float* input, size_t input_stride, size_t token_count, float* first_output,
                              size_t first_output_stride, float* second_output, size_t second_output_stride) noexcept
 {
-    static constexpr int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    static const int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     const int8x16_t value_table = vld1q_s8(value_bytes);
     const uint8x16_t nibble_mask = vdupq_n_u8(0x0f);
     const std::array<float, 256>& scales_by_exponent = scale_table();

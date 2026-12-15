@@ -21,7 +21,9 @@ namespace moe {
 class ActivationBuffer
 {
 public:
-    ActivationBuffer() = default;
+    ActivationBuffer()
+    {
+    }
     ActivationBuffer(size_t rows, uint32_t columns, DType dtype = DType::Float32)
         : type(dtype)
     {

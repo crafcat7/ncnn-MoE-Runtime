@@ -221,7 +221,7 @@ static bool latent_softmax_vec(uint64_t optimization_flags) noexcept
            && float_exp_simd_available();
 }
 
-static constexpr uint32_t vector_latent_softmax_min_candidates = 64;
+static const uint32_t vector_latent_softmax_min_candidates = 64;
 
 static void prepare_rope_coefficients(uint32_t dimension,
                                       uint64_t position,

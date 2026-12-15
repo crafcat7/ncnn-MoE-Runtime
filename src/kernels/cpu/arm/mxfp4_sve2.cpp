@@ -20,7 +20,7 @@ static float e8m0_half_scale(uint8_t exponent) noexcept
 
 static void decode_mxfp4_block(const uint8_t* packed, int8_t* decoded) noexcept
 {
-    static constexpr int8_t values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    static const int8_t values[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     for (uint32_t index = 0; index < 16; ++index)
     {
         const uint8_t value = packed[index];

@@ -17,9 +17,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,7 +27,7 @@ namespace ncnn {
 class Layer;
 namespace moe {
 
-static constexpr uint64_t vulkan_weight_block_size = 64 * 1024;
+static const uint64_t vulkan_weight_block_size = 64 * 1024;
 
 NCNN_MOE_NODISCARD inline uint64_t align_up(uint64_t value, uint64_t align) noexcept
 {
@@ -68,6 +66,7 @@ NCNN_MOE_NODISCARD inline DType kv_device_dtype(DType dtype, uint32_t device_ind
 class ActivationBuffer;
 class VkGraphAllocator;
 class VkKvAllocator;
+class VkWeightAllocator;
 class VkTransferPool;
 class VkComputeBatch;
 class VulkanContext;
@@ -101,8 +100,6 @@ public:
     {
         value.init(0);
     }
-    AtomicCounter(const AtomicCounter&) = delete;
-    AtomicCounter& operator=(const AtomicCounter&) = delete;
 
     AtomicCounter& operator++() noexcept
     {
@@ -122,6 +119,9 @@ public:
     }
 
 private:
+    AtomicCounter(const AtomicCounter&);
+    AtomicCounter& operator=(const AtomicCounter&);
+
     AtomicUint64 value;
 };
 
@@ -161,19 +161,25 @@ private:
     friend class VulkanContext;
     friend VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr& runtime) noexcept;
 
-    mutable std::mutex init_mutex;
+    mutable Mutex init_mutex;
     AtomicInt32 init_state;
     VulkanRuntimeState state;
-    mutable std::mutex ctx_mutex;
+    mutable Mutex ctx_mutex;
     std::unordered_map<VulkanContextKey, std::weak_ptr<VulkanContext>, VulkanContextKeyHash> contexts;
 };
 
 struct VkTransferSlot
 {
-    std::mutex mutex;
-    ncnn::VkAllocator* staging_allocator = nullptr;
-    ncnn::VkCompute* command = nullptr;
-    bool command_used = false;
+    VkTransferSlot()
+        : staging_allocator(0), command(0), command_used(false)
+    {
+        in_use.init(0);
+    }
+
+    AtomicInt32 in_use;
+    ncnn::VkAllocator* staging_allocator;
+    ncnn::VkCompute* command;
+    bool command_used;
 
     ncnn::VkMat upload;
     ncnn::VkMat download;
@@ -192,12 +198,13 @@ struct VkTransferSlot
 class VkTransferLease
 {
 public:
-    VkTransferLease(VkTransferSlot& slot, std::unique_lock<std::mutex> lock);
+    explicit VkTransferLease(VkTransferSlot& slot);
+    ~VkTransferLease();
 
-    VkTransferLease(const VkTransferLease&) = delete;
-    VkTransferLease& operator=(const VkTransferLease&) = delete;
-    VkTransferLease(VkTransferLease&&) noexcept = default;
-    VkTransferLease& operator=(VkTransferLease&&) noexcept = default;
+    VkTransferLease(VkTransferLease&& other) noexcept;
+    VkTransferLease& operator=(VkTransferLease&& other) noexcept;
+
+    void release() noexcept;
 
     NCNN_MOE_NODISCARD VkTransferSlot& slot() const noexcept
     {
@@ -205,15 +212,15 @@ public:
     }
 
 private:
-    VkTransferSlot* transfer_slot = nullptr;
-    std::unique_lock<std::mutex> lock;
+    VkTransferLease(const VkTransferLease&);
+    VkTransferLease& operator=(const VkTransferLease&);
+
+    VkTransferSlot* transfer_slot;
 };
 
 class VulkanContext
 {
 public:
-    VulkanContext(const VulkanContext&) = delete;
-    VulkanContext& operator=(const VulkanContext&) = delete;
     ~VulkanContext();
 
     NCNN_MOE_NODISCARD static std::shared_ptr<VulkanContext> acquire(uint32_t device_index,
@@ -237,7 +244,7 @@ public:
     { return vulkan_runtime; }
     NCNN_MOE_NODISCARD VulkanRuntimeState& runtime_state() noexcept
     { return vulkan_runtime->state; }
-    NCNN_MOE_NODISCARD std::mutex& command_mutex() noexcept
+    NCNN_MOE_NODISCARD Mutex& command_mutex() noexcept
     { return command_lock; }
     NCNN_MOE_NODISCARD VkTransferPool& transfer_pool() noexcept
     { return *weight_transfer_pool; }
@@ -255,6 +262,13 @@ public:
     // Persistent device-local scratch reused under command_mutex().
     // h == 0 yields a 1D view of w elements; h > 0 yields a 2D (w, h) view.
     NCNN_MOE_NODISCARD ncnn::VkMat cm2_scratch(int w, int h, size_t elemsize);
+    // persistent 12 MiB weight scratch for prefill decode to avoid mid-session reallocation
+    NCNN_MOE_NODISCARD ncnn::VkMat bf16_weight_scratch(uint64_t bytes);
+    // fixed capacity shared with projection chunking
+    static uint64_t bf16_weight_scratch_capacity() noexcept
+    {
+        return uint64_t(12) * 1024u * 1024u;
+    }
 
     NCNN_MOE_NODISCARD std::shared_ptr<const std::vector<uint32_t>> shader_binary(const char* src,
                                                                                   int len,
@@ -309,16 +323,19 @@ private:
     };
 
     struct RetiredCallbackNode;
+    typedef void (*RetireFunc)(void* userdata);
 
     friend class VkComputeBatch;
     friend std::shared_ptr<ncnn::Layer> own_vk_layer(const std::shared_ptr<VulkanContext>& ctx,
                                                      ncnn::Layer* layer,
                                                      const ncnn::Option& opt);
 
+    VulkanContext(const VulkanContext&);
+    VulkanContext& operator=(const VulkanContext&);
     VulkanContext(ncnn::VulkanDevice* device, VulkanRuntimePtr runtime, uint64_t opt_flags);
     void release_resources() noexcept;
     void load_iq_grids() noexcept;
-    void retire(std::function<void()> fn) noexcept;
+    void retire(RetireFunc fn, void* userdata) noexcept;
     void drain_retired() noexcept;
 
     // Reused under command_mutex(); each batch drains before releasing the lock.
@@ -333,16 +350,20 @@ private:
     // Growable device-local pool for long-lived KV rings and CM2 scratch.
     std::unique_ptr<VkKvAllocator> kv_alloc;
     ncnn::VkMat cm2_scratch_buffer;
+    ncnn::VkMat bf16_weight_scratch_buffer;
+    // Dedicated device allocator for the decoded-weight scratch: sharing the KV
+    // pool with it changed KV ring placement and slowed subsequent decode.
+    std::unique_ptr<VkWeightAllocator> bf16_weight_alloc;
     // Immutable IQ grid codebooks for native quantized decoders.
     ncnn::VkMat iq_grid_buffer;
 
-    std::mutex command_lock;
+    Mutex command_lock;
     std::shared_ptr<void> host_offload_pool;
     std::array<VkTransferSlot, 2> transfer_slots;
     AtomicUint64 next_transfer_slot;
     std::unique_ptr<VkTransferPool> weight_transfer_pool;
 
-    mutable std::mutex pipeline_cache_mutex;
+    mutable Mutex pipeline_cache_mutex;
     std::unordered_map<ShaderKey, std::shared_ptr<const std::vector<uint32_t>>, ShaderKeyHash> shader_binaries;
     std::unordered_map<ShaderKey, std::shared_ptr<ncnn::Pipeline>, ShaderKeyHash> pipelines;
 
@@ -542,7 +563,9 @@ void compute_yarn_inv_freq(uint32_t rope_dim, uint32_t active_dim, float theta,
 class VulkanRuntime
 {
 public:
-    VulkanRuntime() noexcept = default;
+    VulkanRuntime() noexcept
+    {
+    }
 };
 
 #endif // NCNN_MOE_WITH_VULKAN

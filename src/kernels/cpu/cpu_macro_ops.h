@@ -1,11 +1,11 @@
 #ifndef NCNN_MOE_KERNELS_CPU_MACRO_OPS_H
 #define NCNN_MOE_KERNELS_CPU_MACRO_OPS_H
 
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/types.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 namespace ncnn {
@@ -19,7 +19,9 @@ struct QnKPack;
 class CpuPack
 {
 public:
-    virtual ~CpuPack() = default;
+    virtual ~CpuPack()
+    {
+    }
     NCNN_MOE_NODISCARD virtual uint64_t bytes() const noexcept = 0;
 };
 
@@ -32,12 +34,26 @@ enum class WeightResidencyPolicy : uint8_t
     HybridDual
 };
 
+// lock-free QnK pack sidecar retaining replaced pointers until model destruction
+struct CpuQnkSidecar
+{
+    AtomicPtr active;
+    std::vector<const QnKPack*> retired;
+};
+
 struct CpuOperatorArtifacts
 {
-    mutable std::shared_ptr<const Mxfp4Q8PackedMatrix> mxfp4_q8_packed;
-    mutable std::shared_ptr<const QnKPack> qnk_packed;
-    mutable std::shared_ptr<const CpuPack> packed;
-    WeightResidencyPolicy residency = WeightResidencyPolicy::HostOnly;
+    CpuOperatorArtifacts() noexcept;
+    ~CpuOperatorArtifacts();
+    CpuOperatorArtifacts(const CpuOperatorArtifacts& other) noexcept;
+    CpuOperatorArtifacts& operator=(const CpuOperatorArtifacts& other) noexcept;
+    CpuOperatorArtifacts(CpuOperatorArtifacts&& other) noexcept;
+    CpuOperatorArtifacts& operator=(CpuOperatorArtifacts&& other) noexcept;
+
+    mutable AtomicPtr mxfp4_q8_packed;
+    mutable CpuQnkSidecar qnk_packed;
+    mutable AtomicPtr packed;
+    WeightResidencyPolicy residency;
 
     NCNN_MOE_NODISCARD bool allows_cpu_pack(uint64_t weight_bytes = 0,
                                             bool explicit_opt = false) const noexcept
@@ -49,12 +65,7 @@ struct CpuOperatorArtifacts
         return true;
     }
 
-    void release_host_packs() const noexcept
-    {
-        mxfp4_q8_packed.reset();
-        qnk_packed.reset();
-        packed.reset();
-    }
+    void release_host_packs() const noexcept;
 };
 
 // Returns opaque CPU packed-weight sidecars from `op`, keeping compute
@@ -75,7 +86,7 @@ struct CpuMacroOps
                        float* out,
                        size_t out_stride,
                        int threads,
-                       std::shared_ptr<const CpuPack>* pack,
+                       AtomicPtr* pack,
                        bool allow_pack) = nullptr;
 
     // Row-wise RMSNorm, LayerNorm, and Softmax whole-operator entries.

@@ -23,7 +23,9 @@ namespace moe {
 
 struct Mxfp4Task;
 struct Mxfp4Scratch;
+struct CpuQnkSidecar;
 struct Mxfp4Q8PackedMatrix;
+struct AtomicPtr;
 struct LayerCache;
 
 // Causal depthwise convolution over cached [tap][channel] state, shared by the
@@ -125,9 +127,10 @@ void float8_linear_quantized_into(const TensorData& matrix,
                                   uint64_t optimization_flags);
 
 bool cpu_mxfp4_q8_enabled(uint64_t optimization_flags) noexcept;
-std::shared_ptr<const Mxfp4Q8PackedMatrix>
+const Mxfp4Q8PackedMatrix*
 get_mxfp4_q8_packed_weights(const TensorData& matrix,
-                            std::shared_ptr<const Mxfp4Q8PackedMatrix>* sidecar,
+                            AtomicPtr* sidecar,
+                            Mxfp4Q8PackedMatrix* fallback_storage,
                             uint32_t block_count,
                             size_t row_count);
 

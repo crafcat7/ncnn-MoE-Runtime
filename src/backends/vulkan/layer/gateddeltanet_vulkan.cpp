@@ -23,7 +23,6 @@
 #include <array>
 #include <cstddef>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -226,7 +225,7 @@ public:
                           const ncnn::VkMat& snapshot_recurrent)
     {
         VulkanRuntimeState& runtime_state = vulkan_context->runtime_state();
-        std::mutex& command_mutex = vulkan_context->command_mutex();
+        Mutex& command_mutex = vulkan_context->command_mutex();
         command_mutex.lock();
         ncnn::VkCompute cmd(vulkan_context->device());
         cmd.record_clone(snapshot_convolution, convolution, opt);
@@ -344,7 +343,9 @@ RecurrentWork_vulkan::RecurrentWork_vulkan()
 {
 }
 
-RecurrentWork_vulkan::~RecurrentWork_vulkan() = default;
+RecurrentWork_vulkan::~RecurrentWork_vulkan()
+{
+}
 
 void RecurrentWork_vulkan::mark_submit_failed() noexcept
 {
@@ -463,7 +464,7 @@ bool forward_recurrent(const std::shared_ptr<VulkanContext>& context,
     const DType projected_dtype = projected.dtype();
     projected.reset(input.rows(), output_columns, false);
     RecurrentWork_vulkan work;
-    std::mutex& command_mutex = context->command_mutex();
+    Mutex& command_mutex = context->command_mutex();
     command_mutex.lock();
     const bool submitted = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -563,14 +564,18 @@ RecurrentState_vulkan::RecurrentState_vulkan()
 {
 }
 
-RecurrentState_vulkan::~RecurrentState_vulkan() = default;
+RecurrentState_vulkan::~RecurrentState_vulkan()
+{
+}
 
 GatedDeltaNet_vulkan::GatedDeltaNet_vulkan()
     : d(new Implementation)
 {
 }
 
-GatedDeltaNet_vulkan::~GatedDeltaNet_vulkan() = default;
+GatedDeltaNet_vulkan::~GatedDeltaNet_vulkan()
+{
+}
 
 std::shared_ptr<RecurrentState_vulkan>
 RecurrentState_vulkan::create(const std::shared_ptr<VulkanContext>& context,
@@ -813,7 +818,7 @@ bool RecurrentState_vulkan::download(std::vector<float>& convolution,
         return false;
     }
 
-    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool downloaded = [&]() -> bool {
         ncnn::VkCompute& cmd = *transfer_slot.command;
@@ -1119,7 +1124,7 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
     implementation.constants[13].u32 = implementation.fused_columns;
 
     {
-        std::mutex& cmd_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& cmd_mutex = implementation.vulkan_context->command_mutex();
         cmd_mutex.lock();
         const GatedDeltaPipelineSpec required[] = {
             {gated_delta_conv_shader, static_cast<int>(sizeof(gated_delta_conv_shader) - 1), &implementation.conv},
@@ -1230,7 +1235,7 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
     upload_option.blob_vkallocator = implementation.weight_allocator.get();
     upload_option.workspace_vkallocator = implementation.weight_allocator.get();
     upload_option.staging_vkallocator = implementation.weight_staging_allocator.get();
-    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool uploaded = [&]() -> bool {
         ncnn::VkTransfer cmd(implementation.vulkan_context->device());
@@ -1536,7 +1541,7 @@ bool GatedDeltaNet_vulkan::replay_window(LayerCache& cache, size_t rows) const
     Implementation& implementation = *d;
 
     VulkanRuntimeState& runtime_state = implementation.vulkan_context->runtime_state();
-    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool replayed = [&]() -> bool {
         if (!cache.recurrent_device_state)
@@ -1748,7 +1753,7 @@ GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entr
         for (const GatedDeltaBatchEntry_vulkan& entry : entries)
             entry.projected->reset(1, output_columns, false);
 
-        std::mutex& cmd_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& cmd_mutex = implementation.vulkan_context->command_mutex();
         cmd_mutex.lock();
         std::vector<RecurrentState_vulkan::Implementation*> transaction_states;
         bool recording_active = false;

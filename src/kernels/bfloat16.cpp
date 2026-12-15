@@ -3,10 +3,10 @@
 #include "engine/cpu.h"
 #include "kernels/cpu/cpu_ops.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -74,7 +74,7 @@ Bf16Status f32_bytes_to_bf16_checked(uint16_t* dst,
     if (n == 0)
         return Bf16Status::Ok;
 #if defined(_OPENMP)
-    constexpr size_t k_chunk = 16384;
+    const size_t k_chunk = 16384;
     if (parallel && n >= 65536 && omp_in_parallel() == 0)
     {
         const size_t nchunks = (n + k_chunk - 1) / k_chunk;
@@ -82,24 +82,24 @@ Bf16Status f32_bytes_to_bf16_checked(uint16_t* dst,
                                   std::max(1, static_cast<int>(cpu_openmp_thread_limit())));
         if (team > 1)
         {
-            std::atomic<uint8_t> err{0};
+            AtomicInt32 err;
+            err.init(0);
             const int64_t total = static_cast<int64_t>(nchunks);
 #pragma omp parallel for schedule(static) num_threads(team)
             for (int64_t c = 0; c < total; ++c)
             {
-                if (err.load(std::memory_order_relaxed) != 0)
+                if (err.load() != 0)
                     continue;
                 const size_t off = static_cast<size_t>(c) * k_chunk;
                 const size_t chunk = std::min(k_chunk, n - off);
                 const Bf16Status st = cvt_f32_bytes_slice(dst + off, src + off * sizeof(float), chunk);
                 if (st != Bf16Status::Ok)
                 {
-                    uint8_t expected = 0;
-                    err.compare_exchange_strong(expected, static_cast<uint8_t>(st),
-                                                std::memory_order_relaxed);
+                    int32_t expected = 0;
+                    err.compare_exchange(&expected, static_cast<int32_t>(st));
                 }
             }
-            return static_cast<Bf16Status>(err.load(std::memory_order_relaxed));
+            return static_cast<Bf16Status>(err.load());
         }
     }
 #else

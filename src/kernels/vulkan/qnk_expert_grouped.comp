@@ -241,6 +241,58 @@ float qnk_k4_unit(uint qw0, uint qw1, uint hw0, uint hw1, bool has_high,
     return scale * float(value) - min_val;
 }
 
+// IQ4_NL codebook used by IQ4_XS (same table as qnk_projection.comp).
+const int grouped_iq4_nl_values[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
+                                              1, 13, 25, 38, 53, 69, 89, 113);
+
+// One IQ4_XS value of the eight consecutive columns a lane owns.
+float qnk_iq4xs_unit(uint qw0, uint qw1, uint nibble_shift, float scale, uint offset)
+{
+    const uint qbyte = ((offset < 4u ? qw0 : qw1) >> ((offset & 3u) * 8u)) & 255u;
+    const uint code = (qbyte >> nibble_shift) & 15u;
+    return scale * float(grouped_iq4_nl_values[code]);
+}
+
+// One Q6_K value of the eight consecutive columns a lane owns (six-bit groups
+// with signed scales, matching qnk_projection.comp's tile path bit for bit).
+float qnk_q6_unit(uvec2 low_w, uvec2 high_w, uint low_shift, uint high_shift,
+                  float scale, uint offset)
+{
+    const uint shift = (offset & 3u) * 8u;
+    const uint low_b = ((offset < 4u ? low_w.x : low_w.y) >> shift) & 255u;
+    const uint high_b = ((offset < 4u ? high_w.x : high_w.y) >> shift) & 255u;
+    const uint val = ((low_b >> low_shift) & 15u) | (((high_b >> high_shift) & 3u) << 4u);
+    return scale * float(int(val) - 32);
+}
+
+float qnk_signed_byte(uint value)
+{
+    return value >= 128u ? float(int(value) - 256) : float(value);
+}
+
+void qnk_decode_q6_grouped(uint base, uint lane, out vec4 low, out vec4 high)
+{
+    const uint super_id = lane >> 4u;
+    const uint group_id = (lane >> 2u) & 3u;
+    const uint sublane_base = (lane & 3u) * 8u;
+    const uint low_off = super_id * 64u + ((group_id & 1u) != 0u ? 32u : 0u) + sublane_base;
+    const uint high_off = 128u + super_id * 32u + sublane_base;
+    const uint low_shift = group_id >= 2u ? 4u : 0u;
+    const uint high_shift = group_id * 2u;
+    const uint scale_off = 192u + (lane >> 1u);
+    const float scale = qnk_f16(base + 208u) * qnk_signed_byte(qnk_byte(base + scale_off));
+    const uvec2 low_w = uvec2(qnk_u32(base + low_off), qnk_u32(base + low_off + 4u));
+    const uvec2 high_w = uvec2(qnk_u32(base + high_off), qnk_u32(base + high_off + 4u));
+    low = vec4(qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 0u),
+               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 1u),
+               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 2u),
+               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 3u));
+    high = vec4(qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 4u),
+                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 5u),
+                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 6u),
+                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 7u));
+}
+
 // Eight tiled rows accumulate in the same order as qnk_projection.comp so the
 // grouped dispatch reproduces its results bit for bit.
 void grouped_accumulate8(vec4 low, vec4 high, uint first_column, uint token, uint row_end,
@@ -353,6 +405,44 @@ void main()
                                        qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 5u),
                                        qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 6u),
                                        qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 7u));
+                grouped_accumulate8(low, high, block * 256u + lane * 8u, token, row_end, sums, sums1);
+            }
+        }
+        else if (weight_type == 4u)
+        {
+            // Q6_K: two 128-byte nibble halves plus the packed high bits, with a
+            // signed scale byte per 16-value group.
+            for (uint block = 0u; block < p.block_count; ++block)
+            {
+                const uint block_offset = matrix_row + block * p.block_bytes;
+                vec4 low;
+                vec4 high;
+                qnk_decode_q6_grouped(block_offset, lane, low, high);
+                grouped_accumulate8(low, high, block * 256u + lane * 8u, token, row_end, sums, sums1);
+            }
+        }
+        else if (weight_type == 15u)
+        {
+            // IQ4_XS: 136-byte blocks with a six-bit signed sub-block scale and
+            // the shared IQ4_NL codebook.
+            const uint subblock = lane >> 2u;
+            const uint nibble_shift = ((lane >> 1u) & 1u) * 4u;
+            const uint q_off = 8u + subblock * 16u + (lane & 1u) * 8u;
+            for (uint block = 0u; block < p.block_count; ++block)
+            {
+                const uint base = matrix_row + block * p.block_bytes;
+                const uint scale_low = (qnk_byte(base + 4u + (subblock >> 1u)) >> ((subblock & 1u) * 4u)) & 15u;
+                const uint scale_high = (qnk_u16(base + 2u) >> (subblock * 2u)) & 3u;
+                const float scale = qnk_f16(base) * float(int(scale_low | (scale_high << 4u)) - 32);
+                const uvec2 q_words = uvec2(qnk_u32(base + q_off), qnk_u32(base + q_off + 4u));
+                const vec4 low = vec4(qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 0u),
+                                      qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 1u),
+                                      qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 2u),
+                                      qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 3u));
+                const vec4 high = vec4(qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 4u),
+                                       qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 5u),
+                                       qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 6u),
+                                       qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 7u));
                 grouped_accumulate8(low, high, block * 256u + lane * 8u, token, row_end, sums, sums1);
             }
         }

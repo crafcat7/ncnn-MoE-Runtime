@@ -129,6 +129,7 @@ set(NCNN_MOE_SOURCES
     src/engine/expert.cpp
     src/engine/expertbackend.cpp
     src/engine/modelloader.cpp
+    src/engine/platform.cpp
     src/engine/runtime.cpp
     src/engine/sampler.cpp
     src/engine/scheduler.cpp
@@ -707,6 +708,7 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/qsa_scores.comp
         src/kernels/vulkan/qsa_select.comp
         src/kernels/vulkan/qsa_attention.comp
+        src/kernels/vulkan/qsa_attention_prefill.comp
         src/kernels/vulkan/qsa_attention_merge.comp
         src/kernels/vulkan/qsa_copy.comp
         src/kernels/vulkan/activation_rms_norm.comp
@@ -741,7 +743,11 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/qnk_expert_grouped.comp
         src/kernels/vulkan/qnk_decode_q8.comp
         src/kernels/vulkan/qnk_decode_bf16.comp
+        src/kernels/vulkan/float16_gemm_cm2.comp
+        src/kernels/vulkan/fp32_to_f16.comp
+        src/kernels/vulkan/qnk_matrix_decode_f16.comp
         src/kernels/vulkan/qnk_swiglu.comp
+        src/kernels/vulkan/qnk_swiglu_grouped.comp
         src/kernels/vulkan/host_offload.comp
         src/kernels/vulkan/host_offload_accum.comp
     )
@@ -953,6 +959,7 @@ install(FILES
     include/ncnn/moe/sampler.h
     include/ncnn/moe/scheduler.h
     include/ncnn/moe/session.h
+    include/ncnn/moe/statistics.h
     include/ncnn/moe/types.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ncnn/moe
 )

@@ -8,18 +8,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
-#include <memory>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
+struct CpuQnkSidecar;
+
 // Qn_K uses 256-value blocks; Q8_K is the activation format for its dot products.
 // This is also the maximum scratch size. Native row strides use qnk_block_size.
-static constexpr uint32_t qnk_block_elements = 256;
-static constexpr uint32_t qnk_q8k_x4_block_bytes = 1168;
+static const uint32_t qnk_block_elements = 256;
+static const uint32_t qnk_q8k_x4_block_bytes = 1168;
 
-NCNN_MOE_NODISCARD inline constexpr bool qnk_uses_iq_grid(DType dtype) noexcept
+NCNN_MOE_NODISCARD inline bool qnk_uses_iq_grid(DType dtype) noexcept
 {
     return dtype == DType::IQ2XXS || dtype == DType::IQ2XS || dtype == DType::IQ2S
            || dtype == DType::IQ3XXS || dtype == DType::IQ3S || dtype == DType::IQ1S
@@ -215,7 +216,7 @@ NCNN_MOE_NODISCARD bool forward_linear_qnk(std::initializer_list<const TensorDat
                                            const ActivationBuffer& input,
                                            std::initializer_list<ActivationBuffer*> outputs,
                                            bool use_packed_weights,
-                                           Span<std::shared_ptr<const QnKPack>* const> sidecars = {},
+                                           Span<CpuQnkSidecar* const> sidecars = {},
                                            bool use_q8_activations = false,
                                            QnkQ8Input* q8_input = nullptr);
 

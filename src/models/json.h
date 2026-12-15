@@ -178,7 +178,7 @@ inline std::string json_escape(StringView value)
         default:
             if (static_cast<unsigned char>(character) < 0x20)
             {
-                constexpr char hex[] = "0123456789abcdef";
+                static const char hex[] = "0123456789abcdef";
                 const unsigned char value = static_cast<unsigned char>(character);
                 result += "\\u00";
                 result.push_back(hex[value >> 4]);

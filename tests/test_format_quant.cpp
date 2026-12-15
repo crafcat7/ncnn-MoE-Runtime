@@ -516,8 +516,9 @@ static int test_native_awq_preflight()
         RuntimeInfo info;
         info.physical_memory_size = option_cases[i].physical_memory_size;
         uint32_t map_calls = 0;
-        std::vector<std::shared_ptr<ModelAdapter>> adapters;
-        adapters.push_back(std::make_shared<PreflightTestAdapter>(map_calls));
+        PreflightTestAdapter adapter(map_calls);
+        std::vector<ModelAdapter*> adapters;
+        adapters.push_back(&adapter);
         CompiledModel compiled;
         ModelLoader loader(info, adapters, option_cases[i].option, compiled);
         const Result<void> loaded = loader.load(FilePath());
@@ -556,22 +557,23 @@ static int test_native_awq_preflight()
     {
         uint32_t map_calls = 0;
         Runtime runtime;
-        runtime.register_adapter(std::make_shared<PreflightTestAdapter>(map_calls));
+        runtime.register_adapter(new PreflightTestAdapter(map_calls));
         Option opt;
         if (explicit_cache != 0)
             opt.expert_cache_size = 1;
         else
             opt.expert_memory_mode = ExpertMemoryMode::OnDemand;
-        const Result<std::shared_ptr<Model>> model = runtime.load_model(dir, opt);
-        TEST_CHECK(!model && model.error().code == ErrorCode::UnsupportedModel);
+        Model model;
+        TEST_CHECK(runtime.load_model(dir.c_str(), &model, opt) == NCNN_MOE_ERR_UNSUPPORTED);
         TEST_CHECK(map_calls == 0);
     }
 
     {
         uint32_t map_calls = 0;
         RuntimeInfo info;
-        std::vector<std::shared_ptr<ModelAdapter>> adapters;
-        adapters.push_back(std::make_shared<PreflightTestAdapter>(map_calls, DType::Q4_0, true));
+        PreflightTestAdapter adapter(map_calls, DType::Q4_0, true);
+        std::vector<ModelAdapter*> adapters;
+        adapters.push_back(&adapter);
         Option opt;
         opt.optimization_flags |= OptimizationCpuPackedWeights;
         CompiledModel compiled;

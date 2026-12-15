@@ -129,7 +129,9 @@ ExpertResidencyCoordinator::ExpertResidencyCoordinator()
 {
 }
 
-ExpertResidencyCoordinator::~ExpertResidencyCoordinator() = default;
+ExpertResidencyCoordinator::~ExpertResidencyCoordinator()
+{
+}
 
 std::shared_ptr<const void> ExpertResidencyCoordinator::register_copy(StringView key, bool device) noexcept
 {

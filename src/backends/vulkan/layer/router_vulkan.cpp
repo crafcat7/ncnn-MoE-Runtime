@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -49,7 +48,9 @@ Router_vulkan::Router_vulkan()
 {
 }
 
-Router_vulkan::~Router_vulkan() = default;
+Router_vulkan::~Router_vulkan()
+{
+}
 
 uint32_t Router_vulkan::selected_columns(uint32_t top_k) noexcept
 {
@@ -99,7 +100,7 @@ std::shared_ptr<Router_vulkan> Router_vulkan::create(const TensorData& weight,
             return {};
     }
 
-    std::mutex& cmd_mutex = impl.context->command_mutex();
+    Mutex& cmd_mutex = impl.context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try

@@ -782,7 +782,8 @@ static Result<void> propose_mtp(const CompiledModel& model,
                                 SessionState& state,
                                 uint64_t position_offset,
                                 SpeculativeProposal& proposal,
-                                const SpeculativeSampler& sampler)
+                                SpeculativeSamplerFunc sampler,
+                                void* sampler_userdata)
 {
     if (!sampler)
     {
@@ -924,7 +925,8 @@ static Result<void> propose_mtp(const CompiledModel& model,
                 throw;
             }
             state.gated_residual_layer.reset();
-            auto sampled = sampler(proposal.logits[row].values());
+            const Span<const float> row_logits_span = proposal.logits[row].values();
+            Result<int32_t> sampled = sampler(row_logits_span.data(), row_logits_span.size(), sampler_userdata);
             if (!sampled)
                 return sampled.error();
             previous_token = sampled.value();
@@ -960,7 +962,8 @@ static Result<void> propose_mtp(const CompiledModel& model,
                        model.opt.optimization_flags,
                        lm_head_operator,
                        lm_head_backend);
-        auto sampled = sampler(proposal.logits[row].values());
+        const Span<const float> row_logits_span = proposal.logits[row].values();
+        Result<int32_t> sampled = sampler(row_logits_span.data(), row_logits_span.size(), sampler_userdata);
         if (!sampled)
             return sampled.error();
         previous_token = sampled.value();
@@ -981,8 +984,14 @@ static Result<void> propose_mtp(const CompiledModel& model,
     return {};
 }
 
-Result<void> propose_speculative(const CompiledModel& model, int32_t input_id, SessionStatistics& statistics, SessionState& state, uint64_t position_offset,
-                                 SpeculativeProposal& proposal, const SpeculativeSampler& sampler)
+Result<void> propose_speculative(const CompiledModel& model,
+                                 int32_t input_id,
+                                 SessionStatistics& statistics,
+                                 SessionState& state,
+                                 uint64_t position_offset,
+                                 SpeculativeProposal& proposal,
+                                 SpeculativeSamplerFunc sampler,
+                                 void* sampler_userdata)
 {
     proposal.token_ids.clear();
     proposal.confidence_logits.clear();
@@ -995,14 +1004,14 @@ Result<void> propose_speculative(const CompiledModel& model, int32_t input_id, S
     }
     if (model.speculative.kind == SpeculativeModelKind::Mtp)
     {
-        auto proposed = propose_mtp(model,
-                                    input_id,
-                                    statistics,
-                                    state,
-                                    position_offset,
-                                    proposal,
-                                    sampler);
-        return proposed;
+        return propose_mtp(model,
+                           input_id,
+                           statistics,
+                           state,
+                           position_offset,
+                           proposal,
+                           sampler,
+                           sampler_userdata);
     }
     if (!sampler)
     {
@@ -1120,7 +1129,8 @@ Result<void> propose_speculative(const CompiledModel& model, int32_t input_id, S
         {
             row_logits[token_id] += base_logits.row(row)[token_id];
         }
-        auto sampled = sampler(proposal.logits[row].values());
+        const Span<const float> row_logits_span = proposal.logits[row].values();
+        Result<int32_t> sampled = sampler(row_logits_span.data(), row_logits_span.size(), sampler_userdata);
         if (!sampled)
             return sampled.error();
         const int32_t selected = sampled.value();

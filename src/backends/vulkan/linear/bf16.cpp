@@ -15,7 +15,9 @@
 #include "kernels/vulkan/bfloat16_swiglu_down.comp.hex.h"
 #include "kernels/vulkan/bfloat16_tile_32x64.comp.hex.h"
 #include "kernels/vulkan/bfloat16_tile_64x64.comp.hex.h"
+#include "kernels/vulkan/float16_gemm_cm2.comp.hex.h"
 #include "kernels/vulkan/fp32_to_bf16.comp.hex.h"
+#include "kernels/vulkan/fp32_to_f16.comp.hex.h"
 #include "ncnn/moe/compat.h"
 
 #include <allocator.h>
@@ -34,7 +36,6 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -224,7 +225,7 @@ static bool supports_gemm_cm2_shape(const ncnn::GpuInfo& info, uint32_t wg,
         || !features.cooperativeMatrixTensorAddressing
         || properties.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize < wg
         || properties.cooperativeMatrixWorkgroupScopeReservedSharedMemory > info.max_shared_memory_size()
-        || properties.cooperativeMatrixFlexibleDimensionsMaxDimension < std::max({bm, bn, bk})
+        || properties.cooperativeMatrixFlexibleDimensionsMaxDimension < std::max(bm, std::max(bn, bk))
         || info.max_workgroup_invocations() < wg
         || info.max_workgroup_size_x() < wg
         || (info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_BASIC_BIT) == 0)
@@ -238,6 +239,53 @@ static bool supports_gemm_cm2_shape(const ncnn::GpuInfo& info, uint32_t wg,
             && property.workgroupInvocations == wg
             && property.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR
             && property.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR
+            && property.CType == VK_COMPONENT_TYPE_FLOAT32_KHR
+            && property.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR
+            && property.MGranularity != 0 && property.NGranularity != 0 && property.KGranularity != 0
+            && bm % property.MGranularity == 0 && bn % property.NGranularity == 0
+            && bk % property.KGranularity == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// F16 counterpart of supports_gemm_cm2_shape: the dense weight decoder emits F16
+// rows and the cooperative-matrix GEMM consumes native F16 operands.
+static bool supports_f16_gemm_cm2_shape(const ncnn::GpuInfo& info, uint32_t wg,
+                                        uint32_t bm, uint32_t bn, uint32_t bk) noexcept
+{
+    if (!info.support_VK_KHR_cooperative_matrix() || !info.support_fp16_storage()
+        || !info.support_cooperative_matrix()
+        || !info.support_VK_NV_cooperative_matrix2())
+    {
+        return false;
+    }
+
+    const auto& features = info.queryCooperativeMatrix2FeaturesNV();
+    const auto& properties = info.queryCooperativeMatrix2PropertiesNV();
+    if (!features.cooperativeMatrixWorkgroupScope
+        || !features.cooperativeMatrixFlexibleDimensions
+        || !features.cooperativeMatrixConversions
+        || !features.cooperativeMatrixPerElementOperations
+        || !features.cooperativeMatrixTensorAddressing
+        || properties.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize < wg
+        || properties.cooperativeMatrixWorkgroupScopeReservedSharedMemory > info.max_shared_memory_size()
+        || properties.cooperativeMatrixFlexibleDimensionsMaxDimension < std::max(bm, std::max(bn, bk))
+        || info.max_workgroup_invocations() < wg
+        || info.max_workgroup_size_x() < wg
+        || (info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_BASIC_BIT) == 0)
+    {
+        return false;
+    }
+
+    for (const auto& property : info.queryCooperativeMatrixFlexibleDimensionsSubPropertiesNV())
+    {
+        if (property.scope == VK_SCOPE_WORKGROUP_KHR
+            && property.workgroupInvocations == wg
+            && property.AType == VK_COMPONENT_TYPE_FLOAT16_KHR
+            && property.BType == VK_COMPONENT_TYPE_FLOAT16_KHR
             && property.CType == VK_COMPONENT_TYPE_FLOAT32_KHR
             && property.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR
             && property.MGranularity != 0 && property.NGranularity != 0 && property.KGranularity != 0
@@ -611,6 +659,196 @@ bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
     return true;
 }
 
+bool create_f16_cm2_gemm(const std::shared_ptr<VulkanContext>& context,
+                         const ncnn::Option& option,
+                         Cm2Gemm (&pipes)[4])
+{
+    if (!context)
+        return false;
+    ncnn::VulkanDevice* device = context->device();
+    if (device->info.subgroup_size() != 32)
+        return false;
+
+    const Bf16Cm2Geometry geometries[4] = {
+        {128, 128, 64, 256},
+        {64, 128, 64, 128},
+        {64, 64, 64, 128},
+        {32, 64, 64, 128},
+    };
+
+    ncnn::Option cast_opt = option;
+    cast_opt.use_fp16_packed = false;
+    cast_opt.use_fp16_storage = false;
+    cast_opt.use_fp16_arithmetic = false;
+    cast_opt.use_bf16_packed = false;
+    cast_opt.use_bf16_storage = false;
+    std::shared_ptr<ncnn::Pipeline> cast_pipeline;
+
+    ncnn::Option compile_option = cast_opt;
+    bool any = false;
+    for (size_t index = 0; index < 4; ++index)
+    {
+        Bf16Cm2Geometry item = geometries[index];
+        if (!supports_f16_gemm_cm2_shape(device->info, item.wg, item.bm, item.bn, item.bk))
+        {
+            if (supports_f16_gemm_cm2_shape(device->info, item.wg, item.bm, item.bn, 32u))
+                item.bk = 32u;
+            else
+                continue;
+        }
+        if (!cast_pipeline && !create_pipeline(context, fp32_to_f16_shader, static_cast<int>(sizeof(fp32_to_f16_shader) - 1), cast_opt, 0, 0, 256, cast_pipeline))
+        {
+            return false;
+        }
+
+        const uint64_t variant = static_cast<uint64_t>(item.bm)
+                                 | (static_cast<uint64_t>(item.bn) << 16)
+                                 | (static_cast<uint64_t>(item.bk) << 32)
+                                 | (static_cast<uint64_t>(item.wg) << 48)
+                                 | UINT64_C(0x2000000000000000);
+        std::vector<ncnn::vk_specialization_type> specs(3);
+        specs[0].u32 = item.bm;
+        specs[1].u32 = item.bn;
+        specs[2].u32 = item.bk;
+        if (!create_pipeline(context, float16_gemm_cm2_shader,
+                             static_cast<int>(sizeof(float16_gemm_cm2_shader) - 1),
+                             compile_option, 0, variant, static_cast<int>(item.wg),
+                             pipes[index].pipeline, specs, 32))
+        {
+            continue;
+        }
+        pipes[index].cast_pipeline = cast_pipeline;
+        pipes[index].bm = item.bm;
+        pipes[index].bn = item.bn;
+        pipes[index].bk = item.bk;
+        pipes[index].wg = item.wg;
+        any = true;
+    }
+    return any;
+}
+
+bool record_f16_cm2_gemm(const Cm2Gemm (&pipes)[4],
+                         const ncnn::VkMat& in,
+                         const ncnn::VkMat& w,
+                         const ncnn::VkMat& bias,
+                         bool has_bias,
+                         ncnn::VkMat& out,
+                         const TileShape& shape,
+                         VulkanContext* context,
+                         ncnn::VkCompute& command,
+                         std::vector<ncnn::VkMat>& bindings,
+                         std::vector<ncnn::vk_constant_type>& constants,
+                         const ncnn::VkMat* res,
+                         bool* res_fused)
+{
+    const uint32_t stride = shape.stride != 0 ? shape.stride : shape.n;
+    if (shape.rows < 8 || shape.k == 0 || shape.n == 0
+        || (shape.k & 1u) != 0 || shape.groups != 1
+        || stride < static_cast<uint64_t>(shape.offset) + shape.n
+        || in.empty() || in.elemsize != sizeof(float) || in.elempack != 1
+        || w.empty() || w.elempack != 1
+        || out.empty() || out.elempack != 1
+        || out.buffer_capacity() < static_cast<uint64_t>(stride) * shape.rows * out.elemsize)
+    {
+        return false;
+    }
+
+    const Cm2Gemm* selected = nullptr;
+    if (shape.rows < 48 && pipes[3].pipeline)
+    {
+        selected = &pipes[3];
+    }
+    else
+    {
+        if (shape.rows >= 128 && pipes[0].pipeline)
+        {
+            const uint64_t bm0 = (shape.rows + pipes[0].bm - 1) / pipes[0].bm;
+            const uint64_t bn0 = (shape.n + pipes[0].bn - 1) / pipes[0].bn;
+            if (bm0 * bn0 >= 210)
+                selected = &pipes[0];
+        }
+        if (!selected && pipes[1].pipeline)
+        {
+            const uint64_t bm1 = (shape.rows + pipes[1].bm - 1) / pipes[1].bm;
+            const uint64_t bn1 = (shape.n + pipes[1].bn - 1) / pipes[1].bn;
+            if (bm1 * bn1 >= 140)
+                selected = &pipes[1];
+        }
+        if (!selected && pipes[2].pipeline)
+            selected = &pipes[2];
+        if (!selected && pipes[1].pipeline)
+            selected = &pipes[1];
+        if (!selected && pipes[0].pipeline)
+            selected = &pipes[0];
+        if (!selected && pipes[3].pipeline)
+            selected = &pipes[3];
+    }
+    if (!selected || !selected->pipeline)
+        return false;
+
+    const uint64_t blocks_m = (shape.rows + selected->bm - 1) / selected->bm;
+    const uint64_t blocks_n = (shape.n + selected->bn - 1) / selected->bn;
+    if (blocks_m * selected->wg > static_cast<uint64_t>(std::numeric_limits<int>::max())
+        || blocks_n > 65535u)
+    {
+        return false;
+    }
+
+    // Cast the FP32 activation rows to F16 once for the whole tile grid.
+    if (!selected->cast_pipeline || !context)
+        return false;
+    const uint64_t pair_count = (static_cast<uint64_t>(shape.rows) * shape.k) >> 1;
+    if (pair_count == 0 || pair_count > static_cast<uint64_t>(std::numeric_limits<int>::max()))
+        return false;
+    ncnn::VkMat converted = context->cm2_scratch(static_cast<int>(shape.k),
+                                                 static_cast<int>(shape.rows),
+                                                 sizeof(uint16_t));
+    if (converted.empty())
+        return false;
+
+    bindings.resize(2);
+    bindings[0] = in;
+    bindings[1] = converted;
+    constants.resize(1);
+    constants[0].u32 = static_cast<uint32_t>(pair_count);
+    ncnn::VkMat cast_dispatcher;
+    cast_dispatcher.w = static_cast<int>(pair_count);
+    cast_dispatcher.h = 1;
+    cast_dispatcher.c = 1;
+    command.record_pipeline_readonly(selected->cast_pipeline.get(), bindings, {1, 0},
+                                     constants, cast_dispatcher);
+
+    const bool has_res = res != nullptr && !res->empty()
+                         && res->dims == 2 && res->elempack == 1
+                         && res->elemsize == sizeof(float)
+                         && res->w == static_cast<int>(stride)
+                         && res->h == static_cast<int>(shape.rows);
+    bindings.resize(5);
+    bindings[0] = converted;
+    bindings[1] = w;
+    bindings[2] = bias;
+    bindings[3] = out;
+    bindings[4] = has_res ? *res : bias;
+    constants.resize(6);
+    constants[0].u32 = shape.rows;
+    constants[1].u32 = shape.n;
+    constants[2].u32 = shape.k;
+    constants[3].u32 = stride;
+    constants[4].u32 = shape.offset;
+    constants[5].u32 = (has_bias ? 1u : 0u) | (has_res ? 2u : 0u);
+
+    ncnn::VkMat dispatcher;
+    dispatcher.w = static_cast<int>(blocks_m * selected->wg);
+    dispatcher.h = static_cast<int>(blocks_n);
+    dispatcher.c = 1;
+    command.record_pipeline_readonly(selected->pipeline.get(), bindings,
+                                     {1, 0, 0, 0, has_res ? static_cast<unsigned char>(1) : static_cast<unsigned char>(0)},
+                                     constants, dispatcher);
+    if (res_fused && has_res)
+        *res_fused = true;
+    return true;
+}
+
 bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
                       const ncnn::Option& option,
                       TileGemm (&pipes)[2])
@@ -649,7 +887,7 @@ bool record_tile_gemm(const TileGemm (&pipes)[2],
                       const TileShape& shape,
                       ncnn::VkCompute& command)
 {
-    constexpr uint32_t tile_k = 16;
+    const uint32_t tile_k = 16;
     const uint32_t stride = shape.stride != 0 ? shape.stride : shape.n;
     const uint32_t group_columns = shape.groups > 1 ? shape.n / shape.groups : shape.n;
     if (shape.rows < 8 || shape.k == 0 || shape.n == 0
@@ -671,7 +909,7 @@ bool record_tile_gemm(const TileGemm (&pipes)[2],
     // is four waves on the 40-core class of device this runtime targets; the
     // 32x64 geometry doubles the count for narrow output tiles, which otherwise
     // idle most of their last wave.
-    constexpr uint64_t minimum_workgroups = 160;
+    const uint64_t minimum_workgroups = 160;
     const TileGemm* selected = nullptr;
     const TileGemm* fallback = nullptr;
     for (const TileGemm& candidate : pipes)
@@ -824,7 +1062,9 @@ Bfloat16Linear_vulkan::Bfloat16Linear_vulkan()
 {
 }
 
-Bfloat16Linear_vulkan::~Bfloat16Linear_vulkan() = default;
+Bfloat16Linear_vulkan::~Bfloat16Linear_vulkan()
+{
+}
 
 uint64_t Bfloat16Linear_vulkan::shape_storage_bytes(uint32_t output_columns, uint32_t input_columns,
                                                     uint64_t alignment) noexcept
@@ -1028,7 +1268,7 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
     bool cm2_ready = false;
     bool pipeline_ready = false;
     {
-        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
         if (create_bf16_pipeline(implementation.vulkan_context,
                                  implementation.option,
@@ -1100,7 +1340,7 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
     }
     else
     {
-        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
         ncnn::VkTransfer command(device);
         command.record_upload(packed, implementation.packed, upload_option);
@@ -1118,7 +1358,7 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
     {
         // Pipeline creation and the weight upload both submit through the shared
         // context; the QNK path takes this same lock.
-        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
         (void)create_coop_gemm(implementation.vulkan_context, implementation.option,
                                input_columns, output_columns, cooperative_weights,
@@ -1423,7 +1663,7 @@ bool Bfloat16Linear_vulkan::prepare_rms_norm(const TensorData& weight,
 
     bool uploaded = false;
     {
-        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
         ncnn::VkTransfer command(implementation.vulkan_context->device());
         command.record_upload(values, implementation.rms_norm_weight, upload_option);
@@ -1845,7 +2085,7 @@ bool Bfloat16Linear_vulkan::forward(const ActivationBuffer& input,
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), implementation.output_columns, false);
 
-    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -1935,7 +2175,7 @@ bool Bfloat16Linear_vulkan::forward_rms_norm_chain(const ActivationBuffer& input
     const DType output_dtype = output.dtype();
     output.reset(input.rows(), implementation.output_columns, false);
 
-    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -2034,7 +2274,7 @@ bool Bfloat16Linear_vulkan::forward_parallel(const ActivationBuffer& input,
     output.reset(input.rows(), first.output_columns, false);
     parallel_output.reset(input.rows(), parallel.output_columns, false);
 
-    std::mutex& command_mutex = first.vulkan_context->command_mutex();
+    Mutex& command_mutex = first.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -2165,7 +2405,7 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
                                     : 0.0f;
     const bool has_limit = clamped_limit > 0.0f;
 
-    std::mutex& command_mutex = first.vulkan_context->command_mutex();
+    Mutex& command_mutex = first.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         if (!ensure_bf16_swiglu_down_pipe(first, activation, has_limit, apply_router_gate, first.swiglu_interleaved))
@@ -2373,7 +2613,7 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain_device(const DeviceTensor_vulka
     VkTransferLease lease = context->acquire_transfer_slot();
     VkTransferSlot& slot = lease.slot();
 
-    std::mutex& command_mutex = context->command_mutex();
+    Mutex& command_mutex = context->command_mutex();
     command_mutex.lock();
     if (slot.command_used && slot.command->reset() != 0)
     {
@@ -2434,7 +2674,9 @@ Bfloat16Expert_vulkan::Bfloat16Expert_vulkan()
 {
 }
 
-Bfloat16Expert_vulkan::~Bfloat16Expert_vulkan() = default;
+Bfloat16Expert_vulkan::~Bfloat16Expert_vulkan()
+{
+}
 
 uint32_t Bfloat16Expert_vulkan::output_columns() const noexcept
 {
@@ -2518,7 +2760,7 @@ Bfloat16Expert_vulkan::create_with_allocator(const TensorData& gate_up,
     const bool has_limit = (activation == ExpertActivation::DeepSeekSwiGlu
                             || activation == ExpertActivation::GptOssSwiGlu)
                            && activation_limit > 0.0f;
-    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ready = ensure_bf16_swiglu_down_pipe(gate, activation, has_limit, false, interleaved_gate_up_rows);
     command_mutex.unlock();
@@ -2624,7 +2866,7 @@ bool Bfloat16Expert_vulkan::forward_batch(Span<const Bfloat16Expert_vulkan*> exp
     }
     (void)bind_host_in(transfer_slot.upload);
 
-    std::mutex& command_mutex = first_expert.vulkan_context->command_mutex();
+    Mutex& command_mutex = first_expert.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;

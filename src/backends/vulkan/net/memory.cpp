@@ -202,7 +202,7 @@ static uint32_t effective_submission_rows(const CompiledModel& model, uint32_t o
     {
         // Live replanning may narrow the budget, but a copied model that
         // overrides the prepared value must not inherit a wider one.
-        const uint32_t live = model.graph_resources->resident_submission_rows.load(std::memory_order_acquire);
+        const uint32_t live = static_cast<uint32_t>(model.graph_resources->resident_submission_rows.load());
         if (live != 0)
             return model.resident_submission_rows != 0
                        ? std::min(live, model.resident_submission_rows)
@@ -1228,8 +1228,9 @@ const GpuResourcePlan* ResourcePlanner::find(uint32_t device) const
 Result<bool> prepare_resource_group(CompiledModel& model, ResourcePlanner& resources,
                                     uint32_t device, GpuResourceRequest request,
                                     CompiledLayerPlan* layer, const std::string& operation,
-                                    const std::function<Result<void>()>& prepare,
-                                    const std::function<bool()>& supported,
+                                    ResourcePrepareFunc prepare,
+                                    ResourceSupportedFunc supported,
+                                    void* userdata,
                                     bool allow_budget_fallback)
 {
     // Zero denotes a capability decision made before selecting a GPU product.
@@ -1251,8 +1252,8 @@ Result<bool> prepare_resource_group(CompiledModel& model, ResourcePlanner& resou
     CompiledLayerPlan previous_layer;
     if (layer)
         previous_layer = *layer;
-    const auto prepared = prepare();
-    const bool executable = prepared && supported();
+    const auto prepared = prepare(userdata);
+    const bool executable = prepared && supported(userdata);
     const bool allocation_fits = executable && resources.allocation_fits(device, request);
     if (!prepared || !executable || !allocation_fits)
     {

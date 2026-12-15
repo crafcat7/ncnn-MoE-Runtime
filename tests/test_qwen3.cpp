@@ -364,14 +364,16 @@ static void test_fixture(const FilePath& root, bool tied)
     Runtime runtime;
     Option runtime_opt;
     runtime_opt.hybrid_mode = HybridMode::CpuOnly;
-    auto loaded = runtime.load_model(root, runtime_opt);
-    check(static_cast<bool>(loaded), loaded ? "" : loaded.error().message);
-    auto session = runtime.create_session(loaded.value());
-    check(static_cast<bool>(session), session ? "" : session.error().message);
+    Model loaded;
+    check(runtime.load_model(root.c_str(), &loaded, runtime_opt) == NCNN_MOE_OK, runtime.last_error());
+    Session session;
+    check(runtime.create_session(&loaded, &session) == NCNN_MOE_OK, runtime.last_error());
     const std::vector<int32_t> ids = {1, 2, 4};
-    auto prefill = session.value()->prefill(ids);
-    check(static_cast<bool>(prefill), prefill ? "" : prefill.error().message);
-    check_logits(prefill.value().logits, reference_logits(tensors, ids, tied).back(), "registered runtime adapter");
+    Prefill prefill = session.create_prefill();
+    check(prefill.run(ids.data(), ids.size(), 1) == NCNN_MOE_OK, prefill.last_error());
+    std::vector<float> prefill_logits(prefill.logits_size());
+    check(prefill.extract_logits(&prefill_logits[0], prefill_logits.size()) == NCNN_MOE_OK, "extract_logits");
+    check_logits(prefill_logits, reference_logits(tensors, ids, tied).back(), "registered runtime adapter");
 
     ModelPackage missing_package = package;
     missing_package.root = root / "missing_norm";
@@ -458,9 +460,9 @@ static void test_gpu_fixture(const FilePath& root, uint32_t device_index)
     opt.hybrid_mode = HybridMode::HybridExperts;
     opt.vulkan_device_index = device_index;
     opt.optimization_flags &= ~OptimizationCpuFastSilu;
-    auto loaded = runtime.load_model(root, opt);
-    check(static_cast<bool>(loaded), loaded ? "" : loaded.error().message);
-    const auto& compiled = model_compiled(*loaded.value());
+    Model loaded;
+    check(runtime.load_model(root.c_str(), &loaded, opt) == NCNN_MOE_OK, runtime.last_error());
+    const auto& compiled = model_compiled(loaded);
     check(compiled.resident_submission_rows > 0, "supported dense model did not select continuous GPU execution");
     check(!compiled.expert_backend, "resident dense model allocated a routed Expert cache");
     for (const auto& layer : compiled.net.layer_plans)
@@ -469,11 +471,11 @@ static void test_gpu_fixture(const FilePath& root, uint32_t device_index)
     auto check_gpu_mode = [&](HybridMode requested, bool check_decode, const char* label) {
         Option mode_opt = opt;
         mode_opt.hybrid_mode = requested;
-        auto loaded = runtime.load_model(root, mode_opt);
-        check(static_cast<bool>(loaded), loaded ? "" : loaded.error().message);
-        check(loaded.value()->hybrid_mode() == HybridMode::GpuOnly,
+        Model mode_loaded;
+        check(runtime.load_model(root.c_str(), &mode_loaded, mode_opt) == NCNN_MOE_OK, runtime.last_error());
+        check(mode_loaded.hybrid_mode() == HybridMode::GpuOnly,
               std::string(label) + " load did not converge to HybridMode::GpuOnly");
-        for (const auto& node : model_compiled(*loaded.value()).net.layers)
+        for (const auto& node : model_compiled(mode_loaded).net.layers)
         {
             if (node.kind == LayerKind::Attention || node.kind == LayerKind::DenseFfn
                 || node.kind == LayerKind::ExpertGroup || node.kind == LayerKind::SharedExpertGroup
@@ -484,19 +486,25 @@ static void test_gpu_fixture(const FilePath& root, uint32_t device_index)
                       std::string(label) + " node was not locked to Vulkan");
             }
         }
-        auto session = runtime.create_session(loaded.value());
-        check(static_cast<bool>(session), session ? "" : session.error().message);
+        Session mode_session;
+        check(runtime.create_session(&mode_loaded, &mode_session) == NCNN_MOE_OK, runtime.last_error());
         std::vector<int32_t> prompt = {1, 2, 4, 3, 5};
-        auto prefill = session.value()->prefill(prompt);
-        check(static_cast<bool>(prefill), prefill ? "" : prefill.error().message);
-        check_logits(prefill.value().logits, reference_logits(tensors, prompt, true).back(),
+        Prefill mode_prefill = mode_session.create_prefill();
+        check(mode_prefill.run(prompt.data(), prompt.size(), 1) == NCNN_MOE_OK, mode_prefill.last_error());
+        std::vector<float> mode_prefill_logits(mode_prefill.logits_size());
+        check(mode_prefill.extract_logits(&mode_prefill_logits[0], mode_prefill_logits.size()) == NCNN_MOE_OK,
+              "extract_logits");
+        check_logits(mode_prefill_logits, reference_logits(tensors, prompt, true).back(),
                      std::string(label) + " prefill");
         if (check_decode)
         {
-            auto decoded = session.value()->decode(6);
-            check(static_cast<bool>(decoded), decoded ? "" : decoded.error().message);
+            Decode mode_decode = mode_session.create_decode();
+            check(mode_decode.step(6, 1) == NCNN_MOE_OK, mode_decode.last_error());
+            std::vector<float> mode_decode_logits(mode_decode.logits_size());
+            check(mode_decode.extract_logits(&mode_decode_logits[0], mode_decode_logits.size()) == NCNN_MOE_OK,
+                  "extract_logits");
             prompt.push_back(6);
-            check_logits(decoded.value().logits, reference_logits(tensors, prompt, true).back(),
+            check_logits(mode_decode_logits, reference_logits(tensors, prompt, true).back(),
                          std::string(label) + " decode");
         }
     };
@@ -522,15 +530,17 @@ static void test_gpu_fixture(const FilePath& root, uint32_t device_index)
     // hidden must still remain on the GPU across their fence.
     SessionOptions session_opt;
     session_opt.prefill_chunk_size = 512;
-    auto session = runtime.create_session(loaded.value(), session_opt);
-    check(static_cast<bool>(session), session ? "" : session.error().message);
+    Session session;
+    check(runtime.create_session(&loaded, &session, session_opt) == NCNN_MOE_OK, runtime.last_error());
     std::vector<int32_t> prompt(257);
     for (size_t i = 0; i < prompt.size(); ++i)
         prompt[i] = static_cast<int32_t>(i % 7 + 1);
     const auto before_long = get_vulkan_statistics(compiled.vulkan_runtime);
-    auto prefill = session.value()->prefill(prompt);
-    check(static_cast<bool>(prefill), prefill ? "" : prefill.error().message);
-    check_logits(prefill.value().logits, reference_logits(tensors, prompt, true).back(), "multi-submit dense prefill");
+    Prefill prefill = session.create_prefill();
+    check(prefill.run(prompt.data(), prompt.size(), 1) == NCNN_MOE_OK, prefill.last_error());
+    std::vector<float> prefill_logits(prefill.logits_size());
+    check(prefill.extract_logits(&prefill_logits[0], prefill_logits.size()) == NCNN_MOE_OK, "extract_logits");
+    check_logits(prefill_logits, reference_logits(tensors, prompt, true).back(), "multi-submit dense prefill");
     const auto after_long = get_vulkan_statistics(compiled.vulkan_runtime);
     check(after_long.resident_graph_submissions - before_long.resident_graph_submissions >= 2
               && after_long.batch_uploads - before_long.batch_uploads == 1
@@ -542,21 +552,24 @@ static void test_gpu_fixture(const FilePath& root, uint32_t device_index)
 
     // Public Session chunking suppresses logits for intermediate chunks.
     session_opt.prefill_chunk_size = 2;
-    session = runtime.create_session(loaded.value(), session_opt);
-    check(static_cast<bool>(session), session ? "" : session.error().message);
+    check(runtime.create_session(&loaded, &session, session_opt) == NCNN_MOE_OK, runtime.last_error());
     prompt = {1, 2, 4, 3, 5};
-    prefill = session.value()->prefill(prompt);
-    check(static_cast<bool>(prefill), prefill ? "" : prefill.error().message);
-    check_logits(prefill.value().logits, reference_logits(tensors, prompt, true).back(), "public chunked dense prefill");
-    auto decoded = session.value()->decode(6);
-    check(static_cast<bool>(decoded), decoded ? "" : decoded.error().message);
+    prefill = session.create_prefill();
+    check(prefill.run(prompt.data(), prompt.size(), 1) == NCNN_MOE_OK, prefill.last_error());
+    prefill_logits.resize(prefill.logits_size());
+    check(prefill.extract_logits(&prefill_logits[0], prefill_logits.size()) == NCNN_MOE_OK, "extract_logits");
+    check_logits(prefill_logits, reference_logits(tensors, prompt, true).back(), "public chunked dense prefill");
+    Decode decode = session.create_decode();
+    check(decode.step(6, 1) == NCNN_MOE_OK, decode.last_error());
+    std::vector<float> decode_logits(decode.logits_size());
+    check(decode.extract_logits(&decode_logits[0], decode_logits.size()) == NCNN_MOE_OK, "extract_logits");
     prompt.push_back(6);
-    check_logits(decoded.value().logits, reference_logits(tensors, prompt, true).back(), "public dense decode");
-    auto reset = session.value()->reset();
-    check(static_cast<bool>(reset), reset ? "" : reset.error().message);
-    prefill = session.value()->prefill(prompt);
-    check(static_cast<bool>(prefill), prefill ? "" : prefill.error().message);
-    check_logits(prefill.value().logits, reference_logits(tensors, prompt, true).back(), "reset dense session");
+    check_logits(decode_logits, reference_logits(tensors, prompt, true).back(), "public dense decode");
+    check(session.reset() == NCNN_MOE_OK, session.last_error());
+    check(prefill.run(prompt.data(), prompt.size(), 1) == NCNN_MOE_OK, prefill.last_error());
+    prefill_logits.resize(prefill.logits_size());
+    check(prefill.extract_logits(&prefill_logits[0], prefill_logits.size()) == NCNN_MOE_OK, "extract_logits");
+    check_logits(prefill_logits, reference_logits(tensors, prompt, true).back(), "reset dense session");
 
     // A later chunk failure must not publish partial logits or leave earlier
     // submitted in-place KV state available for an implicit retry.

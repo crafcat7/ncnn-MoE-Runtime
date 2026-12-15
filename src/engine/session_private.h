@@ -1,88 +1,86 @@
 #ifndef NCNN_MOE_SESSION_PRIVATE_H
 #define NCNN_MOE_SESSION_PRIVATE_H
 
+#include "graph/compiledmodel.h"
+#include "ncnn/moe/compat.h"
 #include "ncnn/moe/platform.h"
 #include "ncnn/moe/sampler.h"
 #include "ncnn/moe/session.h"
 #include "ncnn/moe/statistics.h"
-#include "graph/compiledmodel.h"
 #include "sessionstate.h"
-#include "ncnn/moe/compat.h"
 
-#include <chrono>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
-// Holds internal execution state, scratch buffers, and synchronization for Session.
+// internal execution state and scratch owned by Session
 class SessionPrivate
 {
 public:
     SessionPrivate();
     ~SessionPrivate();
 
-    // Initializes session state for a compiled model and session options.
     void init(std::shared_ptr<const CompiledModel> _compiled, const SessionOptions& opt);
-
-    // Releases session state and resets counters to the empty state.
     void clear();
 
-    // Returns the context length limit configured for the model descriptor.
+    bool try_acquire_busy();
+    void release_busy();
+
+    void set_error(const char* message);
+
+    const float* logits_ptr() const;
+    size_t logits_count() const;
+
     static uint32_t context_limit(const MoeModelDescriptor& descriptor) noexcept;
 
-    // Runs prefill while the caller holds mutex.
-    Result<void> prefill_unlocked(Span<const int32_t> input_ids,
-                                  const MultimodalPrefill* multimodal = nullptr,
+    Result<void> prefill_unlocked(const int32_t* input_ids,
+                                  size_t count,
+                                  const MultimodalPrefill* multimodal = 0,
                                   int compute_logits = 1);
 
-    // Runs one decode step while the caller holds mutex.
     Result<void> decode_unlocked(int32_t input_id, int compute_logits = 1);
 
-    // Samples one token while the caller holds mutex.
-    Result<SampledToken> sample_unlocked(Span<const float> logits, const SamplingOptions& opt);
+    Result<SampledToken> sample_unlocked(const float* logits, size_t vocab_size, const SamplingOptions& opt);
 
-    // Runs prefill and generation loop while the caller holds lock.
-    Result<GenerationResult> generate_unlocked(Span<const int32_t> input_ids,
-                                               const GenerationOptions& opt,
-                                               const TokenStreamCallback& on_token,
-                                               const TokenTextDecoder& decode_text,
-                                               std::unique_lock<std::mutex>& lock,
-                                               const MultimodalPrefill* multimodal = nullptr);
+    Result<void> generate_unlocked(const int32_t* input_ids,
+                                   size_t count,
+                                   const GenerationOptions& opt,
+                                   GenerationResult* out_result,
+                                   TokenStreamFunc on_token,
+                                   void* on_token_userdata,
+                                   TokenTextDecodeFunc decode_text,
+                                   void* decode_text_userdata,
+                                   const MultimodalPrefill* multimodal = 0);
 
-    // Runs speculative draft/verify generation while the caller holds lock.
-    Result<GenerationResult> generate_speculative(const GenerationOptions& opt,
-                                                  const TokenStreamCallback& on_token,
-                                                  const TokenTextDecoder& decode_text,
-                                                  std::unique_lock<std::mutex>& lock);
+    Result<void> generate_speculative(const GenerationOptions& opt,
+                                      GenerationResult* out_result,
+                                      TokenStreamFunc on_token,
+                                      void* on_token_userdata,
+                                      TokenTextDecodeFunc decode_text,
+                                      void* decode_text_userdata);
 
-    // Emits one sampled token to the callback after temporarily releasing lock.
     Result<bool> emit_token(StreamToken& token,
-                            const TokenStreamCallback& on_token,
-                            const TokenTextDecoder& decode_text,
-                            std::unique_lock<std::mutex>& lock);
+                            TokenStreamFunc on_token,
+                            void* on_token_userdata,
+                            TokenTextDecodeFunc decode_text,
+                            void* decode_text_userdata);
 
-    // Resets KV caches and execution state while the caller holds mutex.
-    int reset_unlocked(char* err_buf, size_t err_cap);
+    int reset_unlocked();
 
-    // Marks the start of a timed generation run.
     void begin_generation(uint64_t input_tokens);
-
-    // Marks the end of a timed generation run.
     void finish_generation() noexcept;
 
-    // Returns a snapshot of session counters combined with shared cache counters.
     SessionStatistics snapshot_stats() const;
-
-    // Publishes staged scratch counters and updates the committed token position.
     void commit_execution(uint64_t prefill_tokens, uint64_t decode_tokens);
 
     std::shared_ptr<const CompiledModel> compiled;
     uint64_t token_count;
     AtomicUint64 atomic_token_count;
+    AtomicInt32 busy;
+    mutable Mutex stats_mutex;
     SessionStatistics stats;
     SessionStatistics stats_scratch;
     SessionState* state;
@@ -93,15 +91,15 @@ public:
     int64_t mrope_next_position;
     RuntimeMetricCounters metrics_base;
     bool metrics_valid;
-    bool generation_active;
-    uint64_t generation_input_tokens;
-    uint64_t generation_output_tokens;
-    uint64_t generation_elapsed_microseconds;
-    std::chrono::steady_clock::time_point generation_start_time;
-    std::chrono::steady_clock::time_point generation_first_token_time;
-    mutable std::mutex mutex;
+    AtomicInt32 generation_active;
+    AtomicUint64 generation_input_tokens;
+    AtomicUint64 generation_output_tokens;
+    AtomicUint64 generation_start_us;
+    AtomicUint64 generation_first_token_us;
+    AtomicUint64 generation_elapsed_us;
     std::vector<SampledToken> speculative_target_candidates;
     std::vector<SampledToken> speculative_draft_candidates;
+    char error_message[NCNN_MOE_SESSION_ERROR_CAPACITY];
 };
 
 } // namespace moe

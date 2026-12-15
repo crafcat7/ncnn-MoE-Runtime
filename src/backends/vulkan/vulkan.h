@@ -28,7 +28,7 @@ inline uint64_t saturating_multiply_u64(uint64_t left, uint64_t right) noexcept
 
 // Opaque ownership token for one model/runtime Vulkan resource domain.
 class VulkanRuntime;
-using VulkanRuntimePtr = std::shared_ptr<VulkanRuntime>;
+typedef std::shared_ptr<VulkanRuntime> VulkanRuntimePtr;
 
 struct VulkanGraphArenaSize
 {

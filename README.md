@@ -101,6 +101,9 @@ Common options:
 --gpu-cache-mb N
 --expert-host-layers N
 --io-threads N
+--profile-expert-time    Attribute routed Expert wall-clock time (host vs device) in `stats` events
+--no-dense-decode-f16    Keep the scalar Qn_K dense projection path for prefill; by default dense
+                         projections are decoded to F16 and run through the cooperative-matrix GEMM
 ```
 
 ### Static host/GPU expert placement (`--expert-host-layers`)

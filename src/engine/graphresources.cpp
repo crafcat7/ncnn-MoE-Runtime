@@ -29,6 +29,15 @@ struct BankExpertLeases
     ExpertCacheLease up;
 };
 
+struct BankExpertLoadContext
+{
+    const CompiledModel* model;
+    const CompiledLayerPlan* layer;
+    ExpertCache* cache;
+};
+
+static Result<ExpertBankWeights_vulkan> load_bank_expert_callback(uint32_t expert, void* userdata);
+
 static std::map<uint32_t, GpuResourceRequest> graph_resource_requests(const ModelGraphMemoryPlan& graph, uint32_t sessions)
 {
     std::map<uint32_t, GpuResourceRequest> requests;
@@ -106,7 +115,7 @@ static Result<void> prepare_graph(CompiledModel& model,
     if (!allocated)
         return allocated.error();
     resources->plan = std::move(plan);
-    resources->resident_submission_rows.store(model.resident_submission_rows, std::memory_order_release);
+    resources->resident_submission_rows.store(static_cast<int32_t>(model.resident_submission_rows));
     model.graph_resources = std::move(resources);
     return {};
 }
@@ -325,8 +334,8 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
                                            : initial_free;
             // Weights-First: reserve full Expert Banks + headroom before
             // granting extra compute arena budget for multi-layer coalescing.
-            constexpr uint64_t bank_headroom = UINT64_C(256) * 1024 * 1024;
-            constexpr uint64_t max_coalesce_arena = UINT64_C(512) * 1024 * 1024;
+            const uint64_t bank_headroom = UINT64_C(256) * 1024 * 1024;
+            const uint64_t max_coalesce_arena = UINT64_C(512) * 1024 * 1024;
             const uint64_t bank_need = total <= std::numeric_limits<uint64_t>::max() - bank_headroom
                                            ? total + bank_headroom
                                            : std::numeric_limits<uint64_t>::max();
@@ -382,8 +391,8 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
                 // Bank admission leaves headroom for the attention/FFN groups
                 // that are committed after the bank. A partial chain also keeps
                 // room for the streaming cache used by its tail layers.
-                constexpr uint64_t bank_headroom = UINT64_C(256) * 1024 * 1024;
-                constexpr uint64_t streaming_reserve = UINT64_C(1024) * 1024 * 1024;
+                const uint64_t bank_headroom = UINT64_C(256) * 1024 * 1024;
+                const uint64_t streaming_reserve = UINT64_C(1024) * 1024 * 1024;
                 const bool free_heap = live.heap_usage <= live.heap_budget
                                        && pending <= live.heap_budget - live.heap_usage;
                 const uint64_t available = free_heap ? live.heap_budget - live.heap_usage - pending : 0;
@@ -454,9 +463,12 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
                         banks.push_back({});
                         continue;
                     }
-                    auto bank = ExpertBank_vulkan::create(model.gpu_expert_bank_plans[index], context, [&](uint32_t expert) {
-                        return load_bank_expert(model, layer.moe.experts.at(expert), cache);
-                    });
+                    BankExpertLoadContext load_ctx;
+                    load_ctx.model = &model;
+                    load_ctx.layer = &layer;
+                    load_ctx.cache = &cache;
+                    auto bank = ExpertBank_vulkan::create(model.gpu_expert_bank_plans[index], context,
+                                                          &load_bank_expert_callback, &load_ctx);
                     if (!bank)
                         return Error{bank.error().code, "selected resident Expert bank layer " + std::to_string(index) + " on device "
                                                             + std::to_string(device) + ": " + bank.error().message};
@@ -517,7 +529,7 @@ static Result<uint64_t> ensure_graph_locked(const CompiledModel& model,
         next_context *= 2;
     }
     const uint32_t next_sessions = std::max(sequence_count, resources.plan.sequence_count);
-    uint32_t candidate_sub_rows = resources.resident_submission_rows.load(std::memory_order_acquire);
+    uint32_t candidate_sub_rows = static_cast<uint32_t>(resources.resident_submission_rows.load());
     if (candidate_sub_rows == 0)
         candidate_sub_rows = model.resident_submission_rows;
     for (;;)
@@ -535,7 +547,7 @@ static Result<uint64_t> ensure_graph_locked(const CompiledModel& model,
         if (allocated)
         {
             if (candidate_sub_rows != 0)
-                resources.resident_submission_rows.store(candidate_sub_rows, std::memory_order_release);
+                resources.resident_submission_rows.store(static_cast<int32_t>(candidate_sub_rows));
             resources.plan = std::move(plan).value();
             return resources.plan.host_output_slot_size;
         }
@@ -594,6 +606,12 @@ Result<size_t> admit_prefill_chunk(const CompiledModel& model,
             return admitted.error();
         rows = std::max<size_t>(1, rows / 2);
     }
+}
+
+static Result<ExpertBankWeights_vulkan> load_bank_expert_callback(uint32_t expert, void* userdata)
+{
+    BankExpertLoadContext* ctx = static_cast<BankExpertLoadContext*>(userdata);
+    return load_bank_expert(*ctx->model, ctx->layer->moe.experts.at(expert), *ctx->cache);
 }
 
 } // namespace moe

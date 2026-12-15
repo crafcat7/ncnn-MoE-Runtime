@@ -82,7 +82,8 @@ private:
                                                                                       uint64_t optimization_flags,
                                                                                       uint32_t input_group_count = 1,
                                                                                       const TensorData* extra = nullptr,
-                                                                                      VkWeightBatch* upload_batch = nullptr);
+                                                                                      VkWeightBatch* upload_batch = nullptr,
+                                                                                      bool allow_decode_prefill = false);
 
     class Implementation;
 
@@ -103,7 +104,8 @@ public:
                                                                        uint32_t vulkan_device_index,
                                                                        ExpertActivation activation,
                                                                        const VulkanRuntimePtr& vulkan_runtime,
-                                                                       uint64_t optimization_flags);
+                                                                       uint64_t optimization_flags,
+                                                                       bool allow_decode_prefill = false);
     NCNN_MOE_NODISCARD static std::shared_ptr<QnkExpert_vulkan> create_separate(const TensorData& gate,
                                                                                 const TensorData* gate_bias,
                                                                                 const TensorData& up,
@@ -114,7 +116,8 @@ public:
                                                                                 uint32_t vulkan_device_index,
                                                                                 ExpertActivation activation,
                                                                                 const VulkanRuntimePtr& vulkan_runtime,
-                                                                                uint64_t optimization_flags);
+                                                                                uint64_t optimization_flags,
+                                                                                bool allow_decode_prefill = false);
     NCNN_MOE_NODISCARD static std::vector<uint64_t> scratch_elements(uint32_t intermediate_columns,
                                                                      uint32_t output_columns,
                                                                      bool separate_up,
@@ -186,7 +189,8 @@ private:
                                                                             const VulkanRuntimePtr& vulkan_runtime,
                                                                             uint64_t optimization_flags,
                                                                             bool interleaved_gate_up_rows = false,
-                                                                            VkWeightBatch* upload_batch = nullptr);
+                                                                            VkWeightBatch* upload_batch = nullptr,
+                                                                            bool allow_decode_prefill = false);
     NCNN_MOE_NODISCARD static bool forward_batch(Span<const QnkExpert_vulkan*> experts,
                                                  Span<const ActivationBuffer*> inputs,
                                                  Span<ActivationBuffer*> outputs);

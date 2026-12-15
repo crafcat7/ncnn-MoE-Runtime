@@ -4,11 +4,10 @@
 #include "ncnn/moe/compat.h"
 #include <algorithm>
 #include <cassert>
-#include <cstring>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
-#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -32,32 +31,27 @@
 namespace ncnn {
 namespace moe {
 
-static constexpr uint32_t automatic_vulkan_device_index = std::numeric_limits<uint32_t>::max();
+static const uint32_t automatic_vulkan_device_index = 0xffffffffu;
 
 class MappedFileRange;
 class ExpertCache;
 
-NCNN_MOE_NODISCARD inline bool has_flag(uint32_t flags, uint32_t flag) noexcept
-{
-    return (flags & flag) != 0;
-}
-
-NCNN_MOE_NODISCARD inline bool has_flag(uint64_t flags, uint64_t flag) noexcept
-{
-    return (flags & flag) != 0;
-}
-
 class MxFp4ByteBuffer
 {
 public:
-    MxFp4ByteBuffer() = default;
+    MxFp4ByteBuffer()
+        : length(0)
+    {
+    }
 
     MxFp4ByteBuffer(std::initializer_list<uint8_t> values)
+        : length(0)
     {
         assign(values.begin(), values.size());
     }
 
     MxFp4ByteBuffer(const MxFp4ByteBuffer& other)
+        : length(0)
     {
         assign(other.data(), other.size());
     }
@@ -186,7 +180,7 @@ private:
     }
 
     std::shared_ptr<uint8_t> storage;
-    size_t length = 0;
+    size_t length;
 };
 
 enum class DType
@@ -214,7 +208,7 @@ enum class DType
     Q5_0,
     IQ4XS,
     NvFp4,
-    // Additional GGUF block families (IQ1/IQ2/IQ3/TQ and 128/64-value legacy types).
+    // Additional GGUF block formats.
     IQ2XXS,
     IQ2XS,
     IQ2S,
@@ -228,22 +222,6 @@ enum class DType
     Q2_0
 };
 
-// Historical name for the native GGML block-quantized family. K formats and
-// IQ4_XS use 256-value blocks; NVFP4 uses 64 and the listed legacy formats use 32.
-NCNN_MOE_NODISCARD inline constexpr bool is_qnk_dtype(DType dtype) noexcept
-{
-    return dtype == DType::Q2K || dtype == DType::Q3K || dtype == DType::Q4K
-           || dtype == DType::Q5K || dtype == DType::Q6K || dtype == DType::Q8K
-           || dtype == DType::Q8_0 || dtype == DType::IQ4NL || dtype == DType::Q5_1
-           || dtype == DType::Q4_0 || dtype == DType::Q4_1 || dtype == DType::Q5_0
-           || dtype == DType::IQ4XS || dtype == DType::NvFp4
-           || dtype == DType::IQ2XXS || dtype == DType::IQ2XS || dtype == DType::IQ2S
-           || dtype == DType::IQ3XXS || dtype == DType::IQ3S
-           || dtype == DType::IQ1S || dtype == DType::IQ1M
-           || dtype == DType::TQ1_0 || dtype == DType::TQ2_0
-           || dtype == DType::Q1_0 || dtype == DType::Q2_0;
-}
-
 enum class NormType
 {
     None,
@@ -256,8 +234,7 @@ enum class RouterScoreFunction
     Softmax,
     Sigmoid,
     SqrtSoftplus,
-    // PhiMoE sparse mixer: two sequential masked softmaxes over the
-    // top-1 and top-2 logits.
+    // Two sequential masked softmaxes over top-1 and top-2 logits.
     SparseMixer
 };
 
@@ -295,12 +272,6 @@ enum class HybridMode
     GpuOnly
 };
 
-// Returns true when Vulkan execution is enabled (Hybrid or GPU-only).
-NCNN_MOE_NODISCARD inline constexpr bool uses_vulkan(HybridMode mode) noexcept
-{
-    return mode == HybridMode::HybridExperts || mode == HybridMode::GpuOnly;
-}
-
 enum class VulkanDeviceType
 {
     Discrete,
@@ -328,17 +299,32 @@ enum VulkanDeviceFlag : uint32_t
 
 struct GpuInfo
 {
-    uint32_t device_index = 0;
-    uint32_t vendor_id = 0;
-    uint32_t device_id = 0;
-    VulkanDeviceType type = VulkanDeviceType::Unknown;
-    uint32_t rough_score = 0;
-    uint32_t compute_queue_count = 0;
-    uint32_t transfer_queue_count = 0;
-    uint64_t heap_budget = 0;
-    uint64_t heap_usage = 0;
-    uint64_t heap_available = 0;
-    uint32_t flags = 0;
+    GpuInfo()
+        : device_index(0),
+          vendor_id(0),
+          device_id(0),
+          type(VulkanDeviceType::Unknown),
+          rough_score(0),
+          compute_queue_count(0),
+          transfer_queue_count(0),
+          heap_budget(0),
+          heap_usage(0),
+          heap_available(0),
+          flags(0)
+    {
+    }
+
+    uint32_t device_index;
+    uint32_t vendor_id;
+    uint32_t device_id;
+    VulkanDeviceType type;
+    uint32_t rough_score;
+    uint32_t compute_queue_count;
+    uint32_t transfer_queue_count;
+    uint64_t heap_budget;
+    uint64_t heap_usage;
+    uint64_t heap_available;
+    uint32_t flags;
     std::string device_name;
 };
 
@@ -350,64 +336,75 @@ enum class MxFp4FileLayout
 
 struct MxFp4FileStorage
 {
+    MxFp4FileStorage()
+        : blocks_offset(0),
+          blocks_size(0),
+          scales_offset(0),
+          scales_size(0),
+          secondary_blocks_offset(0),
+          secondary_blocks_size(0),
+          secondary_scales_offset(0),
+          secondary_scales_size(0),
+          interleave_rows(false),
+          layout(MxFp4FileLayout::Separate)
+    {
+    }
+
     std::string blocks_path;
-    uint64_t blocks_offset = 0;
-    uint64_t blocks_size = 0;
+    uint64_t blocks_offset;
+    uint64_t blocks_size;
     std::string scales_path;
-    uint64_t scales_offset = 0;
-    uint64_t scales_size = 0;
+    uint64_t scales_offset;
+    uint64_t scales_size;
     std::string secondary_blocks_path;
-    uint64_t secondary_blocks_offset = 0;
-    uint64_t secondary_blocks_size = 0;
+    uint64_t secondary_blocks_offset;
+    uint64_t secondary_blocks_size;
     std::string secondary_scales_path;
-    uint64_t secondary_scales_offset = 0;
-    uint64_t secondary_scales_size = 0;
-    bool interleave_rows = false;
-    // GGUF stores [E8M0, 16 code bytes] per 32 values in blocks ranges;
-    // scales ranges remain empty. Separate Qn_K storage also reuses these as
-    // raw blocks ranges, with an optional secondary range and no scales.
-    // ExpertCache converts only admitted ranges.
-    MxFp4FileLayout layout = MxFp4FileLayout::Separate;
+    uint64_t secondary_scales_offset;
+    uint64_t secondary_scales_size;
+    bool interleave_rows;
+    // GGUF block-interleaved or separate raw blocks storage.
+    MxFp4FileLayout layout;
 };
 
 struct TensorData
 {
-    DType dtype = DType::Float32;
+    TensorData()
+        : dtype(DType::Float32),
+          qnk_interleave_rows(true),
+          float8_scale_row_size(128),
+          quantization_group_size(0),
+          mapped_size(0),
+          qnk_dtype(DType::Float32)
+    {
+    }
+
+    DType dtype;
     std::vector<uint32_t> shape;
     std::vector<float> float32_data;
     std::vector<uint16_t> bfloat16_data;
     std::vector<int64_t> int64_data;
     std::vector<int8_t> int8_data;
-    // Raw FP8/Qn_K or row-packed unsigned INT4 data; logical shape is [output_rows, input_columns].
+    // Raw FP8/Qn_K or row-packed INT4 payload: [output_rows, input_columns].
     std::vector<uint8_t> quantized_data;
-    // Qn_K gate/up Expert matrices may store gate and up rows either
-    // interleaved (gate0, up0, gate1, up1, ...) or packed (all gate rows,
-    // then all up rows).  Standalone Qn_K matrices default to the historical
-    // interleaved Expert convention; model compilation overrides this for
-    // PackedGateUpDown descriptors.
-    bool qnk_interleave_rows = true;
+    // Interleaved (gate0, up0, ...) or packed (all gate, then up) Qn_K rows.
+    bool qnk_interleave_rows;
     std::vector<float> quantization_scales;
-    // FP8 scales cover this many output rows and 128 input columns. Row
-    // selection retains original bytes and expands only the scale rows.
-    uint32_t float8_scale_row_size = 128;
-    // INT4 affine groups use row-major scales/zeros. Optional GPTQ g_idx
-    // selects the group for each input column; otherwise columns are grouped
-    // consecutively. Zero points may be 16 for legacy GPTQ checkpoints.
-    uint32_t quantization_group_size = 0;
+    // FP8 block height along output rows (128 input columns per block).
+    uint32_t float8_scale_row_size;
+    // INT4 group size and optional GPTQ g_idx / zero points.
+    uint32_t quantization_group_size;
     std::vector<uint8_t> quantization_zero_points;
     std::vector<uint32_t> quantization_group_indices;
-    // Optional logical input column for each stored quantized weight column.
-    // This is a permutation, independent of GPTQ's scale-group indices.
+    // Optional input column permutation indices.
     std::vector<uint32_t> input_column_indices;
     MxFp4ByteBuffer mxfp4_blocks;
     MxFp4ByteBuffer mxfp4_scales;
     std::shared_ptr<const uint8_t> mapped_data;
-    uint64_t mapped_size = 0;
+    uint64_t mapped_size;
     std::shared_ptr<const MxFp4FileStorage> mxfp4_file_storage;
-    // Block-quantized payload retained when a dense tensor is expanded to BF16
-    // for the Vulkan prefill path. Decode-only projections stream it through a
-    // QnK operator instead, which halves the one-row weight bytes.
-    DType qnk_dtype = DType::Float32;
+    // Retained block-quantized decode shadow for BF16-expanded dense tensors.
+    DType qnk_dtype;
 
     NCNN_MOE_NODISCARD uint64_t element_count() const noexcept;
     NCNN_MOE_NODISCARD Span<const float> float32_values() const noexcept;
@@ -419,13 +416,44 @@ struct TensorData
     NCNN_MOE_NODISCARD Span<const uint8_t> int4_values() const noexcept;
 };
 
-using WeightMapping = std::unordered_map<std::string, TensorData>;
+typedef std::unordered_map<std::string, TensorData> WeightMapping;
+
+NCNN_MOE_NODISCARD inline bool has_flag(uint32_t flags, uint32_t flag) noexcept
+{
+    return (flags & flag) != 0;
+}
+
+NCNN_MOE_NODISCARD inline bool has_flag(uint64_t flags, uint64_t flag) noexcept
+{
+    return (flags & flag) != 0;
+}
+
+// Return true for native GGML block-quantized dtypes.
+NCNN_MOE_NODISCARD inline bool is_qnk_dtype(DType dtype) noexcept
+{
+    return dtype == DType::Q2K || dtype == DType::Q3K || dtype == DType::Q4K
+           || dtype == DType::Q5K || dtype == DType::Q6K || dtype == DType::Q8K
+           || dtype == DType::Q8_0 || dtype == DType::IQ4NL || dtype == DType::Q5_1
+           || dtype == DType::Q4_0 || dtype == DType::Q4_1 || dtype == DType::Q5_0
+           || dtype == DType::IQ4XS || dtype == DType::NvFp4
+           || dtype == DType::IQ2XXS || dtype == DType::IQ2XS || dtype == DType::IQ2S
+           || dtype == DType::IQ3XXS || dtype == DType::IQ3S
+           || dtype == DType::IQ1S || dtype == DType::IQ1M
+           || dtype == DType::TQ1_0 || dtype == DType::TQ2_0
+           || dtype == DType::Q1_0 || dtype == DType::Q2_0;
+}
+
+// Return true when Vulkan execution is enabled (Hybrid or GPU-only).
+NCNN_MOE_NODISCARD inline bool uses_vulkan(HybridMode mode) noexcept
+{
+    return mode == HybridMode::HybridExperts || mode == HybridMode::GpuOnly;
+}
 
 inline uint64_t TensorData::element_count() const noexcept
 {
     uint64_t count = 1;
-    for (uint32_t dimension : shape)
-        count *= dimension;
+    for (size_t i = 0; i < shape.size(); ++i)
+        count *= shape[i];
     return shape.empty() ? 0 : count;
 }
 
@@ -434,36 +462,29 @@ inline Span<const float> TensorData::float32_values() const noexcept
     if (!float32_data.empty())
         return float32_data;
     if (dtype != DType::Float32 || !mapped_data || mapped_size % sizeof(float) != 0 || reinterpret_cast<uintptr_t>(mapped_data.get()) % alignof(float) != 0)
-    {
-        return {};
-    }
-    return {reinterpret_cast<const float*>(mapped_data.get()), static_cast<size_t>(mapped_size / sizeof(float))};
+        return Span<const float>();
+    return Span<const float>(reinterpret_cast<const float*>(mapped_data.get()), static_cast<size_t>(mapped_size / sizeof(float)));
 }
 
 inline Span<const uint16_t> TensorData::bfloat16_values() const noexcept
 {
     if (!bfloat16_data.empty())
         return bfloat16_data;
-    // A retained QnK payload backs the decode shadow, not the BF16 view.
-    // Callers must use qnk_view()/the QnK operators instead of treating the
-    // block payload as bfloat16; the empty span below is a last-resort guard.
     assert(!is_qnk_dtype(qnk_dtype) && "retained QnK payload has no bfloat16 view");
     if (dtype != DType::BFloat16 || is_qnk_dtype(qnk_dtype) || !mapped_data || mapped_size % sizeof(uint16_t) != 0 || reinterpret_cast<uintptr_t>(mapped_data.get()) % alignof(uint16_t) != 0)
-    {
-        return {};
-    }
-    return {reinterpret_cast<const uint16_t*>(mapped_data.get()), static_cast<size_t>(mapped_size / sizeof(uint16_t))};
+        return Span<const uint16_t>();
+    return Span<const uint16_t>(reinterpret_cast<const uint16_t*>(mapped_data.get()), static_cast<size_t>(mapped_size / sizeof(uint16_t)));
 }
 
 inline Span<const uint8_t> TensorData::float8_values() const noexcept
 {
     if (dtype != DType::Float8E4M3)
-        return {};
+        return Span<const uint8_t>();
     if (!quantized_data.empty())
         return quantized_data;
     if (!mapped_data)
-        return {};
-    return {mapped_data.get(), static_cast<size_t>(mapped_size)};
+        return Span<const uint8_t>();
+    return Span<const uint8_t>(mapped_data.get(), static_cast<size_t>(mapped_size));
 }
 
 inline Span<const int64_t> TensorData::int64_values() const noexcept
@@ -471,10 +492,8 @@ inline Span<const int64_t> TensorData::int64_values() const noexcept
     if (!int64_data.empty())
         return int64_data;
     if (dtype != DType::Int64 || !mapped_data || mapped_size % sizeof(int64_t) != 0 || reinterpret_cast<uintptr_t>(mapped_data.get()) % alignof(int64_t) != 0)
-    {
-        return {};
-    }
-    return {reinterpret_cast<const int64_t*>(mapped_data.get()), static_cast<size_t>(mapped_size / sizeof(int64_t))};
+        return Span<const int64_t>();
+    return Span<const int64_t>(reinterpret_cast<const int64_t*>(mapped_data.get()), static_cast<size_t>(mapped_size / sizeof(int64_t)));
 }
 
 inline Span<const int8_t> TensorData::int8_values() const noexcept
@@ -482,32 +501,30 @@ inline Span<const int8_t> TensorData::int8_values() const noexcept
     if (!int8_data.empty())
         return int8_data;
     if (dtype != DType::Int8 || !mapped_data)
-    {
-        return {};
-    }
-    return {reinterpret_cast<const int8_t*>(mapped_data.get()), static_cast<size_t>(mapped_size)};
+        return Span<const int8_t>();
+    return Span<const int8_t>(reinterpret_cast<const int8_t*>(mapped_data.get()), static_cast<size_t>(mapped_size));
 }
 
 inline Span<const uint8_t> TensorData::qnk_values() const noexcept
 {
     if (!is_qnk_dtype(dtype))
-        return {};
+        return Span<const uint8_t>();
     if (!quantized_data.empty())
         return quantized_data;
     if (!mapped_data)
-        return {};
-    return {mapped_data.get(), static_cast<size_t>(mapped_size)};
+        return Span<const uint8_t>();
+    return Span<const uint8_t>(mapped_data.get(), static_cast<size_t>(mapped_size));
 }
 
 inline Span<const uint8_t> TensorData::int4_values() const noexcept
 {
     if (dtype != DType::Int4)
-        return {};
+        return Span<const uint8_t>();
     if (!quantized_data.empty())
         return quantized_data;
     if (!mapped_data)
-        return {};
-    return {mapped_data.get(), static_cast<size_t>(mapped_size)};
+        return Span<const uint8_t>();
+    return Span<const uint8_t>(mapped_data.get(), static_cast<size_t>(mapped_size));
 }
 
 } // namespace moe

@@ -36,6 +36,70 @@
 namespace ncnn {
 namespace moe {
 
+CpuOperatorArtifacts::CpuOperatorArtifacts() noexcept
+    : residency(WeightResidencyPolicy::HostOnly)
+{
+    mxfp4_q8_packed.init(0);
+    qnk_packed.active.init(0);
+    packed.init(0);
+}
+
+CpuOperatorArtifacts::~CpuOperatorArtifacts()
+{
+    release_host_packs();
+}
+
+CpuOperatorArtifacts::CpuOperatorArtifacts(const CpuOperatorArtifacts& other) noexcept
+    : residency(other.residency)
+{
+    mxfp4_q8_packed.init(0);
+    qnk_packed.active.init(0);
+    packed.init(0);
+}
+
+CpuOperatorArtifacts& CpuOperatorArtifacts::operator=(const CpuOperatorArtifacts& other) noexcept
+{
+    if (this != &other)
+    {
+        release_host_packs();
+        residency = other.residency;
+    }
+    return *this;
+}
+
+CpuOperatorArtifacts::CpuOperatorArtifacts(CpuOperatorArtifacts&& other) noexcept
+    : residency(other.residency)
+{
+    mxfp4_q8_packed.init(other.mxfp4_q8_packed.exchange(0));
+    qnk_packed.active.init(other.qnk_packed.active.exchange(0));
+    qnk_packed.retired = std::move(other.qnk_packed.retired);
+    packed.init(other.packed.exchange(0));
+}
+
+CpuOperatorArtifacts& CpuOperatorArtifacts::operator=(CpuOperatorArtifacts&& other) noexcept
+{
+    if (this != &other)
+    {
+        release_host_packs();
+        mxfp4_q8_packed.store(other.mxfp4_q8_packed.exchange(0));
+        qnk_packed.active.store(other.qnk_packed.active.exchange(0));
+        qnk_packed.retired = std::move(other.qnk_packed.retired);
+        packed.store(other.packed.exchange(0));
+        residency = other.residency;
+    }
+    return *this;
+}
+
+void CpuOperatorArtifacts::release_host_packs() const noexcept
+{
+    delete static_cast<const Mxfp4Q8PackedMatrix*>(mxfp4_q8_packed.exchange(0));
+    delete static_cast<const QnKPack*>(qnk_packed.active.exchange(0));
+    for (size_t i = 0; i < qnk_packed.retired.size(); ++i)
+        delete qnk_packed.retired[i];
+    qnk_packed.retired.clear();
+    delete static_cast<const CpuPack*>(packed.exchange(0));
+}
+
 static uint32_t performance_core_count() noexcept
 {
 #if defined(__APPLE__)
@@ -154,7 +218,7 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
             if (has_vulkan_linear_operator(op))
                 return false;
         }
-        std::array<std::shared_ptr<const QnKPack>*, 4> sidecars{};
+        CpuQnkSidecar* sidecars[4] = {0, 0, 0, 0};
         bool allow_pack = true;
         if (owners)
         {
@@ -163,10 +227,10 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
                 const CpuOperatorArtifacts* art = cpu_artifacts(owners[i]);
                 const bool owner_allows = !art || art->allows_cpu_pack();
                 allow_pack = allow_pack && owner_allows;
-                sidecars[i] = art && owner_allows ? &art->qnk_packed : nullptr;
+                sidecars[i] = art && owner_allows ? &art->qnk_packed : 0;
             }
         }
-        const auto sidecar_span = Span<std::shared_ptr<const QnKPack>* const>(sidecars.data(), matrix_count);
+        const Span<CpuQnkSidecar* const> sidecar_span(sidecars, matrix_count);
         const bool packed = allow_pack && has_flag(optimization_flags, OptimizationCpuPackedWeights);
         const bool use_q8 = qnk_q8_enabled(optimization_flags) && qnk_q8_act(&dtype, 1, true);
         if (matrix_count == 2)
@@ -211,7 +275,7 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
         return false;
     }
 
-    constexpr uint32_t block_size = 128;
+    const uint32_t block_size = 128;
     const uint32_t input_blocks = input_columns / block_size
                                   + (input_columns % block_size != 0);
     uint32_t row_group_size = 8;
@@ -415,8 +479,8 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
         require_dense_host_storage(matrix, "linear weight");
         const CpuOperatorArtifacts* art = cpu_artifacts(op);
         const bool allow_pack = !art || art->allows_cpu_pack();
-        std::array<std::shared_ptr<const QnKPack>*, 1> sidecars = {art && allow_pack ? &art->qnk_packed : nullptr};
-        const auto sidecar_span = Span<std::shared_ptr<const QnKPack>* const>(sidecars.data(), sidecars.size());
+        CpuQnkSidecar* sidecars[1] = {art && allow_pack ? &art->qnk_packed : 0};
+        const Span<CpuQnkSidecar* const> sidecar_span(sidecars, 1);
         if (forward_linear_qnk({&matrix},
                                *linear_input,
                                {&output},
@@ -579,9 +643,11 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
                 && output_columns >= 4
                 && mxfp4_q8_ready())
             {
-                const std::shared_ptr<const Mxfp4Q8PackedMatrix>
+                Mxfp4Q8PackedMatrix fallback_packed;
+                const Mxfp4Q8PackedMatrix*
                     packed_weights = get_mxfp4_q8_packed_weights(matrix,
-                                                                 art ? &art->mxfp4_q8_packed : nullptr,
+                                                                 art ? &art->mxfp4_q8_packed : 0,
+                                                                 &fallback_packed,
                                                                  blocks_per_row,
                                                                  output_columns);
                 if (packed_weights)

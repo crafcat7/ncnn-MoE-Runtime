@@ -10,8 +10,6 @@
 #include <mat.h>
 #include <pipeline.h>
 
-#include <mutex>
-
 namespace ncnn {
 namespace moe {
 
@@ -115,7 +113,9 @@ SharedFfn_vulkan::SharedFfn_vulkan()
 {
 }
 
-SharedFfn_vulkan::~SharedFfn_vulkan() = default;
+SharedFfn_vulkan::~SharedFfn_vulkan()
+{
+}
 
 std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& model, const MoeBlockPlan& moe)
 {
@@ -204,7 +204,7 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
             {
                 prepared.float8_router_gate = fp8_router;
                 const ncnn::Option scale_option = make_vk_opt(*prepared.context);
-                std::mutex& cmd_mutex = prepared.context->command_mutex();
+                Mutex& cmd_mutex = prepared.context->command_mutex();
                 cmd_mutex.lock();
                 bool pipe_ok = false;
                 try
@@ -249,7 +249,7 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
             prepared.intermediate_columns = mixed_gate.output_columns();
             const ncnn::Option pipeline_option = make_vk_opt(*prepared.context);
             const bool activation_limited = prepared.activation_limit > 0.0f;
-            std::mutex& cmd_mutex = prepared.context->command_mutex();
+            Mutex& cmd_mutex = prepared.context->command_mutex();
             cmd_mutex.lock();
             bool pipes_ok = false;
             try

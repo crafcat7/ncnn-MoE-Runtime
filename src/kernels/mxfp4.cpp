@@ -106,8 +106,8 @@ void mxfp4_dequantize_block(const uint8_t* packed, uint8_t scale, float* output)
 {
     if (!packed || !output)
         return;
-    static constexpr float doubled_e2m1[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-                                               -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+    static const float doubled_e2m1[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+                                           -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     const uint32_t scale_bits = scale < 2 ? (UINT32_C(0x00200000) << scale)
                                           : (static_cast<uint32_t>(scale - 1) << 23);
     float block_scale = 0.0f;

@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -374,7 +373,7 @@ static bool forward_float8_chain(const VulkanContext& context,
         return false;
     }
 
-    std::mutex& command_mutex = mutable_context.command_mutex();
+    Mutex& command_mutex = mutable_context.command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -481,7 +480,9 @@ Float8Linear_vulkan::Float8Linear_vulkan()
 {
 }
 
-Float8Linear_vulkan::~Float8Linear_vulkan() = default;
+Float8Linear_vulkan::~Float8Linear_vulkan()
+{
+}
 
 uint64_t Float8Linear_vulkan::storage_bytes(uint32_t output_columns, uint32_t input_columns,
                                             uint32_t scale_row_size, uint64_t alignment) noexcept
@@ -693,7 +694,7 @@ std::shared_ptr<Float8Linear_vulkan> Float8Linear_vulkan::create_with_allocator(
     }
     else
     {
-        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
         ncnn::VkTransfer command(device);
         command.record_upload(packed, implementation.packed, upload_option);
@@ -742,7 +743,7 @@ bool Float8Linear_vulkan::prepare_rms_norm_weight(const TensorData& weight,
     upload_option.staging_vkallocator = implementation.weight_staging_allocator.get();
     bool uploaded = false;
     {
-        std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
         ncnn::VkTransfer command(device);
         command.record_upload(values, destination, upload_option);
@@ -947,7 +948,7 @@ bool Float8Linear_vulkan::forward(const ActivationBuffer& input, ActivationBuffe
         return false;
     }
 
-    std::mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -1138,7 +1139,7 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_impl(const ActivationB
     const DType parallel_output_dtype = parallel_output.dtype();
     parallel_output.reset(input.rows(), parallel.output_columns, false);
 
-    std::mutex& command_mutex = first.vulkan_context->command_mutex();
+    Mutex& command_mutex = first.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -1354,7 +1355,7 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const Activat
         extra_outputs[index]->reset(input.rows(), extra.output_columns, false);
     }
 
-    std::mutex& command_mutex = first.vulkan_context->command_mutex();
+    Mutex& command_mutex = first.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -1545,7 +1546,7 @@ bool Float8Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
         return false;
     }
 
-    std::mutex& command_mutex = gate.vulkan_context->command_mutex();
+    Mutex& command_mutex = gate.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;
@@ -1796,7 +1797,7 @@ bool Float8Linear_vulkan::forward_swiglu_chain_device(const DeviceTensor_vulkan&
     const ncnn::VkMat retained_input = *source;
     VkTransferLease lease = context->acquire_transfer_slot();
     VkTransferSlot& slot = lease.slot();
-    std::mutex& cmd_mutex = context->command_mutex();
+    Mutex& cmd_mutex = context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
     try
@@ -1868,7 +1869,9 @@ Float8Expert_vulkan::Float8Expert_vulkan()
 {
 }
 
-Float8Expert_vulkan::~Float8Expert_vulkan() = default;
+Float8Expert_vulkan::~Float8Expert_vulkan()
+{
+}
 
 uint32_t Float8Expert_vulkan::output_columns() const noexcept
 {
@@ -2023,7 +2026,7 @@ bool Float8Expert_vulkan::forward_batch(Span<const Float8Expert_vulkan*> experts
     }
     (void)bind_host_in(transfer_slot.upload);
 
-    std::mutex& command_mutex = first.vulkan_context->command_mutex();
+    Mutex& command_mutex = first.vulkan_context->command_mutex();
     command_mutex.lock();
     const bool ok = [&]() -> bool {
         ncnn::VkCompute& command = *transfer_slot.command;

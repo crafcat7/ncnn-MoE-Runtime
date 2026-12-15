@@ -18,7 +18,7 @@
 namespace ncnn {
 namespace moe {
 
-static constexpr const char* mxfp4_sidecar_filename = "ncnn-moe-nemotron-h-mxfp4.safetensors";
+static const char* const mxfp4_sidecar_filename = "ncnn-moe-nemotron-h-mxfp4.safetensors";
 
 struct NemotronHConfig
 {

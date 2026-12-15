@@ -8,12 +8,9 @@
 #include <allocator.h>
 #include <gpu.h>
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace ncnn {
@@ -26,7 +23,7 @@ class VkWeightAllocator;
 class VkKvAllocator final : public ncnn::VkAllocator
 {
 public:
-    using ReclaimFn = std::function<uint64_t(uint64_t target)>;
+    typedef uint64_t (*ReclaimFunc)(uint64_t target, void* userdata);
 
     explicit VkKvAllocator(const ncnn::VulkanDevice* device,
                            size_t block_size = 4 * 1024 * 1024);
@@ -41,20 +38,21 @@ public:
     void fastFree(ncnn::VkImageMemory*) override;
     void clear() override;
 
-    NCNN_MOE_NODISCARD uint64_t add_reclaimer(ReclaimFn fn);
+    NCNN_MOE_NODISCARD uint64_t add_reclaimer(ReclaimFunc fn, void* userdata);
     void remove_reclaimer(uint64_t id) noexcept;
     uint64_t reclaim(uint64_t target) noexcept;
 
 private:
     struct Reclaimer
     {
-        uint64_t id = 0;
-        ReclaimFn fn;
+        uint64_t id;
+        ReclaimFunc fn;
+        void* userdata;
     };
 
     std::unique_ptr<VkWeightAllocator> pool;
-    std::mutex lock;
-    std::condition_variable cv;
+    Mutex lock;
+    ConditionVariable cv;
     uint64_t next_id = 1;
     size_t active = 0;
     std::vector<Reclaimer> reclaimers;

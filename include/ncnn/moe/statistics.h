@@ -4,8 +4,10 @@
 #include <stdint.h>
 #include <string.h>
 
-// Maximum number of route ranks tracked for adaptive prefetching.
+// maximum route ranks for adaptive prefetching
 #define NCNN_MOE_MAX_EXPERT_ROUTE_RANKS 16
+// maximum layers tracked by per-layer profiling
+#define NCNN_MOE_PROFILE_MAX_LAYERS 128
 
 namespace ncnn {
 namespace moe {
@@ -32,6 +34,25 @@ struct RoutingState
     uint64_t expert_route_rank_demand_queue_time_microseconds[NCNN_MOE_MAX_EXPERT_ROUTE_RANKS];
 };
 
+// per-layer timing counters under OptionProfileExpertTime
+struct LayerProfileTiming
+{
+    LayerProfileTiming()
+    {
+        memset(this, 0, sizeof(*this));
+    }
+
+    uint64_t attention_microseconds;
+    uint64_t gated_delta_microseconds;
+    uint64_t expert_microseconds;
+    uint64_t router_microseconds;
+    uint64_t dense_ffn_microseconds;
+    uint64_t combine_microseconds;
+    uint64_t attention_dispatches;
+    uint64_t gated_delta_dispatches;
+    uint64_t expert_dispatches;
+};
+
 // Stores raw execution and cache counters for one session.
 struct SessionStatistics
 {
@@ -48,6 +69,20 @@ struct SessionStatistics
     uint64_t expert_cpu_routes;
     uint64_t expert_gpu_routes;
     uint64_t expert_cpu_fallbacks;
+    // wall-clock expert layer timing under OptionProfileExpertTime
+    uint64_t expert_host_layer_microseconds;
+    uint64_t expert_device_layer_microseconds;
+    uint64_t attention_microseconds;
+    uint64_t gated_delta_microseconds;
+    // vulkan dispatch counts under OptionProfileExpertTime
+    uint64_t attention_dispatches;
+    uint64_t gated_delta_dispatches;
+    uint64_t expert_dispatches;
+    uint64_t other_dispatches;
+    uint64_t router_microseconds;
+    uint64_t dense_ffn_microseconds;
+    uint64_t combine_microseconds;
+    LayerProfileTiming layer_profile[NCNN_MOE_PROFILE_MAX_LAYERS];
     uint64_t expert_batch_weight_bytes;
     uint64_t expert_route_weight_bytes;
     RoutingState routing;
@@ -102,6 +137,17 @@ struct RuntimeMetricCounters
     uint64_t expert_cpu_routes;
     uint64_t expert_gpu_routes;
     uint64_t expert_cpu_fallbacks;
+    uint64_t expert_host_layer_microseconds;
+    uint64_t expert_device_layer_microseconds;
+    uint64_t attention_microseconds;
+    uint64_t gated_delta_microseconds;
+    uint64_t attention_dispatches;
+    uint64_t gated_delta_dispatches;
+    uint64_t expert_dispatches;
+    uint64_t other_dispatches;
+    uint64_t router_microseconds;
+    uint64_t dense_ffn_microseconds;
+    uint64_t combine_microseconds;
     uint64_t speculative_proposals;
     uint64_t speculative_draft_tokens;
     uint64_t speculative_accepted_tokens;

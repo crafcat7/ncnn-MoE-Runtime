@@ -217,7 +217,7 @@ static std::vector<float> resize_bicubic(const BmpImg& src, uint32_t dst_w, uint
     if (src.w == dst_w && src.h == dst_h)
     {
         std::vector<float> exact(src.rgb.size());
-        constexpr float inv = 1.0f / 255.0f;
+        const float inv = 1.0f / 255.0f;
         for (size_t i = 0; i < exact.size(); ++i)
             exact[i] = static_cast<float>(src.rgb[i]) * inv;
         return exact;
@@ -1466,7 +1466,7 @@ Result<VisOut> MmEngine::enc_bmp_l24sq(const std::vector<BmpImg>& images)
         return Error{ErrorCode::InvalidArgument, "L24SQ only supports single-image BMP encoding"};
     const VitCfg& v = m_cfg.vit;
     const uint32_t p = std::max<uint32_t>(1, v.patch);
-    constexpr uint32_t max_side = 1024;
+    const uint32_t max_side = 1024;
     uint32_t rw = images[0].w;
     uint32_t rh = images[0].h;
     if (std::max(rw, rh) > max_side)
