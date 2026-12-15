@@ -198,6 +198,7 @@ struct ExpertCache::Entry
 struct ExpertCache::FileRangeReader
 {
     typedef ExpertLoadedRange LoadedRange;
+    friend class ExpertCache;
 
     static const uint32_t ReadPolicySampling = 0;
     static const uint32_t ReadPolicyBuffered = 1;

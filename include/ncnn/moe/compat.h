@@ -55,44 +55,44 @@ public:
     {
     }
 
-    template<typename U>
-    Span(const Span<U>& other,
-         typename std::enable_if<std::is_convertible<U (*)[], T (*)[]>::value, int>::type = 0) noexcept
+    template<typename U,
+             typename std::enable_if<std::is_convertible<U (*)[], T (*)[]>::value, int>::type = 0>
+    Span(const Span<U>& other) noexcept
         : ptr(other.data()), count(other.size())
     {
     }
 
-    template<typename U, size_t N>
-    Span(U (&arr)[N],
-         typename std::enable_if<std::is_convertible<U (*)[], T (*)[]>::value, int>::type = 0) noexcept
+    template<typename U, size_t N,
+             typename std::enable_if<std::is_convertible<U (*)[], T (*)[]>::value, int>::type = 0>
+    Span(U (&arr)[N]) noexcept
         : ptr(arr), count(N)
     {
     }
 
-    template<typename U, size_t N>
-    Span(const std::array<U, N>& arr,
-         typename std::enable_if<std::is_const<T>::value && std::is_same<const U, T>::value, int>::type = 0) noexcept
+    template<typename U, size_t N,
+             typename std::enable_if<std::is_const<T>::value && std::is_same<const U, T>::value, int>::type = 0>
+    Span(const std::array<U, N>& arr) noexcept
         : ptr(arr.data()), count(N)
     {
     }
 
-    template<typename U, size_t N>
-    Span(std::array<U, N>& arr,
-         typename std::enable_if<std::is_same<U, T>::value || (std::is_const<T>::value && std::is_same<const U, T>::value), int>::type = 0) noexcept
+    template<typename U, size_t N,
+             typename std::enable_if<std::is_same<U, T>::value || (std::is_const<T>::value && std::is_same<const U, T>::value), int>::type = 0>
+    Span(std::array<U, N>& arr) noexcept
         : ptr(arr.data()), count(N)
     {
     }
 
-    template<typename U, typename Alloc>
-    Span(const std::vector<U, Alloc>& vec,
-         typename std::enable_if<std::is_const<T>::value && std::is_same<const U, T>::value, int>::type = 0) noexcept
+    template<typename U, typename Alloc,
+             typename std::enable_if<std::is_const<T>::value && std::is_same<const U, T>::value, int>::type = 0>
+    Span(const std::vector<U, Alloc>& vec) noexcept
         : ptr(vec.data()), count(vec.size())
     {
     }
 
-    template<typename U, typename Alloc>
-    Span(std::vector<U, Alloc>& vec,
-         typename std::enable_if<std::is_same<U, T>::value || (std::is_const<T>::value && std::is_same<const U, T>::value), int>::type = 0) noexcept
+    template<typename U, typename Alloc,
+             typename std::enable_if<std::is_same<U, T>::value || (std::is_const<T>::value && std::is_same<const U, T>::value), int>::type = 0>
+    Span(std::vector<U, Alloc>& vec) noexcept
         : ptr(vec.data()), count(vec.size())
     {
     }
