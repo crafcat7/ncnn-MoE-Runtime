@@ -46,6 +46,10 @@ float sigmoid(float value)
     return exponential / (1.0 + exponential);
 }
 
+#ifdef NCNN_GDN_CONV_FUSE_QK_NORM
+shared float norm_partial[128];
+#endif
+
 void main()
 {
     const uint channel = gl_WorkGroupID.x * 128 + gl_LocalInvocationID.x;
@@ -63,6 +67,36 @@ void main()
         for (uint tap = 0; tap < p.kernel_size; ++tap)
             sum += convolution_state[state_base + tap]
                    * convolution_weight[state_base + tap];
-        fused_input[row] = sum * sigmoid(sum);
+        float value = sum * sigmoid(sum);
+#ifdef NCNN_GDN_CONV_FUSE_QK_NORM
+        const uint group_base = gl_WorkGroupID.x * 128u;
+        if (p.head_dimension == 128u && group_base < 2u * p.kv_head_count * p.head_dimension)
+        {
+            float square_sum = value * value;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+            square_sum = subgroupAdd(square_sum);
+            if (gl_SubgroupInvocationID == 0u)
+                norm_partial[gl_SubgroupID] = square_sum;
+            barrier();
+            float total = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s)
+                total += norm_partial[s];
+            value *= inversesqrt(total + 1e-6);
+            barrier();
+#else
+            norm_partial[gl_LocalInvocationID.x] = square_sum;
+            barrier();
+            for (uint stride = 64u; stride > 0u; stride >>= 1u)
+            {
+                if (gl_LocalInvocationID.x < stride)
+                    norm_partial[gl_LocalInvocationID.x] += norm_partial[gl_LocalInvocationID.x + stride];
+                barrier();
+            }
+            value *= inversesqrt(norm_partial[0] + 1e-6);
+            barrier();
+#endif
+        }
+#endif
+        fused_input[row] = value;
     }
 }

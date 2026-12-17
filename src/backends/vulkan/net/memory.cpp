@@ -1276,7 +1276,7 @@ Result<GpuResourceRequest> attention_resource_request(const CompiledModel& model
 {
     const AttentionBlockPlan& attention = layer.attention;
     const uint32_t device = layer.vulkan_device_index;
-    GpuResourceRequest request;
+    GpuResourceRequest request{};
     const uint64_t session_state_size = attention_session_state_size(model, attention, device);
     if (session_state_size == UINT64_MAX)
         return Error{ErrorCode::InvalidArgument, "Vulkan Attention state size exceeds the allocation range"};

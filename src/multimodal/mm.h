@@ -191,20 +191,20 @@ struct MmCfg
 // Parameterized ViT block execution descriptor.
 struct VitSpec
 {
-    uint32_t depth = 0;
-    uint32_t dim = 0;
-    uint32_t nh = 0;
-    uint32_t kv_nh = 0;
-    uint32_t hd = 0;
-    uint32_t inter = 0;
-    float eps = 1e-6f;
-    VitNorm norm = VitNorm::Layer;
-    VitMlp mlp = VitMlp::GeluTanh;
-    VitHeadNorm hnorm = VitHeadNorm::None;
-    VitQkv qkv = VitQkv::Fused;
-    VitRes res = VitRes::Pre;
-    VitScale scale = VitScale::InvSqrt;
-    VitRope rope = VitRope::Qwen2D;
+    uint32_t depth;
+    uint32_t dim;
+    uint32_t nh;
+    uint32_t kv_nh;
+    uint32_t hd;
+    uint32_t inter;
+    float eps;
+    VitNorm norm;
+    VitMlp mlp;
+    VitHeadNorm hnorm;
+    VitQkv qkv;
+    VitRes res;
+    VitScale scale;
+    VitRope rope;
 };
 
 struct VitBlk
@@ -311,7 +311,7 @@ private:
     // Vision encoder state.
     TensorData m_patch_w, m_patch_b;
     std::vector<float> m_pos_f32;
-    VitSpec m_vit_spec;
+    VitSpec m_vit_spec{};
     std::vector<VitBlk> m_vit_blocks;
     TensorData m_post_nw, m_post_nb;
     TensorData m_mfc1_w, m_mfc1_b, m_mfc2_w, m_mfc2_b;
@@ -322,7 +322,7 @@ private:
     // L24SQ discrete codebook and decoder state.
     std::vector<float> m_cb_f32;
     TensorData m_pq_w, m_pq_b;
-    VitSpec m_dec_spec;
+    VitSpec m_dec_spec{};
     std::vector<VitBlk> m_dec_blocks;
     TensorData m_dec_nw, m_ffn_w, m_ffn_b, m_cout_w, m_cout_b;
 

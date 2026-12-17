@@ -12,7 +12,6 @@
 #endif
 
 namespace ncnn {
-class Pipeline;
 class VkCompute;
 namespace moe {
 class DeviceTensor_vulkan;
@@ -20,7 +19,7 @@ class VulkanContext;
 
 struct MoeCombineInput_vulkan
 {
-    const ActivationBuffer* host = nullptr;
+    const ActivationBuffer* host;
     std::shared_ptr<const DeviceTensor_vulkan> device;
     Span<const ExpertRoute> routes;
 };
@@ -28,7 +27,7 @@ struct MoeCombineInput_vulkan
 #if NCNN_MOE_WITH_VULKAN
 struct MoeCombineDeviceInput_vulkan
 {
-    const ncnn::VkMat* value = nullptr;
+    const ncnn::VkMat* value;
     Span<const ExpertRoute> routes;
 };
 #endif
@@ -54,7 +53,6 @@ class MoeCombine_vulkan
 public:
     ~MoeCombine_vulkan();
     NCNN_MOE_NODISCARD static std::shared_ptr<MoeCombine_vulkan> create(std::shared_ptr<VulkanContext> context);
-    NCNN_MOE_NODISCARD bool supports_grouped_single_row() const noexcept;
     NCNN_MOE_NODISCARD bool combine(Span<const MoeCombineInput_vulkan> inputs,
                                     size_t rows, uint32_t columns,
                                     const ActivationBuffer* shared_host,
@@ -81,7 +79,6 @@ public:
                                                  ncnn::VkCompute& command, std::vector<ncnn::VkMat>& storage,
                                                  const ncnn::VkMat* shared = nullptr,
                                                  uint64_t* recorded_dispatches = nullptr) const;
-    NCNN_MOE_NODISCARD const std::shared_ptr<ncnn::Pipeline>& pipeline() const noexcept;
 #endif
     // Inputs and their route spans must be in the CPU executor's canonical order.
     // Publication is atomic: false leaves output unchanged.

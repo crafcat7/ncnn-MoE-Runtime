@@ -69,6 +69,12 @@ struct ExpertBackendStatistics
 
 struct ExpertRequest
 {
+    ExpertRequest() = default;
+    ExpertRequest(StringView name, const ActivationBuffer* src, ActivationBuffer* dst, uint64_t size)
+        : key(name), input(src), output(dst), weight_size(size)
+    {
+    }
+
     struct RouteAggregation
     {
         // The backend may fill output only when completed is set to 1 after
@@ -129,20 +135,20 @@ struct ExpertDemandRequest
 {
     StringView key;
     std::shared_ptr<const TensorData> gate_up;
-    const TensorData* gate_up_bias = nullptr;
+    const TensorData* gate_up_bias;
     std::shared_ptr<const TensorData> down;
-    const TensorData* down_bias = nullptr;
-    uint32_t residency_group = 0;
-    float activation_limit = 0.0f;
-    ExpertActivation activation = ExpertActivation::GptOssSwiGlu;
+    const TensorData* down_bias;
+    uint32_t residency_group;
+    float activation_limit;
+    ExpertActivation activation;
     // When present, gate_up names the independent gate projection.
     std::shared_ptr<const TensorData> up;
-    const TensorData* up_bias = nullptr;
+    const TensorData* up_bias;
     // A fused gate/up projection stores its rows either packed ([gate block,
     // up block]) or interleaved ([gate, up, gate, up, ...]). Native quantized
     // kernels derive it from the weight metadata; alternate backends (BF16)
     // need the Expert layout because that metadata is not tracked.
-    bool interleaved_gate_up_rows = false;
+    bool interleaved_gate_up_rows;
 };
 
 class ExpertDemandSubmission

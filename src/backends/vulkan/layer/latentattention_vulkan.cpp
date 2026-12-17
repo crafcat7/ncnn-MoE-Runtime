@@ -860,9 +860,9 @@ class LatentValueWork_vulkan::Implementation
 public:
     struct Entry
     {
-        LayerCache* cache = nullptr;
-        uint64_t position = 0;
-        uint32_t width = 0;
+        LayerCache* cache;
+        uint64_t position;
+        uint32_t width;
         std::shared_ptr<LatentCache_vulkan> state;
     };
 

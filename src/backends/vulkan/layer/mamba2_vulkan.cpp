@@ -345,7 +345,7 @@ bool Mamba2_vulkan::record_forward(const ncnn::VkMat& input,
         return false;
 
     ncnn::VkMat row_scale;
-    std::vector<ncnn::VkMat> retained;
+    auto& retained = work.storage;
     retained.reserve(10);
     if (impl.bf16_in)
     {
@@ -401,7 +401,7 @@ bool Mamba2_vulkan::record_forward(const ncnn::VkMat& input,
         return false;
 
     retained.insert(retained.end(), {input, in_proj_gpu, act_xbc_gpu, y_gpu, out_proj_gpu, row_scale});
-    if (!RecurrentState_vulkan::finish_recording(command, work, 5u, std::move(retained)))
+    if (!RecurrentState_vulkan::finish_recording(command, work, 5u))
         return false;
     projected = out_proj_gpu;
     return true;

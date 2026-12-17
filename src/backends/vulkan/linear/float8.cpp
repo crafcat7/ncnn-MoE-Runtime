@@ -283,16 +283,16 @@ static void record_float8_swiglu_quantize(const ncnn::Pipeline* pipeline,
 
 struct Float8ProjectionParams
 {
-    const ncnn::Pipeline* pipeline = nullptr;
-    const ncnn::VkMat* packed = nullptr;
-    const ncnn::VkMat* scales = nullptr;
-    const ncnn::VkMat* bias = nullptr;
-    uint32_t matrix_input_columns = 0;
-    uint32_t logical_input_columns = 0;
-    uint32_t output_columns = 0;
-    uint32_t output_columns_per_group = 0;
-    uint32_t block_count = 0;
-    uint32_t scale_row_size = 128;
+    const ncnn::Pipeline* pipeline;
+    const ncnn::VkMat* packed;
+    const ncnn::VkMat* scales;
+    const ncnn::VkMat* bias;
+    uint32_t matrix_input_columns;
+    uint32_t logical_input_columns;
+    uint32_t output_columns;
+    uint32_t output_columns_per_group;
+    uint32_t block_count;
+    uint32_t scale_row_size;
 };
 
 static void record_float8_projection(const Float8ProjectionParams& params,

@@ -93,11 +93,11 @@ struct AttentionScratch
 
 struct AttentionBatchEntry
 {
-    uint64_t position_offset = 0;
-    LayerCache* cache = nullptr;
-    AttentionScratch* scratch = nullptr;
-    const ActivationBuffer* hidden = nullptr;
-    ActivationBuffer* output = nullptr;
+    uint64_t position_offset;
+    LayerCache* cache;
+    AttentionScratch* scratch;
+    const ActivationBuffer* hidden;
+    ActivationBuffer* output;
 };
 
 NCNN_MOE_NODISCARD Result<bool> forward_attention_batch(const CompiledOperatorTable& operators,

@@ -1,5 +1,20 @@
 #version 450
 
+// 128-thread (4-warp) QSA split-attention merge. Define NCNN_QSA_MERGE_VEC2
+// when dimension and gate_offset are even to load/store adjacent pairs as vec2.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef NCNN_QSA_MERGE_VEC2
+layout(binding = 0) readonly buffer partial_out_blob
+{ vec2 partial_out_v2[]; };
+layout(binding = 1) readonly buffer partial_lse_blob
+{ vec2 partial_lse_v2[]; };
+layout(binding = 2) readonly buffer gate_blob
+{ vec2 gate_v2[]; };
+layout(binding = 3) writeonly buffer output_blob
+{ vec2 output_v2[]; };
+#else
 layout(binding = 0) readonly buffer partial_out_blob
 { float partial_out[]; };
 layout(binding = 1) readonly buffer partial_lse_blob
@@ -8,6 +23,8 @@ layout(binding = 2) readonly buffer gate_blob
 { float gate_data[]; };
 layout(binding = 3) writeonly buffer output_blob
 { float output_data[]; };
+#endif
+
 layout(push_constant) uniform parameter
 {
     uint heads;
@@ -21,9 +38,51 @@ p;
 void main()
 {
     const uint head = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
-    const uint lane = gl_LocalInvocationID.x;
     if (head >= p.heads)
         return;
+
+#ifdef NCNN_QSA_MERGE_VEC2
+    const uint column = gl_LocalInvocationID.x * 2u;
+    if (column >= p.dimension)
+        return;
+
+    float global_max = -3.402823466e38;
+    for (uint s = 0u; s < p.split_count; ++s)
+    {
+        const vec2 lse = partial_lse_v2[s * p.heads + head];
+        if (lse.y > 0.0)
+            global_max = max(global_max, lse.x);
+    }
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    float total_denom = 0.0;
+    for (uint s = 0u; s < p.split_count; ++s)
+    {
+        const vec2 lse = partial_lse_v2[s * p.heads + head];
+        if (lse.y <= 0.0)
+            continue;
+        const float scale = exp(lse.x - global_max);
+        total_denom += lse.y * scale;
+        const uint src_pair = ((s * p.heads + head) * p.dimension + column) >> 1u;
+        const vec2 out_pair = partial_out_v2[src_pair];
+        acc0 += out_pair.x * scale;
+        acc1 += out_pair.y * scale;
+    }
+
+    const uint out_pair = (head * p.dimension + column) >> 1u;
+    float value0 = total_denom > 0.0 ? acc0 / total_denom : 0.0;
+    float value1 = total_denom > 0.0 ? acc1 / total_denom : 0.0;
+    if (p.output_gate != 0u)
+    {
+        const vec2 gate = gate_v2[(p.gate_offset + head * p.dimension + column) >> 1u];
+        value0 *= 1.0 / (1.0 + exp(-gate.x));
+        value1 *= 1.0 / (1.0 + exp(-gate.y));
+    }
+    output_v2[out_pair] = vec2(value0, value1);
+#else
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint warp = gl_LocalInvocationID.x >> 5u;
 
     float global_max = -3.402823466e38;
     for (uint s = 0u; s < p.split_count; ++s)
@@ -33,8 +92,8 @@ void main()
             global_max = max(global_max, partial_lse[lse_idx]);
     }
 
-    float acc[8];
-    for (uint i = 0u; i < 8u; ++i)
+    float acc[2];
+    for (uint i = 0u; i < 2u; ++i)
         acc[i] = 0.0;
     float total_denom = 0.0;
 
@@ -47,16 +106,17 @@ void main()
         const float scale = exp(partial_lse[lse_idx] - global_max);
         total_denom += s_denom * scale;
         const uint src_base = (s * p.heads + head) * p.dimension;
-        for (uint i = 0u, c = lane; lane < 32u && c < p.dimension; ++i, c += 32u)
+        for (uint i = 0u, c = warp * 32u + lane; c < p.dimension; ++i, c += 128u)
             acc[i] += partial_out[src_base + c] * scale;
     }
 
     const uint out_base = head * p.dimension;
-    for (uint i = 0u, c = lane; lane < 32u && c < p.dimension; ++i, c += 32u)
+    for (uint i = 0u, c = warp * 32u + lane; c < p.dimension; ++i, c += 128u)
     {
         float value = total_denom > 0.0 ? acc[i] / total_denom : 0.0;
         if (p.output_gate != 0u)
             value *= 1.0 / (1.0 + exp(-gate_data[p.gate_offset + out_base + c]));
         output_data[out_base + c] = value;
     }
+#endif
 }

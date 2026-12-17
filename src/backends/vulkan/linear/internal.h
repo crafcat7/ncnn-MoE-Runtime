@@ -51,15 +51,15 @@ static const uint32_t indexed_max_experts = 8;
 
 struct TileShape
 {
-    uint32_t rows = 0;
-    uint32_t k = 0;
-    uint32_t n = 0;
-    uint32_t stride = 0;
-    uint32_t offset = 0;
-    uint32_t groups = 1;
+    uint32_t rows;
+    uint32_t k;
+    uint32_t n;
+    uint32_t stride;
+    uint32_t offset;
+    uint32_t groups;
 };
 
-// Tiled prefill projection: BF16 weights x FP32 activations, FP16 shared tiles.
+// Tiled prefill projection with BF16 weights and FP32 activations.
 struct TileGemm
 {
     std::shared_ptr<ncnn::Pipeline> pipeline;
@@ -138,7 +138,7 @@ NCNN_MOE_NODISCARD bool create_coop_gemm(const std::shared_ptr<VulkanContext>& c
 
 NCNN_MOE_NODISCARD bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
                                          const ncnn::Option& option,
-                                         TileGemm (&pipes)[2]);
+                                         TileGemm (&pipes)[2], bool fp32 = false);
 NCNN_MOE_NODISCARD bool record_tile_gemm(const TileGemm (&pipes)[2],
                                          const ncnn::VkMat& in,
                                          const ncnn::VkMat& w,
@@ -311,10 +311,12 @@ public:
     std::shared_ptr<ncnn::Pipeline> pipeline;
     std::shared_ptr<ncnn::Pipeline> prefill_pipeline;
     std::shared_ptr<ncnn::Pipeline> prefill_pipeline_8;
-    std::shared_ptr<ncnn::Pipeline> decode_q8_pipeline;
-    std::shared_ptr<ncnn::Pipeline> decode_bf16_pipeline;
+    std::shared_ptr<ncnn::Pipeline> decode_pipe;
+    std::shared_ptr<ncnn::Pipeline> q8_split_pipe;
     // Quantized dense-weight decoder feeding the cooperative-matrix prefill GEMM.
     std::shared_ptr<ncnn::Pipeline> decode_matrix_f16_pipeline;
+    // Ported ggml-vulkan subgroup Q8_0 matmul (64x64 or 32x64 tile).
+    std::shared_ptr<ncnn::Pipeline> q8_gemm_pipe;
     TileGemm tile_gemm[2];
     Cm2Gemm gemm_cm2[4];
     Cm2Gemm gemm_cm2_bf16[4];
@@ -322,6 +324,7 @@ public:
     bool cm2_ok = false;
     bool cm2_bf16_ok = false;
     bool has_nonzero_bias = false;
+    uint32_t q8_gemm_tile_m = 64;
     // Output columns per subgroup: 0 = one, 1 = two, 2 = four. Wider levels
     // share each activation load across the columns.
     uint32_t output_level = 0;
@@ -330,6 +333,8 @@ public:
     ncnn::VkMat storage;
     ncnn::VkMat quantized;
     ncnn::VkMat bias;
+    // uint32 input-column map for permuted QnK projections.
+    ncnn::VkMat columns;
     ncnn::Option option;
     uint64_t optimization_flags = OptimizationDefaultFlags;
     DType dtype = DType::Q4K;
@@ -356,6 +361,10 @@ public:
     std::shared_ptr<QnkLinear_vulkan> down;
     std::shared_ptr<QnkLinear_vulkan> router_gate;
     std::shared_ptr<ncnn::Pipeline> swiglu_pipe[3]; // 0: f32, 1: bf16_out, 2: bf16_io
+    // Fused Q8_0 gate/up decode + SwiGLU for a single row.
+    std::shared_ptr<ncnn::Pipeline> q8_gate_up_pipe;
+    // Q8_0 down decode with the shared-expert router gate folded in.
+    std::shared_ptr<ncnn::Pipeline> q8_gated_pipe;
     std::shared_ptr<ncnn::Pipeline> router_gate_pipe;
     ncnn::Option option;
     uint32_t intermediate_columns = 0;

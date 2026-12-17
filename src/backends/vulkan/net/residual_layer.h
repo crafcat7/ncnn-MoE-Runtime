@@ -18,6 +18,7 @@ struct CompiledModel;
 struct CompiledLayerPlan;
 struct LayerCache;
 class DeviceTensor_vulkan;
+class ExpertBank_vulkan;
 struct MoeCombineInput_vulkan;
 
 class PleState_vulkan
@@ -48,6 +49,7 @@ public:
     NCNN_MOE_NODISCARD bool active() const noexcept;
     NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_input() const noexcept;
     NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_shared() const noexcept;
+    NCNN_MOE_NODISCARD bool combined() const noexcept;
     NCNN_MOE_NODISCARD const ActivationBuffer& host_input() const noexcept;
 
 private:
@@ -68,11 +70,8 @@ public:
     NCNN_MOE_NODISCARD static std::shared_ptr<GatedResidualLayer_vulkan> create_head(const CompiledModel& model,
                                                                                      const struct GatedResidualPlan* head = nullptr);
 
-    // continuous gated residual chain for one layer batch. mrope_positions
-    // carries three interleaved positions per token for mRoPE attention;
-    // download_normalized additionally copies the normalized FFN input to the
-    // host for hybrid CPU Experts; attn_only stops after the Attention half so
-    // the MTP draft layer can commit its cache without running the FFN.
+    // A resident bank leaves the combined FFN output in the workspace. Otherwise
+    // the caller runs the experts and supplies their outputs to defer_combine().
     NCNN_MOE_NODISCARD bool forward(const ActivationBuffer& initial_hidden,
                                     Span<const int32_t> tokens,
                                     uint64_t position,
@@ -83,7 +82,8 @@ public:
                                     std::string& error,
                                     Span<const int64_t> mrope_positions = {},
                                     bool download_normalized = false,
-                                    bool attn_only = false) const;
+                                    bool attn_only = false,
+                                    const ExpertBank_vulkan* bank = nullptr) const;
 
     NCNN_MOE_NODISCARD static bool defer_combine(Span<const MoeCombineInput_vulkan> inputs,
                                                  size_t rows,

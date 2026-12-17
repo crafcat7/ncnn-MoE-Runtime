@@ -13,6 +13,9 @@ namespace moe {
 struct ExpertBankPlan_vulkan
 {
     DType dtype = DType::Float32;
+    // Gate/up and down may use different self-contained formats (for example
+    // Q4_K gate/up with Q5_K down in a mixed K-quant checkpoint).
+    DType down_dtype = DType::Float32;
     ExpertLayout layout = ExpertLayout::InterleavedGateUpDown;
     ExpertActivation activation = ExpertActivation::Silu;
     float activation_limit = 0.0f;

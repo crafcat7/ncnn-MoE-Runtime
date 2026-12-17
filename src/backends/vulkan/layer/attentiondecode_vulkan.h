@@ -37,18 +37,18 @@ struct AttentionDecodeCapabilities
 
 struct AttentionDecodeShape
 {
-    uint32_t query_heads = 0;
-    uint32_t kv_heads = 0;
-    uint32_t head_dimension = 0;
-    uint32_t kv_tokens = 0;
-    bool bfloat16_kv = false;
-    bool kv_storage_bfloat16 = true;
+    uint32_t query_heads;
+    uint32_t kv_heads;
+    uint32_t head_dimension;
+    uint32_t kv_tokens;
+    bool bfloat16_kv;
+    bool kv_storage_bfloat16;
 };
 
 struct AttentionDecodePlan
 {
     AttentionDecodePath path = AttentionDecodePath::Scalar;
-    AttentionDecodeShape shape;
+    AttentionDecodeShape shape{0, 0, 0, 0, false, true};
     uint32_t group_size = 0;
     uint32_t query_tile = 0;
     uint32_t kv_tile = 0;

@@ -14,9 +14,9 @@ namespace moe {
 
 struct ExpertRoute
 {
-    uint32_t token_index = 0;
-    uint32_t rank = 0;
-    float weight = 0.0f;
+    uint32_t token_index;
+    uint32_t rank;
+    float weight;
 };
 
 struct ExpertBatch
@@ -27,9 +27,9 @@ struct ExpertBatch
 
 struct RouteCandidate
 {
-    uint32_t expert_id = 0;
-    float score = 0.0f;
-    uint32_t rank = 0;
+    uint32_t expert_id;
+    float score;
+    uint32_t rank;
 };
 
 struct ExpertDispatchOptions
@@ -59,6 +59,9 @@ struct ExpertDispatchPlan
     std::vector<float> scores;
     std::vector<RouteCandidate> selected;
     size_t assignment_count = 0;
+
+    // Publish complete batches in expert order and retain scratch capacity.
+    void publish(uint32_t expert_count, size_t assignments);
 };
 
 // Input rows are token-major. Published batches are ordered by Expert id and

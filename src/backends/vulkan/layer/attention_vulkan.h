@@ -152,10 +152,10 @@ enum class AttentionBatchResult_vulkan
 
 struct AttentionBatchEntry_vulkan
 {
-    uint64_t position_offset = 0;
-    LayerCache* cache = nullptr;
-    const ActivationBuffer* input = nullptr;
-    ActivationBuffer* output = nullptr;
+    uint64_t position_offset;
+    LayerCache* cache;
+    const ActivationBuffer* input;
+    ActivationBuffer* output;
 };
 
 class Attention_vulkan

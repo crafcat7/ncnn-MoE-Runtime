@@ -19,6 +19,7 @@ namespace ncnn {
 class VkCompute;
 namespace moe {
 class VulkanContext;
+struct ExpertDispatchPlan;
 
 struct ExpertBankWeights_vulkan
 {
@@ -32,11 +33,9 @@ struct ExpertBankWeights_vulkan
     ExpertLayout layout = ExpertLayout::InterleavedGateUpDown;
     ExpertActivation activation = ExpertActivation::Silu;
     float activation_limit = 0.0f;
-    // A loader may retain a cache lease here. create copies this pair into
-    // mapped upload storage before releasing it or loading the next expert.
-    std::shared_ptr<const void> owner;
 };
 
+// The returned tensors must stay valid until the next load or the end of create().
 typedef Result<ExpertBankWeights_vulkan> (*ExpertBankLoaderFunc_vulkan)(uint32_t expert, void* userdata);
 
 // Immutable full-layer expert weights. Unsupported capability is decided by
@@ -64,10 +63,12 @@ public:
     // selected is FP32 [rows, 2*K+1]: IDs, weights, router status. validation
     // is a caller-zeroed shared GPU uint32 flag, ORed on invalid routes. The
     // caller must read it after the final fence and reject a nonzero value.
+    // Pass the decoded router batches for grouped prefill.
     NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& normalized, const ncnn::VkMat& selected,
                                    uint32_t top_k, ncnn::VkMat& combined, ncnn::VkMat& validation,
                                    ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
-                                   const ncnn::VkMat* shared = nullptr, const ncnn::VkMat* residual = nullptr) const;
+                                   const ncnn::VkMat* shared = nullptr, const ncnn::VkMat* residual = nullptr,
+                                   const ExpertDispatchPlan* routes = nullptr) const;
 #endif
 
 private:

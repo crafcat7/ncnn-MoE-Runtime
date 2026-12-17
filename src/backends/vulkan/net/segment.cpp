@@ -577,7 +577,6 @@ public:
     // Mapped views are destroyed before their lease and dedicated allocator.
     ncnn::VkMat upload, input, normalized_attention, branch, residual, normalized, output, selected_staging;
     ncnn::VkMat dense_output;
-    uint32_t selected_columns = 0;
     size_t output_rows = 0;
     bool uploaded = false, standalone = false, produce_logits = false, last_row_only = false, fused_head = false;
 
@@ -612,7 +611,6 @@ public:
         options = {};
         initial_hidden = nullptr;
         ffn_statistics = {};
-        selected_columns = 0;
         output_rows = 0;
         uploaded = standalone = produce_logits = last_row_only = fused_head = false;
         recorded = attempted = completed = published = failed = false;
@@ -791,8 +789,8 @@ public:
 
         if (!d->router->record(normalized, options, router_work, command))
             return fail("cannot record Vulkan router");
-        selected_columns = Router_vulkan::selected_columns(options.top_k);
         if (!download_routes) return true;
+        const uint32_t selected_columns = router_work.selected.w;
 
         if (!prepare_staging_batch(selected_staging, positions.size(), selected_columns, d->context->staging_allocator())
             || !record_staging_download(router_work.selected, positions.size(), selected_columns,
@@ -1182,15 +1180,13 @@ bool GpuSegmentContinuation_vulkan::publish(ExpertDispatchPlan& routes, GpuSegme
             return false;
         };
 
-        ActivationBuffer selected(d->positions.size(), d->selected_columns);
         ExpertDispatchPlan decoded;
         auto normalized = std::make_shared<DeviceTensor_vulkan>();
         auto residual = std::make_shared<DeviceTensor_vulkan>();
         std::shared_ptr<DeviceTensor_vulkan> dense_hidden;
         if (!target.dense)
         {
-            if (!copy_staging_to_cpu_batch(d->selected_staging, selected)) return fail("cannot read compact Vulkan routes");
-            const auto decoded_result = Router_vulkan::decode_selected(selected, d->options, decoded);
+            const auto decoded_result = Router_vulkan::decode_selected(d->selected_staging, d->options, decoded);
             if (!decoded_result)
             {
                 error = decoded_result.error().message;

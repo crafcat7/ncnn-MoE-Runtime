@@ -752,10 +752,11 @@ Result<void> ModelLoader::resolve_gpu_cache_sizes(std::vector<uint64_t>& gpu_cac
                                                                device_indices,
                                                                gpu_infos,
                                                                model);
+        const uint64_t pair_size = plan.expert_pair_size;
         const bool valid = !sizes.empty()
                            && std::any_of(sizes.begin(),
                                           sizes.end(),
-                                          [pair_size = plan.expert_pair_size](uint64_t size) {
+                                          [pair_size](uint64_t size) {
                                               return size >= pair_size;
                                           });
         if (valid)
@@ -1205,13 +1206,10 @@ Result<void> ModelLoader::load(const FilePath& model_path)
     if (!ret)
         return ret.error();
 
-    if (opt.expert_host_layers != 0)
+    // Gated residual layers retain the streaming cache as a prefill fallback.
+    // Admit their banks only after that cache has been configured.
+    if (opt.expert_host_layers != 0 || model.gated_residual_chain)
     {
-        // Host-placed Experts are dispatched by Expert execution, not by a
-        // rescheduled graph node, so the full-resident Expert bank chain (which
-        // requires every ExpertGroup node to be device-resident) must stay off.
-        // Prepare only the shared graph resource domain and leave every device
-        // Expert on the streaming cache path.
         ret = prepare_graph(model, default_prefill_rows);
     }
     else
@@ -1269,6 +1267,13 @@ Result<void> ModelLoader::load(const FilePath& model_path)
         // GPU-only mode requires the Experts themselves to stay on the device.
         if (model.opt.hybrid_mode != HybridMode::HybridExperts)
             return Error{ErrorCode::UnsupportedModel, "continuous gated residual Vulkan execution requires an executable GPU Expert cache within the remaining memory budget"};
+    }
+
+    if (model.gated_residual_chain && opt.expert_host_layers == 0)
+    {
+        ret = prepare_model_expert_banks(model, default_prefill_rows, opt.expert_gpu_cache_size);
+        if (!ret)
+            return ret.error();
     }
 
     finalize_auto_hybrid_mode(partial_banks);

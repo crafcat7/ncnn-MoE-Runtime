@@ -72,11 +72,18 @@ struct ExpertCacheStatistics
     uint64_t coalesced_read_ranges_saved = 0;
     uint32_t adaptive_read_policy = 0;
     uint32_t num_io_threads = 0;
-    ExpertVictimCacheStatistics victim;
+    ExpertVictimCacheStatistics victim{};
 };
 
 struct ExpertCachePairRequest
 {
+    ExpertCachePairRequest() = default;
+    ExpertCachePairRequest(const TensorData* gate, const TensorData* proj, uint32_t group, StringView key,
+                           const ExpertVictimExecutionMetadata& metadata = {})
+        : gate_up(gate), down(proj), residency_group(group), prepared_key(key), victim_execution(metadata)
+    {
+    }
+
     const TensorData* gate_up = nullptr;
     const TensorData* down = nullptr;
     uint32_t residency_group = std::numeric_limits<uint32_t>::max();

@@ -636,7 +636,7 @@ bool QnkLinear_vulkan::can_fuse(Span<const TensorData* const>, uint64_t, uint64_
 
 std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(Span<const TensorData* const>,
                                                                  Span<const TensorData* const>,
-                                                                 uint32_t, const VulkanRuntimePtr&, uint64_t)
+                                                                 uint32_t, const VulkanRuntimePtr&, uint64_t, bool)
 {
     return {};
 }
@@ -688,7 +688,7 @@ QnkExpert_vulkan::~QnkExpert_vulkan()
 std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create(const TensorData&, const TensorData*,
                                                            const TensorData&, const TensorData*,
                                                            float, uint32_t, ExpertActivation,
-                                                           const VulkanRuntimePtr&, uint64_t)
+                                                           const VulkanRuntimePtr&, uint64_t, bool)
 {
     return {};
 }
@@ -697,7 +697,7 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_separate(const Tensor
                                                                     const TensorData&, const TensorData*,
                                                                     const TensorData&, const TensorData*,
                                                                     float, uint32_t, ExpertActivation,
-                                                                    const VulkanRuntimePtr&, uint64_t)
+                                                                    const VulkanRuntimePtr&, uint64_t, bool)
 {
     return {};
 }
@@ -828,62 +828,10 @@ Router_vulkan::~Router_vulkan()
 {
 }
 
-uint32_t Router_vulkan::selected_columns(uint32_t top_k) noexcept
-{
-    return top_k > 0 && top_k <= 64 ? top_k * 2 + 1 : 0;
-}
-
 std::shared_ptr<Router_vulkan> Router_vulkan::create(const TensorData&, const TensorData*, const TensorData*,
-                                                     uint32_t, const VulkanRuntimePtr&, uint64_t)
+                                                     uint32_t, const VulkanRuntimePtr&, uint64_t,
+                                                     const TensorData*)
 {
-    return {};
-}
-
-Result<void> Router_vulkan::decode_selected(const ActivationBuffer& selected,
-                                            const ExpertDispatchOptions& options,
-                                            ExpertDispatchPlan& result)
-{
-    if (result.route_scratch.size() < options.expert_count)
-        result.route_scratch.resize(options.expert_count);
-    for (uint32_t expert = 0; expert < options.expert_count; ++expert)
-        result.route_scratch[expert].clear();
-
-    for (size_t row = 0; row < selected.rows(); ++row)
-    {
-        const float* values = selected.row(row);
-        for (uint32_t rank = 0; rank < options.top_k; ++rank)
-        {
-            const uint32_t expert = static_cast<uint32_t>(values[rank]);
-            auto& entries = result.route_scratch[expert];
-            entries.push_back({static_cast<uint32_t>(row), rank, values[options.top_k + rank]});
-        }
-    }
-
-    size_t batch_count = 0;
-    for (uint32_t expert = 0; expert < options.expert_count; ++expert)
-        batch_count += !result.route_scratch[expert].empty();
-    if (result.batches.size() < batch_count)
-        result.batches.resize(batch_count);
-
-    size_t batch_index = 0;
-    for (uint32_t expert = 0; expert < options.expert_count; ++expert)
-    {
-        if (result.route_scratch[expert].empty())
-            continue;
-        ExpertBatch& batch = result.batches[batch_index++];
-        batch.expert_id = expert;
-        batch.routes.swap(result.route_scratch[expert]);
-    }
-
-    for (size_t i = batch_count; i < result.batches.size(); ++i)
-    {
-        ExpertBatch& batch = result.batches[i];
-        if (batch.expert_id < result.route_scratch.size()
-            && batch.routes.capacity() > result.route_scratch[batch.expert_id].capacity())
-            batch.routes.swap(result.route_scratch[batch.expert_id]);
-    }
-    result.batches.resize(batch_count);
-    result.assignment_count = selected.rows() * options.top_k;
     return {};
 }
 
@@ -926,11 +874,6 @@ MoeCombine_vulkan::~MoeCombine_vulkan()
 std::shared_ptr<MoeCombine_vulkan> MoeCombine_vulkan::create(std::shared_ptr<VulkanContext>)
 {
     return {};
-}
-
-bool MoeCombine_vulkan::supports_grouped_single_row() const noexcept
-{
-    return false;
 }
 
 bool MoeCombine_vulkan::combine(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
@@ -1211,6 +1154,10 @@ bool QsaAttentionWork_vulkan::commit()
     return false;
 }
 
+void QsaAttentionWork_vulkan::reset() noexcept
+{
+}
+
 class QsaAttention_vulkan::Implementation
 {
 };
@@ -1313,6 +1260,10 @@ bool RecurrentWork_vulkan::commit() noexcept
 }
 
 void RecurrentWork_vulkan::mark_submit_failed() noexcept
+{
+}
+
+void RecurrentWork_vulkan::reset() noexcept
 {
 }
 
@@ -1846,6 +1797,11 @@ const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan:
     return empty_tensor;
 }
 
+bool GatedResidualWorkspace_vulkan::combined() const noexcept
+{
+    return false;
+}
+
 const ActivationBuffer& GatedResidualWorkspace_vulkan::host_input() const noexcept
 {
     static const ActivationBuffer empty_buffer;
@@ -1880,7 +1836,7 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_hea
 bool GatedResidualLayer_vulkan::forward(const ActivationBuffer&, Span<const int32_t>, uint64_t, LayerCache&,
                                         const ExpertDispatchOptions&, ExpertDispatchPlan&,
                                         GatedResidualWorkspace_vulkan&, std::string&,
-                                        Span<const int64_t>, bool, bool) const
+                                        Span<const int64_t>, bool, bool, const ExpertBank_vulkan*) const
 {
     return false;
 }

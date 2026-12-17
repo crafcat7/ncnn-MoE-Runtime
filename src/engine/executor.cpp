@@ -125,11 +125,11 @@ struct PendingRouterPrediction
 
 struct SharedOverlap
 {
-    const CompiledModel* model = 0;
-    const MoeBlockPlan* moe = 0;
-    LayerState* layer = 0;
-    bool retain_device_output = false;
-    ExecutionBackend backend = ExecutionBackend::Cpu;
+    const CompiledModel* model;
+    const MoeBlockPlan* moe;
+    LayerState* layer;
+    bool retain_device_output;
+    ExecutionBackend backend;
     Result<void> result;
 };
 
@@ -1187,11 +1187,23 @@ static Result<void> forward_model_impl(const CompiledModel& model,
             // GPU-only layer runs from device_input and materializes the host copy
             // lazily if a CPU fallback actually needs it.
             const bool download_normalized = hybrid_experts && host_layer && !skip_download;
+            const ExpertBank_vulkan* bank = !host_layer && node->plan_index < model.gpu_expert_banks.size()
+                                                ? model.gpu_expert_banks[node->plan_index].get()
+                                                : nullptr;
             std::string device_error;
             if (!fused->forward(hidden, input_ids, position_offset, state.layers[layer.layer_id], options,
                                 layer_state.dispatch_plan, state.gated_residual_layer, device_error,
-                                mrope_positions, download_normalized))
+                                mrope_positions, download_normalized, false, bank))
                 return Error{ErrorCode::InternalError, "continuous gated residual Vulkan layer " + std::to_string(layer.layer_id) + " execution failed: " + device_error};
+            if (state.gated_residual_layer.combined())
+            {
+                // The bank already ran the router, both FFNs and the combine.
+                resident_prefix_layers = node->plan_index + 1;
+                const size_t assignments = input_ids.size() * moe.top_k;
+                statistics.expert_assignments += assignments;
+                statistics.expert_gpu_routes += assignments;
+                return {};
+            }
             if (download_normalized && state.gated_residual_layer.host_input().rows() == input_ids.size())
             {
                 const ActivationBuffer& downloaded = state.gated_residual_layer.host_input();
@@ -3464,7 +3476,7 @@ static void admit_predict(const CompiledModel& model,
             || uses_vulkan(model.opt.hybrid_mode))
         {
             const TensorHandle bias_handle = ffn_gate_bias(expert);
-            ExpertDemandRequest demand;
+            ExpertDemandRequest demand{};
             demand.key = expert.cache_key;
             demand.gate_up = std::move(lease.gate_up);
             demand.gate_up_bias = bias_handle == invalid_tensor_handle

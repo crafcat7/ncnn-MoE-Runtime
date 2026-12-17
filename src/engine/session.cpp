@@ -350,7 +350,7 @@ static Result<SampledToken> select_next_speculative_token(SessionPrivate& sessio
 SessionPrivate::SessionPrivate()
     : token_count(0),
       state(0),
-      prefill_chunk_size(512),
+      prefill_chunk_size(SessionOptions().prefill_chunk_size),
       use_speculative_context(true),
       mrope_active(false),
       mrope_next_position(0),
@@ -398,7 +398,7 @@ void SessionPrivate::clear()
     metrics_valid = false;
     stats_mutex.unlock();
     sampler.clear();
-    prefill_chunk_size = 512;
+    prefill_chunk_size = SessionOptions().prefill_chunk_size;
     use_speculative_context = true;
     mrope_active = false;
     mrope_next_position = 0;
@@ -534,7 +534,7 @@ Result<void> SessionPrivate::prefill_unlocked(const int32_t* input_ids,
     size_t processed_tokens = 0;
     size_t chunk_cap = prefill_chunk_size;
     if (chunk_cap == 0 && !model.memory_plan.gpu_devices.empty())
-        chunk_cap = default_prefill_rows;
+        chunk_cap = SessionOptions().prefill_chunk_size;
 
     while (processed_tokens < count)
     {

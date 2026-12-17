@@ -213,9 +213,7 @@ bool copy_staging_to_cpu_batch(ncnn::VkMat& staging, ActivationBuffer& output)
     if (mapped.empty() || !mapped.data || output.bytes().size() != row_bytes * output.rows())
         return false;
 
-    const auto* src = static_cast<const uint8_t*>(mapped.data);
-    for (size_t r = 0; r < output.rows(); ++r)
-        std::memcpy(output.mutable_row_bytes(r).data(), src + r * row_bytes, row_bytes);
+    std::memcpy(output.mutable_bytes().data(), mapped.data, row_bytes * output.rows());
 
     staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
     staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
@@ -327,6 +325,30 @@ bool prepare_float_upload(const TensorData& src, ncnn::Mat& dst)
     }
 
     return false;
+}
+
+void record_dispatch(ncnn::VkCompute& cmd,
+                     const std::shared_ptr<ncnn::Pipeline>& pipeline,
+                     std::initializer_list<ncnn::VkMat> values,
+                     std::initializer_list<unsigned char> flags,
+                     const std::vector<ncnn::vk_constant_type>& constants,
+                     uint32_t groups, uint32_t rows, uint32_t depth)
+{
+    // Keep the vector capacity across dispatches, but release all buffer references.
+    static thread_local std::vector<ncnn::VkMat> bindings;
+    static thread_local std::vector<unsigned char> readonly;
+    try
+    {
+        bindings.assign(values);
+        readonly.assign(flags);
+        record_dispatch(cmd, pipeline, bindings, readonly, constants, groups, rows, depth);
+    }
+    catch (...)
+    {
+        bindings.clear();
+        throw;
+    }
+    bindings.clear();
 }
 
 int wait_cmd(ncnn::VkCompute& cmd, const ncnn::VulkanDevice* probe_device,
@@ -514,18 +536,19 @@ std::shared_ptr<ncnn::Layer> own_vk_layer(const std::shared_ptr<VulkanContext>& 
 {
     if (!layer)
         return {};
-    return std::shared_ptr<ncnn::Layer>(layer, [ctx = ctx, opt](ncnn::Layer* l) mutable {
+    std::shared_ptr<VulkanContext> owner = ctx;
+    return std::shared_ptr<ncnn::Layer>(layer, [owner, opt](ncnn::Layer* l) mutable {
         try
         {
             RetiredLayerData* data = new RetiredLayerData{l, opt};
-            ctx->retire(&destroy_retired_layer, data);
+            owner->retire(&destroy_retired_layer, data);
         }
         catch (...)
         {
             l->destroy_pipeline(opt);
             delete l;
         }
-        ctx.reset();
+        owner.reset();
     });
 }
 
@@ -870,9 +893,7 @@ std::shared_ptr<VulkanContext> VulkanContext::find(uint32_t requested_device,
                                       ? static_cast<uint32_t>(ncnn::get_default_gpu_index())
                                       : requested_device;
 
-    VulkanContextKey key;
-    key.device_index = device_index;
-    key.opt_flags = opt_flags;
+    const VulkanContextKey key{device_index, opt_flags};
 
     runtime->ctx_mutex.lock();
     std::unordered_map<VulkanContextKey, std::weak_ptr<VulkanContext>, VulkanContextKeyHash>::const_iterator it = runtime->contexts.find(key);
@@ -989,9 +1010,7 @@ std::shared_ptr<const std::vector<uint32_t>> VulkanContext::shader_binary(const 
 
 std::shared_ptr<ncnn::Pipeline> VulkanContext::find_pipeline(const char* src, uint64_t variant) const
 {
-    ShaderKey key;
-    key.src = src;
-    key.variant = variant;
+    const ShaderKey key{src, variant};
 
     pipeline_cache_mutex.lock();
     std::shared_ptr<ncnn::Pipeline> found;

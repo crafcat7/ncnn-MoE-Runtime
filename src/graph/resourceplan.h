@@ -10,24 +10,24 @@ namespace moe {
 
 struct GpuResourceSnapshot
 {
-    uint32_t device_index = 0;
-    uint64_t heap_budget = 0;
-    uint64_t heap_usage = 0;
+    uint32_t device_index;
+    uint64_t heap_budget;
+    uint64_t heap_usage;
 };
 
 struct GpuResourceRequest
 {
-    uint64_t persistent_size = 0;
-    uint64_t session_state_size = 0;
-    uint64_t workspace_size = 0;
+    uint64_t persistent_size;
+    uint64_t session_state_size;
+    uint64_t workspace_size;
 };
 
 struct GpuResourcePlan
 {
-    GpuResourceSnapshot initial;
+    GpuResourceSnapshot initial{};
     uint32_t num_concurrent_sessions = 1;
     uint64_t expert_cache_reserve = 0;
-    GpuResourceRequest admitted;
+    GpuResourceRequest admitted{};
     // Physically reserved graph/state storage is already present in live heap
     // usage. Keep it in the baseline but never charge it twice to that heap.
     uint64_t allocated_execution_size = 0;

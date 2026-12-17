@@ -193,7 +193,7 @@ void ShardedExpertVictimCache::wait_for_background_work()
 
 ExpertVictimCacheStatistics ShardedExpertVictimCache::statistics() const
 {
-    ExpertVictimCacheStatistics aggregate;
+    ExpertVictimCacheStatistics aggregate{};
     for (const auto& item : shards)
     {
         add_statistics(aggregate, item->statistics());

@@ -1253,6 +1253,7 @@ static void prepare_gdn_ops(CompiledModel& compiled,
                 return;
         }
         GatedDeltaProjectionSet_vulkan projections;
+        projections.inputs.resize(delta_input_matrices.size());
         const TensorHandle input_handles[] = {plan.delta_qkv_weight, plan.delta_z_weight, plan.delta_beta_weight, plan.delta_alpha_weight};
         for (size_t index = 0; index < delta_input_matrices.size(); ++index)
         {
@@ -1301,24 +1302,34 @@ static void prepare_gdn_ops(CompiledModel& compiled,
         {
             return;
         }
-        // Native dense projections all resolve to the Qn_K operator, so they fill
-        // the same projection set the FP8/mixed branch builds and share its entry
-        // point.
         GatedDeltaProjectionSet_vulkan projections;
-        for (size_t index = 0; index < delta_input_matrices.size(); ++index)
+        const uint32_t device = layer_plan.vulkan_device_index;
+        const VulkanRuntimePtr& runtime = compiled.vulkan_runtime;
+        const uint64_t flags = compiled.opt.optimization_flags;
+        const Span<const TensorData* const> inputs(delta_input_matrices);
+        const Span<const TensorData* const> biases(delta_input_biases);
+
+        // Fuse before uploading individual weights. A mixed QKV/Z layout may
+        // still allow beta and alpha to share the final slice.
+        auto fused = QnkLinear_vulkan::create_fused(inputs, biases, device, runtime, flags);
+        size_t count = 0;
+        if (!fused)
         {
-            auto projection = QnkLinear_vulkan::create(*delta_input_matrices[index], nullptr,
-                                                       layer_plan.vulkan_device_index,
-                                                       compiled.vulkan_runtime, compiled.opt.optimization_flags);
-            if (!projection)
-                return;
-            projections.inputs[index].qnk = std::move(projection);
+            fused = QnkLinear_vulkan::create_fused(inputs.subspan(2), biases.subspan(2), device, runtime, flags);
+            count = fused ? 2 : inputs.size();
         }
-        auto output = QnkLinear_vulkan::create(output_matrix, nullptr, layer_plan.vulkan_device_index,
-                                               compiled.vulkan_runtime, compiled.opt.optimization_flags);
-        if (!output)
+        projections.inputs.resize(count + (fused ? 1 : 0));
+        for (size_t i = 0; i < count; ++i)
+        {
+            projections.inputs[i].qnk = QnkLinear_vulkan::create(*inputs[i], nullptr, device, runtime, flags);
+            if (!projections.inputs[i].qnk)
+                return;
+        }
+        if (fused)
+            projections.inputs.back().qnk = fused;
+        projections.output.qnk = QnkLinear_vulkan::create(output_matrix, nullptr, device, runtime, flags);
+        if (!projections.output.qnk)
             return;
-        projections.output.qnk = std::move(output);
         auto gated = GatedDeltaNet_vulkan::create_projections(projections,
                                                               compiled.weights.at(plan.delta_convolution_weight),
                                                               compiled.weights.at(plan.delta_time_bias),
@@ -1335,9 +1346,14 @@ static void prepare_gdn_ops(CompiledModel& compiled,
         const CompiledOperatorHandle handle = compiled.operators.allocate();
         compiled.operators.at_mutable(handle).gated_delta = std::move(gated);
         plan.gated_delta_vulkan_operator = handle;
-        const TensorHandle input_handles[] = {plan.delta_qkv_weight, plan.delta_z_weight, plan.delta_beta_weight, plan.delta_alpha_weight};
-        for (size_t index = 0; index < projections.inputs.size(); ++index)
-            compiled.operators.at_weight_mutable(input_handles[index]).qnk = std::move(projections.inputs[index].qnk);
+        if (count == 0)
+        {
+            plan.fused_delta_input_operator = compiled.operators.allocate();
+            compiled.operators.at_mutable(plan.fused_delta_input_operator).qnk = std::move(fused);
+        }
+        const TensorHandle handles[] = {plan.delta_qkv_weight, plan.delta_z_weight, plan.delta_beta_weight, plan.delta_alpha_weight};
+        for (size_t i = 0; i < count; ++i)
+            compiled.operators.at_weight_mutable(handles[i]).qnk = std::move(projections.inputs[i].qnk);
         compiled.operators.at_weight_mutable(plan.output_weight).qnk = std::move(projections.output.qnk);
         return;
     }
@@ -2117,7 +2133,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
     {
         const uint32_t device = compiled.opt.vulkan_device_index;
         const uint64_t alignment = gpu_buffer_alignment(compiled, device);
-        GpuResourceRequest request;
+        GpuResourceRequest request{};
         request.persistent_size = projection_storage(compiled, compiled.lm_head_weight, alignment, device, compiled.lm_head_bias);
         const std::initializer_list<TensorHandle> head_constants = {
             compiled.gated_residual_head.norm_weight, compiled.gated_residual_head.mix_down_weight,
@@ -2347,7 +2363,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                                     });
         if (dense_chain)
         {
-            GpuResourceRequest request;
+            GpuResourceRequest request{};
             request.persistent_size = constant_storage(compiled, {compiled.final_norm_weight, compiled.final_norm_bias}, alignment);
             for (const auto& layer : compiled.net.layer_plans)
                 request.persistent_size = saturating_add_u64(request.persistent_size,
@@ -2388,7 +2404,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                 continue;
             const uint32_t dense_device = layer.vulkan_device_index;
             const uint64_t dense_alignment = gpu_buffer_alignment(compiled, dense_device);
-            GpuResourceRequest request;
+            GpuResourceRequest request{};
             request.persistent_size = constant_storage(compiled, {layer.dense_pre_ffn_norm_weight, layer.dense_pre_ffn_norm_bias}, dense_alignment);
             request.persistent_size = saturating_add_u64(request.persistent_size, saturating_multiply_u64(dense_alignment, 8));
             request.workspace_size = saturating_multiply_u64(default_prefill_rows,
@@ -2420,7 +2436,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             // Router's InnerProduct owns FP32 weights; the two Norm recorders
             // own FP32 constants. Account those products before creating them.
             const auto& router = compiled.weights.at(layer.moe.router_weight);
-            GpuResourceRequest request;
+            GpuResourceRequest request{};
             request.persistent_size = saturating_add_u64(saturating_multiply_u64(router.element_count(), sizeof(float)),
                                                          constant_storage(compiled, {layer.moe.pre_ffn_norm_weight, layer.moe.pre_ffn_norm_bias, layer.attention.pre_attention_norm_weight, layer.attention.pre_attention_norm_bias, layer.moe.router_bias, layer.moe.router_selection_bias}, segment_alignment));
             request.persistent_size = saturating_add_u64(request.persistent_size, saturating_multiply_u64(segment_alignment, 8));

@@ -308,7 +308,6 @@ public:
     ncnn::VkMat recurrent_output;
     ncnn::VkMat rec_bf16;
     ncnn::VkMat projected;
-    std::vector<ncnn::VkMat> extra_workspace;
     size_t rows = 0;
     uint32_t dispatches = 0;
     uint32_t int4_ops = 0;
@@ -321,7 +320,7 @@ public:
     bool failed = false;
     bool completed = false;
 
-    ~Implementation()
+    void cleanup() noexcept
     {
         if (!state || completed)
             return;
@@ -336,6 +335,11 @@ public:
         if (created_state && cache && cache->recurrent_device_state == state)
             cache->recurrent_device_state.reset();
     }
+
+    ~Implementation()
+    {
+        cleanup();
+    }
 };
 
 RecurrentWork_vulkan::RecurrentWork_vulkan()
@@ -345,6 +349,32 @@ RecurrentWork_vulkan::RecurrentWork_vulkan()
 
 RecurrentWork_vulkan::~RecurrentWork_vulkan()
 {
+}
+
+void RecurrentWork_vulkan::reset() noexcept
+{
+    Implementation& impl = *d;
+    impl.cleanup();
+    impl.cache = nullptr;
+    impl.state.reset();
+    impl.input.release();
+    impl.fused.release();
+    impl.conv_out.release();
+    impl.row_scale.release();
+    impl.recurrent_output.release();
+    impl.rec_bf16.release();
+    impl.projected.release();
+    storage.clear();
+    impl.rows = 0;
+    impl.dispatches = 0;
+    impl.int4_ops = 0;
+    impl.previous_state_allocated_size = 0;
+    impl.created_state = false;
+    impl.owns_recording = false;
+    impl.window_mode = false;
+    impl.recorded = false;
+    impl.failed = false;
+    impl.completed = false;
 }
 
 void RecurrentWork_vulkan::mark_submit_failed() noexcept
@@ -525,11 +555,12 @@ public:
     std::unique_ptr<ncnn::VkWeightAllocator> weight_allocator;
     std::unique_ptr<ncnn::VkWeightStagingAllocator> weight_staging_allocator;
     std::shared_ptr<ncnn::Pipeline> rule;
-    // Register-resident variants: fast vec4 (decode + prefill) and legacy scalar reg.
-    std::shared_ptr<ncnn::Pipeline> rule_dec;
-    std::shared_ptr<ncnn::Pipeline> rule_pref;
+    // Register-resident 8-lane/group-2 variants (single-token and multi-token).
+    std::shared_ptr<ncnn::Pipeline> rule_single;
+    std::shared_ptr<ncnn::Pipeline> rule_multi;
     std::shared_ptr<ncnn::Pipeline> rule_reg;
     std::shared_ptr<ncnn::Pipeline> conv;
+    std::shared_ptr<ncnn::Pipeline> conv_fused;
     // Token-parallel prefill convolution plus the window rewrite that follows it.
     std::shared_ptr<ncnn::Pipeline> conv_par;
     std::shared_ptr<ncnn::Pipeline> conv_hist;
@@ -537,6 +568,9 @@ public:
     std::shared_ptr<ncnn::Pipeline> norm;
     std::shared_ptr<ncnn::Pipeline> norm_bf16;
     std::vector<ncnn::vk_constant_type> constants;
+    uint32_t projection_dispatches = 2;
+    std::vector<ncnn::VkMat> proj_bindings;
+    std::vector<ncnn::vk_constant_type> proj_constants;
     ncnn::VkMat convolution_weight;
     ncnn::VkMat time_bias;
     ncnn::VkMat decay_log;
@@ -950,15 +984,13 @@ bool RecurrentState_vulkan::prepare_recording(const std::shared_ptr<VulkanContex
 
 bool RecurrentState_vulkan::finish_recording(ncnn::VkCompute& cmd,
                                              RecurrentWork_vulkan& work,
-                                             uint32_t dispatches,
-                                             std::vector<ncnn::VkMat> retained)
+                                             uint32_t dispatches)
 {
     auto& pending = *work.d;
     if (!pending.state || !pending.owns_recording)
         return false;
     if (!pending.window_mode && !pending.state->d->record_transaction_row(cmd))
         return false;
-    pending.extra_workspace = std::move(retained);
     pending.dispatches = dispatches;
     pending.recorded = true;
     return true;
@@ -1049,6 +1081,8 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
     }
     else
     {
+        if (projections->inputs.empty())
+            return {};
         for (const DenseProjection& projection : projections->inputs)
         {
             if (!projection.valid())
@@ -1078,13 +1112,19 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
     if (has_projections)
     {
         implementation.projections = std::unique_ptr<GatedDeltaProjectionSet_vulkan>(new GatedDeltaProjectionSet_vulkan(*projections));
+        implementation.projection_dispatches = projections->output.float8 ? 3 : 1;
+        implementation.proj_bindings.reserve(6);
+        implementation.proj_constants.reserve(15);
+        uint64_t columns = 0;
         for (const DenseProjection& projection : implementation.projections->inputs)
         {
+            columns += projection.output_columns();
+            implementation.projection_dispatches += projection.float8 ? 3 : 1;
             if (projection.context() != fused_context)
                 return {};
             implementation.int4_ops += projection.dtype() == DType::Int4 ? 1 : 0;
         }
-        if (implementation.projections->output.context() != fused_context)
+        if (columns != fused_columns || implementation.projections->output.context() != fused_context)
             return {};
         implementation.int4_ops += implementation.projections->output.dtype() == DType::Int4 ? 1 : 0;
     }
@@ -1145,6 +1185,16 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
                     return {};
                 }
             }
+            if (head_dimension == 128u)
+            {
+                static const char* const fuse_defines = "#extension GL_KHR_shader_subgroup_basic : enable\n"
+                                                        "#extension GL_KHR_shader_subgroup_arithmetic : enable\n"
+                                                        "#define NCNN_GDN_CONV_FUSE_QK_NORM\n";
+                (void)create_pipeline_prefixed(implementation.vulkan_context, gated_delta_conv_shader,
+                                               static_cast<int>(sizeof(gated_delta_conv_shader) - 1),
+                                               fuse_defines, implementation.opt, 0, 1u, 128,
+                                               implementation.conv_fused, {}, 0, 1, 1);
+            }
 
             const auto& dev_info = implementation.vulkan_context->device()->info;
             // Register-resident rule kernel requires 32-lane subgroup, KEY_ROWS=4,
@@ -1179,19 +1229,19 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
                 ncnn::Option fast_opt = implementation.opt;
                 fast_opt.use_subgroup_ops = true;
                 std::vector<ncnn::vk_specialization_type> spec(1);
-                spec[0].u32 = 4u;
+                spec[0].u32 = 8u;
                 if (!create_pipeline(implementation.vulkan_context, gated_delta_rule_fast_shader,
                                      static_cast<int>(sizeof(gated_delta_rule_fast_shader) - 1),
-                                     fast_opt, 0, 4u, 32, implementation.rule_dec, spec, 32))
+                                     fast_opt, 0, 0, 32, implementation.rule_single, spec, 32))
                 {
-                    implementation.rule_dec.reset();
+                    implementation.rule_single.reset();
                 }
-                spec[0].u32 = 16u;
-                if (!create_pipeline(implementation.vulkan_context, gated_delta_rule_fast_shader,
-                                     static_cast<int>(sizeof(gated_delta_rule_fast_shader) - 1),
-                                     fast_opt, 0, 16u, 32, implementation.rule_pref, spec, 32))
+                if (!create_pipeline_prefixed(implementation.vulkan_context, gated_delta_rule_fast_shader,
+                                              static_cast<int>(sizeof(gated_delta_rule_fast_shader) - 1),
+                                              "#define NCNN_GDN_RULE_MULTI\n",
+                                              fast_opt, 0, 1u, 32, implementation.rule_multi, spec, 32))
                 {
-                    implementation.rule_pref.reset();
+                    implementation.rule_multi.reset();
                 }
             }
 
@@ -1265,24 +1315,22 @@ bool GatedDeltaNet_vulkan::record_input_projection(const ncnn::VkMat& input, ncn
                                                    ncnn::VkMat* row_scale_workspace,
                                                    std::vector<ncnn::VkMat>& float8_workspace) const
 {
-    const Implementation& implementation = *d;
+    Implementation& implementation = *d;
     if (implementation.projections)
     {
-        // The four projections concatenate into the caller's fused buffer; each
-        // slot records through its own resolved dense operator.
-        std::vector<ncnn::VkMat> bindings;
-        bindings.reserve(4);
-        std::vector<ncnn::vk_constant_type> constants;
-        constants.reserve(15);
         uint32_t column_offset = 0;
         for (const DenseProjection& projection : implementation.projections->inputs)
         {
             if (!projection.record_slice(input, output, command, column_offset,
                                          implementation.fused_columns, float8_workspace,
-                                         bindings, constants))
+                                         implementation.proj_bindings, implementation.proj_constants))
+            {
+                implementation.proj_bindings.clear();
                 return false;
+            }
             column_offset += projection.output_columns();
         }
+        implementation.proj_bindings.clear();
         return true;
     }
     if (normalize)
@@ -1381,8 +1429,9 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
     // Prefill spreads conv over (channel, token); sequential kernel stays for decode/short chunks.
     const bool par_conv = implementation.conv_par && implementation.conv_hist && token_count >= 8
                           && token_count >= implementation.convolution_kernel_size;
-    const bool compact_conv = par_conv && implementation.rule_dec != nullptr;
+    const bool compact_conv = par_conv && implementation.rule_multi != nullptr;
     const uint32_t conv_stride = compact_conv ? implementation.convolution_size : implementation.fused_columns;
+    const bool use_fused_conv = !par_conv && implementation.conv_fused;
     if (par_conv)
     {
         pending.conv_out.create(static_cast<int>(conv_stride), static_cast<int>(token_count),
@@ -1395,11 +1444,9 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
     }
 
     pending.input = input;
-    // FP8 projections own one quantization scratch buffer per recording; retain
-    // them through the submission fence with the work ticket.
-    std::vector<ncnn::VkMat> float8_workspace;
+    // Retain both projections' FP8 buffers until the submission fence.
     if (!record_input_projection(input, pending.fused, command, apply_input_rms_norm && has_input_rms_norm(),
-                                 &pending.row_scale, float8_workspace))
+                                 &pending.row_scale, work.storage))
         return false;
 
     if (window_mode)
@@ -1425,7 +1472,7 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
         command.record_clone(input, retained, implementation.opt);
     }
 
-    std::vector<ncnn::vk_constant_type> constants = implementation.constants;
+    auto& constants = implementation.constants;
     constants[8].u32 = static_cast<uint32_t>(token_count);
     constants[13].u32 = conv_stride;
     if (par_conv)
@@ -1442,25 +1489,23 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
     }
     else
     {
-        record_dispatch(command, implementation.conv,
+        const std::shared_ptr<ncnn::Pipeline>& conv_pipeline = use_fused_conv ? implementation.conv_fused
+                                                                              : implementation.conv;
+        record_dispatch(command, conv_pipeline,
                         {pending.fused, convolution_state, implementation.convolution_weight}, {0, 0, 1}, constants,
                         (implementation.convolution_size + 127) / 128);
     }
 
     const ncnn::VkMat& conv = par_conv ? pending.conv_out : pending.fused;
-    record_dispatch(command, implementation.qk, {conv}, {0}, constants, implementation.kv_head_count,
-                    static_cast<uint32_t>(token_count));
-    if (token_count >= 16u && implementation.rule_pref)
+    if (!use_fused_conv)
     {
-        record_dispatch(command, implementation.rule_pref,
-                        {conv, recurrent_state, implementation.time_bias, implementation.decay_log,
-                         pending.recurrent_output, pending.fused},
-                        {1, 0, 1, 1, 0, 1}, constants,
-                        implementation.head_count * (implementation.value_head_dimension / 2u));
+        record_dispatch(command, implementation.qk, {conv}, {0}, constants, implementation.kv_head_count,
+                        static_cast<uint32_t>(token_count));
     }
-    else if (implementation.rule_dec)
+    const auto& rule = token_count == 1 ? implementation.rule_single : implementation.rule_multi;
+    if (rule)
     {
-        record_dispatch(command, implementation.rule_dec,
+        record_dispatch(command, rule,
                         {conv, recurrent_state, implementation.time_bias, implementation.decay_log,
                          pending.recurrent_output, pending.fused},
                         {1, 0, 1, 1, 0, 1}, constants,
@@ -1505,30 +1550,12 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
                         static_cast<uint32_t>(token_count));
     }
 
-    uint32_t projection_dispatches = 0;
-    if (implementation.projections)
-    {
-        // Each fused input slice records its own quantize/projection sequence,
-        // followed by the four core passes and the output projection.
-        for (const DenseProjection& projection : implementation.projections->inputs)
-            projection_dispatches += projection.float8 ? 3u : 1u;
-        projection_dispatches += 4u + (implementation.projections->output.float8 ? 3u : 1u);
-    }
-    else
-    {
-        projection_dispatches = 1u + 5u;
-    }
-    if (!RecurrentState_vulkan::finish_recording(command, work, projection_dispatches,
-                                                 std::move(float8_workspace)))
-    {
-        return false;
-    }
-    std::vector<ncnn::VkMat> output_workspace;
     if (!record_output_projection(use_norm_bf16 ? pending.rec_bf16 : pending.recurrent_output,
-                                  pending.projected, command, output_workspace))
+                                  pending.projected, command, work.storage))
         return false;
-    pending.extra_workspace.insert(pending.extra_workspace.end(),
-                                   output_workspace.begin(), output_workspace.end());
+    const uint32_t dispatches = implementation.projection_dispatches + 3 + !use_fused_conv + (par_conv && !window_mode);
+    if (!RecurrentState_vulkan::finish_recording(command, work, dispatches))
+        return false;
     projected = pending.projected;
     pending.int4_ops = implementation.int4_ops;
     return true;
@@ -1626,7 +1653,7 @@ bool GatedDeltaNet_vulkan::has_input_rms_norm() const noexcept
 GatedDeltaBatchResult_vulkan
 GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entries) const
 {
-    const Implementation& implementation = *d;
+    Implementation& implementation = *d;
     if (entries.empty())
         return GatedDeltaBatchResult_vulkan::Executed;
     if (entries.size() == 1)
@@ -1820,19 +1847,24 @@ GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entr
                 return GatedDeltaBatchResult_vulkan::Failed;
             }
 
+            implementation.constants[8].u32 = 1;
+            implementation.constants[13].u32 = implementation.fused_columns;
+            const auto& conv_pipeline = implementation.conv_fused ? implementation.conv_fused : implementation.conv;
             for (size_t entry_index = 0; entry_index < entries.size(); ++entry_index)
             {
                 RecurrentState_vulkan::Implementation& state_implementation = *states[entry_index]->d;
                 ncnn::VkMat fused_view = row_view(fused_gpu, entry_index, 1);
                 ncnn::VkMat recurrent_view = row_view(recurrent_output_gpu, entry_index, 1);
 
-                // One row per entry, so the cached token count of one applies.
-                record_dispatch(cmd, implementation.conv,
+                record_dispatch(cmd, conv_pipeline,
                                 {fused_view, state_implementation.convolution, implementation.convolution_weight},
                                 {0, 0, 1}, implementation.constants,
                                 (implementation.convolution_size + 127) / 128);
-                record_dispatch(cmd, implementation.qk, {fused_view}, {0}, implementation.constants,
-                                implementation.kv_head_count);
+                if (!implementation.conv_fused)
+                {
+                    record_dispatch(cmd, implementation.qk, {fused_view}, {0}, implementation.constants,
+                                    implementation.kv_head_count);
+                }
                 record_dispatch(cmd, implementation.rule,
                                 {fused_view, state_implementation.recurrent, implementation.time_bias,
                                  implementation.decay_log, recurrent_view},
@@ -1851,15 +1883,13 @@ GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entr
                 }
             }
 
-            std::vector<ncnn::VkMat> output_workspace;
-            if (!record_output_projection(recurrent_output_gpu, output_gpu, cmd, output_workspace))
+            if (!record_output_projection(recurrent_output_gpu, output_gpu, cmd, float8_workspace))
             {
                 RecurrentState_vulkan::Implementation::reset_recording_states(transaction_states);
                 cmd_mutex.unlock();
                 rollback_created_recurrent_states(created_state_caches);
                 return GatedDeltaBatchResult_vulkan::Failed;
             }
-            float8_workspace.insert(float8_workspace.end(), output_workspace.begin(), output_workspace.end());
 
             if (!record_staging_download(output_gpu, total_rows, output_columns, transfer_slot.download, cmd,
                                          implementation.vulkan_context->device(), implementation.opt,
@@ -1921,14 +1951,7 @@ GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entr
             cache.recurrent_tokens += 1;
             cache.device_allocated_size = states[entry_index]->allocated_bytes();
         }
-        uint32_t projection_dispatches = implementation.projections ? 0u : 2u;
-        if (implementation.projections)
-        {
-            for (const DenseProjection& projection : implementation.projections->inputs)
-                projection_dispatches += projection.float8 ? 3u : 1u;
-            projection_dispatches += implementation.projections->output.float8 ? 3u : 1u;
-        }
-        runtime_state.dispatches += entries.size() * 4 + projection_dispatches;
+        runtime_state.dispatches += entries.size() * (implementation.conv_fused ? 3 : 4) + implementation.projection_dispatches;
         if (implementation.int4_ops != 0)
             runtime_state.int4_dispatches += implementation.int4_ops;
         runtime_state.recurrent_fusions += entries.size();

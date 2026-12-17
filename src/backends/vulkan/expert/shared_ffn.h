@@ -37,6 +37,7 @@ public:
     NCNN_MOE_NODISCARD static std::shared_ptr<SharedFfn_vulkan> create(const CompiledModel& model,
                                                                        const ExpertPlan& ffn);
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
+    NCNN_MOE_NODISCARD bool has_router_gate() const noexcept;
 #if NCNN_MOE_WITH_VULKAN
     NCNN_MOE_NODISCARD bool use_cm2() const noexcept;
     // Caller holds the context lock and retains operands until completion. Never submits.
@@ -44,7 +45,8 @@ public:
                                    ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
                                    FfnRecordStatistics_vulkan& statistics,
                                    const ncnn::VkMat* res = nullptr,
-                                   bool* res_fused = nullptr) const;
+                                   bool* res_fused = nullptr,
+                                   const ncnn::VkMat* router_logits = nullptr) const;
 #endif
 
 private:

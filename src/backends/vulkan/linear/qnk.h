@@ -26,7 +26,8 @@ public:
                                                                              Span<const TensorData* const> biases,
                                                                              uint32_t vulkan_device_index,
                                                                              const VulkanRuntimePtr& vulkan_runtime,
-                                                                             uint64_t optimization_flags);
+                                                                             uint64_t optimization_flags,
+                                                                             bool fp32_tile = false);
     NCNN_MOE_NODISCARD static std::shared_ptr<QnkLinear_vulkan> create(const TensorData& matrix,
                                                                        const TensorData* bias,
                                                                        uint32_t vulkan_device_index,
@@ -83,7 +84,8 @@ private:
                                                                                       uint32_t input_group_count = 1,
                                                                                       const TensorData* extra = nullptr,
                                                                                       VkWeightBatch* upload_batch = nullptr,
-                                                                                      bool allow_decode_prefill = false);
+                                                                                      bool allow_decode_prefill = false,
+                                                                                      bool fp32_tile = false);
 
     class Implementation;
 
@@ -143,7 +145,8 @@ public:
                                    std::vector<ncnn::VkMat>& bindings,
                                    std::vector<ncnn::vk_constant_type>& constants,
                                    const ncnn::VkMat* res = nullptr,
-                                   bool* res_fused = nullptr) const;
+                                   bool* res_fused = nullptr,
+                                   const ncnn::VkMat* router_logits = nullptr) const;
 
 #if NCNN_MOE_WITH_VULKAN
     struct PhaseScratch
@@ -169,7 +172,8 @@ public:
                                         std::vector<ncnn::VkMat>& bindings,
                                         std::vector<ncnn::vk_constant_type>& constants,
                                         const ncnn::VkMat* res = nullptr,
-                                        bool* res_fused = nullptr) const;
+                                        bool* res_fused = nullptr,
+                                        const ncnn::VkMat* router_logits = nullptr) const;
 #endif
 
 private:

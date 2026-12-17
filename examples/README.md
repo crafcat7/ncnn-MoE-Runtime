@@ -1,44 +1,70 @@
-# Example entry points
+# Worker and multimodal examples
 
-See the root [README](../README.md) for build instructions and the full quick
-start. The user-facing entry point is the unified Python CLI from the
-repository root:
+[Build the worker](../README.md#build) and run these commands from the repository
+root. The [quick start](../README.md#quick-start) covers text generation and chat.
 
-```powershell
-python tools\ncnn_moe.py inspect --model PATH
-python tools\ncnn_moe.py run --model PATH --prompt "Hello"
-python tools\ncnn_moe.py run --model PATH --prompt "Describe it" --image cat.png
-python tools\ncnn_moe.py gen --model PATH "A cinematic photograph of a red fox in snow" --size 1024x1024 -o fox.png
-python tools\ncnn_moe.py chat --model PATH
+## JSONL worker
+
+Start the native worker with a model that includes a supported tokenizer.
+On Windows with Visual Studio, use `build-ncnn/Release/ncnn_moe_worker.exe`.
+
+```bash
+build-ncnn/ncnn_moe_worker PATH/TO/MODEL --backend cpu
 ```
 
-`ncnn_moe.py` searches `build-ncnn/` and `build-test/` for
-`ncnn_moe_worker(.exe)`; pass `--worker PATH` or set `NCNN_MOE_WORKER=PATH` to
-override it.
+Wait for `ready` with `protocol` set to `ncnn-moe-v3`. Send one UTF-8 JSON
+object per line on stdin. Read the event name from `e` on stdout.
 
-## Worker JSONL boundary (`ncnn-moe-v3`)
+1. Create a session and wait for `session_created`.
 
-The native worker owns the tokenizer and multimodal framing, so Python only
-sends JSON events. Worker options: `--backend auto|cpu|hybrid`, `--device N[,N...]`,
-`--memory-mb N`, `--expert-cache-mb N`, `--gpu-cache-mb N`,
-`--expert-memory auto|eager|on-demand`, `--expert-io-mode auto|mmap|direct|buffered`,
-and `--io-threads N`.
+   ```json
+   {"op":"create_session","session_id":"demo"}
+   ```
 
-- `messages` accepts text strings and structured content parts
-  (`{"type":"text","text":"..."}`, `{"type":"image","height":H,"width":W,"codes":[...]}`).
-- `generate` supports `assistant_prefix` and `extra_stop_tokens` (strings or IDs)
-  directly in C++.
-- Streaming events separate text tokens (`{"e":"t","id":...,"s":"..."}`) from
-  batched visual codebook tokens (`{"e":"v","ids":[...]}`), eliminating per-token
-  string decoding during image generation.
-- `stats` replies include process/GPU telemetry; `done` carries timing and cache
-  metrics.
+2. Send a prompt. Read `t` events for text tokens and `v` events for visual
+   token IDs until `done` or `error`. The worker runs one generation at a time.
 
-## L24SQ-ViT image tokenizer (`tools/vision_l24sq.py`)
+   ```json
+   {"op":"generate","session_id":"demo","messages":[{"role":"user","content":"Hello"}],"enable_thinking":false,"max_new_tokens":32}
+   ```
 
-- Loads `Nemotron-Labs-Image-Tokenizer/` (`l24sq_vit`) next to the model on
-  demand with PyTorch + Pillow + NumPy (no `transformers` dependency) and offloads
-  the weights after each encode/decode step unless `--keep-vision-loaded` is set.
-- `--image PATH` / `@image.png` / `/img PATH` attach input images; `gen` or
-  `/gen [WxH] <prompt>` decode generated visual grids into PNG files, with live
-  2D grid progress and clickable terminal links to the saved path.
+3. After `done`, send the next turn or shut down. Sending `shutdown` during
+   generation cancels the active request.
+
+   ```json
+   {"op":"shutdown"}
+   ```
+
+Each `generate` request takes either the full `messages` history or an array of
+new `prompt_tokens` IDs. For token IDs, pass `stop_tokens` explicitly if needed.
+The worker reports prefix reuse, timing and cache counters in `done`.
+
+The native worker accepts `--profile-expert-time` for per-layer timings in
+`stats` and `--no-dense-decode-f16` to disable the F16 cooperative-matrix
+prefill path for quantized dense weights. Pass these flags directly to
+[ncnn_moe_worker](ncnn_moe_worker.cpp). See [WorkerClient](../tools/worker_client.py)
+for the Python protocol implementation.
+
+## Multimodal input and output
+
+Check `model.multimodal.inputs` and `model.multimodal.outputs` in the inspection
+result to choose a command for your model.
+
+```bash
+python tools/ncnn_moe.py inspect --model PATH/TO/MODEL --json
+python tools/ncnn_moe.py run --model PATH/TO/QWEN3.5 --image cat.png --prompt "Describe the image"
+python tools/ncnn_moe.py run --model PATH/TO/QWEN4 --video clip.gif --prompt "Summarize the clip"
+python tools/ncnn_moe.py run --model PATH/TO/GEMMA4 --audio clip.wav --prompt "Transcribe the audio"
+python tools/ncnn_moe.py gen --model PATH/TO/NEMOTRON-H --prompt "A red fox" --size 1024x1024 -o fox.png
+```
+
+The CLI uses Pillow for images and animated GIFs. It also accepts a directory
+of video frames. Install `ffmpeg` on `PATH` for video containers and audio
+conversion. A 16-bit PCM WAV file can be read directly.
+
+Nemotron-Labs-Image uses the native L24SQ encoder and decoder. Its
+`Nemotron-Labs-Image-Tokenizer/` subdirectory must contain `config.json` and
+`model.safetensors`. Both dimensions passed to `--size` must be multiples of 16.
+
+In `chat`, attach files with `/img`, `/video` or `/audio` before sending a prompt.
+Use `/gen 1024x1024 A red fox` with an image generation model.

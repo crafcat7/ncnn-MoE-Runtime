@@ -75,10 +75,10 @@ private:
 
 struct CpuThreadBudget
 {
-    uint32_t num_threads = 1;
-    uint32_t num_io_threads = 1;
+    uint32_t num_threads;
+    uint32_t num_io_threads;
     // Staged teams can expand into the static I/O and service reservation.
-    uint32_t max_threads = 1;
+    uint32_t max_threads;
 };
 
 NCNN_MOE_NODISCARD CpuThreadBudget resolve_cpu_thread_budget(uint32_t num_io_threads = 0) noexcept;

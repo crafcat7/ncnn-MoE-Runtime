@@ -524,7 +524,7 @@ static bool forward_cached_dense_ffn(const CompiledModel& model,
 
     const TensorHandle gate = ffn_gate_weight(ffn);
     const TensorHandle gate_bias = ffn_gate_bias(ffn);
-    ExpertDemandRequest demand;
+    ExpertDemandRequest demand{};
     demand.key = ffn.cache_key;
     demand.gate_up = borrow_resident_tensor(model.weights.at(gate));
     demand.gate_up_bias = gate_bias == invalid_tensor_handle ? nullptr : &model.weights.at(gate_bias);
@@ -1745,7 +1745,7 @@ static void admit_vulkan_expert(const CompiledModel& model,
                               : vulkan_expert_gpu_victim_min_rows))
         return;
     const TensorHandle bias_handle = ffn_gate_bias(expert);
-    ExpertDemandRequest demand;
+    ExpertDemandRequest demand{};
     demand.key = expert.cache_key;
     demand.gate_up = lease.gate_up;
     demand.gate_up_bias = bias_handle == invalid_tensor_handle ? nullptr : &model.weights.at(bias_handle);
@@ -2106,7 +2106,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
             {
                 continue;
             }
-            ExpertDemandRequest demand;
+            ExpertDemandRequest demand{};
             demand.key = expert.cache_key;
             demand.gate_up = borrow_resident_tensor(gate_up_weight);
             demand.down = borrow_resident_tensor(down_weight);
@@ -2142,7 +2142,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
                 input = &layer_state.normalized;
             else if (active.input.rows() != 0)
                 input = &active.input;
-            ExpertRequest request{expert.cache_key, input, &active.output, expert.weight_size, {}};
+            ExpertRequest request(expert.cache_key, input, &active.output, expert.weight_size);
             request.input_rows = active.batch.routes.size();
             request.input_columns = token_columns;
             request.route_aggregation.output = &scratch.backend_aggregated_output;
@@ -2766,7 +2766,7 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
                     input = &layer_state.normalized;
                 else if (active.input.rows() != 0)
                     input = &active.input;
-                ExpertRequest request{expert.cache_key, input, &active.output, expert.weight_size, {}};
+                ExpertRequest request(expert.cache_key, input, &active.output, expert.weight_size);
                 request.input_rows = active.batch.routes.size();
                 request.input_columns = token_columns;
                 request.device_input = layer_state.normalized_device;

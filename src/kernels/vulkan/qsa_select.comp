@@ -6,10 +6,8 @@
 #endif
 
 layout(binding = 0) readonly buffer score_blob
-{ float score_data[]; };
-layout(binding = 1) writeonly buffer cutoff_blob
-{ uint cutoff_data[]; };
-layout(binding = 2) writeonly buffer selected_blob
+{ uint scores[]; };
+layout(binding = 1) writeonly buffer selected_blob
 { uint selected_blocks[]; };
 layout(push_constant) uniform parameter
 {
@@ -20,16 +18,16 @@ layout(push_constant) uniform parameter
     uint top_k;
 }
 p;
-shared uint partial[32];
 
-uint subgroup_sum_32(uint count, uint lane)
+shared uvec3 partial[32];
+
+uvec3 sum_32(uvec3 count, uint lane)
 {
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-    if (gl_SubgroupSize >= 32u)
+    if (gl_NumSubgroups == 1u)
         return subgroupAdd(count);
 #endif
-    if (lane < 32u)
-        partial[lane] = count;
+    partial[lane] = count;
     barrier();
     for (uint stride = 16u; stride != 0u; stride >>= 1u)
     {
@@ -37,7 +35,9 @@ uint subgroup_sum_32(uint count, uint lane)
             partial[lane] += partial[lane + stride];
         barrier();
     }
-    return partial[0];
+    const uvec3 total = partial[0];
+    barrier();
+    return total;
 }
 
 void main()
@@ -48,104 +48,71 @@ void main()
         return;
     const uint visible = (p.previous_tokens + row + 1u) / p.ratio;
     if (visible <= p.top_k)
+        return;
+
+    // Nonnegative FP32 scores sort by their unsigned bits. Each pass tests
+    // three thresholds to find the next two bits of the kth largest score.
+    const uint offset = row * p.blocks;
+    const uint tile = 16u * 32u;
+    const uint end = visible / tile * tile;
+    uint cutoff = 0u;
+    uint ties = p.top_k;
+    for (uint bit = 0x40000000u; bit != 0u; bit >>= 2u)
     {
-        if (lane == 0u)
+        const uvec3 candidate = uvec3(cutoff) | (uvec3(1, 2, 3) * bit);
+        uvec3 count = uvec3(0);
+        uint i = lane;
+        for (; i < end; i += tile)
         {
-            cutoff_data[row * 2u] = 0u;
-            cutoff_data[row * 2u + 1u] = 0xffffffffu;
+            for (uint j = 0u; j < tile; j += 32u)
+                count += uvec3(greaterThanEqual(uvec3(scores[offset + i + j]), candidate));
+        }
+        for (; i < visible; i += 32u)
+            count += uvec3(greaterThanEqual(uvec3(scores[offset + i]), candidate));
+
+        const uvec3 total = sum_32(count, lane);
+        const uvec3 keep = uvec3(greaterThanEqual(total, uvec3(p.top_k)));
+        const uint digit = keep.x + keep.y + keep.z;
+        cutoff |= digit * bit;
+        // The first rejected threshold counts the blocks above this bucket.
+        if (digit < 3u)
+            ties = p.top_k - total[digit];
+        if (any(equal(total, uvec3(p.top_k))))
+            break;
+    }
+
+    // Compact in block order. Only the first 'ties' equal scores qualify.
+    const uint dst = row * p.top_k;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    if (gl_NumSubgroups == 1u)
+    {
+        const uint rank = subgroupExclusiveAdd(1u);
+        uvec2 seen = uvec2(0u);
+        for (uint base = 0u; base < visible; base += 32u)
+        {
+            const uint i = base + rank;
+            const uint score = i < visible ? scores[offset + i] : 0u;
+            const uvec2 flag = uvec2(score > cutoff, score == cutoff);
+            const uvec2 prefix = seen + subgroupExclusiveAdd(flag);
+            if (i < visible && (score > cutoff || (score == cutoff && prefix.y < ties)))
+                selected_blocks[dst + prefix.x + min(prefix.y, ties)] = i;
+            seen += subgroupAdd(flag);
         }
         return;
     }
-    // Radix selection of (positive IEEE score, ~block index) is exact and
-    // deterministic: equal scores select the smaller block index first.
-    uint high = 0u;
-    uint low = 0u;
-    uint rank = p.top_k;
-    for (int pass = 63; pass >= 0; --pass)
-    {
-        const uint bit = 1u << uint(pass & 31);
-        uint count = 0u;
-        for (uint block = lane; lane < 32u && block < visible; block += 32u)
-        {
-            const uint score = floatBitsToUint(score_data[row * p.blocks + block]);
-            const uint index = ~block;
-            if (pass >= 32)
-            {
-                const uint mask = ~(bit - 1u);
-                if ((score & mask) == (high | bit))
-                    ++count;
-            }
-            else
-            {
-                const uint mask = ~(bit - 1u);
-                if (score == high && (index & mask) == (low | bit))
-                    ++count;
-            }
-        }
-        const uint total = subgroup_sum_32(count, lane);
-        if (total >= rank)
-        {
-            if (pass >= 32)
-                high |= bit;
-            else
-                low |= bit;
-        }
-        else
-            rank -= total;
-    }
-    const uint cutoff_block = ~low;
+#endif
+    // Without a full subgroup, compact once in order after the reduction.
     if (lane == 0u)
     {
-        cutoff_data[row * 2u] = high;
-        cutoff_data[row * 2u + 1u] = cutoff_block;
-    }
-
-    uint cursor = 0u;
-    for (uint base = 0u; base < visible && cursor < p.top_k; base += 32u)
-    {
-        const uint block = base + lane;
-        bool keep = false;
-        if (lane < 32u && block < visible)
+        uint cursor = dst;
+        for (uint i = 0u; i < visible; ++i)
         {
-            const uint score_bits = floatBitsToUint(score_data[row * p.blocks + block]);
-            keep = score_bits > high || (score_bits == high && block <= cutoff_block);
-        }
-        const uint flag = keep ? 1u : 0u;
-        uint local_offset = 0u;
-        uint chunk_total = 0u;
-#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-        if (gl_SubgroupSize >= 32u)
-        {
-            local_offset = subgroupExclusiveAdd(flag);
-            chunk_total = subgroupAdd(flag);
-        }
-        else
-#endif
-        {
-            if (lane < 32u)
-                partial[lane] = flag;
-            barrier();
-            if (lane == 0u)
+            const uint score = scores[offset + i];
+            if (score > cutoff || (score == cutoff && ties != 0u))
             {
-                uint running = 0u;
-                for (uint i = 0u; i < 32u; ++i)
-                {
-                    const uint v = partial[i];
-                    partial[i] = running;
-                    running += v;
-                }
-                partial[0] = partial[0];
+                selected_blocks[cursor++] = i;
+                ties -= uint(score == cutoff);
             }
-            barrier();
-            local_offset = lane < 32u ? partial[lane] : 0u;
-            chunk_total = subgroup_sum_32(flag, lane);
-            if (lane == 0u)
-                partial[31] = chunk_total;
-            barrier();
-            chunk_total = partial[31];
         }
-        if (keep && cursor + local_offset < p.top_k)
-            selected_blocks[row * p.top_k + cursor + local_offset] = block;
-        cursor += chunk_total;
     }
 }

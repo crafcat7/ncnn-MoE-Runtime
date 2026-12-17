@@ -67,10 +67,10 @@ struct ExpertConversionContext
 // Describes one slice of an interleaved file-backed MXFP4 expert tensor pair.
 struct InterleavedRange
 {
-    uint64_t offset = 0;
-    uint64_t size = 0;
-    uint32_t destination = 0;
-    uint32_t cluster = 0;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t destination;
+    uint32_t cluster;
 };
 
 // Describes one merged contiguous read covering adjacent InterleavedRange items.
@@ -84,37 +84,37 @@ struct InterleavedCluster
 // Describes one slice of a contiguous gate/projection expert tensor pair.
 struct ContiguousPairRange
 {
-    uint64_t offset = 0;
-    uint64_t size = 0;
-    uint32_t destination = 0;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t destination;
 };
 
 // Describes one file range belonging to a coalesced multi-expert batch read.
 struct CoalescedRange
 {
-    const std::string* path = nullptr;
-    uint64_t offset = 0;
-    uint64_t size = 0;
-    uint32_t entry = 0;
-    uint32_t destination = 0;
-    uint32_t cluster = 0;
+    const std::string* path;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t entry;
+    uint32_t destination;
+    uint32_t cluster;
 };
 
 // Describes one merged multi-expert read cluster in a coalesced batch.
 struct CoalescedCluster
 {
-    const std::string* path = nullptr;
-    uint64_t offset = 0;
-    uint64_t size = 0;
+    const std::string* path;
+    uint64_t offset;
+    uint64_t size;
     ExpertLoadedRange loaded;
 };
 
 // Describes one physical file extent inspected for adjacency coalescing.
 struct ExpertPhysicalRange
 {
-    const std::string* path = nullptr;
-    uint64_t offset = 0;
-    uint64_t size = 0;
+    const std::string* path;
+    uint64_t offset;
+    uint64_t size;
 };
 
 #if defined(_WIN32)

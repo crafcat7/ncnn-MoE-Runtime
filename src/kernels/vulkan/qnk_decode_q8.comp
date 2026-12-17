@@ -1,10 +1,7 @@
 #version 450
 
-// Vectorized Q8_0 decode projection: one warp per output row, four rows per
-// 128-thread workgroup. Each lane accumulates four consecutive columns, so a
-// 34-byte Q8_0 block feeds four FMAs instead of one byte-granular FMA. This is
-// the one-row path for dense projections that the loader converted from BF16
-// to Q8_0; other formats keep using qnk_projection.comp.
+// Each lane consumes four signed bytes of a 34-byte Q8_0 block. A subgroup
+// normally owns one output. Split-K assigns four subgroups to a single output.
 
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
 #extension GL_KHR_shader_subgroup_basic : enable
@@ -29,91 +26,140 @@ layout(binding = 3) writeonly buffer output_blob
 {
     float output_data[];
 };
+#ifdef NCNN_Q8_GATED
+layout(binding = 4) readonly buffer router_blob
+{
+    float router_data[];
+};
+#elif !defined(NCNN_Q8_SPLIT) && !defined(NCNN_Q8_GATE_UP)
 layout(binding = 4) readonly buffer residual_blob
 {
     float residual_data[];
 };
+#ifdef NCNN_Q8_PERMUTED
+layout(binding = 5) readonly buffer columns_blob
+{
+    uint columns[];
+};
+#endif
+#endif
 
 layout(push_constant) uniform parameter
 {
     uint input_columns;
     uint output_columns;
-    uint block_count;
-    uint token_count;
-    uint block_bytes;
-    uint group_size;
-    uint group_count;
-    uint scales_offset;
-    uint zeros_offset;
-    uint groups_offset;
-    uint columns_offset;
-    uint output_stride;
     uint output_column_offset;
-    uint input_group_count;
     uint add_residual;
 }
 p;
 
-const uint rows_per_workgroup = 4u;
+#ifdef NCNN_Q8_SPLIT
+shared float partial[4];
+#endif
+
+float dot_q8(uint code, vec4 x)
+{
+    vec4 q = unpackUnorm4x8(code) * 255.0;
+    q -= 256.0 * step(vec4(128.0), q);
+    return dot(q, x);
+}
 
 void main()
 {
     const uint lane = gl_LocalInvocationID.x & 31u;
-    const uint output_column = gl_WorkGroupID.x * rows_per_workgroup + (gl_LocalInvocationID.x >> 5u);
-    if (output_column >= p.output_columns)
+    const uint warp = gl_LocalInvocationID.x >> 5u;
+#ifdef NCNN_Q8_SPLIT
+    const uint col = gl_WorkGroupID.x;
+    const uint steps = p.input_columns >> 9u;
+    const uint start = warp * steps;
+#else
+    const uint col = gl_WorkGroupID.x * 4u + warp;
+    const uint steps = p.input_columns >> 7u;
+    const uint start = 0u;
+#endif
+    if (col >= p.output_columns)
         return;
 
-    // input_columns % 128 == 0 => block_count % 4 == 0 => row_base % 4 == 0,
-    // and each 4-block step advances by 136 bytes (34 uint words), so block
-    // parity (odd) is loop-invariant per lane.
-    const uint row_base = output_column * p.block_count * 34u;
-    const uint blk_off = (lane >> 3u) * 34u;
-    const uint odd = (lane >> 3u) & 1u;
-    uint scale_w = (row_base + blk_off) >> 2u;
-    uint code_w = (row_base + blk_off + 2u + (lane & 7u) * 4u) >> 2u;
-    uint in_idx = lane;
-    const uint steps = p.input_columns >> 7u;
-
+    // A step advances four blocks, keeping the scale half fixed for each lane.
+    const uint row_bytes = (p.input_columns >> 5u) * 34u;
+    const uint base = col * row_bytes + (lane >> 3u) * 34u;
+    uint scale_w = (base >> 2u) + start * 34u;
+    uint code_w = ((base + 2u) >> 2u) + (lane & 7u) + start * 34u;
+    uint idx = start * 32u + lane;
     float sum = 0.0;
-    if (odd != 0u)
+#ifdef NCNN_Q8_GATE_UP
+    // Gate rows precede up rows. Both projections reuse the same activation.
+    const uint up = (p.output_columns * row_bytes) >> 2u;
+    float up_sum = 0.0;
+#endif
+    if ((lane & 8u) != 0u)
     {
-        for (uint s = 0u; s < steps; ++s)
+        for (uint i = 0u; i < steps; ++i)
         {
-            const float scale = unpackHalf2x16(quantized_words[scale_w]).y;
-            const uint code = quantized_words[code_w];
-            vec4 codes = unpackUnorm4x8(code) * 255.0;
-            codes -= 256.0 * step(vec4(128.0), codes);
-            sum += scale * dot(codes, input_vectors[in_idx]);
+#ifdef NCNN_Q8_PERMUTED
+            const vec4 x = input_vectors[columns[idx << 2u] >> 2u];
+#else
+            const vec4 x = input_vectors[idx];
+#endif
+            sum += unpackHalf2x16(quantized_words[scale_w]).y * dot_q8(quantized_words[code_w], x);
+#ifdef NCNN_Q8_GATE_UP
+            up_sum += unpackHalf2x16(quantized_words[scale_w + up]).y * dot_q8(quantized_words[code_w + up], x);
+#endif
             scale_w += 34u;
             code_w += 34u;
-            in_idx += 32u;
+            idx += 32u;
         }
     }
     else
     {
-        for (uint s = 0u; s < steps; ++s)
+        for (uint i = 0u; i < steps; ++i)
         {
-            const float scale = unpackHalf2x16(quantized_words[scale_w]).x;
+#ifdef NCNN_Q8_PERMUTED
+            const vec4 x = input_vectors[columns[idx << 2u] >> 2u];
+#else
+            const vec4 x = input_vectors[idx];
+#endif
             const uint code = (quantized_words[code_w] >> 16u) | (quantized_words[code_w + 1u] << 16u);
-            vec4 codes = unpackUnorm4x8(code) * 255.0;
-            codes -= 256.0 * step(vec4(128.0), codes);
-            sum += scale * dot(codes, input_vectors[in_idx]);
+            sum += unpackHalf2x16(quantized_words[scale_w]).x * dot_q8(code, x);
+#ifdef NCNN_Q8_GATE_UP
+            const uint up_code = (quantized_words[code_w + up] >> 16u) | (quantized_words[code_w + up + 1u] << 16u);
+            up_sum += unpackHalf2x16(quantized_words[scale_w + up]).x * dot_q8(up_code, x);
+#endif
             scale_w += 34u;
             code_w += 34u;
-            in_idx += 32u;
+            idx += 32u;
         }
     }
 
-    float total = 0.0;
-#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-    total = subgroupAdd(sum);
-#endif
+#ifdef NCNN_Q8_GATE_UP
+    const vec2 totals = subgroupAdd(vec2(sum, up_sum));
     if (lane == 0u)
     {
-        const uint out_idx = p.output_column_offset + output_column;
-        float result = total + bias_data[output_column];
+        const float gate = totals.x + bias_data[col];
+        const float value = totals.y + bias_data[col + p.output_columns];
+        output_data[col] = (gate / (1.0 + exp(-gate))) * value;
+    }
+#else
+    const float total = subgroupAdd(sum);
+    const uint out_idx = p.output_column_offset + col;
+#ifdef NCNN_Q8_SPLIT
+    if (lane == 0u)
+        partial[warp] = total;
+    barrier();
+    if (gl_LocalInvocationID.x == 0u)
+        output_data[out_idx] = partial[0] + partial[1] + partial[2] + partial[3] + bias_data[col];
+#else
+    if (lane == 0u)
+    {
+        float result = total + bias_data[col];
+#ifdef NCNN_Q8_GATED
+        output_data[out_idx] = result / (1.0 + exp(-router_data[0]));
+#else
         if (p.add_residual != 0u)
             result += residual_data[out_idx];
         output_data[out_idx] = result;
+#endif
     }
+#endif
+#endif
 }

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #define NCNN_MOE_SAFETENSOR_DEFER_MXFP4_BIT      0
@@ -20,6 +21,13 @@ struct GgufTensorTransform;
 
 struct SafetensorInfo
 {
+    SafetensorInfo() = default;
+    SafetensorInfo(const FilePath& file, std::string type, std::vector<uint32_t> dims,
+                   uint64_t start, uint64_t bytes, uint32_t encoding = UINT32_MAX)
+        : path(file), dtype(std::move(type)), shape(std::move(dims)), offset(start), size(bytes), ggml_type(encoding)
+    {
+    }
+
     FilePath path;
     std::string dtype;
     std::vector<uint32_t> shape;

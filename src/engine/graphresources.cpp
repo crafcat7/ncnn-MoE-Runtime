@@ -16,27 +16,12 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 
 namespace ncnn {
 namespace moe {
-
-// Retains file-backed expert cache leases for a resident Vulkan expert bank.
-struct BankExpertLeases
-{
-    ExpertCacheLease gate;
-    ExpertCacheLease up;
-};
-
-struct BankExpertLoadContext
-{
-    const CompiledModel* model;
-    const CompiledLayerPlan* layer;
-    ExpertCache* cache;
-};
-
-static Result<ExpertBankWeights_vulkan> load_bank_expert_callback(uint32_t expert, void* userdata);
 
 static std::map<uint32_t, GpuResourceRequest> graph_resource_requests(const ModelGraphMemoryPlan& graph, uint32_t sessions)
 {
@@ -212,25 +197,45 @@ static bool deferred_bank_weight(const TensorData* tensor)
                || tensor->mxfp4_scales.size() != tensor->element_count() / 32);
 }
 
-static Result<ExpertBankWeights_vulkan> load_bank_expert(const CompiledModel& model, const ExpertPlan& expert, ExpertCache& cache)
+struct BankLoader
 {
-    ExpertBankWeights_vulkan result = bank_expert_weights(model, expert);
-    if (!deferred_bank_weight(result.gate_up) && !deferred_bank_weight(result.up) && !deferred_bank_weight(result.down)) return result;
-    auto owner = std::make_shared<BankExpertLeases>();
-    auto gate = cache.acquire_pair(*result.gate_up, *result.down);
-    if (!gate) return gate.error();
-    owner->gate = std::move(gate).value();
-    result.gate_up = owner->gate.gate_up.get();
-    result.down = owner->gate.down.get();
-    if (result.up)
+    const CompiledModel& model;
+    const CompiledLayerPlan& layer;
+    ExpertCache* cache;
+    ExpertCacheLease gate;
+    ExpertCacheLease up;
+};
+
+static Result<ExpertBankWeights_vulkan> load_bank_expert(uint32_t id, void* userdata)
+{
+    auto& loader = *static_cast<BankLoader*>(userdata);
+    const ExpertPlan& expert = loader.layer.moe.experts.at(id);
+    ExpertBankWeights_vulkan weights = bank_expert_weights(loader.model, expert);
+    if (!loader.cache)
+        return weights;
+
+    // Packing finishes before the next load. Release the previous leases first.
+    loader.gate = {};
+    loader.up = {};
+    if (!deferred_bank_weight(weights.gate_up) && !deferred_bank_weight(weights.up)
+        && !deferred_bank_weight(weights.down))
+        return weights;
+
+    auto gate = loader.cache->acquire_pair(*weights.gate_up, *weights.down);
+    if (!gate)
+        return gate.error();
+    loader.gate = std::move(gate).value();
+    if (weights.up)
     {
-        auto up = cache.acquire_pair(*result.up, model.weights.at(expert.down_weight));
-        if (!up) return up.error();
-        owner->up = std::move(up).value();
-        result.up = owner->up.gate_up.get();
+        auto up = loader.cache->acquire_pair(*weights.up, *weights.down);
+        if (!up)
+            return up.error();
+        loader.up = std::move(up).value();
+        weights.up = loader.up.gate_up.get();
     }
-    result.owner = std::move(owner);
-    return result;
+    weights.gate_up = loader.gate.gate_up.get();
+    weights.down = loader.gate.down.get();
+    return weights;
 }
 
 static GpuResourceSnapshot bank_live_resources(const CompiledModel& model, uint32_t device)
@@ -253,28 +258,48 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
 #if NCNN_MOE_WITH_VULKAN
     auto valid = model.net.validate_order();
     if (!valid) return valid.error();
-    if (bank_chain_supported(model))
+    const bool residual = model.gated_residual_chain;
+    if (residual || bank_chain_supported(model))
     {
-        const auto context = model.gpu_head->context();
+        if (model.net.layer_plans.empty() || has_flag(model.opt.flags, OptionDisableGpuExpertExecution))
+            return {};
         const uint32_t device = model.net.layer_plans.front().vulkan_device_index;
-        uint64_t total = 0, lease_capacity = 1;
+        const auto context = residual ? VulkanContext::acquire(device, model.vulkan_runtime, model.opt.optimization_flags)
+                                      : model.gpu_head->context();
+        if (!context)
+            return {};
+        uint64_t total = 0, lease_capacity = 0;
         std::vector<ExpertBankPlan_vulkan> plans;
+        plans.reserve(model.net.layer_plans.size());
+        std::vector<ExpertBankWeights_vulkan> experts;
         bool supported = true;
         for (const CompiledLayerPlan& layer : model.net.layer_plans)
         {
-            if (layer.dense_ffn.down_weight != invalid_tensor_handle)
+            if (layer.vulkan_device_index != device)
+            {
+                supported = false;
+                break;
+            }
+            if (layer.dense_ffn.down_weight != invalid_tensor_handle || layer.moe.experts.empty())
             {
                 plans.emplace_back();
                 continue;
             }
-            std::vector<ExpertBankWeights_vulkan> experts;
+            experts.clear();
+            experts.reserve(layer.moe.experts.size());
             for (const ExpertPlan& expert : layer.moe.experts)
             {
                 experts.push_back(bank_expert_weights(model, expert));
                 const auto& weights = experts.back();
-                if ((deferred_bank_weight(weights.gate_up) || deferred_bank_weight(weights.up) || deferred_bank_weight(weights.down))
-                    && (!weights.gate_up || !weights.down || !weights.gate_up->mxfp4_file_storage || !weights.down->mxfp4_file_storage
-                        || (weights.up && !weights.up->mxfp4_file_storage))) supported = false;
+                if (!deferred_bank_weight(weights.gate_up) && !deferred_bank_weight(weights.up)
+                    && !deferred_bank_weight(weights.down))
+                    continue;
+                if (!weights.gate_up || !weights.down || !weights.gate_up->mxfp4_file_storage
+                    || !weights.down->mxfp4_file_storage || (weights.up && !weights.up->mxfp4_file_storage))
+                {
+                    supported = false;
+                    break;
+                }
                 uint64_t elements = 0;
                 for (const TensorData* matrix : {weights.gate_up, weights.up, weights.down})
                     if (matrix)
@@ -285,11 +310,11 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
                     }
                 if (elements > UINT64_MAX / (2 * sizeof(float)))
                     return Error{ErrorCode::InvalidModel, "resident Expert loading size overflows"};
-                // Sequential loading retains at most separate gate/down and
-                // up/down leases. This is a capacity ceiling, not an eager
-                // allocation or a copy of all model Expert weights.
+                // Sequential loading holds the gate/down and up/down leases together.
                 lease_capacity = std::max(lease_capacity, elements * (2 * sizeof(float)));
             }
+            if (!supported)
+                break;
             auto plan = ExpertBank_vulkan::plan(experts, context);
             if (!plan)
             {
@@ -307,7 +332,18 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
             total += plan.value().physical_size;
             plans.emplace_back(std::move(plan).value());
         }
-        if (supported && (expert_budget == 0 || total <= expert_budget))
+        const bool fits_budget = supported && (expert_budget == 0 || total <= expert_budget);
+        if (residual)
+        {
+            // The streaming cache is already configured for unsupported prefill shapes.
+            const uint64_t headroom = UINT64_C(512) * 1024 * 1024;
+            const GpuResourceSnapshot live = bank_live_resources(model, device);
+            if (!fits_budget || !total || live.heap_usage >= live.heap_budget
+                || live.heap_budget - live.heap_usage <= headroom
+                || total > live.heap_budget - live.heap_usage - headroom)
+                return {};
+        }
+        else if (fits_budget)
         {
             // Keep the full plan metadata visible to the resident memory plan;
             // the selected prefix is truncated below.
@@ -452,48 +488,53 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
                 const auto live = bank_live_resources(model, device);
                 if (live.heap_usage > live.heap_budget || bank_total > live.heap_budget - live.heap_usage)
                     return Error{ErrorCode::InvalidArgument, "selected resident Expert banks exceed the live GPU budget after graph reservation"};
-                ExpertCache cache(lease_capacity, 1, {}, model.opt.expert_io_mode);
-                std::vector<std::shared_ptr<ExpertBank_vulkan>> banks;
-                uint64_t physical = 0;
-                for (size_t index = 0; index < model.net.layer_plans.size(); ++index)
-                {
-                    const auto& layer = model.net.layer_plans[index];
-                    if (index >= bank_layers || layer.dense_ffn.down_weight != invalid_tensor_handle)
-                    {
-                        banks.push_back({});
-                        continue;
-                    }
-                    BankExpertLoadContext load_ctx;
-                    load_ctx.model = &model;
-                    load_ctx.layer = &layer;
-                    load_ctx.cache = &cache;
-                    auto bank = ExpertBank_vulkan::create(model.gpu_expert_bank_plans[index], context,
-                                                          &load_bank_expert_callback, &load_ctx);
-                    if (!bank)
-                        return Error{bank.error().code, "selected resident Expert bank layer " + std::to_string(index) + " on device "
-                                                            + std::to_string(device) + ": " + bank.error().message};
-                    if (bank.value()->physical_size() > UINT64_MAX - physical)
-                        return Error{ErrorCode::InvalidModel, "resident Expert bank physical size overflows"};
-                    physical += bank.value()->physical_size();
-                    banks.push_back(std::move(bank).value());
-                }
-                if (physical != bank_total)
-                    return Error{ErrorCode::InternalError, "selected resident Expert bank allocation does not match its admitted size"};
-                for (auto& item : model.memory_plan.gpu_devices)
-                    if (item.initial.device_index == device) commit_gpu_resources(item, {physical, 0, 0});
-                model.gpu_expert_bank_plans = std::move(plans);
-                model.gpu_expert_banks = std::move(banks);
-                model.gpu_expert_bank_size = physical;
-                model.expert_backend.reset();
-                model.expert_cache.reset();
-                model.opt.expert_gpu_cache_size = model.opt.expert_gpu_victim_cache_size = 0;
-                return {};
+                total = bank_total;
             }
-            model.gpu_expert_bank_plans.clear();
-            model.gpu_expert_banks.clear();
-            model.resident_bank_layers = 0;
-            model.resident_submission_rows = 0;
+            else
+            {
+                model.gpu_expert_bank_plans.clear();
+                model.resident_bank_layers = 0;
+                model.resident_submission_rows = 0;
+                return prepare_graph(model, prefill_rows);
+            }
         }
+        else
+        {
+            return prepare_graph(model, prefill_rows);
+        }
+
+        std::unique_ptr<ExpertCache> cache;
+        if (lease_capacity)
+            cache.reset(new ExpertCache(lease_capacity, 1, {}, model.opt.expert_io_mode));
+        std::vector<std::shared_ptr<ExpertBank_vulkan>> banks(plans.size());
+        uint64_t physical = 0;
+        for (size_t i = 0; i < plans.size(); ++i)
+        {
+            if (!plans[i].physical_size)
+                continue;
+            BankLoader load = {model, model.net.layer_plans[i], cache.get(), {}, {}};
+            auto bank = ExpertBank_vulkan::create(plans[i], context, load_bank_expert, &load);
+            if (!bank)
+                return Error{bank.error().code, "resident Expert bank layer " + std::to_string(i) + ": " + bank.error().message};
+            if (bank.value()->physical_size() > UINT64_MAX - physical)
+                return Error{ErrorCode::InvalidModel, "resident Expert bank physical size overflows"};
+            physical += bank.value()->physical_size();
+            banks[i] = std::move(bank).value();
+        }
+        if (physical != total)
+            return Error{ErrorCode::InternalError, "selected resident Expert bank allocation does not match its admitted size"};
+        for (auto& item : model.memory_plan.gpu_devices)
+            if (item.initial.device_index == device) commit_gpu_resources(item, {physical, 0, 0});
+        model.gpu_expert_bank_plans = std::move(plans);
+        model.gpu_expert_banks = std::move(banks);
+        model.gpu_expert_bank_size = physical;
+        if (!residual)
+        {
+            model.expert_backend.reset();
+            model.expert_cache.reset();
+            model.opt.expert_gpu_cache_size = model.opt.expert_gpu_victim_cache_size = 0;
+        }
+        return {};
     }
 #else
     (void)expert_budget;
@@ -606,12 +647,6 @@ Result<size_t> admit_prefill_chunk(const CompiledModel& model,
             return admitted.error();
         rows = std::max<size_t>(1, rows / 2);
     }
-}
-
-static Result<ExpertBankWeights_vulkan> load_bank_expert_callback(uint32_t expert, void* userdata)
-{
-    BankExpertLoadContext* ctx = static_cast<BankExpertLoadContext*>(userdata);
-    return load_bank_expert(*ctx->model, ctx->layer->moe.experts.at(expert), *ctx->cache);
 }
 
 } // namespace moe

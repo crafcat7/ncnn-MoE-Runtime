@@ -69,8 +69,8 @@ private:
 
     struct Merge
     {
-        uint32_t rank = 0;
-        uint32_t id = 0;
+        uint32_t rank;
+        uint32_t id;
     };
 
     struct AddedTokenNode

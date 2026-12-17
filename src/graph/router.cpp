@@ -134,6 +134,35 @@ static void select_group_topk_routes(const float* scores, Span<const float> sele
     }
 }
 
+void ExpertDispatchPlan::publish(uint32_t expert_count, size_t assignments)
+{
+    size_t batch_count = 0;
+    for (uint32_t expert_id = 0; expert_id < expert_count; ++expert_id)
+        batch_count += !route_scratch[expert_id].empty();
+    if (batches.size() < batch_count)
+        batches.resize(batch_count);
+    size_t batch_index = 0;
+    for (uint32_t expert_id = 0; expert_id < expert_count; ++expert_id)
+    {
+        std::vector<ExpertRoute>& routes = route_scratch[expert_id];
+        if (routes.empty())
+            continue;
+        ExpertBatch& batch = batches[batch_index++];
+        batch.expert_id = expert_id;
+        batch.routes.swap(routes);
+    }
+    // Keep useful buffers from output slots that disappear after compaction.
+    for (size_t index = batch_count; index < batches.size(); ++index)
+    {
+        ExpertBatch& batch = batches[index];
+        if (batch.expert_id < route_scratch.size()
+            && batch.routes.capacity() > route_scratch[batch.expert_id].capacity())
+            batch.routes.swap(route_scratch[batch.expert_id]);
+    }
+    batches.resize(batch_count);
+    assignment_count = assignments;
+}
+
 static Result<void> dispatch_experts_general(Span<const float> router_logits,
                                              uint32_t token_count,
                                              const ExpertDispatchOptions& options,
@@ -300,31 +329,7 @@ static Result<void> dispatch_experts_general(Span<const float> router_logits,
         }
     }
 
-    size_t batch_count = 0;
-    for (uint32_t expert_id = 0; expert_id < options.expert_count; ++expert_id)
-        batch_count += !result.route_scratch[expert_id].empty();
-    if (result.batches.size() < batch_count)
-        result.batches.resize(batch_count);
-    size_t batch_index = 0;
-    for (uint32_t expert_id = 0; expert_id < options.expert_count; ++expert_id)
-    {
-        std::vector<ExpertRoute>& routes = result.route_scratch[expert_id];
-        if (routes.empty())
-            continue;
-        ExpertBatch& batch = result.batches[batch_index++];
-        batch.expert_id = expert_id;
-        batch.routes.swap(routes);
-    }
-    // Keep useful buffers from output slots that disappear after compaction.
-    for (size_t index = batch_count; index < result.batches.size(); ++index)
-    {
-        ExpertBatch& batch = result.batches[index];
-        if (batch.expert_id < result.route_scratch.size()
-            && batch.routes.capacity() > result.route_scratch[batch.expert_id].capacity())
-            batch.routes.swap(result.route_scratch[batch.expert_id]);
-    }
-    result.batches.resize(batch_count);
-    result.assignment_count = static_cast<size_t>(token_count) * options.top_k;
+    result.publish(options.expert_count, static_cast<size_t>(token_count) * options.top_k);
     return {};
 }
 

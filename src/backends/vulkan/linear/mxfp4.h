@@ -67,12 +67,12 @@ private:
 
 struct Mxfp4DeviceMatrixView_vulkan
 {
-    uint32_t output_columns = 0;
-    uint32_t input_columns = 0;
-    uint64_t packed_size = 0;
-    uint64_t scales_size = 0;
-    size_t packed_offset = 0;
-    size_t scales_offset = 0;
+    uint32_t output_columns;
+    uint32_t input_columns;
+    uint64_t packed_size;
+    uint64_t scales_size;
+    size_t packed_offset;
+    size_t scales_offset;
 };
 
 class Mxfp4Expert_vulkan

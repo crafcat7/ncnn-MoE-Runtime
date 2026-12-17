@@ -724,6 +724,113 @@ float bank_int4_dot(uint row_bytes, uint scale_word, uint zero_byte,
     return sum;
 }
 
+// Dual-row QnK dot for gate/up: shares the input loads and loop structure
+// between the two weight rows. Types 2 (Q4_K), 3 (Q5_K) and 15 (IQ4_XS) are
+// used by Qwen4's expert gate/up matrices; other types keep the single-row path.
+vec2 bank_qnk_dual_dot(uint gate_row_bytes, uint up_row_bytes, uint type,
+                       uint input_base, uint columns, uint lane)
+{
+    float gate_sum = 0.0;
+    float up_sum = 0.0;
+    const uint block_count = columns >> 8u;
+    if (type == 2u || type == 3u)
+    {
+        const uint block_bytes = type == 2u ? 144u : 176u;
+        const uint group_id = lane >> 3u;
+        const uint part_id = (lane >> 2u) & 1u;
+        const uint sublane_base = (lane & 3u) * 8u;
+        const uint scale_index = lane >> 2u;
+        const uint nibble_shift = part_id * 4u;
+        const uint high_bit_shift = scale_index;
+        const uint q_lane_off = (type == 3u ? 48u : 16u) + group_id * 32u + sublane_base;
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint gate_base = gate_row_bytes + block * block_bytes;
+            const uint up_base = up_row_bytes + block * block_bytes;
+            uint gate_sc = 0u;
+            uint gate_mn = 0u;
+            uint up_sc = 0u;
+            uint up_mn = 0u;
+            bank_scale_min_k4(gate_base, int(scale_index), gate_sc, gate_mn);
+            bank_scale_min_k4(up_base, int(scale_index), up_sc, up_mn);
+            const float gate_d = bank_f16(gate_base);
+            const float gate_min = bank_f16(gate_base + 2u) * float(gate_mn);
+            const float up_d = bank_f16(up_base);
+            const float up_min = bank_f16(up_base + 2u) * float(up_mn);
+            const uint gate_q0 = bank_u32(gate_base + q_lane_off);
+            const uint gate_q1 = bank_u32(gate_base + q_lane_off + 4u);
+            const uint up_q0 = bank_u32(up_base + q_lane_off);
+            const uint up_q1 = bank_u32(up_base + q_lane_off + 4u);
+            uint gate_h0 = 0u;
+            uint gate_h1 = 0u;
+            uint up_h0 = 0u;
+            uint up_h1 = 0u;
+            if (type == 3u)
+            {
+                const uint h_base = 16u + sublane_base;
+                gate_h0 = bank_u32(gate_base + h_base);
+                gate_h1 = bank_u32(gate_base + h_base + 4u);
+                up_h0 = bank_u32(up_base + h_base);
+                up_h1 = bank_u32(up_base + h_base + 4u);
+            }
+            const uint first_col = block * 256u + lane * 8u;
+            for (uint offset = 0u; offset < 8u; ++offset)
+            {
+                const uint shift = (offset & 3u) * 8u;
+                const float x = input_data[input_base + first_col + offset];
+                const uint gqbyte = ((offset < 4u ? gate_q0 : gate_q1) >> shift) & 255u;
+                const uint uqbyte = ((offset < 4u ? up_q0 : up_q1) >> shift) & 255u;
+                uint gvalue = (gqbyte >> nibble_shift) & 15u;
+                uint uvalue = (uqbyte >> nibble_shift) & 15u;
+                if (type == 3u)
+                {
+                    const uint ghbyte = ((offset < 4u ? gate_h0 : gate_h1) >> shift) & 255u;
+                    const uint uhbyte = ((offset < 4u ? up_h0 : up_h1) >> shift) & 255u;
+                    gvalue += ((ghbyte >> high_bit_shift) & 1u) << 4u;
+                    uvalue += ((uhbyte >> high_bit_shift) & 1u) << 4u;
+                }
+                gate_sum += (gate_d * float(gate_sc * gvalue) - gate_min) * x;
+                up_sum += (up_d * float(up_sc * uvalue) - up_min) * x;
+            }
+        }
+    }
+    else
+    {
+        // type 15 (IQ4_XS)
+        const uint subblock = lane >> 2u;
+        const uint nibble_shift = ((lane >> 1u) & 1u) * 4u;
+        const uint q_off = 8u + subblock * 16u + (lane & 1u) * 8u;
+        for (uint block = 0u; block < block_count; ++block)
+        {
+            const uint gate_base = gate_row_bytes + block * 136u;
+            const uint up_base = up_row_bytes + block * 136u;
+            const uint gate_scale_low = (bank_byte(gate_base + 4u + (subblock >> 1u)) >> ((subblock & 1u) * 4u)) & 15u;
+            const uint gate_scale_high = (bank_u16(gate_base + 2u) >> (subblock * 2u)) & 3u;
+            const uint up_scale_low = (bank_byte(up_base + 4u + (subblock >> 1u)) >> ((subblock & 1u) * 4u)) & 15u;
+            const uint up_scale_high = (bank_u16(up_base + 2u) >> (subblock * 2u)) & 3u;
+            const float gate_scale = bank_f16(gate_base) * float(int(gate_scale_low | (gate_scale_high << 4u)) - 32);
+            const float up_scale = bank_f16(up_base) * float(int(up_scale_low | (up_scale_high << 4u)) - 32);
+            const uint gate_q0 = bank_u32(gate_base + q_off);
+            const uint gate_q1 = bank_u32(gate_base + q_off + 4u);
+            const uint up_q0 = bank_u32(up_base + q_off);
+            const uint up_q1 = bank_u32(up_base + q_off + 4u);
+            const uint first_col = block * 256u + lane * 8u;
+            for (uint offset = 0u; offset < 8u; ++offset)
+            {
+                const uint shift = (offset & 3u) * 8u;
+                const float x = input_data[input_base + first_col + offset];
+                const uint gqbyte = ((offset < 4u ? gate_q0 : gate_q1) >> shift) & 255u;
+                const uint uqbyte = ((offset < 4u ? up_q0 : up_q1) >> shift) & 255u;
+                const uint gcode = (gqbyte >> nibble_shift) & 15u;
+                const uint ucode = (uqbyte >> nibble_shift) & 15u;
+                gate_sum += gate_scale * float(bank_iq4_nl_values[gcode]) * x;
+                up_sum += up_scale * float(bank_iq4_nl_values[ucode]) * x;
+            }
+        }
+    }
+    return vec2(gate_sum, up_sum);
+}
+
 shared float fp4_lut[16];
 shared float gate_partial[128];
 shared float up_partial[128];
@@ -1064,6 +1171,14 @@ void main()
                 {
                     up_sum = bank_qnk_dot(expert_base + up_row * row_bytes, type,
                                           input_base, in_cols, lane);
+                }
+                else if (type == 2u || type == 3u || type == 15u)
+                {
+                    const vec2 dual = bank_qnk_dual_dot(expert_base + gate_row * row_bytes,
+                                                        expert_base + up_row * row_bytes,
+                                                        type, input_base, in_cols, lane);
+                    gate_sum = dual.x;
+                    up_sum = dual.y;
                 }
                 else
                 {

@@ -72,7 +72,7 @@ public:
 #if NCNN_MOE_WITH_VULKAN
     struct Output
     {
-        size_t index = 0;
+        size_t index;
         ncnn::VkMat value;
         Span<const ExpertRoute> routes;
     };

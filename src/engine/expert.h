@@ -70,8 +70,8 @@ NCNN_MOE_NODISCARD Result<void> request_experts(const CompiledModel& model,
 // overlaps the routed CPU wave; the other paths run it inline.
 struct MoEOverlap
 {
-    void* context = nullptr;
-    void (*run)(void*) = nullptr;
+    void* context;
+    void (*run)(void*);
 };
 
 // Reusable background lane for host-layer overlap work. While the calling

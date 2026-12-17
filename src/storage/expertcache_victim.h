@@ -35,28 +35,28 @@ struct ExpertVictimExecutionMetadata
 
 struct ExpertVictimCacheStatistics
 {
-    uint64_t hits = 0;
-    uint64_t misses = 0;
-    uint64_t admissions = 0;
-    uint64_t filtered_admissions = 0;
-    uint64_t reused_admissions = 0;
-    uint64_t probe_admissions = 0;
-    uint64_t stores = 0;
-    uint64_t evictions = 0;
-    uint64_t dropped_admissions = 0;
-    uint64_t restore_failures = 0;
-    uint64_t bytes_uploaded = 0;
-    uint64_t bytes_downloaded = 0;
-    uint64_t mapped_stores = 0;
-    uint64_t mapped_restores = 0;
-    uint64_t resident_size = 0;
-    uint64_t pending_size = 0;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t admissions;
+    uint64_t filtered_admissions;
+    uint64_t reused_admissions;
+    uint64_t probe_admissions;
+    uint64_t stores;
+    uint64_t evictions;
+    uint64_t dropped_admissions;
+    uint64_t restore_failures;
+    uint64_t bytes_uploaded;
+    uint64_t bytes_downloaded;
+    uint64_t mapped_stores;
+    uint64_t mapped_restores;
+    uint64_t resident_size;
+    uint64_t pending_size;
 };
 
 struct ExpertKeySize
 {
     std::string key;
-    uint64_t size = 0;
+    uint64_t size;
 };
 
 class ExpertVictimCache

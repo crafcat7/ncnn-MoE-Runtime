@@ -32,8 +32,8 @@ typedef std::shared_ptr<VulkanRuntime> VulkanRuntimePtr;
 
 struct VulkanGraphArenaSize
 {
-    uint64_t preparation_physical_size = 0;
-    uint64_t total_physical_size = 0;
+    uint64_t preparation_physical_size;
+    uint64_t total_physical_size;
 };
 
 // Keeps the model VulkanContext alive outside VulkanRuntime to avoid a cycle.

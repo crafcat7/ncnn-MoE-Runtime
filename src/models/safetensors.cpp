@@ -592,10 +592,10 @@ bool SafetensorsArchive::has_float8_tensors() const noexcept
 
 struct QuantizedTensorInfo
 {
-    DType dtype = DType::Float32;
-    uint32_t rows = 0;
-    uint32_t columns = 0;
-    uint32_t group_size = 0;
+    DType dtype;
+    uint32_t rows;
+    uint32_t columns;
+    uint32_t group_size;
 };
 
 static Result<std::array<int64_t, 3>> read_quantized_shape(const SafetensorsArchive& archive,

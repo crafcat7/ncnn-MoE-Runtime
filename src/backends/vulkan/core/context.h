@@ -17,6 +17,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -74,8 +75,8 @@ struct TensorData;
 
 struct VulkanContextKey
 {
-    uint32_t device_index = 0;
-    uint64_t opt_flags = 0;
+    uint32_t device_index;
+    uint64_t opt_flags;
 
     NCNN_MOE_NODISCARD bool operator==(const VulkanContextKey& other) const noexcept
     {
@@ -198,6 +199,10 @@ struct VkTransferSlot
 class VkTransferLease
 {
 public:
+    VkTransferLease() noexcept
+        : transfer_slot(nullptr)
+    {
+    }
     explicit VkTransferLease(VkTransferSlot& slot);
     ~VkTransferLease();
 
@@ -205,6 +210,11 @@ public:
     VkTransferLease& operator=(VkTransferLease&& other) noexcept;
 
     void release() noexcept;
+
+    NCNN_MOE_NODISCARD bool valid() const noexcept
+    {
+        return transfer_slot != nullptr;
+    }
 
     NCNN_MOE_NODISCARD VkTransferSlot& slot() const noexcept
     {
@@ -303,8 +313,8 @@ public:
 private:
     struct ShaderKey
     {
-        const char* src = nullptr;
-        uint64_t variant = 0;
+        const char* src;
+        uint64_t variant;
 
         NCNN_MOE_NODISCARD bool operator==(const ShaderKey& other) const noexcept
         {
@@ -456,17 +466,24 @@ inline ncnn::VkMat bind_host_out(ncnn::VkMat& staging)
 inline void record_dispatch(ncnn::VkCompute& cmd,
                             const std::shared_ptr<ncnn::Pipeline>& pipeline,
                             const std::vector<ncnn::VkMat>& bindings,
-                            std::vector<unsigned char> readonly,
+                            const std::vector<unsigned char>& readonly,
                             const std::vector<ncnn::vk_constant_type>& constants,
                             uint32_t groups,
-                            uint32_t rows = 1)
+                            uint32_t rows = 1, uint32_t depth = 1)
 {
     ncnn::VkMat dispatcher;
     dispatcher.w = static_cast<int>(static_cast<uint32_t>(pipeline->local_size_x()) * groups);
     dispatcher.h = static_cast<int>(rows);
-    dispatcher.c = 1;
+    dispatcher.c = static_cast<int>(depth);
     cmd.record_pipeline_readonly(pipeline.get(), bindings, readonly, constants, dispatcher);
 }
+
+void record_dispatch(ncnn::VkCompute& cmd,
+                     const std::shared_ptr<ncnn::Pipeline>& pipeline,
+                     std::initializer_list<ncnn::VkMat> values,
+                     std::initializer_list<unsigned char> flags,
+                     const std::vector<ncnn::vk_constant_type>& constants,
+                     uint32_t groups, uint32_t rows = 1, uint32_t depth = 1);
 
 // --- Command wait, staging, and pipeline utilities ---------------------------
 

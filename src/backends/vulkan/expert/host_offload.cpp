@@ -300,14 +300,14 @@ struct HostOffloadPool
 
 struct BucketKey
 {
-    uint32_t type_a = 0;
-    uint32_t type_b = 0;
-    uint32_t type_down = 0;
-    uint32_t layout_mode = 0;
-    uint32_t activation = 0;
-    uint32_t has_limit = 0;
-    uint32_t inter_cols = 0;
-    float activation_limit = 0.0f;
+    uint32_t type_a;
+    uint32_t type_b;
+    uint32_t type_down;
+    uint32_t layout_mode;
+    uint32_t activation;
+    uint32_t has_limit;
+    uint32_t inter_cols;
+    float activation_limit;
 
     bool operator==(const BucketKey& o) const noexcept
     {

@@ -1,0 +1,237 @@
+#version 450
+
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer query_input_blob
+{ float query_input[]; };
+layout(binding = 1) readonly buffer query_norm_blob
+{ float query_norm[]; };
+layout(binding = 2) readonly buffer key_input_blob
+{ float key_input[]; };
+layout(binding = 3) readonly buffer key_norm_blob
+{ float key_norm[]; };
+layout(binding = 4) readonly buffer frequency_blob
+{ float frequency_data[]; };
+layout(binding = 5) readonly buffer mrope_blob
+{ int mrope_pos[]; };
+layout(binding = 6) writeonly buffer query_output_blob
+{ float query_output[]; };
+layout(binding = 7) writeonly buffer key_cache_blob
+{ uint key_cache[]; };
+layout(binding = 8) readonly buffer value_input_blob
+{ float value_input[]; };
+layout(binding = 9) writeonly buffer value_cache_blob
+{ uint value_cache[]; };
+layout(binding = 10) readonly buffer index_input_blob
+{ float index_input[]; };
+layout(binding = 11) writeonly buffer index_cache_blob
+{ uint index_cache[]; };
+
+layout(push_constant) uniform parameter
+{
+    uint rows;
+    uint query_heads;
+    uint key_heads;
+    uint dimension;
+    uint query_columns;
+    uint query_offset;
+    uint key_columns;
+    uint key_offset;
+    uint rope_dimension;
+    uint position;
+    float epsilon;
+    float weight_offset;
+    float concentration;
+    uint mrope_enabled;
+    uint mrope_interleaved;
+    uint mrope_section0;
+    uint mrope_section1;
+    uint mrope_section2;
+    uint cache_columns;
+    uint previous_tokens;
+    uint cache_bfloat16;
+    uint value_columns;
+    uint value_offset;
+    uint index_columns;
+    uint index_dimension;
+    uint index_offset;
+}
+p;
+
+shared float partial[32];
+shared float rotated_scratch[256];
+
+uint mrope_axis_for_pair(uint pair)
+{
+    if (p.mrope_interleaved != 0u)
+    {
+        const uint phase = pair % 3u;
+        const uint slot = pair / 3u;
+        if (phase == 1u && slot < p.mrope_section1)
+            return 1u;
+        if (phase == 2u && slot < p.mrope_section2)
+            return 2u;
+        return 0u;
+    }
+    if (pair >= p.mrope_section0)
+        return pair < (p.mrope_section0 + p.mrope_section1) ? 1u : 2u;
+    return 0u;
+}
+
+float reduce_sum(float value, uint lane)
+{
+    float total = 0.0;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    if (gl_SubgroupSize >= 32u)
+        return subgroupAdd(value);
+#endif
+    if (lane < 32u)
+        partial[lane] = value;
+    barrier();
+    for (uint stride = 16u; stride != 0u; stride >>= 1u)
+    {
+        if (lane < stride)
+            partial[lane] += partial[lane + stride];
+        barrier();
+    }
+    return partial[0];
+}
+
+uint bf16(float v)
+{
+    const uint bits = floatBitsToUint(v);
+    return (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u;
+}
+
+void main()
+{
+    const uint lane = gl_LocalInvocationID.x;
+    const uint rotate_groups = p.rows * (p.query_heads + p.key_heads);
+    const uint unit = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+    const bool packed_kv = p.cache_bfloat16 != 0u && (p.cache_columns & 1u) == 0u
+                           && (p.dimension & 1u) == 0u;
+    const uint cache_units = packed_kv ? p.cache_columns / 2u : p.cache_columns;
+    const bool packed_index = p.cache_bfloat16 != 0u && (p.index_dimension & 1u) == 0u;
+    const uint index_units = packed_index ? p.index_dimension / 2u : p.index_dimension;
+
+    if (unit < rotate_groups)
+    {
+        const uint query_groups = p.rows * p.query_heads;
+        const bool is_query = unit < query_groups;
+        const uint local_unit = is_query ? unit : unit - query_groups;
+        const uint heads = is_query ? p.query_heads : p.key_heads;
+        const uint row = local_unit / heads;
+        const uint head = local_unit % heads;
+        const uint dimension = p.dimension;
+        const uint half_rope = p.rope_dimension / 2u;
+        const uint source_columns = is_query ? p.query_columns : p.key_columns;
+        const uint source_offset = is_query ? p.query_offset : p.key_offset;
+        const uint source = row * source_columns + source_offset + head * dimension;
+        float sum = 0.0;
+        if (is_query)
+        {
+            for (uint c = lane; lane < 32u && c < dimension; c += 32u)
+            {
+                const float value = query_input[source + c];
+                sum += value * value;
+            }
+        }
+        else
+        {
+            for (uint c = lane; lane < 32u && c < dimension; c += 32u)
+            {
+                const float value = key_input[source + c];
+                sum += value * value;
+            }
+        }
+        const float total_sq = reduce_sum(sum, lane);
+        const float scale = inversesqrt(total_sq / float(dimension) + p.epsilon);
+        if (is_query)
+        {
+            const uint target = (row * p.query_heads + head) * dimension;
+            for (uint pair = lane; lane < 32u && pair < half_rope; pair += 32u)
+            {
+                float pos_value = float(p.position + row);
+                if (p.mrope_enabled != 0u)
+                {
+                    const uint axis = mrope_axis_for_pair(pair);
+                    pos_value = float(mrope_pos[row * 3u + axis]);
+                }
+                const float angle = pos_value * frequency_data[pair];
+                const float cosine = cos(angle) * p.concentration;
+                const float sine = sin(angle) * p.concentration;
+                const float first = query_input[source + pair] * scale * (query_norm[pair] + p.weight_offset);
+                const float second = query_input[source + half_rope + pair] * scale * (query_norm[half_rope + pair] + p.weight_offset);
+                query_output[target + pair] = first * cosine - second * sine;
+                query_output[target + half_rope + pair] = first * sine + second * cosine;
+            }
+            for (uint c = p.rope_dimension + lane; lane < 32u && c < dimension; c += 32u)
+                query_output[target + c] = query_input[source + c] * scale * (query_norm[c] + p.weight_offset);
+            return;
+        }
+        for (uint pair = lane; lane < 32u && pair < half_rope; pair += 32u)
+        {
+            float pos_value = float(p.position + row);
+            if (p.mrope_enabled != 0u)
+            {
+                const uint axis = mrope_axis_for_pair(pair);
+                pos_value = float(mrope_pos[row * 3u + axis]);
+            }
+            const float angle = pos_value * frequency_data[pair];
+            const float cosine = cos(angle) * p.concentration;
+            const float sine = sin(angle) * p.concentration;
+            const float first = key_input[source + pair] * scale * (key_norm[pair] + p.weight_offset);
+            const float second = key_input[source + half_rope + pair] * scale * (key_norm[half_rope + pair] + p.weight_offset);
+            rotated_scratch[pair] = first * cosine - second * sine;
+            rotated_scratch[half_rope + pair] = first * sine + second * cosine;
+        }
+        for (uint c = p.rope_dimension + lane; lane < 32u && c < dimension; c += 32u)
+            rotated_scratch[c] = key_input[source + c] * scale * (key_norm[c] + p.weight_offset);
+        barrier();
+        const uint cache_row = (p.previous_tokens + row) * cache_units;
+        if (packed_kv)
+        {
+            const uint head_words = dimension / 2u;
+            const uint head_base = cache_row + head * head_words;
+            for (uint w = lane; w < head_words; w += 32u)
+                key_cache[head_base + w] = bf16(rotated_scratch[w * 2u])
+                                           | (bf16(rotated_scratch[w * 2u + 1u]) << 16u);
+        }
+        else
+        {
+            const uint head_base = cache_row + head * dimension;
+            for (uint c = lane; c < dimension; c += 32u)
+                key_cache[head_base + c] = floatBitsToUint(rotated_scratch[c]);
+        }
+        return;
+    }
+
+    const uint copy_group = unit - rotate_groups;
+    const uint item = copy_group * 32u + lane;
+    if (item < p.rows * cache_units)
+    {
+        const uint row = item / cache_units;
+        const uint column = item % cache_units;
+        const uint target = (p.previous_tokens + row) * cache_units + column;
+        const uint col_offset = column * (packed_kv ? 2u : 1u);
+        const uint value_src = row * p.value_columns + p.value_offset + col_offset;
+        value_cache[target] = packed_kv
+                                  ? bf16(value_input[value_src]) | (bf16(value_input[value_src + 1u]) << 16u)
+                                  : floatBitsToUint(value_input[value_src]);
+    }
+    if (item < p.rows * index_units)
+    {
+        const uint row = item / index_units;
+        const uint column = item % index_units;
+        const uint target = (p.previous_tokens + row) * index_units + column;
+        const uint src = row * p.index_columns + p.index_offset + column * (packed_index ? 2u : 1u);
+        index_cache[target] = packed_index
+                                  ? bf16(index_input[src]) | (bf16(index_input[src + 1u]) << 16u)
+                                  : (bf16(index_input[src]) << 16u);
+    }
+}

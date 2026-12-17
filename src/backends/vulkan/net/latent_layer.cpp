@@ -24,7 +24,6 @@ public:
     // Publication swaps old caller storage back into these pending buffers.
     // They belong to the session workspace rather than one layer invocation.
     ActivationBuffer normalized_host;
-    ActivationBuffer selected_host;
     ExpertDispatchPlan routes;
     ActivationBuffer hidden_host;
     ActivationBuffer logits_host;
@@ -48,7 +47,7 @@ public:
 
     uint64_t allocated_bytes() const noexcept
     {
-        uint64_t bytes = normalized_host.allocated_bytes() + selected_host.allocated_bytes()
+        uint64_t bytes = normalized_host.allocated_bytes()
                          + hidden_host.allocated_bytes() + logits_host.allocated_bytes()
                          + pending.allocated_bytes();
         bytes += static_cast<uint64_t>(routes.batches.capacity()) * sizeof(ExpertBatch)
@@ -65,7 +64,6 @@ public:
     void release_host()
     {
         normalized_host = ActivationBuffer();
-        selected_host = ActivationBuffer();
         routes = ExpertDispatchPlan();
         hidden_host = ActivationBuffer();
         logits_host = ActivationBuffer();
@@ -289,11 +287,9 @@ bool LatentLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
         state.batch_downloads += 2;
 
         LatentLayerWorkspace_vulkan::Implementation::prepare_host(previous.normalized_host, positions.size(), normalized_gpu.w);
-        LatentLayerWorkspace_vulkan::Implementation::prepare_host(previous.selected_host, positions.size(), selected_columns);
         auto device_input = std::make_shared<DeviceTensor_vulkan>();
         if (!copy_staging_to_cpu_batch(slot.download, previous.normalized_host)
-            || !copy_staging_to_cpu_batch(selected_staging, previous.selected_host)
-            || !Router_vulkan::decode_selected(previous.selected_host, options, previous.routes)
+            || !Router_vulkan::decode_selected(selected_staging, options, previous.routes)
             || !device_input->assign_completed(normalized_gpu, context)
             || !latent_work.commit())
         {

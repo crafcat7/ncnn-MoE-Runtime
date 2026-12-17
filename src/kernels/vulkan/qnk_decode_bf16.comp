@@ -39,18 +39,7 @@ layout(push_constant) uniform parameter
 {
     uint input_columns;
     uint output_columns;
-    uint block_count;
-    uint token_count;
-    uint block_bytes;
-    uint group_size;
-    uint group_count;
-    uint scales_offset;
-    uint zeros_offset;
-    uint groups_offset;
-    uint columns_offset;
-    uint output_stride;
     uint output_column_offset;
-    uint input_group_count;
     uint add_residual;
 }
 p;

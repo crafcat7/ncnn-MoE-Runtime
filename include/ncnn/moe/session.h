@@ -72,12 +72,12 @@ typedef int (*TokenTextDecodeFunc)(int32_t token_id, std::string* out_text, void
 struct SessionOptions
 {
     SessionOptions()
-        : sampling_seed(0), prefill_chunk_size(512), use_speculative_context(true)
+        : sampling_seed(0), prefill_chunk_size(2048), use_speculative_context(true)
     {
     }
 
     uint64_t sampling_seed;
-    // prompt rows per prefill chunk; 0 prefills whole prompt in one batch
+    // Zero selects automatic GPU chunking or a single CPU batch.
     uint32_t prefill_chunk_size;
     bool use_speculative_context;
 };

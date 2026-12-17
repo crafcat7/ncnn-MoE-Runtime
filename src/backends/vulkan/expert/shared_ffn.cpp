@@ -353,11 +353,17 @@ bool SharedFfn_vulkan::use_cm2() const noexcept
     return false;
 }
 
+bool SharedFfn_vulkan::has_router_gate() const noexcept
+{
+    return d->qnk != nullptr && d->qnk->has_router_gate();
+}
+
 bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output,
                               ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
                               FfnRecordStatistics_vulkan& statistics,
                               const ncnn::VkMat* res,
-                              bool* res_fused) const
+                              bool* res_fused,
+                              const ncnn::VkMat* router_logits) const
 {
     if (res_fused)
         *res_fused = false;
@@ -375,7 +381,8 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
         static thread_local std::vector<ncnn::vk_constant_type> constants;
         bindings.clear();
         constants.clear();
-        const bool ok = d->qnk->record(normalized, result, command, workspace, bindings, constants, res, res_fused);
+        const bool ok = d->qnk->record(normalized, result, command, workspace, bindings, constants,
+                                       res, res_fused, router_logits);
         bindings.clear();
         if (!ok)
             return false;

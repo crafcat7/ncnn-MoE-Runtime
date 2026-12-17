@@ -11,7 +11,7 @@ namespace moe {
 // Holds one child device slice inside MultiDeviceExpertDemandSubmission.
 struct MultiDeviceDemandChild
 {
-    size_t count = 0;
+    size_t count;
     std::unique_ptr<ExpertDemandSubmission> submission;
 };
 

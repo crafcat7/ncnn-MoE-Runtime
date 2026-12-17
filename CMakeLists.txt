@@ -122,6 +122,7 @@ endif()
 set(NCNN_MOE_SOURCES
     src/backends/capabilities.cpp
     src/backends/dispatch.cpp
+    src/backends/vulkan/expert/host_offload.cpp
     # Execution
     src/engine/cpu.cpp
     src/engine/executor.cpp
@@ -631,7 +632,6 @@ if(TARGET ncnn)
             src/backends/vulkan/expert/dispatch.cpp
             src/backends/vulkan/expert/ffn_region.cpp
             src/backends/vulkan/expert/shared_ffn.cpp
-            src/backends/vulkan/expert/host_offload.cpp
             src/backends/vulkan/net/layer_head.cpp
             src/backends/vulkan/net/latent_layer.cpp
             src/backends/vulkan/net/memory.cpp
@@ -682,8 +682,7 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/bfloat16_rms_norm_projection.comp
         src/kernels/vulkan/bfloat16_row_rms.comp
         src/kernels/vulkan/bfloat16_swiglu_down.comp
-        src/kernels/vulkan/bfloat16_tile_64x64.comp
-        src/kernels/vulkan/bfloat16_tile_32x64.comp
+        src/kernels/vulkan/bfloat16_tile.comp
         src/kernels/vulkan/fp32_to_bf16.comp
         src/kernels/vulkan/float8_projection.comp
         src/kernels/vulkan/float8_quantize.comp
@@ -702,7 +701,10 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/mamba2_ssm.comp
         src/kernels/vulkan/mamba2_group_norm.comp
         src/kernels/vulkan/residual_ple.comp
+        src/kernels/vulkan/gated_residual_up_gate.comp
+        src/kernels/vulkan/gated_residual_post_norm.comp
         src/kernels/vulkan/qsa_norm_rope.comp
+        src/kernels/vulkan/qsa_pair_rotate_cache.comp
         src/kernels/vulkan/qsa_cache_write.comp
         src/kernels/vulkan/qsa_pool.comp
         src/kernels/vulkan/qsa_scores.comp
@@ -741,6 +743,8 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/mxfp4_route_aggregation.comp
         src/kernels/vulkan/qnk_projection.comp
         src/kernels/vulkan/qnk_expert_grouped.comp
+        src/kernels/vulkan/qnk_expert_gemm.comp
+        src/kernels/vulkan/ggml_q8_0_matmul.comp
         src/kernels/vulkan/qnk_decode_q8.comp
         src/kernels/vulkan/qnk_decode_bf16.comp
         src/kernels/vulkan/float16_gemm_cm2.comp

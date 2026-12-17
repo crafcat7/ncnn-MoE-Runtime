@@ -40,10 +40,12 @@ public:
     NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
     NCNN_MOE_NODISCARD bool record_pre(const ncnn::VkMat& input, ncnn::VkMat& reduced,
                                        ncnn::VkMat& injection, ncnn::VkCompute& cmd,
-                                       std::vector<ncnn::VkMat>& storage) const;
+                                       std::vector<ncnn::VkMat>& storage, ncnn::VkMat normalized = {}) const;
+    // A compatible next layer can consume the normalized residual directly.
     NCNN_MOE_NODISCARD bool record_post(const ncnn::VkMat& branch, const ncnn::VkMat& residual,
                                         const ncnn::VkMat& injection, ncnn::VkMat& output,
-                                        ncnn::VkCompute& cmd) const;
+                                        ncnn::VkCompute& cmd, const GatedResidual_vulkan* next,
+                                        ncnn::VkMat& normalized) const;
 #endif
 
 private:

@@ -13,8 +13,7 @@
 #include "kernels/vulkan/bfloat16_rms_norm_projection.comp.hex.h"
 #include "kernels/vulkan/bfloat16_row_rms.comp.hex.h"
 #include "kernels/vulkan/bfloat16_swiglu_down.comp.hex.h"
-#include "kernels/vulkan/bfloat16_tile_32x64.comp.hex.h"
-#include "kernels/vulkan/bfloat16_tile_64x64.comp.hex.h"
+#include "kernels/vulkan/bfloat16_tile.comp.hex.h"
 #include "kernels/vulkan/float16_gemm_cm2.comp.hex.h"
 #include "kernels/vulkan/fp32_to_bf16.comp.hex.h"
 #include "kernels/vulkan/fp32_to_f16.comp.hex.h"
@@ -49,16 +48,6 @@ struct Bf16Cm2Geometry
     uint32_t bm;
     uint32_t bn;
     uint32_t bk;
-    uint32_t wg;
-};
-
-// Specifies shader variant and tile dimensions for tiled BF16 GEMM pipelines.
-struct Bf16TileGeometry
-{
-    const char* source;
-    int length;
-    uint32_t bm;
-    uint32_t bn;
     uint32_t wg;
 };
 
@@ -851,30 +840,28 @@ bool record_f16_cm2_gemm(const Cm2Gemm (&pipes)[4],
 
 bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
                       const ncnn::Option& option,
-                      TileGemm (&pipes)[2])
+                      TileGemm (&pipes)[2], bool fp32)
 {
-    // One kernel body, two compile-time geometries: a narrow output tile would
-    // otherwise idle most of the last wave.
-    const Bf16TileGeometry geometries[2] = {
-        {bfloat16_tile_64x64_shader, static_cast<int>(sizeof(bfloat16_tile_64x64_shader) - 1), 64, 64, 256},
-        {bfloat16_tile_32x64_shader, static_cast<int>(sizeof(bfloat16_tile_32x64_shader) - 1), 32, 64, 128},
-    };
-
-    bool any = false;
-    for (size_t index = 0; index < 2; ++index)
+    static const char* const defines[] = {
+        "#define TILE_M 64u\n",
+        "#define TILE_M 32u\n",
+        "#define TILE_M 64u\n#define NCNN_TILE_FP32\n",
+        "#define TILE_M 32u\n#define NCNN_TILE_FP32\n"};
+    ncnn::Option opt = option;
+    opt.use_fp16_packed = false;
+    opt.use_fp16_arithmetic = false;
+    opt.use_bf16_packed = false;
+    for (uint32_t i = 0; i < 2; ++i)
     {
-        const Bf16TileGeometry& item = geometries[index];
-        if (!create_bf16_pipeline(context, option, item.source, item.length,
-                                  static_cast<int>(item.wg), pipes[index].pipeline))
-        {
-            continue;
-        }
-        pipes[index].bm = item.bm;
-        pipes[index].bn = item.bn;
-        pipes[index].wg = item.wg;
-        any = true;
+        const uint32_t variant = (fp32 ? 2u : 0u) + i;
+        TileGemm& tile = pipes[i];
+        tile.bm = 64u >> i;
+        tile.bn = 64;
+        tile.wg = tile.bm * 4;
+        (void)create_pipeline_prefixed(context, bfloat16_tile_shader, sizeof(bfloat16_tile_shader) - 1,
+                                       defines[variant], opt, 0, variant, tile.wg, tile.pipeline, {}, 32);
     }
-    return any;
+    return pipes[0].pipeline || pipes[1].pipeline;
 }
 
 bool record_tile_gemm(const TileGemm (&pipes)[2],
@@ -939,8 +926,7 @@ bool record_tile_gemm(const TileGemm (&pipes)[2],
 
     const uint64_t cols = (shape.n + selected->bn - 1) / selected->bn;
     const uint64_t rows = (shape.rows + selected->bm - 1) / selected->bm;
-    const std::vector<ncnn::VkMat> bindings = {in, w, bias, row_scale, col_scale, out};
-    std::vector<ncnn::vk_constant_type> constants(9);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(9);
     constants[0].u32 = shape.k;
     constants[1].u32 = shape.n;
     constants[2].u32 = shape.rows;
@@ -951,15 +937,8 @@ bool record_tile_gemm(const TileGemm (&pipes)[2],
     constants[7].u32 = shape.groups;
     constants[8].u32 = shape.groups > 1 ? group_columns : 0u;
 
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(cols * selected->wg);
-    dispatcher.h = static_cast<int>(rows);
-    dispatcher.c = 1;
-    command.record_pipeline_readonly(selected->pipeline.get(),
-                                     bindings,
-                                     {1, 0, 0, 1, 1, 0},
-                                     constants,
-                                     dispatcher);
+    record_dispatch(command, selected->pipeline, {in, w, bias, row_scale, col_scale, out},
+                    {1, 0, 0, 1, 1, 0}, constants, static_cast<uint32_t>(cols), static_cast<uint32_t>(rows));
     return true;
 }
 

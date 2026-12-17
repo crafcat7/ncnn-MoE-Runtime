@@ -51,7 +51,7 @@ private:
     {
         size_t offset;
         size_t size;
-        Allocation* allocation = nullptr;
+        Allocation* allocation;
     };
 
     struct Block
@@ -137,8 +137,8 @@ public:
 private:
     struct CachedBuffer
     {
-        ncnn::VkBufferMemory* buffer = nullptr;
-        uint64_t allocation_size = 0;
+        ncnn::VkBufferMemory* buffer;
+        uint64_t allocation_size;
     };
 
     const uint64_t cache_limit;

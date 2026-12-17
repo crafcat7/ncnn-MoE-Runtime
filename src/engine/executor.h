@@ -32,12 +32,12 @@ enum class LogitsOutput
 
 struct DecodeBatchEntry
 {
-    int32_t input_id = -1;
-    SessionStatistics* statistics = nullptr;
-    SessionState* state = nullptr;
-    uint64_t position_offset = 0;
+    int32_t input_id;
+    SessionStatistics* statistics;
+    SessionState* state;
+    uint64_t position_offset;
     // Distinct caller-owned outputs must remain valid during execution; null skips LM output.
-    std::vector<float>* logits = nullptr;
+    std::vector<float>* logits;
 };
 
 struct SpeculativeProposal

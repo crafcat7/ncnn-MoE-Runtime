@@ -46,9 +46,9 @@ struct GroupedExpertPass
 struct GroupedExpertSlot
 {
     ncnn::VkMat weight_storage;
-    QnkExpert_vulkan* expert = 0;
-    uint32_t request_index = 0;
-    uint32_t rows = 0;
+    QnkExpert_vulkan* expert;
+    uint32_t request_index;
+    uint32_t rows;
 };
 
 struct GroupedSwiGLUPass

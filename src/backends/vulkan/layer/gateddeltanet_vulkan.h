@@ -28,9 +28,9 @@ struct TensorData;
 
 struct GatedDeltaBatchEntry_vulkan
 {
-    const ActivationBuffer* normalized = nullptr;
-    LayerCache* cache = nullptr;
-    ActivationBuffer* projected = nullptr;
+    const ActivationBuffer* normalized;
+    LayerCache* cache;
+    ActivationBuffer* projected;
 };
 
 enum class GatedDeltaBatchResult_vulkan
@@ -89,8 +89,7 @@ private:
                                                      ncnn::VkMat& recurrent_mat);
     NCNN_MOE_NODISCARD static bool finish_recording(ncnn::VkCompute& cmd,
                                                     RecurrentWork_vulkan& work,
-                                                    uint32_t dispatches,
-                                                    std::vector<ncnn::VkMat> retained);
+                                                    uint32_t dispatches);
 #endif
 };
 
@@ -103,14 +102,20 @@ public:
     NCNN_MOE_NODISCARD bool commit() noexcept;
     // A failed submit/wait may have partially changed authoritative device state.
     void mark_submit_failed() noexcept;
+    // Clean up any uncommitted state and release device buffers for reuse.
+    void reset() noexcept;
 
 private:
     RecurrentWork_vulkan(const RecurrentWork_vulkan&);
     RecurrentWork_vulkan& operator=(const RecurrentWork_vulkan&);
     friend class GatedDeltaNet_vulkan;
     friend class RecurrentState_vulkan;
+    friend class Mamba2_vulkan;
     class Implementation;
     std::unique_ptr<Implementation> d;
+#if NCNN_MOE_WITH_VULKAN
+    std::vector<ncnn::VkMat> storage;
+#endif
 };
 
 // Layer entry point shared by the recurrent mixers; it records the forward pass
@@ -143,7 +148,8 @@ NCNN_MOE_NODISCARD bool forward_recurrent(const std::shared_ptr<VulkanContext>& 
 // operator, so a layer may mix blockwise FP8 with Qn_K/BF16/F32/INT4 weights.
 struct GatedDeltaProjectionSet_vulkan
 {
-    std::array<DenseProjection, 4> inputs;
+    // Adjacent projections can share a single output slice.
+    std::vector<DenseProjection> inputs;
     DenseProjection output;
 };
 

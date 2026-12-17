@@ -35,10 +35,10 @@ struct LayerCache;
 
 struct GatedDeltaBatchEntry
 {
-    const ActivationBuffer* hidden = nullptr;
-    GatedDeltaScratch* scratch = nullptr;
-    LayerCache* cache = nullptr;
-    ActivationBuffer* output = nullptr;
+    const ActivationBuffer* hidden;
+    GatedDeltaScratch* scratch;
+    LayerCache* cache;
+    ActivationBuffer* output;
 };
 
 NCNN_MOE_NODISCARD Result<void> forward_gated_delta(const WeightStore& weights,

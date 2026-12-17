@@ -241,7 +241,7 @@ private:
 
     struct Selection
     {
-        size_t request_index = 0;
+        size_t request_index;
         std::shared_ptr<Entry> entry;
     };
 

@@ -15,9 +15,9 @@ namespace moe {
 
 struct LiveRange
 {
-    uint32_t last_node = 0;
-    uint64_t offset = 0;
-    uint64_t size = 0;
+    uint32_t last_node;
+    uint64_t offset;
+    uint64_t size;
 };
 
 struct LiveOrder

@@ -7,18 +7,11 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_clustered : require
 
-// Vectorized (vec4 / 128-bit coalesced) register-resident gated delta rule
-// for head_dimension = 128, scalar gate_channels = 1.
-//
-// Specialization constant LANES_PER_COLUMN in {4, 8, 16, 32}:
-//   - LANES_PER_COLUMN = 16: 2 value cols/warp, 2 vec4 state/lane (1024 warps -> optimal prefill)
-//   - LANES_PER_COLUMN =  4: 8 value cols/warp, 8 vec4 state/lane (256 warps -> low-overhead decode)
-//
-// Computes beta/decay 32 tokens in parallel across all 32 warp lanes and
-// broadcasts via subgroupShuffle, and prefetches Q alongside K to overlap
-// Q memory latency with the first subgroup reduction.
+// Vectorized register-resident gated delta rule with two value-column groups
+// per warp (8 columns at LANES_PER_COLUMN=8). K/Q and beta/decay are shared
+// across both column groups. Define NCNN_GDN_RULE_MULTI for multi-token.
 
-layout(constant_id = 0) const uint LANES_PER_COLUMN = 16u;
+layout(constant_id = 0) const uint LANES_PER_COLUMN = 8u;
 
 const uint COLS_PER_WG = 32u / LANES_PER_COLUMN;
 const uint VECS_PER_LANE = 32u / LANES_PER_COLUMN; // 128 floats = 32 vec4s
@@ -102,42 +95,56 @@ void main()
     const uint sg_lane = gl_SubgroupInvocationID;
     const uint lane = sg_lane & (LANES_PER_COLUMN - 1u);
     const uint col_in_wg = sg_lane / LANES_PER_COLUMN;
-    const uint blocks = p.value_head_dimension / COLS_PER_WG;
+    const uint pass_span = COLS_PER_WG * 2u;
+    const uint blocks = p.value_head_dimension / pass_span;
     const uint value_head = gl_WorkGroupID.x / blocks;
-    const uint value_column = (gl_WorkGroupID.x % blocks) * COLS_PER_WG + col_in_wg;
 
     const uint head_ratio = p.head_count / p.kv_head_count;
     const uint key_head = value_head / head_ratio;
     const uint key_size_v4 = (p.kv_head_count * p.head_dimension) >> 2u;
-    const uint conv_stride_v4 = p.conv_stride >> 2u;
     const uint value_columns = p.value_head_dimension;
     const uint recurrent_base = value_head * p.head_dimension * value_columns;
     const float query_scale = 1.0 / sqrt(float(p.head_dimension));
     const float a_log = exp(decay_log[value_head]);
     const float tb = time_bias[value_head];
 
-    vec4 s[VECS_PER_LANE];
-    [[unroll]] for (uint i = 0u; i < VECS_PER_LANE; ++i)
-    {
-        const uint r0 = (i * LANES_PER_COLUMN + lane) << 2u;
-        s[i] = vec4(recurrent_state[recurrent_base + (r0 + 0u) * value_columns + value_column],
-                    recurrent_state[recurrent_base + (r0 + 1u) * value_columns + value_column],
-                    recurrent_state[recurrent_base + (r0 + 2u) * value_columns + value_column],
-                    recurrent_state[recurrent_base + (r0 + 3u) * value_columns + value_column]);
-    }
-
     const uint beta_offset = p.convolution_size + p.value_size + value_head;
     const uint alpha_offset = p.convolution_size + p.value_size + p.head_count + value_head;
     const uint q_head_v4 = key_head * 32u + lane;
     const uint k_head_v4 = key_size_v4 + key_head * 32u + lane;
-    const uint v_col_elem = (key_size_v4 << 3u) + value_head * value_columns + value_column;
-    const uint v_col_v4 = v_col_elem >> 2u;
-    const uint v_col_comp = v_col_elem & 3u;
-    const uint out_col_offset = value_head * value_columns + value_column;
+
+#ifdef NCNN_GDN_RULE_MULTI
+    const uint group_base = (gl_WorkGroupID.x % blocks) * pass_span;
+    const uint value_column0 = group_base + col_in_wg;
+    const uint value_column1 = group_base + COLS_PER_WG + col_in_wg;
+    const uint conv_stride_v4 = p.conv_stride >> 2u;
+
+    vec4 s0[VECS_PER_LANE];
+    vec4 s1[VECS_PER_LANE];
+    [[unroll]] for (uint i = 0u; i < VECS_PER_LANE; ++i)
+    {
+        const uint r0 = (i * LANES_PER_COLUMN + lane) << 2u;
+        s0[i] = vec4(recurrent_state[recurrent_base + (r0 + 0u) * value_columns + value_column0],
+                     recurrent_state[recurrent_base + (r0 + 1u) * value_columns + value_column0],
+                     recurrent_state[recurrent_base + (r0 + 2u) * value_columns + value_column0],
+                     recurrent_state[recurrent_base + (r0 + 3u) * value_columns + value_column0]);
+        s1[i] = vec4(recurrent_state[recurrent_base + (r0 + 0u) * value_columns + value_column1],
+                     recurrent_state[recurrent_base + (r0 + 1u) * value_columns + value_column1],
+                     recurrent_state[recurrent_base + (r0 + 2u) * value_columns + value_column1],
+                     recurrent_state[recurrent_base + (r0 + 3u) * value_columns + value_column1]);
+    }
+
+    const uint v0_col_elem = (key_size_v4 << 3u) + value_head * value_columns + value_column0;
+    const uint v1_col_elem = (key_size_v4 << 3u) + value_head * value_columns + value_column1;
+    const uint v0_col_v4 = v0_col_elem >> 2u;
+    const uint v1_col_v4 = v1_col_elem >> 2u;
+    const uint v0_col_comp = v0_col_elem & 3u;
+    const uint v1_col_comp = v1_col_elem & 3u;
+    const uint out0_col_offset = value_head * value_columns + value_column0;
+    const uint out1_col_offset = value_head * value_columns + value_column1;
 
     for (uint t_base = 0u; t_base < p.token_count; t_base += 32u)
     {
-        // Compute beta and decay for up to 32 tokens in parallel across all 32 warp lanes.
         float beta_lane = 0.0;
         float decay_lane = 1.0;
         const uint t_load = t_base + sg_lane;
@@ -153,47 +160,117 @@ void main()
         {
             const uint token = t_base + dt;
             const uint conv_row_v4 = token * conv_stride_v4;
-
             const float beta_val = subgroupShuffle(beta_lane, dt);
             const float decay_val = subgroupShuffle(decay_lane, dt);
-            const float val = conv_v4[conv_row_v4 + v_col_v4][v_col_comp];
+            const float val0 = conv_v4[conv_row_v4 + v0_col_v4][v0_col_comp];
+            const float val1 = conv_v4[conv_row_v4 + v1_col_v4][v1_col_comp];
 
             vec4 k[VECS_PER_LANE];
-            vec4 q[VECS_PER_LANE];
-            float mem = 0.0;
+            float mem0 = 0.0;
+            float mem1 = 0.0;
             const uint k_base = conv_row_v4 + k_head_v4;
-            const uint q_base = conv_row_v4 + q_head_v4;
-            // Issue Q loads alongside K so Q memory latency overlaps with reduce_col.
             [[unroll]] for (uint i = 0u; i < VECS_PER_LANE; ++i)
             {
                 const vec4 kv = conv_v4[k_base + i * LANES_PER_COLUMN];
-                q[i] = conv_v4[q_base + i * LANES_PER_COLUMN];
                 k[i] = kv;
-                mem += dot(s[i], kv);
+                mem0 += dot(s0[i], kv);
+                mem1 += dot(s1[i], kv);
             }
 
-            const float delta = (val - reduce_col(mem * decay_val)) * beta_val;
+            const float delta0 = (val0 - reduce_col(mem0 * decay_val)) * beta_val;
+            const float delta1 = (val1 - reduce_col(mem1 * decay_val)) * beta_val;
 
-            float attn = 0.0;
+            float attn0 = 0.0;
+            float attn1 = 0.0;
+            const uint q_base = conv_row_v4 + q_head_v4;
             [[unroll]] for (uint i = 0u; i < VECS_PER_LANE; ++i)
             {
-                const vec4 updated = s[i] * decay_val + k[i] * delta;
-                s[i] = updated;
-                attn += dot(updated, q[i]);
+                const vec4 qv = conv_v4[q_base + i * LANES_PER_COLUMN];
+                const vec4 u0 = s0[i] * decay_val + k[i] * delta0;
+                const vec4 u1 = s1[i] * decay_val + k[i] * delta1;
+                s0[i] = u0;
+                s1[i] = u1;
+                attn0 += dot(u0, qv);
+                attn1 += dot(u1, qv);
             }
 
-            const float reduced = reduce_col(attn);
+            const float red0 = reduce_col(attn0);
+            const float red1 = reduce_col(attn1);
             if (lane == 0u)
-                output_data[token * p.value_size + out_col_offset] = reduced * query_scale;
+            {
+                output_data[token * p.value_size + out0_col_offset] = red0 * query_scale;
+                output_data[token * p.value_size + out1_col_offset] = red1 * query_scale;
+            }
         }
     }
 
     [[unroll]] for (uint i = 0u; i < VECS_PER_LANE; ++i)
     {
         const uint r0 = (i * LANES_PER_COLUMN + lane) << 2u;
-        recurrent_state[recurrent_base + (r0 + 0u) * value_columns + value_column] = s[i].x;
-        recurrent_state[recurrent_base + (r0 + 1u) * value_columns + value_column] = s[i].y;
-        recurrent_state[recurrent_base + (r0 + 2u) * value_columns + value_column] = s[i].z;
-        recurrent_state[recurrent_base + (r0 + 3u) * value_columns + value_column] = s[i].w;
+        recurrent_state[recurrent_base + (r0 + 0u) * value_columns + value_column0] = s0[i].x;
+        recurrent_state[recurrent_base + (r0 + 1u) * value_columns + value_column0] = s0[i].y;
+        recurrent_state[recurrent_base + (r0 + 2u) * value_columns + value_column0] = s0[i].z;
+        recurrent_state[recurrent_base + (r0 + 3u) * value_columns + value_column0] = s0[i].w;
+        recurrent_state[recurrent_base + (r0 + 0u) * value_columns + value_column1] = s1[i].x;
+        recurrent_state[recurrent_base + (r0 + 1u) * value_columns + value_column1] = s1[i].y;
+        recurrent_state[recurrent_base + (r0 + 2u) * value_columns + value_column1] = s1[i].z;
+        recurrent_state[recurrent_base + (r0 + 3u) * value_columns + value_column1] = s1[i].w;
     }
+#else
+    const uint base_value_column = (gl_WorkGroupID.x % blocks) * pass_span + col_in_wg;
+    const float beta_val = sigmoid(fused_input[beta_offset]);
+    const float decay_val = exp(-a_log * softplus(fused_input[alpha_offset] + tb));
+
+    vec4 k[VECS_PER_LANE];
+    vec4 q[VECS_PER_LANE];
+    [[unroll]] for (uint i = 0u; i < VECS_PER_LANE; ++i)
+    {
+        k[i] = conv_v4[k_head_v4 + i * LANES_PER_COLUMN];
+        q[i] = conv_v4[q_head_v4 + i * LANES_PER_COLUMN];
+    }
+
+    for (uint pass = 0u; pass < 2u; ++pass)
+    {
+        const uint value_column = base_value_column + pass * COLS_PER_WG;
+        vec4 s[VECS_PER_LANE];
+        [[unroll]] for (uint i = 0u; i < VECS_PER_LANE; ++i)
+        {
+            const uint r0 = (i * LANES_PER_COLUMN + lane) << 2u;
+            s[i] = vec4(recurrent_state[recurrent_base + (r0 + 0u) * value_columns + value_column],
+                        recurrent_state[recurrent_base + (r0 + 1u) * value_columns + value_column],
+                        recurrent_state[recurrent_base + (r0 + 2u) * value_columns + value_column],
+                        recurrent_state[recurrent_base + (r0 + 3u) * value_columns + value_column]);
+        }
+        const uint v_col_elem = (key_size_v4 << 3u) + value_head * value_columns + value_column;
+        const uint v_col_v4 = v_col_elem >> 2u;
+        const uint v_col_comp = v_col_elem & 3u;
+        const uint out_col_offset = value_head * value_columns + value_column;
+        const float val = conv_v4[v_col_v4][v_col_comp];
+
+        float mem_sum = 0.0;
+        [[unroll]] for (uint i = 0u; i < VECS_PER_LANE; ++i)
+            mem_sum += dot(s[i], k[i]);
+        const float delta = (val - reduce_col(mem_sum * decay_val)) * beta_val;
+
+        float attn = 0.0;
+        [[unroll]] for (uint i = 0u; i < VECS_PER_LANE; ++i)
+        {
+            const vec4 updated = s[i] * decay_val + k[i] * delta;
+            s[i] = updated;
+            attn += dot(updated, q[i]);
+        }
+        const float reduced = reduce_col(attn);
+        if (lane == 0u)
+            output_data[out_col_offset] = reduced * query_scale;
+
+        [[unroll]] for (uint i = 0u; i < VECS_PER_LANE; ++i)
+        {
+            const uint r0 = (i * LANES_PER_COLUMN + lane) << 2u;
+            recurrent_state[recurrent_base + (r0 + 0u) * value_columns + value_column] = s[i].x;
+            recurrent_state[recurrent_base + (r0 + 1u) * value_columns + value_column] = s[i].y;
+            recurrent_state[recurrent_base + (r0 + 2u) * value_columns + value_column] = s[i].z;
+            recurrent_state[recurrent_base + (r0 + 3u) * value_columns + value_column] = s[i].w;
+        }
+    }
+#endif
 }

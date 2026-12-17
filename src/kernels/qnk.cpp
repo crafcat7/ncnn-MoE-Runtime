@@ -91,9 +91,9 @@ static inline const uint8_t* qnk_row0(const uint8_t* raw,
 // caller's shared input or the thread-local scratch).
 struct QnkQ8Row
 {
-    const int8_t* codes = nullptr;
-    const float* scales = nullptr;
-    const int32_t* sums = nullptr;
+    const int8_t* codes;
+    const float* scales;
+    const int32_t* sums;
 };
 
 // Q8_K int8 GEMM for one native K-quant matrix. Each output row dot walks the
@@ -1416,7 +1416,7 @@ static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
         }
     }
 
-    QnkQ8Row q8;
+    QnkQ8Row q8{};
     bool q8_enabled = use_q8_activations && input.rows() == 1
                       && qnk_block_size(dtype) == 32 && q8_dtype && caps.qnk_q8_supported;
     if (q8_enabled)

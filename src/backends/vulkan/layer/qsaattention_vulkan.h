@@ -35,12 +35,10 @@ public:
     ncnn::VkMat values;
     ncnn::VkMat index_raw;
     ncnn::VkMat pooled_keys;
-    uint64_t start_position = 0;
-    uint32_t token_count = 0;
     uint32_t capacity = 0;
     uint32_t columns = 0;
-    uint32_t index_dimension = 0;
     uint32_t compression_ratio = 0;
+    uint32_t pooled_blocks = 0;
     DType dtype = DType::Float32;
 #endif
     NCNN_MOE_NODISCARD uint64_t allocated_bytes() const noexcept;
@@ -54,6 +52,8 @@ public:
     ~QsaAttentionWork_vulkan();
     // The caller must successfully wait for the recorded command first.
     NCNN_MOE_NODISCARD bool commit();
+    // Release work state and retained buffers for slot reuse.
+    void reset() noexcept;
 
 private:
     QsaAttentionWork_vulkan(const QsaAttentionWork_vulkan&);

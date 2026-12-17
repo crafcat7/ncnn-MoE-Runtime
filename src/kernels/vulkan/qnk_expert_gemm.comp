@@ -1,0 +1,349 @@
+#version 450
+
+// Grouped expert prefill GEMM for Qn_K (Q4_K/Q5_K/Q6_K/IQ4_XS) weights in
+// the resident Expert bank. Adapted from llama.cpp's ggml-vulkan subgroup
+// quant matmul (MIT License, Copyright (c) 2023-2026 The ggml authors).
+//
+// Define BN=32u and WN=16u for the small-N 64x32 tile variant.
+// PASS_MODE 0 computes gate/up + SwiGLU; PASS_MODE 1 computes down projection.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint WEIGHT_TYPE = 0u; // 0 = Q4_K, 1 = Q5_K
+layout(constant_id = 1) const uint PASS_MODE = 0u;   // 0 = gate/up, 1 = down
+
+layout(binding = 0) readonly buffer W
+{ uint weights[]; };
+layout(binding = 1) readonly buffer B
+{ vec4 data_b[]; };
+layout(binding = 2) writeonly buffer D
+{ float data_d[]; };
+layout(binding = 3) readonly buffer T
+{ uint tasks[]; };
+layout(binding = 4) readonly buffer R
+{ uint routes[]; };
+
+layout(push_constant) uniform parameter
+{
+    uint M;
+    uint K;
+    uint stride_b;
+    uint stride_d;
+    uint gate_stride;
+    uint gate_bias;
+    uint down_weights;
+    uint down_stride;
+    uint down_bias;
+    float activation_limit;
+}
+p;
+
+const uint BK = 32;
+const uint BM = 64;
+#ifndef BN
+#define BN 64u
+#endif
+const uint WM = 32;
+#ifndef WN
+#define WN 32u
+#endif
+const uint WMITER = 2;
+const uint TM = 4;
+const uint TN = 2;
+const uint WARP = 32;
+const uint SHMEM_STRIDE = 17;
+
+shared f16vec2 buf_a[BM * SHMEM_STRIDE];
+shared f16vec2 buf_b[BN * SHMEM_STRIDE];
+
+uint read_word(uint byte_offset)
+{
+    return weights[byte_offset >> 2u];
+}
+
+uint read_u16(uint byte_offset)
+{
+    const uint word = weights[byte_offset >> 2u];
+    return (byte_offset & 2u) != 0u ? (word >> 16u) : (word & 0xFFFFu);
+}
+
+uint read_byte(uint byte_offset)
+{
+    return (weights[byte_offset >> 2u] >> ((byte_offset & 3u) * 8u)) & 0xFFu;
+}
+
+float read_half(uint byte_offset)
+{
+    return unpackHalf2x16(read_u16(byte_offset)).x;
+}
+
+float signed_byte(uint byte_offset)
+{
+    const int value = int(read_byte(byte_offset));
+    return float(value >= 128 ? value - 256 : value);
+}
+
+vec2 load_q6_pair(uint block_base, uint iqs)
+{
+    const uint n = iqs >> 6u;
+    const uint b = ((iqs & 63u) >> 5u) * 4u;
+    const uint is_b = (iqs & 15u) >> 3u;
+    const uint qhshift = ((iqs & 63u) >> 4u) * 2u;
+    const uint is = 8u * n + qhshift + is_b;
+    const uint qsi = n * 32u + (iqs & 31u);
+    const uint qhi = n * 16u + (iqs & 15u);
+    const uint ql = (read_u16(block_base + 2u * qsi) >> b) & 0x0F0Fu;
+    const uint qh = (read_u16(block_base + 128u + 2u * qhi) >> qhshift) & 0x0303u;
+    const uint q6 = ql | (qh << 4u);
+    const float scale = read_half(block_base + 208u) * signed_byte(block_base + 192u + is);
+    return scale * vec2(float(q6 & 0xFFu) - 32.0, float((q6 >> 8u) & 0xFFu) - 32.0);
+}
+
+const int iq4nl_values[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
+                                     1, 13, 25, 38, 53, 69, 89, 113);
+
+void store_a(uint row, uint k_pair, f16vec2 value)
+{
+    buf_a[row * SHMEM_STRIDE + k_pair] = value;
+}
+
+void load_a_to_shmem(uint k, uint k_group, uint col, uint output_row, uint expert_base_words)
+{
+    if (output_row >= p.M)
+    {
+        store_a(col, k_group * 2u, f16vec2(0.0));
+        store_a(col, k_group * 2u + 1u, f16vec2(0.0));
+        return;
+    }
+
+    const uint local_k = k + k_group * 4u;
+    const uint block = local_k >> 8u;
+    const uint within = local_k & 255u;
+    uint block_bytes = 144u;
+    if (WEIGHT_TYPE == 1u)
+        block_bytes = 176u;
+    else if (WEIGHT_TYPE == 2u)
+        block_bytes = 210u;
+    else if (WEIGHT_TYPE == 3u)
+        block_bytes = 136u;
+    const uint row_bytes = (p.K >> 8u) * block_bytes;
+    const uint block_base = expert_base_words * 4u + output_row * row_bytes + block * block_bytes;
+
+    vec4 values;
+    if (WEIGHT_TYPE <= 1u)
+    {
+        const uint iqs = within >> 1u;
+        const uint n = iqs >> 5u;
+        const uint b = (iqs & 31u) >> 4u;
+        const uint is = 2u * n + b;
+        const uint qsi = n * 32u + (iqs & 15u) * 2u;
+        const vec2 dm = unpackHalf2x16(read_word(block_base));
+        uint scales[3];
+        scales[0] = read_word(block_base + 4u);
+        scales[1] = read_word(block_base + 8u);
+        scales[2] = read_word(block_base + 12u);
+
+        const uint scales_offset = (is & 3u) * 8u;
+        const uint scidx0 = is < 4u ? 0u : 2u;
+        const uint scidxshift0 = scales_offset;
+        const uint scidxshift1 = is < 4u ? scales_offset : scales_offset + 2u;
+        const uint mbidx0 = is < 4u ? 1u : 2u;
+        const uint mbidxshift0 = is < 4u ? scales_offset : scales_offset + 4u;
+        const uint mbidxshift1 = is < 4u ? scales_offset : scales_offset + 2u;
+
+        const uint sc = ((scales[scidx0] >> scidxshift0) & 0xFu) | ((scales[0] >> scidxshift1) & 0x30u);
+        const uint mbyte = ((scales[mbidx0] >> mbidxshift0) & 0xFu) | ((scales[1] >> mbidxshift1) & 0x30u);
+        const float d = dm.x * float(sc);
+        const float minimum = -dm.y * float(mbyte);
+
+        // Q5_K stores 32 bytes of high bits before the packed low nibbles.
+        const uint q_word = read_word(block_base + (WEIGHT_TYPE == 1u ? 48u : 16u) + qsi);
+        uint q_bits = (q_word >> (b * 4u)) & 0x0F0F0F0Fu;
+        if (WEIGHT_TYPE == 1u)
+        {
+            const uint qhi = (iqs & 15u) * 2u;
+            const uint qh_word = read_word(block_base + 16u + qhi);
+            const uint qh = ((qh_word >> (iqs >> 4u)) & 0x01010101u) << 4u;
+            q_bits |= qh;
+        }
+        values = fma(vec4(d), vec4(float(q_bits & 255u), float((q_bits >> 8u) & 255u), float((q_bits >> 16u) & 255u), float(q_bits >> 24u)),
+                     vec4(minimum));
+    }
+    else if (WEIGHT_TYPE == 2u)
+    {
+        const uint iqs = within >> 1u;
+        values = vec4(load_q6_pair(block_base, iqs), load_q6_pair(block_base, iqs + 1u));
+    }
+    else
+    {
+        const uint subblock = within >> 5u;
+        const uint sub_offset = within & 31u;
+        const uint nibble_shift = sub_offset >= 16u ? 4u : 0u;
+        const uint scale_low = (read_byte(block_base + 4u + (subblock >> 1u)) >> ((subblock & 1u) * 4u)) & 0xFu;
+        const uint scale_high = (read_u16(block_base + 2u) >> (subblock * 2u)) & 3u;
+        const uint q_word = read_word(block_base + 8u + subblock * 16u + (sub_offset & 15u));
+        const float scale = read_half(block_base) * float(int(scale_low | (scale_high << 4u)) - 32);
+        values = vec4(scale * float(iq4nl_values[(q_word >> (nibble_shift + 0u)) & 0xFu]),
+                      scale * float(iq4nl_values[(q_word >> (nibble_shift + 8u)) & 0xFu]),
+                      scale * float(iq4nl_values[(q_word >> (nibble_shift + 16u)) & 0xFu]),
+                      scale * float(iq4nl_values[(q_word >> (nibble_shift + 24u)) & 0xFu]));
+    }
+    store_a(col, k_group * 2u, f16vec2(values.x, values.y));
+    store_a(col, k_group * 2u + 1u, f16vec2(values.z, values.w));
+}
+
+void load_b_to_shmem(uint k, uint k_group, uint col, uint first_route, uint task_rows)
+{
+    if (col >= task_rows)
+    {
+        buf_b[col * SHMEM_STRIDE + k_group * 4u] = f16vec2(0.0);
+        buf_b[col * SHMEM_STRIDE + k_group * 4u + 1u] = f16vec2(0.0);
+        buf_b[col * SHMEM_STRIDE + k_group * 4u + 2u] = f16vec2(0.0);
+        buf_b[col * SHMEM_STRIDE + k_group * 4u + 3u] = f16vec2(0.0);
+        return;
+    }
+    const uint pair = 2u * (first_route + col);
+    const uint route = routes[pair];
+    const uint input_row = PASS_MODE == 0u ? routes[pair + 1u] : route;
+    const uint idx = input_row * (p.stride_b >> 3u) + (k >> 3u) + k_group;
+    const vec4 low = data_b[idx * 2u];
+    const vec4 high = data_b[idx * 2u + 1u];
+    buf_b[col * SHMEM_STRIDE + k_group * 4u] = f16vec2(low.xy);
+    buf_b[col * SHMEM_STRIDE + k_group * 4u + 1u] = f16vec2(low.zw);
+    buf_b[col * SHMEM_STRIDE + k_group * 4u + 2u] = f16vec2(high.xy);
+    buf_b[col * SHMEM_STRIDE + k_group * 4u + 3u] = f16vec2(high.zw);
+}
+
+vec2 dot_product_v2(f16vec2 a0, f16vec2 a1, f16vec2 b, vec2 acc)
+{
+    return vec2(fma(float(a0.x), float(b.x), fma(float(a0.y), float(b.y), acc.x)),
+                fma(float(a1.x), float(b.x), fma(float(a1.y), float(b.y), acc.y)));
+}
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint warp_i = tid / WARP;
+    const uint tiw = tid % WARP;
+    const uint WSUBM = WM / WMITER;
+    const uint WNITER = (WM * WN) / (WARP * TM * TN * WMITER);
+    const uint WSUBN = WN / WNITER;
+    const uint tiwr = tiw % (WSUBM / TM);
+    const uint tiwc = tiw / (WSUBM / TM);
+    const uint warp_r = warp_i % (BM / WM);
+    const uint warp_c = warp_i / (BM / WM);
+
+    const uint loadr_a = tid % (BK / 4u);
+    const uint loadc_a = tid / (BK / 4u);
+    const uint loadstride_a = 128u * 4u / BK;
+    const uint loadr_b = tid % (BK / 8u);
+    const uint loadc_b = tid / (BK / 8u);
+    const uint loadstride_b = 128u * 8u / BK;
+
+    const uint ir = gl_WorkGroupID.x;
+    const uint task = gl_WorkGroupID.y;
+    const uint expert = tasks[task * 4u];
+    const uint first_route = tasks[task * 4u + 1u];
+    const uint task_rows = tasks[task * 4u + 2u];
+    const uint expert_base_words = PASS_MODE == 0u ? expert * p.gate_stride
+                                                   : p.down_weights + expert * p.down_stride;
+    const uint bias_base_words = expert_base_words + (PASS_MODE == 0u ? p.gate_bias : p.down_bias);
+    const uint n_limit = min(task_rows, BN);
+    const bool warp_has_rows = warp_c * WN < n_limit;
+
+    vec2 sums[WMITER * TM * WNITER * TN / 2u];
+    f16vec2 cache_a[WMITER * TM];
+    [[unroll]] for (uint i = 0; i < WMITER * TM * WNITER * TN / 2u; i++)
+        sums[i] = vec2(0.0);
+
+    for (uint k = 0; k < p.K; k += BK)
+    {
+        [[unroll]] for (uint l = 0; l < BM; l += loadstride_a)
+        {
+            const uint col = loadc_a + l;
+            load_a_to_shmem(k, loadr_a, col, ir * BM + col, expert_base_words);
+        }
+        [[unroll]] for (uint l = 0; l < BN; l += loadstride_b)
+        {
+            const uint col = loadc_b + l;
+            load_b_to_shmem(k, loadr_b, col, first_route, task_rows);
+        }
+        barrier();
+
+        if (warp_has_rows)
+        {
+            [[unroll]] for (uint i = 0; i < BK / 2u; i++)
+            {
+                [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
+                {
+                    [[unroll]] for (uint j = 0; j < TM; j++)
+                        cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
+                }
+                [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
+                {
+                    [[unroll]] for (uint cc = 0; cc < TN; cc++)
+                    {
+                        const f16vec2 cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
+                        [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
+                        {
+                            [[unroll]] for (uint cr = 0; cr < TM / 2u; cr++)
+                            {
+                                const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2u)
+                                                      + wsir * (TM / 2u) + cr;
+                                sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2u * cr],
+                                                                cache_a[wsir * TM + 2u * cr + 1u],
+                                                                cache_b, sums[sums_idx]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint dr = ir * BM + warp_r * WM;
+    const uint dc = warp_c * WN;
+    [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
+    {
+        [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
+        {
+            const uint dr_warp = dr + wsir * WSUBM + tiwr * TM;
+            const uint dc_warp = dc + wsic * WSUBN + tiwc * TN;
+            [[unroll]] for (uint cc = 0; cc < TN; cc++)
+            {
+                const uint row = dc_warp + cc;
+                if (row >= task_rows)
+                    continue;
+                const uint route = routes[2u * (first_route + row)];
+                [[unroll]] for (uint cr = 0; cr < TM / 2u; cr++)
+                {
+                    const uint m = dr_warp + 2u * cr;
+                    if (m + 1u >= p.M)
+                        continue;
+                    const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2u)
+                                          + wsir * (TM / 2u) + cr;
+                    if (PASS_MODE == 0u)
+                    {
+                        float gate = sums[sums_idx].x + uintBitsToFloat(weights[bias_base_words + m]);
+                        float up = sums[sums_idx].y + uintBitsToFloat(weights[bias_base_words + m + 1u]);
+                        if (p.activation_limit > 0.0)
+                        {
+                            gate = min(gate, p.activation_limit);
+                            up = clamp(up, -p.activation_limit, p.activation_limit);
+                        }
+                        data_d[route * p.stride_d + (m >> 1u)] = (gate / (1.0 + exp(-gate))) * up;
+                    }
+                    else
+                    {
+                        data_d[route * p.stride_d + m] = sums[sums_idx].x + uintBitsToFloat(weights[bias_base_words + m]);
+                        data_d[route * p.stride_d + m + 1u] = sums[sums_idx].y + uintBitsToFloat(weights[bias_base_words + m + 1u]);
+                    }
+                }
+            }
+        }
+    }
+}
