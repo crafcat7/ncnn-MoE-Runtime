@@ -2,6 +2,7 @@
 
 #include "kernels/bfloat16.h"
 #include "kernels/mxfp4.h"
+#include "ncnn/moe/compat.h"
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/types.h"
 #include "storage/expertcache.h"
@@ -11,6 +12,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+#if !defined(_WIN32)
+#include <sys/time.h>
+#include <unistd.h>
+#endif
 
 #include <limits>
 #include <memory>
@@ -48,6 +54,48 @@ static bool write_binary_file(const std::string& path, const void* data, size_t 
     const bool ok = size == 0 || fwrite(data, 1, size, file) == size;
     fclose(file);
     return ok;
+}
+
+static int test_file_cleanup_and_timestamps()
+{
+    CacheTestDir fixture;
+    TEST_CHECK(fixture.init("ncnn_moe_files_"));
+    const FilePath root(fixture.dir);
+    const FilePath tree = root / "tree";
+    const FilePath media = root / "media";
+    const FilePath frame = media / "frame.bmp";
+    TEST_CHECK(fs_create_directory(tree) && fs_create_directory(media));
+    TEST_CHECK(write_binary_file(frame.string(), "a", 1));
+    TEST_CHECK(write_binary_file((tree / "regular").string(), "b", 1));
+    TEST_CHECK(!fs_remove_all(FilePath(frame.string() + "/")) && fs_is_regular_file(frame));
+    TEST_CHECK(!fs_remove_all(tree / ".") && fs_is_regular_file(tree / "regular"));
+#if !defined(_WIN32)
+    // All links and their targets are confined to the new test fixture.
+    TEST_CHECK(symlink("../media", (tree / "images").c_str()) == 0);
+    TEST_CHECK(symlink("../missing", (tree / "dangling").c_str()) == 0);
+    const FilePath alias = root / "alias";
+    TEST_CHECK(symlink("media", alias.c_str()) == 0);
+    TEST_CHECK(fs_remove_all(FilePath(alias.string() + "/")));
+    TEST_CHECK(!fs_exists(alias) && fs_is_regular_file(frame));
+#endif
+    TEST_CHECK(fs_remove_all(tree));
+    TEST_CHECK(!fs_exists(tree) && fs_is_regular_file(frame));
+    TEST_CHECK(fs_remove_all(tree));
+#if !defined(_WIN32)
+    // Replacing a same-size frame within one second must invalidate its cache key.
+    struct timeval times[2] = {{1700000000, 0}, {1700000000, 100000}};
+    TEST_CHECK(utimes(frame.c_str(), times) == 0);
+    uint64_t first = 0;
+    TEST_CHECK(fs_last_write_time(frame, &first));
+    TEST_CHECK(write_binary_file(frame.string(), "b", 1));
+    times[1].tv_usec = 900000;
+    TEST_CHECK(utimes(frame.c_str(), times) == 0);
+    uint64_t second = 0;
+    TEST_CHECK(fs_last_write_time(frame, &second));
+    TEST_CHECK(second > first);
+#endif
+    fixture.cleanup();
+    return 0;
 }
 
 static TensorData make_mapped_bf16_tensor(uint32_t rows, uint32_t cols, float base_value)
@@ -314,6 +362,7 @@ int main()
 {
     ncnn::moe::test_srand(7767517);
     return 0
+           || ncnn::moe::test_file_cleanup_and_timestamps()
            || ncnn::moe::test_mapped_file_range_and_share()
            || ncnn::moe::test_expert_cache_bfloat16_and_read_ahead()
            || ncnn::moe::test_expert_cache_file_backed_mxfp4_and_residency()

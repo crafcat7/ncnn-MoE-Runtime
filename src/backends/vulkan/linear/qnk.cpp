@@ -4,6 +4,7 @@
 #include "backends/vulkan/core/transfer.h"
 #include "backends/vulkan/linear/internal.h"
 #include "backends/vulkan/linear/qnk.h"
+#include "backends/vulkan/linear/qnk_layout.h"
 #include "kernels/int4.h"
 #include "kernels/mxfp4.h"
 #include "kernels/ops.h"
@@ -24,7 +25,6 @@
 #include <pipeline.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -129,41 +129,26 @@ static bool create_decode_pipeline(const std::shared_ptr<VulkanContext>& context
     return create_pipeline(context, shader, shader_size, compile_option, 0, 0, 128, destination);
 }
 
-// Shader slot for the dense weight decoder, or zero when the layout must stay on
-// the scalar projection path.
-static uint32_t matrix_decode_shader_type(DType dtype) noexcept
-{
-    switch (dtype)
-    {
-    case DType::Q4K:
-        return 2u;
-    case DType::Q5K:
-        return 3u;
-    case DType::Q6K:
-        return 4u;
-    case DType::Q8_0:
-        return 9u;
-    default:
-        return 0u;
-    }
-}
-
 static bool create_matrix_decode_pipeline(const std::shared_ptr<VulkanContext>& context,
                                           const ncnn::Option& option,
-                                          uint32_t shader_type,
+                                          uint32_t type, bool permuted,
                                           std::shared_ptr<ncnn::Pipeline>& destination)
 {
     ncnn::Option compile_option = option;
     compile_option.use_subgroup_ops = true;
-    // weight_type is a push constant, so the pipeline has no specialization.
+    // Specialize on the uploaded format before create() restores the source dtype.
+    std::vector<ncnn::vk_specialization_type> specs(2);
+    specs[0].u32 = type;
+    specs[1].u32 = permuted ? 1u : 0u;
     return create_pipeline(context,
                            qnk_matrix_decode_f16_shader,
                            static_cast<int>(sizeof(qnk_matrix_decode_f16_shader) - 1),
                            compile_option,
                            0,
-                           static_cast<uint64_t>(shader_type),
+                           type * 2u + specs[1].u32,
                            32,
-                           destination);
+                           destination,
+                           specs);
 }
 
 bool create_qnk_swiglu_pipe(const std::shared_ptr<VulkanContext>& context,
@@ -256,54 +241,6 @@ static uint64_t qnk_mxfp4_native_size(const TensorData& matrix) noexcept
         return 0;
     }
     return block_count * 17;
-}
-
-// Unpack codes once without rounding weights or retaining a second GPU copy.
-static DType qnk_projection_storage_type(DType dtype) noexcept
-{
-    return dtype == DType::Q4_0 || dtype == DType::Q5_0 || dtype == DType::IQ4NL
-               ? DType::Q8_0
-               : dtype;
-}
-
-static bool qnk_prepare_projection(const TensorData& matrix, TensorData& prepared)
-{
-    const DType dtype = qnk_projection_storage_type(matrix.dtype);
-    if (dtype == matrix.dtype || matrix.shape.size() != 2
-        || !matrix.quantization_scales.empty() || matrix.quantization_group_size != 0
-        || !matrix.quantization_zero_points.empty() || !matrix.quantization_group_indices.empty())
-    {
-        return false;
-    }
-
-    const auto raw = matrix.qnk_values();
-    const uint64_t packed_size = qnk_storage_bytes(dtype, matrix.shape[0], matrix.shape[1]);
-    if (packed_size == 0 || packed_size > static_cast<uint64_t>(std::numeric_limits<int>::max())
-        || raw.size() != qnk_storage_bytes(matrix.dtype, matrix.shape[0], matrix.shape[1]))
-    {
-        return false;
-    }
-
-    prepared.dtype = dtype;
-    prepared.shape = matrix.shape;
-    prepared.input_column_indices = matrix.input_column_indices;
-    prepared.quantized_data.resize(static_cast<size_t>(packed_size));
-
-    const size_t block_bytes = qnk_block_bytes(matrix.dtype);
-    std::array<uint8_t, 22> unit_block{};
-    std::array<float, qnk_block_elements> codes;
-    for (size_t source = 0, destination = 0; source < raw.size(); source += block_bytes, destination += 34)
-    {
-        std::copy_n(raw.data() + source, block_bytes, unit_block.data());
-        unit_block[0] = 0;
-        unit_block[1] = 0x3c; // FP16 1.0: reuse the decoder for exact integer codes.
-        qnk_dequantize_block(matrix.dtype, unit_block.data(), codes.data());
-        uint8_t* output = prepared.quantized_data.data() + destination;
-        std::copy_n(raw.data() + source, 2, output);
-        for (size_t index = 0; index < 32; ++index)
-            output[2 + index] = static_cast<uint8_t>(static_cast<int8_t>(codes[index]));
-    }
-    return true;
 }
 
 static bool valid_bias(const TensorData* bias, uint32_t expected_rows) noexcept
@@ -447,7 +384,7 @@ uint64_t QnkLinear_vulkan::storage_bytes(const TensorData& matrix, uint64_t alig
 uint64_t QnkLinear_vulkan::projection_storage_bytes(const TensorData& matrix, uint64_t alignment) noexcept
 {
     const uint64_t native = storage_bytes(matrix, alignment);
-    const DType dtype = qnk_projection_storage_type(matrix.dtype);
+    const DType dtype = qnk_storage_type(matrix.dtype);
     if (native == 0 || dtype == matrix.dtype)
         return native;
 
@@ -550,7 +487,7 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(Span<const Tens
     }
 
     TensorData combined;
-    combined.dtype = qnk_projection_storage_type(matrices.front()->dtype);
+    combined.dtype = qnk_storage_type(matrices.front()->dtype);
     combined.shape = {0, matrices.front()->shape[1]};
     combined.input_column_indices = matrices.front()->input_column_indices;
     const bool dense_bfloat16 = combined.dtype == DType::BFloat16;
@@ -575,9 +512,9 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(Span<const Tens
         {
             TensorData prepared;
             const TensorData* storage = &matrix;
-            if (qnk_projection_storage_type(matrix.dtype) != matrix.dtype)
+            if (qnk_storage_type(matrix.dtype) != matrix.dtype)
             {
-                if (!qnk_prepare_projection(matrix, prepared))
+                if (!qnk_unpack_q8(matrix, prepared))
                     return {};
                 storage = &prepared;
             }
@@ -621,10 +558,10 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create(const TensorData& mat
                                                            uint64_t optimization_flags,
                                                            uint32_t input_group_count)
 {
-    if (qnk_projection_storage_type(matrix.dtype) != matrix.dtype)
+    if (qnk_storage_type(matrix.dtype) != matrix.dtype)
     {
         TensorData prepared;
-        if (!qnk_prepare_projection(matrix, prepared))
+        if (!qnk_unpack_q8(matrix, prepared))
             return {};
         auto result = create_with_allocator(prepared,
                                             bias,
@@ -669,6 +606,9 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                                                           bool fp32_tile)
 {
     if (matrix.shape.size() != 2 || matrix.shape[0] == 0 || matrix.shape[1] == 0)
+        return {};
+
+    if (!matrix.input_column_indices.empty() && !check_input_columns(matrix))
         return {};
 
     const bool int4 = matrix.dtype == DType::Int4;
@@ -917,13 +857,8 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                               implementation.output_level, smem_tile))
         {
             pipelines_ready = true;
-            // Quantized dense weights can feed the cooperative-matrix prefill GEMM
-            // after a one-shot F16 decode when the storage layout is native block
-            // rows (optionally with a grouped input-column permutation, which the
-            // decoder applies while writing). The pipelines stay separate from
-            // cm2_ok, which advertises BF16 storage to the attention/Expert paths.
-            const uint32_t matrix_decode_type = matrix_decode_shader_type(matrix.dtype);
-            if (allow_decode_prefill && matrix_decode_type != 0u
+            const uint32_t decode_type = qnk_decode_type(matrix);
+            if (allow_decode_prefill && decode_type
                 && has_flag(implementation.optimization_flags, OptimizationVulkanDenseDecodeF16)
                 && implementation.input_group_count == 1 && implementation.groups_offset == 0
                 && implementation.input_columns % 256u == 0u
@@ -933,28 +868,19 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                         implementation.gemm_f16))
                 {
                     (void)create_matrix_decode_pipeline(implementation.vulkan_context, implementation.option,
-                                                        matrix_decode_type,
+                                                        decode_type, implementation.columns_offset != 0,
                                                         implementation.decode_matrix_f16_pipeline);
                 }
             }
-            if (matrix.dtype == DType::Q8_0 && input_group_count == 1 && input_columns % 32 == 0
+            if (matrix.dtype == DType::Q8_0 && decode_type && input_group_count == 1 && input_columns % 32 == 0
                 && matrix.quantization_scales.empty() && matrix.quantization_zero_points.empty()
                 && matrix.quantization_group_indices.empty() && !matrix.quantization_group_size)
             {
-                // The vectorized kernels gather aligned groups of eight columns.
                 const std::vector<uint32_t>& map = matrix.input_column_indices;
-                bool aligned = map.empty() || map.size() == input_columns;
-                for (size_t i = 0; aligned && i < map.size(); i += 8)
-                {
-                    const uint32_t base = map[i];
-                    aligned = base % 8 == 0 && base < input_columns;
-                    for (size_t j = 1; aligned && j < 8; ++j)
-                        aligned = map[i + j] == base + j;
-                }
 
                 const auto& ctx = implementation.vulkan_context;
                 const auto& opt = implementation.option;
-                if (aligned && input_columns % 128 == 0 && (map.empty() || !extra))
+                if (input_columns % 128 == 0 && (map.empty() || !extra))
                 {
                     const char* defines = map.empty() ? nullptr : "#define NCNN_Q8_PERMUTED\n";
                     (void)create_decode_pipeline(ctx, opt, qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1,
@@ -970,7 +896,7 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                             && extra->input_column_indices == map
                                             && extra->quantization_scales.empty() && extra->quantization_zero_points.empty()
                                             && extra->quantization_group_indices.empty() && !extra->quantization_group_size);
-                if (!bias && aligned && compatible && device->info.subgroup_size() == 32 && device->info.support_fp16_arithmetic())
+                if (!bias && compatible && device->info.subgroup_size() == 32 && device->info.support_fp16_arithmetic())
                 {
                     ncnn::Option gemm_opt = opt;
                     gemm_opt.use_subgroup_ops = false;
@@ -1185,8 +1111,7 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input,
     const bool decode_prefill_eligible = !bf16_out && rows >= 64u
                                          && implementation.decode_matrix_f16_pipeline
                                          && output.elemsize == sizeof(float) && output.elempack == 1
-                                         && implementation.output_columns <= 65535u
-                                         && implementation.input_columns % 256u == 0u;
+                                         && implementation.output_columns <= 65535u;
     if (decode_prefill_eligible)
     {
         const uint64_t scratch_words = implementation.vulkan_context->bf16_weight_scratch_capacity()
@@ -1207,14 +1132,13 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input,
                 decoded_ok = false;
                 break;
             }
-            constants.resize(7);
+            constants.resize(6);
             constants[0].u32 = implementation.input_columns;
             constants[1].u32 = implementation.output_columns;
             constants[2].u32 = implementation.block_count;
             constants[3].u32 = implementation.block_size;
-            constants[4].u32 = matrix_decode_shader_type(implementation.dtype);
-            constants[5].u32 = chunk_start;
-            constants[6].u32 = implementation.columns_offset;
+            constants[4].u32 = chunk_start;
+            constants[5].u32 = implementation.columns_offset;
             record_dispatch(command, implementation.decode_matrix_f16_pipeline,
                             {implementation.quantized, decoded}, {0, 0}, constants,
                             implementation.input_columns / 256u, chunk_rows);

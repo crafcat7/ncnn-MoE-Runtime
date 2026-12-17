@@ -6,10 +6,15 @@
 #include <limits>
 #include <string.h>
 
-#define NCNN_MOE_SAMPLER_MAX_EXP_CHUNK 16u
-
 namespace ncnn {
 namespace moe {
+
+static NCNN_MOE_FORCEINLINE bool is_finite_f32(float value)
+{
+    uint32_t bits = 0;
+    memcpy(&bits, &value, sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
 
 // Orders candidate token indices by descending finite logit, breaking ties by ID.
 struct LogitOrder
@@ -25,8 +30,8 @@ struct LogitOrder
     {
         const float lv = logits[left];
         const float rv = logits[right];
-        const bool left_finite = (lv == lv) && (lv > -std::numeric_limits<float>::infinity()) && (lv < std::numeric_limits<float>::infinity());
-        const bool right_finite = (rv == rv) && (rv > -std::numeric_limits<float>::infinity()) && (rv < std::numeric_limits<float>::infinity());
+        const bool left_finite = is_finite_f32(lv);
+        const bool right_finite = is_finite_f32(rv);
         if (left_finite != right_finite)
             return left_finite;
         if (!left_finite)
@@ -36,13 +41,6 @@ struct LogitOrder
         return lv > rv;
     }
 };
-
-static NCNN_MOE_FORCEINLINE bool is_finite_f32(float value)
-{
-    uint32_t bits = 0;
-    memcpy(&bits, &value, sizeof(bits));
-    return (bits & 0x7f800000u) != 0x7f800000u;
-}
 
 static NCNN_MOE_FORCEINLINE uint64_t rotl64(uint64_t x, int k)
 {
@@ -156,9 +154,9 @@ int Sampler::build_distribution(const float* logits,
                                 float* normalizer_out)
 {
     out_candidates.clear();
-    if (!logits || vocab_size == 0)
+    if (!logits || !vocab_size || vocab_size - 1 > INT32_MAX)
     {
-        set_error("cannot sample empty logits");
+        set_error("invalid logits or vocabulary size");
         return NCNN_MOE_ERR_INVALID_ARG;
     }
     const char* opt_error = validate_options_error(opt);
@@ -173,152 +171,102 @@ int Sampler::build_distribution(const float* logits,
         return NCNN_MOE_ERR_INVALID_ARG;
     }
 
-    const LogitOrder logit_order(logits);
-    const bool has_top_k = opt.top_k > 0 && opt.top_k < vocab_size;
-    const bool needs_order = opt.top_p < 1.0f;
-    size_t keep = vocab_size;
-    if (has_top_k)
-        keep = opt.top_k;
-    else if (needs_order)
-        keep = std::min(vocab_size, static_cast<size_t>(64));
-    const bool indexed = needs_order || keep < vocab_size;
-
-    float maximum_logit = -std::numeric_limits<float>::infinity();
-    if (!indexed)
+    const bool top_k = opt.top_k && opt.top_k < vocab_size;
+    const size_t count = top_k ? opt.top_k : vocab_size;
+    if (top_k)
     {
-        for (size_t i = 0; i < vocab_size; ++i)
+        const LogitOrder order(logits);
+        token_ids.resize(count);
+        for (size_t i = 0; i < count; ++i)
+            token_ids[i] = static_cast<int32_t>(i);
+        std::make_heap(token_ids.begin(), token_ids.end(), order);
+        for (size_t i = count; i < vocab_size; ++i)
         {
-            if (is_finite_f32(logits[i]))
-                maximum_logit = std::max(maximum_logit, logits[i]);
-        }
-    }
-
-    float normalizer = 0.0f;
-    for (;;)
-    {
-        if (indexed)
-        {
-            token_ids.resize(keep);
-            for (size_t i = 0; i < keep; ++i)
-                token_ids[i] = static_cast<int32_t>(i);
-            if (keep < vocab_size)
-            {
-                std::make_heap(token_ids.begin(), token_ids.end(), logit_order);
-                for (size_t token_id = keep; token_id < vocab_size; ++token_id)
-                {
-                    const int32_t candidate = static_cast<int32_t>(token_id);
-                    if (logit_order(candidate, token_ids.front()))
-                    {
-                        std::pop_heap(token_ids.begin(), token_ids.end(), logit_order);
-                        token_ids.back() = candidate;
-                        std::push_heap(token_ids.begin(), token_ids.end(), logit_order);
-                    }
-                }
-            }
-            if (needs_order)
-                std::sort(token_ids.begin(), token_ids.end(), logit_order);
-
-            maximum_logit = -std::numeric_limits<float>::infinity();
-            for (size_t i = 0; i < token_ids.size(); ++i)
-            {
-                const float logit = logits[token_ids[i]];
-                if (is_finite_f32(logit))
-                    maximum_logit = std::max(maximum_logit, logit);
-            }
-        }
-        if (!is_finite_f32(maximum_logit))
-        {
-            set_error("sampling requires at least one finite logit");
-            return NCNN_MOE_ERR_INVALID_ARG;
-        }
-
-        const size_t token_count = indexed ? keep : vocab_size;
-        const float maximum = maximum_logit / opt.temperature;
-        residual.resize(token_count);
-        for (size_t token_index = 0; token_index < token_count; ++token_index)
-        {
-            const int32_t token_id = indexed ? token_ids[token_index] : static_cast<int32_t>(token_index);
-            const float logit = logits[token_id];
-            residual[token_index] = is_finite_f32(logit)
-                                        ? logit / opt.temperature - maximum
-                                        : 0.0f;
-        }
-        const size_t max_exp_count = static_cast<size_t>(std::numeric_limits<uint32_t>::max() - NCNN_MOE_SAMPLER_MAX_EXP_CHUNK);
-        for (size_t offset = 0; offset < residual.size();)
-        {
-            const size_t count = std::min(residual.size() - offset, max_exp_count);
-            float_exp_inplace(&residual[offset], static_cast<uint32_t>(count));
-            offset += count;
-        }
-
-        out_candidates.reserve(token_count);
-        normalizer = 0.0f;
-        for (size_t token_index = 0; token_index < token_count; ++token_index)
-        {
-            const int32_t token_id = indexed ? token_ids[token_index] : static_cast<int32_t>(token_index);
-            if (!is_finite_f32(logits[token_id]))
+            const int32_t id = static_cast<int32_t>(i);
+            if (!order(id, token_ids.front()))
                 continue;
-            const float probability = residual[token_index];
-            out_candidates.push_back(SampledToken(token_id, probability));
-            normalizer += probability;
+            std::pop_heap(token_ids.begin(), token_ids.end(), order);
+            token_ids.back() = id;
+            std::push_heap(token_ids.begin(), token_ids.end(), order);
         }
-        if (out_candidates.empty() || !is_finite_f32(normalizer) || normalizer <= 0.0f)
-        {
-            set_error("sampling distribution is invalid");
-            return NCNN_MOE_ERR_INVALID_ARG;
-        }
-
-        if (!needs_order || has_top_k || keep >= vocab_size)
-            break;
-
-        const float tail = static_cast<float>(vocab_size - keep) * out_candidates.back().probability;
-        if (tail <= (1.0f - opt.top_p) * normalizer)
-            break;
-        keep = std::min(vocab_size, keep * 2);
     }
 
-    for (size_t i = 0; i < out_candidates.size(); ++i)
-        out_candidates[i].probability /= normalizer;
-
-    if (opt.min_p > 0.0f)
+    // Top-p needs the full mass after top-k, including the unsorted tail.
+    float maximum = -std::numeric_limits<float>::infinity();
+    residual.resize(count);
+    out_candidates.reserve(count);
+    for (size_t i = 0; i < count; ++i)
     {
-        float maximum_probability = 0.0f;
-        for (size_t i = 0; i < out_candidates.size(); ++i)
-            maximum_probability = std::max(maximum_probability, out_candidates[i].probability);
-        const float threshold = maximum_probability * opt.min_p;
-        size_t kept = 0;
-        for (size_t i = 0; i < out_candidates.size(); ++i)
-        {
-            if (out_candidates[i].probability >= threshold)
-                out_candidates[kept++] = out_candidates[i];
-        }
-        out_candidates.resize(kept);
+        const int32_t id = top_k ? token_ids[i] : static_cast<int32_t>(i);
+        if (!is_finite_f32(logits[id]))
+            continue;
+        maximum = std::max(maximum, logits[id]);
+        residual[out_candidates.size()] = logits[id];
+        out_candidates.emplace_back(id, 0.0f);
     }
-
-    if (opt.top_p < 1.0f)
+    if (out_candidates.empty())
     {
-        float cumulative_probability = 0.0f;
-        size_t top_p_count = 0;
-        for (size_t i = 0; i < out_candidates.size(); ++i)
-        {
-            cumulative_probability += out_candidates[i].probability;
-            ++top_p_count;
-            if (cumulative_probability >= opt.top_p)
-                break;
-        }
-        out_candidates.resize(top_p_count);
+        set_error("sampling requires at least one finite logit");
+        return NCNN_MOE_ERR_INVALID_ARG;
     }
 
-    normalizer = 0.0f;
-    for (size_t i = 0; i < out_candidates.size(); ++i)
-        normalizer += out_candidates[i].probability;
-    if (!is_finite_f32(normalizer) || normalizer <= 0.0f)
+    residual.resize(out_candidates.size());
+    for (float& value : residual)
+        value = (value - maximum) / opt.temperature;
+    float_exp_inplace(residual.data(), static_cast<uint32_t>(residual.size()));
+
+    double sum = 0.0;
+    for (float weight : residual)
+        sum += weight;
+    if (!(sum > 0.0) || !is_finite_f32(static_cast<float>(sum)))
     {
         set_error("sampling distribution is invalid");
         return NCNN_MOE_ERR_INVALID_ARG;
     }
 
-    *normalizer_out = normalizer;
+    const double scale = 1.0 / sum;
+    if (opt.top_p == 1.0f && opt.min_p == 0.0f)
+    {
+        for (size_t i = 0; i < residual.size(); ++i)
+            out_candidates[i].probability = static_cast<float>(residual[i] * scale);
+        *normalizer_out = 1.0f;
+        error_message[0] = '\0';
+        return NCNN_MOE_OK;
+    }
+
+    // Weights below this bound together carry less than 1 - top_p of the mass.
+    // The largest unnormalized weight is exp(0) = 1.
+    const double cutoff = std::max<double>(opt.min_p, (1.0 - opt.top_p) * sum / residual.size());
+    size_t kept = 0;
+    for (size_t i = 0; i < residual.size(); ++i)
+    {
+        if (residual[i] >= cutoff)
+            out_candidates[kept++] = SampledToken(out_candidates[i].token_id, residual[i]);
+    }
+    if (!kept)
+    {
+        set_error("sampling distribution is empty");
+        return NCNN_MOE_ERR_INVALID_ARG;
+    }
+    out_candidates.resize(kept);
+    if (opt.top_p < 1.0f)
+    {
+        std::sort(out_candidates.begin(), out_candidates.end(), [logits](const SampledToken& a, const SampledToken& b) {
+            return logits[a.token_id] == logits[b.token_id] ? a.token_id < b.token_id : logits[a.token_id] > logits[b.token_id];
+        });
+    }
+
+    const double target = opt.top_p < 1.0f ? opt.top_p * sum : std::numeric_limits<double>::infinity();
+    double mass = 0.0;
+    size_t n = 0;
+    while (n < kept && mass < target)
+    {
+        SampledToken& token = out_candidates[n++];
+        mass += token.probability;
+        token.probability = static_cast<float>(token.probability * scale);
+    }
+    out_candidates.resize(n);
+    *normalizer_out = static_cast<float>(mass * scale);
     error_message[0] = '\0';
     return NCNN_MOE_OK;
 }
@@ -342,37 +290,50 @@ int Sampler::sample_residual(const SampledToken* target,
                              size_t vocab_size,
                              SampledToken* out)
 {
-    if (!out || vocab_size == 0)
+    if (!out || !vocab_size || vocab_size - 1 > INT32_MAX || (target_count && !target) || (draft_count && !draft))
     {
         set_error("invalid residual sampling arguments");
         return NCNN_MOE_ERR_INVALID_ARG;
     }
     residual.assign(vocab_size, 0.0f);
     for (size_t i = 0; i < target_count; ++i)
-        residual[target[i].token_id] = target[i].probability;
+    {
+        const int32_t id = target[i].token_id;
+        if (id < 0 || static_cast<size_t>(id) >= vocab_size)
+        {
+            set_error("target token id is outside the vocabulary");
+            return NCNN_MOE_ERR_INVALID_ARG;
+        }
+        residual[id] = target[i].probability;
+    }
     for (size_t i = 0; i < draft_count; ++i)
     {
         const int32_t id = draft[i].token_id;
+        if (id < 0 || static_cast<size_t>(id) >= vocab_size)
+        {
+            set_error("draft token id is outside the vocabulary");
+            return NCNN_MOE_ERR_INVALID_ARG;
+        }
         residual[id] = std::max(0.0f, residual[id] - draft[i].probability);
     }
-    float normalizer = 0.0f;
-    for (size_t i = 0; i < residual.size(); ++i)
-        normalizer += residual[i];
-    if (!is_finite_f32(normalizer) || normalizer <= 0.0f)
+    double normalizer = 0.0;
+    for (float weight : residual)
+        normalizer += weight;
+    if (!is_finite_f32(static_cast<float>(normalizer)) || normalizer <= 0.0)
     {
         set_error("speculative residual distribution is empty");
         return NCNN_MOE_ERR_INTERNAL;
     }
 
-    const float sample_value = next_unit_float() * normalizer;
-    float cumulative = 0.0f;
+    const double sample_value = next_unit_float() * normalizer;
+    double cumulative = 0.0;
     for (size_t token_id = 0; token_id < residual.size(); ++token_id)
     {
         cumulative += residual[token_id];
         if (sample_value < cumulative)
         {
             out->token_id = static_cast<int32_t>(token_id);
-            out->probability = residual[token_id] / normalizer;
+            out->probability = static_cast<float>(residual[token_id] / normalizer);
             error_message[0] = '\0';
             return NCNN_MOE_OK;
         }
@@ -382,7 +343,7 @@ int Sampler::sample_residual(const SampledToken* target,
         if (residual[token_id - 1] > 0.0f)
         {
             out->token_id = static_cast<int32_t>(token_id - 1);
-            out->probability = residual[token_id - 1] / normalizer;
+            out->probability = static_cast<float>(residual[token_id - 1] / normalizer);
             error_message[0] = '\0';
             return NCNN_MOE_OK;
         }
@@ -398,21 +359,21 @@ int Sampler::sample(const float* logits, size_t vocab_size, const SamplingOption
         set_error("output token pointer cannot be null");
         return NCNN_MOE_ERR_INVALID_ARG;
     }
-    if (!logits || vocab_size == 0)
-    {
-        set_error("cannot sample empty logits");
-        return NCNN_MOE_ERR_INVALID_ARG;
-    }
-    const char* opt_error = validate_options_error(opt);
-    if (opt_error != 0)
-    {
-        set_error(opt_error);
-        return NCNN_MOE_ERR_INVALID_ARG;
-    }
     if (opt.temperature == 0.0f)
     {
+        if (!logits || !vocab_size || vocab_size - 1 > INT32_MAX)
+        {
+            set_error("invalid logits or vocabulary size");
+            return NCNN_MOE_ERR_INVALID_ARG;
+        }
+        const char* opt_error = validate_options_error(opt);
+        if (opt_error)
+        {
+            set_error(opt_error);
+            return NCNN_MOE_ERR_INVALID_ARG;
+        }
         const size_t selected_token = float_argmax(logits, vocab_size);
-        if (selected_token == vocab_size || selected_token > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+        if (selected_token == vocab_size)
         {
             set_error("sampling requires at least one finite logit");
             return NCNN_MOE_ERR_INVALID_ARG;
@@ -436,16 +397,15 @@ int Sampler::sample(const float* logits, size_t vocab_size, const SamplingOption
         return NCNN_MOE_OK;
     }
 
-    const float sample_value = next_unit_float();
-    float cumulative_probability = 0.0f;
+    const double sample_value = static_cast<double>(next_unit_float()) * normalizer;
+    double cumulative_probability = 0.0;
     for (size_t i = 0; i < candidates.size(); ++i)
     {
-        const float probability = candidates[i].probability / normalizer;
-        cumulative_probability += probability;
+        cumulative_probability += candidates[i].probability;
         if (sample_value < cumulative_probability)
         {
             out->token_id = candidates[i].token_id;
-            out->probability = probability;
+            out->probability = candidates[i].probability / normalizer;
             error_message[0] = '\0';
             return NCNN_MOE_OK;
         }

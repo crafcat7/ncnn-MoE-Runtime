@@ -2,6 +2,7 @@
 
 #include "backends/vulkan/net/residual_layer.h"
 #include "engine/executor.h"
+#include "engine/session_private.h"
 #include "engine/sessionstate.h"
 #include "graph/compiledmodel.h"
 #include "graph/compiler.h"
@@ -31,6 +32,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ncnn {
@@ -434,6 +436,85 @@ static int test_deepseek_router_and_descriptors()
     return 0;
 }
 
+static int test_speculative_stats(MoeModelDescriptor descriptor, const WeightMapping& target)
+{
+    // Reuse the tiny model's full-attention layer as a two-token MTP draft.
+    descriptor.speculative_kind = SpeculativeModelKind::Mtp;
+    descriptor.speculative_layer_count = 1;
+    descriptor.speculative_block_size = 2;
+    WeightMapping weights = target;
+    const std::string layer = "layers." + std::to_string(descriptor.layers.size() - 1) + ".";
+    for (const auto& entry : target)
+    {
+        if (str_starts_with(entry.first, layer))
+            weights.emplace("speculative.layers.0." + entry.first.substr(layer.size()), entry.second);
+        if (str_starts_with(entry.first, "gated_residual.head."))
+            weights.emplace("speculative." + entry.first, entry.second);
+    }
+    const uint32_t hidden = descriptor.hidden_size;
+    add_bf16_weight(weights, "speculative.mtp.embedding_norm.weight", {hidden});
+    add_bf16_weight(weights, "speculative.mtp.hidden_norm.weight", {hidden * descriptor.hyper_connection_multiplier});
+    add_bf16_weight(weights, "speculative.mtp.fused_input_projection.weight", {hidden, 2 * hidden});
+
+    std::shared_ptr<CompiledModel> model = std::make_shared<CompiledModel>();
+    const auto compiled = compile_model(descriptor, std::move(weights), *model, HybridMode::CpuOnly);
+    if (!compiled)
+        fprintf(stderr, "MTP compile failed: %s\n", compiled.error().message.c_str());
+    TEST_CHECK(compiled && model->speculative.enabled());
+    SessionPrivate session;
+    session.init(model, SessionOptions());
+    GenerationOptions opt;
+    opt.max_new_tokens = 16;
+    opt.sampling.temperature = 0.0f;
+    GenerationResult output;
+    const int32_t prompt[] = {1, 2};
+    AtomicInt32 reading;
+    reading.init(0);
+    bool consistent = true;
+    std::thread reader([&]() {
+        reading.store(1);
+        while (reading.load())
+        {
+            const SessionStatistics stats = session.snapshot_stats();
+            if (stats.speculative_draft_tokens != descriptor.speculative_block_size * stats.speculative_proposals)
+                consistent = false;
+            std::this_thread::yield();
+        }
+    });
+    while (!reading.load())
+        std::this_thread::yield();
+    const auto generated = session.generate_unlocked(prompt, 2, opt, &output, 0, 0, 0, 0);
+    reading.store(0);
+    reader.join();
+    if (!generated)
+        fprintf(stderr, "MTP generation failed: %s\n", generated.error().message.c_str());
+    TEST_CHECK(generated && output.tokens.size() == opt.max_new_tokens && consistent);
+    const SessionStatistics stats = session.snapshot_stats();
+    TEST_CHECK(stats.speculative_proposals > 0);
+    TEST_CHECK(stats.speculative_draft_tokens == descriptor.speculative_block_size * stats.speculative_proposals);
+
+    GenerationOptions greedy = opt;
+    greedy.use_speculative = false;
+    GenerationResult expected;
+    TEST_CHECK(session.reset_unlocked() == NCNN_MOE_OK);
+    TEST_CHECK(session.generate_unlocked(prompt, 2, greedy, &expected, 0, 0, 0, 0));
+    TEST_CHECK(expected.tokens.size() == output.tokens.size());
+    for (size_t i = 0; i < expected.tokens.size(); ++i)
+        TEST_CHECK(expected.tokens[i].token_id == output.tokens[i].token_id);
+
+    // Reject the first token after the anchor. A later decode must not publish the draft.
+    TEST_CHECK(session.reset_unlocked() == NCNN_MOE_OK);
+    int calls = 0;
+    const auto reject = [](int32_t, std::string*, void* data) -> int {
+        return ++*static_cast<int*>(data) == 2 ? NCNN_MOE_ERR_INVALID_ARG : NCNN_MOE_OK;
+    };
+    opt.speculative_confidence_threshold = 0.0f;
+    TEST_CHECK(!session.generate_unlocked(prompt, 2, opt, &output, 0, 0, reject, &calls));
+    TEST_CHECK(calls == 2 && session.decode_unlocked(1, 1));
+    TEST_CHECK(session.snapshot_stats().speculative_proposals == 0);
+    return 0;
+}
+
 static int test_qwen_descriptors_and_compile()
 {
     // 1. Qwen3.5-MoE descriptor + memory plan.
@@ -624,6 +705,8 @@ static int test_qwen_descriptors_and_compile()
                 add_bf16_weight(mapping, layer + "ple.embedding_shard." + std::to_string(shard), {4, h_dim});
         }
     }
+
+    TEST_CHECK(test_speculative_stats(q4, mapping) == 0);
 
     // Back routed experts via mapped memory to exercise ExpertCache paging during Qwen4 prefill/decode.
     for (WeightMapping::iterator it = mapping.begin(); it != mapping.end(); ++it)

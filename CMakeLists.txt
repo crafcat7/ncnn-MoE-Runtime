@@ -769,15 +769,23 @@ if(NCNN_MOE_WITH_VULKAN)
         endif()
         set(NCNN_MOE_SHADER_HEADER
             "${CMAKE_CURRENT_BINARY_DIR}/kernels/vulkan/${NCNN_MOE_SHADER_NAME}.comp.hex.h")
+        # Inline local GLSL helpers so the runtime compiler needs no source files.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NCNN_MOE_SHADER_PATH}")
+        get_filename_component(NCNN_MOE_SHADER_DIR "${NCNN_MOE_SHADER_PATH}" DIRECTORY)
+        file(STRINGS "${NCNN_MOE_SHADER_PATH}" NCNN_MOE_SHADER_INCLUDES
+            REGEX "^#include \"[a-zA-Z0-9_]+[.]glsl\"$")
+        list(TRANSFORM NCNN_MOE_SHADER_INCLUDES REPLACE "^#include \"(.*)\"$" "${NCNN_MOE_SHADER_DIR}/\\1")
         add_custom_command(
             OUTPUT "${NCNN_MOE_SHADER_HEADER}"
             COMMAND ${CMAKE_COMMAND}
                 -DSHADER_SRC=${NCNN_MOE_SHADER_PATH}
+                "-DSHADER_INCLUDES=${NCNN_MOE_SHADER_INCLUDES}"
                 -DSHADER_COMP_HEADER=${NCNN_MOE_SHADER_HEADER}
                 -DSHADER_VARIABLE=${NCNN_MOE_SHADER_NAME}_shader
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ncnn_moe_generate_shader_comp_header.cmake"
             DEPENDS
                 "${NCNN_MOE_SHADER_PATH}"
+                ${NCNN_MOE_SHADER_INCLUDES}
                 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ncnn_moe_generate_shader_comp_header.cmake"
             COMMENT "Preprocessing MoE Vulkan shader ${NCNN_MOE_SHADER_NAME}.comp"
             VERBATIM
@@ -832,8 +840,13 @@ if(NCNN_MOE_BUILD_TESTS)
     ncnn_moe_add_test(linear)
     ncnn_moe_add_test(attention)
     ncnn_moe_add_test(format_quant)
+    # CPU reference checks for shader math and weight layouts, also on CPU-only builds.
+    ncnn_moe_add_test(vulkan_numerics)
     ncnn_moe_add_test(storage_cache)
     ncnn_moe_add_test(session)
+    # Keep the allocation failure simulation in its own executable.
+    ncnn_moe_add_test(session_alloc)
+    set_tests_properties(ncnn_moe_session_alloc PROPERTIES TIMEOUT 60)
     ncnn_moe_add_test(models)
     ncnn_moe_add_test(multimodal)
 

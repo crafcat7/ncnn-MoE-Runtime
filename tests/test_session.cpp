@@ -16,115 +16,11 @@
 
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
-
-struct SessionTestPackage
-{
-    std::string dir;
-
-    bool init(const char* prefix, bool truncated_weights = false)
-    {
-        dir = test_make_temp_dir(prefix);
-        if (dir.empty())
-            return false;
-
-        const std::string manifest_path = dir + "/config.json";
-        FILE* manifest = fopen(manifest_path.c_str(), "wb");
-        if (!manifest)
-            return false;
-        const char* json = "{\n"
-                           "  \"model_type\": \"test_moe\",\n"
-                           "  \"vocabulary_size\": 4,\n"
-                           "  \"hidden_size\": 2,\n"
-                           "  \"intermediate_size\": 2,\n"
-                           "  \"layer_count\": 1,\n"
-                           "  \"expert_count\": 2,\n"
-                           "  \"experts_per_token\": 1,\n"
-                           "  \"expert_activation\": \"relu\",\n"
-                           "  \"expert_layout\": \"up_down\",\n"
-                           "  \"normalize_topk_weights\": true,\n"
-                           "  \"use_expert_bias\": false,\n"
-                           "  \"norm_epsilon\": 0.00001,\n"
-                           "  \"weights_file\": \"model.test.bin\"\n"
-                           "}\n";
-        const size_t json_len = strlen(json);
-        const bool manifest_ok = fwrite(json, 1, json_len, manifest) == json_len;
-        fclose(manifest);
-        if (!manifest_ok)
-            return false;
-
-        const std::string weights_path = dir + "/model.test.bin";
-        FILE* weights = fopen(weights_path.c_str(), "wb");
-        if (!weights)
-            return false;
-
-        if (truncated_weights)
-        {
-            const float one = 1.0f;
-            const bool ok = fwrite(&one, sizeof(float), 1, weights) == 1;
-            fclose(weights);
-            return ok;
-        }
-
-        static const float values[40] = {
-            1.0f,
-            0.0f,
-            0.0f,
-            1.0f,
-            1.0f,
-            1.0f,
-            -1.0f,
-            0.0f,
-            1.0f,
-            1.0f,
-            1.0f,
-            -1.0f,
-            -1.0f,
-            1.0f,
-            1.0f,
-            0.0f,
-            0.0f,
-            1.0f,
-            1.0f,
-            0.0f,
-            0.0f,
-            1.0f,
-            1.0f,
-            0.0f,
-            0.0f,
-            1.0f,
-            2.0f,
-            0.0f,
-            0.0f,
-            2.0f,
-            1.0f,
-            1.0f,
-            1.0f,
-            0.0f,
-            0.0f,
-            1.0f,
-            1.0f,
-            1.0f,
-            -1.0f,
-            0.0f,
-        };
-        const bool weights_ok = fwrite(values, sizeof(float), 40, weights) == 40;
-        fclose(weights);
-        return weights_ok;
-    }
-
-    void cleanup()
-    {
-        if (!dir.empty())
-        {
-            test_remove_temp_dir(dir);
-            dir.clear();
-        }
-    }
-};
 
 struct StreamCapture
 {
@@ -338,6 +234,15 @@ static int test_layered_roles_and_non_raii_session_flow()
     TEST_CHECK(session.sequence_length() == 0);
     TEST_CHECK(runtime.synchronize_model_caches(&model) == NCNN_MOE_OK);
 
+    // The bound role may finish before clear, observe a busy owner or find an empty session.
+    std::thread closer([&]() { session.clear(); });
+    const int status = decode.step(0, 1);
+    closer.join();
+    TEST_CHECK(status == NCNN_MOE_OK || status == NCNN_MOE_ERR_BUSY || status == NCNN_MOE_ERR_INVALID_ARG);
+    TEST_CHECK(session.empty() && session.reset() == NCNN_MOE_ERR_INVALID_ARG);
+    TEST_CHECK(!decode.logits() && decode.logits_size() == 0);
+    TEST_CHECK(prefill.run(prefix, 2, 1) == NCNN_MOE_ERR_INVALID_ARG);
+
     decode.clear();
     prefill.clear();
     TEST_CHECK(decode.step(0, 1) != NCNN_MOE_OK);
@@ -345,12 +250,67 @@ static int test_layered_roles_and_non_raii_session_flow()
     TEST_CHECK(prefill.run(prefix, 2, 1) != NCNN_MOE_OK);
     TEST_CHECK(prefill.last_error()[0] != '\0');
 
-    session.clear();
     model.clear();
-    TEST_CHECK(session.empty());
     TEST_CHECK(model.empty());
 
     package.cleanup();
+    return 0;
+}
+
+static int test_sampler_boundaries()
+{
+    Sampler sampler;
+    SamplingOptions options;
+    options.top_p = 0.75f;
+    std::vector<float> logits(256, 0.0f);
+    std::vector<SampledToken> candidates;
+    float normalizer = 0.0f;
+    // An equal tail still contributes to the denominator beyond the first 64 IDs.
+    const size_t sizes[] = {256, 65};
+    for (size_t vocab_size : sizes)
+    {
+        TEST_CHECK(sampler.build_distribution(logits.data(), vocab_size, options, candidates, &normalizer) == NCNN_MOE_OK);
+        TEST_CHECK(candidates.size() == (vocab_size * 3 + 3) / 4);
+        TEST_CHECK_NEAR(normalizer, static_cast<float>(candidates.size()) / vocab_size, 1e-6f);
+        for (size_t i = 0; i < candidates.size(); ++i)
+        {
+            TEST_CHECK(candidates[i].token_id == static_cast<int32_t>(i));
+            TEST_CHECK_NEAR(candidates[i].probability, 1.0f / vocab_size, 1e-6f);
+        }
+    }
+
+    // Top-p uses only the finite logits retained by top-k.
+    const float mixed[] = {0.0f, 1.0f, 1.0f, 1.0f, std::numeric_limits<float>::quiet_NaN()};
+    options.top_k = 3;
+    options.top_p = 0.65f;
+    TEST_CHECK(sampler.build_distribution(mixed, 5, options, candidates, &normalizer) == NCNN_MOE_OK);
+    TEST_CHECK(candidates.size() == 2 && candidates[0].token_id == 1 && candidates[1].token_id == 2);
+    TEST_CHECK_NEAR(normalizer, 2.0f / 3.0f, 1e-6f);
+
+    const SampledToken target[] = {SampledToken(0, 0.5f), SampledToken(3, 0.5f)};
+    const SampledToken draft(0, 1.0f);
+    SampledToken out;
+    TEST_CHECK(sampler.sample_residual(0, 1, &draft, 1, 4, &out) == NCNN_MOE_ERR_INVALID_ARG);
+    TEST_CHECK(sampler.sample_residual(target, 2, 0, 1, 4, &out) == NCNN_MOE_ERR_INVALID_ARG);
+    const SampledToken invalid[] = {SampledToken(), SampledToken(4, 1.0f)};
+    for (size_t i = 0; i < 2; ++i)
+    {
+        TEST_CHECK(sampler.sample_residual(&invalid[i], 1, 0, 0, 4, &out) == NCNN_MOE_ERR_INVALID_ARG);
+        TEST_CHECK(sampler.sample_residual(target, 2, &invalid[i], 1, 4, &out) == NCNN_MOE_ERR_INVALID_ARG);
+    }
+    TEST_CHECK(sampler.sample_residual(target, 2, &draft, 1, 4, &out) == NCNN_MOE_OK);
+    TEST_CHECK(out.token_id == 3 && out.probability == 1.0f);
+    TEST_CHECK(sampler.sample_residual(target, 1, 0, 0, 4, &out) == NCNN_MOE_OK);
+    TEST_CHECK(out.token_id == 0 && out.probability == 1.0f);
+
+    // A uniform residual must stay normalized across a large vocabulary.
+    const int32_t vocab_size = 100000;
+    candidates.clear();
+    candidates.reserve(vocab_size);
+    for (int32_t i = 0; i < vocab_size; ++i)
+        candidates.emplace_back(i, 1.0f / vocab_size);
+    TEST_CHECK(sampler.sample_residual(candidates.data(), vocab_size, 0, 0, vocab_size, &out) == NCNN_MOE_OK);
+    TEST_CHECK_NEAR(out.probability * vocab_size, 1.0f, 1e-6f);
     return 0;
 }
 
@@ -455,7 +415,7 @@ static int test_batch_scheduler_and_memory_planner()
     prefill_reqs[0].input_count = 2;
     prefill_reqs[1].session = &s2;
     prefill_reqs[1].input_ids = p2;
-    prefill_reqs[1].input_count = 2;
+    prefill_reqs[1].input_count = 1;
 
     std::vector<PrefillBatchOutput> sched_prefill;
     TEST_CHECK(scheduler.run_prefill(prefill_reqs.data(), prefill_reqs.size(), &sched_prefill) == NCNN_MOE_OK);
@@ -463,7 +423,7 @@ static int test_batch_scheduler_and_memory_planner()
     Prefill ref1_pre = ref1.create_prefill();
     Prefill ref2_pre = ref2.create_prefill();
     TEST_CHECK(ref1_pre.run(p1, 2, 1) == NCNN_MOE_OK);
-    TEST_CHECK(ref2_pre.run(p2, 2, 1) == NCNN_MOE_OK);
+    TEST_CHECK(ref2_pre.run(p2, 1, 1) == NCNN_MOE_OK);
     std::vector<float> exp_p1;
     std::vector<float> exp_p2;
     TEST_CHECK(extract_prefill_logits(ref1_pre, &exp_p1) == NCNN_MOE_OK);
@@ -498,8 +458,56 @@ static int test_batch_scheduler_and_memory_planner()
     TEST_CHECK(compare_vectors(sched_decode[1].logits, exp_d2, 1e-5f, "sched_decode_1") == 0);
 
     const SchedulerStatistics stats = scheduler.statistics();
-    TEST_CHECK(stats.prefill_batches == 1);
-    TEST_CHECK(stats.decode_batches == 1);
+    TEST_CHECK(stats.prefill_batches == 1 && stats.staged_prefill_batches == 1);
+    TEST_CHECK(stats.decode_batches == 1 && stats.staged_decode_batches == 1);
+
+    // Duplicate sessions must release the first reservation and clear reused outputs.
+    decode_reqs[1].session = &s1;
+    TEST_CHECK(scheduler.run_decode(decode_reqs.data(), 2, &sched_decode) == NCNN_MOE_ERR_INVALID_ARG);
+    TEST_CHECK(sched_decode[0].logits.empty() && sched_decode[1].logits.empty());
+    decode_reqs[1].session = &s2;
+
+    // Reuse the same caller stack for short batches while another thread reads metrics.
+    sched_opt.use_staged_decode = false;
+    TEST_CHECK(scheduler.init(sched_opt) == NCNN_MOE_OK);
+    int batch_status = NCNN_MOE_OK;
+    AtomicInt32 ready;
+    ready.init(0);
+    std::thread caller([&]() {
+        ready.store(1);
+        for (size_t i = 0; i < 64 && batch_status == NCNN_MOE_OK; ++i)
+        {
+            const size_t count = 1 + i % 2;
+            batch_status = scheduler.run_decode(decode_reqs.data(), count, &sched_decode);
+        }
+    });
+    DecodeBatchRequest other;
+    other.session = &ref1;
+    other.input_id = 1;
+    std::vector<DecodeBatchOutput> outputs;
+    while (!ready.load())
+        std::this_thread::yield();
+    uint64_t previous = 1;
+    bool valid = true;
+    for (size_t i = 0; i < 32; ++i)
+    {
+        const int status = scheduler.run_decode(&other, 1, &outputs);
+        const uint64_t current = s1.metrics().cumulative.decode_tokens;
+        valid = valid && status == NCNN_MOE_OK && current >= previous;
+        previous = current;
+    }
+    caller.join();
+    TEST_CHECK(batch_status == NCNN_MOE_OK && valid);
+    TEST_CHECK(s1.statistics().decode_tokens == 65 && s2.statistics().decode_tokens == 33);
+    TEST_CHECK(ref1.statistics().decode_tokens == 33 && scheduler.statistics().decode_batches == 96);
+
+    // A worker that returns immediately on an invalid token must still release its session.
+    const uint64_t length = s1.sequence_length();
+    decode_reqs[0].input_id = -1;
+    TEST_CHECK(scheduler.run_decode(decode_reqs.data(), 1, &sched_decode) == NCNN_MOE_ERR_INVALID_ARG);
+    TEST_CHECK(s1.sequence_length() == length);
+    TEST_CHECK(scheduler.run_prefill(prefill_reqs.data(), 1, &sched_prefill) == NCNN_MOE_OK);
+    TEST_CHECK(s1.sequence_length() == length + 2);
 
     // Invalid memory mode and truncated weight files must be rejected cleanly with Error.
     LoadOption bad_mem_opt;
@@ -527,6 +535,7 @@ int main()
     return 0
            || ncnn::moe::test_session_prefill_decode_and_transactional_errors()
            || ncnn::moe::test_layered_roles_and_non_raii_session_flow()
+           || ncnn::moe::test_sampler_boundaries()
            || ncnn::moe::test_sampling_and_streaming_generation()
            || ncnn::moe::test_batch_scheduler_and_memory_planner();
 }

@@ -36,40 +36,6 @@ struct SpeculativeDraftSamplerContext
 static const char* const token_id_error_message = "token id is outside the model vocabulary";
 static const char* const execution_failure_error_message = "session is unavailable after an execution failure; reset is required";
 
-static void copy_session_error(char* dst, size_t capacity, const char* src)
-{
-    if (!dst || capacity == 0)
-        return;
-    if (!src)
-    {
-        dst[0] = '\0';
-        return;
-    }
-    size_t len = std::strlen(src);
-    if (len >= capacity)
-        len = capacity - 1;
-    std::memcpy(dst, src, len);
-    dst[len] = '\0';
-}
-
-static int error_to_status_code(ErrorCode code)
-{
-    switch (code)
-    {
-    case ErrorCode::InvalidArgument:
-        return NCNN_MOE_ERR_INVALID_ARG;
-    case ErrorCode::IoError:
-        return NCNN_MOE_ERR_IO;
-    case ErrorCode::InvalidModel:
-        return NCNN_MOE_ERR_INVALID_MODEL;
-    case ErrorCode::UnsupportedModel:
-        return NCNN_MOE_ERR_UNSUPPORTED;
-    case ErrorCode::InternalError:
-    default:
-        return NCNN_MOE_ERR_INTERNAL;
-    }
-}
-
 static ErrorCode status_code_to_error_code(int status)
 {
     switch (status)
@@ -235,116 +201,100 @@ static Result<int32_t> sample_speculative_draft_token(const float* logits, size_
     return sampled.value().token_id;
 }
 
-static Result<void> forward_speculative_verify(const CompiledModel& compiled,
-                                               SessionState& state,
-                                               SessionStatistics& stats_scratch,
-                                               uint64_t token_count,
-                                               const std::vector<int32_t>& verify_input_ids,
-                                               size_t draft_count,
-                                               bool use_mtp,
-                                               bool window_verify,
-                                               uint32_t mtp_hidden_columns,
-                                               std::vector<ActivationBuffer>& sequential_logits)
+static Result<void> verify_draft(SessionPrivate& session,
+                                 const std::vector<int32_t>& ids,
+                                 bool window_verify,
+                                 uint32_t hidden_size,
+                                 std::vector<ActivationBuffer>& rows)
 {
+    const CompiledModel& compiled = *session.compiled;
+    SessionState& state = *session.state;
+    const bool use_mtp = compiled.speculative.kind == SpeculativeModelKind::Mtp;
     if (use_mtp && !window_verify)
     {
-        if (sequential_logits.size() < draft_count)
-            sequential_logits.resize(draft_count);
-        ActivationBuffer hidden(verify_input_ids.size(), mtp_hidden_columns);
-        for (size_t index = 0; index < verify_input_ids.size(); ++index)
+        // Forward keeps the final logits in state. Save only the draft rows.
+        rows.resize(ids.size() - 1);
+        ActivationBuffer& hidden = state.mtp_aligned_hidden;
+        hidden.reset(ids.size(), hidden_size, false);
+        for (size_t index = 0; index < ids.size(); ++index)
         {
-            const Span<const int32_t> input(&verify_input_ids[index], 1);
+            const Span<const int32_t> input(&ids[index], 1);
             Result<void> executed = forward_model(compiled,
                                                   input,
-                                                  stats_scratch,
+                                                  session.stats,
                                                   state,
-                                                  token_count + index,
+                                                  session.token_count + index,
                                                   LogitsOutput::All);
             if (!executed)
                 return executed.error();
             if (state.logits.rows() != 1
                 || state.logits.columns() != compiled.descriptor.vocabulary_size
                 || state.speculative_main_hidden.rows() != 1
-                || state.speculative_main_hidden.columns() != mtp_hidden_columns)
+                || state.speculative_main_hidden.columns() != hidden_size)
             {
                 return Error{ErrorCode::InternalError, "sequential MTP verification produced invalid rows"};
             }
-            std::copy_n(state.speculative_main_hidden.row(0), mtp_hidden_columns, hidden.row(index));
-            if (index < draft_count)
-                sequential_logits[index].swap(state.logits);
+            std::copy_n(state.speculative_main_hidden.row(0), hidden_size, hidden.row(index));
+            if (index < rows.size())
+                rows[index].swap(state.logits);
         }
-        state.speculative_main_hidden = std::move(hidden);
-        state.speculative_main_hidden_position = token_count;
+        state.speculative_main_hidden.swap(hidden);
+        state.speculative_main_hidden_position = session.token_count;
         return Result<void>();
     }
 
     Result<void> executed = forward_model(compiled,
-                                          verify_input_ids,
-                                          stats_scratch,
+                                          ids,
+                                          session.stats,
                                           state,
-                                          token_count,
+                                          session.token_count,
                                           LogitsOutput::All);
     if (!executed)
         return executed.error();
-    if (state.logits.rows() != verify_input_ids.size()
+    if (state.logits.rows() != ids.size()
         || state.logits.columns() != compiled.descriptor.vocabulary_size)
     {
         return Error{ErrorCode::InternalError, "speculative verification produced invalid logits rows"};
     }
     if (use_mtp
-        && (state.speculative_main_hidden.rows() != verify_input_ids.size()
-            || state.speculative_main_hidden.columns() != mtp_hidden_columns))
+        && (state.speculative_main_hidden.rows() != ids.size()
+            || state.speculative_main_hidden.columns() != hidden_size))
     {
         return Error{ErrorCode::InternalError, "speculative verification did not capture one hidden row per target row"};
     }
     return Result<void>();
 }
 
-static Span<const float> target_logits_row_at(const SessionState& state,
-                                              const std::vector<ActivationBuffer>& sequential_logits,
-                                              bool use_mtp,
-                                              bool window_verify,
-                                              size_t row)
+static Span<const float> target_logits(const SessionState& state,
+                                       const std::vector<ActivationBuffer>& rows,
+                                       size_t index)
 {
-    if (use_mtp && !window_verify)
-        return sequential_logits[row].values();
-    return Span<const float>(state.logits.row(row), state.logits.columns());
+    if (rows.empty())
+        return Span<const float>(state.logits.row(index), state.logits.columns());
+    return index < rows.size() ? rows[index].values() : state.logits.values();
 }
 
-static Result<SampledToken> select_next_speculative_token(SessionPrivate& session,
-                                                          const CompiledModel& compiled,
-                                                          const GenerationOptions& opt,
-                                                          const std::vector<ActivationBuffer>& sequential_logits,
-                                                          size_t accepted,
-                                                          size_t draft_count,
-                                                          bool use_mtp,
-                                                          bool window_verify)
+static Result<SampledToken> sample_next(SessionPrivate& session,
+                                        const SamplingOptions& sampling,
+                                        const std::vector<ActivationBuffer>& rows,
+                                        size_t accepted,
+                                        size_t draft_count)
 {
-    if (accepted < draft_count && opt.sampling.temperature > 0.0f)
+    if (accepted < draft_count && sampling.temperature > 0.0f)
     {
         SampledToken residual_token;
         const int residual_rc = session.sampler.sample_residual(session.speculative_target_candidates.data(),
                                                                 session.speculative_target_candidates.size(),
                                                                 session.speculative_draft_candidates.data(),
                                                                 session.speculative_draft_candidates.size(),
-                                                                compiled.descriptor.vocabulary_size,
+                                                                session.compiled->descriptor.vocabulary_size,
                                                                 &residual_token);
         if (residual_rc != NCNN_MOE_OK)
             return Error{status_code_to_error_code(residual_rc), session.sampler.last_error()};
         return residual_token;
     }
-    Span<const float> target_row;
-    if (use_mtp && !window_verify)
-    {
-        target_row = accepted < draft_count
-                         ? sequential_logits[accepted].values()
-                         : session.state->logits.values();
-    }
-    else
-    {
-        target_row = Span<const float>(session.state->logits.row(accepted), session.state->logits.columns());
-    }
-    return session.sample_unlocked(target_row.data(), target_row.size(), opt.sampling);
+    const Span<const float> row = target_logits(*session.state, rows, accepted);
+    return session.sample_unlocked(row.data(), row.size(), sampling);
 }
 
 SessionPrivate::SessionPrivate()
@@ -374,26 +324,31 @@ SessionPrivate::~SessionPrivate()
 
 void SessionPrivate::init(std::shared_ptr<const CompiledModel> _compiled, const SessionOptions& opt)
 {
+    // Preserve the previous session if allocating its replacement fails.
+    SessionState* next = new SessionState;
     clear();
-    compiled = std::move(_compiled);
-    state = new SessionState;
+    state = next;
     prefill_chunk_size = opt.prefill_chunk_size;
     use_speculative_context = opt.use_speculative_context;
     state->use_speculative_context = use_speculative_context;
     sampler.init(opt.sampling_seed);
-    error_message[0] = '\0';
+    stats_mutex.lock();
+    compiled = std::move(_compiled);
+    stats_mutex.unlock();
 }
 
 void SessionPrivate::clear()
 {
     delete state;
     state = 0;
-    compiled.reset();
     token_count = 0;
     atomic_token_count.store(0);
+    // Drop the last model reference outside the statistics lock.
+    std::shared_ptr<const CompiledModel> previous;
     stats_mutex.lock();
+    previous.swap(compiled);
     stats = SessionStatistics();
-    stats_scratch = SessionStatistics();
+    published = SessionStatistics();
     metrics_base = RuntimeMetricCounters();
     metrics_valid = false;
     stats_mutex.unlock();
@@ -419,6 +374,23 @@ bool SessionPrivate::try_acquire_busy()
     return busy.compare_exchange(&expected, 1);
 }
 
+int SessionPrivate::acquire(char* error)
+{
+    // Only the owner may inspect state while clear() or init() can replace it.
+    if (!try_acquire_busy())
+    {
+        copy_session_error(error, NCNN_MOE_SESSION_ERROR_CAPACITY, "session is busy");
+        return NCNN_MOE_ERR_BUSY;
+    }
+    if (!state || !compiled)
+    {
+        release_busy();
+        copy_session_error(error, NCNN_MOE_SESSION_ERROR_CAPACITY, "session is empty");
+        return NCNN_MOE_ERR_INVALID_ARG;
+    }
+    return NCNN_MOE_OK;
+}
+
 void SessionPrivate::release_busy()
 {
     busy.store(0);
@@ -429,18 +401,30 @@ void SessionPrivate::set_error(const char* message)
     copy_session_error(error_message, sizeof(error_message), message);
 }
 
-const float* SessionPrivate::logits_ptr() const
+Span<const float> SessionPrivate::logits()
 {
-    if (!state || state->logits.rows() == 0 || state->logits.columns() == 0)
-        return 0;
-    return state->logits.row(0);
+    if (acquire() != NCNN_MOE_OK)
+        return {};
+    const Span<const float> values = state->logits.values();
+    release_busy();
+    // This view is borrowed until the next session mutation.
+    return values.empty() ? Span<const float>() : values;
 }
 
-size_t SessionPrivate::logits_count() const
+int SessionPrivate::extract_logits(float* out, size_t capacity)
 {
-    if (!state || state->logits.rows() == 0 || state->logits.columns() == 0)
-        return 0;
-    return state->logits.rows() * static_cast<size_t>(state->logits.columns());
+    int status = acquire();
+    if (status != NCNN_MOE_OK)
+        return status;
+    const Span<const float> values = state->logits.values();
+    if (values.empty())
+        status = NCNN_MOE_ERR_INTERNAL;
+    else if (capacity < values.size())
+        status = NCNN_MOE_ERR_INVALID_ARG;
+    else
+        std::memcpy(out, values.data(), values.size() * sizeof(float));
+    release_busy();
+    return status;
 }
 
 uint32_t SessionPrivate::context_limit(const MoeModelDescriptor& descriptor) noexcept
@@ -451,22 +435,34 @@ uint32_t SessionPrivate::context_limit(const MoeModelDescriptor& descriptor) noe
     return attention.kind == AttentionKind::None ? 0 : attention.max_context_length;
 }
 
-SessionStatistics SessionPrivate::snapshot_stats() const
+SessionStatistics SessionPrivate::snapshot_stats(SessionMetrics* metrics) const
 {
     stats_mutex.lock();
-    SessionStatistics result = stats;
+    SessionStatistics result = published;
+    const auto model = compiled;
+    const bool valid = metrics_valid;
+    if (metrics && valid)
+        metrics->generation = metrics_base;
     stats_mutex.unlock();
-    if (compiled && compiled->expert_cache)
-        apply_cache_stats(result, compiled->expert_cache->statistics());
-    if (compiled && compiled->expert_backend)
-        apply_backend_stats(result, compiled->expert_backend->statistics());
+
+    if (model && model->expert_cache)
+        apply_cache_stats(result, model->expert_cache->statistics());
+    if (model && model->expert_backend)
+        apply_backend_stats(result, model->expert_backend->statistics());
+    if (metrics)
+    {
+        metrics->cumulative = metric_counters(result, 0);
+        const RuntimeMetricCounters& base = valid ? metrics->generation : metrics->cumulative;
+        metrics->generation = metric_counters(result, &base);
+        metrics->gpu_available = model && uses_vulkan(model->opt.hybrid_mode);
+    }
     return result;
 }
 
 void SessionPrivate::commit_execution(uint64_t prefill_tokens, uint64_t decode_tokens)
 {
-    stats_scratch.prefill_tokens += prefill_tokens;
-    stats_scratch.decode_tokens += decode_tokens;
+    stats.prefill_tokens += prefill_tokens;
+    stats.decode_tokens += decode_tokens;
     token_count += prefill_tokens + decode_tokens;
     atomic_token_count.store(token_count);
     uint64_t kv_cache_logical_size = 0;
@@ -476,10 +472,11 @@ void SessionPrivate::commit_execution(uint64_t prefill_tokens, uint64_t decode_t
         kv_cache_logical_size += state->layers[i].logical_bytes();
         kv_cache_allocated_size += state->layers[i].allocated_bytes();
     }
-    stats_scratch.kv_cache_logical_size = kv_cache_logical_size;
-    stats_scratch.kv_cache_allocated_size = kv_cache_allocated_size;
+    stats.kv_cache_logical_size = kv_cache_logical_size;
+    stats.kv_cache_allocated_size = kv_cache_allocated_size;
     stats_mutex.lock();
-    stats = stats_scratch;
+    published = stats;
+    metrics_valid = generation_active.load() != 0;
     stats_mutex.unlock();
     state->execution_failed = false;
 }
@@ -529,8 +526,6 @@ Result<void> SessionPrivate::prefill_unlocked(const int32_t* input_ids,
     const CompiledModel& model = *compiled;
     state->planned_context = std::max<uint64_t>(state->planned_context, token_count + count);
     state->execution_failed = true;
-    stats_scratch = stats;
-    SessionStatistics& updated_statistics = stats_scratch;
     size_t processed_tokens = 0;
     size_t chunk_cap = prefill_chunk_size;
     if (chunk_cap == 0 && !model.memory_plan.gpu_devices.empty())
@@ -588,7 +583,7 @@ Result<void> SessionPrivate::prefill_unlocked(const int32_t* input_ids,
                                                : LogitsOutput::None;
         Result<void> executed = forward_model(model,
                                               chunk,
-                                              updated_statistics,
+                                              stats,
                                               *state,
                                               token_count + processed_tokens,
                                               logits_output,
@@ -596,7 +591,7 @@ Result<void> SessionPrivate::prefill_unlocked(const int32_t* input_ids,
                                               chunk_positions);
         if (!executed)
             return executed.error();
-        Result<void> speculative_context = update_speculative_context(model, updated_statistics, *state);
+        Result<void> speculative_context = update_speculative_context(model, stats, *state);
         if (!speculative_context)
             return speculative_context.error();
         if (logits_output == LogitsOutput::Last)
@@ -639,8 +634,6 @@ Result<void> SessionPrivate::decode_unlocked(int32_t input_id, int compute_logit
 
     const CompiledModel& model = *compiled;
     state->execution_failed = true;
-    stats_scratch = stats;
-    SessionStatistics& updated_statistics = stats_scratch;
     std::array<int64_t, 3> decode_position = {0, 0, 0};
     Span<const int64_t> decode_positions;
     if (mrope_active)
@@ -653,7 +646,7 @@ Result<void> SessionPrivate::decode_unlocked(int32_t input_id, int compute_logit
     const LogitsOutput logits_output = compute_logits ? LogitsOutput::All : LogitsOutput::None;
     Result<void> executed = forward_model(model,
                                           input,
-                                          updated_statistics,
+                                          stats,
                                           *state,
                                           token_count,
                                           logits_output,
@@ -670,7 +663,7 @@ Result<void> SessionPrivate::decode_unlocked(int32_t input_id, int compute_logit
     {
         return Error{ErrorCode::InternalError, "decode produced unexpected logits"};
     }
-    Result<void> speculative_context = update_speculative_context(model, updated_statistics, *state);
+    Result<void> speculative_context = update_speculative_context(model, stats, *state);
     if (!speculative_context)
         return speculative_context.error();
 
@@ -685,7 +678,7 @@ int SessionPrivate::reset_unlocked()
 {
     try
     {
-        // allocate next state before dropping live state
+        // Allocate the replacement before releasing the live state.
         SessionState* next = new SessionState;
         token_count = 0;
         atomic_token_count.store(0);
@@ -712,7 +705,7 @@ int SessionPrivate::reset_unlocked()
         state->use_speculative_context = use_speculative_context;
         stats_mutex.lock();
         stats = SessionStatistics();
-        stats_scratch = SessionStatistics();
+        published = SessionStatistics();
         metrics_base = RuntimeMetricCounters();
         metrics_valid = false;
         stats_mutex.unlock();
@@ -791,12 +784,12 @@ Result<void> SessionPrivate::generate_unlocked(const int32_t* input_ids,
 
     if (use_speculative && multimodal == 0)
     {
-        return generate_speculative(opt,
-                                    out_result,
-                                    on_token,
-                                    on_token_userdata,
-                                    decode_text,
-                                    decode_text_userdata);
+        Result<void> result = generate_speculative(opt, out_result, on_token, on_token_userdata,
+                                                   decode_text, decode_text_userdata);
+        // A rolled-back draft may leave this session usable without a reset.
+        if (!result)
+            stats = published;
+        return result;
     }
 
     out_result->tokens.clear();
@@ -884,6 +877,7 @@ Result<void> SessionPrivate::generate_speculative(const GenerationOptions& opt,
         }
 
         std::vector<int32_t> verify_input_ids;
+        std::vector<ActivationBuffer> sequential_logits;
         std::vector<float> accepted_probabilities;
         std::vector<SampledToken> output_tokens;
         SpeculativeProposal proposal;
@@ -918,7 +912,7 @@ Result<void> SessionPrivate::generate_speculative(const GenerationOptions& opt,
             const size_t remaining = opt.max_new_tokens - out_result->tokens.size();
             if (remaining == 1 || !speculative_active)
             {
-                proposal = SpeculativeProposal();
+                proposal.logits.clear();
                 Result<void> decoded = decode_unlocked(anchor, 1);
                 if (!decoded)
                     return decoded.error();
@@ -989,6 +983,8 @@ Result<void> SessionPrivate::generate_speculative(const GenerationOptions& opt,
             }
             if (draft_count == 0)
             {
+                // Keep the proposal counters when confidence filtering drops every draft.
+                commit_execution(0, 0);
                 speculative_active = false;
                 continue;
             }
@@ -998,7 +994,6 @@ Result<void> SessionPrivate::generate_speculative(const GenerationOptions& opt,
                                     proposal.token_ids.begin(),
                                     proposal.token_ids.begin() + draft_count);
 
-            stats_scratch = stats;
             Result<void> target_transaction = begin_speculative_cache(use_mtp,
                                                                       state->layers,
                                                                       verify_input_ids.size(),
@@ -1017,17 +1012,7 @@ Result<void> SessionPrivate::generate_speculative(const GenerationOptions& opt,
             if (!target_transaction)
                 return target_transaction.error();
 
-            std::vector<ActivationBuffer> sequential_logits;
-            Result<void> verified = forward_speculative_verify(model,
-                                                               *state,
-                                                               stats_scratch,
-                                                               token_count,
-                                                               verify_input_ids,
-                                                               draft_count,
-                                                               use_mtp,
-                                                               window_verify,
-                                                               mtp_hidden_columns,
-                                                               sequential_logits);
+            Result<void> verified = verify_draft(*this, verify_input_ids, window_verify, mtp_hidden_columns, sequential_logits);
             if (!verified)
             {
                 Result<void> rolled_back = finish_speculative_cache(*state, use_mtp, state->layers, 0);
@@ -1040,11 +1025,7 @@ Result<void> SessionPrivate::generate_speculative(const GenerationOptions& opt,
             accepted_probabilities.reserve(draft_count);
             while (accepted < draft_count)
             {
-                const Span<const float> target_row = target_logits_row_at(*state,
-                                                                          sequential_logits,
-                                                                          use_mtp,
-                                                                          window_verify,
-                                                                          accepted);
+                const Span<const float> target_row = target_logits(*state, sequential_logits, accepted);
                 if (opt.sampling.temperature == 0.0f)
                 {
                     Result<SampledToken> target_token = sample_unlocked(target_row.data(),
@@ -1127,14 +1108,10 @@ Result<void> SessionPrivate::generate_speculative(const GenerationOptions& opt,
                 }
             }
 
-            Result<SampledToken> next = select_next_speculative_token(*this,
-                                                                      model,
-                                                                      opt,
-                                                                      sequential_logits,
-                                                                      accepted,
-                                                                      draft_count,
-                                                                      use_mtp,
-                                                                      window_verify);
+            Result<SampledToken> next = sample_next(*this, opt.sampling, sequential_logits, accepted, draft_count);
+            // Release mapped outputs while retaining owned row capacity for the next draft.
+            for (ActivationBuffer& row : sequential_logits)
+                row.clear();
             if (!next)
             {
                 Result<void> rolled_back = finish_speculative_cache(*state, use_mtp, state->layers, 0);
@@ -1203,7 +1180,7 @@ Result<void> SessionPrivate::generate_speculative(const GenerationOptions& opt,
                     return committed.error();
                 verify_window_replay_started = false;
                 if (model.vulkan_runtime)
-                    record_vulkan_delta(stats_scratch, replay_before, get_vulkan_statistics(model.vulkan_runtime));
+                    record_vulkan_delta(stats, replay_before, get_vulkan_statistics(model.vulkan_runtime));
                 state->execution_failed = previous_execution_failure;
             }
             else
@@ -1221,10 +1198,10 @@ Result<void> SessionPrivate::generate_speculative(const GenerationOptions& opt,
                 for (size_t index = 0; index < emitted; ++index)
                     state->speculative_direct_alignment_ids[index] = output_tokens[index].token_id;
             }
-            Result<void> speculative_context = update_speculative_context(model, stats_scratch, *state);
+            Result<void> speculative_context = update_speculative_context(model, stats, *state);
             if (!speculative_context)
                 return speculative_context.error();
-            stats_scratch.speculative_accepted_tokens += emitted > 0 ? emitted - 1 : 0;
+            stats.speculative_accepted_tokens += emitted > 0 ? emitted - 1 : 0;
             commit_execution(0, emitted);
             if (!continue_generation)
                 break;
@@ -1233,6 +1210,7 @@ Result<void> SessionPrivate::generate_speculative(const GenerationOptions& opt,
     }
     catch (...)
     {
+        stats = published;
         Result<void> target = finish_speculative_cache(*state, use_mtp, state->layers, 0);
         Result<void> draft = finish_speculative_cache(*state, use_mtp, state->speculative_layers, 0);
         if (verify_window_replay_started)
@@ -1299,9 +1277,9 @@ int Prefill::run(const int32_t* input_ids,
                  int compute_logits,
                  const MultimodalPrefill* multimodal)
 {
-    if (!session || session->empty())
+    if (!session)
     {
-        copy_session_error(error_message, sizeof(error_message), "prefill session is null or empty");
+        copy_session_error(error_message, sizeof(error_message), "prefill session is null");
         return NCNN_MOE_ERR_INVALID_ARG;
     }
     if (!input_ids && count > 0)
@@ -1309,13 +1287,10 @@ int Prefill::run(const int32_t* input_ids,
         copy_session_error(error_message, sizeof(error_message), "prefill input_ids cannot be null");
         return NCNN_MOE_ERR_INVALID_ARG;
     }
-    if (!session->d->try_acquire_busy())
-    {
-        copy_session_error(error_message, sizeof(error_message), "session is busy");
-        return NCNN_MOE_ERR_BUSY;
-    }
+    int status = session->d->acquire(error_message);
+    if (status != NCNN_MOE_OK)
+        return status;
 
-    int status = NCNN_MOE_OK;
     try
     {
         Result<void> executed = session->d->prefill_unlocked(input_ids, count, multimodal, compute_logits);
@@ -1328,9 +1303,6 @@ int Prefill::run(const int32_t* input_ids,
         {
             last_processed_tokens = static_cast<uint32_t>(count);
             last_has_logits = compute_logits ? 1 : 0;
-            session->d->stats_mutex.lock();
-            session->d->metrics_valid = false;
-            session->d->stats_mutex.unlock();
             error_message[0] = '\0';
         }
     }
@@ -1350,36 +1322,19 @@ int Prefill::run(const int32_t* input_ids,
 
 const float* Prefill::logits() const
 {
-    if (!session || session->empty() || !last_has_logits)
-        return 0;
-    return session->d->logits_ptr();
+    return session && last_has_logits ? session->d->logits().data() : 0;
 }
 
 size_t Prefill::logits_size() const
 {
-    if (!session || session->empty() || !last_has_logits)
-        return 0;
-    return session->d->logits_count();
+    return session && last_has_logits ? session->d->logits().size() : 0;
 }
 
 int Prefill::extract_logits(float* out, size_t capacity) const
 {
-    if (!session || session->empty() || !last_has_logits || !out)
+    if (!session || !last_has_logits || !out)
         return NCNN_MOE_ERR_INVALID_ARG;
-    if (!session->d->try_acquire_busy())
-        return NCNN_MOE_ERR_BUSY;
-
-    int status = NCNN_MOE_OK;
-    const float* src = session->d->logits_ptr();
-    const size_t count = session->d->logits_count();
-    if (!src || count == 0)
-        status = NCNN_MOE_ERR_INTERNAL;
-    else if (capacity < count)
-        status = NCNN_MOE_ERR_INVALID_ARG;
-    else
-        std::memcpy(out, src, count * sizeof(float));
-    session->d->release_busy();
-    return status;
+    return session->d->extract_logits(out, capacity);
 }
 
 uint32_t Prefill::processed_tokens() const
@@ -1415,18 +1370,15 @@ void Decode::clear()
 
 int Decode::step(int32_t input_id, int compute_logits)
 {
-    if (!session || session->empty())
+    if (!session)
     {
-        copy_session_error(error_message, sizeof(error_message), "decode session is null or empty");
+        copy_session_error(error_message, sizeof(error_message), "decode session is null");
         return NCNN_MOE_ERR_INVALID_ARG;
     }
-    if (!session->d->try_acquire_busy())
-    {
-        copy_session_error(error_message, sizeof(error_message), "session is busy");
-        return NCNN_MOE_ERR_BUSY;
-    }
+    int status = session->d->acquire(error_message);
+    if (status != NCNN_MOE_OK)
+        return status;
 
-    int status = NCNN_MOE_OK;
     try
     {
         Result<void> executed = session->d->decode_unlocked(input_id, compute_logits);
@@ -1438,9 +1390,6 @@ int Decode::step(int32_t input_id, int compute_logits)
         else
         {
             last_has_logits = compute_logits ? 1 : 0;
-            session->d->stats_mutex.lock();
-            session->d->metrics_valid = false;
-            session->d->stats_mutex.unlock();
             error_message[0] = '\0';
         }
     }
@@ -1460,36 +1409,19 @@ int Decode::step(int32_t input_id, int compute_logits)
 
 const float* Decode::logits() const
 {
-    if (!session || session->empty() || !last_has_logits)
-        return 0;
-    return session->d->logits_ptr();
+    return session && last_has_logits ? session->d->logits().data() : 0;
 }
 
 size_t Decode::logits_size() const
 {
-    if (!session || session->empty() || !last_has_logits)
-        return 0;
-    return session->d->logits_count();
+    return session && last_has_logits ? session->d->logits().size() : 0;
 }
 
 int Decode::extract_logits(float* out, size_t capacity) const
 {
-    if (!session || session->empty() || !last_has_logits || !out)
+    if (!session || !last_has_logits || !out)
         return NCNN_MOE_ERR_INVALID_ARG;
-    if (!session->d->try_acquire_busy())
-        return NCNN_MOE_ERR_BUSY;
-
-    int status = NCNN_MOE_OK;
-    const float* src = session->d->logits_ptr();
-    const size_t count = session->d->logits_count();
-    if (!src || count == 0)
-        status = NCNN_MOE_ERR_INTERNAL;
-    else if (capacity < count)
-        status = NCNN_MOE_ERR_INVALID_ARG;
-    else
-        std::memcpy(out, src, count * sizeof(float));
-    session->d->release_busy();
-    return status;
+    return session->d->extract_logits(out, capacity);
 }
 
 uint64_t Decode::sequence_length() const
@@ -1532,7 +1464,7 @@ int Generator::run(const int32_t* input_ids,
                    void* decode_text_userdata,
                    const MultimodalPrefill* multimodal)
 {
-    if (!session || session->empty() || !out_result)
+    if (!session || !out_result)
     {
         copy_session_error(error_message, sizeof(error_message), "generator session or output is invalid");
         return NCNN_MOE_ERR_INVALID_ARG;
@@ -1560,24 +1492,20 @@ int Generator::run(const int32_t* input_ids,
         copy_session_error(error_message, sizeof(error_message), valid_sampling);
         return NCNN_MOE_ERR_INVALID_ARG;
     }
-    if (!session->d->try_acquire_busy())
-    {
-        copy_session_error(error_message, sizeof(error_message), "session is busy");
-        return NCNN_MOE_ERR_BUSY;
-    }
+    int status = session->d->acquire(error_message);
+    if (status != NCNN_MOE_OK)
+        return status;
 
-    Result<void> valid_state = validate_execution_state(*session->d->state);
-    if (!valid_state)
+    if (session->d->state->execution_failed)
     {
         session->d->release_busy();
-        copy_session_error(error_message, sizeof(error_message), valid_state.error().message.c_str());
-        return error_to_status_code(valid_state.error().code);
+        copy_session_error(error_message, sizeof(error_message), execution_failure_error_message);
+        return NCNN_MOE_ERR_INTERNAL;
     }
 
     const CompiledModel& compiled = *session->d->compiled;
     expert_backend_enter_foreground(compiled.expert_backend);
 
-    int status = NCNN_MOE_OK;
     try
     {
         session->d->begin_generation(count);
@@ -1590,8 +1518,6 @@ int Generator::run(const int32_t* input_ids,
                                                          decode_text,
                                                          decode_text_userdata,
                                                          multimodal);
-        session->d->finish_generation();
-        expert_backend_leave_foreground(compiled.expert_backend);
         if (!ret)
         {
             copy_session_error(error_message, sizeof(error_message), ret.error().message.c_str());
@@ -1604,18 +1530,16 @@ int Generator::run(const int32_t* input_ids,
     }
     catch (const std::exception& error)
     {
-        session->d->finish_generation();
-        expert_backend_leave_foreground(compiled.expert_backend);
         copy_session_error(error_message, sizeof(error_message), error.what());
         status = NCNN_MOE_ERR_INTERNAL;
     }
     catch (...)
     {
-        session->d->finish_generation();
-        expert_backend_leave_foreground(compiled.expert_backend);
         copy_session_error(error_message, sizeof(error_message), "generation failed");
         status = NCNN_MOE_ERR_INTERNAL;
     }
+    session->d->finish_generation();
+    expert_backend_leave_foreground(compiled.expert_backend);
     session->d->release_busy();
     return status;
 }
@@ -1638,7 +1562,10 @@ Session::~Session()
 
 bool Session::empty() const
 {
-    return !d || !d->compiled || !d->state;
+    d->stats_mutex.lock();
+    const bool unbound = !d->compiled;
+    d->stats_mutex.unlock();
+    return unbound;
 }
 
 void Session::clear()
@@ -1653,14 +1580,10 @@ void Session::clear()
 
 int Session::reset()
 {
-    if (empty())
-        return NCNN_MOE_ERR_INVALID_ARG;
-    if (!d->try_acquire_busy())
-    {
-        d->set_error("session is busy");
-        return NCNN_MOE_ERR_BUSY;
-    }
-    const int status = d->reset_unlocked();
+    int status = d->acquire();
+    if (status != NCNN_MOE_OK)
+        return status;
+    status = d->reset_unlocked();
     d->release_busy();
     return status;
 }
@@ -1672,29 +1595,13 @@ uint64_t Session::sequence_length() const
 
 SessionStatistics Session::statistics() const
 {
-    if (empty())
-        return SessionStatistics();
     return d->snapshot_stats();
 }
 
 SessionMetrics Session::metrics() const
 {
-    if (empty())
-        return SessionMetrics();
-
     SessionMetrics result;
-    const SessionStatistics current = d->snapshot_stats();
-    result.cumulative = metric_counters(current, 0);
-
-    d->stats_mutex.lock();
-    const bool valid = d->metrics_valid;
-    const RuntimeMetricCounters base = d->metrics_base;
-    d->stats_mutex.unlock();
-
-    const RuntimeMetricCounters& baseline = valid ? base : result.cumulative;
-    result.generation = metric_counters(current, &baseline);
-    result.gpu_available = uses_vulkan(d->compiled->opt.hybrid_mode);
-
+    d->snapshot_stats(&result);
     const bool active = d->generation_active.load() != 0;
     const uint64_t input_tokens = d->generation_input_tokens.load();
     const uint64_t output_tokens = d->generation_output_tokens.load();

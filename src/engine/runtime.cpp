@@ -556,10 +556,24 @@ int Runtime::create_session(const Model* model, Session* out_session, const Sess
         d->set_error("session is busy");
         return NCNN_MOE_ERR_BUSY;
     }
-    out_session->d->init(model->d->compiled, opt);
+    int status = NCNN_MOE_OK;
+    try
+    {
+        out_session->d->init(model->d->compiled, opt);
+        d->error_message[0] = '\0';
+    }
+    catch (const std::exception& error)
+    {
+        d->set_error(error.what());
+        status = NCNN_MOE_ERR_INTERNAL;
+    }
+    catch (...)
+    {
+        d->set_error("session initialization failed");
+        status = NCNN_MOE_ERR_INTERNAL;
+    }
     out_session->d->release_busy();
-    d->error_message[0] = '\0';
-    return NCNN_MOE_OK;
+    return status;
 }
 
 int Runtime::create_scheduler(BatchScheduler* out_scheduler, const SchedulerOptions& opt)

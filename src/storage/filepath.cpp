@@ -12,6 +12,7 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -133,7 +134,13 @@ bool fs_last_write_time(const FilePath& path, uint64_t* out_ticks) noexcept
     struct stat st;
     if (stat(path.c_str(), &st) != 0)
         return false;
-    *out_ticks = static_cast<uint64_t>(st.st_mtime);
+#if defined(__APPLE__)
+    const struct timespec modified = st.st_mtimespec;
+#else
+    const struct timespec modified = st.st_mtim;
+#endif
+    *out_ticks = static_cast<uint64_t>(modified.tv_sec) * UINT64_C(1000000000)
+                 + static_cast<uint64_t>(modified.tv_nsec);
     return true;
 #endif
 }
@@ -282,18 +289,88 @@ bool fs_create_directories(const FilePath& path) noexcept
     return fs_is_directory(path);
 }
 
+#if !defined(_WIN32)
+// Walk relative to each open directory. A link must remain a leaf even if a
+// directory entry is replaced between the metadata check and openat().
+static bool remove_entry_at(int parent, const char* name, bool trailing_slash = false) noexcept
+{
+    struct stat st;
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode))
+    {
+        if (trailing_slash && !S_ISLNK(st.st_mode))
+            return false;
+        return unlinkat(parent, name, 0) == 0 || errno == ENOENT;
+    }
+
+    const int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT;
+    DIR* dir = fdopendir(fd);
+    if (!dir)
+    {
+        close(fd);
+        return false;
+    }
+    bool ok = true;
+    for (;;)
+    {
+        errno = 0;
+        const struct dirent* entry = readdir(dir);
+        if (!entry)
+        {
+            if (errno != 0)
+                ok = false;
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        if (!remove_entry_at(fd, entry->d_name))
+            ok = false;
+    }
+    if (closedir(dir) != 0)
+        ok = false;
+    return ok && (unlinkat(parent, name, AT_REMOVEDIR) == 0 || errno == ENOENT);
+}
+#endif
+
 bool fs_remove_all(const FilePath& path) noexcept
 {
-    if (path.empty() || !fs_exists(path))
+    if (path.empty())
         return true;
-    if (!fs_is_directory(path))
-    {
+    const std::string& name = path.string();
 #if defined(_WIN32)
-        return DeleteFileW(path.wstring().c_str()) != 0;
+    const char* separators = "/\\";
 #else
-        return unlink(path.c_str()) == 0;
+    const char* separators = "/";
 #endif
+    // Reject roots and dot entries before opening a directory for traversal.
+    const size_t last = name.find_last_not_of(separators);
+    if (last == std::string::npos || name.find('\0') != std::string::npos)
+        return false;
+    const size_t first = name.find_last_of(separators, last) + 1;
+    const size_t len = last + 1 - first;
+    if (name.compare(first, len, ".") == 0 || name.compare(first, len, "..") == 0)
+        return false;
+    const bool trailing = last + 1 < name.size();
+#if defined(_WIN32)
+    if (name[last] == ':')
+        return false;
+    const std::wstring native = utf8_or_acp_to_wide(name.substr(0, last + 1));
+    if (native.empty())
+        return false;
+    const DWORD attrs = GetFileAttributesW(native.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+    {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
     }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+        return (attrs & FILE_ATTRIBUTE_DIRECTORY ? RemoveDirectoryW(native.c_str()) : DeleteFileW(native.c_str())) != 0;
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY))
+        return !trailing && DeleteFileW(native.c_str()) != 0;
+
     std::vector<FilePath> entries;
     if (!fs_list_directory(path, &entries))
         return false;
@@ -303,14 +380,18 @@ bool fs_remove_all(const FilePath& path) noexcept
         if (!fs_remove_all(entries[i]))
             ok = false;
     }
-#if defined(_WIN32)
-    if (RemoveDirectoryW(path.wstring().c_str()) == 0)
-        ok = false;
+    return ok && RemoveDirectoryW(native.c_str()) != 0;
 #else
-    if (rmdir(path.c_str()) != 0)
-        ok = false;
+    // POSIX resolves a trailing slash before applying AT_SYMLINK_NOFOLLOW.
+    if (!trailing)
+        return remove_entry_at(AT_FDCWD, name.c_str());
+    char trimmed[PATH_MAX];
+    if (last + 1 >= sizeof(trimmed))
+        return false;
+    memcpy(trimmed, name.data(), last + 1);
+    trimmed[last + 1] = '\0';
+    return remove_entry_at(AT_FDCWD, trimmed, true);
 #endif
-    return ok;
 }
 
 FilePath fs_temp_directory()

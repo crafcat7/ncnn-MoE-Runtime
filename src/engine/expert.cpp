@@ -3035,7 +3035,7 @@ Result<void> forward_moe(const CompiledModel& model,
 
     const bool profile_time = stats != 0 && has_flag(model.opt.flags, OptionProfileExpertTime);
     const uint64_t profile_start = profile_time ? monotonic_time_us() : 0;
-    Result<void> status = Error{ErrorCode::InternalError, "forward_moe failed"};
+    Result<void> status;
     try
     {
         status = forward_moe_wave_impl(model,

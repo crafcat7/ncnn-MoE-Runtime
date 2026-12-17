@@ -1,16 +1,9 @@
 #version 450
 
-// Decode one native quantized (GGUF) weight matrix into plain F16 row-major
-// words so the cooperative-matrix GEMM can consume it with tensor cores.
-//
-// Dense (non Expert) projections in GGUF packages are Q8_0/Q4_K/Q5_K/Q6_K, and
-// the runtime otherwise evaluates them with qnk_projection.comp's scalar block
-// decoder. The block decoders below mirror that shader exactly; the only extra
-// rounding is the F16 destination, the same trade-off the INT8 dense path makes
-// when it materialises F16 device copies.
-//
-// One 32-lane workgroup decodes one 256-value span of one output row, eight
-// values per lane, matching the scalar path's lane mapping.
+// Decode 256 weights per workgroup into the F16 GEMM scratch buffer.
+// The specialization IDs match qnk_projection.comp.
+layout(constant_id = 0) const uint weight_type = 0;
+layout(constant_id = 1) const uint permuted_input = 0;
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -29,8 +22,6 @@ layout(push_constant) uniform parameter
     uint output_columns;
     uint block_count;
     uint block_bytes;
-    // qnk shader slot id: 2/3 = Q4_K/Q5_K, 4 = Q6_K, 9 = Q8_0.
-    uint weight_type;
     // First output row of this chunk; larger projections decode in row chunks.
     uint row_offset;
     // Non-zero for a permuted-input projection: columns[physical] gives the
@@ -125,7 +116,7 @@ void qnk_decode_q8_row(uint base, uint byte_base, out vec4 low, out vec4 high)
                 qnk_q8_unit(w0, w1, scale, 7u));
 }
 
-void qnk_decode_k4_row(uint base, uint type, uint lane, out vec4 low, out vec4 high)
+void qnk_decode_k4_row(uint base, uint lane, out vec4 low, out vec4 high)
 {
     const uint group_id = lane >> 3u;
     const uint part_id = (lane >> 2u) & 1u;
@@ -134,7 +125,7 @@ void qnk_decode_k4_row(uint base, uint type, uint lane, out vec4 low, out vec4 h
     const bool upper_scale = scale_index >= 4u;
     const uint nibble_shift = part_id * 4u;
     const uint high_bit_shift = lane >> 2u;
-    const uint q_lane_off = (type == 2u ? 16u : 48u) + group_id * 32u + sublane_base;
+    const uint q_lane_off = (weight_type == 2u ? 16u : 48u) + group_id * 32u + sublane_base;
     const uint dmin_word = quantized_words[base >> 2u];
     const uint s0 = quantized_words[(base >> 2u) + 1u];
     const uint s1 = quantized_words[(base >> 2u) + 2u];
@@ -155,13 +146,13 @@ void qnk_decode_k4_row(uint base, uint type, uint lane, out vec4 low, out vec4 h
     const uint qw1 = qnk_u32(base + q_lane_off + 4u);
     uint hw0 = 0u;
     uint hw1 = 0u;
-    if (type == 3u)
+    if (weight_type == 3u)
     {
         const uint h_base = base + 16u + sublane_base;
         hw0 = qnk_u32(h_base);
         hw1 = qnk_u32(h_base + 4u);
     }
-    const bool has_high = type == 3u;
+    const bool has_high = weight_type == 3u;
     low = vec4(qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 0u),
                qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 1u),
                qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 2u),
@@ -195,32 +186,7 @@ void qnk_decode_q6_row(uint base, uint lane, out vec4 low, out vec4 high)
                 qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 7u));
 }
 
-// Round-to-nearest-even F16 word for the decoded value.
-uint f32_to_f16_rne(float v)
-{
-    const uint bits = floatBitsToUint(v);
-    const uint sign = (bits >> 16u) & 0x8000u;
-    const uint exponent = (bits >> 23u) & 0xffu;
-    const uint mantissa = bits & 0x7fffffu;
-    if (exponent == 0xffu)
-        return sign | 0x7c00u | (mantissa != 0u ? 0x200u : 0u);
-    const int half_exponent = int(exponent) - 112;
-    if (half_exponent >= 31)
-        return sign | 0x7c00u;
-    if (half_exponent <= 0)
-    {
-        if (half_exponent < -10)
-            return sign;
-        const uint shifted = mantissa | 0x800000u;
-        const uint shift = uint(14 - half_exponent);
-        const uint half_bits = shifted >> shift;
-        const uint remainder = shifted & ((1u << shift) - 1u);
-        const uint halfway = 1u << (shift - 1u);
-        return sign | (half_bits + ((remainder > halfway || (remainder == halfway && (half_bits & 1u) != 0u)) ? 1u : 0u));
-    }
-    const uint shifted = mantissa + 0xfffu + ((mantissa >> 13u) & 1u);
-    return sign | ((uint(half_exponent) << 10u) | (shifted >> 13u));
-}
+#include "f32_to_f16.glsl"
 
 void store_f16(uint base_value, vec4 low, vec4 high)
 {
@@ -243,19 +209,19 @@ void main()
     const uint value_base = span * 256u + lane * 8u;
     vec4 low;
     vec4 high;
-    if (p.weight_type == 9u)
+    if (weight_type == 9u)
     {
         // Q8_0: eight 32-value blocks per 256-value span, four lanes per block.
         const uint block_index = span * 8u + (lane >> 2u);
         const uint block_base = (row * p.block_count + block_index) * p.block_bytes;
         qnk_decode_q8_row(block_base, (lane & 3u) * 8u, low, high);
     }
-    else if (p.weight_type == 2u || p.weight_type == 3u)
+    else if (weight_type == 2u || weight_type == 3u)
     {
         const uint block_base = (row * p.block_count + span) * p.block_bytes;
-        qnk_decode_k4_row(block_base, p.weight_type, lane, low, high);
+        qnk_decode_k4_row(block_base, lane, low, high);
     }
-    else if (p.weight_type == 4u)
+    else if (weight_type == 4u)
     {
         const uint block_base = (row * p.block_count + span) * p.block_bytes;
         qnk_decode_q6_row(block_base, lane, low, high);
@@ -268,7 +234,7 @@ void main()
     // Permuted-input projections keep the weight columns in grouped order; write
     // each eight-column lane at its logical destination column instead.
     uint dest_base = local_row * p.input_columns + value_base;
-    if (p.columns_offset != 0u)
+    if (permuted_input != 0u)
         dest_base = local_row * p.input_columns + qnk_u32(p.columns_offset + value_base * 4u);
     store_f16(dest_base, low, high);
 }

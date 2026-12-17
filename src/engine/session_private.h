@@ -10,13 +10,48 @@
 #include "sessionstate.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
-// internal execution state and scratch owned by Session
+inline void copy_session_error(char* dst, size_t capacity, const char* src)
+{
+    if (!dst || capacity == 0)
+        return;
+    if (!src)
+    {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = std::strlen(src);
+    if (len >= capacity)
+        len = capacity - 1;
+    std::memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+inline int error_to_status_code(ErrorCode code)
+{
+    switch (code)
+    {
+    case ErrorCode::InvalidArgument:
+        return NCNN_MOE_ERR_INVALID_ARG;
+    case ErrorCode::IoError:
+        return NCNN_MOE_ERR_IO;
+    case ErrorCode::InvalidModel:
+        return NCNN_MOE_ERR_INVALID_MODEL;
+    case ErrorCode::UnsupportedModel:
+        return NCNN_MOE_ERR_UNSUPPORTED;
+    case ErrorCode::InternalError:
+    default:
+        return NCNN_MOE_ERR_INTERNAL;
+    }
+}
+
+// Execution state and scratch owned by Session.
 class SessionPrivate
 {
 public:
@@ -27,12 +62,13 @@ public:
     void clear();
 
     bool try_acquire_busy();
+    int acquire(char* error = 0);
     void release_busy();
 
     void set_error(const char* message);
 
-    const float* logits_ptr() const;
-    size_t logits_count() const;
+    Span<const float> logits();
+    int extract_logits(float* out, size_t capacity);
 
     static uint32_t context_limit(const MoeModelDescriptor& descriptor) noexcept;
 
@@ -73,16 +109,17 @@ public:
     void begin_generation(uint64_t input_tokens);
     void finish_generation() noexcept;
 
-    SessionStatistics snapshot_stats() const;
+    SessionStatistics snapshot_stats(SessionMetrics* metrics = 0) const;
     void commit_execution(uint64_t prefill_tokens, uint64_t decode_tokens);
 
     std::shared_ptr<const CompiledModel> compiled;
     uint64_t token_count;
     AtomicUint64 atomic_token_count;
     AtomicInt32 busy;
-    mutable Mutex stats_mutex;
+    // Only the active execution writes stats. Readers snapshot published under the lock.
     SessionStatistics stats;
-    SessionStatistics stats_scratch;
+    mutable Mutex stats_mutex;
+    SessionStatistics published;
     SessionState* state;
     Sampler sampler;
     uint32_t prefill_chunk_size;

@@ -1903,7 +1903,7 @@ Result<void> forward_model(const CompiledModel& model,
     expert_backend_enter_foreground(model.expert_backend);
     std::shared_ptr<GpuSegmentContinuation_vulkan> pending_continuation;
     std::shared_ptr<ResidentFfnRegion_vulkan> continuation_region;
-    Result<void> status = Error{ErrorCode::InternalError, "forward_model failed"};
+    Result<void> status;
     try
     {
         status = forward_model_impl(model,
@@ -3102,7 +3102,7 @@ Result<void> forward_decode_batch(const CompiledModel& model,
     expert_backend_enter_foreground(model.expert_backend);
     std::shared_ptr<GpuSegmentContinuation_vulkan> pending_continuation;
     std::shared_ptr<ResidentFfnRegion_vulkan> continuation_region;
-    Result<void> status = Error{ErrorCode::InternalError, "forward_decode_batch failed"};
+    Result<void> status;
     try
     {
         status = forward_decode_batch_impl(model,

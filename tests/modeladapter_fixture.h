@@ -3,6 +3,7 @@
 
 #include "ncnn/moe/modeladapter.h"
 
+#include <string>
 #include <vector>
 
 namespace ncnn {
@@ -11,6 +12,14 @@ namespace moe {
 class ActivationBuffer;
 
 NCNN_MOE_NODISCARD std::vector<std::vector<float>> batch_to_vectors(const ActivationBuffer& batch);
+
+struct SessionTestPackage
+{
+    std::string dir;
+
+    bool init(const char* prefix, bool truncated_weights = false);
+    void cleanup();
+};
 
 class FixtureModelAdapter final : public ModelAdapter
 {

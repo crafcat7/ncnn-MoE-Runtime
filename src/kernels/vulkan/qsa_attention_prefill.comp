@@ -55,8 +55,7 @@ layout(push_constant) uniform parameter
 }
 p;
 
-const float LOG2E = 1.4426950408889634;
-const float NEG_INF = -1.0e30;
+#include "qsa_softmax.glsl"
 
 float round_bfloat16(const in uint row, const in uint col, const in float value)
 {
@@ -70,21 +69,31 @@ float reduce_add(const in float a, const in float b)
     return a + b;
 }
 
+float reduce_max(const in float a, const in float b)
+{
+    return max(a, b);
+}
+
+float elem_max(const in uint row, const in uint col, const in float a, const in float b)
+{
+    return max(a, b);
+}
+
 float apply_causal_mask(const in uint row, const in uint col, const in float v,
                         const in uint q_base, const in uint k_off)
 {
     const uint g_row = q_base + row;
     const uint key = k_off + col;
     if (g_row >= p.rows || key >= p.destination_count)
-        return NEG_INF;
+        return QSA_MASKED;
     if (key > p.previous_tokens + g_row)
-        return NEG_INF;
+        return QSA_MASKED;
     return v;
 }
 
-float elem_exp2(const in uint row, const in uint col, const in float v)
+float elem_weight(const in uint row, const in uint col, const in float score, const in float row_max)
 {
-    return exp2(min(v, 80.0));
+    return qsa_softmax_weight(score, row_max);
 }
 
 shared float row_sum_s[64];
@@ -168,10 +177,13 @@ void main()
 
     coopmat<float, WG, BR, HEAD_DIM, MACC> acc = coopmat<float, WG, BR, HEAD_DIM, MACC>(0.0);
     coopmat<float, WG, BR, BC, MACC> row_running = coopmat<float, WG, BR, BC, MACC>(0.0);
+    coopmat<float, WG, BR, BC, MACC> row_max = coopmat<float, WG, BR, BC, MACC>(QSA_MASKED);
 
     const uint max_key = min(p.destination_count, p.previous_tokens + q_base + tile_rows);
-    const uint fast_end = min(((p.previous_tokens + q_base + 1u) / BC) * BC, max_key);
+    const uint fast_end = (min(p.previous_tokens + q_base + 1u, max_key) / BC) * BC;
 
+    // Rescale the denominator and P*V together whenever a row maximum rises.
+    // Reducing the identical scale factors broadcasts each row to HEAD_DIM.
 #define QSA_KV_STEP(LAYOUT, KEY_OFF, MASKED)                                                                  \
     {                                                                                                         \
         coopmat<bfloat16_t, WG, HEAD_DIM, BC, MUB> k_t;                                                       \
@@ -189,13 +201,22 @@ void main()
         }                                                                                                     \
         coopmat<float, WG, BR, BC, MACC> s = coopMatMulAdd(q_hi, k_t, coopmat<float, WG, BR, BC, MACC>(0.0)); \
         s = coopMatMulAdd(q_lo, k_t, s);                                                                      \
-        s *= (p.scale * LOG2E);                                                                               \
+        s *= p.scale;                                                                                         \
         if (MASKED)                                                                                           \
             coopMatPerElementNV(s, s, apply_causal_mask, q_base, KEY_OFF);                                    \
-        coopMatPerElementNV(s, s, elem_exp2);                                                                 \
+        coopmat<float, WG, BR, BC, MACC> tile_max;                                                            \
+        coopMatReduceNV(tile_max, s, gl_CooperativeMatrixReduceRowNV, reduce_max);                            \
+        const coopmat<float, WG, BR, BC, MACC> old_max = row_max;                                             \
+        coopMatPerElementNV(row_max, tile_max, elem_max, old_max);                                            \
+        coopmat<float, WG, BR, BC, MACC> rescale;                                                             \
+        coopMatPerElementNV(rescale, old_max, elem_weight, row_max);                                          \
+        coopMatPerElementNV(s, s, elem_weight, row_max);                                                      \
         coopmat<float, WG, BR, BC, MACC> row_sum;                                                             \
         coopMatReduceNV(row_sum, s, gl_CooperativeMatrixReduceRowNV, reduce_add);                             \
-        row_running += row_sum;                                                                               \
+        row_running = row_running * rescale + row_sum;                                                        \
+        coopmat<float, WG, BR, HEAD_DIM, MACC> output_rescale;                                                \
+        coopMatReduceNV(output_rescale, rescale, gl_CooperativeMatrixReduceRowNV, reduce_max);                \
+        acc = acc * output_rescale;                                                                           \
         coopmat<float, WG, BR, BC, MACC> p_hi_f;                                                              \
         coopMatPerElementNV(p_hi_f, s, round_bfloat16);                                                       \
         coopmat<float, WG, BR, BC, MACC> p_lo_f = s - p_hi_f;                                                 \
