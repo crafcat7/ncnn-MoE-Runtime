@@ -659,9 +659,9 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
             }
         }
     }
-    for (auto& [name, tensor] : mapping)
+    for (auto& entry : mapping)
     {
-        auto added = compiled.weights.add(name, std::move(tensor));
+        auto added = compiled.weights.add(entry.first, std::move(entry.second));
         if (!added)
             return added.error();
     }
@@ -769,7 +769,8 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
             return Error{ErrorCode::UnsupportedModel, "backend capabilities do not provide an MXFP4 CPU expert kernel"};
         }
 
-        CompiledLayerPlan& layer_plan = compiled.net.layer_plans.emplace_back();
+        compiled.net.layer_plans.emplace_back();
+        CompiledLayerPlan& layer_plan = compiled.net.layer_plans.back();
         layer_plan.layer_id = layer_id;
         layer_plan.vulkan_device_index = choose_layer_device(use_vulkan_dense, dense_device_indices, device_layer_counts, smooth_device_scores, total_device_score);
         layer_plan.moe.top_k = moe.top_k;

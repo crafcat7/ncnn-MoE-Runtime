@@ -1,12 +1,11 @@
 #ifndef NCNN_MOE_CPU_H
 #define NCNN_MOE_CPU_H
 
-#include <condition_variable>
+#include "ncnn/moe/platform.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
-#include <mutex>
 #include <string>
 #include <thread>
 
@@ -36,12 +35,20 @@
 namespace ncnn {
 namespace moe {
 
-[[nodiscard]] uint64_t cpu_isa_flags() noexcept;
-[[nodiscard]] std::string cpu_isa_names(uint64_t flags);
-[[nodiscard]] uint32_t get_physical_cpu_count();
+NCNN_MOE_NODISCARD uint64_t cpu_isa_flags() noexcept;
+NCNN_MOE_NODISCARD std::string cpu_isa_names(uint64_t flags);
+NCNN_MOE_NODISCARD uint32_t get_physical_cpu_count();
 
-[[nodiscard]] uint64_t physical_memory_size() noexcept;
-[[nodiscard]] uint64_t available_memory_size() noexcept;
+NCNN_MOE_NODISCARD uint64_t physical_memory_size() noexcept;
+NCNN_MOE_NODISCARD uint64_t available_memory_size() noexcept;
+
+typedef void (*CpuTaskFunc)(void* userdata);
+
+struct CpuTaskItem
+{
+    CpuTaskFunc fn;
+    void* userdata;
+};
 
 class CpuTaskWorker
 {
@@ -49,18 +56,18 @@ public:
     explicit CpuTaskWorker(size_t maximum_outstanding_tasks);
     ~CpuTaskWorker();
 
-    CpuTaskWorker(const CpuTaskWorker&) = delete;
-    CpuTaskWorker& operator=(const CpuTaskWorker&) = delete;
-
-    [[nodiscard]] bool try_submit(std::function<void()> task);
+    NCNN_MOE_NODISCARD bool try_submit(CpuTaskFunc fn, void* userdata);
 
 private:
+    CpuTaskWorker(const CpuTaskWorker&);
+    CpuTaskWorker& operator=(const CpuTaskWorker&);
+
     void worker_loop();
 
     const size_t task_limit;
-    std::mutex mutex;
-    std::condition_variable task_ready;
-    std::deque<std::function<void()>> tasks;
+    Mutex mutex;
+    ConditionVariable task_ready;
+    std::deque<CpuTaskItem> tasks;
     std::thread worker;
     size_t outstanding_tasks = 0;
     bool stop = false;
@@ -68,13 +75,13 @@ private:
 
 struct CpuThreadBudget
 {
-    uint32_t num_threads = 1;
-    uint32_t num_io_threads = 1;
+    uint32_t num_threads;
+    uint32_t num_io_threads;
     // Staged teams can expand into the static I/O and service reservation.
-    uint32_t max_threads = 1;
+    uint32_t max_threads;
 };
 
-[[nodiscard]] CpuThreadBudget resolve_cpu_thread_budget(uint32_t num_io_threads = 0) noexcept;
+NCNN_MOE_NODISCARD CpuThreadBudget resolve_cpu_thread_budget(uint32_t num_io_threads = 0) noexcept;
 
 // Scopes thread limits and parallel wait time; explicit wait settings win,
 // and prior runtime state is restored.
@@ -84,19 +91,19 @@ public:
     CpuOpenMpThreadLimitScope() noexcept;
     ~CpuOpenMpThreadLimitScope() noexcept;
 
-    CpuOpenMpThreadLimitScope(const CpuOpenMpThreadLimitScope&) = delete;
-    CpuOpenMpThreadLimitScope& operator=(const CpuOpenMpThreadLimitScope&) = delete;
-
     void set(uint32_t limit) noexcept;
 
 private:
-    [[maybe_unused]] uint32_t previous = 0;
-    [[maybe_unused]] int previous_blocktime = 0;
-    [[maybe_unused]] bool restore_blocktime = false;
+    CpuOpenMpThreadLimitScope(const CpuOpenMpThreadLimitScope&);
+    CpuOpenMpThreadLimitScope& operator=(const CpuOpenMpThreadLimitScope&);
+
+    uint32_t previous = 0;
+    int previous_blocktime = 0;
+    bool restore_blocktime = false;
 };
 
 // Returns the current thread's OpenMP limit.
-[[nodiscard]] uint32_t cpu_openmp_thread_limit() noexcept;
+NCNN_MOE_NODISCARD uint32_t cpu_openmp_thread_limit() noexcept;
 
 // Leases compute capacity without creating threads or managing I/O workers.
 class CpuThreadBudgetController
@@ -105,56 +112,62 @@ public:
     class Lease
     {
     public:
-        Lease() = default;
+        Lease()
+            : owner(0),
+              count(0),
+              base_count(0)
+        {
+        }
         ~Lease();
-
-        Lease(const Lease&) = delete;
-        Lease& operator=(const Lease&) = delete;
 
         Lease(Lease&& other) noexcept;
         Lease& operator=(Lease&& other) noexcept;
 
-        [[nodiscard]] uint32_t size() const noexcept
+        NCNN_MOE_NODISCARD uint32_t size() const noexcept
         {
             return count;
         }
-        [[nodiscard]] bool empty() const noexcept
+        NCNN_MOE_NODISCARD bool empty() const noexcept
         {
             return count == 0;
         }
 
     private:
         friend class CpuThreadBudgetController;
+        Lease(const Lease&);
+        Lease& operator=(const Lease&);
         Lease(CpuThreadBudgetController* _owner, uint32_t _count, uint32_t _base_count) noexcept;
         void release() noexcept;
 
-        CpuThreadBudgetController* owner = nullptr;
-        uint32_t count = 0;
-        uint32_t base_count = 0;
+        CpuThreadBudgetController* owner;
+        uint32_t count;
+        uint32_t base_count;
     };
 
     explicit CpuThreadBudgetController(CpuThreadBudget _thread_budget) noexcept;
 
-    [[nodiscard]] const CpuThreadBudget& budget() const noexcept
+    NCNN_MOE_NODISCARD const CpuThreadBudget& budget() const noexcept
     {
         return thread_budget;
     }
 
-    // Workers use the base capacity; staged teams can also use extra capacity.
-    [[nodiscard]] Lease acquire_compute(uint32_t requested, bool use_extra_threads = true);
-    [[nodiscard]] Lease try_acquire_compute(uint32_t requested, bool use_extra_threads = true) noexcept;
-    [[nodiscard]] uint32_t available(bool use_extra_threads = true) const noexcept;
+    // Acquires up to requested compute threads, blocking until at least one is available.
+    NCNN_MOE_NODISCARD Lease acquire_compute(uint32_t requested, bool use_extra_threads = true);
+
+    // Attempts a lock-free non-blocking acquisition of up to requested compute threads.
+    NCNN_MOE_NODISCARD Lease try_acquire_compute(uint32_t requested, bool use_extra_threads = true) noexcept;
+
+    // Returns the number of currently available compute threads without locking.
+    NCNN_MOE_NODISCARD uint32_t available(bool use_extra_threads = true) const noexcept;
 
 private:
-    [[nodiscard]] uint32_t available_locked(bool use_extra_threads) const noexcept;
-    [[nodiscard]] Lease acquire_locked(uint32_t requested, bool use_extra_threads) noexcept;
     void release(const Lease& lease) noexcept;
 
     CpuThreadBudget thread_budget;
-    mutable std::mutex mutex;
-    std::condition_variable changed;
-    uint32_t active_threads = 0;
-    uint32_t active_base_threads = 0;
+    AtomicUint64 packed_state;
+    AtomicInt32 waiters;
+    mutable Mutex wait_mutex;
+    ConditionVariable changed;
 };
 
 // Pin the calling OpenMP worker to a distinct physical CPU core.  On Windows
@@ -163,10 +176,10 @@ private:
 void cpu_bind_thread() noexcept;
 
 // Select a team size for the given work shape.
-[[nodiscard]] uint32_t choose_cpu_team_size(uint64_t work_units,
-                                            uint32_t independent_work_items,
-                                            uint32_t threads_per_work_item,
-                                            uint32_t available_threads) noexcept;
+NCNN_MOE_NODISCARD uint32_t choose_cpu_team_size(uint64_t work_units,
+                                                 uint32_t independent_work_items,
+                                                 uint32_t threads_per_work_item,
+                                                 uint32_t available_threads) noexcept;
 
 } // namespace moe
 } // namespace ncnn

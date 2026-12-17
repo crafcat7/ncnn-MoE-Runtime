@@ -1,12 +1,12 @@
 #include "kernels/mxfp4.h"
 
 #include "kernels/cpu/cpu_ops.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
-#include <span>
 
 namespace ncnn {
 namespace moe {
@@ -22,12 +22,12 @@ static bool gguf_mxfp4_overlap(const uint8_t* first,
                                            : first_address - second_address < second_size;
 }
 
-bool unpack_gguf_mxfp4_rows(std::span<const uint8_t> source,
+bool unpack_gguf_mxfp4_rows(Span<const uint8_t> source,
                             size_t blocks_per_row,
                             size_t block_row_stride,
                             size_t scale_row_stride,
-                            std::span<uint8_t> blocks,
-                            std::span<uint8_t> scales) noexcept
+                            Span<uint8_t> blocks,
+                            Span<uint8_t> scales) noexcept
 {
     if (source.empty() || source.size() % 17 != 0 || blocks_per_row == 0
         || source.size() / 17 % blocks_per_row != 0)
@@ -65,9 +65,9 @@ bool unpack_gguf_mxfp4_rows(std::span<const uint8_t> source,
     return true;
 }
 
-bool unpack_gguf_mxfp4(std::span<const uint8_t> source,
-                       std::span<uint8_t> blocks,
-                       std::span<uint8_t> scales) noexcept
+bool unpack_gguf_mxfp4(Span<const uint8_t> source,
+                       Span<uint8_t> blocks,
+                       Span<uint8_t> scales) noexcept
 {
     if (source.empty() || source.size() % 17 != 0
         || scales.size() != source.size() / 17 || blocks.size() != scales.size() * 16)
@@ -75,9 +75,9 @@ bool unpack_gguf_mxfp4(std::span<const uint8_t> source,
     return unpack_gguf_mxfp4_rows(source, scales.size(), blocks.size(), scales.size(), blocks, scales);
 }
 
-bool pack_gguf_mxfp4(std::span<const uint8_t> blocks,
-                     std::span<const uint8_t> scales,
-                     std::span<uint8_t> destination) noexcept
+bool pack_gguf_mxfp4(Span<const uint8_t> blocks,
+                     Span<const uint8_t> scales,
+                     Span<uint8_t> destination) noexcept
 {
     if (scales.empty() || scales.size() > std::numeric_limits<size_t>::max() / 17
         || blocks.size() != scales.size() * 16 || destination.size() != scales.size() * 17
@@ -106,8 +106,8 @@ void mxfp4_dequantize_block(const uint8_t* packed, uint8_t scale, float* output)
 {
     if (!packed || !output)
         return;
-    static constexpr float doubled_e2m1[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-                                               -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+    static const float doubled_e2m1[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+                                           -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     const uint32_t scale_bits = scale < 2 ? (UINT32_C(0x00200000) << scale)
                                           : (static_cast<uint32_t>(scale - 1) << 23);
     float block_scale = 0.0f;

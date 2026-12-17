@@ -2,6 +2,7 @@
 #define NCNN_MOE_DENSEOPERATOR_H
 
 #include "kernels/activationbuffer.h"
+#include "ncnn/moe/platform.h"
 
 #include <cstdint>
 #include <vector>
@@ -24,17 +25,19 @@ namespace moe {
 class DenseOperator
 {
 public:
-    virtual ~DenseOperator() = default;
+    virtual ~DenseOperator()
+    {
+    }
 
-    [[nodiscard]] virtual bool valid() const noexcept = 0;
-    [[nodiscard]] virtual DType dtype() const noexcept = 0;
-    [[nodiscard]] virtual bool forward(const ActivationBuffer& input,
-                                       ActivationBuffer& output) const = 0;
-    [[nodiscard]] virtual bool record(const ncnn::VkMat& input,
-                                      ncnn::VkMat& output,
-                                      ncnn::VkCompute& command,
-                                      const ncnn::Option& opt,
-                                      std::vector<ncnn::VkMat>& float8_workspace) const
+    NCNN_MOE_NODISCARD virtual bool valid() const noexcept = 0;
+    NCNN_MOE_NODISCARD virtual DType dtype() const noexcept = 0;
+    NCNN_MOE_NODISCARD virtual bool forward(const ActivationBuffer& input,
+                                            ActivationBuffer& output) const = 0;
+    NCNN_MOE_NODISCARD virtual bool record(const ncnn::VkMat& input,
+                                           ncnn::VkMat& output,
+                                           ncnn::VkCompute& command,
+                                           const ncnn::Option& opt,
+                                           std::vector<ncnn::VkMat>& float8_workspace) const
     {
         (void)input;
         (void)output;
@@ -43,14 +46,14 @@ public:
         (void)float8_workspace;
         return false;
     }
-    [[nodiscard]] virtual bool record_slice(const ncnn::VkMat& input,
-                                            ncnn::VkMat& output,
-                                            ncnn::VkCompute& command,
-                                            uint32_t output_column_offset,
-                                            uint32_t output_stride,
-                                            std::vector<ncnn::VkMat>& float8_workspace,
-                                            std::vector<ncnn::VkMat>& bindings,
-                                            std::vector<ncnn::vk_constant_type>& constants) const
+    NCNN_MOE_NODISCARD virtual bool record_slice(const ncnn::VkMat& input,
+                                                 ncnn::VkMat& output,
+                                                 ncnn::VkCompute& command,
+                                                 uint32_t output_column_offset,
+                                                 uint32_t output_stride,
+                                                 std::vector<ncnn::VkMat>& float8_workspace,
+                                                 std::vector<ncnn::VkMat>& bindings,
+                                                 std::vector<ncnn::vk_constant_type>& constants) const
     {
         (void)input;
         (void)output;
@@ -62,8 +65,8 @@ public:
         (void)constants;
         return false;
     }
-    [[nodiscard]] virtual uint32_t input_columns() const noexcept = 0;
-    [[nodiscard]] virtual uint32_t output_columns() const noexcept = 0;
+    NCNN_MOE_NODISCARD virtual uint32_t input_columns() const noexcept = 0;
+    NCNN_MOE_NODISCARD virtual uint32_t output_columns() const noexcept = 0;
 };
 
 } // namespace moe

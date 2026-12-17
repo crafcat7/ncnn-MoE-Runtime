@@ -1,0 +1,149 @@
+#version 450
+
+// Decode fusion for Qwen4's gated-residual hyperconnection. A gated-residual
+// pre step normally records four extra kernels after the down+inject
+// projection: SwiGLU on the low-rank projection, injection extraction, the
+// Q8_0 up projection, and the per-copy gated reduction. This shader performs
+// all four in one dispatch:
+//   low = silu(projected[0..low_rank) / copies)
+//   mixed[c, i] = up_q8[c * hidden + i, :] . low
+//   reduced[i] = sum_c normalized[c, i] * sigmoid(mixed[c, i]) / copies
+//   injection[c] = 2 * sigmoid(projected[low_rank + c] / copies)
+// Qwen4 has four hyper-connection copies and a 256-column Q8_0 low-rank up
+// matrix. One warp owns one hidden column and all four copies; each lane caches
+// the two Q8_0 input vectors once and reuses them for the four weight rows, so
+// SwiGLU is evaluated once per warp instead of four times per output row.
+// Other configurations keep the generic path.
+
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer weight_blob
+{
+    uint weights[];
+};
+layout(binding = 1) readonly buffer projected_blob
+{
+    vec4 projected[];
+};
+layout(binding = 2) readonly buffer normalized_blob
+{
+    float normalized[];
+};
+layout(binding = 3) writeonly buffer injection_blob
+{
+    float injection[];
+};
+layout(binding = 4) writeonly buffer reduced_blob
+{
+    float reduced[];
+};
+
+layout(push_constant) uniform parameter
+{
+    uint hidden_size;
+    uint low_rank;
+    uint copies;
+    uint rows;
+    uint projected_vec4_stride;
+}
+p;
+
+float sigmoid(float x)
+{
+    return 1.0 / (1.0 + exp(-x));
+}
+
+vec4 sigmoid(vec4 x)
+{
+    return 1.0 / (1.0 + exp(-x));
+}
+
+float q8_step_odd(uint scale_word, uint code_word, vec4 low)
+{
+    const float scale = unpackHalf2x16(weights[scale_word]).y;
+    vec4 codes = unpackUnorm4x8(weights[code_word]) * 255.0;
+    codes -= 256.0 * step(vec4(128.0), codes);
+    return scale * dot(codes, low);
+}
+
+float q8_step_even(uint scale_word, uint code_word, vec4 low)
+{
+    const float scale = unpackHalf2x16(weights[scale_word]).x;
+    const uint code = (weights[code_word] >> 16u) | (weights[code_word + 1u] << 16u);
+    vec4 codes = unpackUnorm4x8(code) * 255.0;
+    codes -= 256.0 * step(vec4(128.0), codes);
+    return scale * dot(codes, low);
+}
+
+void main()
+{
+    const uint warp = gl_LocalInvocationID.x >> 5u;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint row = gl_WorkGroupID.y;
+    const uint hidden_index = gl_WorkGroupID.x * 4u + warp;
+    if (hidden_index >= p.hidden_size || row >= p.rows)
+        return;
+
+    // low_rank is fixed at 256 by the host gate: two 128-column Q8_0 steps per
+    // rank row. The low-rank input is identical for all copies and all weight
+    // rows, so each lane transforms its eight values once.
+    const uint input_index = row * p.projected_vec4_stride + lane;
+    const vec4 raw0 = projected[input_index];
+    const vec4 raw1 = projected[input_index + 32u];
+    const vec4 x0 = raw0 / float(p.copies);
+    const vec4 x1 = raw1 / float(p.copies);
+    const vec4 low0 = x0 * sigmoid(x0);
+    const vec4 low1 = x1 * sigmoid(x1);
+
+    const uint blocks_per_row = p.low_rank >> 5u;
+    const uint block_offset = (lane >> 3u) * 34u;
+    const uint odd = (lane >> 3u) & 1u;
+    float gate_sum = 0.0;
+
+    for (uint copy = 0u; copy < 4u; ++copy)
+    {
+        const uint output_column = copy * p.hidden_size + hidden_index;
+        const uint row_bytes = output_column * blocks_per_row * 34u;
+        const uint scale_word = (row_bytes + block_offset) >> 2u;
+        const uint code_word = (row_bytes + block_offset + 2u + (lane & 7u) * 4u) >> 2u;
+        float sum;
+        if (odd != 0u)
+        {
+            sum = q8_step_odd(scale_word, code_word, low0)
+                  + q8_step_odd(scale_word + 34u, code_word + 34u, low1);
+        }
+        else
+        {
+            sum = q8_step_even(scale_word, code_word, low0)
+                  + q8_step_even(scale_word + 34u, code_word + 34u, low1);
+        }
+
+        float total = 0.0;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+        total = subgroupAdd(sum);
+#endif
+        if (lane == 0u)
+        {
+            const float normal = normalized[(row * p.copies + copy) * p.hidden_size + hidden_index];
+            gate_sum += normal * sigmoid(total) / float(p.copies);
+        }
+    }
+
+    if (lane == 0u)
+    {
+        reduced[row * p.hidden_size + hidden_index] = gate_sum;
+        if (hidden_index == 0u)
+        {
+            const vec4 inject = projected[row * p.projected_vec4_stride + (p.low_rank >> 2u)];
+            injection[row * p.copies + 0u] = 2.0 * sigmoid(inject.x / float(p.copies));
+            injection[row * p.copies + 1u] = 2.0 * sigmoid(inject.y / float(p.copies));
+            injection[row * p.copies + 2u] = 2.0 * sigmoid(inject.z / float(p.copies));
+            injection[row * p.copies + 3u] = 2.0 * sigmoid(inject.w / float(p.copies));
+        }
+    }
+}

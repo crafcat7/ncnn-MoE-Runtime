@@ -3,19 +3,13 @@
 
 #include "ncnn/moe/model.h"
 #include "ncnn/moe/option.h"
-#include "ncnn/moe/result.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/scheduler.h"
 #include "ncnn/moe/session.h"
 #include "ncnn/moe/types.h"
 
-#include <filesystem>
-#include <memory>
+#include <stdint.h>
 #include <vector>
-
-namespace ncnn {
-namespace moe {
-
-class ModelAdapter;
 
 // Runtime capability bit positions.
 #define NCNN_MOE_RUNTIME_CPU_BIT              0
@@ -51,6 +45,12 @@ class ModelAdapter;
 #define NCNN_MOE_ISA_ARM_I8MM_BIT        12
 #define NCNN_MOE_ISA_ARM_FP16_BIT        13
 #define NCNN_MOE_ISA_ARM_BF16_BIT        14
+
+namespace ncnn {
+namespace moe {
+
+class ModelAdapter;
+class RuntimePrivate;
 
 // Runtime capability flags.
 enum RuntimeFlag : uint32_t
@@ -95,47 +95,76 @@ enum CpuIsaFlag : uint64_t
 
 struct RuntimeInfo
 {
-    uint64_t physical_memory_size = 0;
-    uint64_t available_memory_size = 0;
+    RuntimeInfo()
+        : physical_memory_size(0),
+          available_memory_size(0),
+          cpu_count(1),
+          physical_cpu_count(1),
+          num_threads(1),
+          cpu_linear_num_threads(1),
+          float8_linear_row_group_size(1),
+          mxfp4_decode_row_pair_group_size(1),
+          cpu_isa_flags(0),
+          default_gpu_index(0),
+          flags(RuntimeCpu | RuntimeMxfp4Cpu | RuntimeCrossSession)
+    {
+    }
 
-    uint32_t cpu_count = 1;
-    uint32_t physical_cpu_count = 1;
-    uint32_t num_threads = 1;
-    uint32_t cpu_linear_num_threads = 1;
-    uint32_t float8_linear_row_group_size = 1;
-    uint32_t mxfp4_decode_row_pair_group_size = 1;
-    uint64_t cpu_isa_flags = 0;
+    uint64_t physical_memory_size;
+    uint64_t available_memory_size;
 
-    uint32_t default_gpu_index = 0;
+    uint32_t cpu_count;
+    uint32_t physical_cpu_count;
+    uint32_t num_threads;
+    uint32_t cpu_linear_num_threads;
+    uint32_t float8_linear_row_group_size;
+    uint32_t mxfp4_decode_row_pair_group_size;
+    uint64_t cpu_isa_flags;
+
+    uint32_t default_gpu_index;
     std::vector<GpuInfo> gpu_infos;
 
-    uint32_t flags = RuntimeCpu | RuntimeMxfp4Cpu | RuntimeCrossSession;
+    uint32_t flags;
 };
 
+// discovers hardware capabilities, loads models, and creates sessions
 class Runtime
 {
 public:
     Runtime();
+    virtual ~Runtime();
 
-    [[nodiscard]] const RuntimeInfo& info() const noexcept
-    {
-        return runtime_info;
-    }
+    // release adapters and error state
+    void clear();
 
-    void register_adapter(std::shared_ptr<ModelAdapter> adapter);
+    const RuntimeInfo& info() const;
 
-    [[nodiscard]] Result<ModelPtr> load_model(const std::filesystem::path& model_path, const Option& opt = {});
+    // register model adapter and transfer ownership to Runtime
+    void register_adapter(ModelAdapter* adapter);
 
-    // Synchronization point for warm-up and traffic transitions.
-    [[nodiscard]] Result<void> synchronize_model_caches(const ModelPtr& model);
+    // load model package into out_model
+    // return 0 if success
+    int load_model(const char* model_path, Model* out_model, const LoadOption& opt = LoadOption());
 
-    [[nodiscard]] Result<SessionPtr> create_session(const ModelPtr& model, const SessionOptions& opt = {});
+    // wait for background expert cache/upload work on model
+    // return 0 if success
+    int synchronize_model_caches(const Model* model);
 
-    [[nodiscard]] Result<BatchSchedulerPtr> create_scheduler(const SchedulerOptions& opt = {});
+    // create session for model
+    // return 0 if success
+    int create_session(const Model* model, Session* out_session, const SessionOptions& opt = SessionOptions());
+
+    // create batch scheduler
+    // return 0 if success
+    int create_scheduler(BatchScheduler* out_scheduler, const SchedulerOptions& opt = SchedulerOptions());
+
+    const char* last_error() const;
 
 private:
-    std::vector<std::shared_ptr<ModelAdapter>> adapters;
-    RuntimeInfo runtime_info;
+    Runtime(const Runtime&);
+    Runtime& operator=(const Runtime&);
+
+    RuntimePrivate* const d;
 };
 
 } // namespace moe

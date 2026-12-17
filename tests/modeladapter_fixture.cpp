@@ -1,7 +1,12 @@
 #include "modeladapter_fixture.h"
+#include "testutil.h"
 
 #include "kernels/activationbuffer.h"
 #include "models/tensornames.h"
+
+#include "ncnn/moe/compat.h"
+
+#include <stdio.h>
 
 #include <cstring>
 #include <fstream>
@@ -11,6 +16,60 @@
 
 namespace ncnn {
 namespace moe {
+
+bool SessionTestPackage::init(const char* prefix, bool truncated_weights)
+{
+    dir = test_make_temp_dir(prefix);
+    if (dir.empty())
+        return false;
+
+    const std::string manifest_path = dir + "/config.json";
+    FILE* manifest = fopen(manifest_path.c_str(), "wb");
+    if (!manifest)
+        return false;
+    const char json[] = "{\n"
+                        "  \"model_type\": \"test_moe\",\n"
+                        "  \"vocabulary_size\": 4,\n"
+                        "  \"hidden_size\": 2,\n"
+                        "  \"intermediate_size\": 2,\n"
+                        "  \"layer_count\": 1,\n"
+                        "  \"expert_count\": 2,\n"
+                        "  \"experts_per_token\": 1,\n"
+                        "  \"expert_activation\": \"relu\",\n"
+                        "  \"expert_layout\": \"up_down\",\n"
+                        "  \"normalize_topk_weights\": true,\n"
+                        "  \"use_expert_bias\": false,\n"
+                        "  \"norm_epsilon\": 0.00001,\n"
+                        "  \"weights_file\": \"model.test.bin\"\n"
+                        "}\n";
+    const size_t json_len = sizeof(json) - 1;
+    const bool manifest_ok = fwrite(json, 1, json_len, manifest) == json_len;
+    fclose(manifest);
+    if (!manifest_ok)
+        return false;
+
+    const std::string weights_path = dir + "/model.test.bin";
+    FILE* weights = fopen(weights_path.c_str(), "wb");
+    if (!weights)
+        return false;
+
+    static const float values[] = {
+        1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, -1.0f, 0.0f,
+        1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f,
+        0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f,
+        0.0f, 1.0f, 2.0f, 0.0f, 0.0f, 2.0f, 1.0f, 1.0f,
+        1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, -1.0f, 0.0f};
+    const size_t count = truncated_weights ? 1 : sizeof(values) / sizeof(values[0]);
+    const bool ok = fwrite(values, sizeof(float), count, weights) == count;
+    fclose(weights);
+    return ok;
+}
+
+void SessionTestPackage::cleanup()
+{
+    test_remove_temp_dir(dir);
+    dir.clear();
+}
 
 std::vector<std::vector<float>> batch_to_vectors(const ActivationBuffer& batch)
 {
@@ -125,9 +184,9 @@ static Result<DType> parse_kv_cache_dtype(const std::string& value)
     return Error{ErrorCode::InvalidModel, "unsupported kv_cache_dtype: " + value};
 }
 
-static Result<std::vector<uint8_t>> read_binary_file(const std::filesystem::path& path)
+static Result<std::vector<uint8_t>> read_binary_file(const FilePath& path)
 {
-    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    std::ifstream stream = fs_open_ifstream(path, std::ios::binary | std::ios::ate);
     if (!stream)
         return Error{ErrorCode::IoError, "cannot open weights: " + path.string()};
 
@@ -213,12 +272,12 @@ public:
         return tensor;
     }
 
-    [[nodiscard]] bool exhausted() const noexcept
+    NCNN_MOE_NODISCARD bool exhausted() const noexcept
     {
         return offset_ == bytes_.size();
     }
 
-    [[nodiscard]] size_t remaining() const noexcept
+    NCNN_MOE_NODISCARD size_t remaining() const noexcept
     {
         return bytes_.size() - offset_;
     }

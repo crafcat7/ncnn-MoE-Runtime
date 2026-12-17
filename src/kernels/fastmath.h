@@ -1,7 +1,8 @@
 #ifndef NCNN_MOE_FASTMATH_H
 #define NCNN_MOE_FASTMATH_H
 
-#include <bit>
+#include "ncnn/moe/platform.h"
+
 #include <cmath>
 #include <cstdint>
 
@@ -26,8 +27,8 @@ inline float float_approximate_exp(float value) noexcept
     // exp(value) = 2^i * exp(f), f in approximately [-log(2)/2, log(2)/2].
     // The magic rounding constant is the same technique used by ncnn's x86
     // exp kernels and avoids a scalar libm round call.
-    constexpr float inverse_log_two = 0x1.715476p+0f;
-    constexpr float rounding = 0x1.8p23f;
+    const float inverse_log_two = 0x1.715476p+0f;
+    const float rounding = 0x1.8p23f;
     const float exponent = std::fma(value, inverse_log_two, rounding) - rounding;
     const float remainder = std::fma(exponent,
                                      -0x1.62e4p-1f,
@@ -47,8 +48,8 @@ inline float float_approximate_exp(float value) noexcept
     // Split the scale for negative exponents so subnormal results do not
     // require constructing an invalid normal exponent in one operation.
     const uint32_t underflow_bias = exponent_integer > 0 ? 0u : 0x83000000u;
-    const float scale_high = std::bit_cast<float>(0x7f000000u + underflow_bias);
-    const float scale_low = std::bit_cast<float>(exponent_bits - underflow_bias);
+    const float scale_high = bit_cast_u32_to_f32(0x7f000000u + underflow_bias);
+    const float scale_low = bit_cast_u32_to_f32(exponent_bits - underflow_bias);
     return (polynomial * scale_high) * scale_low;
 }
 

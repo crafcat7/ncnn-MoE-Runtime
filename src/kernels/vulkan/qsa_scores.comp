@@ -17,6 +17,9 @@ layout(push_constant) uniform parameter
     uint blocks;
     uint heads;
     uint dimension;
+    uint previous_tokens;
+    uint ratio;
+    uint top_k;
 }
 p;
 shared float partial[32];
@@ -27,7 +30,9 @@ void main()
     const uint block = unit % p.blocks;
     const uint row = unit / p.blocks;
     const uint lane = gl_LocalInvocationID.x;
-    if (block >= p.blocks || row >= p.rows)
+    // The whole workgroup skips dense rows and future blocks.
+    const uint visible = (p.previous_tokens + row + 1u) / p.ratio;
+    if (row >= p.rows || visible <= p.top_k || block >= visible)
         return;
     float score = 0.0;
     for (uint head = 0u; head < p.heads; ++head)

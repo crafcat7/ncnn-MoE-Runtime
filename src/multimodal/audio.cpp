@@ -4,6 +4,7 @@
 #include "kernels/ops_internal.h"
 #include "kernels/vector.h"
 #include "models/safetensors.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -35,7 +36,7 @@ static void fft_radix2(float* re, float* im, uint32_t n) noexcept
             std::swap(im[i], im[j]);
         }
     }
-    constexpr float two_pi = 6.28318530717958647692f;
+    const float two_pi = 6.28318530717958647692f;
     for (uint32_t len = 2; len <= n; len <<= 1)
     {
         const uint32_t half = len >> 1;
@@ -64,7 +65,7 @@ static void fft_radix2(float* re, float* im, uint32_t n) noexcept
     }
 }
 
-Result<std::vector<float>> wav_to_mel(std::span<const uint8_t> wav, uint32_t mel_bins, uint32_t& frames)
+Result<std::vector<float>> wav_to_mel(Span<const uint8_t> wav, uint32_t mel_bins, uint32_t& frames)
 {
     if (mel_bins == 0 || wav.size() < 44)
         return Error{ErrorCode::InvalidArgument, "invalid WAV buffer or mel bin count"};
@@ -127,7 +128,7 @@ Result<std::vector<float>> wav_to_mel(std::span<const uint8_t> wav, uint32_t mel
         mono[i] = sum * inv_norm;
     }
 
-    constexpr uint32_t target_rate = 16000;
+    const uint32_t target_rate = 16000;
     std::vector<float> samples;
     if (sample_rate != target_rate)
     {
@@ -148,17 +149,17 @@ Result<std::vector<float>> wav_to_mel(std::span<const uint8_t> wav, uint32_t mel
         samples.swap(mono);
     }
 
-    constexpr uint32_t win_len = 400;
-    constexpr uint32_t hop_len = 160;
-    constexpr uint32_t n_fft = 512;
-    constexpr uint32_t spec_bins = n_fft / 2 + 1;
+    const uint32_t win_len = 400;
+    const uint32_t hop_len = 160;
+    const uint32_t n_fft = 512;
+    const uint32_t spec_bins = n_fft / 2 + 1;
     if (samples.size() < win_len)
         samples.resize(win_len, 0.0f);
 
     frames = static_cast<uint32_t>(1 + (samples.size() - win_len) / hop_len);
 
     std::vector<float> hann(win_len);
-    constexpr float two_pi = 6.28318530717958647692f;
+    const float two_pi = 6.28318530717958647692f;
     for (uint32_t i = 0; i < win_len; ++i)
         hann[i] = 0.5f - 0.5f * std::cos(two_pi * static_cast<float>(i) / static_cast<float>(win_len));
 
@@ -234,7 +235,7 @@ static Result<std::vector<float>> conv2d(const std::vector<float>& w,
                                          const std::vector<float>& nw,
                                          const std::vector<float>& nb,
                                          float eps,
-                                         std::span<const float> in,
+                                         Span<const float> in,
                                          uint32_t in_h,
                                          uint32_t in_w,
                                          uint32_t& out_h,
@@ -444,9 +445,25 @@ Result<void> MmEngine::load_aud()
     return {};
 }
 
-Result<AudOut> MmEngine::enc_mel(std::span<const float> mel, uint32_t frames, uint32_t bins)
+Result<AudOut> MmEngine::enc_mel(Span<const float> mel, uint32_t frames, uint32_t bins)
 {
-    const std::lock_guard<std::mutex> lock(m_mu);
+    m_mu.lock();
+    Result<AudOut> result = Error{ErrorCode::InternalError, "Audio forward failed"};
+    try
+    {
+        result = enc_mel_locked(mel, frames, bins);
+    }
+    catch (...)
+    {
+        m_mu.unlock();
+        throw;
+    }
+    m_mu.unlock();
+    return result;
+}
+
+Result<AudOut> MmEngine::enc_mel_locked(Span<const float> mel, uint32_t frames, uint32_t bins)
+{
     auto st = load_aud();
     if (!st)
         return st.error();
@@ -463,7 +480,7 @@ Result<AudOut> MmEngine::enc_mel(std::span<const float> mel, uint32_t frames, ui
         if (!sub0)
             return sub0.error();
         auto sub1 = conv2d(m_c1_w, m_c1_out, m_c0_out, m_c1_k, m_c1_b, m_n1_w, m_n1_b, a.eps,
-                           std::span<const float>(sub0.value()), c0_h, c0_w, c1_h, c1_w);
+                           Span<const float>(sub0.value()), c0_h, c0_w, c1_h, c1_w);
         if (!sub1)
             return sub1.error();
 

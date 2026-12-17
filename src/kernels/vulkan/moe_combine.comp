@@ -10,7 +10,7 @@ layout(push_constant) uniform parameter
 {
     uint columns;
     uint rows;
-    uint route_count;
+    uint route_offset;
     uint shared_source;
     uint initialize;
 }
@@ -24,23 +24,15 @@ void main()
     precise float sum = p.initialize != 0 ? 0.0 : output_data[index];
     if (p.shared_source == 1)
         sum += source_data[index];
-    else if (p.shared_source == 2)
+    else
     {
-        const uint pair_offset = p.rows + 1;
-        for (uint route = route_data[row]; route < route_data[row + 1]; ++route)
+        const uint offset = p.route_offset + row;
+        const uint pair_offset = p.route_offset + p.rows + 1;
+        for (uint route = route_data[offset]; route < route_data[offset + 1]; ++route)
         {
             const uint pair = pair_offset + route * 2;
             const uint source_row = route_data[pair];
             precise float product = uintBitsToFloat(route_data[pair + 1]) * source_data[source_row * p.columns + column];
-            sum += product;
-        }
-    }
-    else
-    {
-        for (uint route = 0; route < p.route_count; ++route)
-        {
-            if (route_data[route * 2] != row) continue;
-            precise float product = uintBitsToFloat(route_data[route * 2 + 1]) * source_data[route * p.columns + column];
             sum += product;
         }
     }

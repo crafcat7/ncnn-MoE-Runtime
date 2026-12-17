@@ -12,16 +12,21 @@
 #include <string>
 #include <vector>
 
+#define NCNN_MOE_BACKEND_CPU_BIT           0
+#define NCNN_MOE_BACKEND_VULKAN_BIT        1
+#define NCNN_MOE_LAYER_CPU_PREFETCH_BIT    0
+#define NCNN_MOE_LAYER_REQUEST_EXPERTS_BIT 1
+
 namespace ncnn {
 namespace moe {
 
 struct CompiledModel;
 
-using LayerId = uint32_t;
-using BlobId = uint32_t;
-inline constexpr LayerId invalid_layer_id = std::numeric_limits<LayerId>::max();
-inline constexpr BlobId invalid_blob_id = std::numeric_limits<BlobId>::max();
-inline constexpr uint32_t invalid_plan_index = std::numeric_limits<uint32_t>::max();
+typedef uint32_t LayerId;
+typedef uint32_t BlobId;
+static const LayerId invalid_layer_id = 0xffffffffu;
+static const BlobId invalid_blob_id = 0xffffffffu;
+static const uint32_t invalid_plan_index = 0xffffffffu;
 
 enum class LayerKind
 {
@@ -37,17 +42,11 @@ enum class LayerKind
     LmHead
 };
 
-#define NCNN_MOE_BACKEND_CPU_BIT    0
-#define NCNN_MOE_BACKEND_VULKAN_BIT 1
-
 enum ExecutionBackendMask : uint32_t
 {
     ExecutionBackendCpu = UINT32_C(1) << NCNN_MOE_BACKEND_CPU_BIT,
     ExecutionBackendVulkan = UINT32_C(1) << NCNN_MOE_BACKEND_VULKAN_BIT
 };
-
-#define NCNN_MOE_LAYER_CPU_PREFETCH_BIT    0
-#define NCNN_MOE_LAYER_REQUEST_EXPERTS_BIT 1
 
 enum LayerFlag : uint32_t
 {
@@ -96,16 +95,16 @@ struct Net
     std::vector<CompiledLayerPlan> layer_plans;
     std::vector<LayerId> order;
 
-    [[nodiscard]] Result<void> validate_order() const;
+    NCNN_MOE_NODISCARD Result<void> validate_order() const;
 };
 
 // Selects backends in place and fills net.order. Callers provide a fresh,
 // discardable net when constructing a model; discard the owning model on
 // failure.
-[[nodiscard]] Result<void> schedule_graph(Net& net, uint32_t available_backends);
+NCNN_MOE_NODISCARD Result<void> schedule_graph(Net& net, uint32_t available_backends);
 
 // Build and schedule the target and speculative graph regions.
-[[nodiscard]] Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts);
+NCNN_MOE_NODISCARD Result<void> build_graph(CompiledModel& compiled, bool use_vulkan_experts);
 
 } // namespace moe
 } // namespace ncnn

@@ -6,33 +6,21 @@
 #include <cstdint>
 #include <vector>
 
-namespace ncnn {
-namespace moe {
-
-// Model loading option flags are kept in this public header. Retired bit 6
-// stays unused; resident Vulkan dense host storage is reclaimed automatically.
+// Model loading option flags are kept in this public header. Retired bit 6 is
+// reused as the opt-in Expert timing switch; resident Vulkan dense host storage
+// is reclaimed automatically.
 #define NCNN_MOE_OPTION_DISABLE_VICTIM_EXEC_BIT 0
 #define NCNN_MOE_OPTION_ROUTER_PRED_BIT         1
 #define NCNN_MOE_OPTION_FORWARD_ARC_BIT         2
 #define NCNN_MOE_OPTION_RANK_ADAPT_BIT          3
 #define NCNN_MOE_OPTION_READ_MERGE_BIT          4
 #define NCNN_MOE_OPTION_ASYNC_ROUTER_PRED_BIT   5
+#define NCNN_MOE_OPTION_PROFILE_EXPERT_TIME_BIT 6
 #define NCNN_MOE_OPTION_DISABLE_GPU_EXPERT_BIT  7
-
-enum OptionFlag : uint32_t
-{
-    OptionDisableGpuVictimExecution = UINT32_C(1) << NCNN_MOE_OPTION_DISABLE_VICTIM_EXEC_BIT,
-    OptionRouterPrediction = UINT32_C(1) << NCNN_MOE_OPTION_ROUTER_PRED_BIT,
-    OptionForwardAwareCache = UINT32_C(1) << NCNN_MOE_OPTION_FORWARD_ARC_BIT,
-    OptionRankAdaptivePrefetch = UINT32_C(1) << NCNN_MOE_OPTION_RANK_ADAPT_BIT,
-    OptionCrossExpertReadCoalescing = UINT32_C(1) << NCNN_MOE_OPTION_READ_MERGE_BIT,
-    OptionAsyncRouterPrediction = UINT32_C(1) << NCNN_MOE_OPTION_ASYNC_ROUTER_PRED_BIT,
-    OptionDisableGpuExpertExecution = UINT32_C(1) << NCNN_MOE_OPTION_DISABLE_GPU_EXPERT_BIT
-};
 
 // Algorithm and backend choices use a separate bitmap from storage policy.
 // Normalization, GatedDelta and row/group scheduling are automatic. Retired
-// bits 0, 2, 3, 5, 9, 11, 12, 13, 14, 15, 16, 20, 25, 26, 28-31, 42 and 44
+// bits 0, 2, 3, 5, 9, 11, 12, 13, 14, 15, 16, 20, 25, 26, 28-31 and 42
 // stay unused so remaining flag values do not change.
 #define NCNN_MOE_OPT_CPU_FAST_SILU_BIT                1
 #define NCNN_MOE_OPT_CPU_FLOAT8_BF16_DOT_BIT          4
@@ -59,9 +47,26 @@ enum OptionFlag : uint32_t
 #define NCNN_MOE_OPT_VULKAN_QNK_BIT                   40
 #define NCNN_MOE_OPT_CPU_PACKED_WEIGHTS_BIT           41
 #define NCNN_MOE_OPT_VULKAN_MXFP4_ROW_TILE_BIT        43
+#define NCNN_MOE_OPT_VULKAN_DENSE_DECODE_BIT          44
 #define NCNN_MOE_OPT_VULKAN_SHARED_EXPERT_OVERLAP_BIT 45
 #define NCNN_MOE_OPT_CPU_FLASH_ATTENTION_F16_BIT      46
 #define NCNN_MOE_OPT_CPU_INT8_ACTIVATION_BIT          47
+
+namespace ncnn {
+namespace moe {
+
+enum OptionFlag : uint32_t
+{
+    OptionDisableGpuVictimExecution = UINT32_C(1) << NCNN_MOE_OPTION_DISABLE_VICTIM_EXEC_BIT,
+    OptionRouterPrediction = UINT32_C(1) << NCNN_MOE_OPTION_ROUTER_PRED_BIT,
+    OptionForwardAwareCache = UINT32_C(1) << NCNN_MOE_OPTION_FORWARD_ARC_BIT,
+    OptionRankAdaptivePrefetch = UINT32_C(1) << NCNN_MOE_OPTION_RANK_ADAPT_BIT,
+    OptionCrossExpertReadCoalescing = UINT32_C(1) << NCNN_MOE_OPTION_READ_MERGE_BIT,
+    OptionAsyncRouterPrediction = UINT32_C(1) << NCNN_MOE_OPTION_ASYNC_ROUTER_PRED_BIT,
+    // enable per-layer expert and node timing into SessionStatistics
+    OptionProfileExpertTime = UINT32_C(1) << NCNN_MOE_OPTION_PROFILE_EXPERT_TIME_BIT,
+    OptionDisableGpuExpertExecution = UINT32_C(1) << NCNN_MOE_OPTION_DISABLE_GPU_EXPERT_BIT
+};
 
 enum OptimizationFlag : uint64_t
 {
@@ -89,6 +94,8 @@ enum OptimizationFlag : uint64_t
     OptimizationVulkanIndexedExperts = UINT64_C(1) << NCNN_MOE_OPT_VULKAN_INDEXED_EXPERTS_BIT,
     OptimizationVulkanQnK = UINT64_C(1) << NCNN_MOE_OPT_VULKAN_QNK_BIT,
     OptimizationVulkanMxfp4RowTile = UINT64_C(1) << NCNN_MOE_OPT_VULKAN_MXFP4_ROW_TILE_BIT,
+    // decode quantized dense projections to f16 for cm2 prefill
+    OptimizationVulkanDenseDecodeF16 = UINT64_C(1) << NCNN_MOE_OPT_VULKAN_DENSE_DECODE_BIT,
     OptimizationVulkanSharedExpertOverlap = UINT64_C(1) << NCNN_MOE_OPT_VULKAN_SHARED_EXPERT_OVERLAP_BIT,
     // Internal execution bit; callers enable CPU packed weights by setting
     // OptimizationCpuPackedWeights in LoadOption::optimization_flags.
@@ -104,41 +111,41 @@ enum OptimizationFlag : uint64_t
     OptimizationCpuInt8Activation = UINT64_C(1) << NCNN_MOE_OPT_CPU_INT8_ACTIVATION_BIT,
 };
 
-inline constexpr uint64_t OptimizationDefaultFlags = OptimizationCpuFastSilu
-                                                     | OptimizationCpuFloat8Bf16Dot
-                                                     | OptimizationCpuFloat8SimdQuantize
-                                                     | OptimizationCpuFloat8FusedProjections
-                                                     | OptimizationCpuBfloat16Batched
-                                                     | OptimizationCpuBf16DirectAttention
-                                                     | OptimizationCpuFlashAttention
-                                                     | OptimizationCpuSplitKvAttention
-                                                     | OptimizationCpuFlashAttentionF16
-                                                     | OptimizationCpuMxfp4Q8
-                                                     | OptimizationCpuInt8Activation
-                                                     | OptimizationVulkanBfloat16CoopMatrix
-                                                     | OptimizationVulkanAttention
-                                                     | OptimizationVulkanAttentionBatch
-                                                     | OptimizationVulkanDeviceRope
-                                                     | OptimizationVulkanDecodeSdpa
-                                                     | OptimizationVulkanQkvRing
-                                                     | OptimizationVulkanRouteAggregation
-                                                     | OptimizationVulkanLatentCompressor
-                                                     | OptimizationVulkanCommandGraph
-                                                     | OptimizationCpuLatentVectorSoftmax
-                                                     | OptimizationVulkanLatentInputRmsNorm
-                                                     | OptimizationVulkanExpertGpuPriority
-                                                     | OptimizationVulkanIndexedExperts
-                                                     | OptimizationVulkanQnK
-                                                     | OptimizationVulkanMxfp4RowTile
-                                                     | OptimizationVulkanSharedExpertOverlap;
+static const uint64_t OptimizationDefaultFlags = OptimizationCpuFastSilu
+                                                 | OptimizationCpuFloat8Bf16Dot
+                                                 | OptimizationCpuFloat8SimdQuantize
+                                                 | OptimizationCpuFloat8FusedProjections
+                                                 | OptimizationCpuBfloat16Batched
+                                                 | OptimizationCpuBf16DirectAttention
+                                                 | OptimizationCpuFlashAttention
+                                                 | OptimizationCpuSplitKvAttention
+                                                 | OptimizationCpuFlashAttentionF16
+                                                 | OptimizationCpuMxfp4Q8
+                                                 | OptimizationCpuInt8Activation
+                                                 | OptimizationVulkanBfloat16CoopMatrix
+                                                 | OptimizationVulkanAttention
+                                                 | OptimizationVulkanAttentionBatch
+                                                 | OptimizationVulkanDeviceRope
+                                                 | OptimizationVulkanDecodeSdpa
+                                                 | OptimizationVulkanQkvRing
+                                                 | OptimizationVulkanRouteAggregation
+                                                 | OptimizationVulkanLatentCompressor
+                                                 | OptimizationVulkanCommandGraph
+                                                 | OptimizationCpuLatentVectorSoftmax
+                                                 | OptimizationVulkanLatentInputRmsNorm
+                                                 | OptimizationVulkanExpertGpuPriority
+                                                 | OptimizationVulkanIndexedExperts
+                                                 | OptimizationVulkanQnK
+                                                 | OptimizationVulkanMxfp4RowTile
+                                                 | OptimizationVulkanSharedExpertOverlap
+                                                 | OptimizationVulkanDenseDecodeF16;
 
-inline constexpr uint64_t OptimizationOptionalFlags = OptimizationCpuPackedWeights;
-inline constexpr uint64_t OptimizationAllFlags = OptimizationDefaultFlags | OptimizationOptionalFlags;
-static_assert((OptimizationDefaultFlags & OptimizationOptionalFlags) == 0);
+static const uint64_t OptimizationOptionalFlags = OptimizationCpuPackedWeights;
+static const uint64_t OptimizationAllFlags = OptimizationDefaultFlags | OptimizationOptionalFlags;
+static_assert((OptimizationDefaultFlags & OptimizationOptionalFlags) == 0,
+              "default and optional flags must not overlap");
 
-// User-supplied model loading options. Zero-valued memory settings and Auto
-// enum values leave hardware- and model-specific decisions to Runtime.
-// Tokenizer, prompt, chat, and sampling state deliberately do not belong here.
+// Expert storage residency policy.
 enum class ExpertMemoryMode
 {
     Auto,
@@ -146,43 +153,54 @@ enum class ExpertMemoryMode
     OnDemand
 };
 
+// Expert file read strategy.
 enum class ExpertIoMode
 {
-    // Auto keeps the existing adaptive read policy; other values select one
-    // explicit storage/read strategy.
     Auto,
     Mmap,
     Direct,
     Buffered
 };
 
+// User-supplied model loading options; zero/Auto defer decisions to Runtime.
 struct LoadOption
 {
-    HybridMode hybrid_mode = HybridMode::Auto;
-    ExpertMemoryMode expert_memory_mode = ExpertMemoryMode::Auto;
-    ExpertIoMode expert_io_mode = ExpertIoMode::Auto;
-    uint64_t host_memory_budget = 0;
-    uint64_t expert_cache_size = 0;
-    uint64_t expert_gpu_cache_size = 0;
-    uint64_t expert_gpu_victim_cache_size = 0;
-    // Static host/GPU Expert placement.
-    // Routed Experts of main layers below this count stay in their file-backed
-    // host storage and are computed on the CPU; every other layer keeps the
-    // existing GPU Expert cache/upload path. Zero keeps the automatic
-    // all-device placement. Speculative/MTP Experts are not affected.
-    uint32_t expert_host_layers = 0;
-    uint32_t num_expert_io_threads = 0;
-    uint32_t vulkan_device_index = automatic_vulkan_device_index;
-    uint32_t num_concurrent_sessions = 1;
+    LoadOption()
+        : hybrid_mode(HybridMode::Auto),
+          expert_memory_mode(ExpertMemoryMode::Auto),
+          expert_io_mode(ExpertIoMode::Auto),
+          host_memory_budget(0),
+          expert_cache_size(0),
+          expert_gpu_cache_size(0),
+          expert_gpu_victim_cache_size(0),
+          expert_host_layers(0),
+          num_expert_io_threads(0),
+          vulkan_device_index(automatic_vulkan_device_index),
+          num_concurrent_sessions(1),
+          flags(0),
+          optimization_flags(OptimizationDefaultFlags)
+    {
+    }
+
+    HybridMode hybrid_mode;
+    ExpertMemoryMode expert_memory_mode;
+    ExpertIoMode expert_io_mode;
+    uint64_t host_memory_budget;
+    uint64_t expert_cache_size;
+    uint64_t expert_gpu_cache_size;
+    uint64_t expert_gpu_victim_cache_size;
+    // Number of leading main layers kept in host CPU storage (0 = automatic).
+    uint32_t expert_host_layers;
+    uint32_t num_expert_io_threads;
+    uint32_t vulkan_device_index;
+    uint32_t num_concurrent_sessions;
     std::vector<uint32_t> vulkan_device_indices;
-    uint32_t flags = 0;
-    uint64_t optimization_flags = OptimizationDefaultFlags;
+    uint32_t flags;
+    uint64_t optimization_flags;
 };
 
-// Load-time placement and capability selection. ncnn::Option instead carries
-// execution resources, so LoadOption is the canonical name; Option remains as
-// the compatible spelling while callers migrate.
-using Option = LoadOption;
+// load-time placement and capability option
+typedef LoadOption Option;
 
 } // namespace moe
 } // namespace ncnn

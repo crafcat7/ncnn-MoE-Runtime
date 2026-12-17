@@ -10,8 +10,6 @@
 #include <mat.h>
 #include <pipeline.h>
 
-#include <mutex>
-
 namespace ncnn {
 namespace moe {
 
@@ -115,7 +113,9 @@ SharedFfn_vulkan::SharedFfn_vulkan()
 {
 }
 
-SharedFfn_vulkan::~SharedFfn_vulkan() = default;
+SharedFfn_vulkan::~SharedFfn_vulkan()
+{
+}
 
 std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& model, const MoeBlockPlan& moe)
 {
@@ -204,9 +204,21 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
             {
                 prepared.float8_router_gate = fp8_router;
                 const ncnn::Option scale_option = make_vk_opt(*prepared.context);
-                const std::lock_guard<std::mutex> lock(prepared.context->command_mutex());
-                if (!create_qnk_swiglu_pipe(prepared.context, scale_option, prepared.router_scale_pipeline,
-                                            false, false, 2u, false, 2u))
+                Mutex& cmd_mutex = prepared.context->command_mutex();
+                cmd_mutex.lock();
+                bool pipe_ok = false;
+                try
+                {
+                    pipe_ok = create_qnk_swiglu_pipe(prepared.context, scale_option, prepared.router_scale_pipeline,
+                                                     false, false, 2u, false, 2u);
+                }
+                catch (...)
+                {
+                    cmd_mutex.unlock();
+                    throw;
+                }
+                cmd_mutex.unlock();
+                if (!pipe_ok)
                 {
                     return {};
                 }
@@ -237,15 +249,24 @@ std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel& 
             prepared.intermediate_columns = mixed_gate.output_columns();
             const ncnn::Option pipeline_option = make_vk_opt(*prepared.context);
             const bool activation_limited = prepared.activation_limit > 0.0f;
-            const std::lock_guard<std::mutex> lock(prepared.context->command_mutex());
-            if (!create_qnk_swiglu_pipe(prepared.context, pipeline_option, prepared.mixed_swiglu_pipeline,
-                                        false, false, 1u, activation_limited, 2u))
+            Mutex& cmd_mutex = prepared.context->command_mutex();
+            cmd_mutex.lock();
+            bool pipes_ok = false;
+            try
             {
-                return {};
+                pipes_ok = create_qnk_swiglu_pipe(prepared.context, pipeline_option, prepared.mixed_swiglu_pipeline,
+                                                  false, false, 1u, activation_limited, 2u)
+                           && (!prepared.router_gate
+                               || create_qnk_swiglu_pipe(prepared.context, pipeline_option, prepared.router_scale_pipeline,
+                                                         false, false, 2u, false, 2u));
             }
-            if (prepared.router_gate
-                && !create_qnk_swiglu_pipe(prepared.context, pipeline_option, prepared.router_scale_pipeline,
-                                           false, false, 2u, false, 2u))
+            catch (...)
+            {
+                cmd_mutex.unlock();
+                throw;
+            }
+            cmd_mutex.unlock();
+            if (!pipes_ok)
             {
                 return {};
             }
@@ -332,11 +353,17 @@ bool SharedFfn_vulkan::use_cm2() const noexcept
     return false;
 }
 
+bool SharedFfn_vulkan::has_router_gate() const noexcept
+{
+    return d->qnk != nullptr && d->qnk->has_router_gate();
+}
+
 bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output,
                               ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
                               FfnRecordStatistics_vulkan& statistics,
                               const ncnn::VkMat* res,
-                              bool* res_fused) const
+                              bool* res_fused,
+                              const ncnn::VkMat* router_logits) const
 {
     if (res_fused)
         *res_fused = false;
@@ -354,7 +381,8 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
         static thread_local std::vector<ncnn::vk_constant_type> constants;
         bindings.clear();
         constants.clear();
-        const bool ok = d->qnk->record(normalized, result, command, workspace, bindings, constants, res, res_fused);
+        const bool ok = d->qnk->record(normalized, result, command, workspace, bindings, constants,
+                                       res, res_fused, router_logits);
         bindings.clear();
         if (!ok)
             return false;

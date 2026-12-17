@@ -29,21 +29,23 @@ class GatedResidual_vulkan
 public:
     ~GatedResidual_vulkan();
 
-    [[nodiscard]] static std::shared_ptr<GatedResidual_vulkan> create(const WeightStore& weights,
-                                                                      const GatedResidualPlan& plan,
-                                                                      const MoeModelDescriptor& descriptor,
-                                                                      uint32_t device,
-                                                                      const VulkanRuntimePtr& runtime,
-                                                                      uint64_t flags);
+    NCNN_MOE_NODISCARD static std::shared_ptr<GatedResidual_vulkan> create(const WeightStore& weights,
+                                                                           const GatedResidualPlan& plan,
+                                                                           const MoeModelDescriptor& descriptor,
+                                                                           uint32_t device,
+                                                                           const VulkanRuntimePtr& runtime,
+                                                                           uint64_t flags);
 #if NCNN_MOE_WITH_VULKAN
-    [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
-    [[nodiscard]] const ncnn::Option& option() const noexcept;
-    [[nodiscard]] bool record_pre(const ncnn::VkMat& input, ncnn::VkMat& reduced,
-                                  ncnn::VkMat& injection, ncnn::VkCompute& cmd,
-                                  std::vector<ncnn::VkMat>& storage) const;
-    [[nodiscard]] bool record_post(const ncnn::VkMat& branch, const ncnn::VkMat& residual,
-                                   const ncnn::VkMat& injection, ncnn::VkMat& output,
-                                   ncnn::VkCompute& cmd) const;
+    NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
+    NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
+    NCNN_MOE_NODISCARD bool record_pre(const ncnn::VkMat& input, ncnn::VkMat& reduced,
+                                       ncnn::VkMat& injection, ncnn::VkCompute& cmd,
+                                       std::vector<ncnn::VkMat>& storage, ncnn::VkMat normalized = {}) const;
+    // A compatible next layer can consume the normalized residual directly.
+    NCNN_MOE_NODISCARD bool record_post(const ncnn::VkMat& branch, const ncnn::VkMat& residual,
+                                        const ncnn::VkMat& injection, ncnn::VkMat& output,
+                                        ncnn::VkCompute& cmd, const GatedResidual_vulkan* next,
+                                        ncnn::VkMat& normalized) const;
 #endif
 
 private:

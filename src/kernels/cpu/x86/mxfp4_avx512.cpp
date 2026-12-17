@@ -4,10 +4,10 @@
 
 #include "engine/cpu.h"
 #include "kernels/cpu/scalar/scalar_internal.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <immintrin.h>
@@ -19,6 +19,17 @@
 #else
 #define NCNN_MOE_FORCE_INLINE inline
 #endif
+
+#define NCNN_MOE_AVX512_PACKED_ROW_LANE(lane)                                                 \
+    {                                                                                         \
+        const __m128i even_values = _mm512_extracti32x4_epi32(even_rows, lane);               \
+        const __m128i odd_values = _mm512_extracti32x4_epi32(odd_rows, lane);                 \
+        const __m256i values = _mm256_set_m128i(odd_values, even_values);                     \
+        const __m512i products = _mm512_madd_epi16(_mm512_cvtepi8_epi16(values),              \
+                                                   input_values);                             \
+        dots[(lane) * 2] = avx512_reduce_8_epi32(_mm512_castsi512_si256(products));           \
+        dots[(lane) * 2 + 1] = avx512_reduce_8_epi32(_mm512_extracti64x4_epi64(products, 1)); \
+    }
 
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512vl"))), apply_to = function)
@@ -37,7 +48,7 @@ static std::array<float, 256> make_avx512_scale_table()
     {
         const uint32_t bits = index < 2 ? (UINT32_C(0x00200000) << index)
                                         : (static_cast<uint32_t>(index - 1) << 23);
-        table[index] = std::bit_cast<float>(bits);
+        table[index] = bit_cast_u32_to_f32(bits);
     }
     return table;
 }
@@ -96,9 +107,9 @@ void avx512_mxfp4_q8_quantize(const float* source,
         }
         for (; index < count; ++index)
         {
-            const float normalized = std::clamp(source[begin + index] / scale,
-                                                -127.0f,
-                                                127.0f);
+            const float normalized = clamp_f32(source[begin + index] / scale,
+                                               -127.0f,
+                                               127.0f);
             values[begin + index] = static_cast<int8_t>(std::lrintf(normalized));
         }
     }
@@ -201,21 +212,10 @@ static NCNN_MOE_FORCE_INLINE void avx512_mxfp4_q8_packed_chunk_dot(const uint8_t
     const __m128i input_values_128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(input));
     const __m512i input_values = _mm512_cvtepi8_epi16(_mm256_set_m128i(input_values_128, input_values_128));
 
-#define NCNN_MOE_AVX512_PACKED_ROW_LANE(lane)                                                 \
-    {                                                                                         \
-        const __m128i even_values = _mm512_extracti32x4_epi32(even_rows, lane);               \
-        const __m128i odd_values = _mm512_extracti32x4_epi32(odd_rows, lane);                 \
-        const __m256i values = _mm256_set_m128i(odd_values, even_values);                     \
-        const __m512i products = _mm512_madd_epi16(_mm512_cvtepi8_epi16(values),              \
-                                                   input_values);                             \
-        dots[(lane) * 2] = avx512_reduce_8_epi32(_mm512_castsi512_si256(products));           \
-        dots[(lane) * 2 + 1] = avx512_reduce_8_epi32(_mm512_extracti64x4_epi64(products, 1)); \
-    }
     NCNN_MOE_AVX512_PACKED_ROW_LANE(0);
     NCNN_MOE_AVX512_PACKED_ROW_LANE(1);
     NCNN_MOE_AVX512_PACKED_ROW_LANE(2);
     NCNN_MOE_AVX512_PACKED_ROW_LANE(3);
-#undef NCNN_MOE_AVX512_PACKED_ROW_LANE
 }
 
 float avx512_mxfp4_dot(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input) noexcept
@@ -255,7 +255,7 @@ void avx512_mxfp4_q8_packed_gemm(const uint8_t* packed,
     if (!packed || !input || !input_scales || !output || row_count == 0 || block_count == 0 || token_count == 0)
         return;
 
-    constexpr size_t block_bytes = 8 * 17;
+    const size_t block_bytes = 8 * 17;
     const size_t group_stride = static_cast<size_t>(block_count) * block_bytes;
     const size_t group_count = (static_cast<size_t>(row_count) + 7) / 8;
     const std::array<float, 256>& scales_by_exponent = avx512_scale_table();
@@ -429,7 +429,7 @@ void avx512_mxfp4_matmul_row_pairs(const uint8_t* packed, const uint8_t* scales,
     if (token_count == 1)
     {
         const std::array<float, 256>& scales_by_exponent = avx512_scale_table();
-        static constexpr uint32_t pairs_per_group = 2;
+        static const uint32_t pairs_per_group = 2;
         for (; pair + pairs_per_group <= row_pair_count; pair += pairs_per_group)
         {
             __m512 totals[pairs_per_group * 2];
@@ -462,7 +462,7 @@ void avx512_mxfp4_matmul_row_pairs(const uint8_t* packed, const uint8_t* scales,
     else if (token_count == 2 && use_avx512_batch2_row_group())
     {
         const std::array<float, 256>& scales_by_exponent = avx512_scale_table();
-        static constexpr uint32_t pairs_per_group = 2;
+        static const uint32_t pairs_per_group = 2;
         for (; pair + pairs_per_group <= row_pair_count; pair += pairs_per_group)
         {
             __m512 totals[pairs_per_group * 4];
@@ -497,6 +497,8 @@ void avx512_mxfp4_matmul_row_pairs(const uint8_t* packed, const uint8_t* scales,
 
 } // namespace moe
 } // namespace ncnn
+
+#undef NCNN_MOE_AVX512_PACKED_ROW_LANE
 
 #if defined(__clang__)
 #pragma clang attribute pop

@@ -4,8 +4,8 @@
 #include "tensornames.h"
 #include "modeladapter.h"
 #include "safetensors.h"
+#include "ncnn/moe/compat.h"
 
-#include <optional>
 #include <utility>
 
 namespace ncnn {
@@ -52,8 +52,8 @@ static Result<void> inspect_gpt_oss_experts(const SafetensorsArchive& archive,
     const bool fused = archive.contains_tensor(source + "0.gate_up_proj.weight");
     moe.layout = fused ? ExpertLayout::InterleavedGateUpDown : ExpertLayout::GateUpDown;
     moe.expert_weight_dtype = DType::BFloat16;
-    constexpr const char* fused_projections[] = {"gate_up_proj", "down_proj"};
-    constexpr const char* separate_projections[] = {"gate_proj", "up_proj", "down_proj"};
+    static const char* const fused_projections[] = {"gate_up_proj", "down_proj"};
+    static const char* const separate_projections[] = {"gate_proj", "up_proj", "down_proj"};
     const char* const* projections = fused ? fused_projections : separate_projections;
     const size_t projection_count = fused ? 2 : 3;
     for (uint32_t expert_id = 0; expert_id < moe.expert_count; ++expert_id)
@@ -249,7 +249,7 @@ Result<MoeModelDescriptor> GptOssModelAdapter::parse_model(const ModelPackage& p
     if (use_attention_bias)
         attention.flags |= AttentionDescriptorBias;
 
-    std::optional<SafetensorsArchive> archive;
+    Optional<SafetensorsArchive> archive;
     if (!package.root.empty())
     {
         auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
@@ -287,10 +287,10 @@ Result<WeightMapping> GptOssModelAdapter::map_weights(const ModelPackage& packag
     uint32_t expert_load_flags = 0;
     if (has_flag(package.flags, ModelPackageDeferMxfp4Experts))
         expert_load_flags |= SafetensorLoadDeferMxfp4Data;
-    constexpr std::pair<const char*, const char*> fused_projections[] = {
+    static const std::pair<const char*, const char*> fused_projections[] = {
         {"gate_up", "gate_up_proj"},
         {"down", "down_proj"}};
-    constexpr std::pair<const char*, const char*> separate_projections[] = {
+    static const std::pair<const char*, const char*> separate_projections[] = {
         {"gate", "gate_proj"},
         {"up", "up_proj"},
         {"down", "down_proj"}};
@@ -391,7 +391,8 @@ Result<WeightMapping> GptOssModelAdapter::map_weights(const ModelPackage& packag
                 continue;
             }
             const std::string native_expert = experts_source + std::to_string(expert_id) + ".";
-            if (const auto* info = archive.find(native_expert + "gate_proj.weight"); info && info->ggml_type == 39)
+            const auto* info = archive.find(native_expert + "gate_proj.weight");
+            if (info && info->ggml_type == 39)
             {
                 auto gate_up = archive.load_mxfp4(native_expert + "gate_proj.weight", {},
                                                   native_expert + "up_proj.weight", {},

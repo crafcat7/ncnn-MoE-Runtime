@@ -6,10 +6,10 @@
 #include "multimodal/mm.h"
 #include "safetensors.h"
 #include "tensornames.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cmath>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,13 +21,13 @@ namespace moe {
 // - Gemma4TextAttention hardcodes self.scaling = 1.0 (not 1/sqrt(head_dim)).
 // - Gemma4TextScaledWordEmbedding multiplies embeddings by sqrt(hidden_size).
 // - final_logit_softcapping defaults to None, i.e. no soft cap when absent.
-static constexpr float attn_scale = 1.0f;
-static constexpr float softcap_default = 0.0f;
+static const float attn_scale = 1.0f;
+static const float softcap_default = 0.0f;
 
 // The Vulkan gated-down kernel tiles the intermediate dimension by 128.
 // TODO: this is a backend tiling detail; move the padding into the Vulkan
 // weight preparation once the backend can pad internally.
-static constexpr uint32_t ffn_tile = 128;
+static const uint32_t ffn_tile = 128;
 
 static bool opt_bool(const std::string& json, const char* key, bool fallback)
 {
@@ -121,9 +121,9 @@ static Result<RopeConfig> read_rope(const std::string& json, const char* name)
     return result;
 }
 
-static constexpr const char* artifact_name = "ncnn-moe-gemma4-26b-a4b-mxfp4.safetensors";
-static constexpr const char* artifact_prefix = "__ncnn_moe_gemma4_mxfp4__";
-static constexpr const char* artifact_version = "v1";
+static const char* const artifact_name = "ncnn-moe-gemma4-26b-a4b-mxfp4.safetensors";
+static const char* const artifact_prefix = "__ncnn_moe_gemma4_mxfp4__";
+static const char* const artifact_version = "v1";
 
 static std::string expert_prefix(uint32_t layer_id)
 {
@@ -192,7 +192,7 @@ static Result<void> add_padded_bf16(WeightMapping& mapping,
         || tensor.shape[0] == 0 || tensor.shape[1] == 0
         || tensor.shape[0] > rows || tensor.shape[1] > columns)
         return Error{ErrorCode::InvalidModel, "invalid Gemma4 padded dense FFN tensor: " + source};
-    const std::span<const uint16_t> values = tensor.bfloat16_values();
+    const Span<const uint16_t> values = tensor.bfloat16_values();
     if (values.size() != static_cast<size_t>(tensor.shape[0]) * tensor.shape[1])
         return Error{ErrorCode::InvalidModel, "invalid Gemma4 padded dense FFN tensor: " + source};
     TensorData padded;
@@ -467,8 +467,8 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
     }
 
     MmCfg mm;
-    if (const auto vis_member = find_manifest_member(root_json, "vision_config");
-        vis_member && *vis_member != "null" && !vis_member->empty() && vis_member->front() == '{')
+    const auto vis_member = find_manifest_member(root_json, "vision_config");
+    if (vis_member && *vis_member != "null" && !vis_member->empty() && vis_member->front() == '{')
     {
         const std::string vis_json(*vis_member);
         VitCfg v;
@@ -488,7 +488,8 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
         v.out_dim = descriptor.hidden_size;
         v.eps = optional_manifest_float(vis_json, "rms_norm_eps", 1e-6f);
         float vis_theta = optional_manifest_float(vis_json, "rope_theta", 100.0f);
-        if (const auto vis_rope = find_manifest_member(vis_json, "rope_parameters"); vis_rope && vis_rope->front() == '{')
+        const auto vis_rope = find_manifest_member(vis_json, "rope_parameters");
+        if (vis_rope && vis_rope->front() == '{')
             vis_theta = optional_manifest_float(std::string(*vis_rope), "rope_theta", vis_theta);
         v.theta = vis_theta;
         if (v.depth != 0 && v.dim != 0 && v.nh != 0 && v.kv_nh != 0
@@ -503,8 +504,8 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
         }
     }
 
-    if (const auto aud_member = find_manifest_member(root_json, "audio_config");
-        aud_member && *aud_member != "null" && !aud_member->empty() && aud_member->front() == '{')
+    const auto aud_member = find_manifest_member(root_json, "audio_config");
+    if (aud_member && *aud_member != "null" && !aud_member->empty() && aud_member->front() == '{')
     {
         const std::string aud_json(*aud_member);
         AudCfg a;
@@ -529,20 +530,27 @@ Result<MoeModelDescriptor> Gemma4ModelAdapter::parse_model(const ModelPackage& p
         }
     }
 
-    if (const auto id = json_integer(root_json, "image_token_id"); id && *id >= 0)
-        mm.img_tok = static_cast<int32_t>(*id);
-    if (const auto id = json_integer(root_json, "video_token_id"); id && *id >= 0)
-        mm.vid_tok = static_cast<int32_t>(*id);
-    if (const auto id = json_integer(root_json, "boi_token_id"); id && *id >= 0)
-        mm.vis_start = static_cast<int32_t>(*id);
-    if (const auto id = json_integer(root_json, "eoi_token_id"); id && *id >= 0)
-        mm.vis_end = static_cast<int32_t>(*id);
-    if (const auto id = json_integer(root_json, "audio_token_id"); id && *id >= 0)
-        mm.aud_tok = static_cast<int32_t>(*id);
-    if (const auto id = json_integer(root_json, "boa_token_id"); id && *id >= 0)
-        mm.aud_start = static_cast<int32_t>(*id);
-    if (const auto id = json_integer(root_json, "eoa_token_id"); id && *id >= 0)
-        mm.aud_end = static_cast<int32_t>(*id);
+    const auto img_id = json_integer(root_json, "image_token_id");
+    if (img_id && *img_id >= 0)
+        mm.img_tok = static_cast<int32_t>(*img_id);
+    const auto vid_id = json_integer(root_json, "video_token_id");
+    if (vid_id && *vid_id >= 0)
+        mm.vid_tok = static_cast<int32_t>(*vid_id);
+    const auto boi_id = json_integer(root_json, "boi_token_id");
+    if (boi_id && *boi_id >= 0)
+        mm.vis_start = static_cast<int32_t>(*boi_id);
+    const auto eoi_id = json_integer(root_json, "eoi_token_id");
+    if (eoi_id && *eoi_id >= 0)
+        mm.vis_end = static_cast<int32_t>(*eoi_id);
+    const auto aud_id = json_integer(root_json, "audio_token_id");
+    if (aud_id && *aud_id >= 0)
+        mm.aud_tok = static_cast<int32_t>(*aud_id);
+    const auto boa_id = json_integer(root_json, "boa_token_id");
+    if (boa_id && *boa_id >= 0)
+        mm.aud_start = static_cast<int32_t>(*boa_id);
+    const auto eoa_id = json_integer(root_json, "eoa_token_id");
+    if (eoa_id && *eoa_id >= 0)
+        mm.aud_end = static_cast<int32_t>(*eoa_id);
 
     if (mm.enabled())
     {
@@ -563,7 +571,7 @@ Result<WeightMapping> Gemma4ModelAdapter::map_weights(const ModelPackage& packag
     SafetensorsArchive archive = std::move(opened).value();
     WeightMapping mapping;
 
-    std::optional<SafetensorsArchive> mxfp4_archive;
+    Optional<SafetensorsArchive> mxfp4_archive;
     if (!descriptor.layers.empty() && descriptor.layers.front().moe.expert_weight_dtype == DType::MxFp4)
     {
         auto artifact = SafetensorsArchive::open_file(package.root / artifact_name);

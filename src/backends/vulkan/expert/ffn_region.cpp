@@ -3,6 +3,7 @@
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/tensor.h"
 #include "backends/vulkan/layer/moecombine_vulkan.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <limits>
@@ -255,7 +256,7 @@ bool ResidentFfnRegion_vulkan::record_input(ncnn::VkMat& input, ncnn::VkCompute&
     return true;
 }
 
-bool ResidentFfnRegion_vulkan::record_outputs(std::span<const Output> outputs, ncnn::VkCompute& command,
+bool ResidentFfnRegion_vulkan::record_outputs(Span<const Output> outputs, ncnn::VkCompute& command,
                                               const ncnn::Option& option, bool& downloaded)
 {
     downloaded = false;
@@ -267,7 +268,7 @@ bool ResidentFfnRegion_vulkan::record_outputs(std::span<const Output> outputs, n
         if (output.index >= d->slots.size() || !d->slots[output.index].value.empty()
             || output.value.empty() || output.value.h <= 0
             || static_cast<size_t>(output.value.h) != output.routes.size()
-            || std::any_of(d->pending.begin(), d->pending.end(), [&](const auto& prior) { return prior.index == output.index; }))
+            || std::any_of(d->pending.begin(), d->pending.end(), [&](const Implementation::Slot& prior) { return prior.index == output.index; }))
             return d->reject_wave();
 
         for (const ExpertRoute& route : output.routes)
@@ -276,13 +277,14 @@ bool ResidentFfnRegion_vulkan::record_outputs(std::span<const Output> outputs, n
                 return d->reject_wave();
         }
 
-        auto& pending = d->pending.emplace_back();
+        d->pending.emplace_back();
+        auto& pending = d->pending.back();
         pending.index = output.index;
         pending.value = output.value;
         pending.routes.assign(output.routes.begin(), output.routes.end());
     }
 
-    const size_t committed = std::count_if(d->slots.begin(), d->slots.end(), [](const auto& slot) { return !slot.value.empty(); });
+    const size_t committed = std::count_if(d->slots.begin(), d->slots.end(), [](const Implementation::Slot& slot) { return !slot.value.empty(); });
     d->final_wave = committed + d->pending.size() == d->slots.size();
     if (!d->final_wave)
     {

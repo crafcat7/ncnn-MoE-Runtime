@@ -1,10 +1,10 @@
 #include "compiler_internal.h"
 
 #include "kernels/attention.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstdint>
 #include <limits>
-#include <span>
 #include <string>
 
 namespace ncnn {
@@ -128,8 +128,8 @@ Result<void> compile_ple_plan(CompiledModel& compiled,
     if (embedding_rows != descriptor.embedding_row_count)
         return Error{ErrorCode::InvalidModel, "PLE embedding shard rows do not match the model configuration"};
 
-    const std::span<const int64_t> vocabulary_sizes = compiled.weights.at(plan.head_vocabulary_sizes).int64_values();
-    const std::span<const int64_t> offsets = compiled.weights.at(plan.head_offsets).int64_values();
+    const Span<const int64_t> vocabulary_sizes = compiled.weights.at(plan.head_vocabulary_sizes).int64_values();
+    const Span<const int64_t> offsets = compiled.weights.at(plan.head_offsets).int64_values();
     uint64_t required_rows = 0;
     for (uint32_t head = 0; head < head_count; ++head)
     {

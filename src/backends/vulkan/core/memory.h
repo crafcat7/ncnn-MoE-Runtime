@@ -2,6 +2,7 @@
 #define NCNN_MOE_BACKENDS_VULKAN_CORE_MEMORY_H
 
 #include "backends/vulkan/vulkan.h"
+#include "ncnn/moe/platform.h"
 
 #if NCNN_MOE_WITH_VULKAN
 #include <allocator.h>
@@ -12,7 +13,6 @@
 #include <cstdint>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 namespace ncnn {
@@ -36,8 +36,8 @@ public:
     void fastFree(ncnn::VkImageMemory*) override;
     void clear() override;
 
-    [[nodiscard]] uint64_t physical_bytes() const;
-    [[nodiscard]] uint64_t physical_limit_rejections() const;
+    NCNN_MOE_NODISCARD uint64_t physical_bytes() const;
+    NCNN_MOE_NODISCARD uint64_t physical_limit_rejections() const;
 
     // Graph-arena hooks: retain free blocks, toggle physical growth, and drop obsolete blocks.
     void set_graph_mode(bool allow_growth);
@@ -51,7 +51,7 @@ private:
     {
         size_t offset;
         size_t size;
-        Allocation* allocation = nullptr;
+        Allocation* allocation;
     };
 
     struct Block
@@ -83,7 +83,7 @@ private:
     bool retain_free_blocks = false;
     bool allow_physical_growth = true;
 
-    mutable std::mutex mutex;
+    mutable Mutex mutex;
     std::vector<std::unique_ptr<Block>> blocks;
 
     // Intrusive freelist bounded by peak_live_allocations (or 4096 outside graph mode).
@@ -108,12 +108,12 @@ public:
     void fastFree(ncnn::VkImageMemory*) override;
     void clear() override;
 
-    [[nodiscard]] bool reserve(uint64_t bytes);
-    [[nodiscard]] VulkanGraphArenaSize physical_size() const;
-    [[nodiscard]] bool sealed() const;
+    NCNN_MOE_NODISCARD bool reserve(uint64_t bytes);
+    NCNN_MOE_NODISCARD VulkanGraphArenaSize physical_size() const;
+    NCNN_MOE_NODISCARD bool sealed() const;
 
 private:
-    mutable std::mutex mutex;
+    mutable Mutex mutex;
     std::unique_ptr<VkWeightAllocator> pool;
     uint64_t preparation_physical_size = 0;
     uint64_t reserved_compute_size = 0;
@@ -137,8 +137,8 @@ public:
 private:
     struct CachedBuffer
     {
-        ncnn::VkBufferMemory* buffer = nullptr;
-        uint64_t allocation_size = 0;
+        ncnn::VkBufferMemory* buffer;
+        uint64_t allocation_size;
     };
 
     const uint64_t cache_limit;

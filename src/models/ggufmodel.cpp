@@ -3,57 +3,59 @@
 #include "ggufmodel_qwen.h"
 #include "ggufmodel_qwen3.h"
 #include "json.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <cmath>
-#include <charconv>
 #include <algorithm>
 #include <cctype>
 #include <iomanip>
 #include <limits>
 #include <sstream>
-#include <string_view>
 
 namespace ncnn {
 namespace moe {
 
-static bool gguf_extension(const std::filesystem::path& path)
+static bool gguf_extension(const FilePath& path)
 {
     std::string extension = path.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
     return extension == ".gguf";
 }
 
-bool has_gguf_source(const std::filesystem::path& path)
+bool has_gguf_source(const FilePath& path)
 {
     if (gguf_extension(path))
         return true;
-    std::error_code ec;
-    if (!std::filesystem::is_directory(path, ec))
+    if (!fs_is_directory(path))
+        return false;
+    std::vector<FilePath> entries;
+    if (!fs_list_directory(path, &entries))
         return false;
     bool found = false;
-    for (const auto& entry : std::filesystem::directory_iterator(path, ec))
+    for (size_t i = 0; i < entries.size(); ++i)
     {
-        if (ec)
+        if (!fs_is_regular_file(entries[i]))
+            continue;
+        if (entries[i].extension().string() == ".safetensors")
             return false;
-        if (entry.is_regular_file(ec) && entry.path().extension() == ".safetensors")
-            return false;
-        if (entry.is_regular_file(ec) && gguf_extension(entry.path()))
+        if (gguf_extension(entries[i]))
             found = true;
     }
     return found;
 }
 
-bool gguf_layer_name(std::string_view name, std::string_view& number, std::string_view& suffix) noexcept
+bool gguf_layer_name(StringView name, StringView& number, StringView& suffix) noexcept
 {
     number = {};
     suffix = {};
-    if (!name.starts_with("blk."))
+    if (!str_starts_with(name.data(), name.size(), "blk."))
         return false;
     const size_t separator = name.find('.', 4);
-    if (separator == std::string_view::npos)
+    if (separator == StringView::npos)
         return false;
-    const std::string_view layer = name.substr(4, separator - 4);
-    const std::string_view role = name.substr(separator + 1);
+    const StringView layer = name.substr(4, separator - 4);
+    const StringView role = name.substr(separator + 1);
     if (layer.empty() || role.empty()
         || !std::all_of(layer.begin(), layer.end(), [](char c) { return c >= '0' && c <= '9'; })
         || std::any_of(role.begin(), role.end(), [](char c) { return c == '\n' || c == '\r'; }))
@@ -101,9 +103,9 @@ static Result<std::string> deepseek_gguf_manifest(const GgufArchive& archive)
     if (!tokens || !tokens->array() || tokens->array()->empty())
         return Error{ErrorCode::InvalidModel, "GGUF tokenizer vocabulary is missing"};
     const auto* blocks = archive.find_metadata("deepseek4.block_count");
-    const auto total_layers = blocks ? blocks->unsigned_integer() : std::nullopt;
+    const auto total_layers = blocks ? blocks->unsigned_integer() : nullopt;
     const auto* mtp_layers = archive.find_metadata("deepseek4.nextn_predict_layers");
-    const auto draft_layers = mtp_layers ? mtp_layers->unsigned_integer() : std::optional<uint64_t>(0);
+    const auto draft_layers = mtp_layers ? mtp_layers->unsigned_integer() : Optional<uint64_t>(0);
     if (!total_layers || !draft_layers || *draft_layers >= *total_layers || *total_layers > archive.tensor_infos().size())
         return Error{ErrorCode::InvalidModel, "invalid DeepSeek GGUF target/MTP layer counts"};
     const uint64_t target_layers = *total_layers - *draft_layers;
@@ -137,15 +139,17 @@ static Result<std::string> deepseek_gguf_manifest(const GgufArchive& archive)
         {"hyper_connection.sinkhorn_iterations", "hc_sinkhorn_iters"},
         {"hyper_connection.epsilon", "hc_eps"},
         {"hash_layer_count", "num_hash_layers"}};
-    for (const auto& [source, target] : fields)
+    for (const auto& field : fields)
     {
+        const char* source = field.first;
+        const char* target = field.second;
         const auto* value = archive.find_metadata(std::string("deepseek4.") + source);
         if (!value)
             return Error{ErrorCode::InvalidModel, std::string("missing GGUF model metadata: deepseek4.") + source};
         auto encoded = metadata_json(*value);
         if (!encoded)
             return encoded.error();
-        if (std::string_view(source) == "block_count")
+        if (StringView(source) == "block_count")
         {
             result += ",\"num_hidden_layers\":" + std::to_string(target_layers);
         }
@@ -161,7 +165,7 @@ static Result<std::string> deepseek_gguf_manifest(const GgufArchive& archive)
     const auto* clamp = archive.find_metadata("deepseek4.swiglu_clamp_exp");
     if (!clamp)
         return Error{ErrorCode::InvalidModel, "missing DeepSeek GGUF SwiGLU clamp"};
-    std::optional<double> limit = clamp->number();
+    Optional<double> limit = clamp->number();
     if (const auto* values = clamp->array())
     {
         if (values->size() < target_layers)
@@ -193,12 +197,15 @@ static Result<std::string> deepseek_gguf_manifest(const GgufArchive& archive)
     if (!scaling || !scaling->string() || *scaling->string() != "yarn")
         return Error{ErrorCode::UnsupportedModel, "DeepSeek GGUF requires explicit YaRN scaling metadata"};
     result += ",\"swiglu_limit\":" + std::to_string(*limit) + ",\"rope_scaling\":{\"type\":\"yarn\"";
-    for (const auto& [source, target] : std::initializer_list<std::pair<const char*, const char*>>{
-             {"factor", "factor"},
-             {"original_context_length", "original_max_position_embeddings"},
-             {"yarn_beta_fast", "beta_fast"},
-             {"yarn_beta_slow", "beta_slow"}})
+    static const std::pair<const char*, const char*> rope_fields[] = {
+        {"factor", "factor"},
+        {"original_context_length", "original_max_position_embeddings"},
+        {"yarn_beta_fast", "beta_fast"},
+        {"yarn_beta_slow", "beta_slow"}};
+    for (const auto& rope_field : rope_fields)
     {
+        const char* source = rope_field.first;
+        const char* target = rope_field.second;
         const auto* value = archive.find_metadata(std::string("deepseek4.rope.scaling.") + source);
         if (!value)
             return Error{ErrorCode::InvalidModel, std::string("missing GGUF RoPE metadata: ") + source};
@@ -211,8 +218,8 @@ static Result<std::string> deepseek_gguf_manifest(const GgufArchive& archive)
 }
 
 static Result<std::string> deepseek_gguf_tensor_name(const std::string& name,
-                                                     std::string_view number,
-                                                     std::string_view suffix)
+                                                     StringView number,
+                                                     StringView suffix)
 {
     static const std::unordered_map<std::string, std::string> roots = {
         {"token_embd.weight", "embed.weight"},
@@ -221,8 +228,9 @@ static Result<std::string> deepseek_gguf_tensor_name(const std::string& name,
         {"output_hc_fn.weight", "hc_head_fn"},
         {"output_hc_base.weight", "hc_head_base"},
         {"output_hc_scale.weight", "hc_head_scale"}};
-    if (const auto found = roots.find(name); found != roots.end())
-        return found->second;
+    const auto found_root = roots.find(name);
+    if (found_root != roots.end())
+        return found_root->second;
     static const std::unordered_map<std::string, std::string> fields = {
         {"hc_attn_fn.weight", "hc_attn_fn"},
         {"hc_attn_base.weight", "hc_attn_base"},
@@ -258,8 +266,9 @@ static Result<std::string> deepseek_gguf_tensor_name(const std::string& name,
         {"ffn_gate_shexp.weight", "ffn.shared_experts.w1.weight"},
         {"ffn_up_shexp.weight", "ffn.shared_experts.w3.weight"},
         {"ffn_down_shexp.weight", "ffn.shared_experts.w2.weight"}};
-    if (const auto found = fields.find(std::string(suffix)); found != fields.end() && !number.empty())
-        return "layers." + std::string(number) + "." + found->second;
+    const auto found_field = fields.find(std::string(suffix));
+    if (found_field != fields.end() && !number.empty())
+        return "layers." + std::string(number) + "." + found_field->second;
     return Error{ErrorCode::UnsupportedModel, "unsupported DeepSeek GGUF tensor: " + name};
 }
 
@@ -278,34 +287,35 @@ std::string gguf_storage_dtype(uint32_t type)
 
 static Result<std::unordered_map<std::string, SafetensorInfo>> deepseek_gguf_tensors(const GgufArchive& archive)
 {
-    constexpr size_t maximum_tensor_aliases = 1024 * 1024;
+    const size_t maximum_tensor_aliases = 1024 * 1024;
     auto manifest = deepseek_gguf_manifest(archive);
     if (!manifest)
         return manifest.error();
     const auto* layers = archive.find_metadata("deepseek4.block_count");
     const auto* experts = archive.find_metadata("deepseek4.expert_count");
-    const auto layer_count = layers ? layers->unsigned_integer() : std::nullopt;
-    const auto expert_count = experts ? experts->unsigned_integer() : std::nullopt;
+    const auto layer_count = layers ? layers->unsigned_integer() : nullopt;
+    const auto expert_count = experts ? experts->unsigned_integer() : nullopt;
     if (!layer_count || !expert_count || *expert_count == 0 || *expert_count > UINT32_MAX)
         return Error{ErrorCode::InvalidModel, "invalid GGUF layer or Expert count"};
     const auto* mtp = archive.find_metadata("deepseek4.nextn_predict_layers");
     const uint64_t target_layers = *layer_count - (mtp ? mtp->unsigned_integer().value_or(0) : 0);
     std::unordered_map<std::string, SafetensorInfo> result;
-    for (const auto& [name, info] : archive.tensor_infos())
+    for (const auto& entry : archive.tensor_infos())
     {
-        std::string_view number;
-        std::string_view suffix;
+        const std::string& name = entry.first;
+        const GgufTensorInfo& info = entry.second;
+        StringView number;
+        StringView suffix;
         const bool block_tensor = gguf_layer_name(name, number, suffix);
         if (block_tensor)
         {
             uint64_t layer = 0;
-            const auto parsed = std::from_chars(number.data(), number.data() + number.size(), layer);
-            if (parsed.ec != std::errc() || parsed.ptr != number.data() + number.size() || layer >= *layer_count)
+            if (!parse_u64(number.data(), number.data() + number.size(), &layer) || layer >= *layer_count)
                 return Error{ErrorCode::InvalidModel, "GGUF tensor exceeds target layer count: " + name};
             if (layer >= target_layers)
                 continue;
         }
-        std::string_view role;
+        StringView role;
         if (suffix == "ffn_gate_exps.weight")
             role = "w1";
         else if (suffix == "ffn_up_exps.weight")
@@ -360,10 +370,9 @@ static Result<const GgufModelEntry*> gguf_model_entry(const GgufArchive& archive
     const auto* architecture = archive.find_metadata("general.architecture");
     if (!architecture || !architecture->string())
         return Error{ErrorCode::InvalidModel, "GGUF model architecture is missing"};
-    for (const auto& [name, value] : archive.metadata_values())
+    for (const auto& entry : archive.metadata_values())
     {
-        (void)value;
-        std::string lower = name;
+        std::string lower = entry.first;
         std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
         if (lower.find("hadamard") != std::string::npos)
             return Error{ErrorCode::UnsupportedModel, "Hadamard-transformed GGUF weights are unsupported"};

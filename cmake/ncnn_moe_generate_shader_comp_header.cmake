@@ -10,6 +10,11 @@ if(NOT DEFINED SHADER_SRC
 endif()
 
 file(READ "${SHADER_SRC}" comp_data)
+foreach(include_path IN LISTS SHADER_INCLUDES)
+    get_filename_component(include_name "${include_path}" NAME)
+    file(READ "${include_path}" include_text)
+    string(REPLACE "#include \"${include_name}\"" "${include_text}" comp_data "${comp_data}")
+endforeach()
 
 string(FIND "${comp_data}" "#version" version_start)
 if(NOT version_start EQUAL -1)
@@ -20,6 +25,7 @@ endif()
 string(REGEX REPLACE "\n +" "\n" comp_data "${comp_data}")
 string(REGEX REPLACE "//[^\n]*" "" comp_data "${comp_data}")
 string(REGEX REPLACE "[ \t]+" " " comp_data "${comp_data}")
+string(REGEX REPLACE " *([,;{}=]) *" "\\1" comp_data "${comp_data}")
 string(REGEX REPLACE "\n[\n]+" "\n" comp_data "${comp_data}")
 
 get_filename_component(shader_header_directory "${SHADER_COMP_HEADER}" DIRECTORY)

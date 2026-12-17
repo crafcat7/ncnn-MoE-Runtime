@@ -7,6 +7,7 @@
 
 #include "ncnn/moe/types.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/compat.h"
 
 #if NCNN_MOE_WITH_VULKAN
 #include <mat.h>
@@ -17,8 +18,14 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <span>
 #include <vector>
+
+#define NCNN_MOE_VULKAN_ATTN_SINK_BIT        0
+#define NCNN_MOE_VULKAN_ATTN_QK_NORM_BIT     1
+#define NCNN_MOE_VULKAN_ATTN_OUTPUT_GATE_BIT 2
+#define NCNN_MOE_VULKAN_ATTN_VALUE_NORM_BIT  3
+#define NCNN_MOE_VULKAN_ATTN_POST_NORM_BIT   4
+#define NCNN_MOE_VULKAN_ATTN_NO_ROPE_BIT     5
 
 namespace ncnn {
 #if NCNN_MOE_WITH_VULKAN
@@ -44,16 +51,14 @@ struct AttnSplitRange
     uint64_t tokens = 0;
 };
 
-[[nodiscard]] AttnSplitRange split_range(uint64_t destination_count, bool available) noexcept;
+NCNN_MOE_NODISCARD AttnSplitRange split_range(uint64_t destination_count, bool available) noexcept;
 
 class AttentionWork_vulkan
 {
 public:
     AttentionWork_vulkan();
     ~AttentionWork_vulkan();
-    AttentionWork_vulkan(const AttentionWork_vulkan&) = delete;
-    AttentionWork_vulkan& operator=(const AttentionWork_vulkan&) = delete;
-    [[nodiscard]] bool commit() noexcept;
+    NCNN_MOE_NODISCARD bool commit() noexcept;
     void mark_submit_failed() noexcept;
     // The owner has drained/reset every referencing command and handled cache
     // publication or failure. Release all operands now, retain empty CPU slots.
@@ -61,6 +66,8 @@ public:
     void retire() noexcept;
 
 private:
+    AttentionWork_vulkan(const AttentionWork_vulkan&);
+    AttentionWork_vulkan& operator=(const AttentionWork_vulkan&);
     friend class Attention_vulkan;
     class Implementation;
     std::unique_ptr<Implementation> d;
@@ -77,13 +84,6 @@ public:
 #else
 class AttentionCache_vulkan;
 #endif
-
-#define NCNN_MOE_VULKAN_ATTN_SINK_BIT        0
-#define NCNN_MOE_VULKAN_ATTN_QK_NORM_BIT     1
-#define NCNN_MOE_VULKAN_ATTN_OUTPUT_GATE_BIT 2
-#define NCNN_MOE_VULKAN_ATTN_VALUE_NORM_BIT  3
-#define NCNN_MOE_VULKAN_ATTN_POST_NORM_BIT   4
-#define NCNN_MOE_VULKAN_ATTN_NO_ROPE_BIT     5
 
 enum AttentionFlag : uint32_t
 {
@@ -126,7 +126,7 @@ struct AttentionConfig_vulkan
 
 // Cache rows reserved for a context. Sliding-window caches use a power-of-two
 // ring; contiguous caches only add a small growth margin.
-[[nodiscard]] inline uint64_t kv_capacity(bool sliding, uint64_t tokens) noexcept
+NCNN_MOE_NODISCARD inline uint64_t kv_capacity(bool sliding, uint64_t tokens) noexcept
 {
     if (tokens == 0)
         return 1;
@@ -152,10 +152,10 @@ enum class AttentionBatchResult_vulkan
 
 struct AttentionBatchEntry_vulkan
 {
-    uint64_t position_offset = 0;
-    LayerCache* cache = nullptr;
-    const ActivationBuffer* input = nullptr;
-    ActivationBuffer* output = nullptr;
+    uint64_t position_offset;
+    LayerCache* cache;
+    const ActivationBuffer* input;
+    ActivationBuffer* output;
 };
 
 class Attention_vulkan
@@ -164,98 +164,84 @@ public:
     // Metadata-only private FP32 allocation sizes; excludes graph outputs,
     // projection-owned clones, cache/state and decode_workspace_bytes().
     // direct_ring may be true only when the prepared recorder proves support.
-    [[nodiscard]] static std::vector<uint64_t> scratch_elements(const AttentionConfig_vulkan& config, uint32_t rows,
-                                                                uint32_t context_tokens, uint32_t sequence_count,
-                                                                uint64_t kv_element_size, bool direct_ring = false,
-                                                                bool flash = false);
+    NCNN_MOE_NODISCARD static std::vector<uint64_t> scratch_elements(const AttentionConfig_vulkan& config, uint32_t rows,
+                                                                     uint32_t context_tokens, uint32_t sequence_count,
+                                                                     uint64_t kv_element_size, bool direct_ring = false,
+                                                                     bool flash = false);
     // True when the prefill flash pipeline was created for this operator.
-    [[nodiscard]] bool flash_ok() const noexcept;
+    NCNN_MOE_NODISCARD bool flash_ok() const noexcept;
     ~Attention_vulkan();
 
-    [[nodiscard]] static std::shared_ptr<Attention_vulkan> create(const TensorData& norm_weight, const TensorData* sinks,
-                                                                  std::shared_ptr<Linear> fused_qkv,
-                                                                  std::shared_ptr<Linear> output_projection,
-                                                                  const AttentionConfig_vulkan& config,
-                                                                  const TensorData* norm_bias = nullptr);
-    [[nodiscard]] static std::shared_ptr<Attention_vulkan> create(const TensorData& norm_weight, const TensorData* sinks,
-                                                                  std::shared_ptr<Bfloat16Linear_vulkan> fused_qkv,
-                                                                  std::shared_ptr<Bfloat16Linear_vulkan> output_projection,
-                                                                  const AttentionConfig_vulkan& config,
-                                                                  const TensorData* norm_bias = nullptr);
-    [[nodiscard]] static std::shared_ptr<Attention_vulkan> create(const TensorData& norm_weight,
-                                                                  const TensorData& query_norm_weight,
-                                                                  const TensorData& key_norm_weight,
-                                                                  const TensorData* sinks,
-                                                                  std::shared_ptr<Bfloat16Linear_vulkan> fused_qkv_gate,
-                                                                  std::shared_ptr<Bfloat16Linear_vulkan> output_projection,
-                                                                  const AttentionConfig_vulkan& config,
-                                                                  const TensorData* norm_bias = nullptr);
-    [[nodiscard]] static std::shared_ptr<Attention_vulkan> create_native(const TensorData& norm_weight,
-                                                                         const TensorData* query_norm_weight,
-                                                                         const TensorData* key_norm_weight,
-                                                                         const TensorData* sinks,
-                                                                         // Q, K, V, output projection, and optional output gate.
-                                                                         const std::array<DenseProjection, 5>& projections,
-                                                                         const AttentionConfig_vulkan& config,
-                                                                         std::shared_ptr<QnkLinear_vulkan> fused_native_qkv = {},
-                                                                         const TensorData* norm_bias = nullptr,
-                                                                         const TensorData* attn_post_norm = nullptr,
-                                                                         // One-row decode may keep the block-quantized payload and
-                                                                         // stream it instead of the BF16 expansion.
-                                                                         const std::array<DenseProjection, 5>* projections_q8 = nullptr,
-                                                                         std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8 = {});
+    NCNN_MOE_NODISCARD static std::shared_ptr<Attention_vulkan> create(const TensorData& norm_weight, const TensorData* sinks,
+                                                                       std::shared_ptr<Linear> fused_qkv,
+                                                                       std::shared_ptr<Linear> output_projection,
+                                                                       const AttentionConfig_vulkan& config,
+                                                                       const TensorData* norm_bias = nullptr);
+    NCNN_MOE_NODISCARD static std::shared_ptr<Attention_vulkan> create(const TensorData& norm_weight, const TensorData* sinks,
+                                                                       std::shared_ptr<Bfloat16Linear_vulkan> fused_qkv,
+                                                                       std::shared_ptr<Bfloat16Linear_vulkan> output_projection,
+                                                                       const AttentionConfig_vulkan& config,
+                                                                       const TensorData* norm_bias = nullptr);
+    NCNN_MOE_NODISCARD static std::shared_ptr<Attention_vulkan> create(const TensorData& norm_weight,
+                                                                       const TensorData& query_norm_weight,
+                                                                       const TensorData& key_norm_weight,
+                                                                       const TensorData* sinks,
+                                                                       std::shared_ptr<Bfloat16Linear_vulkan> fused_qkv_gate,
+                                                                       std::shared_ptr<Bfloat16Linear_vulkan> output_projection,
+                                                                       const AttentionConfig_vulkan& config,
+                                                                       const TensorData* norm_bias = nullptr);
+    NCNN_MOE_NODISCARD static std::shared_ptr<Attention_vulkan> create_native(const TensorData& norm_weight,
+                                                                              const TensorData* query_norm_weight,
+                                                                              const TensorData* key_norm_weight,
+                                                                              const TensorData* sinks,
+                                                                              // Q, K, V, output projection, and optional output gate.
+                                                                              const std::array<DenseProjection, 5>& projections,
+                                                                              const AttentionConfig_vulkan& config,
+                                                                              std::shared_ptr<QnkLinear_vulkan> fused_native_qkv = {},
+                                                                              const TensorData* norm_bias = nullptr,
+                                                                              const TensorData* attn_post_norm = nullptr,
+                                                                              // One-row decode may keep the block-quantized payload and
+                                                                              // stream it instead of the BF16 expansion.
+                                                                              const std::array<DenseProjection, 5>* projections_q8 = nullptr,
+                                                                              std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8 = {});
     // One upload, one submission, and one download per Attention block.
-    [[nodiscard]] bool forward(uint64_t position_offset, LayerCache& cache, const ActivationBuffer& input, ActivationBuffer& output) const;
+    NCNN_MOE_NODISCARD bool forward(uint64_t position_offset, LayerCache& cache, const ActivationBuffer& input, ActivationBuffer& output) const;
     // Materializes an otherwise valid device KV ring into the CPU cache.  This
     // is the recovery boundary used when a new Vulkan dispatch cannot be
     // committed but the previous device ring is still authoritative.
-    [[nodiscard]] bool materialize_device_cache(LayerCache& cache) const;
+    NCNN_MOE_NODISCARD bool materialize_device_cache(LayerCache& cache) const;
     // Independent one-row Session caches recorded into one queue submission.
-    [[nodiscard]] AttentionBatchResult_vulkan forward_batch(std::span<const AttentionBatchEntry_vulkan> entries) const;
+    NCNN_MOE_NODISCARD AttentionBatchResult_vulkan forward_batch(Span<const AttentionBatchEntry_vulkan> entries) const;
 #if NCNN_MOE_WITH_VULKAN
-    [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
-    [[nodiscard]] const ncnn::Option& option() const noexcept;
-    [[nodiscard]] bool uses_qkv_ring(size_t token_count) const noexcept;
+    NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
+    NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
+    NCNN_MOE_NODISCARD bool uses_qkv_ring(size_t token_count) const noexcept;
     // Upper bound for the selected decode path's retained private workspace.
-    [[nodiscard]] bool decode_workspace_bytes(uint32_t context_tokens, uint64_t& bytes) const noexcept;
+    NCNN_MOE_NODISCARD bool decode_workspace_bytes(uint32_t context_tokens, uint64_t& bytes) const noexcept;
     // Caller owns the command lock and retains work through its fence. The
     // branch-only form lets a generic residual operator compose the block.
-    [[nodiscard]] bool record_forward(uint64_t position_offset, LayerCache& cache,
-                                      const ncnn::VkMat& input, ncnn::VkMat& output,
-                                      ncnn::VkCompute& command, AttentionWork_vulkan& work,
-                                      bool add_residual = true) const;
+    NCNN_MOE_NODISCARD bool record_forward(uint64_t position_offset, LayerCache& cache,
+                                           const ncnn::VkMat& input, ncnn::VkMat& output,
+                                           ncnn::VkCompute& command, AttentionWork_vulkan& work,
+                                           bool add_residual = true) const;
 #endif
 
 private:
     class Implementation;
 
 #if NCNN_MOE_WITH_VULKAN
-    [[nodiscard]] bool record_decode(const ncnn::VkMat& query, const ncnn::VkMat& key,
-                                     const ncnn::VkMat& value, uint64_t destination_count,
-                                     ncnn::VkMat& output, ncnn::VkCompute& command,
-                                     std::vector<ncnn::VkMat>& workspace) const;
-    [[nodiscard]] bool support_qkv_rope(size_t token_count) const noexcept;
+    NCNN_MOE_NODISCARD bool record_decode(const ncnn::VkMat& query, const ncnn::VkMat& key,
+                                          const ncnn::VkMat& value, uint64_t destination_count,
+                                          ncnn::VkMat& output, ncnn::VkCompute& command,
+                                          std::vector<ncnn::VkMat>& workspace) const;
+    NCNN_MOE_NODISCARD bool support_qkv_rope(size_t token_count) const noexcept;
 
-    [[nodiscard]] bool record_native_qkv(const ncnn::VkMat& input,
-                                         ncnn::VkMat& output,
-                                         ncnn::VkCompute& command,
-                                         std::vector<ncnn::VkMat>& workspace) const;
+    NCNN_MOE_NODISCARD bool record_native_qkv(const ncnn::VkMat& input,
+                                              ncnn::VkMat& output,
+                                              ncnn::VkCompute& command,
+                                              std::vector<ncnn::VkMat>& workspace) const;
 
-    [[nodiscard]] bool record_qkv_rope(const ncnn::VkMat& fused_qkv,
-                                       const ncnn::VkMat& cosine,
-                                       const ncnn::VkMat& sine,
-                                       size_t token_count,
-                                       uint64_t position_offset,
-                                       bool device_rope,
-                                       const AttentionCache_vulkan* ring,
-                                       uint64_t ring_capacity,
-                                       uint64_t destination_start,
-                                       ncnn::VkMat& query,
-                                       ncnn::VkMat& key,
-                                       ncnn::VkMat& value,
-                                       ncnn::VkCompute& cmd) const;
-
-    [[nodiscard]] bool record_qkv_norm_rope(const ncnn::VkMat& fused_qkv,
+    NCNN_MOE_NODISCARD bool record_qkv_rope(const ncnn::VkMat& fused_qkv,
                                             const ncnn::VkMat& cosine,
                                             const ncnn::VkMat& sine,
                                             size_t token_count,
@@ -267,26 +253,40 @@ private:
                                             ncnn::VkMat& query,
                                             ncnn::VkMat& key,
                                             ncnn::VkMat& value,
-                                            ncnn::VkMat& gate,
                                             ncnn::VkCompute& cmd) const;
+
+    NCNN_MOE_NODISCARD bool record_qkv_norm_rope(const ncnn::VkMat& fused_qkv,
+                                                 const ncnn::VkMat& cosine,
+                                                 const ncnn::VkMat& sine,
+                                                 size_t token_count,
+                                                 uint64_t position_offset,
+                                                 bool device_rope,
+                                                 const AttentionCache_vulkan* ring,
+                                                 uint64_t ring_capacity,
+                                                 uint64_t destination_start,
+                                                 ncnn::VkMat& query,
+                                                 ncnn::VkMat& key,
+                                                 ncnn::VkMat& value,
+                                                 ncnn::VkMat& gate,
+                                                 ncnn::VkCompute& cmd) const;
 #endif
 
     Attention_vulkan();
-    [[nodiscard]] static std::shared_ptr<Attention_vulkan> create_impl(const TensorData& norm_weight,
-                                                                       const TensorData* query_norm_weight,
-                                                                       const TensorData* key_norm_weight,
-                                                                       const TensorData* sinks,
-                                                                       std::shared_ptr<Linear> fused_qkv,
-                                                                       std::shared_ptr<Linear> output_projection,
-                                                                       std::shared_ptr<Bfloat16Linear_vulkan> fused_qkv_gate,
-                                                                       std::shared_ptr<Bfloat16Linear_vulkan> output_projection_bfloat16,
-                                                                       std::array<DenseProjection, 5> native_projections,
-                                                                       const AttentionConfig_vulkan& config,
-                                                                       std::shared_ptr<QnkLinear_vulkan> fused_native_qkv = {},
-                                                                       const TensorData* norm_bias = nullptr,
-                                                                       const TensorData* attn_post_norm = nullptr,
-                                                                       const std::array<DenseProjection, 5>* projections_q8 = nullptr,
-                                                                       std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8 = {});
+    NCNN_MOE_NODISCARD static std::shared_ptr<Attention_vulkan> create_impl(const TensorData& norm_weight,
+                                                                            const TensorData* query_norm_weight,
+                                                                            const TensorData* key_norm_weight,
+                                                                            const TensorData* sinks,
+                                                                            std::shared_ptr<Linear> fused_qkv,
+                                                                            std::shared_ptr<Linear> output_projection,
+                                                                            std::shared_ptr<Bfloat16Linear_vulkan> fused_qkv_gate,
+                                                                            std::shared_ptr<Bfloat16Linear_vulkan> output_projection_bfloat16,
+                                                                            std::array<DenseProjection, 5> native_projections,
+                                                                            const AttentionConfig_vulkan& config,
+                                                                            std::shared_ptr<QnkLinear_vulkan> fused_native_qkv = {},
+                                                                            const TensorData* norm_bias = nullptr,
+                                                                            const TensorData* attn_post_norm = nullptr,
+                                                                            const std::array<DenseProjection, 5>* projections_q8 = nullptr,
+                                                                            std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8 = {});
     std::unique_ptr<Implementation> d;
 };
 

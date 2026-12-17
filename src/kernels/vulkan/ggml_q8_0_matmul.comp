@@ -1,0 +1,233 @@
+#version 450
+// Ported from llama.cpp's ggml-vulkan subgroup quant/F32 matmul (mul_mm.comp,
+// types.glsl, dot_product_funcs.glsl and utils.glsl). MIT License,
+// Copyright (c) 2023-2026 The ggml authors.
+//
+// Qwen4 dense projections are native GGUF Q8_0 block rows and activations are
+// F32. This is the fixed 64x64 llama.cpp "medium" tile (BLOCK_SIZE=128, BM=64,
+// BN=64, BK=32, WM=32, WN=32, WMITER=2, TM=4, TN=2, WARP=32, F16 B, F32 acc) flattened
+// for ncnn-MoE-Runtime and reduced to the single-batch, non-streaming path.
+// Weight blocks are read as uint words so the shader needs neither 8-bit nor
+// 16-bit storage-buffer features. It adds a 32-bit output-column offset so a
+// projection can write a slice of a fused output tensor, and an optional
+// input-column map (binding 3) for Qwen4's grouped-head out_proj permutation.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A
+{ uint data_a[]; };
+layout(binding = 1) readonly buffer B
+{ vec4 data_b[]; };
+layout(binding = 2) writeonly buffer D
+{ float data_d[]; };
+layout(binding = 3) readonly buffer COL
+{ uint columns[]; };
+
+layout(push_constant) uniform parameter
+{
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+    uint output_offset;
+    uint permuted;
+}
+p;
+
+const uint BK = 32;
+#ifndef BM
+#define BM 64u
+#endif
+const uint BN = 64;
+#ifndef WM
+#define WM 32u
+#endif
+const uint WN = 32;
+const uint WMITER = 2;
+const uint TM = 4;
+const uint TN = 2;
+const uint WARP = 32;
+const uint SHMEM_STRIDE = BK / 2 + 1; // 17 vec2 entries; 17.4 KiB total
+
+shared f16vec2 buf_a[BM * SHMEM_STRIDE];
+shared f16vec2 buf_b[BN * SHMEM_STRIDE];
+
+uint read_u32_unaligned(uint word_index, uint shift)
+{
+    const uint low = data_a[word_index];
+    if (shift == 0u)
+        return low;
+    return (low >> shift) | (data_a[word_index + 1u] << (32u - shift));
+}
+
+uint read_u16_unaligned(uint byte_offset)
+{
+    const uint shift = (byte_offset & 3u) * 8u;
+    const uint low = data_a[byte_offset >> 2u] >> shift;
+    if (shift <= 16u)
+        return low & 0xffffu;
+    return (low | (data_a[(byte_offset >> 2u) + 1u] << (32u - shift))) & 0xffffu;
+}
+
+void store_a(uint row, uint k_pair, f16vec2 value)
+{
+    buf_a[row * SHMEM_STRIDE + k_pair] = value;
+}
+
+// Decode one aligned group of four Q8_0 values for output row `col`, vector
+// row `row` of the 32-wide K tile. The tensor block is little-endian:
+// fp16 scale at byte 0, 32 signed bytes at bytes 2..33.
+void load_a_to_shmem(uint pos_a, uint row, uint col, uint output_row)
+{
+    if (output_row >= p.M)
+    {
+        store_a(col, row * 2u, f16vec2(0.0));
+        store_a(col, row * 2u + 1u, f16vec2(0.0));
+        return;
+    }
+    const uint idx4 = pos_a + col * (p.stride_a >> 2u) + row;
+    const uint block = idx4 >> 3u;
+    const uint iqs = idx4 & 7u;
+    const uint block_byte = block * 34u;
+    const float scale = unpackHalf2x16(read_u16_unaligned(block_byte)).x;
+
+    const uint q_byte = block_byte + 2u + iqs * 4u;
+    const uint q_word = read_u32_unaligned(q_byte >> 2u, (q_byte & 3u) * 8u);
+    const ivec4 q = ivec4(bitfieldExtract(int(q_word), 0, 8),
+                          bitfieldExtract(int(q_word), 8, 8),
+                          bitfieldExtract(int(q_word), 16, 8),
+                          bitfieldExtract(int(q_word), 24, 8));
+    const vec4 values = vec4(q) * scale;
+    store_a(col, row * 2u, f16vec2(values.x, values.y));
+    store_a(col, row * 2u + 1u, f16vec2(values.z, values.w));
+}
+
+void load_b_to_shmem(uint k, uint row, uint col, uint token_row)
+{
+    if (token_row >= p.N)
+    {
+        buf_b[col * SHMEM_STRIDE + row * 4u] = f16vec2(0.0);
+        buf_b[col * SHMEM_STRIDE + row * 4u + 1u] = f16vec2(0.0);
+        buf_b[col * SHMEM_STRIDE + row * 4u + 2u] = f16vec2(0.0);
+        buf_b[col * SHMEM_STRIDE + row * 4u + 3u] = f16vec2(0.0);
+        return;
+    }
+    const uint local_k = k + row * 8u;
+    const uint source_k = p.permuted != 0u ? columns[local_k] : local_k;
+    const uint idx = token_row * (p.stride_b >> 3u) + (source_k >> 3u);
+    const vec4 low = data_b[idx * 2u];
+    const vec4 high = data_b[idx * 2u + 1u];
+    buf_b[col * SHMEM_STRIDE + row * 4u] = f16vec2(low.xy);
+    buf_b[col * SHMEM_STRIDE + row * 4u + 1u] = f16vec2(low.zw);
+    buf_b[col * SHMEM_STRIDE + row * 4u + 2u] = f16vec2(high.xy);
+    buf_b[col * SHMEM_STRIDE + row * 4u + 3u] = f16vec2(high.zw);
+}
+
+vec2 dot_product_v2(f16vec2 a0, f16vec2 a1, f16vec2 b, vec2 acc)
+{
+    return vec2(fma(float(a0.x), float(b.x), fma(float(a0.y), float(b.y), acc.x)),
+                fma(float(a1.x), float(b.x), fma(float(a1.y), float(b.y), acc.y)));
+}
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint warp_i = tid / WARP;
+    const uint tiw = tid % WARP;
+    const uint WSUBM = WM / WMITER;
+    const uint WNITER = (WM * WN) / (WARP * TM * TN * WMITER);
+    const uint WSUBN = WN / WNITER;
+    const uint tiwr = tiw % (WSUBM / TM);
+    const uint tiwc = tiw / (WSUBM / TM);
+    const uint warp_r = warp_i % (BM / WM);
+    const uint warp_c = warp_i / (BM / WM);
+
+    const uint loadr_a = tid % (BK / 4u);
+    const uint loadc_a = tid / (BK / 4u);
+    const uint loadstride_a = 128u * 4u / BK;
+    const uint loadr_b = tid % (BK / 8u);
+    const uint loadc_b = tid / (BK / 8u);
+    const uint loadstride_b = 128u * 8u / BK;
+
+    const uint ir = gl_WorkGroupID.x;
+    const uint ic = gl_WorkGroupID.y;
+    uint pos_a = ir * BM * (p.stride_a >> 2u);
+
+    vec2 sums[WMITER * TM * WNITER * TN / 2];
+    f16vec2 cache_a[WMITER * TM];
+    [[unroll]] for (uint i = 0; i < WMITER * TM * WNITER * TN / 2; i++)
+        sums[i] = vec2(0.0);
+
+    for (uint k = 0; k < p.K; k += BK)
+    {
+        [[unroll]] for (uint l = 0; l < BM; l += loadstride_a)
+        {
+            const uint col = loadc_a + l;
+            load_a_to_shmem(pos_a, loadr_a, col, ir * BM + col);
+        }
+        [[unroll]] for (uint l = 0; l < BN; l += loadstride_b)
+        {
+            const uint col = loadc_b + l;
+            load_b_to_shmem(k, loadr_b, col, ic * BN + col);
+        }
+        barrier();
+
+        pos_a += BK / 4u;
+
+        [[unroll]] for (uint i = 0; i < BK / 2u; i++)
+        {
+            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
+            {
+                [[unroll]] for (uint j = 0; j < TM; j++)
+                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
+            }
+            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
+            {
+                [[unroll]] for (uint cc = 0; cc < TN; cc++)
+                {
+                    const f16vec2 cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
+                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
+                    {
+                        [[unroll]] for (uint cr = 0; cr < TM / 2u; cr++)
+                        {
+                            const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2u)
+                                                  + wsir * (TM / 2u) + cr;
+                            sums[sums_idx] = dot_product_v2(cache_a[wsir * TM + 2u * cr],
+                                                            cache_a[wsir * TM + 2u * cr + 1u],
+                                                            cache_b, sums[sums_idx]);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint dr = ir * BM + warp_r * WM;
+    const uint dc = ic * BN + warp_c * WN;
+    [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
+    {
+        [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
+        {
+            const uint dr_warp = dr + wsir * WSUBM + tiwr * TM;
+            const uint dc_warp = dc + wsic * WSUBN + tiwc * TN;
+            [[unroll]] for (uint cc = 0; cc < TN; cc++)
+            {
+                [[unroll]] for (uint cr = 0; cr < TM / 2u; cr++)
+                {
+                    const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2u)
+                                          + wsir * (TM / 2u) + cr;
+                    if (dr_warp + 2u * cr < p.M && dc_warp + cc < p.N)
+                        data_d[(dc_warp + cc) * p.stride_d + p.output_offset + dr_warp + 2u * cr] = float(sums[sums_idx].x);
+                    if (dr_warp + 2u * cr + 1u < p.M && dc_warp + cc < p.N)
+                        data_d[(dc_warp + cc) * p.stride_d + p.output_offset + dr_warp + 2u * cr + 1u] = float(sums[sums_idx].y);
+                }
+            }
+        }
+    }
+}

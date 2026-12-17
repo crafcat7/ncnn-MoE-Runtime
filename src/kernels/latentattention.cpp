@@ -12,6 +12,8 @@
 #include "vector.h"
 #include "graph/compiledoperator.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -139,7 +141,7 @@ static void restore_latent_cache_undo(LayerCache& cache, const LatentCacheUndo& 
     cache.device_allocated_size = 0;
 }
 
-void begin_latent_cache_transaction(std::span<LayerCache> caches)
+void begin_latent_cache_transaction(Span<LayerCache> caches)
 {
     for (LayerCache& cache : caches)
     {
@@ -148,7 +150,7 @@ void begin_latent_cache_transaction(std::span<LayerCache> caches)
     }
 }
 
-Result<void> finish_latent_cache_transaction(std::span<LayerCache> caches, size_t committed_rows)
+Result<void> finish_latent_cache_transaction(Span<LayerCache> caches, size_t committed_rows)
 {
     for (const LayerCache& cache : caches)
     {
@@ -196,7 +198,7 @@ static void apply_rope(float* values, uint32_t dimension, uint64_t position, con
         if (yarn)
         {
             const float ramp_denominator = correction_low == correction_high ? 0.001f : static_cast<float>(correction_high - correction_low);
-            const float ramp = std::clamp((static_cast<float>(pair) - static_cast<float>(correction_low)) / ramp_denominator, 0.0f, 1.0f);
+            const float ramp = clamp_f32((static_cast<float>(pair) - static_cast<float>(correction_low)) / ramp_denominator, 0.0f, 1.0f);
             const float smooth = 1.0f - ramp;
             frequency = frequency / plan.rope_scaling_factor * (1.0f - smooth) + frequency * smooth;
         }
@@ -219,7 +221,7 @@ static bool latent_softmax_vec(uint64_t optimization_flags) noexcept
            && float_exp_simd_available();
 }
 
-static constexpr uint32_t vector_latent_softmax_min_candidates = 64;
+static const uint32_t vector_latent_softmax_min_candidates = 64;
 
 static void prepare_rope_coefficients(uint32_t dimension,
                                       uint64_t position,
@@ -251,10 +253,10 @@ static void prepare_rope_coefficients(uint32_t dimension,
             const float ramp_denominator = correction_low == correction_high
                                                ? 0.001f
                                                : static_cast<float>(correction_high - correction_low);
-            const float ramp = std::clamp((static_cast<float>(pair) - static_cast<float>(correction_low))
-                                              / ramp_denominator,
-                                          0.0f,
-                                          1.0f);
+            const float ramp = clamp_f32((static_cast<float>(pair) - static_cast<float>(correction_low))
+                                             / ramp_denominator,
+                                         0.0f,
+                                         1.0f);
             const float smooth = 1.0f - ramp;
             frequency = frequency / plan.rope_scaling_factor * (1.0f - smooth)
                         + frequency * smooth;
@@ -267,8 +269,8 @@ static void prepare_rope_coefficients(uint32_t dimension,
 
 static void apply_prepared_rope(float* values,
                                 uint32_t dimension,
-                                std::span<const float> cosines,
-                                std::span<const float> sines,
+                                Span<const float> cosines,
+                                Span<const float> sines,
                                 bool inverse)
 {
     const uint32_t pair_count = dimension / 2;
@@ -316,8 +318,8 @@ static void norm_rope(float* values,
                       uint32_t count,
                       uint32_t rope_dimension,
                       float epsilon,
-                      std::span<const float> cosines,
-                      std::span<const float> sines)
+                      Span<const float> cosines,
+                      Span<const float> sines)
 {
     float_rms_scale_inplace(values, epsilon, count);
     const uint32_t rope_offset = count - rope_dimension;
@@ -423,7 +425,7 @@ static void append_compressed_value(const WeightStore& weights,
     const float* projected_scores = has_projected_pair
                                         ? projected_scores_override
                                         : compressor_scores.row(0);
-    const std::span<const float> positional = weights.at(position_handle).float32_values();
+    const Span<const float> positional = weights.at(position_handle).float32_values();
     for (uint32_t column = 0; column < projection_multiplier * dimension; ++column)
     {
         const size_t destination = (static_cast<size_t>(slot) * projection_multiplier * dimension) + column;
@@ -772,7 +774,7 @@ static void matrix_rows_accumulate(const TensorData& matrix, uint32_t first_row,
     std::fill_n(output, columns, 0.0f);
     if (matrix.dtype == DType::BFloat16)
     {
-        const std::span<const uint16_t> values = matrix.bfloat16_values();
+        const Span<const uint16_t> values = matrix.bfloat16_values();
         for (uint32_t row = 0; row < row_count; ++row)
         {
             const float scale = input[row];
@@ -782,7 +784,7 @@ static void matrix_rows_accumulate(const TensorData& matrix, uint32_t first_row,
         }
         return;
     }
-    const std::span<const float> values = matrix.float32_values();
+    const Span<const float> values = matrix.float32_values();
     for (uint32_t row = 0; row < row_count; ++row)
     {
         const float scale = input[row];
@@ -808,8 +810,8 @@ static Result<void> latent_value_batch(const WeightStore& weights,
                                        const CompiledOperatorTable& operators,
                                        const AttentionBlockPlan& plan,
                                        ExecutionBackend backend,
-                                       std::span<const uint64_t> positions,
-                                       std::span<LayerCache* const> caches,
+                                       Span<const uint64_t> positions,
+                                       Span<LayerCache* const> caches,
                                        AttentionScratch& scratch,
                                        const ActivationBuffer& input,
                                        ActivationBuffer& output,
@@ -962,8 +964,8 @@ static Result<void> latent_value_batch(const WeightStore& weights,
 static Result<void> forward_latent_value_vulkan(const WeightStore& weights,
                                                 const CompiledOperatorTable& operators,
                                                 const AttentionBlockPlan& plan,
-                                                std::span<const uint64_t> positions,
-                                                std::span<LayerCache* const> caches,
+                                                Span<const uint64_t> positions,
+                                                Span<LayerCache* const> caches,
                                                 AttentionScratch& scratch,
                                                 const ActivationBuffer& input,
                                                 ActivationBuffer& output,
@@ -1036,8 +1038,8 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                                   const CompiledOperatorTable& operators,
                                   const AttentionBlockPlan& plan,
                                   ExecutionBackend backend,
-                                  std::span<const uint64_t> positions,
-                                  std::span<LayerCache* const> caches,
+                                  Span<const uint64_t> positions,
+                                  Span<LayerCache* const> caches,
                                   AttentionScratch& scratch,
                                   const ActivationBuffer& input,
                                   ActivationBuffer& output,
@@ -1153,7 +1155,7 @@ Result<void> forward_latent_batch(const WeightStore& weights,
         const LayerCache* cache = caches[row];
         auto projected = std::find_if(projected_compressed_counts.begin(),
                                       projected_compressed_counts.end(),
-                                      [cache](const auto& item) {
+                                      [cache](const std::pair<const LayerCache*, uint32_t>& item) {
                                           return item.first == cache;
                                       });
         if (projected == projected_compressed_counts.end())
@@ -1277,10 +1279,10 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                 chained_query = query_a_operator.float8->forward_rms_norm_chain_parallel_bfloat16(normalized,
                                                                                                   *query_b_operator.float8,
                                                                                                   *key_value_operator.float8,
-                                                                                                  std::span<const Bfloat16Linear_vulkan*>(fused_compressor_operators.data(),
-                                                                                                                                          fused_compressor_count),
-                                                                                                  std::span<ActivationBuffer*>(fused_compressor_outputs.data(),
-                                                                                                                               fused_compressor_count),
+                                                                                                  Span<const Bfloat16Linear_vulkan*>(fused_compressor_operators.data(),
+                                                                                                                                     fused_compressor_count),
+                                                                                                  Span<ActivationBuffer*>(fused_compressor_outputs.data(),
+                                                                                                                          fused_compressor_count),
                                                                                                   query,
                                                                                                   key_value, retained_query_output);
                 key_value_ready = chained_query;
@@ -1424,7 +1426,7 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                      key_value, 0.0f);
     attention_output.reset(input.rows(), plan.head_count * plan.head_dimension, true);
 
-    const std::span<const float> sinks = weights.at(plan.sinks).float32_values();
+    const Span<const float> sinks = weights.at(plan.sinks).float32_values();
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(plan.head_dimension));
     const bool use_vector_latent_softmax = latent_softmax_vec(optimization_flags);
 
@@ -1916,7 +1918,7 @@ Result<void> forward_dspark_attention(const WeightStore& weights,
     }
 
     attention_output.reset(input.rows(), plan.head_count * plan.head_dimension, true);
-    const std::span<const float> sinks = weights.at(plan.sinks).float32_values();
+    const Span<const float> sinks = weights.at(plan.sinks).float32_values();
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(plan.head_dimension));
     const uint32_t window_count = static_cast<uint32_t>(std::min<uint64_t>(cache.latent_token_count, plan.sliding_window));
     const uint64_t window_begin = cache.latent_token_count - window_count;
@@ -1924,7 +1926,7 @@ Result<void> forward_dspark_attention(const WeightStore& weights,
     const bool use_vector_softmax = latent_softmax_vec(optimization_flags)
                                     && candidate_count >= vector_latent_softmax_min_candidates;
     scratch.logits.resize(candidate_count);
-    std::span<float> logits(scratch.logits);
+    Span<float> logits(scratch.logits);
     for (size_t row = 0; row < input.rows(); ++row)
     {
         const uint64_t position = position_offset + row;

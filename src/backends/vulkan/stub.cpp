@@ -28,6 +28,7 @@
 #include "engine/expert.h"
 #include "graph/compiledmodel.h"
 #include "storage/weightstore.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -85,10 +86,25 @@ class DeviceTensor_vulkan::Impl
 {
 };
 
-DeviceTensor_vulkan::DeviceTensor_vulkan() = default;
-DeviceTensor_vulkan::~DeviceTensor_vulkan() = default;
-DeviceTensor_vulkan::DeviceTensor_vulkan(DeviceTensor_vulkan&&) noexcept = default;
-DeviceTensor_vulkan& DeviceTensor_vulkan::operator=(DeviceTensor_vulkan&&) noexcept = default;
+DeviceTensor_vulkan::DeviceTensor_vulkan()
+{
+}
+
+DeviceTensor_vulkan::~DeviceTensor_vulkan()
+{
+}
+
+DeviceTensor_vulkan::DeviceTensor_vulkan(DeviceTensor_vulkan&& other) noexcept
+    : d(std::move(other.d))
+{
+}
+
+DeviceTensor_vulkan& DeviceTensor_vulkan::operator=(DeviceTensor_vulkan&& other) noexcept
+{
+    if (this != &other)
+        d = std::move(other.d);
+    return *this;
+}
 
 bool DeviceTensor_vulkan::empty() const noexcept
 {
@@ -116,7 +132,9 @@ Linear::Linear()
 {
 }
 
-Linear::~Linear() = default;
+Linear::~Linear()
+{
+}
 
 std::shared_ptr<Linear> Linear::create(const TensorData&, const TensorData*, uint32_t,
                                        const VulkanRuntimePtr&, uint64_t)
@@ -160,9 +178,21 @@ CommandGraph_vulkan::CommandGraph_vulkan(std::unique_ptr<Implementation> impleme
 {
 }
 
-CommandGraph_vulkan::~CommandGraph_vulkan() = default;
-CommandGraph_vulkan::CommandGraph_vulkan(CommandGraph_vulkan&&) noexcept = default;
-CommandGraph_vulkan& CommandGraph_vulkan::operator=(CommandGraph_vulkan&&) noexcept = default;
+CommandGraph_vulkan::~CommandGraph_vulkan()
+{
+}
+
+CommandGraph_vulkan::CommandGraph_vulkan(CommandGraph_vulkan&& other) noexcept
+    : d(std::move(other.d))
+{
+}
+
+CommandGraph_vulkan& CommandGraph_vulkan::operator=(CommandGraph_vulkan&& other) noexcept
+{
+    if (this != &other)
+        d = std::move(other.d);
+    return *this;
+}
 
 std::unique_ptr<CommandGraph_vulkan> CommandGraph_vulkan::create(const Linear&)
 {
@@ -203,7 +233,9 @@ Bfloat16Linear_vulkan::Bfloat16Linear_vulkan()
 {
 }
 
-Bfloat16Linear_vulkan::~Bfloat16Linear_vulkan() = default;
+Bfloat16Linear_vulkan::~Bfloat16Linear_vulkan()
+{
+}
 
 uint64_t Bfloat16Linear_vulkan::storage_bytes(const TensorData&, uint64_t) noexcept
 {
@@ -342,7 +374,9 @@ Bfloat16Expert_vulkan::Bfloat16Expert_vulkan()
 {
 }
 
-Bfloat16Expert_vulkan::~Bfloat16Expert_vulkan() = default;
+Bfloat16Expert_vulkan::~Bfloat16Expert_vulkan()
+{
+}
 
 std::vector<uint64_t> Bfloat16Expert_vulkan::scratch_elements(uint32_t, uint64_t)
 {
@@ -363,7 +397,9 @@ Float8Linear_vulkan::Float8Linear_vulkan()
 {
 }
 
-Float8Linear_vulkan::~Float8Linear_vulkan() = default;
+Float8Linear_vulkan::~Float8Linear_vulkan()
+{
+}
 
 uint64_t Float8Linear_vulkan::storage_bytes(uint32_t, uint32_t, uint32_t, uint64_t) noexcept
 {
@@ -433,8 +469,8 @@ bool Float8Linear_vulkan::forward_input_rms_norm_chain_parallel(const Activation
 
 bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const ActivationBuffer&, const Float8Linear_vulkan&,
                                                                    const Float8Linear_vulkan&,
-                                                                   std::span<const Bfloat16Linear_vulkan*>,
-                                                                   std::span<ActivationBuffer*>,
+                                                                   Span<const Bfloat16Linear_vulkan*>,
+                                                                   Span<ActivationBuffer*>,
                                                                    ActivationBuffer&, ActivationBuffer&,
                                                                    DeviceTensor_vulkan*) const
 {
@@ -479,7 +515,9 @@ Float8Expert_vulkan::Float8Expert_vulkan()
 {
 }
 
-Float8Expert_vulkan::~Float8Expert_vulkan() = default;
+Float8Expert_vulkan::~Float8Expert_vulkan()
+{
+}
 
 std::shared_ptr<Float8Expert_vulkan> Float8Expert_vulkan::create(const TensorData&, const TensorData&,
                                                                  const TensorData&, float, uint32_t,
@@ -502,7 +540,9 @@ Mxfp4Linear_vulkan::Mxfp4Linear_vulkan()
 {
 }
 
-Mxfp4Linear_vulkan::~Mxfp4Linear_vulkan() = default;
+Mxfp4Linear_vulkan::~Mxfp4Linear_vulkan()
+{
+}
 
 std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create(const TensorData&, const TensorData*, uint32_t,
                                                                const VulkanRuntimePtr&, uint64_t)
@@ -534,7 +574,9 @@ Mxfp4Expert_vulkan::Mxfp4Expert_vulkan()
 {
 }
 
-Mxfp4Expert_vulkan::~Mxfp4Expert_vulkan() = default;
+Mxfp4Expert_vulkan::~Mxfp4Expert_vulkan()
+{
+}
 
 std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create(const TensorData&, const TensorData*,
                                                                const TensorData&, const TensorData*,
@@ -573,7 +615,9 @@ QnkLinear_vulkan::QnkLinear_vulkan()
 {
 }
 
-QnkLinear_vulkan::~QnkLinear_vulkan() = default;
+QnkLinear_vulkan::~QnkLinear_vulkan()
+{
+}
 
 uint64_t QnkLinear_vulkan::storage_bytes(const TensorData&, uint64_t) noexcept
 {
@@ -585,14 +629,14 @@ uint64_t QnkLinear_vulkan::projection_storage_bytes(const TensorData&, uint64_t)
     return 0;
 }
 
-bool QnkLinear_vulkan::can_fuse(std::span<const TensorData* const>, uint64_t, uint64_t) noexcept
+bool QnkLinear_vulkan::can_fuse(Span<const TensorData* const>, uint64_t, uint64_t) noexcept
 {
     return false;
 }
 
-std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(std::span<const TensorData* const>,
-                                                                 std::span<const TensorData* const>,
-                                                                 uint32_t, const VulkanRuntimePtr&, uint64_t)
+std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(Span<const TensorData* const>,
+                                                                 Span<const TensorData* const>,
+                                                                 uint32_t, const VulkanRuntimePtr&, uint64_t, bool)
 {
     return {};
 }
@@ -637,12 +681,14 @@ QnkExpert_vulkan::QnkExpert_vulkan()
 {
 }
 
-QnkExpert_vulkan::~QnkExpert_vulkan() = default;
+QnkExpert_vulkan::~QnkExpert_vulkan()
+{
+}
 
 std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create(const TensorData&, const TensorData*,
                                                            const TensorData&, const TensorData*,
                                                            float, uint32_t, ExpertActivation,
-                                                           const VulkanRuntimePtr&, uint64_t)
+                                                           const VulkanRuntimePtr&, uint64_t, bool)
 {
     return {};
 }
@@ -651,7 +697,7 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_separate(const Tensor
                                                                     const TensorData&, const TensorData*,
                                                                     const TensorData&, const TensorData*,
                                                                     float, uint32_t, ExpertActivation,
-                                                                    const VulkanRuntimePtr&, uint64_t)
+                                                                    const VulkanRuntimePtr&, uint64_t, bool)
 {
     return {};
 }
@@ -727,7 +773,9 @@ RmsNorm_vulkan::RmsNorm_vulkan()
 {
 }
 
-RmsNorm_vulkan::~RmsNorm_vulkan() = default;
+RmsNorm_vulkan::~RmsNorm_vulkan()
+{
+}
 
 std::shared_ptr<RmsNorm_vulkan> RmsNorm_vulkan::create(const TensorData&, float, float,
                                                        std::shared_ptr<VulkanContext>,
@@ -751,7 +799,9 @@ LayerNorm_vulkan::LayerNorm_vulkan()
 {
 }
 
-LayerNorm_vulkan::~LayerNorm_vulkan() = default;
+LayerNorm_vulkan::~LayerNorm_vulkan()
+{
+}
 
 std::shared_ptr<LayerNorm_vulkan> LayerNorm_vulkan::create(const TensorData&, const TensorData&, float,
                                                            std::shared_ptr<VulkanContext>,
@@ -774,64 +824,14 @@ Router_vulkan::Router_vulkan()
 {
 }
 
-Router_vulkan::~Router_vulkan() = default;
-
-uint32_t Router_vulkan::selected_columns(uint32_t top_k) noexcept
+Router_vulkan::~Router_vulkan()
 {
-    return top_k > 0 && top_k <= 64 ? top_k * 2 + 1 : 0;
 }
 
 std::shared_ptr<Router_vulkan> Router_vulkan::create(const TensorData&, const TensorData*, const TensorData*,
-                                                     uint32_t, const VulkanRuntimePtr&, uint64_t)
+                                                     uint32_t, const VulkanRuntimePtr&, uint64_t,
+                                                     const TensorData*)
 {
-    return {};
-}
-
-Result<void> Router_vulkan::decode_selected(const ActivationBuffer& selected,
-                                            const ExpertDispatchOptions& options,
-                                            ExpertDispatchPlan& result)
-{
-    if (result.route_scratch.size() < options.expert_count)
-        result.route_scratch.resize(options.expert_count);
-    for (uint32_t expert = 0; expert < options.expert_count; ++expert)
-        result.route_scratch[expert].clear();
-
-    for (size_t row = 0; row < selected.rows(); ++row)
-    {
-        const float* values = selected.row(row);
-        for (uint32_t rank = 0; rank < options.top_k; ++rank)
-        {
-            const uint32_t expert = static_cast<uint32_t>(values[rank]);
-            auto& entries = result.route_scratch[expert];
-            entries.push_back({static_cast<uint32_t>(row), rank, values[options.top_k + rank]});
-        }
-    }
-
-    size_t batch_count = 0;
-    for (uint32_t expert = 0; expert < options.expert_count; ++expert)
-        batch_count += !result.route_scratch[expert].empty();
-    if (result.batches.size() < batch_count)
-        result.batches.resize(batch_count);
-
-    size_t batch_index = 0;
-    for (uint32_t expert = 0; expert < options.expert_count; ++expert)
-    {
-        if (result.route_scratch[expert].empty())
-            continue;
-        ExpertBatch& batch = result.batches[batch_index++];
-        batch.expert_id = expert;
-        batch.routes.swap(result.route_scratch[expert]);
-    }
-
-    for (size_t i = batch_count; i < result.batches.size(); ++i)
-    {
-        ExpertBatch& batch = result.batches[i];
-        if (batch.expert_id < result.route_scratch.size()
-            && batch.routes.capacity() > result.route_scratch[batch.expert_id].capacity())
-            batch.routes.swap(result.route_scratch[batch.expert_id]);
-    }
-    result.batches.resize(batch_count);
-    result.assignment_count = selected.rows() * options.top_k;
     return {};
 }
 
@@ -844,7 +844,9 @@ MoeCombinePending_vulkan::MoeCombinePending_vulkan()
 {
 }
 
-MoeCombinePending_vulkan::~MoeCombinePending_vulkan() = default;
+MoeCombinePending_vulkan::~MoeCombinePending_vulkan()
+{
+}
 
 size_t MoeCombinePending_vulkan::rows() const noexcept
 {
@@ -865,33 +867,30 @@ MoeCombine_vulkan::MoeCombine_vulkan()
 {
 }
 
-MoeCombine_vulkan::~MoeCombine_vulkan() = default;
+MoeCombine_vulkan::~MoeCombine_vulkan()
+{
+}
 
 std::shared_ptr<MoeCombine_vulkan> MoeCombine_vulkan::create(std::shared_ptr<VulkanContext>)
 {
     return {};
 }
 
-bool MoeCombine_vulkan::supports_grouped_single_row() const noexcept
-{
-    return false;
-}
-
-bool MoeCombine_vulkan::combine(std::span<const MoeCombineInput_vulkan>, size_t, uint32_t,
+bool MoeCombine_vulkan::combine(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
                                 const ActivationBuffer*, std::shared_ptr<const DeviceTensor_vulkan>,
                                 std::shared_ptr<DeviceTensor_vulkan>&) const
 {
     return false;
 }
 
-std::shared_ptr<MoeCombinePending_vulkan> MoeCombine_vulkan::prepare(std::span<const MoeCombineInput_vulkan>,
+std::shared_ptr<MoeCombinePending_vulkan> MoeCombine_vulkan::prepare(Span<const MoeCombineInput_vulkan>,
                                                                      size_t, uint32_t, const ActivationBuffer*,
                                                                      std::shared_ptr<const DeviceTensor_vulkan>) const
 {
     return {};
 }
 
-bool MoeCombine_vulkan::forward(std::span<const MoeCombineInput_vulkan>, size_t, uint32_t,
+bool MoeCombine_vulkan::forward(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
                                 const ActivationBuffer*, std::shared_ptr<const DeviceTensor_vulkan>,
                                 std::shared_ptr<DeviceTensor_vulkan>&)
 {
@@ -928,7 +927,9 @@ AttentionWork_vulkan::AttentionWork_vulkan()
 {
 }
 
-AttentionWork_vulkan::~AttentionWork_vulkan() = default;
+AttentionWork_vulkan::~AttentionWork_vulkan()
+{
+}
 
 bool AttentionWork_vulkan::commit() noexcept
 {
@@ -952,7 +953,9 @@ Attention_vulkan::Attention_vulkan()
 {
 }
 
-Attention_vulkan::~Attention_vulkan() = default;
+Attention_vulkan::~Attention_vulkan()
+{
+}
 
 std::vector<uint64_t> Attention_vulkan::scratch_elements(const AttentionConfig_vulkan&, uint32_t, uint32_t,
                                                          uint32_t, uint64_t, bool, bool)
@@ -1011,7 +1014,7 @@ bool Attention_vulkan::materialize_device_cache(LayerCache&) const
     return false;
 }
 
-AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const AttentionBatchEntry_vulkan>) const
+AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const AttentionBatchEntry_vulkan>) const
 {
     return AttentionBatchResult_vulkan::NotExecuted;
 }
@@ -1030,7 +1033,9 @@ LatentValueWork_vulkan::LatentValueWork_vulkan()
 {
 }
 
-LatentValueWork_vulkan::~LatentValueWork_vulkan() = default;
+LatentValueWork_vulkan::~LatentValueWork_vulkan()
+{
+}
 
 bool LatentValueWork_vulkan::commit() noexcept
 {
@@ -1050,7 +1055,9 @@ LatentAttentionWork_vulkan::LatentAttentionWork_vulkan()
 {
 }
 
-LatentAttentionWork_vulkan::~LatentAttentionWork_vulkan() = default;
+LatentAttentionWork_vulkan::~LatentAttentionWork_vulkan()
+{
+}
 
 bool LatentAttentionWork_vulkan::commit()
 {
@@ -1066,7 +1073,9 @@ LatentAttention_vulkan::LatentAttention_vulkan()
 {
 }
 
-LatentAttention_vulkan::~LatentAttention_vulkan() = default;
+LatentAttention_vulkan::~LatentAttention_vulkan()
+{
+}
 
 std::vector<uint64_t> LatentAttention_vulkan::scratch_elements(const AttentionBlockPlan&, uint32_t,
                                                                uint32_t, uint32_t)
@@ -1087,23 +1096,23 @@ std::shared_ptr<LatentAttention_vulkan> LatentAttention_vulkan::create(const Att
     return {};
 }
 
-bool LatentAttention_vulkan::forward_batch(std::span<const uint64_t>, std::span<LayerCache* const>,
-                                           std::span<const LatentAttentionRowContext>,
+bool LatentAttention_vulkan::forward_batch(Span<const uint64_t>, Span<LayerCache* const>,
+                                           Span<const LatentAttentionRowContext>,
                                            const ActivationBuffer&, const DeviceTensor_vulkan*,
                                            ActivationBuffer&) const
 {
     return false;
 }
 
-bool LatentAttention_vulkan::forward_value_batch(std::span<const uint64_t>, std::span<LayerCache* const>,
+bool LatentAttention_vulkan::forward_value_batch(Span<const uint64_t>, Span<LayerCache* const>,
                                                  const ActivationBuffer&, const ActivationBuffer&,
                                                  const ActivationBuffer&, ActivationBuffer&) const
 {
     return false;
 }
 
-bool LatentAttention_vulkan::forward_projected_batch(const ActivationBuffer&, std::span<const uint64_t>,
-                                                     std::span<LayerCache* const>, ActivationBuffer&) const
+bool LatentAttention_vulkan::forward_projected_batch(const ActivationBuffer&, Span<const uint64_t>,
+                                                     Span<LayerCache* const>, ActivationBuffer&) const
 {
     return false;
 }
@@ -1136,11 +1145,17 @@ QsaAttentionWork_vulkan::QsaAttentionWork_vulkan()
 {
 }
 
-QsaAttentionWork_vulkan::~QsaAttentionWork_vulkan() = default;
+QsaAttentionWork_vulkan::~QsaAttentionWork_vulkan()
+{
+}
 
 bool QsaAttentionWork_vulkan::commit()
 {
     return false;
+}
+
+void QsaAttentionWork_vulkan::reset() noexcept
+{
 }
 
 class QsaAttention_vulkan::Implementation
@@ -1152,7 +1167,9 @@ QsaAttention_vulkan::QsaAttention_vulkan()
 {
 }
 
-QsaAttention_vulkan::~QsaAttention_vulkan() = default;
+QsaAttention_vulkan::~QsaAttention_vulkan()
+{
+}
 
 std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightStore&, const AttentionBlockPlan&,
                                                                  uint32_t, const VulkanRuntimePtr&, uint64_t)
@@ -1179,7 +1196,9 @@ RecurrentState_vulkan::RecurrentState_vulkan()
 {
 }
 
-RecurrentState_vulkan::~RecurrentState_vulkan() = default;
+RecurrentState_vulkan::~RecurrentState_vulkan()
+{
+}
 
 std::shared_ptr<RecurrentState_vulkan> RecurrentState_vulkan::create(const std::shared_ptr<VulkanContext>&,
                                                                      uint32_t, uint32_t, uint32_t,
@@ -1231,7 +1250,9 @@ RecurrentWork_vulkan::RecurrentWork_vulkan()
 {
 }
 
-RecurrentWork_vulkan::~RecurrentWork_vulkan() = default;
+RecurrentWork_vulkan::~RecurrentWork_vulkan()
+{
+}
 
 bool RecurrentWork_vulkan::commit() noexcept
 {
@@ -1239,6 +1260,10 @@ bool RecurrentWork_vulkan::commit() noexcept
 }
 
 void RecurrentWork_vulkan::mark_submit_failed() noexcept
+{
+}
+
+void RecurrentWork_vulkan::reset() noexcept
 {
 }
 
@@ -1251,7 +1276,9 @@ GatedDeltaNet_vulkan::GatedDeltaNet_vulkan()
 {
 }
 
-GatedDeltaNet_vulkan::~GatedDeltaNet_vulkan() = default;
+GatedDeltaNet_vulkan::~GatedDeltaNet_vulkan()
+{
+}
 
 std::shared_ptr<GatedDeltaNet_vulkan> GatedDeltaNet_vulkan::create(const std::shared_ptr<Bfloat16Linear_vulkan>&,
                                                                    const TensorData&, const TensorData&,
@@ -1294,7 +1321,7 @@ bool GatedDeltaNet_vulkan::replay_window(LayerCache&, size_t) const
     return false;
 }
 
-GatedDeltaBatchResult_vulkan GatedDeltaNet_vulkan::forward_batch(std::span<const GatedDeltaBatchEntry_vulkan>) const
+GatedDeltaBatchResult_vulkan GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan>) const
 {
     return GatedDeltaBatchResult_vulkan::NotExecuted;
 }
@@ -1313,7 +1340,9 @@ Mamba2_vulkan::Mamba2_vulkan()
 {
 }
 
-Mamba2_vulkan::~Mamba2_vulkan() = default;
+Mamba2_vulkan::~Mamba2_vulkan()
+{
+}
 
 std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloat16Linear_vulkan>&,
                                                      const std::shared_ptr<Bfloat16Linear_vulkan>&,
@@ -1357,7 +1386,9 @@ HyperConnection_vulkan::HyperConnection_vulkan()
 {
 }
 
-HyperConnection_vulkan::~HyperConnection_vulkan() = default;
+HyperConnection_vulkan::~HyperConnection_vulkan()
+{
+}
 
 uint64_t HyperConnection_vulkan::device_bytes() const noexcept
 {
@@ -1381,7 +1412,9 @@ GatedResidual_vulkan::GatedResidual_vulkan()
 {
 }
 
-GatedResidual_vulkan::~GatedResidual_vulkan() = default;
+GatedResidual_vulkan::~GatedResidual_vulkan()
+{
+}
 
 std::shared_ptr<GatedResidual_vulkan> GatedResidual_vulkan::create(const WeightStore&, const GatedResidualPlan&,
                                                                    const MoeModelDescriptor&, uint32_t,
@@ -1401,7 +1434,9 @@ ResidentFfnRegion_vulkan::ResidentFfnRegion_vulkan()
 {
 }
 
-ResidentFfnRegion_vulkan::~ResidentFfnRegion_vulkan() = default;
+ResidentFfnRegion_vulkan::~ResidentFfnRegion_vulkan()
+{
+}
 
 std::shared_ptr<ResidentFfnRegion_vulkan> ResidentFfnRegion_vulkan::create(const ActivationBuffer&, size_t, uint32_t)
 {
@@ -1478,7 +1513,9 @@ SharedFfn_vulkan::SharedFfn_vulkan()
 {
 }
 
-SharedFfn_vulkan::~SharedFfn_vulkan() = default;
+SharedFfn_vulkan::~SharedFfn_vulkan()
+{
+}
 
 std::shared_ptr<SharedFfn_vulkan> SharedFfn_vulkan::create(const CompiledModel&, const MoeBlockPlan&)
 {
@@ -1505,9 +1542,11 @@ ExpertBank_vulkan::ExpertBank_vulkan()
 {
 }
 
-ExpertBank_vulkan::~ExpertBank_vulkan() = default;
+ExpertBank_vulkan::~ExpertBank_vulkan()
+{
+}
 
-Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(std::span<const ExpertBankWeights_vulkan>,
+Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(Span<const ExpertBankWeights_vulkan>,
                                                       const std::shared_ptr<VulkanContext>&)
 {
     return Error{ErrorCode::UnsupportedModel, "Vulkan Expert banks are unavailable in this build"};
@@ -1520,7 +1559,8 @@ std::vector<uint64_t> ExpertBank_vulkan::scratch_elements(const ExpertBankPlan_v
 
 Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const ExpertBankPlan_vulkan&,
                                                                      const std::shared_ptr<VulkanContext>&,
-                                                                     const ExpertBankLoader_vulkan&)
+                                                                     ExpertBankLoaderFunc_vulkan,
+                                                                     void*)
 {
     return Error{ErrorCode::UnsupportedModel, "Vulkan Expert banks are unavailable in this build"};
 }
@@ -1587,7 +1627,9 @@ LayerHead_vulkan::LayerHead_vulkan()
 {
 }
 
-LayerHead_vulkan::~LayerHead_vulkan() = default;
+LayerHead_vulkan::~LayerHead_vulkan()
+{
+}
 
 std::shared_ptr<LayerHead_vulkan> LayerHead_vulkan::create(const TensorData&, const TensorData&, const TensorData&,
                                                            const TensorData&, const CompiledOperator&, uint32_t,
@@ -1605,7 +1647,9 @@ LatentLayerWorkspace_vulkan::LatentLayerWorkspace_vulkan()
 {
 }
 
-LatentLayerWorkspace_vulkan::~LatentLayerWorkspace_vulkan() = default;
+LatentLayerWorkspace_vulkan::~LatentLayerWorkspace_vulkan()
+{
+}
 
 void LatentLayerWorkspace_vulkan::reset()
 {
@@ -1640,21 +1684,21 @@ std::shared_ptr<LatentLayer_vulkan> LatentLayer_vulkan::create(std::shared_ptr<L
     return {};
 }
 
-bool LatentLayer_vulkan::forward(const ActivationBuffer&, std::span<const uint64_t>,
-                                 std::span<LayerCache* const>, const ExpertDispatchOptions&,
+bool LatentLayer_vulkan::forward(const ActivationBuffer&, Span<const uint64_t>,
+                                 Span<LayerCache* const>, const ExpertDispatchOptions&,
                                  ActivationBuffer&, ExpertDispatchPlan&, LatentLayerWorkspace_vulkan&) const
 {
     return false;
 }
 
-bool LatentLayer_vulkan::combine_device(std::span<const MoeCombineInput_vulkan>, size_t, uint32_t,
+bool LatentLayer_vulkan::combine_device(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
                                         const ActivationBuffer*, std::shared_ptr<const DeviceTensor_vulkan>,
                                         std::shared_ptr<DeviceTensor_vulkan>&, const LatentLayerWorkspace_vulkan&)
 {
     return false;
 }
 
-bool LatentLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan>, size_t, uint32_t,
+bool LatentLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
                                        const ActivationBuffer*, std::shared_ptr<const DeviceTensor_vulkan>,
                                        LatentLayerWorkspace_vulkan&)
 {
@@ -1696,7 +1740,9 @@ PleState_vulkan::PleState_vulkan()
 {
 }
 
-PleState_vulkan::~PleState_vulkan() = default;
+PleState_vulkan::~PleState_vulkan()
+{
+}
 
 uint64_t PleState_vulkan::allocated_bytes() const noexcept
 {
@@ -1726,7 +1772,9 @@ GatedResidualWorkspace_vulkan::GatedResidualWorkspace_vulkan()
 {
 }
 
-GatedResidualWorkspace_vulkan::~GatedResidualWorkspace_vulkan() = default;
+GatedResidualWorkspace_vulkan::~GatedResidualWorkspace_vulkan()
+{
+}
 
 void GatedResidualWorkspace_vulkan::reset()
 {
@@ -1749,6 +1797,11 @@ const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan:
     return empty_tensor;
 }
 
+bool GatedResidualWorkspace_vulkan::combined() const noexcept
+{
+    return false;
+}
+
 const ActivationBuffer& GatedResidualWorkspace_vulkan::host_input() const noexcept
 {
     static const ActivationBuffer empty_buffer;
@@ -1764,7 +1817,9 @@ GatedResidualLayer_vulkan::GatedResidualLayer_vulkan()
 {
 }
 
-GatedResidualLayer_vulkan::~GatedResidualLayer_vulkan() = default;
+GatedResidualLayer_vulkan::~GatedResidualLayer_vulkan()
+{
+}
 
 std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(const CompiledModel&,
                                                                              const CompiledLayerPlan&)
@@ -1778,15 +1833,15 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_hea
     return {};
 }
 
-bool GatedResidualLayer_vulkan::forward(const ActivationBuffer&, std::span<const int32_t>, uint64_t, LayerCache&,
+bool GatedResidualLayer_vulkan::forward(const ActivationBuffer&, Span<const int32_t>, uint64_t, LayerCache&,
                                         const ExpertDispatchOptions&, ExpertDispatchPlan&,
                                         GatedResidualWorkspace_vulkan&, std::string&,
-                                        std::span<const int64_t>, bool, bool) const
+                                        Span<const int64_t>, bool, bool, const ExpertBank_vulkan*) const
 {
     return false;
 }
 
-bool GatedResidualLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan>, size_t, uint32_t,
+bool GatedResidualLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
                                               std::shared_ptr<const DeviceTensor_vulkan>,
                                               GatedResidualWorkspace_vulkan&)
 {
@@ -1814,7 +1869,9 @@ GpuSegmentWorkspace_vulkan::GpuSegmentWorkspace_vulkan()
 {
 }
 
-GpuSegmentWorkspace_vulkan::~GpuSegmentWorkspace_vulkan() = default;
+GpuSegmentWorkspace_vulkan::~GpuSegmentWorkspace_vulkan()
+{
+}
 
 void GpuSegmentWorkspace_vulkan::reset()
 {
@@ -1849,7 +1906,9 @@ GpuSegment_vulkan::GpuSegment_vulkan()
 {
 }
 
-GpuSegment_vulkan::~GpuSegment_vulkan() = default;
+GpuSegment_vulkan::~GpuSegment_vulkan()
+{
+}
 
 bool GpuSegment_vulkan::supports(const CompiledModel&, const CompiledLayerPlan&) noexcept
 {
@@ -1884,16 +1943,16 @@ Result<uint32_t> GpuSegment_vulkan::continuation_target(const CompiledModel&, ui
 }
 
 bool GpuSegment_vulkan::forward_resident(const CompiledModel&, const ActivationBuffer&,
-                                         std::span<const uint64_t>, std::span<LayerCache* const>,
-                                         std::span<const ExpertDispatchOptions>, bool, bool,
+                                         Span<const uint64_t>, Span<LayerCache* const>,
+                                         Span<const ExpertDispatchOptions>, bool, bool,
                                          ActivationBuffer&, std::string&, GpuSegmentWorkspace_vulkan*,
                                          uint32_t)
 {
     return false;
 }
 
-std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_continuation(std::span<const uint64_t>,
-                                                                                       std::span<LayerCache* const>,
+std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_continuation(Span<const uint64_t>,
+                                                                                       Span<LayerCache* const>,
                                                                                        const ExpertDispatchOptions&,
                                                                                        const GpuSegmentWorkspace_vulkan&,
                                                                                        std::string&) const
@@ -1908,7 +1967,7 @@ std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_head_c
     return {};
 }
 
-bool GpuSegment_vulkan::forward(const ActivationBuffer&, std::span<const uint64_t>, std::span<LayerCache* const>,
+bool GpuSegment_vulkan::forward(const ActivationBuffer&, Span<const uint64_t>, Span<LayerCache* const>,
                                 const ExpertDispatchOptions&, ExpertDispatchPlan&, GpuSegmentWorkspace_vulkan&,
                                 std::string&) const
 {
@@ -1940,7 +1999,9 @@ GpuSegmentContinuation_vulkan::GpuSegmentContinuation_vulkan()
 {
 }
 
-GpuSegmentContinuation_vulkan::~GpuSegmentContinuation_vulkan() = default;
+GpuSegmentContinuation_vulkan::~GpuSegmentContinuation_vulkan()
+{
+}
 
 const std::shared_ptr<VulkanContext>& GpuSegmentContinuation_vulkan::context() const noexcept
 {

@@ -29,17 +29,15 @@
 #include "graph/compiledmodel.h"
 #include "multimodal/mm.h"
 #include "ncnn/moe/session.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <exception>
-#include <future>
-#include <functional>
 #include <limits>
 #include <string>
-#include <string_view>
 #include <utility>
 
 #if defined(_OPENMP)
@@ -48,6 +46,105 @@
 
 namespace ncnn {
 namespace moe {
+
+struct RouterPredictionOutcome
+{
+    std::vector<uint32_t> predicted_expert_ids;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+};
+
+struct RouterPredictionJob
+{
+    RouterPredictionJob()
+        : model(0),
+          next_layer(0),
+          prefetch_width(0),
+          done(false),
+          result(Error{ErrorCode::InternalError, "Router prediction worker did not return a result"})
+    {
+    }
+
+    const CompiledModel* model;
+    const CompiledLayerPlan* next_layer;
+    ActivationBuffer input;
+    uint32_t prefetch_width;
+    Mutex mutex;
+    ConditionVariable cv;
+    bool done;
+    Result<RouterPredictionOutcome> result;
+};
+
+struct PendingRouterPrediction
+{
+    PendingRouterPrediction()
+        : target_layer_id(std::numeric_limits<uint32_t>::max()), job(0)
+    {
+    }
+
+    ~PendingRouterPrediction()
+    {
+        clear();
+    }
+
+    bool valid() const noexcept
+    {
+        return job != 0;
+    }
+
+    void clear() noexcept
+    {
+        if (!job)
+            return;
+        job->mutex.lock();
+        while (!job->done)
+            job->cv.wait(job->mutex);
+        job->mutex.unlock();
+        delete job;
+        job = 0;
+        target_layer_id = std::numeric_limits<uint32_t>::max();
+    }
+
+    Result<RouterPredictionOutcome> wait_and_take()
+    {
+        RouterPredictionJob* active = job;
+        job = 0;
+        target_layer_id = std::numeric_limits<uint32_t>::max();
+        active->mutex.lock();
+        while (!active->done)
+            active->cv.wait(active->mutex);
+        Result<RouterPredictionOutcome> out = std::move(active->result);
+        active->mutex.unlock();
+        delete active;
+        return out;
+    }
+
+    uint32_t target_layer_id;
+    RouterPredictionJob* job;
+};
+
+struct SharedOverlap
+{
+    const CompiledModel* model;
+    const MoeBlockPlan* moe;
+    LayerState* layer;
+    bool retain_device_output;
+    ExecutionBackend backend;
+    Result<void> result;
+};
+
+static bool profile_phases(const CompiledModel& model) noexcept
+{
+    return has_flag(model.opt.flags, OptionProfileExpertTime);
+}
+
+static uint64_t profile_elapsed_microseconds(uint64_t start_us)
+{
+    if (start_us == 0)
+        return 0;
+    const uint64_t now_us = monotonic_time_us();
+    return now_us >= start_us ? now_us - start_us : 0;
+}
 
 void record_vulkan_delta(SessionStatistics& stats,
                          const VulkanStatistics& before,
@@ -71,19 +168,15 @@ void record_vulkan_delta(SessionStatistics& stats,
     stats.vulkan_recurrent_submissions += after.recurrent_submissions - before.recurrent_submissions;
 }
 
-struct ScopedResidentContinuation
+static void cleanup_resident_continuation(std::shared_ptr<GpuSegmentContinuation_vulkan>& pending,
+                                          std::shared_ptr<ResidentFfnRegion_vulkan>& region) noexcept
 {
-    std::shared_ptr<GpuSegmentContinuation_vulkan>& pending;
-    std::shared_ptr<ResidentFfnRegion_vulkan>& region;
-
-    ~ScopedResidentContinuation()
-    {
-        // Region/worker owners may outlive this local reference. Invalidate
-        // submitted, unpublished state now, before another Session operation.
-        if (pending) pending->abort();
-        region.reset();
-    }
-};
+    // Region/worker owners may outlive this local reference. Invalidate
+    // submitted, unpublished state now, before another Session operation.
+    if (pending)
+        pending->abort();
+    region.reset();
+}
 
 static Result<void> open_region(const CompiledModel& model, LayerState& state,
                                 ExecutionBackend backend)
@@ -101,73 +194,26 @@ static Result<void> open_region(const CompiledModel& model, LayerState& state,
     return {};
 }
 
-struct RouterPredictionOutcome
-{
-    std::vector<uint32_t> predicted_expert_ids;
-    uint64_t cache_hits = 0;
-    uint64_t cache_misses = 0;
-};
+// router prediction structs are declared at the top of the namespace
 
-struct PendingRouterPrediction
+static void begin_latent_layer_workspace(LatentLayerWorkspace_vulkan& workspace,
+                                         std::vector<MoeCombineInput_vulkan>& combine_inputs) noexcept
 {
-    ~PendingRouterPrediction()
-    {
-        if (!result.valid())
-            return;
-        try
-        {
-            result.wait();
-        }
-        catch (...)
-        {
-        }
-    }
+    combine_inputs.clear();
+    workspace.reset();
+}
 
-    uint32_t target_layer_id = std::numeric_limits<uint32_t>::max();
-    std::future<Result<RouterPredictionOutcome>> result;
-};
-
-struct ScopedLatentLayerWorkspace
+static void end_latent_layer_workspace(LatentLayerWorkspace_vulkan& workspace,
+                                       std::vector<MoeCombineInput_vulkan>& combine_inputs) noexcept
 {
-    explicit ScopedLatentLayerWorkspace(LatentLayerWorkspace_vulkan& _workspace,
-                                        std::vector<MoeCombineInput_vulkan>& _combine_inputs)
-        : workspace(_workspace),
-          combine_inputs(_combine_inputs)
-    {
-        combine_inputs.clear();
-        workspace.reset();
-    }
-    ~ScopedLatentLayerWorkspace()
-    {
-        combine_inputs.clear();
-        workspace.reset();
-        // Bound inactive publication storage after a large prefill. Normal
-        // decode/batch capacities remain reusable for the next execution.
-        static constexpr uint64_t maximum_retained_host_size = 64 * 1024 * 1024;
-        if (workspace.allocated_bytes() > maximum_retained_host_size)
-            workspace.release();
-    }
-    LatentLayerWorkspace_vulkan& workspace;
-    std::vector<MoeCombineInput_vulkan>& combine_inputs;
-};
-
-struct ScopedGatedResidualWorkspace
-{
-    GatedResidualWorkspace_vulkan& workspace;
-    explicit ScopedGatedResidualWorkspace(GatedResidualWorkspace_vulkan& value) : workspace(value)
-    { workspace.reset(); }
-    ~ScopedGatedResidualWorkspace()
-    { workspace.reset(); }
-};
-
-struct ScopedGpuSegmentWorkspace
-{
-    GpuSegmentWorkspace_vulkan& workspace;
-    explicit ScopedGpuSegmentWorkspace(GpuSegmentWorkspace_vulkan& value) : workspace(value)
-    { workspace.reset(); }
-    ~ScopedGpuSegmentWorkspace()
-    { workspace.reset(); }
-};
+    combine_inputs.clear();
+    workspace.reset();
+    // Bound inactive publication storage after a large prefill. Normal
+    // decode/batch capacities remain reusable for the next execution.
+    static const uint64_t maximum_retained_host_size = 64 * 1024 * 1024;
+    if (workspace.allocated_bytes() > maximum_retained_host_size)
+        workspace.release();
+}
 
 static void resolve_routes(const CompiledModel& model,
                            const CompiledLayerPlan& layer,
@@ -176,19 +222,19 @@ static void resolve_routes(const CompiledModel& model,
                            SessionStatistics& statistics,
                            bool resolve_unused_predictions);
 
-[[nodiscard]] static Result<void> finish_predict(const CompiledModel& model,
-                                                 uint32_t layer_id,
-                                                 PendingRouterPrediction& pending,
-                                                 SessionState& state,
-                                                 SessionStatistics& statistics,
-                                                 size_t token_count);
+NCNN_MOE_NODISCARD static Result<void> finish_predict(const CompiledModel& model,
+                                                      uint32_t layer_id,
+                                                      PendingRouterPrediction& pending,
+                                                      SessionState& state,
+                                                      SessionStatistics& statistics,
+                                                      size_t token_count);
 
-[[nodiscard]] static Result<void> prefetch_routes(const CompiledModel& model,
-                                                  const CompiledLayerPlan& layer,
-                                                  const ActivationBuffer& router_input,
-                                                  SessionState& state,
-                                                  SessionStatistics& statistics,
-                                                  PendingRouterPrediction& pending);
+NCNN_MOE_NODISCARD static Result<void> prefetch_routes(const CompiledModel& model,
+                                                       const CompiledLayerPlan& layer,
+                                                       const ActivationBuffer& router_input,
+                                                       SessionState& state,
+                                                       SessionStatistics& statistics,
+                                                       PendingRouterPrediction& pending);
 
 static void capture_hidden(const ActivationBuffer& hidden,
                            uint32_t hidden_size,
@@ -251,12 +297,12 @@ static Result<void> fwd_shared(const CompiledModel& model,
                                  backend == ExecutionBackend::Vulkan && uses_vulkan(model.opt.hybrid_mode));
 }
 
-[[nodiscard]] static Result<void> fwd_shared_group(const CompiledModel& model,
-                                                   const MoeBlockPlan& moe,
-                                                   size_t rows,
-                                                   LayerState& layer,
-                                                   bool retain_device_output,
-                                                   ExecutionBackend backend)
+NCNN_MOE_NODISCARD static Result<void> fwd_shared_group(const CompiledModel& model,
+                                                        const MoeBlockPlan& moe,
+                                                        size_t rows,
+                                                        LayerState& layer,
+                                                        bool retain_device_output,
+                                                        ExecutionBackend backend)
 {
     if (layer.gpu_segment || layer.shared_expert_device_output)
         return {};
@@ -308,15 +354,15 @@ static void scale_rows(ActivationBuffer& hidden, float scale)
     }
 }
 
-[[nodiscard]] static Result<void> router_fwd(const CompiledModel& model,
-                                             const CompiledLayerPlan& layer,
-                                             const MoeBlockPlan& moe,
-                                             const ActivationBuffer& input,
-                                             ActivationBuffer& normalized,
-                                             ActivationBuffer& router_normalized,
-                                             ActivationBuffer& logits,
-                                             HyperConnectionMix& mix,
-                                             HyperConnectionScratch& hyper)
+NCNN_MOE_NODISCARD static Result<void> router_fwd(const CompiledModel& model,
+                                                  const CompiledLayerPlan& layer,
+                                                  const MoeBlockPlan& moe,
+                                                  const ActivationBuffer& input,
+                                                  ActivationBuffer& normalized,
+                                                  ActivationBuffer& router_normalized,
+                                                  ActivationBuffer& logits,
+                                                  HyperConnectionMix& mix,
+                                                  HyperConnectionScratch& hyper)
 {
     const ActivationBuffer* source = &input;
     if (model.descriptor.hyper_connection_kind == HyperConnectionKind::Sinkhorn)
@@ -368,15 +414,7 @@ static void scale_rows(ActivationBuffer& hidden, float scale)
     return {};
 }
 
-struct SharedOverlap
-{
-    const CompiledModel* model = nullptr;
-    const MoeBlockPlan* moe = nullptr;
-    LayerState* layer = nullptr;
-    bool retain_device_output = false;
-    ExecutionBackend backend = ExecutionBackend::Cpu;
-    Result<void> result;
-};
+// SharedOverlap is declared at the top of the namespace
 
 static void run_shared_overlap(void* raw)
 {
@@ -389,14 +427,14 @@ static void run_shared_overlap(void* raw)
                              work.backend);
 }
 
-[[nodiscard]] static Result<void> fwd_dense_layer(const CompiledModel& model,
-                                                  const WeightStore& weights,
-                                                  const CompiledLayerPlan& layer,
-                                                  ActivationBuffer& hidden,
-                                                  LayerState& scratch,
-                                                  GpuSegmentWorkspace_vulkan& gpu,
-                                                  LatentLayerWorkspace_vulkan& latent,
-                                                  ExecutionBackend backend)
+NCNN_MOE_NODISCARD static Result<void> fwd_dense_layer(const CompiledModel& model,
+                                                       const WeightStore& weights,
+                                                       const CompiledLayerPlan& layer,
+                                                       ActivationBuffer& hidden,
+                                                       LayerState& scratch,
+                                                       GpuSegmentWorkspace_vulkan& gpu,
+                                                       LatentLayerWorkspace_vulkan& latent,
+                                                       ExecutionBackend backend)
 {
     if (gpu.active())
     {
@@ -468,9 +506,9 @@ bool collect_combine_inputs(LayerState& layer_state, std::vector<MoeCombineInput
 
 static ExpertDispatchOptions route_opt(const CompiledModel& model,
                                        const MoeBlockPlan& moe,
-                                       std::span<const int32_t> input_ids,
+                                       Span<const int32_t> input_ids,
                                        std::vector<uint32_t>& explicit_ids,
-                                       std::span<const uint8_t> token_is_vision = {})
+                                       Span<const uint8_t> token_is_vision = {})
 {
     ExpertDispatchOptions options;
     init_route_options(model, moe, options);
@@ -495,12 +533,12 @@ static ExpertDispatchOptions route_opt(const CompiledModel& model,
     return options;
 }
 
-[[nodiscard]] static Result<void> combine_experts(const CompiledModel& model,
-                                                  const MoeBlockPlan& moe,
-                                                  LayerState& layer,
-                                                  ExpertScratch& scratch,
-                                                  ActivationBuffer& output,
-                                                  size_t rows)
+NCNN_MOE_NODISCARD static Result<void> combine_experts(const CompiledModel& model,
+                                                       const MoeBlockPlan& moe,
+                                                       LayerState& layer,
+                                                       ExpertScratch& scratch,
+                                                       ActivationBuffer& output,
+                                                       size_t rows)
 {
     if (moe.has_shared_expert && layer.shared_expert_device_output
         && !MoeCombine_vulkan::materialize(*layer.shared_expert_device_output, layer.shared_expert_output))
@@ -538,11 +576,11 @@ static ExpertDispatchOptions route_opt(const CompiledModel& model,
     return {};
 }
 
-[[nodiscard]] static bool defer_experts(LayerState& layer,
-                                        ExpertScratch& scratch,
-                                        size_t rows,
-                                        uint32_t hidden_size,
-                                        LatentLayerWorkspace_vulkan& workspace)
+NCNN_MOE_NODISCARD static bool defer_experts(LayerState& layer,
+                                             ExpertScratch& scratch,
+                                             size_t rows,
+                                             uint32_t hidden_size,
+                                             LatentLayerWorkspace_vulkan& workspace)
 {
     const ActivationBuffer* shared_host = nullptr;
     if (layer.shared_expert_output.rows() == rows
@@ -584,11 +622,11 @@ static void norm_fwd(const CompiledModel& model,
                      model.descriptor.norm_weight_offset);
 }
 
-[[nodiscard]] static Result<void> hyper_head(const CompiledModel& model,
-                                             const WeightStore& weights,
-                                             const ActivationBuffer& input,
-                                             HyperConnectionScratch& scratch,
-                                             ActivationBuffer& output)
+NCNN_MOE_NODISCARD static Result<void> hyper_head(const CompiledModel& model,
+                                                  const WeightStore& weights,
+                                                  const ActivationBuffer& input,
+                                                  HyperConnectionScratch& scratch,
+                                                  ActivationBuffer& output)
 {
     if (model.descriptor.hyper_connection_kind == HyperConnectionKind::Sinkhorn)
     {
@@ -617,13 +655,13 @@ static void norm_fwd(const CompiledModel& model,
     return {};
 }
 
-[[nodiscard]] static Result<void> finish_head(const std::shared_ptr<GpuSegment_vulkan>& head,
-                                              GpuSegmentWorkspace_vulkan& gpu,
-                                              ActivationBuffer& hidden,
-                                              ActivationBuffer& logits,
-                                              bool produce_logits,
-                                              bool last_row_only,
-                                              std::string_view error_prefix)
+NCNN_MOE_NODISCARD static Result<void> finish_head(const std::shared_ptr<GpuSegment_vulkan>& head,
+                                                   GpuSegmentWorkspace_vulkan& gpu,
+                                                   ActivationBuffer& hidden,
+                                                   ActivationBuffer& logits,
+                                                   bool produce_logits,
+                                                   bool last_row_only,
+                                                   StringView error_prefix)
 {
     std::string error;
     if (!head || !head->finish(produce_logits, last_row_only, hidden, logits, gpu, error))
@@ -631,13 +669,13 @@ static void norm_fwd(const CompiledModel& model,
     return {};
 }
 
-[[nodiscard]] static Result<bool> publish_pending_head(std::shared_ptr<GpuSegmentContinuation_vulkan>& pending,
-                                                       LayerId& target,
-                                                       LayerId node_id,
-                                                       ActivationBuffer& logits,
-                                                       GpuSegmentWorkspace_vulkan& gpu,
-                                                       std::shared_ptr<ResidentFfnRegion_vulkan>& region,
-                                                       std::string_view error_prefix)
+NCNN_MOE_NODISCARD static Result<bool> publish_pending_head(std::shared_ptr<GpuSegmentContinuation_vulkan>& pending,
+                                                            LayerId& target,
+                                                            LayerId node_id,
+                                                            ActivationBuffer& logits,
+                                                            GpuSegmentWorkspace_vulkan& gpu,
+                                                            std::shared_ptr<ResidentFfnRegion_vulkan>& region,
+                                                            StringView error_prefix)
 {
     if (!pending)
         return false;
@@ -650,13 +688,13 @@ static void norm_fwd(const CompiledModel& model,
     return true;
 }
 
-[[nodiscard]] static Result<bool> publish_segment(std::shared_ptr<GpuSegmentContinuation_vulkan>& pending,
-                                                  LayerId& target,
-                                                  LayerId node_id,
-                                                  ExpertDispatchPlan& plan,
-                                                  GpuSegmentWorkspace_vulkan& gpu,
-                                                  std::shared_ptr<ResidentFfnRegion_vulkan>& region,
-                                                  std::string_view error_prefix)
+NCNN_MOE_NODISCARD static Result<bool> publish_segment(std::shared_ptr<GpuSegmentContinuation_vulkan>& pending,
+                                                       LayerId& target,
+                                                       LayerId node_id,
+                                                       ExpertDispatchPlan& plan,
+                                                       GpuSegmentWorkspace_vulkan& gpu,
+                                                       std::shared_ptr<ResidentFfnRegion_vulkan>& region,
+                                                       StringView error_prefix)
 {
     if (!pending)
         return false;
@@ -669,10 +707,10 @@ static void norm_fwd(const CompiledModel& model,
     return true;
 }
 
-[[nodiscard]] static Result<void> fill_attn_rows(std::span<const DecodeBatchEntry> entries,
-                                                 uint32_t layer_id,
-                                                 std::vector<uint64_t>& positions,
-                                                 std::vector<LayerCache*>& caches)
+NCNN_MOE_NODISCARD static Result<void> fill_attn_rows(Span<const DecodeBatchEntry> entries,
+                                                      uint32_t layer_id,
+                                                      std::vector<uint64_t>& positions,
+                                                      std::vector<LayerCache*>& caches)
 {
     positions.resize(entries.size());
     caches.resize(entries.size());
@@ -687,15 +725,15 @@ static void norm_fwd(const CompiledModel& model,
     return {};
 }
 
-[[nodiscard]] static Result<void> fwd_lm_head(const CompiledModel& model,
-                                              const WeightStore& weights,
-                                              const Layer& node,
-                                              ExecutionBackend backend,
-                                              const CompiledOperator& lm_head_operator,
-                                              const ActivationBuffer& input,
-                                              ActivationBuffer& norm_output,
-                                              ActivationBuffer& logits,
-                                              bool norm_deferred)
+NCNN_MOE_NODISCARD static Result<void> fwd_lm_head(const CompiledModel& model,
+                                                   const WeightStore& weights,
+                                                   const Layer& node,
+                                                   ExecutionBackend backend,
+                                                   const CompiledOperator& lm_head_operator,
+                                                   const ActivationBuffer& input,
+                                                   ActivationBuffer& norm_output,
+                                                   ActivationBuffer& logits,
+                                                   bool norm_deferred)
 {
     if (norm_deferred && backend == ExecutionBackend::Vulkan
         && lm_head_operator.bfloat16)
@@ -748,17 +786,17 @@ static void norm_fwd(const CompiledModel& model,
     return {};
 }
 
-Result<void> forward_model(const CompiledModel& model,
-                           std::span<const int32_t> input_ids,
-                           SessionStatistics& statistics,
-                           SessionState& state,
-                           uint64_t position_offset,
-                           LogitsOutput logits_output,
-                           std::span<const EmbeddingOverride> embedding_overrides,
-                           std::span<const int64_t> mrope_positions)
+static Result<void> forward_model_impl(const CompiledModel& model,
+                                       Span<const int32_t> input_ids,
+                                       SessionStatistics& statistics,
+                                       SessionState& state,
+                                       uint64_t position_offset,
+                                       LogitsOutput logits_output,
+                                       Span<const EmbeddingOverride> embedding_overrides,
+                                       Span<const int64_t> mrope_positions,
+                                       std::shared_ptr<GpuSegmentContinuation_vulkan>& pending_continuation,
+                                       std::shared_ptr<ResidentFfnRegion_vulkan>& continuation_region)
 {
-    const CpuOpenMpThreadLimitScope openmp_scope;
-    const ScopedExpertBackendForeground backend_fg(model.expert_backend);
     const WeightStore& weights = model.weights;
     const std::vector<Layer>& layers = model.net.layers;
     if (attn_state_unknown(state))
@@ -852,10 +890,9 @@ Result<void> forward_model(const CompiledModel& model,
     bool norm_deferred = false;
     bool logits_done = false;
     LatentLayerWorkspace_vulkan& layer_workspace = state.latent_layer;
-    const ScopedLatentLayerWorkspace latent_workspace_scope(layer_workspace,
-                                                            state.expert_scratch.combine_inputs);
-    const ScopedGatedResidualWorkspace gated_residual_scope(state.gated_residual_layer);
-    const ScopedGpuSegmentWorkspace gpu_workspace_scope(state.gpu_segment);
+    begin_latent_layer_workspace(layer_workspace, state.expert_scratch.combine_inputs);
+    state.gated_residual_layer.reset();
+    state.gpu_segment.reset();
     bool resident_head_finished = false;
     if (gpu_chain && ((use_speculative_context && model.speculative.kind != SpeculativeModelKind::Mtp) || has_flag(model.opt.flags, OptionRouterPrediction)))
         return Error{ErrorCode::InvalidArgument, "continuous gated residual Vulkan execution does not support non-MTP speculative cache transactions or router prediction"};
@@ -864,9 +901,6 @@ Result<void> forward_model(const CompiledModel& model,
     const bool use_layer_fusion = !use_speculative_context
                                   && !has_flag(model.opt.flags, OptionRouterPrediction);
     const auto& gpu_head = model.operators.at_weight(model.hyper_head_function).layer_head;
-    std::shared_ptr<GpuSegmentContinuation_vulkan> pending_continuation;
-    std::shared_ptr<ResidentFfnRegion_vulkan> continuation_region;
-    const ScopedResidentContinuation continuation_scope{pending_continuation, continuation_region};
     LayerId continuation_target = invalid_layer_id;
     bool resident_chain_finished = false;
     uint32_t resident_prefix_layers = 0;
@@ -1149,12 +1183,27 @@ Result<void> forward_model(const CompiledModel& model,
             const bool host_layer = is_host_expert_layer(model, moe, layer.layer_id);
             const bool skip_download = hybrid_experts && host_layer
                                        && host_expert_gpu_offload_eligible(model, moe, input_ids.size(), layer.layer_id);
-            const bool download_normalized = hybrid_experts && !skip_download;
+            // Only host-placed Expert layers consume the host normalized copy; a
+            // GPU-only layer runs from device_input and materializes the host copy
+            // lazily if a CPU fallback actually needs it.
+            const bool download_normalized = hybrid_experts && host_layer && !skip_download;
+            const ExpertBank_vulkan* bank = !host_layer && node->plan_index < model.gpu_expert_banks.size()
+                                                ? model.gpu_expert_banks[node->plan_index].get()
+                                                : nullptr;
             std::string device_error;
             if (!fused->forward(hidden, input_ids, position_offset, state.layers[layer.layer_id], options,
                                 layer_state.dispatch_plan, state.gated_residual_layer, device_error,
-                                mrope_positions, download_normalized))
+                                mrope_positions, download_normalized, false, bank))
                 return Error{ErrorCode::InternalError, "continuous gated residual Vulkan layer " + std::to_string(layer.layer_id) + " execution failed: " + device_error};
+            if (state.gated_residual_layer.combined())
+            {
+                // The bank already ran the router, both FFNs and the combine.
+                resident_prefix_layers = node->plan_index + 1;
+                const size_t assignments = input_ids.size() * moe.top_k;
+                statistics.expert_assignments += assignments;
+                statistics.expert_gpu_routes += assignments;
+                return {};
+            }
             if (download_normalized && state.gated_residual_layer.host_input().rows() == input_ids.size())
             {
                 const ActivationBuffer& downloaded = state.gated_residual_layer.host_input();
@@ -1552,7 +1601,7 @@ Result<void> forward_model(const CompiledModel& model,
                     id_routes[r] = {static_cast<uint32_t>(r), 0u, 1.0f};
                 const MoeCombineInput_vulkan combined_input = {nullptr, layer_state.combined_device, id_routes};
                 if ((moe.has_shared_expert && !layer_state.shared_expert_device_output)
-                    || !GatedResidualLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan>(&combined_input, 1),
+                    || !GatedResidualLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan>(&combined_input, 1),
                                                                  rows, model.descriptor.hidden_size,
                                                                  layer_state.shared_expert_device_output,
                                                                  state.gated_residual_layer))
@@ -1705,6 +1754,9 @@ Result<void> forward_model(const CompiledModel& model,
         LayerState& layer_state = state.execution_state;
         const MoeBlockPlan& moe = layer.moe;
 
+        const bool profile_node = profile_phases(model);
+        const uint64_t node_start = profile_node ? monotonic_time_us() : 0;
+        const VulkanStatistics vulkan_before_node = profile_node && model.vulkan_runtime ? get_vulkan_statistics(model.vulkan_runtime) : VulkanStatistics();
         Result<void> stepped;
         switch (node->kind)
         {
@@ -1733,12 +1785,93 @@ Result<void> forward_model(const CompiledModel& model,
         default:
             return Error{ErrorCode::InternalError, "unsupported execution graph node"};
         }
+        if (profile_node)
+        {
+            const uint64_t node_microseconds = profile_elapsed_microseconds(node_start);
+            const VulkanStatistics vulkan_after_node = model.vulkan_runtime ? get_vulkan_statistics(model.vulkan_runtime) : VulkanStatistics();
+            const uint64_t node_dispatches = vulkan_after_node.dispatches >= vulkan_before_node.dispatches
+                                                 ? vulkan_after_node.dispatches - vulkan_before_node.dispatches
+                                                 : 0;
+            switch (node->kind)
+            {
+            case LayerKind::DenseFfn:
+                statistics.dense_ffn_microseconds += node_microseconds;
+                statistics.other_dispatches += node_dispatches;
+                break;
+            case LayerKind::Attention:
+                // Split recurrent GatedDeltaNet layers from the dense/QSA
+                // attention layers; both run through the same fused or resident
+                // segment node, so the node time is the only common attribution.
+                if (layer.attention.kind == AttentionKind::GatedDeltaNet)
+                {
+                    statistics.gated_delta_microseconds += node_microseconds;
+                    statistics.gated_delta_dispatches += node_dispatches;
+                }
+                else
+                {
+                    statistics.attention_microseconds += node_microseconds;
+                    statistics.attention_dispatches += node_dispatches;
+                }
+                break;
+            case LayerKind::Router:
+                statistics.router_microseconds += node_microseconds;
+                statistics.other_dispatches += node_dispatches;
+                break;
+            case LayerKind::ExpertDispatch:
+            case LayerKind::ExpertGroup:
+            case LayerKind::SharedExpertGroup:
+                statistics.expert_dispatches += node_dispatches;
+                break;
+            case LayerKind::Combine:
+                statistics.combine_microseconds += node_microseconds;
+                statistics.other_dispatches += node_dispatches;
+                break;
+            default:
+                break;
+            }
+            if (layer.layer_id < NCNN_MOE_PROFILE_MAX_LAYERS)
+            {
+                LayerProfileTiming& entry = statistics.layer_profile[layer.layer_id];
+                switch (node->kind)
+                {
+                case LayerKind::Attention:
+                    if (layer.attention.kind == AttentionKind::GatedDeltaNet)
+                    {
+                        entry.gated_delta_microseconds += node_microseconds;
+                        entry.gated_delta_dispatches += node_dispatches;
+                    }
+                    else
+                    {
+                        entry.attention_microseconds += node_microseconds;
+                        entry.attention_dispatches += node_dispatches;
+                    }
+                    break;
+                case LayerKind::ExpertDispatch:
+                case LayerKind::ExpertGroup:
+                case LayerKind::SharedExpertGroup:
+                    entry.expert_microseconds += node_microseconds;
+                    entry.expert_dispatches += node_dispatches;
+                    break;
+                case LayerKind::Router:
+                    entry.router_microseconds += node_microseconds;
+                    break;
+                case LayerKind::DenseFfn:
+                    entry.dense_ffn_microseconds += node_microseconds;
+                    break;
+                case LayerKind::Combine:
+                    entry.combine_microseconds += node_microseconds;
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
         if (!stepped) return stepped;
     }
 
     if (pending_continuation)
         return Error{ErrorCode::InternalError, "execution graph ended before its resident Vulkan continuation target"};
-    if (pending_predict.result.valid())
+    if (pending_predict.valid())
     {
         return Error{
             ErrorCode::InternalError,
@@ -1757,41 +1890,80 @@ Result<void> forward_model(const CompiledModel& model,
     return {};
 }
 
-struct ScopedBatchWorkspace
+Result<void> forward_model(const CompiledModel& model,
+                           Span<const int32_t> input_ids,
+                           SessionStatistics& statistics,
+                           SessionState& state,
+                           uint64_t position_offset,
+                           LogitsOutput logits_output,
+                           Span<const EmbeddingOverride> embedding_overrides,
+                           Span<const int64_t> mrope_positions)
 {
-    BatchWorkspace& workspace;
-
-    ~ScopedBatchWorkspace()
+    const CpuOpenMpThreadLimitScope openmp_scope;
+    expert_backend_enter_foreground(model.expert_backend);
+    std::shared_ptr<GpuSegmentContinuation_vulkan> pending_continuation;
+    std::shared_ptr<ResidentFfnRegion_vulkan> continuation_region;
+    Result<void> status;
+    try
     {
-        ExpertScratch& expert = workspace.expert;
-        workspace.staged_state.reset();
-
-        expert.cache_requests.clear();
-        expert.cache_leases.clear();
-        expert.combine_inputs.clear();
-        expert.backend_requests.clear();
-        expert.decode_tasks.clear();
-        expert.kernels.effective_tasks.clear();
-        for (std::shared_ptr<const Mxfp4Q8PackedMatrix>& packed : expert.kernels.q8_down_packed)
-            packed.reset();
-        expert.backend_aggregated_output_valid = false;
-        workspace.gated_delta_entries.clear();
-        workspace.gated_delta_device_entries.clear();
-        workspace.staged_attention_caches.clear();
-        workspace.attention_batch_entries.clear();
-
-        workspace.attention.latent_row_contexts.clear();
-        workspace.attention.latent_projected_compressed_counts.clear();
-        workspace.attention.latent_caches.clear();
+        status = forward_model_impl(model,
+                                    input_ids,
+                                    statistics,
+                                    state,
+                                    position_offset,
+                                    logits_output,
+                                    embedding_overrides,
+                                    mrope_positions,
+                                    pending_continuation,
+                                    continuation_region);
     }
-};
+    catch (...)
+    {
+        cleanup_resident_continuation(pending_continuation, continuation_region);
+        state.gpu_segment.reset();
+        state.gated_residual_layer.reset();
+        end_latent_layer_workspace(state.latent_layer, state.expert_scratch.combine_inputs);
+        expert_backend_leave_foreground(model.expert_backend);
+        throw;
+    }
+    cleanup_resident_continuation(pending_continuation, continuation_region);
+    state.gpu_segment.reset();
+    state.gated_residual_layer.reset();
+    end_latent_layer_workspace(state.latent_layer, state.expert_scratch.combine_inputs);
+    expert_backend_leave_foreground(model.expert_backend);
+    return status;
+}
 
-Result<void> forward_decode_batch(const CompiledModel& model,
-                                  std::span<const DecodeBatchEntry> entries,
-                                  BatchWorkspace& workspace)
+static void cleanup_batch_workspace(BatchWorkspace& workspace) noexcept
 {
-    const ScopedExpertBackendForeground backend_fg(model.expert_backend);
-    ScopedBatchWorkspace workspace_scope{workspace};
+    ExpertScratch& expert = workspace.expert;
+    workspace.staged_state.reset();
+
+    expert.cache_requests.clear();
+    expert.cache_leases.clear();
+    expert.combine_inputs.clear();
+    expert.backend_requests.clear();
+    expert.decode_tasks.clear();
+    expert.kernels.effective_tasks.clear();
+    for (size_t i = 0; i < expert.kernels.q8_down_packed.size(); ++i)
+        expert.kernels.q8_down_packed[i] = 0;
+    expert.backend_aggregated_output_valid = false;
+    workspace.gated_delta_entries.clear();
+    workspace.gated_delta_device_entries.clear();
+    workspace.staged_attention_caches.clear();
+    workspace.attention_batch_entries.clear();
+
+    workspace.attention.latent_row_contexts.clear();
+    workspace.attention.latent_projected_compressed_counts.clear();
+    workspace.attention.latent_caches.clear();
+}
+
+static Result<void> forward_decode_batch_impl(const CompiledModel& model,
+                                              Span<const DecodeBatchEntry> entries,
+                                              BatchWorkspace& workspace,
+                                              std::shared_ptr<GpuSegmentContinuation_vulkan>& pending_continuation,
+                                              std::shared_ptr<ResidentFfnRegion_vulkan>& continuation_region)
+{
     workspace.expert.staged_logits_ready = false;
     workspace.expert.staged_logits_full_rows = false;
     if (entries.empty())
@@ -1827,7 +1999,7 @@ Result<void> forward_decode_batch(const CompiledModel& model,
                 return executed.error();
             if (entry.logits)
             {
-                const std::span<const float> values = entry.state->logits.values();
+                const Span<const float> values = entry.state->logits.values();
                 entry.logits->assign(values.begin(), values.end());
             }
         }
@@ -1924,18 +2096,14 @@ Result<void> forward_decode_batch(const CompiledModel& model,
     bool head_deferred = false;
     bool router_fused = false;
     LatentLayerWorkspace_vulkan& layer_workspace = workspace.latent_layer;
-    const ScopedLatentLayerWorkspace latent_workspace_scope(layer_workspace,
-                                                            workspace.expert.combine_inputs);
-    const ScopedGpuSegmentWorkspace gpu_workspace_scope(workspace.gpu_segment);
+    begin_latent_layer_workspace(layer_workspace, workspace.expert.combine_inputs);
+    workspace.gpu_segment.reset();
     bool resident_router_ready = false;
     bool resident_head_finished = false;
     ExpertDispatchPlan& fused_routes = workspace.latent_routes;
     const auto& gpu_head = model.operators.at_weight(model.hyper_head_function).layer_head;
     const bool use_layer_fusion = (!model.speculative.enabled() || !use_speculative_context)
                                   && !has_flag(model.opt.flags, OptionRouterPrediction);
-    std::shared_ptr<GpuSegmentContinuation_vulkan> pending_continuation;
-    std::shared_ptr<ResidentFfnRegion_vulkan> continuation_region;
-    const ScopedResidentContinuation continuation_scope{pending_continuation, continuation_region};
     LayerId continuation_target = invalid_layer_id;
     bool resident_chain_finished = false;
 
@@ -2927,8 +3095,41 @@ Result<void> forward_decode_batch(const CompiledModel& model,
     return {};
 }
 
+Result<void> forward_decode_batch(const CompiledModel& model,
+                                  Span<const DecodeBatchEntry> entries,
+                                  BatchWorkspace& workspace)
+{
+    expert_backend_enter_foreground(model.expert_backend);
+    std::shared_ptr<GpuSegmentContinuation_vulkan> pending_continuation;
+    std::shared_ptr<ResidentFfnRegion_vulkan> continuation_region;
+    Result<void> status;
+    try
+    {
+        status = forward_decode_batch_impl(model,
+                                           entries,
+                                           workspace,
+                                           pending_continuation,
+                                           continuation_region);
+    }
+    catch (...)
+    {
+        cleanup_resident_continuation(pending_continuation, continuation_region);
+        workspace.gpu_segment.reset();
+        end_latent_layer_workspace(workspace.latent_layer, workspace.expert.combine_inputs);
+        cleanup_batch_workspace(workspace);
+        expert_backend_leave_foreground(model.expert_backend);
+        throw;
+    }
+    cleanup_resident_continuation(pending_continuation, continuation_region);
+    workspace.gpu_segment.reset();
+    end_latent_layer_workspace(workspace.latent_layer, workspace.expert.combine_inputs);
+    cleanup_batch_workspace(workspace);
+    expert_backend_leave_foreground(model.expert_backend);
+    return status;
+}
+
 static void rank_experts(const ExpertDispatchPlan& plan,
-                         std::span<uint32_t> ranked)
+                         Span<uint32_t> ranked)
 {
     const uint32_t invalid_expert = std::numeric_limits<uint32_t>::max();
     std::fill(ranked.begin(), ranked.end(), invalid_expert);
@@ -3019,10 +3220,10 @@ static void resolve_routes(const CompiledModel& model,
     LayerCache& cache = state.layers[layer.layer_id];
     std::array<uint32_t, maximum_expert_route_ranks> actual_storage;
     std::vector<uint32_t> actual_fallback;
-    std::span<const uint32_t> actual_experts;
+    Span<const uint32_t> actual_experts;
     if (layer.moe.top_k <= actual_storage.size())
     {
-        const std::span<uint32_t> ranked = std::span<uint32_t>(actual_storage).first(layer.moe.top_k);
+        const Span<uint32_t> ranked = Span<uint32_t>(actual_storage).first(layer.moe.top_k);
         rank_experts(plan, ranked);
         actual_experts = ranked;
     }
@@ -3045,7 +3246,7 @@ static void resolve_routes(const CompiledModel& model,
         }
     }
 
-    std::array<std::string_view, maximum_expert_route_ranks> demanded_keys;
+    std::array<StringView, maximum_expert_route_ranks> demanded_keys;
     size_t demanded_key_count = 0;
     for (uint32_t expert_id : actual_experts)
     {
@@ -3060,7 +3261,7 @@ static void resolve_routes(const CompiledModel& model,
     if (resolve_unused_predictions && model.opt.num_concurrent_sessions == 1)
     {
         model.expert_cache->resolve_predictions(layer.layer_id,
-                                                std::span<const std::string_view>(demanded_keys.data(), demanded_key_count));
+                                                Span<const StringView>(demanded_keys.data(), demanded_key_count));
     }
 
     cache.predicted_expert_ids.clear();
@@ -3140,10 +3341,10 @@ static Result<RouterPredictionOutcome> run_predict(const CompiledModel& model,
     const uint32_t invalid_expert = std::numeric_limits<uint32_t>::max();
     std::array<uint32_t, maximum_expert_route_ranks> predicted_storage;
     std::vector<uint32_t> predicted_fallback;
-    std::span<const uint32_t> predicted_experts;
+    Span<const uint32_t> predicted_experts;
     if (next_layer.moe.top_k <= predicted_storage.size())
     {
-        const std::span<uint32_t> ranked = std::span<uint32_t>(predicted_storage).first(next_layer.moe.top_k);
+        const Span<uint32_t> ranked = Span<uint32_t>(predicted_storage).first(next_layer.moe.top_k);
         rank_experts(predicted_plan, ranked);
         predicted_experts = ranked;
     }
@@ -3266,8 +3467,8 @@ static void admit_predict(const CompiledModel& model,
             expert.cache_key,
             victim_metadata(model, expert, 1)};
         ExpertCacheLease lease;
-        auto ready = model.expert_cache->try_acquire_ready_pairs(std::span<const ExpertCachePairRequest>(&request, 1),
-                                                                 std::span<ExpertCacheLease>(&lease, 1));
+        auto ready = model.expert_cache->try_acquire_ready_pairs(Span<const ExpertCachePairRequest>(&request, 1),
+                                                                 Span<ExpertCacheLease>(&lease, 1));
         if (!ready || !ready.value())
             continue;
 
@@ -3275,7 +3476,7 @@ static void admit_predict(const CompiledModel& model,
             || uses_vulkan(model.opt.hybrid_mode))
         {
             const TensorHandle bias_handle = ffn_gate_bias(expert);
-            ExpertDemandRequest demand;
+            ExpertDemandRequest demand{};
             demand.key = expert.cache_key;
             demand.gate_up = std::move(lease.gate_up);
             demand.gate_up_bias = bias_handle == invalid_tensor_handle
@@ -3301,7 +3502,7 @@ static Result<void> finish_predict(const CompiledModel& model,
                                    SessionStatistics& statistics,
                                    size_t token_count)
 {
-    if (!pending.result.valid())
+    if (!pending.valid())
         return {};
     if (pending.target_layer_id != layer_id)
     {
@@ -3312,12 +3513,13 @@ static Result<void> finish_predict(const CompiledModel& model,
             "Router prediction completed after its target layer"};
     }
 
+    const uint32_t target_layer_id = pending.target_layer_id;
     Result<RouterPredictionOutcome> completed = Error{
         ErrorCode::InternalError,
         "Router prediction worker did not return a result"};
     try
     {
-        completed = pending.result.get();
+        completed = pending.wait_and_take();
     }
     catch (const std::exception& error)
     {
@@ -3331,8 +3533,6 @@ static Result<void> finish_predict(const CompiledModel& model,
             ErrorCode::InternalError,
             "Router prediction worker failed"};
     }
-    const uint32_t target_layer_id = pending.target_layer_id;
-    pending.target_layer_id = std::numeric_limits<uint32_t>::max();
     if (!completed)
         return completed.error();
     auto applied = apply_predict(target_layer_id,
@@ -3351,6 +3551,35 @@ static Result<void> finish_predict(const CompiledModel& model,
                       token_count);
     }
     return {};
+}
+
+static void run_router_prediction_job(void* userdata)
+{
+    RouterPredictionJob* job = static_cast<RouterPredictionJob*>(userdata);
+    Result<RouterPredictionOutcome> outcome = Error{
+        ErrorCode::InternalError,
+        "Router prediction failed"};
+    try
+    {
+        outcome = run_predict(*job->model,
+                              *job->next_layer,
+                              job->input,
+                              job->prefetch_width);
+    }
+    catch (const std::exception& error)
+    {
+        outcome = Error{ErrorCode::InternalError,
+                        std::string("Router prediction failed: ") + error.what()};
+    }
+    catch (...)
+    {
+        outcome = Error{ErrorCode::InternalError, "Router prediction failed"};
+    }
+    job->mutex.lock();
+    job->result = std::move(outcome);
+    job->done = true;
+    job->mutex.unlock();
+    job->cv.signal();
 }
 
 static Result<void> prefetch_routes(const CompiledModel& model,
@@ -3374,46 +3603,30 @@ static Result<void> prefetch_routes(const CompiledModel& model,
 
     if (has_flag(model.opt.flags, OptionAsyncRouterPrediction))
     {
+        RouterPredictionJob* job = 0;
         try
         {
             if (!state.router_prediction_worker)
             {
-                state.router_prediction_worker = std::make_unique<CpuTaskWorker>(2);
+                state.router_prediction_worker = std::unique_ptr<CpuTaskWorker>(new CpuTaskWorker(2));
             }
-            ActivationBuffer copied_input = router_input;
-            auto promise = std::make_shared<std::promise<Result<RouterPredictionOutcome>>>();
-            std::future<Result<RouterPredictionOutcome>> future = promise->get_future();
-            if (state.router_prediction_worker->try_submit([&model,
-                                                            next_layer,
-                                                            copied_input = std::move(copied_input),
-                                                            prefetch_width,
-                                                            promise]() mutable {
-                    try
-                    {
-                        promise->set_value(run_predict(model,
-                                                       *next_layer,
-                                                       copied_input,
-                                                       prefetch_width));
-                    }
-                    catch (const std::exception& error)
-                    {
-                        promise->set_value(Error{ErrorCode::InternalError,
-                                                 std::string("Router prediction failed: ")
-                                                     + error.what()});
-                    }
-                    catch (...)
-                    {
-                        promise->set_value(Error{ErrorCode::InternalError, "Router prediction failed"});
-                    }
-                }))
+            job = new RouterPredictionJob();
+            job->model = &model;
+            job->next_layer = next_layer;
+            job->input = router_input;
+            job->prefetch_width = prefetch_width;
+            if (state.router_prediction_worker->try_submit(&run_router_prediction_job, job))
             {
                 pending.target_layer_id = next_layer->layer_id;
-                pending.result = std::move(future);
+                pending.job = job;
                 return {};
             }
+            delete job;
+            job = 0;
         }
         catch (...)
         {
+            delete job;
             // Fall back to synchronous prediction.
         }
     }

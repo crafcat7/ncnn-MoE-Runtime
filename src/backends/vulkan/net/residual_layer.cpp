@@ -2,6 +2,7 @@
 
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/tensor.h"
+#include "backends/vulkan/expert/bank.h"
 #include "backends/vulkan/expert/shared_ffn.h"
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
 #include "backends/vulkan/layer/gatedresidual_vulkan.h"
@@ -16,16 +17,16 @@
 #include "kernels/mxfp4.h"
 #include "kernels/qnk.h"
 #include "kernels/statecache.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <command.h>
 #include <gpu.h>
 #include <pipeline.h>
 
 #include <algorithm>
-#include <bit>
 #include <cstring>
 #include <limits>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -161,10 +162,12 @@ PleState_vulkan::~PleState_vulkan()
 {
     if (d->context)
     {
-        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        Mutex& command_mutex = d->context->command_mutex();
+        command_mutex.lock();
         d->convolution.release();
         d->tx_initial.release();
         d->tx_rows.clear();
+        command_mutex.unlock();
     }
 }
 
@@ -185,8 +188,11 @@ bool PleState_vulkan::begin_transaction(size_t expected_rows) noexcept
 {
     if (!d->context)
         return false;
-    const std::lock_guard<std::mutex> lock(d->context->command_mutex());
-    return d->begin_transaction_locked(expected_rows, true);
+    Mutex& command_mutex = d->context->command_mutex();
+    command_mutex.lock();
+    const bool ok = d->begin_transaction_locked(expected_rows, true);
+    command_mutex.unlock();
+    return ok;
 }
 
 bool PleState_vulkan::prepare_transaction_finish(size_t committed_rows, size_t recorded_rows) noexcept
@@ -207,11 +213,14 @@ bool PleState_vulkan::prepare_transaction_finish(size_t committed_rows, size_t r
             d->slot = d->tx_initial_slot;
             return true;
         }
-        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        Mutex& command_mutex = d->context->command_mutex();
+        command_mutex.lock();
         ncnn::VkCompute cmd(d->context->device());
         rearm_read(d->tx_initial);
         cmd.record_clone(d->tx_initial, d->convolution, d->opt);
-        if (submit_wait(cmd, d->context->device()) != 0)
+        const int wait_ret = submit_wait(cmd, d->context->device());
+        command_mutex.unlock();
+        if (wait_ret != 0)
             return false;
         d->slot = d->tx_initial_slot;
         return true;
@@ -219,11 +228,14 @@ bool PleState_vulkan::prepare_transaction_finish(size_t committed_rows, size_t r
     const size_t snapshot_index = committed_rows - 1;
     if (snapshot_index >= d->tx_rows.size() || d->tx_rows[snapshot_index].empty())
         return false;
-    const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+    Mutex& command_mutex = d->context->command_mutex();
+    command_mutex.lock();
     ncnn::VkCompute cmd(d->context->device());
     rearm_read(d->tx_rows[snapshot_index]);
     cmd.record_clone(d->tx_rows[snapshot_index], d->convolution, d->opt);
-    if (submit_wait(cmd, d->context->device()) != 0)
+    const int wait_ret = submit_wait(cmd, d->context->device());
+    command_mutex.unlock();
+    if (wait_ret != 0)
         return false;
     d->slot = d->tx_slots[snapshot_index];
     return true;
@@ -233,9 +245,11 @@ void PleState_vulkan::complete_transaction() noexcept
 {
     if (d->context)
     {
-        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        Mutex& command_mutex = d->context->command_mutex();
+        command_mutex.lock();
         d->tx_initial.release();
         d->tx_rows.clear();
+        command_mutex.unlock();
     }
     d->tx_slots.clear();
     d->tx_active = false;
@@ -249,38 +263,77 @@ class GatedResidualWorkspace_vulkan::Implementation
 public:
     std::shared_ptr<const DeviceTensor_vulkan> normalized;
     std::shared_ptr<const DeviceTensor_vulkan> shared;
+    ncnn::VkMat combined;
+    ncnn::VkMat validation;
     ActivationBuffer normalized_host;
-    ActivationBuffer selected;
 
     std::shared_ptr<VulkanContext> context;
     std::shared_ptr<GatedResidual_vulkan> post;
     std::shared_ptr<MoeCombine_vulkan> combiner;
     std::shared_ptr<MoeCombinePending_vulkan> pending;
     uint64_t pending_dispatches = 0;
-    std::vector<ncnn::VkMat> buffers;
     ActivationBuffer packed;
     std::vector<int32_t> history;
     ncnn::VkMat residual;
     ncnn::VkMat injection;
 
+    struct WorkSlot
+    {
+        RecurrentWork_vulkan delta;
+        QsaAttentionWork_vulkan qsa;
+        RouterWorkspace_vulkan router;
+        std::vector<ncnn::VkMat> buffers;
+
+        void clear() noexcept
+        {
+            delta.reset();
+            qsa.reset();
+            router.clear();
+            buffers.clear();
+        }
+    };
+
+    WorkSlot slots[2];
+    uint32_t active_slot = 0;
+    VkTransferLease inflight_lease;
+
+    bool wait_inflight()
+    {
+        if (!inflight_lease.valid())
+            return true;
+        const int ret = wait_cmd(*inflight_lease.slot().command, context->device());
+        inflight_lease.release();
+        slots[active_slot ^ 1u].clear();
+        return ret == 0;
+    }
+
     bool record_hidden(ncnn::VkMat& result,
                        ncnn::VkCompute& cmd,
                        std::vector<ncnn::VkMat>& storage,
-                       uint64_t& uploads)
+                       uint64_t& uploads,
+                       ncnn::VkMat& normalized,
+                       const GatedResidual_vulkan* next = nullptr)
     {
-        if (!pending || !post || !combiner)
+        if (!post)
             return false;
 
-        ncnn::VkMat combined;
+        ncnn::VkMat branch = combined;
+        if (branch.empty())
+        {
+            if (!pending || !combiner || !combiner->record(*pending, branch, cmd, storage, uploads))
+                return false;
+        }
+        else
+        {
+            rearm_read(branch);
+        }
         rearm_read(residual);
         rearm_read(injection);
-        if (!combiner->record(*pending, combined, cmd, storage, uploads)
-            || !post->record_post(combined, residual, injection, result, cmd))
-        {
-            return false;
-        }
-        storage.push_back(combined);
-        return true;
+        // The next command may outlive these workspace fields.
+        storage.push_back(branch);
+        storage.push_back(residual);
+        storage.push_back(injection);
+        return post->record_post(branch, residual, injection, result, cmd, next, normalized);
     }
 
     void clear()
@@ -288,11 +341,11 @@ public:
         pending_dispatches = 0;
         normalized.reset();
         shared.reset();
+        combined.release();
         normalized_host.clear();
         pending.reset();
         residual.release();
         injection.release();
-        buffers.clear();
         packed.clear();
         history.clear();
     }
@@ -316,13 +369,15 @@ void GatedResidualWorkspace_vulkan::reset()
     const auto combiner = d->combiner;
     if (context)
     {
-        const std::lock_guard<std::mutex> lock(context->command_mutex());
+        Mutex& command_mutex = context->command_mutex();
+        command_mutex.lock();
+        (void)d->wait_inflight();
+        d->slots[d->active_slot].clear();
+        d->validation.release();
         d->clear();
+        command_mutex.unlock();
     }
-    else
-    {
-        d->clear();
-    }
+    d->active_slot = 0;
     d->post.reset();
     d->combiner.reset();
     d->context.reset();
@@ -336,6 +391,11 @@ bool GatedResidualWorkspace_vulkan::active() const noexcept
 const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan::device_input() const noexcept
 {
     return d->normalized;
+}
+
+bool GatedResidualWorkspace_vulkan::combined() const noexcept
+{
+    return !d->combined.empty();
 }
 
 const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan::device_shared() const noexcept
@@ -365,6 +425,7 @@ public:
     std::shared_ptr<QsaAttention_vulkan> qsa;
     std::shared_ptr<Router_vulkan> router;
     std::shared_ptr<SharedFfn_vulkan> shared_ffn;
+    bool async_decode = false;
     std::shared_ptr<MoeCombine_vulkan> combiner;
     // PLE key/value projections select the FP8 or Qn_K operator per weight, so a
     // shard may serve FP8 tables next to a Qn_K/BF16 projection.
@@ -392,11 +453,13 @@ GatedResidualLayer_vulkan::~GatedResidualLayer_vulkan()
 {
     if (d->context)
     {
-        const std::lock_guard<std::mutex> lock(d->context->command_mutex());
+        Mutex& command_mutex = d->context->command_mutex();
+        command_mutex.lock();
         d->key_norm.release();
         d->query_norm.release();
         d->conv_norm.release();
         d->convolution_weight.release();
+        command_mutex.unlock();
     }
 }
 
@@ -421,20 +484,29 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
 
     impl.context = impl.attention_hyper->context();
     impl.opt = impl.attention_hyper->option();
+    // Overlap recording only when both transfer slots belong to one session
+    // and successive submissions use the same compute queue.
+    impl.async_decode = model.opt.num_concurrent_sessions <= 1 && !impl.ple.enabled()
+                        && impl.context->device()->info.compute_queue_count() == 1;
     if (layer.attention.kind == AttentionKind::GatedDeltaNet)
         impl.delta = model.operators.at(layer.attention.gated_delta_vulkan_operator).gated_delta;
     else
         impl.qsa = model.operators.at(layer.attention.vulkan_attention_operator).qsa_attention;
 
+    impl.combiner = MoeCombine_vulkan::create(impl.context);
+    if (layer.moe.has_shared_expert)
+        impl.shared_ffn = SharedFfn_vulkan::create(model, layer.moe);
+    const TensorData* shared_gate_weight = nullptr;
+    if (impl.shared_ffn && impl.shared_ffn->has_router_gate()
+        && layer.moe.shared_expert_gate_weight != invalid_tensor_handle)
+        shared_gate_weight = &model.weights.at(layer.moe.shared_expert_gate_weight);
     impl.router = Router_vulkan::create(model.weights.at(layer.moe.router_weight),
                                         layer.moe.router_bias == invalid_tensor_handle ? nullptr : &model.weights.at(layer.moe.router_bias),
                                         layer.moe.router_selection_bias == invalid_tensor_handle ? nullptr : &model.weights.at(layer.moe.router_selection_bias),
-                                        layer.vulkan_device_index, model.vulkan_runtime, model.opt.optimization_flags);
-    impl.combiner = MoeCombine_vulkan::create(impl.context);
-    if (!impl.router || !impl.combiner)
+                                        layer.vulkan_device_index, model.vulkan_runtime, model.opt.optimization_flags,
+                                        shared_gate_weight);
+    if (!impl.router || !impl.combiner || (layer.moe.has_shared_expert && !impl.shared_ffn))
         return {};
-    if (layer.moe.has_shared_expert)
-        impl.shared_ffn = SharedFfn_vulkan::create(model, layer.moe);
 
     if (impl.ple.enabled())
     {
@@ -465,20 +537,27 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
                 return {};
         }
 
-        const std::lock_guard<std::mutex> lock(impl.context->command_mutex());
-        impl.pipeline = residual_pipeline(impl.context, impl.opt, ple_encoding);
-        if (!impl.pipeline)
-            return {};
+        Mutex& command_mutex = impl.context->command_mutex();
+        command_mutex.lock();
+        const bool ok = [&]() -> bool {
+            impl.pipeline = residual_pipeline(impl.context, impl.opt, ple_encoding);
+            if (!impl.pipeline)
+                return false;
 
-        ncnn::VkCompute cmd(impl.context->device());
-        if (!residual_float_weight(model.weights.at(impl.ple.key_norm_weight), impl.key_norm, cmd, impl.opt)
-            || !residual_float_weight(model.weights.at(impl.ple.query_norm_weight), impl.query_norm, cmd, impl.opt)
-            || !residual_float_weight(model.weights.at(impl.ple.convolution_norm_weight), impl.conv_norm, cmd, impl.opt)
-            || !residual_float_weight(model.weights.at(impl.ple.convolution_weight), impl.convolution_weight, cmd, impl.opt)
-            || submit_wait(cmd, impl.context->device()) != 0)
-        {
+            ncnn::VkCompute cmd(impl.context->device());
+            if (!residual_float_weight(model.weights.at(impl.ple.key_norm_weight), impl.key_norm, cmd, impl.opt)
+                || !residual_float_weight(model.weights.at(impl.ple.query_norm_weight), impl.query_norm, cmd, impl.opt)
+                || !residual_float_weight(model.weights.at(impl.ple.convolution_norm_weight), impl.conv_norm, cmd, impl.opt)
+                || !residual_float_weight(model.weights.at(impl.ple.convolution_weight), impl.convolution_weight, cmd, impl.opt)
+                || submit_wait(cmd, impl.context->device()) != 0)
+            {
+                return false;
+            }
+            return true;
+        }();
+        command_mutex.unlock();
+        if (!ok)
             return {};
-        }
     }
 
     return result;
@@ -630,8 +709,8 @@ bool ple_row_encoding(DType dtype, uint32_t dimension, uint32_t group_size, uint
 
 static bool ple_rows(const WeightStore& weights,
                      const PleBlockPlan& plan,
-                     std::span<const uint64_t> shard_ends,
-                     std::span<const int32_t> tokens,
+                     Span<const uint64_t> shard_ends,
+                     Span<const int32_t> tokens,
                      const LayerCache& cache,
                      ActivationBuffer& packed,
                      uint32_t& encoding,
@@ -678,7 +757,7 @@ static bool ple_rows(const WeightStore& weights,
             {
                 if (sizes[head] <= 0 || offsets[head] < 0)
                     return false;
-                int64_t remainder = std::bit_cast<int64_t>(mixed) % sizes[head];
+                int64_t remainder = bit_cast_u64_to_i64(mixed) % sizes[head];
                 if (remainder < 0)
                     remainder += sizes[head];
                 const uint64_t global_index = static_cast<uint64_t>(remainder + offsets[head]);
@@ -698,8 +777,8 @@ static bool ple_rows(const WeightStore& weights,
                     auto destination = packed.mutable_row_bytes(row * heads + head);
                     if (offset > table.mxfp4_scales.size() || blocks > table.mxfp4_scales.size() - offset
                         || offset * 16 > table.mxfp4_blocks.size() || blocks * 16 > table.mxfp4_blocks.size() - offset * 16
-                        || !pack_gguf_mxfp4(std::span<const uint8_t>(table.mxfp4_blocks.data() + offset * 16, blocks * 16),
-                                            std::span<const uint8_t>(table.mxfp4_scales.data() + offset, blocks),
+                        || !pack_gguf_mxfp4(Span<const uint8_t>(table.mxfp4_blocks.data() + offset * 16, blocks * 16),
+                                            Span<const uint8_t>(table.mxfp4_scales.data() + offset, blocks),
                                             {reinterpret_cast<uint8_t*>(destination.data()), bytes}))
                     {
                         return false;
@@ -747,7 +826,7 @@ static bool ple_rows(const WeightStore& weights,
                     const auto destination = packed.mutable_row_bytes(row * heads + head);
                     if (destination.size() < packed_bytes + groups * 8)
                         return false;
-                    std::byte* target = destination.data();
+                    uint8_t* target = destination.data();
                     std::memcpy(target, source.data() + static_cast<size_t>(index) * packed_bytes, packed_bytes);
                     const float* scales = table.quantization_scales.data() + static_cast<size_t>(index) * groups;
                     const uint8_t* zeros = table.quantization_zero_points.data() + static_cast<size_t>(index) * groups;
@@ -770,7 +849,7 @@ static bool ple_rows(const WeightStore& weights,
                     const auto destination = packed.mutable_row_bytes(row * heads + head);
                     if (destination.size() < static_cast<size_t>(dimension) + sizeof(float))
                         return false;
-                    std::byte* target = destination.data();
+                    uint8_t* target = destination.data();
                     std::memcpy(target, source.data() + static_cast<size_t>(index) * dimension, dimension);
                     const float scale = table.quantization_scales[index];
                     std::memcpy(target + dimension, &scale, sizeof(float));
@@ -821,16 +900,17 @@ static bool ple_rows(const WeightStore& weights,
 }
 
 bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
-                                        std::span<const int32_t> tokens,
+                                        Span<const int32_t> tokens,
                                         uint64_t position,
                                         LayerCache& cache,
                                         const ExpertDispatchOptions& options,
                                         ExpertDispatchPlan& routes,
                                         GatedResidualWorkspace_vulkan& workspace,
                                         std::string& error,
-                                        std::span<const int64_t> mrope_positions,
+                                        Span<const int64_t> mrope_positions,
                                         bool download_normalized,
-                                        bool attn_only) const
+                                        bool attn_only,
+                                        const ExpertBank_vulkan* bank) const
 {
     error.clear();
     const auto fail = [&](const char* stage) { error = stage; return false; };
@@ -855,355 +935,451 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     const auto previous_combiner = previous.combiner;
     const uint64_t previous_dispatches = has_previous ? previous.pending_dispatches + 1 : 0;
     auto ple_state = cache.ple_device_state;
-    const std::lock_guard<std::mutex> lock(impl.context->command_mutex());
-
-    if (slot.command_used && slot.command->reset() != 0)
-        return fail("command buffer reset");
-    slot.command_used = true;
-    auto& cmd = *slot.command;
-
-    auto& buffers = previous.buffers;
-    // The old recording is reset (or unused), so its retained buffers can be dropped.
-    buffers.clear();
-    buffers.reserve(16);
-    // Keep the owner available for workspace.reset() if recording fails before publication.
-    previous.context = impl.context;
-
-    RecurrentWork_vulkan delta_work;
-    QsaAttentionWork_vulkan qsa_work;
-    RouterWorkspace_vulkan router_work;
-    uint64_t uploads = 0;
-    ncnn::VkMat input;
-    ncnn::VkMat residual;
-    ncnn::VkMat attention_input;
-    ncnn::VkMat attention_inject;
-    ncnn::VkMat attention_output;
-    ncnn::VkMat normalized;
-    ncnn::VkMat ffn_inject;
-    ncnn::VkMat packed_gpu;
-    ncnn::VkMat packed_staging;
-    ncnn::VkMat ple_norm;
-    ncnn::VkMat ple_key;
-    ncnn::VkMat ple_query;
-    ncnn::VkMat ple_value;
-    ncnn::VkMat gated;
-    ncnn::VkMat conv_input;
-
-    if (has_previous)
+    Mutex& command_mutex = impl.context->command_mutex();
+    command_mutex.lock();
+    GatedResidualWorkspace_vulkan::Implementation::WorkSlot& cur = previous.slots[previous.active_slot];
+    const uint32_t slot_index = previous.active_slot;
+    bool ok = false;
+    try
     {
-        if (!previous.record_hidden(input, cmd, buffers, uploads))
-            return fail("previous FFN combine and residual");
-    }
-    else
-    {
-        if (!fill_staging_upload(initial_hidden, slot.upload, slot.staging_allocator)
-            || !record_mapped_act_upload(slot.upload, input, cmd, impl.context->device(), impl.opt, DType::Float32))
-        {
-            return fail("initial activation upload");
-        }
-        ++uploads;
-    }
+        ok = [&]() -> bool {
+            if (slot.command_used && slot.command->reset() != 0)
+                return fail("command buffer reset");
+            slot.command_used = true;
+            auto& cmd = *slot.command;
 
-    const uint64_t old_ple_bytes = ple_state ? ple_state->allocated_bytes() : 0;
-    uint32_t next_slot = 0;
-    if (impl.ple.enabled())
-    {
-        const uint32_t heads = (impl.ple.ngram_size - 1) * impl.ple.heads_per_ngram;
-        const uint32_t length = (impl.ple.convolution_kernel_size - 1) * impl.ple.ngram_size;
-        const uint32_t expanded = impl.hidden * impl.copies;
-        if (ple_state && (!ple_state->d->valid || ple_state->d->context != impl.context))
-            return fail("invalid PLE device state");
-        if (!ple_state)
-        {
-            ple_state = std::make_shared<PleState_vulkan>();
-            ple_state->d->context = impl.context;
-            ple_state->d->opt = impl.opt;
-            ncnn::Mat zero(static_cast<int>(std::max(1u, length) * expanded), sizeof(float));
-            zero.fill(0.0f);
-            cmd.record_upload(zero, ple_state->d->convolution, impl.opt);
-        }
-        if (cache.transaction.active && !ple_state->d->tx_active
-            && !ple_state->d->begin_transaction_locked(cache.transaction.expected_rows, false))
-        {
-            return fail("PLE transaction setup");
-        }
-        if (!fill_staging_upload(packed, packed_staging, slot.staging_allocator)
-            || !record_mapped_upload(packed_staging, packed_gpu, cmd, impl.opt)
-            || !residual_allocate(ple_norm, impl.ple.embedding_dimension, input.h, impl.context))
-        {
-            return fail("PLE selected-row upload or workspace allocation");
-        }
-        ++uploads;
+            auto& buffers = cur.buffers;
+            buffers.reserve(32);
+            // Keep the owner available for workspace.reset() if recording fails before publication.
+            previous.context = impl.context;
 
-        // INT4 PLE rows carry their scale/zero metadata inline; the number of
-        // groups is derived from the group size forwarded as the mode-7 slot.
-        uint32_t row_group_size = 0;
-        if (encoding == 100 && impl.weights != nullptr && !impl.ple.embedding_shards.empty())
-            row_group_size = impl.weights->at(impl.ple.embedding_shards.front()).quantization_group_size;
-        if (impl.ple_uses_iq)
-        {
-            residual_record(impl.pipeline.get(), 7, impl.ple.embedding_dimension, heads, input.h, impl.ple.embedding_dimension,
-                            0, 0, {packed_gpu, packed_gpu, packed_gpu, packed_gpu, packed_gpu, ple_norm, impl.context->iq_grids()}, cmd,
-                            encoding, impl.ple.embedding_dimension / heads, stride, row_group_size);
-        }
-        else
-        {
-            residual_record(impl.pipeline.get(), 7, impl.ple.embedding_dimension, heads, input.h, impl.ple.embedding_dimension,
-                            0, 0, {packed_gpu, packed_gpu, packed_gpu, packed_gpu, packed_gpu, ple_norm}, cmd,
-                            encoding, impl.ple.embedding_dimension / heads, stride, row_group_size);
-        }
-        std::vector<ncnn::VkMat> projection_workspace;
-        if (!impl.ple_key.record(ple_norm, ple_key, cmd, projection_workspace)
-            || !impl.ple_value.record(ple_norm, ple_value, cmd, projection_workspace))
-        {
-            return fail("PLE key/value projection");
-        }
-        buffers.insert(buffers.end(), projection_workspace.begin(), projection_workspace.end());
+            uint64_t uploads = 0;
+            ncnn::VkMat input;
+            ncnn::VkMat cross_normalized;
+            ncnn::VkMat residual;
+            ncnn::VkMat attention_input;
+            ncnn::VkMat attention_inject;
+            ncnn::VkMat attention_output;
+            ncnn::VkMat normalized;
+            ncnn::VkMat ffn_inject;
+            ncnn::VkMat packed_gpu;
+            ncnn::VkMat packed_staging;
+            ncnn::VkMat ple_norm;
+            ncnn::VkMat ple_key;
+            ncnn::VkMat ple_query;
+            ncnn::VkMat ple_value;
+            ncnn::VkMat gated;
+            ncnn::VkMat conv_input;
 
-        ncnn::VkMat key_normalized;
-        ncnn::VkMat query_normalized;
-        if (!residual_allocate(key_normalized, expanded, input.h, impl.context)
-            || !residual_allocate(query_normalized, expanded, input.h, impl.context)
-            || !residual_allocate(gated, expanded, input.h, impl.context)
-            || !residual_allocate(conv_input, expanded, input.h, impl.context)
-            || !residual_allocate(ple_query, expanded, input.h, impl.context))
-        {
-            return fail("PLE workspace allocation");
-        }
-
-        rearm_read(impl.key_norm);
-        rearm_read(impl.query_norm);
-        rearm_read(impl.conv_norm);
-        rearm_read(impl.convolution_weight);
-        rearm_read(ple_state->d->convolution);
-        residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, expanded, impl.epsilon, impl.offset,
-                        {ple_key, impl.key_norm, ple_key, ple_key, ple_key, key_normalized}, cmd);
-        residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, expanded, impl.epsilon, impl.offset,
-                        {input, impl.query_norm, input, input, input, query_normalized}, cmd);
-        residual_record(impl.pipeline.get(), 5, impl.hidden, impl.copies, input.h, expanded, 0, 0,
-                        {key_normalized, query_normalized, ple_value, ple_value, ple_value, gated}, cmd);
-        residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, expanded, impl.epsilon, impl.offset,
-                        {gated, impl.conv_norm, gated, gated, gated, conv_input}, cmd);
-        const bool window_ple = cache.transaction.active && cache.transaction.window && length != 0;
-        if (window_ple)
-        {
-            // One dispatch per row: the single-row variant writes the ring slot
-            // in place, which lets each row's PLE state be snapshotted for a
-            // partial-acceptance commit.
-            if (!ple_state->d->capture_window_initial_locked(cmd))
-                return fail("PLE window initial snapshot");
-            std::vector<int32_t> row_history = cache.ple_token_history;
-            const size_t history_size = impl.ple.ngram_size > 0 ? impl.ple.ngram_size - 1 : 0;
-            for (int row = 0; row < input.h; ++row)
+            if (has_previous)
             {
-                const uint32_t row_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + static_cast<uint32_t>(row)) % length);
-                residual_record(impl.pipeline.get(), 6, impl.hidden, impl.copies, 1, expanded, 0, 0,
-                                {row_view(conv_input, static_cast<size_t>(row), 1),
-                                 row_view(gated, static_cast<size_t>(row), 1),
-                                 impl.convolution_weight,
-                                 row_view(input, static_cast<size_t>(row), 1),
-                                 ple_state->d->convolution,
-                                 row_view(ple_query, static_cast<size_t>(row), 1)},
-                                cmd, impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, row_slot);
-                const uint32_t slot_after = length == 0 ? 0 : static_cast<uint32_t>((row_slot + 1) % length);
-                if (!ple_state->d->record_window_row_locked(cmd, slot_after))
-                    return fail("PLE window transaction snapshot");
-                row_history.push_back(tokens[static_cast<size_t>(row)]);
-                if (row_history.size() > history_size)
-                    row_history.erase(row_history.begin());
-                record_ple_window_row(cache, row_history, slot_after);
+                if (!previous.record_hidden(input, cmd, buffers, uploads, cross_normalized,
+                                            impl.ple.enabled() ? nullptr : impl.attention_hyper.get()))
+                    return fail("previous FFN combine and residual");
             }
-            next_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + tokens.size()) % length);
-        }
-        else
-        {
-            residual_record(impl.pipeline.get(), 6, impl.hidden, impl.copies, input.h, expanded, 0, 0,
-                            {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query}, cmd,
-                            impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, ple_state->d->slot);
-            if (input.h > 1 && length != 0)
+            else
             {
-                residual_record(impl.pipeline.get(), 8, impl.hidden, impl.copies, input.h, expanded, 0, 0,
-                                {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query}, cmd,
-                                impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, ple_state->d->slot);
+                if (!fill_staging_upload(initial_hidden, slot.upload, slot.staging_allocator)
+                    || !record_mapped_act_upload(slot.upload, input, cmd, impl.context->device(), impl.opt, DType::Float32))
+                {
+                    return fail("initial activation upload");
+                }
+                ++uploads;
             }
-            next_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + tokens.size()) % length);
-            if (cache.transaction.active
-                && !ple_state->d->record_row_locked(cmd, tokens.size(), next_slot))
+
+            const uint64_t old_ple_bytes = ple_state ? ple_state->allocated_bytes() : 0;
+            uint32_t next_slot = 0;
+            if (impl.ple.enabled())
             {
-                return fail("PLE transaction snapshot");
+                const uint32_t heads = (impl.ple.ngram_size - 1) * impl.ple.heads_per_ngram;
+                const uint32_t length = (impl.ple.convolution_kernel_size - 1) * impl.ple.ngram_size;
+                const uint32_t expanded = impl.hidden * impl.copies;
+                if (ple_state && (!ple_state->d->valid || ple_state->d->context != impl.context))
+                    return fail("invalid PLE device state");
+                if (!ple_state)
+                {
+                    ple_state = std::make_shared<PleState_vulkan>();
+                    ple_state->d->context = impl.context;
+                    ple_state->d->opt = impl.opt;
+                    ncnn::Mat zero(static_cast<int>(std::max(1u, length) * expanded), sizeof(float));
+                    zero.fill(0.0f);
+                    cmd.record_upload(zero, ple_state->d->convolution, impl.opt);
+                }
+                if (cache.transaction.active && !ple_state->d->tx_active
+                    && !ple_state->d->begin_transaction_locked(cache.transaction.expected_rows, false))
+                {
+                    return fail("PLE transaction setup");
+                }
+                if (!fill_staging_upload(packed, packed_staging, slot.staging_allocator)
+                    || !record_mapped_upload(packed_staging, packed_gpu, cmd, impl.opt)
+                    || !residual_allocate(ple_norm, impl.ple.embedding_dimension, input.h, impl.context))
+                {
+                    return fail("PLE selected-row upload or workspace allocation");
+                }
+                ++uploads;
+
+                // INT4 PLE rows carry their scale/zero metadata inline; the number of
+                // groups is derived from the group size forwarded as the mode-7 slot.
+                uint32_t row_group_size = 0;
+                if (encoding == 100 && impl.weights != nullptr && !impl.ple.embedding_shards.empty())
+                    row_group_size = impl.weights->at(impl.ple.embedding_shards.front()).quantization_group_size;
+                if (impl.ple_uses_iq)
+                {
+                    residual_record(impl.pipeline.get(), 7, impl.ple.embedding_dimension, heads, input.h, impl.ple.embedding_dimension,
+                                    0, 0, {packed_gpu, packed_gpu, packed_gpu, packed_gpu, packed_gpu, ple_norm, impl.context->iq_grids()}, cmd,
+                                    encoding, impl.ple.embedding_dimension / heads, stride, row_group_size);
+                }
+                else
+                {
+                    residual_record(impl.pipeline.get(), 7, impl.ple.embedding_dimension, heads, input.h, impl.ple.embedding_dimension,
+                                    0, 0, {packed_gpu, packed_gpu, packed_gpu, packed_gpu, packed_gpu, ple_norm}, cmd,
+                                    encoding, impl.ple.embedding_dimension / heads, stride, row_group_size);
+                }
+                std::vector<ncnn::VkMat> projection_workspace;
+                if (!impl.ple_key.record(ple_norm, ple_key, cmd, projection_workspace)
+                    || !impl.ple_value.record(ple_norm, ple_value, cmd, projection_workspace))
+                {
+                    return fail("PLE key/value projection");
+                }
+                buffers.insert(buffers.end(), projection_workspace.begin(), projection_workspace.end());
+
+                ncnn::VkMat key_normalized;
+                ncnn::VkMat query_normalized;
+                if (!residual_allocate(key_normalized, expanded, input.h, impl.context)
+                    || !residual_allocate(query_normalized, expanded, input.h, impl.context)
+                    || !residual_allocate(gated, expanded, input.h, impl.context)
+                    || !residual_allocate(conv_input, expanded, input.h, impl.context)
+                    || !residual_allocate(ple_query, expanded, input.h, impl.context))
+                {
+                    return fail("PLE workspace allocation");
+                }
+
+                rearm_read(impl.key_norm);
+                rearm_read(impl.query_norm);
+                rearm_read(impl.conv_norm);
+                rearm_read(impl.convolution_weight);
+                rearm_read(ple_state->d->convolution);
+                residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, expanded, impl.epsilon, impl.offset,
+                                {ple_key, impl.key_norm, ple_key, ple_key, ple_key, key_normalized}, cmd);
+                residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, expanded, impl.epsilon, impl.offset,
+                                {input, impl.query_norm, input, input, input, query_normalized}, cmd);
+                residual_record(impl.pipeline.get(), 5, impl.hidden, impl.copies, input.h, expanded, 0, 0,
+                                {key_normalized, query_normalized, ple_value, ple_value, ple_value, gated}, cmd);
+                residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, expanded, impl.epsilon, impl.offset,
+                                {gated, impl.conv_norm, gated, gated, gated, conv_input}, cmd);
+                const bool window_ple = cache.transaction.active && cache.transaction.window && length != 0;
+                if (window_ple)
+                {
+                    // One dispatch per row: the single-row variant writes the ring slot
+                    // in place, which lets each row's PLE state be snapshotted for a
+                    // partial-acceptance commit.
+                    if (!ple_state->d->capture_window_initial_locked(cmd))
+                        return fail("PLE window initial snapshot");
+                    std::vector<int32_t> row_history = cache.ple_token_history;
+                    const size_t history_size = impl.ple.ngram_size > 0 ? impl.ple.ngram_size - 1 : 0;
+                    for (int row = 0; row < input.h; ++row)
+                    {
+                        const uint32_t row_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + static_cast<uint32_t>(row)) % length);
+                        residual_record(impl.pipeline.get(), 6, impl.hidden, impl.copies, 1, expanded, 0, 0,
+                                        {row_view(conv_input, static_cast<size_t>(row), 1),
+                                         row_view(gated, static_cast<size_t>(row), 1),
+                                         impl.convolution_weight,
+                                         row_view(input, static_cast<size_t>(row), 1),
+                                         ple_state->d->convolution,
+                                         row_view(ple_query, static_cast<size_t>(row), 1)},
+                                        cmd, impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, row_slot);
+                        const uint32_t slot_after = length == 0 ? 0 : static_cast<uint32_t>((row_slot + 1) % length);
+                        if (!ple_state->d->record_window_row_locked(cmd, slot_after))
+                            return fail("PLE window transaction snapshot");
+                        row_history.push_back(tokens[static_cast<size_t>(row)]);
+                        if (row_history.size() > history_size)
+                            row_history.erase(row_history.begin());
+                        record_ple_window_row(cache, row_history, slot_after);
+                    }
+                    next_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + tokens.size()) % length);
+                }
+                else
+                {
+                    residual_record(impl.pipeline.get(), 6, impl.hidden, impl.copies, input.h, expanded, 0, 0,
+                                    {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query}, cmd,
+                                    impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, ple_state->d->slot);
+                    if (input.h > 1 && length != 0)
+                    {
+                        residual_record(impl.pipeline.get(), 8, impl.hidden, impl.copies, input.h, expanded, 0, 0,
+                                        {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query}, cmd,
+                                        impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, ple_state->d->slot);
+                    }
+                    next_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + tokens.size()) % length);
+                    if (cache.transaction.active
+                        && !ple_state->d->record_row_locked(cmd, tokens.size(), next_slot))
+                    {
+                        return fail("PLE transaction snapshot");
+                    }
+                }
+                buffers.insert(buffers.end(), {input, key_normalized, query_normalized});
+                input = ple_query;
             }
-        }
-        buffers.insert(buffers.end(), {input, key_normalized, query_normalized});
-        input = ple_query;
-    }
 
-    if (!impl.attention_hyper->record_pre(input, attention_input, attention_inject, cmd, buffers))
-        return fail("attention gated residual pre");
+            if (!impl.attention_hyper->record_pre(input, attention_input, attention_inject, cmd, buffers, cross_normalized))
+                return fail("attention gated residual pre");
 
-    if (impl.delta)
-    {
-        if (!impl.delta->record_forward(attention_input, cache, tokens.size(), attention_output, cmd, delta_work,
-                                        false, cache.transaction.active && cache.transaction.window))
-            return fail("Gated DeltaNet recording");
-    }
-    else if (!impl.qsa->record_forward(attention_input, cache, position, attention_output, cmd, qsa_work, mrope_positions))
-    {
-        return fail("QSA recording");
-    }
-
-    // MTP draft context appends only record Attention and commit its cache
-    // before the FFN half of the chain.
-    if (attn_only)
-    {
-        if (submit_wait(cmd, impl.context->device()) != 0)
-        {
             if (impl.delta)
-                delta_work.mark_submit_failed();
-            cache.vulkan_attention_state_unknown = true;
-            return fail("Vulkan command submission");
-        }
-        if (impl.delta ? !delta_work.commit() : !qsa_work.commit())
-            return fail("attention cache commit");
-        previous.clear();
-        auto& counters = impl.context->runtime_state();
-        ++counters.compute_submissions;
-        counters.batch_uploads += uploads;
-        counters.dispatches += previous_dispatches + 1;
-        return true;
-    }
-
-    if (!impl.attention_hyper->record_post(attention_output, input, attention_inject, residual, cmd)
-        || !impl.ffn_hyper->record_pre(residual, normalized, ffn_inject, cmd, buffers)
-        || !impl.router->record(normalized, options, router_work, cmd))
-    {
-        return fail("attention post, FFN pre or GPU router");
-    }
-
-    ncnn::VkMat shared_output;
-    FfnRecordStatistics_vulkan shared_stats;
-    if (impl.shared_ffn
-        && !impl.shared_ffn->record(normalized, shared_output, cmd, buffers, shared_stats))
-    {
-        return fail("shared FFN recording");
-    }
-
-    ncnn::VkMat normalized_staging;
-    if (download_normalized)
-    {
-        if (!prepare_staging_batch(normalized_staging, tokens.size(), impl.hidden, slot.staging_allocator)
-            || !record_staging_download(normalized, tokens.size(), impl.hidden,
-                                        normalized_staging, cmd, impl.context->device(), impl.opt))
-        {
-            return fail("normalized activation staging");
-        }
-    }
-
-    const uint32_t selected_columns = Router_vulkan::selected_columns(options.top_k);
-    if (!prepare_staging_batch(slot.download, tokens.size(), selected_columns, slot.staging_allocator)
-        || !record_staging_download(router_work.selected, tokens.size(), selected_columns,
-                                    slot.download, cmd, impl.context->device(), impl.router->option()))
-    {
-        return fail("route metadata staging");
-    }
-
-    if (submit_wait(cmd, impl.context->device()) != 0)
-    {
-        if (impl.delta)
-            delta_work.mark_submit_failed();
-        if (ple_state)
-            ple_state->d->valid = false;
-        cache.vulkan_attention_state_unknown = true;
-        return fail("Vulkan command submission");
-    }
-
-    struct PublicationGuard
-    {
-        LayerCache& cache;
-        bool* ple_valid;
-        bool committed = false;
-
-        ~PublicationGuard()
-        {
-            if (!committed)
             {
-                cache.vulkan_attention_state_unknown = true;
-                if (ple_valid)
-                    *ple_valid = false;
+                if (!impl.delta->record_forward(attention_input, cache, tokens.size(), attention_output, cmd, cur.delta,
+                                                false, cache.transaction.active && cache.transaction.window))
+                    return fail("Gated DeltaNet recording");
             }
-        }
-    } publication{cache, ple_state ? &ple_state->d->valid : nullptr};
+            else if (!impl.qsa->record_forward(attention_input, cache, position, attention_output, cmd, cur.qsa, mrope_positions))
+            {
+                return fail("QSA recording");
+            }
 
-    previous.selected.reset(tokens.size(), selected_columns, false);
-    auto device_input = std::make_shared<DeviceTensor_vulkan>();
-    if (!copy_staging_to_cpu_batch(slot.download, previous.selected))
-        return fail("route metadata download");
+            // MTP draft context appends only record Attention and commit its cache
+            // before the FFN half of the chain.
+            if (attn_only)
+            {
+                if (submit_wait(cmd, impl.context->device()) != 0)
+                {
+                    if (impl.delta)
+                        cur.delta.mark_submit_failed();
+                    cache.vulkan_attention_state_unknown = true;
+                    return fail("Vulkan command submission");
+                }
+                if (!previous.wait_inflight())
+                {
+                    if (impl.delta)
+                        cur.delta.mark_submit_failed();
+                    cache.vulkan_attention_state_unknown = true;
+                    return fail("previous command wait");
+                }
+                if (impl.delta ? !cur.delta.commit() : !cur.qsa.commit())
+                    return fail("attention cache commit");
+                previous.clear();
+                auto& counters = impl.context->runtime_state();
+                ++counters.compute_submissions;
+                counters.batch_uploads += uploads;
+                counters.dispatches += previous_dispatches + 1;
+                return true;
+            }
 
-    ActivationBuffer downloaded_normalized;
-    if (download_normalized)
-    {
-        downloaded_normalized.reset(tokens.size(), impl.hidden, false);
-        if (!copy_staging_to_cpu_batch(normalized_staging, downloaded_normalized))
-            return fail("normalized activation download");
+            ncnn::VkMat ffn_normalized;
+            if (!impl.attention_hyper->record_post(attention_output, input, attention_inject, residual,
+                                                   cmd, impl.ffn_hyper.get(), ffn_normalized)
+                || !impl.ffn_hyper->record_pre(residual, normalized, ffn_inject, cmd, buffers, ffn_normalized))
+                return fail("attention post or FFN pre");
+
+            if (!impl.router->record(normalized, options, cur.router, cmd))
+                return fail("GPU router");
+            ncnn::VkMat shared_output;
+            FfnRecordStatistics_vulkan shared_stats;
+            if (impl.shared_ffn
+                && !impl.shared_ffn->record(normalized, shared_output, cmd, buffers, shared_stats,
+                                            nullptr, nullptr, &cur.router.shared_gate_logits))
+                return fail("shared FFN recording");
+
+            // All layers in this session OR invalid routes into one mapped word.
+            if (bank && previous.validation.empty())
+            {
+                const uint32_t zero = 0;
+                if (!fill_staging_values(&zero, 1, sizeof(zero), previous.validation, impl.context->staging_allocator()))
+                    return fail("Expert bank validation");
+            }
+            const bool decode = bank && tokens.size() <= 64;
+            const ncnn::VkMat* shared = impl.shared_ffn ? &shared_output : nullptr;
+            ncnn::VkMat combined;
+            if (decode && !bank->record(normalized, cur.router.selected, options.top_k, combined, previous.validation, cmd, buffers, shared))
+                return fail("Expert bank recording");
+
+            ncnn::VkMat normalized_staging;
+            if (download_normalized)
+            {
+                if (!prepare_staging_batch(normalized_staging, tokens.size(), impl.hidden, slot.staging_allocator)
+                    || !record_staging_download(normalized, tokens.size(), impl.hidden,
+                                                normalized_staging, cmd, impl.context->device(), impl.opt))
+                {
+                    return fail("normalized activation staging");
+                }
+            }
+
+            const uint32_t selected_columns = cur.router.selected.w;
+            if (!decode
+                && (!prepare_staging_batch(slot.download, tokens.size(), selected_columns, slot.staging_allocator)
+                    || !record_staging_download(cur.router.selected, tokens.size(), selected_columns,
+                                                slot.download, cmd, impl.context->device(), impl.router->option())))
+            {
+                return fail("route metadata staging");
+            }
+
+            const bool defer_wait = decode && impl.async_decode && !download_normalized && !previous.pending
+                                    && !cache.transaction.active && !cache.transaction.window;
+            if (defer_wait)
+            {
+                buffers.push_back(input);
+                buffers.push_back(attention_input);
+                buffers.push_back(attention_inject);
+                buffers.push_back(attention_output);
+                buffers.push_back(normalized);
+                buffers.push_back(shared_output);
+            }
+            const int submission_ret = defer_wait ? cmd.submit()
+                                                  : submit_wait(cmd, impl.context->device());
+            if (submission_ret != 0)
+            {
+                if (impl.delta)
+                    cur.delta.mark_submit_failed();
+                if (ple_state)
+                    ple_state->d->valid = false;
+                cache.vulkan_attention_state_unknown = true;
+                return fail("Vulkan command submission");
+            }
+            if (!previous.wait_inflight())
+            {
+                if (defer_wait)
+                    (void)wait_cmd(cmd, impl.context->device());
+                if (impl.delta)
+                    cur.delta.mark_submit_failed();
+                if (ple_state)
+                    ple_state->d->valid = false;
+                cache.vulkan_attention_state_unknown = true;
+                return fail("previous command wait");
+            }
+
+            auto fail_publication = [&](const char* stage) noexcept {
+                if (defer_wait)
+                {
+                    const int wait_ret = wait_cmd(cmd, impl.context->device());
+                    if (wait_ret != 0 && impl.delta)
+                        cur.delta.mark_submit_failed();
+                }
+                cache.vulkan_attention_state_unknown = true;
+                if (ple_state)
+                    ple_state->d->valid = false;
+                return fail(stage);
+            };
+
+            try
+            {
+                if (!decode)
+                {
+                    auto decoded = Router_vulkan::decode_selected(slot.download, options, routes);
+                    if (!decoded)
+                        return fail_publication("invalid GPU route selection");
+
+                    // Large batches already have expert runs in the router plan.
+                    // Reuse this command and its buffers for the grouped GEMM.
+                    if (bank)
+                    {
+                        if (cmd.reset() != 0)
+                            return fail_publication("prefill command reset");
+                        rearm_read(normalized);
+                        rearm_read(cur.router.selected);
+                        rearm_read(shared_output);
+                        if (bank->record(normalized, cur.router.selected, options.top_k, combined,
+                                         previous.validation, cmd, buffers, shared, nullptr, &routes))
+                        {
+                            if (submit_wait(cmd, impl.context->device()) != 0)
+                                return fail_publication("Expert bank prefill");
+                            ++impl.context->runtime_state().compute_submissions;
+                            uploads += 2;
+                        }
+                    }
+                }
+
+                std::shared_ptr<DeviceTensor_vulkan> device_input, device_shared;
+                if (combined.empty())
+                {
+                    device_input = std::make_shared<DeviceTensor_vulkan>();
+                    if (!device_input->assign_completed(normalized, impl.context))
+                        return fail_publication("normalized device publication");
+                    if (impl.shared_ffn)
+                    {
+                        device_shared = std::make_shared<DeviceTensor_vulkan>();
+                        if (!device_shared->assign_completed(shared_output, impl.context))
+                            return fail_publication("shared FFN device publication");
+                    }
+                }
+                ActivationBuffer downloaded_normalized;
+                if (download_normalized)
+                {
+                    downloaded_normalized.reset(tokens.size(), impl.hidden, false);
+                    if (!copy_staging_to_cpu_batch(normalized_staging, downloaded_normalized))
+                        return fail_publication("normalized activation download");
+                }
+                if (impl.delta ? !cur.delta.commit() : !cur.qsa.commit())
+                    return fail_publication("attention cache commit");
+
+                if (impl.ple.enabled())
+                {
+                    ple_state->d->slot = next_slot;
+                    cache.ple_device_state = ple_state;
+                    cache.ple_token_history.swap(history);
+                    cache.ple_first_slot = next_slot;
+                    cache.device_allocated_size += ple_state->allocated_bytes() - old_ple_bytes;
+                    if (cache.transaction.active && !cache.transaction.window)
+                    {
+                        ple_state->d->tx_recorded_rows += tokens.size();
+                        for (size_t row = 0; row < tokens.size(); ++row)
+                            record_ple_cache_row(cache);
+                    }
+                    // With a verification window the per-row snapshots were recorded while
+                    // the rows were dispatched; the window history is restored at commit.
+                }
+
+                if (defer_wait)
+                {
+                    previous.inflight_lease = std::move(transfer);
+                    previous.active_slot ^= 1u;
+                }
+
+                previous.clear();
+                previous.context = impl.context;
+                previous.post = impl.ffn_hyper;
+                previous.combiner = impl.combiner;
+                previous.normalized = std::move(device_input);
+                previous.shared = std::move(device_shared);
+                previous.combined = std::move(combined);
+                previous.normalized_host = std::move(downloaded_normalized);
+                previous.residual = std::move(residual);
+                previous.injection = std::move(ffn_inject);
+            }
+            catch (...)
+            {
+                if (defer_wait && previous.active_slot == slot_index)
+                {
+                    if (wait_cmd(cmd, impl.context->device()) != 0 && impl.delta)
+                        cur.delta.mark_submit_failed();
+                }
+                cache.vulkan_attention_state_unknown = true;
+                if (ple_state)
+                    ple_state->d->valid = false;
+                throw;
+            }
+
+            auto& counters = impl.context->runtime_state();
+            ++counters.compute_submissions;
+            counters.batch_uploads += uploads;
+            counters.batch_downloads += !decode + download_normalized;
+            if (!previous.combined.empty())
+                counters.dispatches += 3;
+            counters.dispatches += previous_dispatches + (impl.ple.enabled() ? 25 : 17) + shared_stats.dispatches;
+            counters.int4_dispatches += shared_stats.int4_dispatches;
+            return true;
+        }();
     }
-
-    auto decoded = Router_vulkan::decode_selected(previous.selected, options, routes);
-    if (!decoded)
+    catch (...)
     {
-        error = "GPU route selection: " + decoded.error().message;
-        return false;
+        if (previous.active_slot == slot_index)
+            cur.clear();
+        command_mutex.unlock();
+        throw;
     }
-
-    if (!device_input->assign_completed(normalized, impl.context))
-        return fail("normalized device publication");
-    std::shared_ptr<DeviceTensor_vulkan> device_shared;
-    if (impl.shared_ffn)
-    {
-        device_shared = std::make_shared<DeviceTensor_vulkan>();
-        if (!device_shared->assign_completed(shared_output, impl.context))
-            return fail("shared FFN device publication");
-    }
-    if (impl.delta ? !delta_work.commit() : !qsa_work.commit())
-        return fail("attention cache commit");
-
-    if (impl.ple.enabled())
-    {
-        ple_state->d->slot = next_slot;
-        cache.ple_device_state = ple_state;
-        cache.ple_token_history.swap(history);
-        cache.ple_first_slot = next_slot;
-        cache.device_allocated_size += ple_state->allocated_bytes() - old_ple_bytes;
-        if (cache.transaction.active && !cache.transaction.window)
-        {
-            ple_state->d->tx_recorded_rows += tokens.size();
-            for (size_t row = 0; row < tokens.size(); ++row)
-                record_ple_cache_row(cache);
-        }
-        // With a verification window the per-row snapshots were recorded while
-        // the rows were dispatched; the window history is restored at commit.
-    }
-
-    // The fence completed; clear recorded buffers before publishing the next workspace state.
-    previous.clear();
-    previous.context = impl.context;
-    previous.post = impl.ffn_hyper;
-    previous.combiner = impl.combiner;
-    previous.normalized = std::move(device_input);
-    previous.shared = std::move(device_shared);
-    previous.normalized_host = std::move(downloaded_normalized);
-    previous.residual = std::move(residual);
-    previous.injection = std::move(ffn_inject);
-    publication.committed = true;
-
-    auto& counters = impl.context->runtime_state();
-    ++counters.compute_submissions;
-    counters.batch_uploads += uploads;
-    counters.batch_downloads += download_normalized ? 2 : 1;
-    counters.dispatches += previous_dispatches + (impl.ple.enabled() ? 25 : 17) + shared_stats.dispatches;
-    counters.int4_dispatches += shared_stats.int4_dispatches;
-    return true;
+    if (previous.active_slot == slot_index)
+        cur.clear();
+    command_mutex.unlock();
+    return ok;
 }
 
-bool GatedResidualLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan> inputs,
+bool GatedResidualLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan> inputs,
                                               size_t rows,
                                               uint32_t columns,
                                               std::shared_ptr<const DeviceTensor_vulkan> shared,
@@ -1225,9 +1401,11 @@ bool GatedResidualLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vu
     if (!pending)
         return false;
 
-    const std::lock_guard<std::mutex> lock(workspace.d->context->command_mutex());
+    Mutex& command_mutex = workspace.d->context->command_mutex();
+    command_mutex.lock();
     workspace.d->pending = std::move(pending);
     workspace.d->pending_dispatches = inputs.size() + (has_shared ? 1 : 0);
+    command_mutex.unlock();
     return true;
 }
 
@@ -1243,98 +1421,114 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel& model,
         head_layer = model.gated_residual_device_head.get();
     if (!workspace.active())
         return false;
+    const auto& context = workspace.d->context;
+    context->command_mutex().lock();
+    bool valid = workspace.d->wait_inflight();
+    ncnn::VkMat& validation = workspace.d->validation;
+    if (valid && !validation.empty())
+    {
+        validation.allocator->invalidate(validation.data);
+        valid = *static_cast<const uint32_t*>(validation.mapped_ptr()) == 0;
+    }
+    context->command_mutex().unlock();
+    if (!valid)
+        return false;
     if (!produce_logits && !pre_head_hidden)
         return true;
 
-    auto& head = *head_layer->d;
-    if (head.context != workspace.d->context)
+    if (!head_layer || head_layer->d->context != context)
         return false;
+    auto& head = *head_layer->d;
 
     auto transfer = head.context->acquire_transfer_slot();
     auto& slot = transfer.slot();
-    const std::lock_guard<std::mutex> lock(head.context->command_mutex());
-
-    if (slot.command_used && slot.command->reset() != 0)
-        return false;
-    slot.command_used = true;
-    auto& cmd = *slot.command;
-
-    auto& buffers = workspace.d->buffers;
-    // Any previous recording on this slot has been reset above.
-    buffers.clear();
-    ncnn::VkMat hidden;
-    ncnn::VkMat reduced;
-    ncnn::VkMat unused_injection;
-    ncnn::VkMat normalized;
-    ncnn::VkMat output;
-    ncnn::VkMat pre_head_staging;
-    uint64_t uploads = 0;
-    if (!workspace.d->record_hidden(hidden, cmd, buffers, uploads))
-        return false;
-    buffers.push_back(hidden);
-    const size_t pre_head_rows = static_cast<size_t>(hidden.h);
-    const size_t pre_head_columns = static_cast<size_t>(hidden.w);
-    if (pre_head_hidden)
-    {
-        if (!prepare_staging_batch(pre_head_staging, pre_head_rows, pre_head_columns, slot.staging_allocator)
-            || !record_staging_download(hidden, pre_head_rows, pre_head_columns, pre_head_staging,
-                                        cmd, head.context->device(), head.opt))
-        {
+    Mutex& command_mutex = head.context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        if (slot.command_used && slot.command->reset() != 0)
             return false;
+        slot.command_used = true;
+        auto& cmd = *slot.command;
+
+        auto& buffers = workspace.d->slots[workspace.d->active_slot].buffers;
+        // Any previous recording on this slot has been reset above.
+        buffers.clear();
+        ncnn::VkMat hidden;
+        ncnn::VkMat reduced;
+        ncnn::VkMat unused_injection;
+        ncnn::VkMat normalized;
+        ncnn::VkMat output;
+        ncnn::VkMat pre_head_staging;
+        uint64_t uploads = 0;
+        if (!workspace.d->record_hidden(hidden, cmd, buffers, uploads, normalized))
+            return false;
+        buffers.push_back(hidden);
+        const size_t pre_head_rows = static_cast<size_t>(hidden.h);
+        const size_t pre_head_columns = static_cast<size_t>(hidden.w);
+        if (pre_head_hidden)
+        {
+            if (!prepare_staging_batch(pre_head_staging, pre_head_rows, pre_head_columns, slot.staging_allocator)
+                || !record_staging_download(hidden, pre_head_rows, pre_head_columns, pre_head_staging,
+                                            cmd, head.context->device(), head.opt))
+            {
+                return false;
+            }
         }
-    }
-    if (produce_logits)
-    {
-        if (last_only)
-            hidden = row_view(hidden, static_cast<size_t>(hidden.h - 1), 1);
-        if (!head.attention_hyper->record_pre(hidden, reduced, unused_injection, cmd, buffers))
+        if (produce_logits)
+        {
+            if (last_only)
+                hidden = row_view(hidden, static_cast<size_t>(hidden.h - 1), 1);
+            if (!head.attention_hyper->record_pre(hidden, reduced, unused_injection, cmd, buffers))
+                return false;
+
+            if (head.final_norm)
+            {
+                if (!head.final_norm->record(reduced, normalized, cmd))
+                    return false;
+            }
+            else
+            {
+                normalized = reduced;
+            }
+
+            if (!head.lm_head.record(normalized, output, cmd, buffers))
+                return false;
+
+            if (!prepare_staging_batch(slot.download, output.h, output.w, slot.staging_allocator)
+                || !record_staging_download(output, output.h, output.w, slot.download, cmd, head.context->device(), head.opt))
+            {
+                return false;
+            }
+        }
+
+        if (submit_wait(cmd, head.context->device()) != 0)
             return false;
 
-        if (head.final_norm)
+        if (pre_head_hidden)
         {
-            if (!head.final_norm->record(reduced, normalized, cmd))
+            pre_head_hidden->reset(pre_head_rows, pre_head_columns, false);
+            if (!copy_staging_to_cpu_batch(pre_head_staging, *pre_head_hidden))
                 return false;
         }
-        else
+        if (produce_logits)
         {
-            normalized = reduced;
+            logits.reset(output.h, output.w, false);
+            if (!copy_staging_to_cpu_batch(slot.download, logits))
+                return false;
         }
 
-        if (!head.lm_head.record(normalized, output, cmd, buffers))
-            return false;
+        auto& counters = head.context->runtime_state();
+        ++counters.compute_submissions;
+        counters.batch_uploads += uploads;
+        counters.batch_downloads += (pre_head_hidden ? 1 : 0) + (produce_logits ? 1 : 0);
+        counters.dispatches += workspace.d->pending_dispatches + (produce_logits ? (1 + 6 + (head.final_norm ? 1 : 0)) : 0);
 
-        if (!prepare_staging_batch(slot.download, output.h, output.w, slot.staging_allocator)
-            || !record_staging_download(output, output.h, output.w, slot.download, cmd, head.context->device(), head.opt))
-        {
-            return false;
-        }
-    }
-
-    if (submit_wait(cmd, head.context->device()) != 0)
-        return false;
-
-    if (pre_head_hidden)
-    {
-        pre_head_hidden->reset(pre_head_rows, pre_head_columns, false);
-        if (!copy_staging_to_cpu_batch(pre_head_staging, *pre_head_hidden))
-            return false;
-    }
-    if (produce_logits)
-    {
-        logits.reset(output.h, output.w, false);
-        if (!copy_staging_to_cpu_batch(slot.download, logits))
-            return false;
-    }
-
-    auto& counters = head.context->runtime_state();
-    ++counters.compute_submissions;
-    counters.batch_uploads += uploads;
-    counters.batch_downloads += (pre_head_hidden ? 1 : 0) + (produce_logits ? 1 : 0);
-    counters.dispatches += workspace.d->pending_dispatches + (produce_logits ? (1 + 6 + (head.final_norm ? 1 : 0)) : 0);
-
-    // Logits and pre-head hidden states have been copied out after the command fence.
-    buffers.clear();
-    return true;
+        // Logits and pre-head hidden states have been copied out after the command fence.
+        buffers.clear();
+        return true;
+    }();
+    command_mutex.unlock();
+    return ok;
 }
 
 } // namespace moe

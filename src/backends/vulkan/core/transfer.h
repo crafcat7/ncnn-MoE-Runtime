@@ -6,14 +6,13 @@
 #if NCNN_MOE_WITH_VULKAN
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/memory.h"
+#include "ncnn/moe/compat.h"
 
 #include <mat.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -29,13 +28,13 @@ public:
     explicit VkTransferPool(const ncnn::VulkanDevice* device);
     ~VkTransferPool();
 
-    VkTransferPool(const VkTransferPool&) = delete;
-    VkTransferPool& operator=(const VkTransferPool&) = delete;
-
-    [[nodiscard]] Lane* acquire();
+    NCNN_MOE_NODISCARD Lane* acquire();
     void release(Lane* lane, bool reusable) noexcept;
 
 private:
+    VkTransferPool(const VkTransferPool&);
+    VkTransferPool& operator=(const VkTransferPool&);
+
     struct Impl;
     std::unique_ptr<Impl> d;
 };
@@ -51,7 +50,7 @@ public:
     bool record(const ncnn::Mat& src, ncnn::VkMat& dst, VkWeightAllocator* weight_alloc);
 
     // One mapped reservation at a time; valid until record_prepared_storage() or destruction.
-    [[nodiscard]] std::span<uint8_t> prepare_storage(size_t bytes, VkWeightAllocator* weight_alloc);
+    NCNN_MOE_NODISCARD Span<uint8_t> prepare_storage(size_t bytes, VkWeightAllocator* weight_alloc);
     bool record_prepared_storage(ncnn::VkMat& dst, VkWeightAllocator* weight_alloc);
     bool submit_and_wait();
 
@@ -70,22 +69,22 @@ public:
                            ncnn::Mat* borrowed_scratch = nullptr);
     ~VkWeightBatch();
 
-    VkWeightBatch(const VkWeightBatch&) = delete;
-    VkWeightBatch& operator=(const VkWeightBatch&) = delete;
-
-    [[nodiscard]] bool record(const ncnn::Mat& src, ncnn::VkMat& dst,
-                              const ncnn::Option& opt, ncnn::VkAllocator* weight_alloc);
-    [[nodiscard]] std::span<uint8_t> prepare_storage(size_t bytes, ncnn::VkAllocator* weight_alloc);
-    [[nodiscard]] bool record_prepared_storage(ncnn::VkMat& dst, ncnn::VkAllocator* weight_alloc);
-    [[nodiscard]] bool submit();
+    NCNN_MOE_NODISCARD bool record(const ncnn::Mat& src, ncnn::VkMat& dst,
+                                   const ncnn::Option& opt, ncnn::VkAllocator* weight_alloc);
+    NCNN_MOE_NODISCARD Span<uint8_t> prepare_storage(size_t bytes, ncnn::VkAllocator* weight_alloc);
+    NCNN_MOE_NODISCARD bool record_prepared_storage(ncnn::VkMat& dst, ncnn::VkAllocator* weight_alloc);
+    NCNN_MOE_NODISCARD bool submit();
 
     // Reuses up to 16 MiB of host scratch across uploads; larger requests are transient.
-    [[nodiscard]] ncnn::Mat host_storage(size_t bytes);
+    NCNN_MOE_NODISCARD ncnn::Mat host_storage(size_t bytes);
 
     // Keeps failed-factory pipeline owners alive until commands settle and locks release.
     void retain_owner(std::shared_ptr<const void> owner);
 
 private:
+    VkWeightBatch(const VkWeightBatch&);
+    VkWeightBatch& operator=(const VkWeightBatch&);
+
     void settle_legacy_upload() noexcept;
 
     std::shared_ptr<VulkanContext> context;
@@ -96,8 +95,7 @@ private:
     ncnn::Mat* borrowed_upload_scratch = nullptr;
     ncnn::Mat upload_scratch;
     std::vector<std::shared_ptr<const void>> retained_owners;
-    // Destroy cmd before unlocking command_lock.
-    std::unique_lock<std::mutex> command_lock;
+    Mutex* command_lock_ptr = 0;
     std::unique_ptr<ncnn::VkTransfer> cmd;
     std::unique_ptr<VkWeightTransfer> independent_cmd;
     bool failed = false;

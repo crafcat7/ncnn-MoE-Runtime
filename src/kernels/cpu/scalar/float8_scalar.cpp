@@ -1,6 +1,7 @@
 #include "kernels/cpu/scalar/scalar_internal.h"
 
 #include "kernels/float8.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -48,7 +49,7 @@ static void scalar_quantize_float8_e4m3(const float* source,
             scale = std::exp2(std::ceil(std::log2(scale)));
         for (uint32_t index = block_begin; index < block_end; ++index)
         {
-            const float normalized = std::clamp(source[index] / scale, -448.0f, 448.0f);
+            const float normalized = clamp_f32(source[index] / scale, -448.0f, 448.0f);
             values[index] = float8_e4m3_to_float(float_to_float8_e4m3(normalized)) * scale;
         }
     }

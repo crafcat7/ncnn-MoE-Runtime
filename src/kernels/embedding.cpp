@@ -4,12 +4,12 @@
 #include "mxfp4.h"
 #include "ops_internal.h"
 #include "qnk.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
-#include <span>
 #include <stdexcept>
 
 namespace ncnn {
@@ -99,7 +99,7 @@ void forward_embedding_row(const TensorData& embedding, uint32_t row_index, floa
     }
 }
 
-void forward_embedding(const TensorData& embedding, std::span<const int32_t> input_ids, ActivationBuffer& output, float scale)
+void forward_embedding(const TensorData& embedding, Span<const int32_t> input_ids, ActivationBuffer& output, float scale)
 {
     assert(embedding.shape.size() == 2);
     output.reset(input_ids.size(), embedding.shape[1], false);
@@ -143,7 +143,7 @@ void forward_embedding(const TensorData& embedding, std::span<const int32_t> inp
     }
 }
 
-void overwrite_embedding_rows(ActivationBuffer& output, size_t row_begin, std::span<const float> values)
+void overwrite_embedding_rows(ActivationBuffer& output, size_t row_begin, Span<const float> values)
 {
     if (output.dtype() != DType::Float32)
         throw std::runtime_error("embedding overrides require float32 activation storage");

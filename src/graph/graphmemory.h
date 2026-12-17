@@ -2,9 +2,9 @@
 #define NCNN_MOE_GRAPHMEMORY_H
 
 #include "ncnn/moe/result.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstdint>
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -12,28 +12,28 @@ namespace moe {
 
 struct GraphMemoryBuffer
 {
-    uint32_t id = 0;
-    uint32_t device_index = 0;
-    uint64_t size = 0;
-    uint64_t alignment = 1;
-    uint32_t first_node = 0;
-    uint32_t last_node = 0;
+    uint32_t id;
+    uint32_t device_index;
+    uint64_t size;
+    uint64_t alignment;
+    uint32_t first_node;
+    uint32_t last_node;
 };
 
 struct GraphMemoryAllocation
 {
-    uint32_t id = 0;
-    uint32_t device_index = 0;
-    uint64_t offset = 0;
-    uint64_t size = 0;
-    uint32_t first_node = 0;
-    uint32_t last_node = 0;
+    uint32_t id;
+    uint32_t device_index;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t first_node;
+    uint32_t last_node;
 };
 
 struct GraphMemoryDevice
 {
-    uint32_t device_index = 0;
-    uint64_t peak_size = 0;
+    uint32_t device_index;
+    uint64_t peak_size;
 };
 
 struct GraphMemoryPlan
@@ -48,9 +48,9 @@ struct GraphMemoryPlan
 // the common completion fence. Ranges on one device must be disjoint.
 struct GraphMemorySubmission
 {
-    uint32_t device_index = 0;
-    uint32_t first_node = 0;
-    uint32_t last_node = 0;
+    uint32_t device_index;
+    uint32_t first_node;
+    uint32_t last_node;
 };
 
 // Lifetimes are closed intervals: inputs and outputs used at the same node
@@ -58,8 +58,8 @@ struct GraphMemorySubmission
 // buffers have offset zero and consume no arena capacity.
 // Optional submission ranges extend every intersecting buffer's last use to
 // that submission's fence; callers supply the selected execution boundaries.
-[[nodiscard]] Result<GraphMemoryPlan> plan_graph_memory(std::span<const GraphMemoryBuffer> buffers,
-                                                        std::span<const GraphMemorySubmission> submissions = {});
+NCNN_MOE_NODISCARD Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
+                                                             Span<const GraphMemorySubmission> submissions = {});
 
 } // namespace moe
 } // namespace ncnn

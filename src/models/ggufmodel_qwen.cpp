@@ -1,14 +1,14 @@
 #include "ggufmodel_qwen.h"
 #include "ggufmodel.h"
 #include "json.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <limits>
 #include <memory>
 #include <numeric>
-#include <string_view>
 #include <unordered_set>
 
 namespace ncnn {
@@ -17,7 +17,7 @@ namespace moe {
 static Result<uint32_t> qwen_gguf_integer(const GgufArchive& archive, const std::string& key, bool allow_zero = false)
 {
     const auto* field = archive.find_metadata(key);
-    const auto value = field ? field->unsigned_integer() : std::nullopt;
+    const auto value = field ? field->unsigned_integer() : nullopt;
     if (!value || *value > UINT32_MAX || (!allow_zero && *value == 0))
         return Error{ErrorCode::InvalidModel, "missing or invalid Qwen GGUF integer: " + key};
     return static_cast<uint32_t>(*value);
@@ -91,7 +91,8 @@ static Result<QwenGgufConfig> qwen_gguf_config(const GgufArchive& archive)
     }
     for (const char* key : {"rope.scaling.factor", "rope.scaling.attn_factor", "rope.scaling.attention_factor"})
     {
-        if (const auto* value = archive.find_metadata(prefix + key); value && value->number() != 1.0)
+        const auto* value = archive.find_metadata(prefix + key);
+        if (value && value->number() != 1.0)
             return Error{ErrorCode::UnsupportedModel, "Qwen GGUF RoPE scaling factors must equal one"};
     }
     const std::pair<const char*, uint32_t*> fields[] = {
@@ -106,8 +107,10 @@ static Result<QwenGgufConfig> qwen_gguf_config(const GgufArchive& archive)
         {"ssm.time_step_rank", &config.linear_values},
         {"ssm.inner_size", &config.linear_inner},
         {"ssm.conv_kernel", &config.convolution}};
-    for (const auto& [name, destination] : fields)
+    for (const auto& field : fields)
     {
+        const char* name = field.first;
+        uint32_t* destination = field.second;
         auto value = qwen_gguf_integer(archive, prefix + name);
         if (!value)
             return value.error();
@@ -200,8 +203,10 @@ static Result<QwenGgufConfig> qwen_gguf_config(const GgufArchive& archive)
             const std::pair<const char*, std::vector<uint32_t>> shapes[] = {
                 {"ssm_out.weight", {config.hidden, config.linear_inner}},
                 {"ssm_conv1d.weight", {static_cast<uint32_t>(qkv_rows), config.convolution}}};
-            for (const auto& [name, shape] : shapes)
+            for (const auto& entry : shapes)
             {
+                const char* name = entry.first;
+                const std::vector<uint32_t>& shape = entry.second;
                 const auto* tensor = archive.find(block + name);
                 if (!tensor || tensor->shape != shape)
                     return Error{ErrorCode::InvalidModel, "Qwen GGUF GDN metadata disagree with tensor shape: " + block + name};
@@ -227,8 +232,8 @@ static Result<QwenGgufConfig> qwen_gguf_config(const GgufArchive& archive)
     if (config.head_dimension == 0 || config.rope_dimension > config.head_dimension
         || config.heads % config.kv_heads != 0)
         return Error{ErrorCode::InvalidModel, "invalid Qwen GGUF full attention dimensions"};
-    if (const auto* value = archive.find_metadata(prefix + "attention.value_length");
-        value && value->unsigned_integer() != config.head_dimension)
+    const auto* value_len = archive.find_metadata(prefix + "attention.value_length");
+    if (value_len && value_len->unsigned_integer() != config.head_dimension)
         return Error{ErrorCode::UnsupportedModel, "Qwen GGUF key/value head dimensions must match"};
     const std::pair<const char*, uint32_t*> ffn_fields[] = {
         {config.experts == 0 && config.architecture == "qwen35" ? "feed_forward_length" : "expert_feed_forward_length", &config.intermediate},
@@ -249,7 +254,7 @@ static Result<void> qwen_add_metadata_number(JsonObject& object, const GgufArchi
                                              const std::string& source, const char* destination)
 {
     const auto* field = archive.find_metadata(source);
-    const auto number = field ? field->number() : std::nullopt;
+    const auto number = field ? field->number() : nullopt;
     if (!number || !std::isfinite(*number) || *number <= 0)
         return Error{ErrorCode::InvalidModel, "missing or invalid Qwen GGUF number: " + source};
     object.add_double(destination, *number);
@@ -278,8 +283,8 @@ Result<std::string> gguf_qwen_manifest(const GgufArchive& archive)
         {"linear_value_head_dim", config.linear_value_dimension},
         {"linear_conv_kernel_dim", config.convolution},
         {"max_position_embeddings", config.context}};
-    for (const auto& [name, value] : fields)
-        text.add_uint(name, value);
+    for (const auto& entry : fields)
+        text.add_uint(entry.first, entry.second);
     text.add_uint(config.experts == 0 ? "intermediate_size" : "moe_intermediate_size", config.intermediate);
     if (config.experts != 0)
     {
@@ -326,8 +331,10 @@ Result<std::string> gguf_qwen_manifest(const GgufArchive& archive)
             {"ple.ngram_size", "ngram_size"},
             {"ple.heads_per_ngram", "heads_per_ngram"},
             {"ple.conv_kernel", "ple_conv_kernel_size"}};
-        for (const auto& [source, destination] : extra_fields)
+        for (const auto& extra : extra_fields)
         {
+            const char* source = extra.first;
+            const char* destination = extra.second;
             auto value = qwen_gguf_integer(archive, prefix + source);
             if (!value)
                 return value.error();
@@ -396,7 +403,7 @@ static std::vector<uint32_t> qwen_grouped_rows(uint32_t keys, uint32_t heads, ui
 }
 
 static Result<std::string> qwen_tensor_name(const std::string& name, bool extended,
-                                            std::string_view number, std::string_view suffix)
+                                            StringView number, StringView suffix)
 {
     const std::string prefix = "model.language_model.";
     static const std::unordered_map<std::string, std::string> roots = {
@@ -407,8 +414,9 @@ static Result<std::string> qwen_tensor_name(const std::string& name, bool extend
         {"output_hc_up.weight", "hyper_connection_mixer.input_mix_weight_up.weight"}};
     if (name == "output.weight")
         return std::string("lm_head.weight");
-    if (const auto found = roots.find(name); found != roots.end())
-        return prefix + found->second;
+    const auto found_root = roots.find(name);
+    if (found_root != roots.end())
+        return prefix + found_root->second;
     if (number.empty() || suffix.empty())
         return Error{ErrorCode::UnsupportedModel, "unsupported Qwen GGUF tensor: " + name};
     static const std::unordered_map<std::string, std::string> fields = {
@@ -451,11 +459,22 @@ static Result<std::string> qwen_tensor_name(const std::string& name, bool extend
         return prefix + "layers." + std::string(number) + "." + found->second;
     if (extended)
     {
-        for (const auto& [gguf_role, hf_role] : {std::pair{"attn", "attn"}, std::pair{"ffn", "mlp"}})
+        static const std::pair<const char*, const char*> hc_roles[] = {
+            {"attn", "attn"},
+            {"ffn", "mlp"}};
+        static const std::pair<const char*, const char*> hc_parts[] = {
+            {"norm", "hc_norm"},
+            {"down", "input_mix_weight_down"},
+            {"up", "input_mix_weight_up"},
+            {"inject", "block_inject_weight"}};
+        for (const auto& role : hc_roles)
         {
-            for (const auto& [gguf_part, hf_part] : {std::pair{"norm", "hc_norm"}, std::pair{"down", "input_mix_weight_down"},
-                                                     std::pair{"up", "input_mix_weight_up"}, std::pair{"inject", "block_inject_weight"}})
+            const char* gguf_role = role.first;
+            const char* hf_role = role.second;
+            for (const auto& part : hc_parts)
             {
+                const char* gguf_part = part.first;
+                const char* hf_part = part.second;
                 if (suffix == std::string("hc_") + gguf_role + "_" + gguf_part + ".weight")
                     return prefix + "layers." + std::string(number) + "." + hf_role + "_hyper_connection." + hf_part + ".weight";
             }
@@ -467,7 +486,7 @@ static Result<std::string> qwen_tensor_name(const std::string& name, bool extend
 // The MTP draft block is a full-attention Qwen4 layer plus four NextN
 // projections. Map its GGUF suffixes into the canonical `mtp.*` names the
 // Qwen adapter expects.
-static Result<std::string> qwen_mtp_tensor_name(const std::string& name, std::string_view suffix)
+static Result<std::string> qwen_mtp_tensor_name(const std::string& name, StringView suffix)
 {
     static const std::unordered_map<std::string, std::string> fields = {
         {"attn_q.weight", "mtp.layers.0.self_attn.q_proj.weight"},
@@ -544,27 +563,28 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
         }
         return add(target, std::move(info));
     };
-    for (const auto& [name, tensor] : archive.tensor_infos())
+    for (const auto& entry : archive.tensor_infos())
     {
-        if (consumed.contains(name) || name == "per_layer_token_embd.weight")
+        const std::string& name = entry.first;
+        const GgufTensorInfo& tensor = entry.second;
+        if (consumed.find(name) != consumed.end() || name == "per_layer_token_embd.weight")
             continue;
-        std::string_view number;
-        std::string_view suffix;
+        StringView number;
+        StringView suffix;
         const bool block_tensor = gguf_layer_name(name, number, suffix);
         bool mtp_layer = false;
         std::string layer_target;
         if (block_tensor)
         {
             uint32_t layer = 0;
-            const auto conversion = std::from_chars(number.data(), number.data() + number.size(), layer);
-            if (conversion.ec != std::errc() || conversion.ptr != number.data() + number.size() || layer >= config.source_layers)
+            if (!parse_u32(number.data(), number.data() + number.size(), &layer) || layer >= config.source_layers)
                 return Error{ErrorCode::InvalidModel, "Qwen GGUF tensor exceeds source layer count: " + name};
             mtp_layer = layer == config.layers && config.mtp_layers != 0;
             if (layer >= config.layers && !mtp_layer)
                 continue;
             layer_target = mtp_layer ? "mtp.layers.0."
                                      : "model.language_model.layers." + std::string(number) + ".";
-            std::string_view role;
+            StringView role;
             if (suffix == "ffn_gate_exps.weight")
                 role = "gate";
             else if (suffix == "ffn_up_exps.weight")
@@ -670,7 +690,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
             }
             if ((extended || mtp_layer) && (suffix == "hc_attn_down_inject.weight" || suffix == "hc_ffn_down_inject.weight"))
             {
-                const bool attention = suffix.starts_with("hc_attn_");
+                const bool attention = str_starts_with(suffix.data(), suffix.size(), "hc_attn_");
                 const std::string target = layer_target + (attention ? "attn" : "mlp") + "_hyper_connection.";
                 auto status = add_row_slice(target + "input_mix_weight_down.weight", tensor, 0,
                                             config.hyper_low_rank, {});
@@ -690,7 +710,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
         SafetensorInfo info = qwen_gguf_info(tensor);
         GgufTensorTransform transform;
         const std::string& canonical = target.value();
-        if (canonical.ends_with(".mlp.shared_expert_gate.weight"))
+        if (str_ends_with(canonical, ".mlp.shared_expert_gate.weight"))
         {
             // GGML writes this one-output Linear as an n_embd vector. Restore
             // its logical row without transforming or copying the file range.
@@ -705,24 +725,24 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
         // here or those two gammas would be applied as (1 + w) + 1.
         const bool mtp_input_norm = canonical == "mtp.pre_fc_norm_embedding.weight"
                                     || canonical == "mtp.pre_fc_norm_hidden.weight";
-        if ((canonical.ends_with("norm.weight") || mtp_input_norm
-             || canonical.ends_with(".ple.norm_key.weight")
-             || canonical.ends_with(".ple.norm_query.weight") || canonical.ends_with(".ple.norm_conv.weight"))
-            && !canonical.ends_with("linear_attn.norm.weight"))
+        if ((str_ends_with(canonical, "norm.weight") || mtp_input_norm
+             || str_ends_with(canonical, ".ple.norm_key.weight")
+             || str_ends_with(canonical, ".ple.norm_query.weight") || str_ends_with(canonical, ".ple.norm_conv.weight"))
+            && !str_ends_with(canonical, "linear_attn.norm.weight"))
             transform.value_transform = GgufValueTransform::SubtractOne;
-        if (canonical.ends_with("linear_attn.A_log"))
+        if (str_ends_with(canonical, "linear_attn.A_log"))
             transform.value_transform = GgufValueTransform::LogNegative;
         if (canonical.find(".linear_attn.") != std::string::npos && config.linear_keys != config.linear_values)
         {
-            if (canonical.ends_with("in_proj_qkv.weight") || canonical.ends_with("conv1d.weight"))
+            if (str_ends_with(canonical, "in_proj_qkv.weight") || str_ends_with(canonical, "conv1d.weight"))
                 transform.row_indices = qwen_grouped_rows(config.linear_keys, config.linear_values, config.linear_value_dimension,
                                                           config.linear_keys * config.linear_key_dimension * 2);
-            else if (canonical.ends_with("in_proj_z.weight"))
+            else if (str_ends_with(canonical, "in_proj_z.weight"))
                 transform.row_indices = qwen_grouped_rows(config.linear_keys, config.linear_values, config.linear_value_dimension);
-            else if (canonical.ends_with("in_proj_a.weight") || canonical.ends_with("in_proj_b.weight")
-                     || canonical.ends_with(".A_log") || canonical.ends_with(".dt_bias"))
+            else if (str_ends_with(canonical, "in_proj_a.weight") || str_ends_with(canonical, "in_proj_b.weight")
+                     || str_ends_with(canonical, ".A_log") || str_ends_with(canonical, ".dt_bias"))
                 transform.row_indices = qwen_grouped_rows(config.linear_keys, config.linear_values, 1);
-            else if (canonical.ends_with("out_proj.weight"))
+            else if (str_ends_with(canonical, "out_proj.weight"))
             {
                 auto columns = qwen_grouped_rows(config.linear_keys, config.linear_values, config.linear_value_dimension);
                 if (is_qnk_dtype(tensor.dtype) || tensor.dtype == DType::MxFp4)
@@ -735,7 +755,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
                     transform.column_indices = std::move(columns);
             }
         }
-        if (canonical.ends_with("conv1d.weight"))
+        if (str_ends_with(canonical, "conv1d.weight"))
         {
             if (info.shape.size() != 2)
                 return Error{ErrorCode::InvalidModel, "Qwen GGUF convolution must be a matrix"};
@@ -768,10 +788,14 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
             || ple_layers.value()[0] >= config.layers || !table || table->shape.size() != 2)
             return Error{ErrorCode::InvalidModel, "invalid Qwen4 GGUF PLE embedding metadata"};
         const std::string prefix = "model.language_model.layers." + std::to_string(ple_layers.value()[0]) + ".ple.ple_embedding.";
-        for (const auto& [source, target] : {std::pair{"layer_multipliers", "layer_multipliers"},
-                                             std::pair{"head_offsets", "ngram_heads_offsets"},
-                                             std::pair{"head_vocab_sizes", "ngram_heads_vocab_sizes"}})
+        static const std::pair<const char*, const char*> ple_fields[] = {
+            {"layer_multipliers", "layer_multipliers"},
+            {"head_offsets", "ngram_heads_offsets"},
+            {"head_vocab_sizes", "ngram_heads_vocab_sizes"}};
+        for (const auto& field : ple_fields)
         {
+            const char* source = field.first;
+            const char* target = field.second;
             auto values = qwen_gguf_integers(archive, ple_prefix + source);
             if (!values)
                 return values.error();

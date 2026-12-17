@@ -2,6 +2,7 @@
 #define NCNN_MOE_LAYERNORM_VULKAN_H
 
 #include "backends/vulkan/vulkan.h"
+#include "ncnn/moe/platform.h"
 
 #include <memory>
 
@@ -22,15 +23,15 @@ public:
     ~LayerNorm_vulkan();
 
     // weight_allocator, when set, must outlive the operator.
-    [[nodiscard]] static std::shared_ptr<LayerNorm_vulkan> create(const TensorData& weight,
-                                                                  const TensorData& bias,
-                                                                  float epsilon,
-                                                                  std::shared_ptr<VulkanContext> context,
-                                                                  const ncnn::Option& opt,
-                                                                  ncnn::VkAllocator* weight_allocator = nullptr);
+    NCNN_MOE_NODISCARD static std::shared_ptr<LayerNorm_vulkan> create(const TensorData& weight,
+                                                                       const TensorData& bias,
+                                                                       float epsilon,
+                                                                       std::shared_ptr<VulkanContext> context,
+                                                                       const ncnn::Option& opt,
+                                                                       ncnn::VkAllocator* weight_allocator = nullptr);
     // Input and output must be distinct mats.
-    [[nodiscard]] bool record(const ncnn::VkMat& input, ncnn::VkMat& output,
-                              ncnn::VkCompute& cmd) const;
+    NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input, ncnn::VkMat& output,
+                                   ncnn::VkCompute& cmd) const;
 
 private:
     class Implementation;

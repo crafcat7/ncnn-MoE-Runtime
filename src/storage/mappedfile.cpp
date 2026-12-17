@@ -20,6 +20,25 @@
 namespace ncnn {
 namespace moe {
 
+#if defined(_WIN32)
+// Specifies a virtual memory address range for PrefetchVirtualMemory.
+struct Win32MemoryRange
+{
+    void* virtual_address;
+    SIZE_T number_of_bytes;
+};
+
+typedef BOOL(WINAPI* PrefetchVirtualMemoryFunction)(HANDLE, ULONG_PTR, Win32MemoryRange*, ULONG);
+
+static PrefetchVirtualMemoryFunction resolve_prefetch_virtual_memory() noexcept
+{
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (!kernel32)
+        return 0;
+    return reinterpret_cast<PrefetchVirtualMemoryFunction>(GetProcAddress(kernel32, "PrefetchVirtualMemory"));
+}
+#endif
+
 void prefetch_mapped_memory(const void* data, size_t byte_count) noexcept
 {
     if (!data || byte_count == 0)
@@ -27,21 +46,12 @@ void prefetch_mapped_memory(const void* data, size_t byte_count) noexcept
 #if defined(_WIN32)
     // Resolve the API dynamically so the runtime still works on Windows
     // versions whose SDK does not expose PrefetchVirtualMemory.
-    struct MemoryRange
-    {
-        void* virtual_address;
-        SIZE_T number_of_bytes;
-    };
-    using PrefetchVirtualMemoryFunction = BOOL(WINAPI*)(HANDLE, ULONG_PTR, MemoryRange*, ULONG);
-    static const PrefetchVirtualMemoryFunction prefetch = [] {
-        HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-        if (!kernel32)
-            return static_cast<PrefetchVirtualMemoryFunction>(nullptr);
-        return reinterpret_cast<PrefetchVirtualMemoryFunction>(GetProcAddress(kernel32, "PrefetchVirtualMemory"));
-    }();
+    static const PrefetchVirtualMemoryFunction prefetch = resolve_prefetch_virtual_memory();
     if (!prefetch)
         return;
-    MemoryRange range{const_cast<void*>(data), byte_count};
+    Win32MemoryRange range;
+    range.virtual_address = const_cast<void*>(data);
+    range.number_of_bytes = byte_count;
     (void)prefetch(GetCurrentProcess(), 1, &range, 0);
 #elif defined(MADV_WILLNEED)
     const long page_size = sysconf(_SC_PAGESIZE);
@@ -66,7 +76,7 @@ MappedFileRange::MappedFileRange()
 {
 }
 
-Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const std::filesystem::path& path, uint64_t offset, uint64_t byte_count)
+Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& path, uint64_t offset, uint64_t byte_count)
 {
     if (byte_count == 0)
         return Error{ErrorCode::InvalidArgument, "cannot map an empty model shard range"};
@@ -228,7 +238,7 @@ void MappedFileRange::prefault() const noexcept
     (void)madvise(view, view_size, MADV_WILLNEED);
 #endif
     uint8_t checksum = 0;
-    constexpr size_t page_size = 4096;
+    const size_t page_size = 4096;
     for (size_t offset = 0; offset < data_size; offset += page_size)
         checksum ^= data_ptr[offset];
     checksum ^= data_ptr[data_size - 1];

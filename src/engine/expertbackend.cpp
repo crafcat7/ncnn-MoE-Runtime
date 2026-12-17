@@ -1,29 +1,43 @@
 #include "expertbackend.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <functional>
-#include <mutex>
 #include <unordered_map>
 #include <utility>
 
 namespace ncnn {
 namespace moe {
 
-ScopedExpertBackendForeground::ScopedExpertBackendForeground(const std::shared_ptr<ExpertBackend>& _backend) noexcept
-    : backend(_backend)
+// Holds one child device slice inside MultiDeviceExpertDemandSubmission.
+struct MultiDeviceDemandChild
+{
+    size_t count;
+    std::unique_ptr<ExpertDemandSubmission> submission;
+};
+
+// Holds one child device submission inside MultiDeviceExpertBackend::Submission.
+struct MultiDeviceExpertChildSubmission
+{
+    std::vector<size_t> request_indices;
+    std::vector<ExpertRequest> requests;
+    std::unique_ptr<ExpertSubmission> submission;
+    bool reservation_shape_valid = true;
+};
+
+void expert_backend_enter_foreground(const std::shared_ptr<ExpertBackend>& backend) noexcept
 {
     if (backend)
         backend->set_foreground_active(true);
 }
 
-ScopedExpertBackendForeground::~ScopedExpertBackendForeground()
+void expert_backend_leave_foreground(const std::shared_ptr<ExpertBackend>& backend) noexcept
 {
     if (backend)
         backend->set_foreground_active(false);
 }
 
-size_t ExpertBackend::prepare_demand_batch(std::span<const ExpertDemandRequest> requests,
-                                           std::span<std::shared_ptr<const void>> pins)
+size_t ExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest> requests,
+                                           Span<std::shared_ptr<const void>> pins)
 {
     for (auto& pin : pins) pin.reset();
     if (requests.size() != pins.size()) return 0;
@@ -46,7 +60,7 @@ public:
     {
     }
 
-    size_t wait(std::span<std::shared_ptr<const void>> outputs) override
+    size_t wait(Span<std::shared_ptr<const void>> outputs) override
     {
         for (auto& output : outputs) output.reset();
         if (aborted || outputs.size() != pins.size()) return 0;
@@ -69,12 +83,6 @@ private:
 class MultiDeviceExpertDemandSubmission final : public ExpertDemandSubmission
 {
 public:
-    struct Child
-    {
-        size_t count = 0;
-        std::unique_ptr<ExpertDemandSubmission> submission;
-    };
-
     explicit MultiDeviceExpertDemandSubmission(size_t request_count)
         : pins(request_count)
     {
@@ -85,7 +93,7 @@ public:
         if (!waited && !aborted) abort();
     }
 
-    size_t wait(std::span<std::shared_ptr<const void>> outputs) override
+    size_t wait(Span<std::shared_ptr<const void>> outputs) override
     {
         for (auto& output : outputs) output.reset();
         if (aborted || outputs.size() != pins.size()) return 0;
@@ -97,7 +105,7 @@ public:
             {
                 if (prefix_open && child.submission)
                 {
-                    auto child_pins = std::span<std::shared_ptr<const void>>(pins).subspan(offset, child.count);
+                    auto child_pins = Span<std::shared_ptr<const void>>(pins).subspan(offset, child.count);
                     const size_t child_prepared = child.submission->wait(child_pins);
                     bool valid = child_prepared <= child.count;
                     if (valid)
@@ -136,7 +144,7 @@ public:
         pins.clear();
     }
 
-    std::vector<Child> children;
+    std::vector<MultiDeviceDemandChild> children;
 
 private:
     std::vector<std::shared_ptr<const void>> pins;
@@ -145,7 +153,7 @@ private:
     bool aborted = false;
 };
 
-std::unique_ptr<ExpertDemandSubmission> ExpertBackend::begin_demand_batch(std::span<const ExpertDemandRequest> requests)
+std::unique_ptr<ExpertDemandSubmission> ExpertBackend::begin_demand_batch(Span<const ExpertDemandRequest> requests)
 {
     std::vector<std::shared_ptr<const void>> pins(requests.size());
     size_t prepared = prepare_demand_batch(requests, pins);
@@ -154,7 +162,7 @@ std::unique_ptr<ExpertDemandSubmission> ExpertBackend::begin_demand_batch(std::s
         for (size_t index = 0; index < prepared; ++index) valid = valid && static_cast<bool>(pins[index]);
     if (!valid) prepared = 0;
     for (size_t index = prepared; index < pins.size(); ++index) pins[index].reset();
-    return std::make_unique<CompletedExpertDemandSubmission>(std::move(pins), prepared);
+    return std::unique_ptr<CompletedExpertDemandSubmission>(new CompletedExpertDemandSubmission(std::move(pins), prepared));
 }
 
 static void add_statistics(ExpertBackendStatistics& destination, const ExpertBackendStatistics& source)
@@ -197,14 +205,14 @@ public:
     bool prepare_demand(const ExpertDemandRequest& request,
                         std::shared_ptr<const void>& pin) override;
 
-    size_t prepare_demand_batch(std::span<const ExpertDemandRequest> requests,
-                                std::span<std::shared_ptr<const void>> pins) override;
+    size_t prepare_demand_batch(Span<const ExpertDemandRequest> requests,
+                                Span<std::shared_ptr<const void>> pins) override;
 
-    std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(std::span<const ExpertDemandRequest> requests) override;
+    std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(Span<const ExpertDemandRequest> requests) override;
 
     void set_residency_coordinator(std::shared_ptr<ExpertResidencyCoordinator> coordinator) override;
 
-    std::unique_ptr<ExpertSubmission> submit_batch(std::span<const ExpertRequest> requests) override;
+    std::unique_ptr<ExpertSubmission> submit_batch(Span<const ExpertRequest> requests) override;
 
     void set_foreground_active(bool active) noexcept override;
 
@@ -213,24 +221,16 @@ public:
     ExpertBackendStatistics statistics() const override;
 
 private:
-    struct ChildSubmission
-    {
-        std::vector<size_t> request_indices;
-        std::vector<ExpertRequest> requests;
-        std::unique_ptr<ExpertSubmission> submission;
-        bool reservation_shape_valid = true;
-    };
-
     class Submission final : public ExpertSubmission
     {
     public:
         Submission(MultiDeviceExpertBackend* owner,
-                   std::span<const ExpertRequest> requests,
+                   Span<const ExpertRequest> requests,
                    std::vector<std::vector<size_t>> request_indices);
 
         ~Submission() override;
 
-        std::span<const ExpertStatus> reservations() const noexcept override;
+        Span<const ExpertStatus> reservations() const noexcept override;
 
         std::vector<ExpertStatus> wait() override;
 
@@ -243,7 +243,7 @@ private:
     private:
         std::vector<ExpertRequest> client_requests;
         std::vector<ActivationBuffer> private_outputs;
-        std::vector<ChildSubmission> children;
+        std::vector<MultiDeviceExpertChildSubmission> children;
         std::vector<ExpertStatus> planned;
         std::vector<ExpertStatus> final;
         bool waited = false;
@@ -253,13 +253,13 @@ private:
 
     size_t backend_for_group(uint32_t residency_group) const;
 
-    size_t fallback_backend(std::string_view key) const;
+    size_t fallback_backend(StringView key) const;
 
     std::vector<std::shared_ptr<ExpertBackend>> backends;
     std::vector<uint32_t> residency_group_devices;
     std::unordered_map<uint32_t, size_t> device_to_backend;
-    mutable std::mutex placement_mutex;
-    std::unordered_map<std::string, size_t, ExpertKeyHash, std::equal_to<>> key_placements;
+    mutable Mutex placement_mutex;
+    std::unordered_map<std::string, size_t> key_placements;
     bool key_sharded = false;
 };
 
@@ -281,8 +281,17 @@ void MultiDeviceExpertBackend::admit(const ExpertDemandRequest& request)
     const size_t backend_index = key_sharded ? fallback_backend(request.key) : backend_for_group(request.residency_group);
     if (!key_sharded)
     {
-        const std::lock_guard<std::mutex> lock(placement_mutex);
-        key_placements.insert_or_assign(std::string(request.key), backend_index);
+        placement_mutex.lock();
+        try
+        {
+            key_placements[std::string(request.key)] = backend_index;
+        }
+        catch (...)
+        {
+            placement_mutex.unlock();
+            throw;
+        }
+        placement_mutex.unlock();
     }
     if (backend_index >= backends.size())
         return;
@@ -298,16 +307,25 @@ bool MultiDeviceExpertBackend::prepare_demand(const ExpertDemandRequest& request
     const size_t backend_index = key_sharded ? fallback_backend(request.key) : backend_for_group(request.residency_group);
     if (!key_sharded)
     {
-        const std::lock_guard<std::mutex> lock(placement_mutex);
-        key_placements.insert_or_assign(std::string(request.key), backend_index);
+        placement_mutex.lock();
+        try
+        {
+            key_placements[std::string(request.key)] = backend_index;
+        }
+        catch (...)
+        {
+            placement_mutex.unlock();
+            throw;
+        }
+        placement_mutex.unlock();
     }
     if (backend_index >= backends.size())
         return false;
     return backends[backend_index]->prepare_demand(request, pin);
 }
 
-size_t MultiDeviceExpertBackend::prepare_demand_batch(std::span<const ExpertDemandRequest> requests,
-                                                      std::span<std::shared_ptr<const void>> pins)
+size_t MultiDeviceExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest> requests,
+                                                      Span<std::shared_ptr<const void>> pins)
 {
     for (auto& pin : pins) pin.reset();
     if (requests.size() != pins.size() || backends.empty()) return 0;
@@ -325,9 +343,18 @@ size_t MultiDeviceExpertBackend::prepare_demand_batch(std::span<const ExpertDema
                && select(requests[prepared + count]) == backend_index) ++count;
         if (!key_sharded)
         {
-            const std::lock_guard<std::mutex> lock(placement_mutex);
-            for (size_t index = 0; index < count; ++index)
-                key_placements.insert_or_assign(std::string(requests[prepared + index].key), backend_index);
+            placement_mutex.lock();
+            try
+            {
+                for (size_t index = 0; index < count; ++index)
+                    key_placements[std::string(requests[prepared + index].key)] = backend_index;
+            }
+            catch (...)
+            {
+                placement_mutex.unlock();
+                throw;
+            }
+            placement_mutex.unlock();
         }
         const size_t child_prepared = backends[backend_index]->prepare_demand_batch(requests.subspan(prepared, count), pins.subspan(prepared, count));
         if (child_prepared > count)
@@ -341,9 +368,9 @@ size_t MultiDeviceExpertBackend::prepare_demand_batch(std::span<const ExpertDema
     return prepared;
 }
 
-std::unique_ptr<ExpertDemandSubmission> MultiDeviceExpertBackend::begin_demand_batch(std::span<const ExpertDemandRequest> requests)
+std::unique_ptr<ExpertDemandSubmission> MultiDeviceExpertBackend::begin_demand_batch(Span<const ExpertDemandRequest> requests)
 {
-    auto work = std::make_unique<MultiDeviceExpertDemandSubmission>(requests.size());
+    auto work = std::unique_ptr<MultiDeviceExpertDemandSubmission>(new MultiDeviceExpertDemandSubmission(requests.size()));
     if (backends.empty()) return work;
     size_t cursor = 0;
     while (cursor < requests.size())
@@ -359,9 +386,18 @@ std::unique_ptr<ExpertDemandSubmission> MultiDeviceExpertBackend::begin_demand_b
                && select(requests[cursor + count]) == backend_index) ++count;
         if (!key_sharded)
         {
-            const std::lock_guard<std::mutex> lock(placement_mutex);
-            for (size_t index = 0; index < count; ++index)
-                key_placements.insert_or_assign(std::string(requests[cursor + index].key), backend_index);
+            placement_mutex.lock();
+            try
+            {
+                for (size_t index = 0; index < count; ++index)
+                    key_placements[std::string(requests[cursor + index].key)] = backend_index;
+            }
+            catch (...)
+            {
+                placement_mutex.unlock();
+                throw;
+            }
+            placement_mutex.unlock();
         }
         auto child = backends[backend_index]->begin_demand_batch(requests.subspan(cursor, count));
         work->children.push_back({count, std::move(child)});
@@ -376,7 +412,7 @@ void MultiDeviceExpertBackend::set_residency_coordinator(std::shared_ptr<ExpertR
         backend->set_residency_coordinator(coordinator);
 }
 
-std::unique_ptr<ExpertSubmission> MultiDeviceExpertBackend::submit_batch(std::span<const ExpertRequest> requests)
+std::unique_ptr<ExpertSubmission> MultiDeviceExpertBackend::submit_batch(Span<const ExpertRequest> requests)
 {
     std::vector<std::vector<size_t>> request_indices(backends.size());
     if (key_sharded)
@@ -390,16 +426,17 @@ std::unique_ptr<ExpertSubmission> MultiDeviceExpertBackend::submit_batch(std::sp
     }
     else
     {
-        const std::lock_guard<std::mutex> lock(placement_mutex);
+        placement_mutex.lock();
         for (size_t request_index = 0; request_index < requests.size(); ++request_index)
         {
-            const auto placed = key_placements.find(requests[request_index].key);
+            const auto placed = key_placements.find(std::string(requests[request_index].key));
             const size_t backend_index = placed == key_placements.end() ? fallback_backend(requests[request_index].key) : placed->second;
             if (backend_index < backends.size())
                 request_indices[backend_index].push_back(request_index);
         }
+        placement_mutex.unlock();
     }
-    return std::make_unique<Submission>(this, requests, std::move(request_indices));
+    return std::unique_ptr<Submission>(new Submission(this, requests, std::move(request_indices)));
 }
 
 void MultiDeviceExpertBackend::set_foreground_active(bool active) noexcept
@@ -422,7 +459,7 @@ ExpertBackendStatistics MultiDeviceExpertBackend::statistics() const
     return aggregate;
 }
 
-MultiDeviceExpertBackend::Submission::Submission(MultiDeviceExpertBackend* owner, std::span<const ExpertRequest> requests, std::vector<std::vector<size_t>> request_indices)
+MultiDeviceExpertBackend::Submission::Submission(MultiDeviceExpertBackend* owner, Span<const ExpertRequest> requests, std::vector<std::vector<size_t>> request_indices)
     : client_requests(requests.begin(), requests.end()),
       private_outputs(requests.size()),
       planned(requests.size(), ExpertStatus::NotResident),
@@ -436,7 +473,7 @@ MultiDeviceExpertBackend::Submission::Submission(MultiDeviceExpertBackend* owner
         {
             continue;
         }
-        ChildSubmission child;
+        MultiDeviceExpertChildSubmission child;
         child.request_indices = std::move(request_indices[backend_index]);
         mapped_count += child.request_indices.size();
         child.requests.reserve(child.request_indices.size());
@@ -480,7 +517,7 @@ MultiDeviceExpertBackend::Submission::Submission(MultiDeviceExpertBackend* owner
     {
         for (size_t request_index = 0; request_index < requests.size(); ++request_index)
         {
-            const bool mapped = std::any_of(children.begin(), children.end(), [request_index](const ChildSubmission& child) {
+            const bool mapped = std::any_of(children.begin(), children.end(), [request_index](const MultiDeviceExpertChildSubmission& child) {
                 return std::find(child.request_indices.begin(), child.request_indices.end(), request_index) != child.request_indices.end();
             });
             if (!mapped)
@@ -498,7 +535,7 @@ MultiDeviceExpertBackend::Submission::~Submission()
         abort();
 }
 
-std::span<const ExpertStatus> MultiDeviceExpertBackend::Submission::reservations() const noexcept
+Span<const ExpertStatus> MultiDeviceExpertBackend::Submission::reservations() const noexcept
 {
     return planned;
 }
@@ -517,7 +554,7 @@ void MultiDeviceExpertBackend::Submission::wait(std::vector<ExpertStatus>& resul
         results.assign(final.begin(), final.end());
         return;
     }
-    for (ChildSubmission& child : children)
+    for (MultiDeviceExpertChildSubmission& child : children)
     {
         if (!child.submission)
             continue;
@@ -571,7 +608,7 @@ bool MultiDeviceExpertBackend::Submission::commit()
             return false;
         }
     }
-    for (ChildSubmission& child : children)
+    for (MultiDeviceExpertChildSubmission& child : children)
     {
         if (child.submission)
         {
@@ -605,7 +642,7 @@ void MultiDeviceExpertBackend::Submission::abort() noexcept
     if (committed || aborted)
         return;
     aborted = true;
-    for (ChildSubmission& child : children)
+    for (MultiDeviceExpertChildSubmission& child : children)
     {
         if (child.submission)
             child.submission->abort();
@@ -626,9 +663,9 @@ size_t MultiDeviceExpertBackend::backend_for_group(uint32_t residency_group) con
     return static_cast<size_t>(residency_group) % backends.size();
 }
 
-size_t MultiDeviceExpertBackend::fallback_backend(std::string_view key) const
+size_t MultiDeviceExpertBackend::fallback_backend(StringView key) const
 {
-    return std::hash<std::string_view>{}(key) % backends.size();
+    return hash_string_view(key) % backends.size();
 }
 
 std::shared_ptr<ExpertBackend> create_multi_device(std::vector<std::shared_ptr<ExpertBackend>> backends, std::vector<uint32_t> device_indices, std::vector<uint32_t> residency_group_devices)

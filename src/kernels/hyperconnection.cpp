@@ -3,6 +3,7 @@
 #include "fastmath.h"
 #include "ops.h"
 #include "vector.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -90,8 +91,8 @@ Result<void> hc_pre(const ActivationBuffer& input, const TensorData& function, c
     }
     forward_linear(function, normalized, scratch.projection, optimization_flags,
                    nullptr, ExecutionBackend::Cpu, &scratch.auxiliary);
-    const std::span<const float> scales = scale.float32_values();
-    const std::span<const float> bases = base.float32_values();
+    const Span<const float> scales = scale.float32_values();
+    const Span<const float> bases = base.float32_values();
 
     result.reduced.reset(input.rows(), hidden_size, true);
     result.post.resize(input.rows() * multiplier);
@@ -261,7 +262,7 @@ Result<void> hc_head(const ActivationBuffer& input, const TensorData& function, 
     // Generic multiplier paths accumulate into each destination row.
     output.reset(input.rows(), hidden_size, true);
     const float scale_value = scale.float32_values()[0];
-    const std::span<const float> bases = base.float32_values();
+    const Span<const float> bases = base.float32_values();
     for (size_t row_index = 0; row_index < input.rows(); ++row_index)
     {
         const float* source = input.row(row_index);

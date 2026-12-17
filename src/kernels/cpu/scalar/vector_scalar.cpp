@@ -5,9 +5,9 @@
 #include "kernels/cpu/scalar/scalar_internal.h"
 #include "kernels/fastmath.h"
 #include "kernels/vector.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
-#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -49,7 +49,7 @@ float f16_to_f32(uint16_t value) noexcept
     {
         bits = sign | ((exponent + 127 - 15) << 23) | (mantissa << 13);
     }
-    return std::bit_cast<float>(bits);
+    return bit_cast_u32_to_f32(bits);
 }
 
 uint16_t float_to_f16(float value) noexcept
@@ -59,7 +59,7 @@ uint16_t float_to_f16(float value) noexcept
         value = 65504.0f;
     else if (value < -65504.0f)
         value = -65504.0f;
-    const uint32_t bits = std::bit_cast<uint32_t>(value);
+    const uint32_t bits = bit_cast_f32_to_u32(value);
     const uint32_t sign = (bits >> 16) & 0x8000u;
     const uint32_t raw_exponent = (bits >> 23) & 0xFFu;
     uint32_t mantissa = bits & 0x7FFFFFu;
@@ -213,7 +213,7 @@ static void scalar_bfloat16_gemm_tile_4x8(const uint16_t* weights,
         {
             const uint32_t bits = static_cast<uint32_t>(weights[static_cast<size_t>(output_index) * weight_stride + column])
                                   << 16;
-            const float weight = std::bit_cast<float>(bits);
+            const float weight = bit_cast_u32_to_f32(bits);
             for (uint32_t token = 0; token < token_count; ++token)
                 accumulators[token][output_index] += input_values[token] * weight;
         }
@@ -275,7 +275,7 @@ static void scalar_bf16_to_f16(uint16_t* output, const uint16_t* input, size_t c
 {
     for (size_t index = 0; index < count; ++index)
     {
-        const float value = std::bit_cast<float>(static_cast<uint32_t>(input[index]) << 16);
+        const float value = bit_cast_u32_to_f32(static_cast<uint32_t>(input[index]) << 16);
         output[index] = float_to_f16(value);
     }
 }
@@ -594,7 +594,7 @@ static void scalar_bfloat16_weighted_scale(float* output, const float* input, co
 {
     for (uint32_t index = 0; index < count; ++index)
     {
-        const float value = std::bit_cast<float>(static_cast<uint32_t>(weight[index]) << 16);
+        const float value = bit_cast_u32_to_f32(static_cast<uint32_t>(weight[index]) << 16);
         output[index] = input[index] * scale * (value + weight_offset);
     }
 }
@@ -684,7 +684,7 @@ static void scalar_bfloat16_rms_norm(float* output,
     const float inverse_rms = 1.0f / std::sqrt(square_sum / static_cast<float>(count) + epsilon);
     for (uint32_t index = 0; index < count; ++index)
     {
-        const float weight_value = std::bit_cast<float>(static_cast<uint32_t>(weight[index]) << 16);
+        const float weight_value = bit_cast_u32_to_f32(static_cast<uint32_t>(weight[index]) << 16);
         output[index] = input[index] * inverse_rms * (weight_value + weight_offset);
     }
 }

@@ -21,10 +21,25 @@ public:
     uint32_t columns = 0;
 };
 
-DeviceTensor_vulkan::DeviceTensor_vulkan() = default;
-DeviceTensor_vulkan::~DeviceTensor_vulkan() = default;
-DeviceTensor_vulkan::DeviceTensor_vulkan(DeviceTensor_vulkan&&) noexcept = default;
-DeviceTensor_vulkan& DeviceTensor_vulkan::operator=(DeviceTensor_vulkan&&) noexcept = default;
+DeviceTensor_vulkan::DeviceTensor_vulkan()
+{
+}
+
+DeviceTensor_vulkan::~DeviceTensor_vulkan()
+{
+}
+
+DeviceTensor_vulkan::DeviceTensor_vulkan(DeviceTensor_vulkan&& other) noexcept
+    : d(std::move(other.d))
+{
+}
+
+DeviceTensor_vulkan& DeviceTensor_vulkan::operator=(DeviceTensor_vulkan&& other) noexcept
+{
+    if (this != &other)
+        d = std::move(other.d);
+    return *this;
+}
 
 bool DeviceTensor_vulkan::empty() const noexcept
 {
@@ -50,7 +65,7 @@ bool DeviceTensor_vulkan::assign_completed(const ncnn::VkMat& val, std::shared_p
         return false;
     }
 
-    auto impl = std::make_unique<Impl>();
+    auto impl = std::unique_ptr<Impl>(new Impl());
     impl->context = std::move(ctx);
     impl->value = val;
     impl->rows = val.dims == 1 ? 1 : static_cast<size_t>(val.h);
@@ -63,7 +78,7 @@ void DeviceTensor_vulkan::assign_pending(const ncnn::VkMat& val, size_t rows, ui
                                          std::shared_ptr<VulkanContext> ctx,
                                          std::shared_ptr<CommandGraphState_vulkan> graph)
 {
-    auto impl = std::make_unique<Impl>();
+    auto impl = std::unique_ptr<Impl>(new Impl());
     impl->context = std::move(ctx);
     impl->graph = std::move(graph);
     impl->value = val;
@@ -134,10 +149,15 @@ bool DeviceTensor_vulkan::materialize(ActivationBuffer& output) const
         return false;
 
     const ncnn::Option opt = make_vk_opt(*ctx);
+    Mutex& cmd_mutex = ctx->command_mutex();
+    cmd_mutex.lock();
+    try
     {
-        const std::lock_guard<std::mutex> lock(ctx->command_mutex());
         if (slot.command_used && slot.command->reset() != 0)
+        {
+            cmd_mutex.unlock();
             return false;
+        }
         slot.command_used = true;
 
         prepare_read();
@@ -145,12 +165,22 @@ bool DeviceTensor_vulkan::materialize(ActivationBuffer& output) const
                                      *slot.command, ctx->device(), opt, dst_dtype))
         {
             (void)slot.command->reset();
+            cmd_mutex.unlock();
             return false;
         }
 
         if (submit_wait(*slot.command, ctx->device()) != 0)
+        {
+            cmd_mutex.unlock();
             return false;
+        }
     }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
 
     output.reset(d->rows, d->columns, false);
     if (!copy_staging_to_cpu_batch(slot.download, output))
@@ -183,7 +213,7 @@ ncnn::VkCompute* VkComputeBatch::next()
         return nullptr;
 
     if (recorded == context.ordered_commands.size())
-        context.ordered_commands.push_back(std::make_unique<ncnn::VkCompute>(context.device()));
+        context.ordered_commands.push_back(std::unique_ptr<ncnn::VkCompute>(new ncnn::VkCompute(context.device())));
 
     return context.ordered_commands[recorded++].get();
 }
@@ -231,7 +261,7 @@ struct VkHostOutput::Storage
 {
     explicit Storage(std::shared_ptr<VulkanContext> owner)
         : context(std::move(owner)),
-          allocator(std::make_unique<ncnn::VkStagingAllocator>(context->device()))
+          allocator(std::unique_ptr<ncnn::VkStagingAllocator>(new ncnn::VkStagingAllocator(context->device())))
     {
     }
 
@@ -241,8 +271,13 @@ struct VkHostOutput::Storage
     ncnn::VkMat buffer;
 };
 
-VkHostOutput::VkHostOutput() = default;
-VkHostOutput::~VkHostOutput() = default;
+VkHostOutput::VkHostOutput()
+{
+}
+
+VkHostOutput::~VkHostOutput()
+{
+}
 
 bool VkHostOutput::prepare(const std::shared_ptr<VulkanContext>& ctx,
                            size_t rows, uint32_t cols, uint64_t slot_limit,
@@ -300,7 +335,7 @@ bool VkHostOutput::prepare(const std::shared_ptr<VulkanContext>& ctx,
 
     ActivationBuffer prepared;
     prepared.assign_external(rows, cols, DType::Float32,
-                             {static_cast<std::byte*>(view.mapped_ptr()),
+                             {static_cast<uint8_t*>(view.mapped_ptr()),
                               slot->buffer.total() * slot->buffer.elemsize},
                              slot);
 

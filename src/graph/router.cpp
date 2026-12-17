@@ -2,6 +2,7 @@
 
 #include "kernels/fastmath.h"
 #include "kernels/vector.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -78,7 +79,7 @@ static void insert_route(std::vector<RouteCandidate>& selected, const RouteCandi
         selected.pop_back();
 }
 
-static void select_topk_routes(const float* scores, std::span<const float> selection_bias, uint32_t expert_count, uint32_t top_k, std::vector<RouteCandidate>& selected)
+static void select_topk_routes(const float* scores, Span<const float> selection_bias, uint32_t expert_count, uint32_t top_k, std::vector<RouteCandidate>& selected)
 {
     selected.clear();
     for (uint32_t expert_id = 0; expert_id < expert_count; ++expert_id)
@@ -89,7 +90,7 @@ static void select_topk_routes(const float* scores, std::span<const float> selec
     }
 }
 
-static void select_group_topk_routes(const float* scores, std::span<const float> selection_bias,
+static void select_group_topk_routes(const float* scores, Span<const float> selection_bias,
                                      const ExpertDispatchOptions& options,
                                      std::vector<std::pair<float, uint32_t>>& group_scores,
                                      std::vector<RouteCandidate>& selected)
@@ -133,7 +134,36 @@ static void select_group_topk_routes(const float* scores, std::span<const float>
     }
 }
 
-static Result<void> dispatch_experts_general(std::span<const float> router_logits,
+void ExpertDispatchPlan::publish(uint32_t expert_count, size_t assignments)
+{
+    size_t batch_count = 0;
+    for (uint32_t expert_id = 0; expert_id < expert_count; ++expert_id)
+        batch_count += !route_scratch[expert_id].empty();
+    if (batches.size() < batch_count)
+        batches.resize(batch_count);
+    size_t batch_index = 0;
+    for (uint32_t expert_id = 0; expert_id < expert_count; ++expert_id)
+    {
+        std::vector<ExpertRoute>& routes = route_scratch[expert_id];
+        if (routes.empty())
+            continue;
+        ExpertBatch& batch = batches[batch_index++];
+        batch.expert_id = expert_id;
+        batch.routes.swap(routes);
+    }
+    // Keep useful buffers from output slots that disappear after compaction.
+    for (size_t index = batch_count; index < batches.size(); ++index)
+    {
+        ExpertBatch& batch = batches[index];
+        if (batch.expert_id < route_scratch.size()
+            && batch.routes.capacity() > route_scratch[batch.expert_id].capacity())
+            batch.routes.swap(route_scratch[batch.expert_id]);
+    }
+    batches.resize(batch_count);
+    assignment_count = assignments;
+}
+
+static Result<void> dispatch_experts_general(Span<const float> router_logits,
                                              uint32_t token_count,
                                              const ExpertDispatchOptions& options,
                                              ExpertDispatchPlan& result)
@@ -251,9 +281,9 @@ static Result<void> dispatch_experts_general(std::span<const float> router_logit
         else
         {
             const bool is_vision = !options.token_is_vision.empty() && options.token_is_vision[token_index] != 0;
-            const std::span<const float> active_bias = (is_vision && !options.vision_selection_bias.empty())
-                                                           ? options.vision_selection_bias
-                                                           : options.selection_bias;
+            const Span<const float> active_bias = (is_vision && !options.vision_selection_bias.empty())
+                                                      ? options.vision_selection_bias
+                                                      : options.selection_bias;
             const bool use_explicit = !options.explicit_expert_ids.empty() && !is_vision;
             const bool token_explicit_scores = use_explicit && options.score_function != RouterScoreFunction::Softmax;
             if (!token_explicit_scores)
@@ -299,42 +329,18 @@ static Result<void> dispatch_experts_general(std::span<const float> router_logit
         }
     }
 
-    size_t batch_count = 0;
-    for (uint32_t expert_id = 0; expert_id < options.expert_count; ++expert_id)
-        batch_count += !result.route_scratch[expert_id].empty();
-    if (result.batches.size() < batch_count)
-        result.batches.resize(batch_count);
-    size_t batch_index = 0;
-    for (uint32_t expert_id = 0; expert_id < options.expert_count; ++expert_id)
-    {
-        std::vector<ExpertRoute>& routes = result.route_scratch[expert_id];
-        if (routes.empty())
-            continue;
-        ExpertBatch& batch = result.batches[batch_index++];
-        batch.expert_id = expert_id;
-        batch.routes.swap(routes);
-    }
-    // Keep useful buffers from output slots that disappear after compaction.
-    for (size_t index = batch_count; index < result.batches.size(); ++index)
-    {
-        ExpertBatch& batch = result.batches[index];
-        if (batch.expert_id < result.route_scratch.size()
-            && batch.routes.capacity() > result.route_scratch[batch.expert_id].capacity())
-            batch.routes.swap(result.route_scratch[batch.expert_id]);
-    }
-    result.batches.resize(batch_count);
-    result.assignment_count = static_cast<size_t>(token_count) * options.top_k;
+    result.publish(options.expert_count, static_cast<size_t>(token_count) * options.top_k);
     return {};
 }
 
-Result<void> forward_router(std::span<const float> router_logits,
+Result<void> forward_router(Span<const float> router_logits,
                             uint32_t token_count,
                             const ExpertDispatchOptions& options,
                             ExpertDispatchPlan& result)
 {
     if (options.score_function == RouterScoreFunction::SparseMixer)
         return dispatch_experts_general(router_logits, token_count, options, result);
-    static constexpr uint32_t stack_top_k = 16;
+    static const uint32_t stack_top_k = 16;
     if (token_count != 1
         || options.top_k > stack_top_k
         || options.group_count != 0

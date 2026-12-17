@@ -26,15 +26,15 @@ struct Mamba2Scratch
     ActivationBuffer output;
 };
 
-[[nodiscard]] Result<void> forward_mamba2(const WeightStore& weights,
-                                          const CompiledOperatorTable& operators,
-                                          const AttentionBlockPlan& plan,
-                                          ExecutionBackend backend,
-                                          LayerCache& cache,
-                                          Mamba2Scratch& scratch,
-                                          const ActivationBuffer& hidden,
-                                          ActivationBuffer& output,
-                                          uint64_t optimization_flags);
+NCNN_MOE_NODISCARD Result<void> forward_mamba2(const WeightStore& weights,
+                                               const CompiledOperatorTable& operators,
+                                               const AttentionBlockPlan& plan,
+                                               ExecutionBackend backend,
+                                               LayerCache& cache,
+                                               Mamba2Scratch& scratch,
+                                               const ActivationBuffer& hidden,
+                                               ActivationBuffer& output,
+                                               uint64_t optimization_flags);
 
 } // namespace moe
 } // namespace ncnn

@@ -9,7 +9,7 @@ Result<TensorHandle> WeightStore::add(std::string name, TensorData tensor)
 {
     if (name.empty())
         return Error{ErrorCode::InvalidArgument, "tensor name cannot be empty"};
-    if (handles.contains(name))
+    if (handles.find(name) != handles.end())
         return Error{ErrorCode::InvalidModel, "duplicate tensor: " + name};
 
     const TensorHandle handle = static_cast<TensorHandle>(tensors.size());

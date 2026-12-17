@@ -1,6 +1,7 @@
 #ifndef NCNN_MOE_KERNELS_CPU_CAPS_H
 #define NCNN_MOE_KERNELS_CPU_CAPS_H
 
+#include "ncnn/moe/platform.h"
 #include <cstdint>
 
 namespace ncnn {
@@ -37,7 +38,7 @@ struct CpuBackendCaps
     bool mxfp4_q8_ready = false;
 };
 
-[[nodiscard]] const CpuBackendCaps& cpu_backend_caps() noexcept;
+NCNN_MOE_NODISCARD const CpuBackendCaps& cpu_backend_caps() noexcept;
 
 } // namespace moe
 } // namespace ncnn

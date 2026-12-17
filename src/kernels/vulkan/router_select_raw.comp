@@ -1,6 +1,7 @@
 #version 450
 
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
@@ -10,12 +11,19 @@ layout(binding = 0) readonly buffer logits_blob
 { float logits[]; };
 layout(binding = 1) writeonly buffer selected_blob
 { float selected[]; };
+layout(binding = 2) readonly buffer input_blob
+{ float input_data[]; };
+layout(binding = 3) readonly buffer gate_weight_blob
+{ float gate_weight[]; };
+layout(binding = 4) writeonly buffer gate_logits_blob
+{ float gate_logits[]; };
 
 layout(push_constant) uniform parameter
 {
     uint expert_count;
     uint top_k;
     float scaling;
+    uint gate_columns;
 }
 p;
 
@@ -54,6 +62,16 @@ void main()
     const uint row = gl_WorkGroupID.y;
     const uint input_base = row * p.expert_count;
     const uint output_base = row * (p.top_k * 2 + 1);
+    if (p.gate_columns != 0u)
+    {
+        const uint gate_base = row * p.gate_columns;
+        float gate_sum = 0.0;
+        for (uint c = lane; c < p.gate_columns; c += subgroup)
+            gate_sum += input_data[gate_base + c] * gate_weight[c];
+        const float gate_total = subgroupAdd(gate_sum);
+        if (lane == 0u)
+            gate_logits[row] = gate_total;
+    }
     const float negative_infinity = -uintBitsToFloat(0x7f800000u);
     float candidates[EXPERTS_PER_LANE];
     uint invalid = 0;

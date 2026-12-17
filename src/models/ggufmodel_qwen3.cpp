@@ -1,12 +1,12 @@
 #include "ggufmodel_qwen3.h"
 #include "ggufmodel.h"
 #include "json.h"
+#include "ncnn/moe/compat.h"
 
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 
 namespace ncnn {
@@ -16,7 +16,7 @@ static Result<uint32_t> qwen3_integer(const GgufArchive& archive, const char* ke
 {
     const std::string name = std::string("qwen3.") + key;
     const auto* field = archive.find_metadata(name);
-    const auto value = field ? field->unsigned_integer() : std::nullopt;
+    const auto value = field ? field->unsigned_integer() : nullopt;
     if (!value || *value > UINT32_MAX || (!allow_zero && *value == 0))
         return Error{ErrorCode::InvalidModel, "missing or invalid Qwen3 GGUF integer: " + name};
     return static_cast<uint32_t>(*value);
@@ -26,7 +26,7 @@ static Result<double> qwen3_number(const GgufArchive& archive, const char* key)
 {
     const std::string name = std::string("qwen3.") + key;
     const auto* field = archive.find_metadata(name);
-    const auto value = field ? field->number() : std::nullopt;
+    const auto value = field ? field->number() : nullopt;
     if (!value || !std::isfinite(*value) || *value <= 0.0)
         return Error{ErrorCode::InvalidModel, "missing or invalid Qwen3 GGUF number: " + name};
     return *value;
@@ -94,8 +94,8 @@ Result<std::string> gguf_qwen3_manifest(const GgufArchive& archive)
     }
     if (head_dimension == 0)
         return Error{ErrorCode::InvalidModel, "Qwen3 GGUF head dimension is missing"};
-    if (const auto* value = archive.find_metadata("qwen3.attention.value_length");
-        value && value->unsigned_integer() != head_dimension)
+    const auto* value_len = archive.find_metadata("qwen3.attention.value_length");
+    if (value_len && value_len->unsigned_integer() != head_dimension)
         return Error{ErrorCode::UnsupportedModel, "Qwen3 GGUF key/value head dimensions must match"};
 
     const auto* embedding = archive.find("token_embd.weight");
@@ -103,8 +103,8 @@ Result<std::string> gguf_qwen3_manifest(const GgufArchive& archive)
     if (!embedding || embedding->shape.size() != 2 || embedding->shape[1] != hidden.value()
         || !tokens || !tokens->array() || tokens->array()->size() != embedding->shape[0])
         return Error{ErrorCode::InvalidModel, "Qwen3 GGUF embedding/vocabulary metadata disagree"};
-    if (const auto* output = archive.find("output.weight");
-        output && (output->shape.size() != 2 || output->shape != embedding->shape))
+    const auto* output = archive.find("output.weight");
+    if (output && (output->shape.size() != 2 || output->shape != embedding->shape))
         return Error{ErrorCode::InvalidModel, "Qwen3 GGUF output projection shape disagrees"};
 
     const uint32_t vocabulary = embedding->shape[0];
@@ -129,7 +129,7 @@ Result<std::string> gguf_qwen3_manifest(const GgufArchive& archive)
     return manifest.finish();
 }
 
-static Result<std::string> qwen3_tensor_name(std::string_view number, std::string_view suffix)
+static Result<std::string> qwen3_tensor_name(StringView number, StringView suffix)
 {
     static const std::unordered_map<std::string, std::string> fields = {
         {"attn_norm.weight", "input_layernorm.weight"},
@@ -162,8 +162,10 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen3_tensors(const
             return Error{ErrorCode::InvalidModel, "duplicate Qwen3 GGUF tensor alias: " + name};
         return {};
     };
-    for (const auto& [name, tensor] : archive.tensor_infos())
+    for (const auto& entry : archive.tensor_infos())
     {
+        const std::string& name = entry.first;
+        const GgufTensorInfo& tensor = entry.second;
         std::string target;
         if (name == "token_embd.weight")
             target = "model.embed_tokens.weight";
@@ -173,8 +175,8 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen3_tensors(const
             target = "lm_head.weight";
         else
         {
-            std::string_view number;
-            std::string_view suffix;
+            StringView number;
+            StringView suffix;
             if (!gguf_layer_name(name, number, suffix))
                 return Error{ErrorCode::InvalidModel, "unsupported Qwen3 GGUF tensor: " + name};
             auto mapped = qwen3_tensor_name(number, suffix);

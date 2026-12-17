@@ -1,11 +1,11 @@
 #ifndef NCNN_MOE_KERNELS_CPU_MACRO_OPS_H
 #define NCNN_MOE_KERNELS_CPU_MACRO_OPS_H
 
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/types.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 namespace ncnn {
@@ -19,8 +19,10 @@ struct QnKPack;
 class CpuPack
 {
 public:
-    virtual ~CpuPack() = default;
-    [[nodiscard]] virtual uint64_t bytes() const noexcept = 0;
+    virtual ~CpuPack()
+    {
+    }
+    NCNN_MOE_NODISCARD virtual uint64_t bytes() const noexcept = 0;
 };
 
 // Execution products are owned by the resident model or an Expert-cache
@@ -32,15 +34,29 @@ enum class WeightResidencyPolicy : uint8_t
     HybridDual
 };
 
+// lock-free QnK pack sidecar retaining replaced pointers until model destruction
+struct CpuQnkSidecar
+{
+    AtomicPtr active;
+    std::vector<const QnKPack*> retired;
+};
+
 struct CpuOperatorArtifacts
 {
-    mutable std::shared_ptr<const Mxfp4Q8PackedMatrix> mxfp4_q8_packed;
-    mutable std::shared_ptr<const QnKPack> qnk_packed;
-    mutable std::shared_ptr<const CpuPack> packed;
-    WeightResidencyPolicy residency = WeightResidencyPolicy::HostOnly;
+    CpuOperatorArtifacts() noexcept;
+    ~CpuOperatorArtifacts();
+    CpuOperatorArtifacts(const CpuOperatorArtifacts& other) noexcept;
+    CpuOperatorArtifacts& operator=(const CpuOperatorArtifacts& other) noexcept;
+    CpuOperatorArtifacts(CpuOperatorArtifacts&& other) noexcept;
+    CpuOperatorArtifacts& operator=(CpuOperatorArtifacts&& other) noexcept;
 
-    [[nodiscard]] bool allows_cpu_pack(uint64_t weight_bytes = 0,
-                                       bool explicit_opt = false) const noexcept
+    mutable AtomicPtr mxfp4_q8_packed;
+    mutable CpuQnkSidecar qnk_packed;
+    mutable AtomicPtr packed;
+    WeightResidencyPolicy residency;
+
+    NCNN_MOE_NODISCARD bool allows_cpu_pack(uint64_t weight_bytes = 0,
+                                            bool explicit_opt = false) const noexcept
     {
         if (residency == WeightResidencyPolicy::DeviceOnly)
             return false;
@@ -49,17 +65,12 @@ struct CpuOperatorArtifacts
         return true;
     }
 
-    void release_host_packs() const noexcept
-    {
-        mxfp4_q8_packed.reset();
-        qnk_packed.reset();
-        packed.reset();
-    }
+    void release_host_packs() const noexcept;
 };
 
 // Returns opaque CPU packed-weight sidecars from `op`, keeping compute
 // kernels decoupled from `graph/compiledoperator.h`.
-[[nodiscard]] const CpuOperatorArtifacts* cpu_artifacts(const CompiledOperator* op) noexcept;
+NCNN_MOE_NODISCARD const CpuOperatorArtifacts* cpu_artifacts(const CompiledOperator* op) noexcept;
 
 // Whole-operator CPU dispatch table. Entries own tiling, threading, and
 // optional packed sidecars; leaf ISA primitives live in CpuMicroOps.
@@ -75,7 +86,7 @@ struct CpuMacroOps
                        float* out,
                        size_t out_stride,
                        int threads,
-                       std::shared_ptr<const CpuPack>* pack,
+                       AtomicPtr* pack,
                        bool allow_pack) = nullptr;
 
     // Row-wise RMSNorm, LayerNorm, and Softmax whole-operator entries.
@@ -275,23 +286,23 @@ struct CpuMacroOps
                                     size_t output_stride) noexcept = nullptr;
 };
 
-[[nodiscard]] const CpuMacroOps& cpu_macro_ops() noexcept;
+NCNN_MOE_NODISCARD const CpuMacroOps& cpu_macro_ops() noexcept;
 
 // Native row-parallel macro operators backed by CpuMicroOps.
-[[nodiscard]] bool native_rms_norm(const float* in,
-                                   size_t rows,
-                                   uint32_t cols,
-                                   const TensorData& w,
-                                   float eps,
-                                   float offset,
-                                   float* out);
-[[nodiscard]] bool native_layer_norm(const float* in,
-                                     size_t rows,
-                                     uint32_t cols,
-                                     const TensorData& w,
-                                     const TensorData& b,
-                                     float eps,
-                                     float* out);
+NCNN_MOE_NODISCARD bool native_rms_norm(const float* in,
+                                        size_t rows,
+                                        uint32_t cols,
+                                        const TensorData& w,
+                                        float eps,
+                                        float offset,
+                                        float* out);
+NCNN_MOE_NODISCARD bool native_layer_norm(const float* in,
+                                          size_t rows,
+                                          uint32_t cols,
+                                          const TensorData& w,
+                                          const TensorData& b,
+                                          float eps,
+                                          float* out);
 void native_softmax(float* v, uint32_t rows, uint32_t cols) noexcept;
 
 void register_scalar_macro_ops(CpuMacroOps& ops) noexcept;

@@ -1,17 +1,16 @@
 #include "ops.h"
 
 #include "backends/dispatch.h"
+#include "ncnn/moe/platform.h"
 #include "ops_internal.h"
 #include "vector.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <atomic>
-#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <span>
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -48,7 +47,7 @@ bool float32_linear_gemm_tile_into(const TensorData& matrix,
     const uint32_t output_groups = (output_columns + output_tile - 1) / output_tile;
     const uint32_t token_groups = static_cast<uint32_t>((input.rows() + 3) / 4);
     const int64_t tile_count = static_cast<int64_t>(output_groups) * token_groups;
-    const std::span<const float> weights = matrix.float32_values();
+    const Span<const float> weights = matrix.float32_values();
     if (output_tile == 8)
     {
 #pragma omp parallel for num_threads(team_size) if (team_size > 1)
@@ -116,7 +115,7 @@ bool bfloat16_linear_gemm_tile_into(const TensorData& matrix,
     const uint32_t output_groups = (output_columns + output_tile - 1) / output_tile;
     const uint32_t token_groups = static_cast<uint32_t>((input.rows() + 3) / 4);
     const int64_t tile_count = static_cast<int64_t>(output_groups) * token_groups;
-    const std::span<const uint16_t> weights = matrix.bfloat16_values();
+    const Span<const uint16_t> weights = matrix.bfloat16_values();
     // Expand each small weight tile once and reuse it across the token batch.
     if (input.rows() >= 8
         && output_tile == 8
@@ -164,7 +163,8 @@ bool bfloat16_linear_gemm_tile_into(const TensorData& matrix,
         const int threads = use_blas
                                 ? std::min(team_size, static_cast<int>(groups))
                                 : team_size;
-        std::atomic<bool> complete{true};
+        AtomicInt32 complete;
+        complete.init(1);
 #pragma omp parallel num_threads(threads) if (threads > 1)
 #else
 #pragma omp parallel num_threads(team_size) if (team_size > 1)
@@ -181,7 +181,7 @@ bool bfloat16_linear_gemm_tile_into(const TensorData& matrix,
                     blas_ready = BLASSetThreading(BLAS_THREADING_SINGLE_THREADED) == 0;
                 }
                 if (!blas_ready)
-                    complete.store(false, std::memory_order_relaxed);
+                    complete.store(0);
             }
 #endif
 #pragma omp for schedule(static) nowait
@@ -215,7 +215,7 @@ bool bfloat16_linear_gemm_tile_into(const TensorData& matrix,
                             const uint16_t value = weights[source_offset
                                                            + static_cast<size_t>(row) * input_columns
                                                            + column];
-                            packed[static_cast<size_t>(row) * valid_k + column] = std::bit_cast<float>(static_cast<uint32_t>(value) << 16);
+                            packed[static_cast<size_t>(row) * valid_k + column] = bit_cast_u32_to_f32(static_cast<uint32_t>(value) << 16);
                         }
                     }
 #if defined(__APPLE__) && TARGET_OS_OSX && defined(__MAC_15_0)
@@ -239,7 +239,7 @@ bool bfloat16_linear_gemm_tile_into(const TensorData& matrix,
                                         static_cast<int>(output_columns));
                             continue;
                         }
-                        complete.store(false, std::memory_order_relaxed);
+                        complete.store(0);
                         break;
                     }
 #endif
@@ -281,15 +281,15 @@ bool bfloat16_linear_gemm_tile_into(const TensorData& matrix,
                 if (__builtin_available(macOS 15.0, *))
                 {
                     if (BLASSetThreading(threading) != 0)
-                        complete.store(false, std::memory_order_relaxed);
+                        complete.store(0);
                 }
                 else
-                    complete.store(false, std::memory_order_relaxed);
+                    complete.store(0);
             }
 #endif
         }
 #if defined(__APPLE__) && TARGET_OS_OSX && defined(__MAC_15_0)
-        if (use_blas && !complete.load(std::memory_order_relaxed))
+        if (use_blas && complete.load() == 0)
             return false;
 #endif
         return true;

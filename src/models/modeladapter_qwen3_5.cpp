@@ -4,6 +4,7 @@
 #include "tensornames.h"
 #include "modeladapter.h"
 #include "safetensors.h"
+#include "ncnn/moe/compat.h"
 
 #include <limits>
 #include <utility>
@@ -11,7 +12,7 @@
 namespace ncnn {
 namespace moe {
 
-static constexpr const char* mxfp4_artifact_name = "ncnn-moe-qwen3.6-mxfp4.safetensors";
+static const char* const mxfp4_artifact_name = "ncnn-moe-qwen3.6-mxfp4.safetensors";
 
 static std::string mxfp4_expert_prefix(uint32_t layer_id)
 {
@@ -266,8 +267,8 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
         if (!artifact_status)
             return artifact_status.error();
     }
-    std::optional<DType> detected_qnk_expert_dtype;
-    std::optional<SafetensorsArchive> model_archive;
+    Optional<DType> detected_qnk_expert_dtype;
+    Optional<SafetensorsArchive> model_archive;
     if (!artifact_exists && !package.root.empty())
     {
         auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
@@ -367,7 +368,7 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
                         }
                         if (!tensor || tensor->dtype != "U8")
                             return dtype.error();
-                        const bool down = std::string_view(projection.first) == "down_proj.weight";
+                        const bool down = StringView(projection.first) == "down_proj.weight";
                         const auto legacy_dtype = model_archive->find_qnk_expert_dtype(name, 1,
                                                                                        down ? hidden_size.value() : intermediate_size.value(),
                                                                                        down ? intermediate_size.value() : hidden_size.value());
@@ -400,7 +401,7 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
                     auto dtype = model_archive->tensor_dtype(name);
                     if (!dtype)
                         return dtype.error();
-                    if (std::string_view(projection) == "gate_proj.weight")
+                    if (StringView(projection) == "gate_proj.weight")
                         layer.moe.shared_expert_weight_dtype = dtype.value();
                 }
                 const std::string source = "model.language_model.layers." + std::to_string(layer_id) + ".mlp.experts.";
@@ -535,9 +536,9 @@ Result<WeightMapping> Qwen3_5MoeModelAdapter::map_weights(const ModelPackage& pa
                 const std::string tensor_source = source + "mlp." + projection.second + ".weight";
                 const std::string tensor_target = target + "ffn." + projection.first + ".weight";
                 const auto& ffn = descriptor.layers[layer_id].dense;
-                const bool down = std::string_view(projection.first) == "down";
-                const DType dtype = down ? ffn.down_weight_dtype : std::string_view(projection.first) == "up" ? ffn.up_weight_dtype
-                                                                                                              : ffn.gate_weight_dtype;
+                const bool down = StringView(projection.first) == "down";
+                const DType dtype = down ? ffn.down_weight_dtype : StringView(projection.first) == "up" ? ffn.up_weight_dtype
+                                                                                                        : ffn.gate_weight_dtype;
                 if (is_qnk_dtype(dtype))
                 {
                     auto tensor = archive.load_qnk_tensor(tensor_source, dtype,
@@ -575,7 +576,8 @@ Result<WeightMapping> Qwen3_5MoeModelAdapter::map_weights(const ModelPackage& pa
                 {
                     const std::string expert_source = source + "mlp.experts." + std::to_string(expert_id) + ".";
                     const std::string expert_target = expert_prefix(layer_id, expert_id);
-                    for (const auto& projection : {std::pair{"gate", "gate_proj"}, std::pair{"up", "up_proj"}, std::pair{"down", "down_proj"}})
+                    static const std::pair<const char*, const char*> projections[] = {{"gate", "gate_proj"}, {"up", "up_proj"}, {"down", "down_proj"}};
+                    for (const auto& projection : projections)
                     {
                         status = add_tensor(mapping, archive, expert_target + projection.first + ".weight",
                                             expert_source + projection.second + ".weight", expert_load_flags);

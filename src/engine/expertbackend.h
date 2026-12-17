@@ -4,17 +4,16 @@
 #include "kernels/activationbuffer.h"
 
 #include "graph/router.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstdint>
 #include <cstddef>
-#include <functional>
 #include <memory>
-#include <span>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace ncnn {
@@ -25,16 +24,6 @@ class ExpertResidencyCoordinator;
 class DeviceTensor_vulkan;
 class ResidentFfnRegion_vulkan;
 
-struct ExpertKeyHash
-{
-    using is_transparent = void;
-
-    [[nodiscard]] size_t operator()(std::string_view value) const noexcept
-    {
-        return std::hash<std::string_view>{}(value);
-    }
-};
-
 enum class ExpertStatus : uint8_t
 {
     NotResident,
@@ -42,12 +31,12 @@ enum class ExpertStatus : uint8_t
     Failed
 };
 
-inline constexpr size_t vulkan_expert_gpu_min_rows = 2;
+static const size_t vulkan_expert_gpu_min_rows = 2;
 
 // Admission is asynchronous; independent work can proceed while weights upload.
-inline constexpr size_t vulkan_expert_gpu_admission_min_rows = 2;
+static const size_t vulkan_expert_gpu_admission_min_rows = 2;
 
-inline constexpr size_t vulkan_expert_gpu_victim_min_rows = 32;
+static const size_t vulkan_expert_gpu_victim_min_rows = 32;
 
 // Physical residency and execution counters for the shared FFN cache.
 // Dense FFNs contribute here without creating Expert routes or assignments.
@@ -80,6 +69,12 @@ struct ExpertBackendStatistics
 
 struct ExpertRequest
 {
+    ExpertRequest() = default;
+    ExpertRequest(StringView name, const ActivationBuffer* src, ActivationBuffer* dst, uint64_t size)
+        : key(name), input(src), output(dst), weight_size(size)
+    {
+    }
+
     struct RouteAggregation
     {
         // The backend may fill output only when completed is set to 1 after
@@ -87,14 +82,14 @@ struct ExpertRequest
         // backend must clear this field unless it can preserve single-writer
         // semantics for the shared output.
         ActivationBuffer* output = nullptr;
-        std::span<const ExpertRoute> routes;
+        Span<const ExpertRoute> routes;
         uint32_t token_count = 0;
         uint8_t* completed = nullptr;
         // Require a complete batch before publishing an aggregate result.
         bool require_all_requests = false;
     };
 
-    std::string_view key;
+    StringView key;
     const ActivationBuffer* input = nullptr;
     ActivationBuffer* output = nullptr;
     uint64_t weight_size = 0;
@@ -102,7 +97,7 @@ struct ExpertRequest
     // Optional completed normalized batch. Host input may be absent until
     // independent host work needs a materialized operand.
     std::shared_ptr<const DeviceTensor_vulkan> device_input;
-    std::span<const ExpertRoute> device_routes;
+    Span<const ExpertRoute> device_routes;
     // Optional completed FP32 output, published only by successful commit().
     // Unsupported backends return a host output and publish an empty pointer.
     std::shared_ptr<DeviceTensor_vulkan>* device_output = nullptr;
@@ -115,19 +110,19 @@ struct ExpertRequest
     std::shared_ptr<ResidentFfnRegion_vulkan> region;
     size_t region_index = 0;
 
-    [[nodiscard]] size_t rows() const noexcept
+    NCNN_MOE_NODISCARD size_t rows() const noexcept
     {
         return input_rows != 0 ? input_rows : input ? input->rows()
                                                     : 0;
     }
 
-    [[nodiscard]] uint32_t columns() const noexcept
+    NCNN_MOE_NODISCARD uint32_t columns() const noexcept
     {
         return input_columns != 0 ? input_columns : input ? input->columns()
                                                           : 0;
     }
 
-    [[nodiscard]] bool has_host_input() const noexcept
+    NCNN_MOE_NODISCARD bool has_host_input() const noexcept
     {
         return input && input->dtype() == DType::Float32
                && input->rows() == rows() && input->columns() == columns()
@@ -138,34 +133,36 @@ struct ExpertRequest
 
 struct ExpertDemandRequest
 {
-    std::string_view key;
+    StringView key;
     std::shared_ptr<const TensorData> gate_up;
-    const TensorData* gate_up_bias = nullptr;
+    const TensorData* gate_up_bias;
     std::shared_ptr<const TensorData> down;
-    const TensorData* down_bias = nullptr;
-    uint32_t residency_group = 0;
-    float activation_limit = 0.0f;
-    ExpertActivation activation = ExpertActivation::GptOssSwiGlu;
+    const TensorData* down_bias;
+    uint32_t residency_group;
+    float activation_limit;
+    ExpertActivation activation;
     // When present, gate_up names the independent gate projection.
     std::shared_ptr<const TensorData> up;
-    const TensorData* up_bias = nullptr;
+    const TensorData* up_bias;
     // A fused gate/up projection stores its rows either packed ([gate block,
     // up block]) or interleaved ([gate, up, gate, up, ...]). Native quantized
     // kernels derive it from the weight metadata; alternate backends (BF16)
     // need the Expert layout because that metadata is not tracked.
-    bool interleaved_gate_up_rows = false;
+    bool interleaved_gate_up_rows;
 };
 
 class ExpertDemandSubmission
 {
 public:
-    virtual ~ExpertDemandSubmission() = default;
+    virtual ~ExpertDemandSubmission()
+    {
+    }
 
     // The pin span must match the submitted request count. Return a prepared
     // contiguous prefix; every successful pin is nonempty and the tail empty.
     // wait() is the sole publication point and is safe to repeat. Async
     // implementations retain request weight/bias ownership until completion.
-    [[nodiscard]] virtual size_t wait(std::span<std::shared_ptr<const void>> pins) = 0;
+    NCNN_MOE_NODISCARD virtual size_t wait(Span<std::shared_ptr<const void>> pins) = 0;
 
     // Idempotent cancellation prevents later pin publication. The submission
     // must drain any in-flight upload before releasing its request ownership.
@@ -175,16 +172,18 @@ public:
 class ExpertSubmission
 {
 public:
-    virtual ~ExpertSubmission() = default;
+    virtual ~ExpertSubmission()
+    {
+    }
 
     // The reservation span has exactly one entry per request and remains
     // stable until wait() returns. It is only a scheduling decision: backend
     // output is private to the submission until commit() succeeds.
-    [[nodiscard]] virtual std::span<const ExpertStatus> reservations() const noexcept = 0;
+    NCNN_MOE_NODISCARD virtual Span<const ExpertStatus> reservations() const noexcept = 0;
 
     // wait() returns exactly one final result per reservation. A final
     // Executed result is valid only for a request reserved as Executed.
-    [[nodiscard]] virtual std::vector<ExpertStatus> wait() = 0;
+    NCNN_MOE_NODISCARD virtual std::vector<ExpertStatus> wait() = 0;
 
     // Replace the caller's result array. Backends can preserve its capacity;
     // the default keeps existing by-value implementations compatible.
@@ -196,7 +195,7 @@ public:
     // commit() is the sole publication point. It must publish all successful
     // outputs atomically from the caller's perspective; false leaves every
     // reserved request unpublished; the caller reports a selected-backend error.
-    [[nodiscard]] virtual bool commit() = 0;
+    NCNN_MOE_NODISCARD virtual bool commit() = 0;
 
     // abort() makes the submission non-publishable and is idempotent.
     virtual void abort() noexcept = 0;
@@ -205,9 +204,11 @@ public:
 class ExpertBackend
 {
 public:
-    virtual ~ExpertBackend() = default;
+    virtual ~ExpertBackend()
+    {
+    }
 
-    [[nodiscard]] virtual bool supports_resident_region() const noexcept
+    NCNN_MOE_NODISCARD virtual bool supports_resident_region() const noexcept
     {
         return false;
     }
@@ -219,8 +220,8 @@ public:
     // resident pair alive until submit_batch captures its selected entries.
     // Unsupported or exhausted backends leave pin empty. The caller handles
     // missing capacity according to the selected execution backend.
-    [[nodiscard]] virtual bool prepare_demand(const ExpertDemandRequest& request,
-                                              std::shared_ptr<const void>& pin)
+    NCNN_MOE_NODISCARD virtual bool prepare_demand(const ExpertDemandRequest& request,
+                                                   std::shared_ptr<const void>& pin)
     {
         (void)request;
         pin.reset();
@@ -232,20 +233,20 @@ public:
     // execute and release their current wave before retrying the remainder.
     // A zero prefix leaves the first request unprepared; the caller handles
     // missing capacity according to the selected execution backend.
-    [[nodiscard]] virtual size_t prepare_demand_batch(std::span<const ExpertDemandRequest> requests,
-                                                      std::span<std::shared_ptr<const void>> pins);
+    NCNN_MOE_NODISCARD virtual size_t prepare_demand_batch(Span<const ExpertDemandRequest> requests,
+                                                           Span<std::shared_ptr<const void>> pins);
 
     // Begin one bounded upload wave without requiring the caller to wait for
     // it before submitting independent resident work. The default preserves
     // synchronous backends; asynchronous backends copy the request ownership.
-    [[nodiscard]] virtual std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(std::span<const ExpertDemandRequest> requests);
+    NCNN_MOE_NODISCARD virtual std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(Span<const ExpertDemandRequest> requests);
 
     virtual void set_residency_coordinator(std::shared_ptr<ExpertResidencyCoordinator> coordinator)
     {
         (void)coordinator;
     }
 
-    [[nodiscard]] virtual std::unique_ptr<ExpertSubmission> submit_batch(std::span<const ExpertRequest> requests) = 0;
+    NCNN_MOE_NODISCARD virtual std::unique_ptr<ExpertSubmission> submit_batch(Span<const ExpertRequest> requests) = 0;
 
     // Suspend background device-weight admission while the foreground
     // executor owns the Vulkan submission path. The cache may continue to
@@ -257,25 +258,18 @@ public:
 
     virtual void wait_for_background_work() = 0;
 
-    [[nodiscard]] virtual ExpertBackendStatistics statistics() const = 0;
+    NCNN_MOE_NODISCARD virtual ExpertBackendStatistics statistics() const = 0;
 };
 
-class ScopedExpertBackendForeground
-{
-public:
-    explicit ScopedExpertBackendForeground(const std::shared_ptr<ExpertBackend>& _backend) noexcept;
-    ~ScopedExpertBackendForeground();
+// Marks the start of foreground execution on backend when non-null.
+void expert_backend_enter_foreground(const std::shared_ptr<ExpertBackend>& backend) noexcept;
 
-    ScopedExpertBackendForeground(const ScopedExpertBackendForeground&) = delete;
-    ScopedExpertBackendForeground& operator=(const ScopedExpertBackendForeground&) = delete;
+// Marks the end of foreground execution on backend when non-null.
+void expert_backend_leave_foreground(const std::shared_ptr<ExpertBackend>& backend) noexcept;
 
-private:
-    std::shared_ptr<ExpertBackend> backend;
-};
+NCNN_MOE_NODISCARD std::shared_ptr<ExpertBackend> create_multi_device(std::vector<std::shared_ptr<ExpertBackend>> backends, std::vector<uint32_t> device_indices, std::vector<uint32_t> residency_group_devices);
 
-[[nodiscard]] std::shared_ptr<ExpertBackend> create_multi_device(std::vector<std::shared_ptr<ExpertBackend>> backends, std::vector<uint32_t> device_indices, std::vector<uint32_t> residency_group_devices);
-
-[[nodiscard]] std::shared_ptr<ExpertBackend> create_key_sharded(std::vector<std::shared_ptr<ExpertBackend>> backends, std::vector<uint32_t> device_indices);
+NCNN_MOE_NODISCARD std::shared_ptr<ExpertBackend> create_key_sharded(std::vector<std::shared_ptr<ExpertBackend>> backends, std::vector<uint32_t> device_indices);
 
 } // namespace moe
 } // namespace ncnn

@@ -9,23 +9,37 @@
 #include "kernels/int4.h"
 #include "models/modeladapter.h"
 #include "storage/expertcache.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <charconv>
 #include <limits>
 #include <map>
 #include <set>
 #include <string>
-#include <string_view>
 #include <utility>
 
 namespace ncnn {
 namespace moe {
 
+// Tracks mapped storage footprint and retention across shared host owners.
+struct MappedOwner
+{
+    uint64_t bytes = 0;
+    bool retained = false;
+};
+
+// Aggregates total, raw, and metadata bytes belonging to one routed expert.
+struct MappedExpertSize
+{
+    uint64_t total = 0;
+    uint64_t raw = 0;
+    uint64_t metadata = 0;
+};
+
 Result<uint64_t> plan_host_output_slot_size(uint64_t rows, uint32_t columns)
 {
-    constexpr uint64_t alignment = 64;
-    constexpr uint64_t maximum = std::numeric_limits<uint64_t>::max();
+    const uint64_t alignment = 64;
+    const uint64_t maximum = std::numeric_limits<uint64_t>::max();
     if (rows == 0 || columns == 0 || rows > static_cast<uint64_t>(std::numeric_limits<int>::max())
         || columns > static_cast<uint32_t>(std::numeric_limits<int>::max())
         || rows > maximum / columns / sizeof(float))
@@ -39,8 +53,8 @@ Result<uint64_t> plan_host_output_slot_size(uint64_t rows, uint32_t columns)
     return aligned;
 }
 
-static constexpr uint64_t gibibyte = 1024ull * 1024ull * 1024ull;
-static constexpr uint64_t mebibyte = 1024ull * 1024ull;
+static const uint64_t gibibyte = 1024ull * 1024ull * 1024ull;
+static const uint64_t mebibyte = 1024ull * 1024ull;
 
 static Result<uint64_t> checked_add(uint64_t left, uint64_t right, const char* name)
 {
@@ -952,16 +966,17 @@ static Result<uint64_t> packed_expert_pair_size(const MoeModelDescriptor& descri
 // Canonical Expert tensor names carry their main-layer index as
 // "layers.<n>.". Speculative/MTP payloads use the "mtp." prefix and always
 // stay on the device side, so they report an out-of-range index.
-static uint32_t expert_tensor_layer_index(std::string_view name) noexcept
+static uint32_t expert_tensor_layer_index(StringView name) noexcept
 {
-    constexpr std::string_view prefix = "layers.";
-    if (!name.starts_with(prefix))
+    static const size_t prefix_len = 7;
+    if (!str_starts_with(name.data(), name.size(), "layers.", prefix_len))
         return std::numeric_limits<uint32_t>::max();
-    const std::string_view digits = name.substr(prefix.size());
+    const StringView rest = name.substr(prefix_len);
+    const size_t dot = rest.find('.');
+    if (dot == StringView::npos || dot == 0)
+        return std::numeric_limits<uint32_t>::max();
     uint32_t layer_index = 0;
-    const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), layer_index);
-    if (parsed.ec != std::errc{} || parsed.ptr == digits.data()
-        || parsed.ptr == digits.data() + digits.size() || *parsed.ptr != '.')
+    if (!parse_u32(rest.data(), rest.data() + dot, &layer_index))
         return std::numeric_limits<uint32_t>::max();
     return layer_index;
 }
@@ -971,26 +986,24 @@ static bool mapped_ple_embedding_shard(const std::string& name, const TensorData
 {
     if (!tensor.mapped_data || tensor.mapped_size == 0 || tensor.shape.size() != 2 || tensor.shape[0] == 0)
         return false;
-    const std::string_view canonical = name;
-    constexpr std::string_view prefix = "layers.";
-    constexpr std::string_view marker = ".ple.embedding_shard.";
-    if (!canonical.starts_with(prefix))
+    const StringView canonical = name;
+    const StringView prefix = "layers.";
+    const StringView marker = ".ple.embedding_shard.";
+    if (!str_starts_with(canonical.data(), canonical.size(), prefix.data(), prefix.size()))
         return false;
     const size_t separator = canonical.find(marker, prefix.size());
-    if (separator == std::string_view::npos)
+    if (separator == StringView::npos)
         return false;
-    const std::string_view layer_name = canonical.substr(prefix.size(), separator - prefix.size());
-    const std::string_view shard_name = canonical.substr(separator + marker.size());
+    const StringView layer_name = canonical.substr(prefix.size(), separator - prefix.size());
+    const StringView shard_name = canonical.substr(separator + marker.size());
     if (layer_name.empty() || shard_name.empty()
         || (layer_name.size() > 1 && layer_name.front() == '0')
         || (shard_name.size() > 1 && shard_name.front() == '0'))
         return false;
     uint32_t layer_index = 0;
     uint32_t shard_index = 0;
-    const auto layer = std::from_chars(layer_name.data(), layer_name.data() + layer_name.size(), layer_index);
-    const auto shard = std::from_chars(shard_name.data(), shard_name.data() + shard_name.size(), shard_index);
-    if (layer.ec != std::errc{} || layer.ptr != layer_name.data() + layer_name.size()
-        || shard.ec != std::errc{} || shard.ptr != shard_name.data() + shard_name.size()
+    if (!parse_u32(layer_name.data(), layer_name.data() + layer_name.size(), &layer_index)
+        || !parse_u32(shard_name.data(), shard_name.data() + shard_name.size(), &shard_index)
         || layer_index >= descriptor.layers.size())
         return false;
     const PleDescriptor& ple = descriptor.layers[layer_index].ple;
@@ -1022,10 +1035,9 @@ static Result<uint64_t> gr_release_size(const MoeModelDescriptor& descriptor,
     }
     // The strict continuous chain rejects FP8 rather than retaining a CPU
     // execution path. Do not predict its release for that unsupported case.
-    for (const auto& [name, tensor] : weights)
+    for (const auto& entry : weights)
     {
-        (void)name;
-        if (tensor.dtype == DType::Float8E4M3)
+        if (entry.second.dtype == DType::Float8E4M3)
             return uint64_t{0};
     }
 
@@ -1073,16 +1085,13 @@ static Result<uint64_t> gr_release_size(const MoeModelDescriptor& descriptor,
         }
     }
 
-    struct MappedOwner
-    {
-        uint64_t bytes = 0;
-        bool retained = false;
-    };
     std::map<std::shared_ptr<const uint8_t>, MappedOwner, std::owner_less<std::shared_ptr<const uint8_t>>> owners;
     uint64_t released = 0;
-    for (const auto& [name, tensor] : weights)
+    for (const auto& entry : weights)
     {
-        const bool release = released_names.contains(name);
+        const std::string& name = entry.first;
+        const TensorData& tensor = entry.second;
+        const bool release = released_names.find(name) != released_names.end();
         if (tensor.mapped_data)
         {
             auto& owner = owners[tensor.mapped_data];
@@ -1107,9 +1116,9 @@ static Result<uint64_t> gr_release_size(const MoeModelDescriptor& descriptor,
             return total.error();
         released = total.value();
     }
-    for (const auto& [owner, state] : owners)
+    for (const auto& entry : owners)
     {
-        (void)owner;
+        const MappedOwner& state = entry.second;
         if (!state.retained)
         {
             // A tied embedding or any other surviving alias retains the
@@ -1128,16 +1137,12 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
                                         uint64_t& max_cache_pair_size)
 {
     const uint32_t expert_host_layers = plan.expert_host_layers;
-    struct MappedExpertSize
-    {
-        uint64_t total = 0;
-        uint64_t raw = 0;
-        uint64_t metadata = 0;
-    };
     // WeightMapping owns these names for the lifetime of this local aggregation.
-    std::map<std::string_view, MappedExpertSize> expert_sizes;
-    for (const auto& [name, tensor] : weights)
+    std::map<StringView, MappedExpertSize> expert_sizes;
+    for (const auto& entry : weights)
     {
+        const std::string& name = entry.first;
+        const TensorData& tensor = entry.second;
         uint64_t bytes = tensor.dtype == DType::Int4
                              ? int4_storage_bytes(tensor)
                              : tensor.mapped_size
@@ -1187,7 +1192,7 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
             const size_t end = name.find('.', marker + 9);
             if (end == std::string::npos)
                 return Error{ErrorCode::InvalidModel, "invalid canonical Expert tensor name: " + name};
-            MappedExpertSize& expert_size = expert_sizes[std::string_view(name.data(), end)];
+            MappedExpertSize& expert_size = expert_sizes[StringView(name.data(), end)];
             auto total = checked_add(expert_size.total, bytes, "mapped Expert weights");
             if (!total)
                 return total.error();
@@ -1209,7 +1214,7 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
                 plan.estimated_gpu_expert_size = gpu_total.value();
             }
             const bool deferred_bf16 = is_deferred_f32_bf16(tensor);
-            const bool mapped_bfloat16 = name.ends_with(".weight")
+            const bool mapped_bfloat16 = str_ends_with(name, ".weight")
                                          && tensor.dtype == DType::BFloat16 && tensor.mapped_data;
             if (tensor.dtype == DType::MxFp4 || is_qnk_dtype(tensor.dtype) || mapped_bfloat16 || deferred_bf16)
             {
@@ -1276,9 +1281,9 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
             plan.estimated_owned_dense_size = owned_total.value();
         }
     }
-    for (const auto& [name, expert_size] : expert_sizes)
+    for (const auto& entry : expert_sizes)
     {
-        (void)name;
+        const MappedExpertSize& expert_size = entry.second;
         auto total = checked_add(plan.estimated_expert_size, expert_size.total, "mapped Expert weights");
         if (!total)
             return total.error();

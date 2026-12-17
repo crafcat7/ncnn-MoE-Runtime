@@ -1,12 +1,12 @@
 #ifndef NCNN_MOE_MAPPEDFILE_H
 #define NCNN_MOE_MAPPEDFILE_H
 
+#include "ncnn/moe/compat.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 
 namespace ncnn {
@@ -15,28 +15,27 @@ namespace moe {
 class MappedFileRange final : public std::enable_shared_from_this<MappedFileRange>
 {
 public:
-    [[nodiscard]] static Result<std::shared_ptr<MappedFileRange>> open(const std::filesystem::path& path, uint64_t offset, uint64_t byte_count);
+    NCNN_MOE_NODISCARD static Result<std::shared_ptr<MappedFileRange>> open(const FilePath& path, uint64_t offset, uint64_t byte_count);
 
     ~MappedFileRange();
 
-    MappedFileRange(const MappedFileRange&) = delete;
-    MappedFileRange& operator=(const MappedFileRange&) = delete;
-
-    [[nodiscard]] const uint8_t* data() const noexcept
+    NCNN_MOE_NODISCARD const uint8_t* data() const noexcept
     {
         return data_ptr;
     }
 
-    [[nodiscard]] size_t size() const noexcept
+    NCNN_MOE_NODISCARD size_t size() const noexcept
     {
         return data_size;
     }
 
-    [[nodiscard]] MxFp4ByteBuffer share_bytes();
-    [[nodiscard]] std::shared_ptr<const uint8_t> share_data();
+    NCNN_MOE_NODISCARD MxFp4ByteBuffer share_bytes();
+    NCNN_MOE_NODISCARD std::shared_ptr<const uint8_t> share_data();
     void prefault() const noexcept;
 
 private:
+    MappedFileRange(const MappedFileRange&);
+    MappedFileRange& operator=(const MappedFileRange&);
     MappedFileRange();
 
     void* view = nullptr;

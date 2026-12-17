@@ -122,6 +122,7 @@ endif()
 set(NCNN_MOE_SOURCES
     src/backends/capabilities.cpp
     src/backends/dispatch.cpp
+    src/backends/vulkan/expert/host_offload.cpp
     # Execution
     src/engine/cpu.cpp
     src/engine/executor.cpp
@@ -129,7 +130,9 @@ set(NCNN_MOE_SOURCES
     src/engine/expert.cpp
     src/engine/expertbackend.cpp
     src/engine/modelloader.cpp
+    src/engine/platform.cpp
     src/engine/runtime.cpp
+    src/engine/sampler.cpp
     src/engine/scheduler.cpp
     src/engine/session.cpp
     # Graph
@@ -203,6 +206,7 @@ set(NCNN_MOE_SOURCES
     src/storage/expertcache.cpp
     src/storage/expertresidency.cpp
     src/storage/expertcache_victim.cpp
+    src/storage/filepath.cpp
     src/storage/mappedfile.cpp
     src/storage/weightstore.cpp
 )
@@ -455,7 +459,7 @@ endif()
 add_library(ncnn::moe ALIAS ncnn_moe)
 set_target_properties(ncnn_moe PROPERTIES EXPORT_NAME moe)
 
-target_compile_features(ncnn_moe PUBLIC cxx_std_20)
+target_compile_features(ncnn_moe PUBLIC cxx_std_11)
 target_include_directories(ncnn_moe
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -628,7 +632,6 @@ if(TARGET ncnn)
             src/backends/vulkan/expert/dispatch.cpp
             src/backends/vulkan/expert/ffn_region.cpp
             src/backends/vulkan/expert/shared_ffn.cpp
-            src/backends/vulkan/expert/host_offload.cpp
             src/backends/vulkan/net/layer_head.cpp
             src/backends/vulkan/net/latent_layer.cpp
             src/backends/vulkan/net/memory.cpp
@@ -679,8 +682,7 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/bfloat16_rms_norm_projection.comp
         src/kernels/vulkan/bfloat16_row_rms.comp
         src/kernels/vulkan/bfloat16_swiglu_down.comp
-        src/kernels/vulkan/bfloat16_tile_64x64.comp
-        src/kernels/vulkan/bfloat16_tile_32x64.comp
+        src/kernels/vulkan/bfloat16_tile.comp
         src/kernels/vulkan/fp32_to_bf16.comp
         src/kernels/vulkan/float8_projection.comp
         src/kernels/vulkan/float8_quantize.comp
@@ -699,12 +701,16 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/mamba2_ssm.comp
         src/kernels/vulkan/mamba2_group_norm.comp
         src/kernels/vulkan/residual_ple.comp
+        src/kernels/vulkan/gated_residual_up_gate.comp
+        src/kernels/vulkan/gated_residual_post_norm.comp
         src/kernels/vulkan/qsa_norm_rope.comp
+        src/kernels/vulkan/qsa_pair_rotate_cache.comp
         src/kernels/vulkan/qsa_cache_write.comp
         src/kernels/vulkan/qsa_pool.comp
         src/kernels/vulkan/qsa_scores.comp
         src/kernels/vulkan/qsa_select.comp
         src/kernels/vulkan/qsa_attention.comp
+        src/kernels/vulkan/qsa_attention_prefill.comp
         src/kernels/vulkan/qsa_attention_merge.comp
         src/kernels/vulkan/qsa_copy.comp
         src/kernels/vulkan/activation_rms_norm.comp
@@ -737,9 +743,15 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/mxfp4_route_aggregation.comp
         src/kernels/vulkan/qnk_projection.comp
         src/kernels/vulkan/qnk_expert_grouped.comp
+        src/kernels/vulkan/qnk_expert_gemm.comp
+        src/kernels/vulkan/ggml_q8_0_matmul.comp
         src/kernels/vulkan/qnk_decode_q8.comp
         src/kernels/vulkan/qnk_decode_bf16.comp
+        src/kernels/vulkan/float16_gemm_cm2.comp
+        src/kernels/vulkan/fp32_to_f16.comp
+        src/kernels/vulkan/qnk_matrix_decode_f16.comp
         src/kernels/vulkan/qnk_swiglu.comp
+        src/kernels/vulkan/qnk_swiglu_grouped.comp
         src/kernels/vulkan/host_offload.comp
         src/kernels/vulkan/host_offload_accum.comp
     )
@@ -757,15 +769,23 @@ if(NCNN_MOE_WITH_VULKAN)
         endif()
         set(NCNN_MOE_SHADER_HEADER
             "${CMAKE_CURRENT_BINARY_DIR}/kernels/vulkan/${NCNN_MOE_SHADER_NAME}.comp.hex.h")
+        # Inline local GLSL helpers so the runtime compiler needs no source files.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NCNN_MOE_SHADER_PATH}")
+        get_filename_component(NCNN_MOE_SHADER_DIR "${NCNN_MOE_SHADER_PATH}" DIRECTORY)
+        file(STRINGS "${NCNN_MOE_SHADER_PATH}" NCNN_MOE_SHADER_INCLUDES
+            REGEX "^#include \"[a-zA-Z0-9_]+[.]glsl\"$")
+        list(TRANSFORM NCNN_MOE_SHADER_INCLUDES REPLACE "^#include \"(.*)\"$" "${NCNN_MOE_SHADER_DIR}/\\1")
         add_custom_command(
             OUTPUT "${NCNN_MOE_SHADER_HEADER}"
             COMMAND ${CMAKE_COMMAND}
                 -DSHADER_SRC=${NCNN_MOE_SHADER_PATH}
+                "-DSHADER_INCLUDES=${NCNN_MOE_SHADER_INCLUDES}"
                 -DSHADER_COMP_HEADER=${NCNN_MOE_SHADER_HEADER}
                 -DSHADER_VARIABLE=${NCNN_MOE_SHADER_NAME}_shader
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ncnn_moe_generate_shader_comp_header.cmake"
             DEPENDS
                 "${NCNN_MOE_SHADER_PATH}"
+                ${NCNN_MOE_SHADER_INCLUDES}
                 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ncnn_moe_generate_shader_comp_header.cmake"
             COMMENT "Preprocessing MoE Vulkan shader ${NCNN_MOE_SHADER_NAME}.comp"
             VERBATIM
@@ -797,53 +817,43 @@ endif()
 if(NCNN_MOE_BUILD_TESTS)
     enable_testing()
 
-    add_executable(ncnn_moe_tests
+    add_library(ncnn_moe_testutil STATIC
+        tests/testutil.cpp
         tests/modeladapter_fixture.cpp
-        tests/test_batch_combine.cpp
-        tests/test_dense.cpp
-        tests/test_int4.cpp
-        tests/test_quant_archive.cpp
-        tests/test_native_awq.cpp
-        tests/test_nemotronh.cpp
-        tests/test_runtime_main.cpp
-        tests/test_runtime_continuation.cpp
-        tests/test_runtime_cpu_kernels.cpp
-        tests/test_runtime_deepseek.cpp
-        tests/test_runtime_generation.cpp
-        tests/test_runtime_graph_adapter.cpp
-        tests/test_runtime_linear_vulkan.cpp
-        tests/test_runtime_prefill_session.cpp
-        tests/test_runtime_quant_cpu.cpp
-        tests/test_runtime_qwen.cpp
-        tests/test_qwen4_moe.cpp
-        tests/test_runtime_multimodal.cpp
-        tests/test_runtime_storage_cache.cpp
     )
-    target_link_libraries(ncnn_moe_tests PRIVATE ncnn::moe)
-    target_compile_features(ncnn_moe_tests PRIVATE cxx_std_20)
-    target_include_directories(ncnn_moe_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_compile_definitions(ncnn_moe_tests PRIVATE
+    target_link_libraries(ncnn_moe_testutil PUBLIC ncnn::moe)
+    target_include_directories(ncnn_moe_testutil PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_compile_definitions(ncnn_moe_testutil PUBLIC
         NCNN_MOE_WITH_NCNN=$<BOOL:${NCNN_MOE_WITH_NCNN}>
         NCNN_MOE_WITH_VULKAN=$<BOOL:${NCNN_MOE_WITH_VULKAN}>
     )
-    macro(ncnn_moe_add_suite_test suite)
-        add_test(NAME ncnn_moe_${suite} COMMAND ncnn_moe_tests --suite ${suite})
-    endmacro()
-    foreach(NCNN_MOE_SUITE IN ITEMS
-            cpu_kernels quant_cpu linear_vulkan storage_cache
-            graph_adapter prefill_session continuation generation
-            deepseek qwen operators nemotronh multimodal)
-        ncnn_moe_add_suite_test(${NCNN_MOE_SUITE})
-    endforeach()
-    if(UNIX)
-        # Isolate the low-FD regression in its own process.
-        add_test(NAME ncnn_moe_mapped_file_low_fd COMMAND ncnn_moe_tests --mapped-file)
-    endif()
 
-    foreach(NCNN_MOE_MODEL_TEST IN ITEMS qwen3 qwen_dense gguf q8_0 gguf_blocks gguf_mxfp4_cache gguf_tokenizer)
+    macro(ncnn_moe_add_test name)
+        add_executable(ncnn_moe_${name}_test tests/test_${name}.cpp)
+        target_link_libraries(ncnn_moe_${name}_test PRIVATE ncnn_moe_testutil)
+        add_test(NAME ncnn_moe_${name} COMMAND ncnn_moe_${name}_test)
+    endmacro()
+
+    ncnn_moe_add_test(linear)
+    ncnn_moe_add_test(attention)
+    ncnn_moe_add_test(format_quant)
+    # CPU reference checks for shader math and weight layouts, also on CPU-only builds.
+    ncnn_moe_add_test(vulkan_numerics)
+    ncnn_moe_add_test(storage_cache)
+    ncnn_moe_add_test(session)
+    # Keep the allocation failure simulation in its own executable.
+    ncnn_moe_add_test(session_alloc)
+    set_tests_properties(ncnn_moe_session_alloc PROPERTIES TIMEOUT 60)
+    ncnn_moe_add_test(models)
+    ncnn_moe_add_test(multimodal)
+
+    foreach(NCNN_MOE_MODEL_TEST IN ITEMS qwen3 qwen_dense gguf_tokenizer)
         add_executable(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test tests/test_${NCNN_MOE_MODEL_TEST}.cpp)
         target_link_libraries(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE ncnn::moe)
-        target_compile_features(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE cxx_std_20)
+        target_compile_features(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE cxx_std_11)
         target_compile_definitions(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE
             NCNN_MOE_WITH_NCNN=$<BOOL:${NCNN_MOE_WITH_NCNN}>
             NCNN_MOE_WITH_VULKAN=$<BOOL:${NCNN_MOE_WITH_VULKAN}>
@@ -908,7 +918,7 @@ if(NCNN_MOE_BUILD_EXAMPLES)
         PRIVATE ncnn::moe)
     target_compile_features(
         ncnn_moe_worker
-        PRIVATE cxx_std_20)
+        PRIVATE cxx_std_11)
     target_include_directories(
         ncnn_moe_worker
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -954,15 +964,19 @@ install(TARGETS ncnn_moe
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES
+    include/ncnn/moe/compat.h
     include/ncnn/moe/modeladapter.h
     include/ncnn/moe/modeldescriptor.h
     include/ncnn/moe/model.h
     include/ncnn/moe/multimodal.h
     include/ncnn/moe/option.h
+    include/ncnn/moe/platform.h
     include/ncnn/moe/result.h
     include/ncnn/moe/runtime.h
+    include/ncnn/moe/sampler.h
     include/ncnn/moe/scheduler.h
     include/ncnn/moe/session.h
+    include/ncnn/moe/statistics.h
     include/ncnn/moe/types.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ncnn/moe
 )

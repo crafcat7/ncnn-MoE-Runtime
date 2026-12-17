@@ -36,10 +36,10 @@ struct BackendCapabilities
     VulkanBackendCaps vulkan;
 };
 
-[[nodiscard]] BackendCapabilities query_backend_capabilities(uint32_t vulkan_device_index = automatic_vulkan_device_index) noexcept;
+NCNN_MOE_NODISCARD BackendCapabilities query_backend_capabilities(uint32_t vulkan_device_index = automatic_vulkan_device_index) noexcept;
 
-[[nodiscard]] size_t resolve_vulkan_expert_min_rows(const BackendCapabilities& caps,
-                                                    HybridMode hybrid_mode) noexcept;
+NCNN_MOE_NODISCARD size_t resolve_vulkan_expert_min_rows(const BackendCapabilities& caps,
+                                                         HybridMode hybrid_mode) noexcept;
 
 } // namespace moe
 } // namespace ncnn

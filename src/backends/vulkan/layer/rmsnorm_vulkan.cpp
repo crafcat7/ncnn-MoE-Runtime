@@ -4,7 +4,6 @@
 #include "kernels/vulkan/activation_rms_norm.comp.hex.h"
 #include "ncnn/moe/types.h"
 
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -30,7 +29,9 @@ RmsNorm_vulkan::RmsNorm_vulkan()
 {
 }
 
-RmsNorm_vulkan::~RmsNorm_vulkan() = default;
+RmsNorm_vulkan::~RmsNorm_vulkan()
+{
+}
 
 std::shared_ptr<RmsNorm_vulkan> RmsNorm_vulkan::create(const TensorData& weight,
                                                        float epsilon,
@@ -65,7 +66,7 @@ std::shared_ptr<RmsNorm_vulkan> RmsNorm_vulkan::create(const TensorData& weight,
     impl.constants[3].f = weight_offset;
     impl.constants[4].u32 = workgroup_size;
 
-    constexpr uint32_t required_subgroup_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    const uint32_t required_subgroup_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     ncnn::Option compile_opt = opt;
     compile_opt.use_subgroup_ops = opt.use_subgroup_ops
                                    && (impl.context->device()->info.support_subgroup_ops() & required_subgroup_ops)
@@ -92,35 +93,50 @@ std::shared_ptr<RmsNorm_vulkan> RmsNorm_vulkan::create(const TensorData& weight,
     if (f32_src.empty())
         return {};
 
-    const std::lock_guard<std::mutex> lock(impl.context->command_mutex());
-    if (!create_pipeline(impl.context, f32_src.c_str(), static_cast<int>(f32_src.size()),
-                         compile_opt, shader_variant, pipe_variant,
-                         static_cast<int>(workgroup_size), impl.pipe[0], specs))
-        return {};
-
-    if ((impl.columns & 1u) == 0u)
+    Mutex& cmd_mutex = impl.context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
     {
-        const std::string& bf16_src = variants[add_norm ? 3 : 2];
-        if (!bf16_src.empty())
+        if (create_pipeline(impl.context, f32_src.c_str(), static_cast<int>(f32_src.size()),
+                            compile_opt, shader_variant, pipe_variant,
+                            static_cast<int>(workgroup_size), impl.pipe[0], specs))
         {
-            (void)create_pipeline(impl.context, bf16_src.c_str(), static_cast<int>(bf16_src.size()),
-                                  compile_opt, shader_variant, pipe_variant,
-                                  static_cast<int>(workgroup_size), impl.pipe[1], specs);
+            if ((impl.columns & 1u) == 0u)
+            {
+                const std::string& bf16_src = variants[add_norm ? 3 : 2];
+                if (!bf16_src.empty())
+                {
+                    (void)create_pipeline(impl.context, bf16_src.c_str(), static_cast<int>(bf16_src.size()),
+                                          compile_opt, shader_variant, pipe_variant,
+                                          static_cast<int>(workgroup_size), impl.pipe[1], specs);
+                }
+            }
+
+            ncnn::VkWeightStagingAllocator staging(impl.context->device());
+            ncnn::Option upload_opt = opt;
+            upload_opt.blob_vkallocator = weight_allocator ? weight_allocator : impl.context->blob_allocator();
+            upload_opt.workspace_vkallocator = upload_opt.blob_vkallocator;
+            upload_opt.staging_vkallocator = &staging;
+
+            ncnn::VkTransfer cmd(impl.context->device());
+            cmd.record_upload(values, impl.weight, upload_opt);
+            if (!impl.weight.empty() && cmd.submit_and_wait() == 0)
+            {
+                rearm_read(impl.weight);
+                ok = true;
+            }
         }
     }
-
-    ncnn::VkWeightStagingAllocator staging(impl.context->device());
-    ncnn::Option upload_opt = opt;
-    upload_opt.blob_vkallocator = weight_allocator ? weight_allocator : impl.context->blob_allocator();
-    upload_opt.workspace_vkallocator = upload_opt.blob_vkallocator;
-    upload_opt.staging_vkallocator = &staging;
-
-    ncnn::VkTransfer cmd(impl.context->device());
-    cmd.record_upload(values, impl.weight, upload_opt);
-    if (impl.weight.empty() || cmd.submit_and_wait() != 0)
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    if (!ok)
         return {};
 
-    rearm_read(impl.weight);
     return result;
 }
 

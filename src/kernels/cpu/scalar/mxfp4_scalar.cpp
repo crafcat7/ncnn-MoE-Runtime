@@ -1,14 +1,30 @@
 #include "kernels/cpu/scalar/scalar_internal.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
 #include <immintrin.h>
 #endif
+
+#define NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(function_name, row_pair_function)                                                                     \
+    static void function_name(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, uint32_t row_pair_count, const float* input,      \
+                              size_t input_stride, size_t token_count, float* first_output, size_t first_pair_stride, size_t first_token_stride,    \
+                              float* second_output, size_t second_pair_stride, size_t second_token_stride) noexcept                                 \
+    {                                                                                                                                               \
+        const size_t packed_row_bytes = static_cast<size_t>(block_count) * 16;                                                                      \
+        for (uint32_t pair = 0; pair < row_pair_count; ++pair)                                                                                      \
+        {                                                                                                                                           \
+            const size_t first_row = static_cast<size_t>(pair) * 2;                                                                                 \
+            row_pair_function(packed + first_row * packed_row_bytes, scales + first_row * block_count, packed + (first_row + 1) * packed_row_bytes, \
+                              scales + (first_row + 1) * block_count, block_count, input, input_stride, token_count,                                \
+                              first_output + static_cast<size_t>(pair) * first_pair_stride, first_token_stride,                                     \
+                              second_output + static_cast<size_t>(pair) * second_pair_stride, second_token_stride);                                 \
+        }                                                                                                                                           \
+    }
 
 namespace ncnn {
 namespace moe {
@@ -77,7 +93,7 @@ static const std::array<float, 256>& scale_table()
 
 static float scalar_dot(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input) noexcept
 {
-    static constexpr float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+    static const float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     const std::array<float, 256>& scales_by_exponent = scale_table();
     float sum = 0.0f;
     for (uint32_t block_index = 0; block_index < block_count; ++block_index)
@@ -99,7 +115,7 @@ static float scalar_dot(const uint8_t* packed, const uint8_t* scales, uint32_t b
 static void scalar_gemm_row(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input, size_t input_stride, size_t token_count,
                             float* output, size_t output_stride) noexcept
 {
-    static constexpr float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+    static const float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     const std::array<float, 256>& scales_by_exponent = scale_table();
     for (size_t token_index = 0; token_index < token_count; ++token_index)
         output[token_index * output_stride] = 0.0f;
@@ -128,7 +144,7 @@ static void scalar_matmul_rows2(const uint8_t* first_packed, const uint8_t* firs
                                 uint32_t block_count, const float* input, size_t input_stride, size_t token_count, float* first_output,
                                 size_t first_output_stride, float* second_output, size_t second_output_stride) noexcept
 {
-    static constexpr float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
+    static const float values[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     const std::array<float, 256>& scales_by_exponent = scale_table();
     for (size_t token_index = 0; token_index < token_count; ++token_index)
     {
@@ -164,7 +180,7 @@ static void scalar_matmul_rows2(const uint8_t* first_packed, const uint8_t* firs
     }
 }
 
-static constexpr int8_t mxfp4_integer_values[16] = {
+static const int8_t mxfp4_integer_values[16] = {
     0, 1, 2, 3, 4, 6, 8, 12,
     0, -1, -2, -3, -4, -6, -8, -12};
 
@@ -183,7 +199,7 @@ static void scalar_mxfp4_q8_quantize(const float* source, int8_t* values, float*
         const float inverse_scale = 1.0f / scale;
         for (uint32_t column = begin; column < end; ++column)
         {
-            const float normalized = std::clamp(source[column] * inverse_scale, -127.0f, 127.0f);
+            const float normalized = clamp_f32(source[column] * inverse_scale, -127.0f, 127.0f);
             values[column] = static_cast<int8_t>(std::lrintf(normalized));
         }
         for (uint32_t column = end; column < begin + 32 && column < columns; ++column)
@@ -214,12 +230,12 @@ static float scalar_mxfp4_q8_dot(const uint8_t* packed, const uint8_t* scales, u
     return sum;
 }
 
-static constexpr uint32_t mxfp4_q8_packed_block_bytes(uint32_t tile_rows) noexcept
+static inline uint32_t mxfp4_q8_packed_block_bytes(uint32_t tile_rows) noexcept
 {
     return tile_rows * (1 + 16);
 }
 
-static constexpr uint32_t mxfp4_q8_packed_chunk_bytes(uint32_t tile_rows) noexcept
+static inline uint32_t mxfp4_q8_packed_chunk_bytes(uint32_t tile_rows) noexcept
 {
     return tile_rows;
 }
@@ -404,22 +420,6 @@ void scalar_mxfp4_q8_packed_gemm(const uint8_t* packed,
     }
 }
 
-#define NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(function_name, row_pair_function)                                                                     \
-    static void function_name(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, uint32_t row_pair_count, const float* input,      \
-                              size_t input_stride, size_t token_count, float* first_output, size_t first_pair_stride, size_t first_token_stride,    \
-                              float* second_output, size_t second_pair_stride, size_t second_token_stride) noexcept                                 \
-    {                                                                                                                                               \
-        const size_t packed_row_bytes = static_cast<size_t>(block_count) * 16;                                                                      \
-        for (uint32_t pair = 0; pair < row_pair_count; ++pair)                                                                                      \
-        {                                                                                                                                           \
-            const size_t first_row = static_cast<size_t>(pair) * 2;                                                                                 \
-            row_pair_function(packed + first_row * packed_row_bytes, scales + first_row * block_count, packed + (first_row + 1) * packed_row_bytes, \
-                              scales + (first_row + 1) * block_count, block_count, input, input_stride, token_count,                                \
-                              first_output + static_cast<size_t>(pair) * first_pair_stride, first_token_stride,                                     \
-                              second_output + static_cast<size_t>(pair) * second_pair_stride, second_token_stride);                                 \
-        }                                                                                                                                           \
-    }
-
 NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(scalar_matmul_row_pairs, scalar_matmul_rows2)
 
 void register_scalar_mxfp4_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept
@@ -447,3 +447,5 @@ void register_scalar_mxfp4_macro_ops(CpuMacroOps& macro_ops) noexcept
 
 } // namespace moe
 } // namespace ncnn
+
+#undef NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL

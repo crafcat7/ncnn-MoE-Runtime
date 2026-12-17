@@ -32,6 +32,10 @@ set(NCNN_MOE_STYLE_ERRORS "")
 # --- Source policy ------------------------------------------------------------
 # These regex checks do not parse C++ or resolve transitive includes.
 foreach(SOURCE_FILE IN LISTS NCNN_MOE_STYLE_FILES)
+    file(READ "${SOURCE_FILE}" NCNN_MOE_BOM_HEX LIMIT 3 HEX)
+    if(NCNN_MOE_BOM_HEX STREQUAL "efbbbf")
+        string(APPEND NCNN_MOE_STYLE_ERRORS "${RELATIVE_FILE}: UTF-8 BOM is not allowed\n")
+    endif()
     file(READ "${SOURCE_FILE}" SOURCE_TEXT)
     # Normalize CRLF for line-anchored checks without rewriting source files.
     string(REPLACE "\r\n" "\n" SOURCE_TEXT "${SOURCE_TEXT}")
@@ -113,8 +117,46 @@ foreach(SOURCE_FILE IN LISTS NCNN_MOE_STYLE_FILES)
         string(REPLACE "template<bool paired>\nstatic void qnk_gemm("
             "static void qnk_gemm(" TEMPLATE_CHECK_TEXT "${TEMPLATE_CHECK_TEXT}")
     endif()
-    if(NOT RELATIVE_FILE STREQUAL "include/ncnn/moe/result.h" AND TEMPLATE_CHECK_TEXT MATCHES "template[ \t]*<")
+    if(NOT (RELATIVE_FILE STREQUAL "include/ncnn/moe/result.h"
+            OR RELATIVE_FILE STREQUAL "include/ncnn/moe/compat.h")
+       AND TEMPLATE_CHECK_TEXT MATCHES "template[ \t]*<")
         string(APPEND NCNN_MOE_STYLE_ERRORS "${RELATIVE_FILE}: avoid templates when a concrete implementation is sufficient\n")
+    endif()
+
+    string(FIND "${SOURCE_TEXT}" "namespace ncnn" NCNN_MOE_NS_POS)
+    if(NOT NCNN_MOE_NS_POS EQUAL -1)
+        string(SUBSTRING "${SOURCE_TEXT}" ${NCNN_MOE_NS_POS} -1 NCNN_MOE_AFTER_NS_TEXT)
+        if(NCNN_MOE_AFTER_NS_TEXT MATCHES "(^|\n)[ \t]*#[ \t]*define[ \t]+")
+            string(APPEND NCNN_MOE_STYLE_ERRORS
+                "${RELATIVE_FILE}: #define directives must appear before namespace ncnn\n")
+        endif()
+    endif()
+
+    if(RELATIVE_FILE MATCHES "^src/")
+        if(SOURCE_TEXT MATCHES "std::lock_guard[ \t]*<")
+            string(APPEND NCNN_MOE_STYLE_ERRORS
+                "${RELATIVE_FILE}: use explicit lock()/unlock() instead of std::lock_guard\n")
+        endif()
+        if(SOURCE_TEXT MATCHES "(^|\n)[ \t]*(class|struct)[ \t]+(Scoped[A-Z]|[A-Za-z0-9_]*Guard)([^A-Za-z0-9_]|$)")
+            string(APPEND NCNN_MOE_STYLE_ERRORS
+                "${RELATIVE_FILE}: avoid Scoped* / *Guard RAII classes; use explicit cleanup\n")
+        endif()
+        if(SOURCE_TEXT MATCHES "unique_ptr[ \t]*<[ \t]*void")
+            string(APPEND NCNN_MOE_STYLE_ERRORS
+                "${RELATIVE_FILE}: avoid unique_ptr<void> scope guards; use explicit cleanup\n")
+        endif()
+    endif()
+
+    if(SOURCE_TEXT MATCHES "\n[ \t]{8,}(struct|class)[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*(\\{|:|\n)")
+        string(APPEND NCNN_MOE_STYLE_ERRORS
+            "${RELATIVE_FILE}: do not define struct or class inside a function body\n")
+    endif()
+
+    if(RELATIVE_FILE MATCHES "^include/ncnn/moe/(platform|runtime|model|session|scheduler|sampler)\\.h$")
+        if(SOURCE_TEXT MATCHES "(ModelPtr|SessionPtr|BatchSchedulerPtr|Result<|std::shared_ptr|std::unique_ptr|std::function|std::future|std::mutex|std::unique_lock|Span<|StringView|Optional<|FilePath)")
+            string(APPEND NCNN_MOE_STYLE_ERRORS
+                "${RELATIVE_FILE}: public core header must keep the non-RAII C++03+ API\n")
+        endif()
     endif()
 endforeach()
 

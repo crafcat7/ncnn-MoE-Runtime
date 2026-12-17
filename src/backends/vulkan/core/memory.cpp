@@ -7,8 +7,8 @@
 namespace ncnn {
 namespace moe {
 
-static constexpr size_t k_small_max = 256 * 1024;
-static constexpr size_t k_small_slab = 4 * 1024 * 1024;
+static const size_t k_small_max = 256 * 1024;
+static const size_t k_small_slab = 4 * 1024 * 1024;
 
 VkWeightAllocator::VkWeightAllocator(const ncnn::VulkanDevice* device, size_t _block_size,
                                      uint64_t physical_limit_bytes)
@@ -33,196 +33,211 @@ ncnn::VkBufferMemory* VkWeightAllocator::fastMalloc(size_t size)
         return nullptr;
 
     const size_t aligned = ((size + alignment - 1) / alignment) * alignment;
-    const std::lock_guard<std::mutex> lock(mutex);
-
-    const auto take_range = [&](Block& block, std::list<Range>::iterator range) {
-        std::unique_ptr<Allocation> alloc;
-        if (spare_allocations)
-        {
-            alloc.reset(spare_allocations);
-            spare_allocations = spare_allocations->next;
-            --spare_alloc_count;
-        }
-        else
-        {
-            alloc = std::make_unique<Allocation>();
-        }
-
-        alloc->buffer = block.buffer;
-        alloc->offset = range->offset;
-        alloc->capacity = aligned;
-        alloc->memory = block.memory;
-        alloc->mapped_ptr = nullptr;
-        alloc->memory_type_index = buffer_memory_type_index;
-        alloc->access_flags = 0;
-        alloc->stage_flags = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        alloc->refcount = 0;
-        alloc->next = nullptr;
-
-        if (range->size == aligned)
-        {
-            block.used.splice(block.used.end(), block.free, range);
-            alloc->range = range;
-        }
-        else
-        {
-            // Acquire the list node before mutating free ranges for strong exception safety.
-            if (!spare_ranges.empty())
+    mutex.lock();
+    try
+    {
+        const auto take_range = [&](Block& block, std::list<Range>::iterator range) {
+            std::unique_ptr<Allocation> alloc;
+            if (spare_allocations)
             {
-                auto reused = spare_ranges.begin();
-                *reused = {range->offset, aligned};
-                block.used.splice(block.used.end(), spare_ranges, reused);
+                alloc.reset(spare_allocations);
+                spare_allocations = spare_allocations->next;
+                --spare_alloc_count;
             }
             else
             {
-                block.used.push_back({range->offset, aligned});
+                alloc = std::unique_ptr<Allocation>(new Allocation());
             }
 
-            alloc->range = std::prev(block.used.end());
-            range->offset += aligned;
-            range->size -= aligned;
-        }
+            alloc->buffer = block.buffer;
+            alloc->offset = range->offset;
+            alloc->capacity = aligned;
+            alloc->memory = block.memory;
+            alloc->mapped_ptr = nullptr;
+            alloc->memory_type_index = buffer_memory_type_index;
+            alloc->access_flags = 0;
+            alloc->stage_flags = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+            alloc->refcount = 0;
+            alloc->next = nullptr;
 
-        alloc->block = &block;
-        alloc->range->allocation = alloc.get();
-        ++live_allocations;
-        peak_live_allocations = std::max(peak_live_allocations, live_allocations);
-
-        return static_cast<ncnn::VkBufferMemory*>(alloc.release());
-    };
-
-    const bool use_classes = !retain_free_blocks && block_size > k_small_max * 4;
-    const bool want_small = use_classes && aligned <= k_small_max;
-
-    // Best-fit hole selection within matching size class minimizes external fragmentation.
-    Block* best_blk = nullptr;
-    std::list<Range>::iterator best_it;
-
-    for (const auto& block : blocks)
-    {
-        if (use_classes && block->small != want_small)
-            continue;
-        for (auto it = block->free.begin(); it != block->free.end(); ++it)
-        {
-            if (it->size >= aligned
-                && (!best_blk
-                    || it->size < best_it->size
-                    || (it->size == best_it->size && it->offset < best_it->offset)))
+            if (range->size == aligned)
             {
-                best_blk = block.get();
-                best_it = it;
+                block.used.splice(block.used.end(), block.free, range);
+                alloc->range = range;
+            }
+            else
+            {
+                // Acquire the list node before mutating free ranges for strong exception safety.
+                if (!spare_ranges.empty())
+                {
+                    auto reused = spare_ranges.begin();
+                    *reused = {range->offset, aligned};
+                    block.used.splice(block.used.end(), spare_ranges, reused);
+                }
+                else
+                {
+                    block.used.push_back({range->offset, aligned});
+                }
+
+                alloc->range = std::prev(block.used.end());
+                range->offset += aligned;
+                range->size -= aligned;
+            }
+
+            alloc->block = &block;
+            alloc->range->allocation = alloc.get();
+            ++live_allocations;
+            peak_live_allocations = std::max(peak_live_allocations, live_allocations);
+
+            return static_cast<ncnn::VkBufferMemory*>(alloc.release());
+        };
+
+        const bool use_classes = !retain_free_blocks && block_size > k_small_max * 4;
+        const bool want_small = use_classes && aligned <= k_small_max;
+
+        // Best-fit hole selection within matching size class minimizes external fragmentation.
+        Block* best_blk = nullptr;
+        std::list<Range>::iterator best_it;
+
+        for (const auto& block : blocks)
+        {
+            if (use_classes && block->small != want_small)
+                continue;
+            for (auto it = block->free.begin(); it != block->free.end(); ++it)
+            {
+                if (it->size >= aligned
+                    && (!best_blk
+                        || it->size < best_it->size
+                        || (it->size == best_it->size && it->offset < best_it->offset)))
+                {
+                    best_blk = block.get();
+                    best_it = it;
+                }
             }
         }
-    }
 
-    if (best_blk)
-        return take_range(*best_blk, best_it);
-
-    if (!allow_physical_growth)
-    {
-        if (limit_rejections != std::numeric_limits<uint64_t>::max())
-            ++limit_rejections;
-        return nullptr;
-    }
-
-    size_t cap = std::max(block_size, aligned);
-    if (want_small)
-        cap = std::min(block_size, std::max(k_small_slab, aligned));
-    else if (!retain_free_blocks && aligned < block_size)
-        cap = (block_size / aligned) * aligned;
-
-    if (physical_limit != 0 && (cap > physical_limit || allocated_bytes > physical_limit - cap))
-    {
-        (void)reclaim_empty_locked();
-        const uint64_t rem = physical_limit > allocated_bytes ? physical_limit - allocated_bytes : 0;
-        if (!retain_free_blocks && cap > aligned && rem >= aligned)
+        if (best_blk)
         {
-            const size_t step = want_small ? std::max<size_t>(alignment, 64 * 1024) : aligned;
-            cap = std::max(aligned, static_cast<size_t>((rem / step) * step));
+            ncnn::VkBufferMemory* result = take_range(*best_blk, best_it);
+            mutex.unlock();
+            return result;
         }
-    }
 
-    const uint32_t families[] = {
-        vkdev->info.compute_queue_family_index(),
-        vkdev->info.transfer_queue_family_index()};
-    const bool concurrent = families[0] != families[1];
-
-    auto try_alloc_block = [&](size_t target_cap, VkBuffer& out_buf, VkDeviceMemory& out_mem, VkDeviceSize& out_size) {
-        VkBufferCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        info.size = target_cap;
-        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        info.sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
-        info.queueFamilyIndexCount = concurrent ? 2 : 0;
-        info.pQueueFamilyIndices = concurrent ? families : nullptr;
-        if (vkCreateBuffer(vkdev->vkdevice(), &info, nullptr, &out_buf) != VK_SUCCESS)
-            return false;
-
-        VkMemoryRequirements req{};
-        vkGetBufferMemoryRequirements(vkdev->vkdevice(), out_buf, &req);
-        if ((physical_limit != 0 && (req.size > physical_limit || allocated_bytes > physical_limit - req.size))
-            || req.size > std::numeric_limits<uint64_t>::max() - allocated_bytes)
-        {
-            vkDestroyBuffer(vkdev->vkdevice(), out_buf, nullptr);
-            out_buf = VK_NULL_HANDLE;
-            return false;
-        }
-        if (buffer_memory_type_index == UINT32_MAX)
-            buffer_memory_type_index = vkdev->find_memory_index(req.memoryTypeBits,
-                                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                                                0,
-                                                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-        out_mem = allocate_memory(req.size, buffer_memory_type_index);
-        if (out_mem == VK_NULL_HANDLE)
-        {
-            (void)reclaim_empty_locked();
-            out_mem = allocate_memory(req.size, buffer_memory_type_index);
-        }
-        if (out_mem == VK_NULL_HANDLE || vkBindBufferMemory(vkdev->vkdevice(), out_buf, out_mem, 0) != VK_SUCCESS)
-        {
-            vkDestroyBuffer(vkdev->vkdevice(), out_buf, nullptr);
-            if (out_mem != VK_NULL_HANDLE)
-                vkFreeMemory(vkdev->vkdevice(), out_mem, nullptr);
-            out_buf = VK_NULL_HANDLE;
-            out_mem = VK_NULL_HANDLE;
-            return false;
-        }
-        out_size = req.size;
-        return true;
-    };
-
-    auto block = std::make_unique<Block>();
-    block->capacity = cap;
-    block->small = want_small;
-    if (!try_alloc_block(cap, block->buffer, block->memory, block->memory_size))
-    {
-        if (retain_free_blocks || cap <= aligned
-            || !try_alloc_block(aligned, block->buffer, block->memory, block->memory_size))
+        if (!allow_physical_growth)
         {
             if (limit_rejections != std::numeric_limits<uint64_t>::max())
                 ++limit_rejections;
+            mutex.unlock();
             return nullptr;
         }
-        block->capacity = aligned;
-    }
 
-    try
-    {
-        block->free.push_back({0, block->capacity});
-        blocks.push_back(std::move(block));
-        allocated_bytes += blocks.back()->memory_size;
+        size_t cap = std::max(block_size, aligned);
+        if (want_small)
+            cap = std::min(block_size, std::max(k_small_slab, aligned));
+        else if (!retain_free_blocks && aligned < block_size)
+            cap = (block_size / aligned) * aligned;
+
+        if (physical_limit != 0 && (cap > physical_limit || allocated_bytes > physical_limit - cap))
+        {
+            (void)reclaim_empty_locked();
+            const uint64_t rem = physical_limit > allocated_bytes ? physical_limit - allocated_bytes : 0;
+            if (!retain_free_blocks && cap > aligned && rem >= aligned)
+            {
+                const size_t step = want_small ? std::max<size_t>(alignment, 64 * 1024) : aligned;
+                cap = std::max(aligned, static_cast<size_t>((rem / step) * step));
+            }
+        }
+
+        const uint32_t families[] = {
+            vkdev->info.compute_queue_family_index(),
+            vkdev->info.transfer_queue_family_index()};
+        const bool concurrent = families[0] != families[1];
+
+        auto try_alloc_block = [&](size_t target_cap, VkBuffer& out_buf, VkDeviceMemory& out_mem, VkDeviceSize& out_size) {
+            VkBufferCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            info.size = target_cap;
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            info.sharingMode = concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+            info.queueFamilyIndexCount = concurrent ? 2 : 0;
+            info.pQueueFamilyIndices = concurrent ? families : nullptr;
+            if (vkCreateBuffer(vkdev->vkdevice(), &info, nullptr, &out_buf) != VK_SUCCESS)
+                return false;
+
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(vkdev->vkdevice(), out_buf, &req);
+            if ((physical_limit != 0 && (req.size > physical_limit || allocated_bytes > physical_limit - req.size))
+                || req.size > std::numeric_limits<uint64_t>::max() - allocated_bytes)
+            {
+                vkDestroyBuffer(vkdev->vkdevice(), out_buf, nullptr);
+                out_buf = VK_NULL_HANDLE;
+                return false;
+            }
+            if (buffer_memory_type_index == UINT32_MAX)
+                buffer_memory_type_index = vkdev->find_memory_index(req.memoryTypeBits,
+                                                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                                    0,
+                                                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            out_mem = allocate_memory(req.size, buffer_memory_type_index);
+            if (out_mem == VK_NULL_HANDLE)
+            {
+                (void)reclaim_empty_locked();
+                out_mem = allocate_memory(req.size, buffer_memory_type_index);
+            }
+            if (out_mem == VK_NULL_HANDLE || vkBindBufferMemory(vkdev->vkdevice(), out_buf, out_mem, 0) != VK_SUCCESS)
+            {
+                vkDestroyBuffer(vkdev->vkdevice(), out_buf, nullptr);
+                if (out_mem != VK_NULL_HANDLE)
+                    vkFreeMemory(vkdev->vkdevice(), out_mem, nullptr);
+                out_buf = VK_NULL_HANDLE;
+                out_mem = VK_NULL_HANDLE;
+                return false;
+            }
+            out_size = req.size;
+            return true;
+        };
+
+        auto block = std::unique_ptr<Block>(new Block());
+        block->capacity = cap;
+        block->small = want_small;
+        if (!try_alloc_block(cap, block->buffer, block->memory, block->memory_size))
+        {
+            if (retain_free_blocks || cap <= aligned
+                || !try_alloc_block(aligned, block->buffer, block->memory, block->memory_size))
+            {
+                if (limit_rejections != std::numeric_limits<uint64_t>::max())
+                    ++limit_rejections;
+                mutex.unlock();
+                return nullptr;
+            }
+            block->capacity = aligned;
+        }
+
+        try
+        {
+            block->free.push_back({0, block->capacity});
+            blocks.push_back(std::move(block));
+            allocated_bytes += blocks.back()->memory_size;
+        }
+        catch (...)
+        {
+            if (block)
+            {
+                vkDestroyBuffer(vkdev->vkdevice(), block->buffer, nullptr);
+                vkFreeMemory(vkdev->vkdevice(), block->memory, nullptr);
+            }
+            throw;
+        }
+
+        ncnn::VkBufferMemory* result = take_range(*blocks.back(), blocks.back()->free.begin());
+        mutex.unlock();
+        return result;
     }
     catch (...)
     {
-        if (block)
-        {
-            vkDestroyBuffer(vkdev->vkdevice(), block->buffer, nullptr);
-            vkFreeMemory(vkdev->vkdevice(), block->memory, nullptr);
-        }
+        mutex.unlock();
         throw;
     }
-
-    return take_range(*blocks.back(), blocks.back()->free.begin());
 }
 
 void VkWeightAllocator::fastFree(ncnn::VkBufferMemory* buffer)
@@ -230,7 +245,7 @@ void VkWeightAllocator::fastFree(ncnn::VkBufferMemory* buffer)
     if (!buffer)
         return;
 
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     auto* alloc = static_cast<Allocation*>(buffer);
     Block* block = alloc->block;
 
@@ -238,6 +253,7 @@ void VkWeightAllocator::fastFree(ncnn::VkBufferMemory* buffer)
     {
         // Disarmed by clear(); destroy the detached header safely.
         delete alloc;
+        mutex.unlock();
         return;
     }
 
@@ -301,7 +317,10 @@ void VkWeightAllocator::fastFree(ncnn::VkBufferMemory* buffer)
     }
 
     if (retain_free_blocks)
+    {
+        mutex.unlock();
         return;
+    }
 
     if (block->used.empty())
     {
@@ -326,6 +345,7 @@ void VkWeightAllocator::fastFree(ncnn::VkBufferMemory* buffer)
             blocks.erase(blocks.begin() + static_cast<std::ptrdiff_t>(self_idx));
         }
     }
+    mutex.unlock();
 }
 
 ncnn::VkImageMemory* VkWeightAllocator::fastMalloc(int, int, int, size_t, int)
@@ -339,7 +359,7 @@ void VkWeightAllocator::fastFree(ncnn::VkImageMemory*)
 
 void VkWeightAllocator::clear()
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
 
     for (const auto& block : blocks)
     {
@@ -367,30 +387,36 @@ void VkWeightAllocator::clear()
     live_allocations = 0;
     peak_live_allocations = 0;
     allocated_bytes = 0;
+    mutex.unlock();
 }
 
 uint64_t VkWeightAllocator::physical_bytes() const
 {
-    const std::lock_guard<std::mutex> lock(mutex);
-    return allocated_bytes;
+    mutex.lock();
+    const uint64_t result = allocated_bytes;
+    mutex.unlock();
+    return result;
 }
 
 uint64_t VkWeightAllocator::physical_limit_rejections() const
 {
-    const std::lock_guard<std::mutex> lock(mutex);
-    return limit_rejections;
+    mutex.lock();
+    const uint64_t result = limit_rejections;
+    mutex.unlock();
+    return result;
 }
 
 void VkWeightAllocator::set_graph_mode(bool allow_growth)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     retain_free_blocks = true;
     allow_physical_growth = allow_growth;
+    mutex.unlock();
 }
 
 void VkWeightAllocator::trim_free_blocks(uint64_t min_keep_bytes)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
 
     const Block* kept = nullptr;
     for (const auto& block : blocks)
@@ -402,6 +428,7 @@ void VkWeightAllocator::trim_free_blocks(uint64_t min_keep_bytes)
         }
     }
     (void)reclaim_empty_locked(kept);
+    mutex.unlock();
 }
 
 uint64_t VkWeightAllocator::reclaim_empty_locked(const Block* keep)
@@ -425,15 +452,17 @@ uint64_t VkWeightAllocator::reclaim_empty_locked(const Block* keep)
 
 uint64_t VkWeightAllocator::reclaim_empty()
 {
-    const std::lock_guard<std::mutex> lock(mutex);
-    return reclaim_empty_locked();
+    mutex.lock();
+    const uint64_t freed = reclaim_empty_locked();
+    mutex.unlock();
+    return freed;
 }
 
 // --- VkGraphAllocator --------------------------------------------------------
 
 VkGraphAllocator::VkGraphAllocator(const ncnn::VulkanDevice* device)
     : ncnn::VkAllocator(device),
-      pool(std::make_unique<VkWeightAllocator>(device, 64 * 1024))
+      pool(std::unique_ptr<VkWeightAllocator>(new VkWeightAllocator(device, 64 * 1024)))
 {
     mappable = false;
     coherent = false;
@@ -441,13 +470,25 @@ VkGraphAllocator::VkGraphAllocator(const ncnn::VulkanDevice* device)
     pool->set_graph_mode(true);
 }
 
-VkGraphAllocator::~VkGraphAllocator() = default;
+VkGraphAllocator::~VkGraphAllocator()
+{
+}
 
 ncnn::VkBufferMemory* VkGraphAllocator::fastMalloc(size_t size)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
-    ncnn::VkBufferMemory* buffer = pool->fastMalloc(size);
-    buffer_memory_type_index = pool->buffer_memory_type_index;
+    mutex.lock();
+    ncnn::VkBufferMemory* buffer = nullptr;
+    try
+    {
+        buffer = pool->fastMalloc(size);
+        buffer_memory_type_index = pool->buffer_memory_type_index;
+    }
+    catch (...)
+    {
+        mutex.unlock();
+        throw;
+    }
+    mutex.unlock();
     return buffer;
 }
 
@@ -467,20 +508,24 @@ void VkGraphAllocator::fastFree(ncnn::VkImageMemory*)
 
 void VkGraphAllocator::clear()
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     pool->clear();
     preparation_physical_size = 0;
     reserved_compute_size = 0;
     // Keep a previously sealed arena sealed until an explicit re-reservation.
     pool->set_graph_mode(!reserved);
+    mutex.unlock();
 }
 
 bool VkGraphAllocator::reserve(uint64_t bytes)
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
 
     if (reserved && bytes <= reserved_compute_size)
+    {
+        mutex.unlock();
         return true;
+    }
 
     if (!reserved)
         preparation_physical_size = pool->physical_bytes();
@@ -501,30 +546,39 @@ bool VkGraphAllocator::reserve(uint64_t bytes)
     catch (...)
     {
         pool->set_graph_mode(false);
+        mutex.unlock();
         return false;
     }
 
     pool->set_graph_mode(false);
     if (bytes != 0 && !warm)
+    {
+        mutex.unlock();
         return false;
+    }
 
     reserved_compute_size = bytes;
     reserved = true;
     buffer_memory_type_index = pool->buffer_memory_type_index;
+    mutex.unlock();
     return true;
 }
 
 VulkanGraphArenaSize VkGraphAllocator::physical_size() const
 {
-    const std::lock_guard<std::mutex> lock(mutex);
+    mutex.lock();
     const uint64_t total = pool->physical_bytes();
-    return {reserved ? preparation_physical_size : total, total};
+    const VulkanGraphArenaSize result = {reserved ? preparation_physical_size : total, total};
+    mutex.unlock();
+    return result;
 }
 
 bool VkGraphAllocator::sealed() const
 {
-    const std::lock_guard<std::mutex> lock(mutex);
-    return reserved;
+    mutex.lock();
+    const bool result = reserved;
+    mutex.unlock();
+    return result;
 }
 
 // --- VkStagingAllocator ------------------------------------------------------

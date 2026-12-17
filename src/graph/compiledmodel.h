@@ -94,7 +94,7 @@ struct SpeculativeModelPlan
     uint32_t markov_rank = 0;
     SpeculativeModelKind kind = SpeculativeModelKind::None;
 
-    [[nodiscard]] bool enabled() const noexcept
+    NCNN_MOE_NODISCARD bool enabled() const noexcept
     {
         return kind != SpeculativeModelKind::None
                && !net.layer_plans.empty()
@@ -106,7 +106,7 @@ struct SpeculativeModelPlan
 // command chains, Expert banks, per-session KV) before a Session exists. The
 // public SessionOptions default is zero, which resolves to this value (or 128
 // for CPU Gated DeltaNet prefill) inside Session.
-inline constexpr uint32_t default_prefill_rows = 512;
+static const uint32_t default_prefill_rows = 512;
 struct CompiledModel
 {
     MoeModelDescriptor descriptor;
@@ -154,7 +154,7 @@ struct CompiledModel
 };
 
 // Internal access to the compiled representation hidden by Model.
-[[nodiscard]] const CompiledModel& model_compiled(const Model& model) noexcept;
+NCNN_MOE_NODISCARD const CompiledModel& model_compiled(const Model& model) noexcept;
 
 } // namespace moe
 } // namespace ncnn

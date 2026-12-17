@@ -3,6 +3,8 @@
 
 #include "backends/vulkan/vulkan.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #if NCNN_MOE_WITH_VULKAN
 #include <allocator.h>
@@ -13,13 +15,10 @@
 #include <pipeline.h>
 
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include <initializer_list>
 #include <memory>
-#include <mutex>
-#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,14 +28,14 @@ namespace ncnn {
 class Layer;
 namespace moe {
 
-inline constexpr uint64_t vulkan_weight_block_size = 64 * 1024;
+static const uint64_t vulkan_weight_block_size = 64 * 1024;
 
-[[nodiscard]] inline uint64_t align_up(uint64_t value, uint64_t align) noexcept
+NCNN_MOE_NODISCARD inline uint64_t align_up(uint64_t value, uint64_t align) noexcept
 {
     return (value + align - 1) / align * align;
 }
 
-[[nodiscard]] inline uint64_t vulkan_kv_size(DType dtype, uint32_t device_index) noexcept
+NCNN_MOE_NODISCARD inline uint64_t vulkan_kv_size(DType dtype, uint32_t device_index) noexcept
 {
 #if NCNN_MOE_WITH_VULKAN
     if (dtype == DType::BFloat16 || dtype == DType::Float16)
@@ -56,7 +55,7 @@ inline constexpr uint64_t vulkan_weight_block_size = 64 * 1024;
 }
 
 // Devices without BF16 storage use FP16 instead of widening KV cache to FP32.
-[[nodiscard]] inline DType kv_device_dtype(DType dtype, uint32_t device_index) noexcept
+NCNN_MOE_NODISCARD inline DType kv_device_dtype(DType dtype, uint32_t device_index) noexcept
 {
     if (dtype == DType::BFloat16 && vulkan_kv_size(dtype, device_index) != sizeof(uint16_t))
         return vulkan_kv_size(DType::Float16, device_index) == sizeof(uint16_t) ? DType::Float16 : DType::Float32;
@@ -68,6 +67,7 @@ inline constexpr uint64_t vulkan_weight_block_size = 64 * 1024;
 class ActivationBuffer;
 class VkGraphAllocator;
 class VkKvAllocator;
+class VkWeightAllocator;
 class VkTransferPool;
 class VkComputeBatch;
 class VulkanContext;
@@ -75,10 +75,10 @@ struct TensorData;
 
 struct VulkanContextKey
 {
-    uint32_t device_index = 0;
-    uint64_t opt_flags = 0;
+    uint32_t device_index;
+    uint64_t opt_flags;
 
-    [[nodiscard]] bool operator==(const VulkanContextKey& other) const noexcept
+    NCNN_MOE_NODISCARD bool operator==(const VulkanContextKey& other) const noexcept
     {
         return device_index == other.device_index && opt_flags == other.opt_flags;
     }
@@ -86,7 +86,7 @@ struct VulkanContextKey
 
 struct VulkanContextKeyHash
 {
-    [[nodiscard]] size_t operator()(const VulkanContextKey& key) const noexcept
+    NCNN_MOE_NODISCARD size_t operator()(const VulkanContextKey& key) const noexcept
     {
         const size_t h1 = std::hash<uint32_t>{}(key.device_index);
         const size_t h2 = std::hash<uint64_t>{}(key.opt_flags);
@@ -97,29 +97,33 @@ struct VulkanContextKeyHash
 class AtomicCounter
 {
 public:
-    AtomicCounter() noexcept = default;
-    AtomicCounter(const AtomicCounter&) = delete;
-    AtomicCounter& operator=(const AtomicCounter&) = delete;
+    AtomicCounter() noexcept
+    {
+        value.init(0);
+    }
 
     AtomicCounter& operator++() noexcept
     {
-        value.fetch_add(1, std::memory_order_relaxed);
+        value.fetch_add(1);
         return *this;
     }
 
     AtomicCounter& operator+=(uint64_t amount) noexcept
     {
-        value.fetch_add(amount, std::memory_order_relaxed);
+        value.fetch_add(amount);
         return *this;
     }
 
-    [[nodiscard]] uint64_t load() const noexcept
+    NCNN_MOE_NODISCARD uint64_t load() const noexcept
     {
-        return value.load(std::memory_order_relaxed);
+        return value.load();
     }
 
 private:
-    std::atomic<uint64_t> value{0};
+    AtomicCounter(const AtomicCounter&);
+    AtomicCounter& operator=(const AtomicCounter&);
+
+    AtomicUint64 value;
 };
 
 struct VulkanRuntimeState
@@ -149,26 +153,34 @@ struct VulkanRuntimeState
 class VulkanRuntime
 {
 public:
-    VulkanRuntime() noexcept = default;
+    VulkanRuntime() noexcept
+    {
+        init_state.init(0);
+    }
 
 private:
     friend class VulkanContext;
     friend VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr& runtime) noexcept;
 
-    mutable std::mutex init_mutex;
-    bool init_attempted = false;
-    bool instance_ready = false;
+    mutable Mutex init_mutex;
+    AtomicInt32 init_state;
     VulkanRuntimeState state;
-    mutable std::mutex ctx_mutex;
+    mutable Mutex ctx_mutex;
     std::unordered_map<VulkanContextKey, std::weak_ptr<VulkanContext>, VulkanContextKeyHash> contexts;
 };
 
 struct VkTransferSlot
 {
-    std::mutex mutex;
-    ncnn::VkAllocator* staging_allocator = nullptr;
-    ncnn::VkCompute* command = nullptr;
-    bool command_used = false;
+    VkTransferSlot()
+        : staging_allocator(0), command(0), command_used(false)
+    {
+        in_use.init(0);
+    }
+
+    AtomicInt32 in_use;
+    ncnn::VkAllocator* staging_allocator;
+    ncnn::VkCompute* command;
+    bool command_used;
 
     ncnn::VkMat upload;
     ncnn::VkMat download;
@@ -187,94 +199,109 @@ struct VkTransferSlot
 class VkTransferLease
 {
 public:
-    VkTransferLease(VkTransferSlot& slot, std::unique_lock<std::mutex> lock);
+    VkTransferLease() noexcept
+        : transfer_slot(nullptr)
+    {
+    }
+    explicit VkTransferLease(VkTransferSlot& slot);
+    ~VkTransferLease();
 
-    VkTransferLease(const VkTransferLease&) = delete;
-    VkTransferLease& operator=(const VkTransferLease&) = delete;
-    VkTransferLease(VkTransferLease&&) noexcept = default;
-    VkTransferLease& operator=(VkTransferLease&&) noexcept = default;
+    VkTransferLease(VkTransferLease&& other) noexcept;
+    VkTransferLease& operator=(VkTransferLease&& other) noexcept;
 
-    [[nodiscard]] VkTransferSlot& slot() const noexcept
+    void release() noexcept;
+
+    NCNN_MOE_NODISCARD bool valid() const noexcept
+    {
+        return transfer_slot != nullptr;
+    }
+
+    NCNN_MOE_NODISCARD VkTransferSlot& slot() const noexcept
     {
         return *transfer_slot;
     }
 
 private:
-    VkTransferSlot* transfer_slot = nullptr;
-    std::unique_lock<std::mutex> lock;
+    VkTransferLease(const VkTransferLease&);
+    VkTransferLease& operator=(const VkTransferLease&);
+
+    VkTransferSlot* transfer_slot;
 };
 
 class VulkanContext
 {
 public:
-    VulkanContext(const VulkanContext&) = delete;
-    VulkanContext& operator=(const VulkanContext&) = delete;
     ~VulkanContext();
 
-    [[nodiscard]] static std::shared_ptr<VulkanContext> acquire(uint32_t device_index,
-                                                                const VulkanRuntimePtr& runtime,
-                                                                uint64_t opt_flags);
-    [[nodiscard]] static std::shared_ptr<VulkanContext> find(uint32_t device_index,
-                                                             const VulkanRuntimePtr& runtime,
-                                                             uint64_t opt_flags);
+    NCNN_MOE_NODISCARD static std::shared_ptr<VulkanContext> acquire(uint32_t device_index,
+                                                                     const VulkanRuntimePtr& runtime,
+                                                                     uint64_t opt_flags);
+    NCNN_MOE_NODISCARD static std::shared_ptr<VulkanContext> find(uint32_t device_index,
+                                                                  const VulkanRuntimePtr& runtime,
+                                                                  uint64_t opt_flags);
 
-    [[nodiscard]] ncnn::VulkanDevice* device() const noexcept
+    NCNN_MOE_NODISCARD ncnn::VulkanDevice* device() const noexcept
     { return vkdev; }
-    [[nodiscard]] ncnn::VkAllocator* blob_allocator() const noexcept
+    NCNN_MOE_NODISCARD ncnn::VkAllocator* blob_allocator() const noexcept
     { return blob_alloc; }
-    [[nodiscard]] ncnn::VkAllocator* staging_allocator() const noexcept
+    NCNN_MOE_NODISCARD ncnn::VkAllocator* staging_allocator() const noexcept
     { return staging_alloc; }
-    [[nodiscard]] VkKvAllocator* kv_allocator() const noexcept
+    NCNN_MOE_NODISCARD VkKvAllocator* kv_allocator() const noexcept
     { return kv_alloc.get(); }
-    [[nodiscard]] uint64_t optimization_flags() const noexcept
+    NCNN_MOE_NODISCARD uint64_t optimization_flags() const noexcept
     { return flags; }
-    [[nodiscard]] const VulkanRuntimePtr& runtime() const noexcept
+    NCNN_MOE_NODISCARD const VulkanRuntimePtr& runtime() const noexcept
     { return vulkan_runtime; }
-    [[nodiscard]] VulkanRuntimeState& runtime_state() noexcept
+    NCNN_MOE_NODISCARD VulkanRuntimeState& runtime_state() noexcept
     { return vulkan_runtime->state; }
-    [[nodiscard]] std::mutex& command_mutex() noexcept
+    NCNN_MOE_NODISCARD Mutex& command_mutex() noexcept
     { return command_lock; }
-    [[nodiscard]] VkTransferPool& transfer_pool() noexcept
+    NCNN_MOE_NODISCARD VkTransferPool& transfer_pool() noexcept
     { return *weight_transfer_pool; }
 
-    [[nodiscard]] bool support_direct_host_buffer(size_t size, DType dtype) const noexcept
+    NCNN_MOE_NODISCARD bool support_direct_host_buffer(size_t size, DType dtype) const noexcept
     {
         // UMA direct binding avoids staging copies for small FP32 inputs.
         return dtype == DType::Float32 && size <= 64 * 1024 && vkdev && vkdev->info.type() > 0;
     }
 
-    [[nodiscard]] bool graph_arena_sealed() const noexcept;
-    [[nodiscard]] bool reserve_graph_compute(uint64_t bytes);
-    [[nodiscard]] VulkanGraphArenaSize graph_compute_physical_size() const;
+    NCNN_MOE_NODISCARD bool graph_arena_sealed() const noexcept;
+    NCNN_MOE_NODISCARD bool reserve_graph_compute(uint64_t bytes);
+    NCNN_MOE_NODISCARD VulkanGraphArenaSize graph_compute_physical_size() const;
 
     // Persistent device-local scratch reused under command_mutex().
     // h == 0 yields a 1D view of w elements; h > 0 yields a 2D (w, h) view.
-    [[nodiscard]] ncnn::VkMat cm2_scratch(int w, int h, size_t elemsize);
-
-    [[nodiscard]] std::shared_ptr<const std::vector<uint32_t>> shader_binary(const char* src,
-                                                                             int len,
-                                                                             const ncnn::Option& opt,
-                                                                             uint64_t variant);
-    [[nodiscard]] std::shared_ptr<ncnn::Pipeline> find_pipeline(const char* src, uint64_t variant) const;
-    [[nodiscard]] std::shared_ptr<ncnn::Pipeline> cache_pipeline(const char* src, uint64_t variant,
-                                                                 std::shared_ptr<ncnn::Pipeline> pipe);
-
-    [[nodiscard]] VkTransferLease acquire_transfer_slot();
-
-    // IQ1/IQ2/IQ3 grid codebooks shared by IQ quantized projections.
-    // Lazily uploaded on first access; remains empty when unused.
-    [[nodiscard]] const ncnn::VkMat& iq_grids() const noexcept
+    NCNN_MOE_NODISCARD ncnn::VkMat cm2_scratch(int w, int h, size_t elemsize);
+    // persistent 12 MiB weight scratch for prefill decode to avoid mid-session reallocation
+    NCNN_MOE_NODISCARD ncnn::VkMat bf16_weight_scratch(uint64_t bytes);
+    // fixed capacity shared with projection chunking
+    static uint64_t bf16_weight_scratch_capacity() noexcept
     {
-        std::call_once(iq_grid_once, [this]() { load_iq_grids(); });
+        return uint64_t(12) * 1024u * 1024u;
+    }
+
+    NCNN_MOE_NODISCARD std::shared_ptr<const std::vector<uint32_t>> shader_binary(const char* src,
+                                                                                  int len,
+                                                                                  const ncnn::Option& opt,
+                                                                                  uint64_t variant);
+    NCNN_MOE_NODISCARD std::shared_ptr<ncnn::Pipeline> find_pipeline(const char* src, uint64_t variant) const;
+    NCNN_MOE_NODISCARD std::shared_ptr<ncnn::Pipeline> cache_pipeline(const char* src, uint64_t variant,
+                                                                      std::shared_ptr<ncnn::Pipeline> pipe);
+
+    NCNN_MOE_NODISCARD VkTransferLease acquire_transfer_slot();
+
+    // IQ1/IQ2/IQ3 grid codebooks shared by IQ quantized decoders. Uploaded eagerly at context init.
+    NCNN_MOE_NODISCARD const ncnn::VkMat& iq_grids() const noexcept
+    {
         return iq_grid_buffer;
     }
-    [[nodiscard]] bool has_iq_grids() const noexcept
+    NCNN_MOE_NODISCARD bool has_iq_grids() const noexcept
     {
-        return !iq_grids().empty();
+        return !iq_grid_buffer.empty();
     }
 
     // Lazily owned grouped host-expert offload state; caller holds command_mutex().
-    [[nodiscard]] const std::shared_ptr<void>& host_offload_state() const noexcept
+    NCNN_MOE_NODISCARD const std::shared_ptr<void>& host_offload_state() const noexcept
     {
         return host_offload_pool;
     }
@@ -286,10 +313,10 @@ public:
 private:
     struct ShaderKey
     {
-        const char* src = nullptr;
-        uint64_t variant = 0;
+        const char* src;
+        uint64_t variant;
 
-        [[nodiscard]] bool operator==(const ShaderKey& other) const noexcept
+        NCNN_MOE_NODISCARD bool operator==(const ShaderKey& other) const noexcept
         {
             return src == other.src && variant == other.variant;
         }
@@ -297,7 +324,7 @@ private:
 
     struct ShaderKeyHash
     {
-        [[nodiscard]] size_t operator()(const ShaderKey& key) const noexcept
+        NCNN_MOE_NODISCARD size_t operator()(const ShaderKey& key) const noexcept
         {
             const size_t h1 = std::hash<const void*>{}(static_cast<const void*>(key.src));
             const size_t h2 = std::hash<uint64_t>{}(key.variant);
@@ -305,15 +332,20 @@ private:
         }
     };
 
+    struct RetiredCallbackNode;
+    typedef void (*RetireFunc)(void* userdata);
+
     friend class VkComputeBatch;
     friend std::shared_ptr<ncnn::Layer> own_vk_layer(const std::shared_ptr<VulkanContext>& ctx,
                                                      ncnn::Layer* layer,
                                                      const ncnn::Option& opt);
 
+    VulkanContext(const VulkanContext&);
+    VulkanContext& operator=(const VulkanContext&);
     VulkanContext(ncnn::VulkanDevice* device, VulkanRuntimePtr runtime, uint64_t opt_flags);
     void release_resources() noexcept;
-    void load_iq_grids() const noexcept;
-    void retire(std::function<void()> fn) noexcept;
+    void load_iq_grids() noexcept;
+    void retire(RetireFunc fn, void* userdata) noexcept;
     void drain_retired() noexcept;
 
     // Reused under command_mutex(); each batch drains before releasing the lock.
@@ -328,28 +360,29 @@ private:
     // Growable device-local pool for long-lived KV rings and CM2 scratch.
     std::unique_ptr<VkKvAllocator> kv_alloc;
     ncnn::VkMat cm2_scratch_buffer;
+    ncnn::VkMat bf16_weight_scratch_buffer;
+    // Dedicated device allocator for the decoded-weight scratch: sharing the KV
+    // pool with it changed KV ring placement and slowed subsequent decode.
+    std::unique_ptr<VkWeightAllocator> bf16_weight_alloc;
     // Immutable IQ grid codebooks for native quantized decoders.
-    mutable std::once_flag iq_grid_once;
-    mutable ncnn::VkMat iq_grid_buffer;
+    ncnn::VkMat iq_grid_buffer;
 
-    std::mutex command_lock;
+    Mutex command_lock;
     std::shared_ptr<void> host_offload_pool;
     std::array<VkTransferSlot, 2> transfer_slots;
-    std::atomic<size_t> next_transfer_slot{0};
+    AtomicUint64 next_transfer_slot;
     std::unique_ptr<VkTransferPool> weight_transfer_pool;
 
-    mutable std::mutex pipeline_cache_mutex;
+    mutable Mutex pipeline_cache_mutex;
     std::unordered_map<ShaderKey, std::shared_ptr<const std::vector<uint32_t>>, ShaderKeyHash> shader_binaries;
     std::unordered_map<ShaderKey, std::shared_ptr<ncnn::Pipeline>, ShaderKeyHash> pipelines;
 
-    std::mutex retire_lock;
-    std::atomic<bool> has_retired{false};
-    std::vector<std::function<void()>> retired;
+    AtomicPtr retired_head;
 };
 
 // --- Common inline primitives ------------------------------------------------
 
-[[nodiscard]] inline size_t activation_variant(const ncnn::Option& opt) noexcept
+NCNN_MOE_NODISCARD inline size_t activation_variant(const ncnn::Option& opt) noexcept
 {
     if (opt.use_fp16_storage)
         return 1;
@@ -358,12 +391,12 @@ private:
     return 0;
 }
 
-[[nodiscard]] inline size_t act_element_size(const ncnn::Option& opt) noexcept
+NCNN_MOE_NODISCARD inline size_t act_element_size(const ncnn::Option& opt) noexcept
 {
     return activation_variant(opt) == 0 ? sizeof(float) : sizeof(uint16_t);
 }
 
-[[nodiscard]] inline ncnn::Option make_vk_opt(const VulkanContext& ctx)
+NCNN_MOE_NODISCARD inline ncnn::Option make_vk_opt(const VulkanContext& ctx)
 {
     ncnn::Option opt;
     opt.use_vulkan_compute = true;
@@ -392,7 +425,7 @@ inline void rearm_read(const ncnn::VkMat& mat) noexcept
     }
 }
 
-[[nodiscard]] inline ncnn::VkMat row_view(const ncnn::VkMat& src, size_t first_row, size_t rows)
+NCNN_MOE_NODISCARD inline ncnn::VkMat row_view(const ncnn::VkMat& src, size_t first_row, size_t rows)
 {
     if (src.empty() || src.dims != 2 || rows == 0
 #if NCNN_BATCH
@@ -433,17 +466,24 @@ inline ncnn::VkMat bind_host_out(ncnn::VkMat& staging)
 inline void record_dispatch(ncnn::VkCompute& cmd,
                             const std::shared_ptr<ncnn::Pipeline>& pipeline,
                             const std::vector<ncnn::VkMat>& bindings,
-                            std::vector<unsigned char> readonly,
+                            const std::vector<unsigned char>& readonly,
                             const std::vector<ncnn::vk_constant_type>& constants,
                             uint32_t groups,
-                            uint32_t rows = 1)
+                            uint32_t rows = 1, uint32_t depth = 1)
 {
     ncnn::VkMat dispatcher;
     dispatcher.w = static_cast<int>(static_cast<uint32_t>(pipeline->local_size_x()) * groups);
     dispatcher.h = static_cast<int>(rows);
-    dispatcher.c = 1;
+    dispatcher.c = static_cast<int>(depth);
     cmd.record_pipeline_readonly(pipeline.get(), bindings, readonly, constants, dispatcher);
 }
+
+void record_dispatch(ncnn::VkCompute& cmd,
+                     const std::shared_ptr<ncnn::Pipeline>& pipeline,
+                     std::initializer_list<ncnn::VkMat> values,
+                     std::initializer_list<unsigned char> flags,
+                     const std::vector<ncnn::vk_constant_type>& constants,
+                     uint32_t groups, uint32_t rows = 1, uint32_t depth = 1);
 
 // --- Command wait, staging, and pipeline utilities ---------------------------
 
@@ -455,7 +495,7 @@ int submit_wait(ncnn::VkCompute& cmd, const ncnn::VulkanDevice* probe_device);
 
 // Drains every queue in a family during legacy VkTransfer error recovery.
 void drain_queue_family(const ncnn::VulkanDevice* device, uint32_t family,
-                        std::span<VkQueue> queues) noexcept;
+                        Span<VkQueue> queues) noexcept;
 
 bool prepare_staging_batch(ncnn::VkMat& buf, size_t rows, uint32_t cols,
                            ncnn::VkAllocator* alloc, size_t elem_size = sizeof(float));
@@ -487,49 +527,49 @@ bool copy_staging_to_cpu_batch(ncnn::VkMat& staging, ActivationBuffer& output);
 
 // Distinct outputs required; only same-index input/output alias is permitted.
 bool copy_staging_to_cpu_batches(ncnn::VkMat& staging,
-                                 std::span<const ActivationBuffer*> inputs,
-                                 std::span<ActivationBuffer*> outputs,
+                                 Span<const ActivationBuffer*> inputs,
+                                 Span<ActivationBuffer*> outputs,
                                  uint32_t cols);
 
 bool prepare_float_upload(const TensorData& src, ncnn::Mat& dst);
 
-[[nodiscard]] std::string prefix_shader(const char* src, int len, const char* defines);
+NCNN_MOE_NODISCARD std::string prefix_shader(const char* src, int len, const char* defines);
 
 // Compiles and caches a compute pipeline owned by VulkanContext.
-[[nodiscard]] bool create_pipeline(const std::shared_ptr<VulkanContext>& ctx,
-                                   const char* src,
-                                   int len,
-                                   const ncnn::Option& opt,
-                                   uint64_t shader_variant,
-                                   uint64_t pipe_variant,
-                                   int lx,
-                                   std::shared_ptr<ncnn::Pipeline>& dst,
-                                   const std::vector<ncnn::vk_specialization_type>& specs = {},
-                                   int subgroup_size = 0,
-                                   int ly = 1,
-                                   int lz = 1,
-                                   bool lock_create = false);
+NCNN_MOE_NODISCARD bool create_pipeline(const std::shared_ptr<VulkanContext>& ctx,
+                                        const char* src,
+                                        int len,
+                                        const ncnn::Option& opt,
+                                        uint64_t shader_variant,
+                                        uint64_t pipe_variant,
+                                        int lx,
+                                        std::shared_ptr<ncnn::Pipeline>& dst,
+                                        const std::vector<ncnn::vk_specialization_type>& specs = {},
+                                        int subgroup_size = 0,
+                                        int ly = 1,
+                                        int lz = 1,
+                                        bool lock_create = false);
 
 // Variant that compiles from prefixed GLSL source while keying cache on base_src.
-[[nodiscard]] bool create_pipeline_prefixed(const std::shared_ptr<VulkanContext>& ctx,
-                                            const char* base_src,
-                                            int base_len,
-                                            const char* defines,
-                                            const ncnn::Option& opt,
-                                            uint64_t shader_variant,
-                                            uint64_t pipe_variant,
-                                            int lx,
-                                            std::shared_ptr<ncnn::Pipeline>& dst,
-                                            const std::vector<ncnn::vk_specialization_type>& specs = {},
-                                            int subgroup_size = 0,
-                                            int ly = 1,
-                                            int lz = 1);
+NCNN_MOE_NODISCARD bool create_pipeline_prefixed(const std::shared_ptr<VulkanContext>& ctx,
+                                                 const char* base_src,
+                                                 int base_len,
+                                                 const char* defines,
+                                                 const ncnn::Option& opt,
+                                                 uint64_t shader_variant,
+                                                 uint64_t pipe_variant,
+                                                 int lx,
+                                                 std::shared_ptr<ncnn::Pipeline>& dst,
+                                                 const std::vector<ncnn::vk_specialization_type>& specs = {},
+                                                 int subgroup_size = 0,
+                                                 int ly = 1,
+                                                 int lz = 1);
 
 // Wraps a Vulkan ncnn::Layer so destruction defers to VulkanContext teardown
 // or idle batch reset instead of locking command_mutex() in a deleter.
-[[nodiscard]] std::shared_ptr<ncnn::Layer> own_vk_layer(const std::shared_ptr<VulkanContext>& ctx,
-                                                        ncnn::Layer* layer,
-                                                        const ncnn::Option& opt);
+NCNN_MOE_NODISCARD std::shared_ptr<ncnn::Layer> own_vk_layer(const std::shared_ptr<VulkanContext>& ctx,
+                                                             ncnn::Layer* layer,
+                                                             const ncnn::Option& opt);
 
 void compute_yarn_inv_freq(uint32_t rope_dim, uint32_t active_dim, float theta,
                            float scale, float ntk_alpha, float ntk_beta,
@@ -540,7 +580,9 @@ void compute_yarn_inv_freq(uint32_t rope_dim, uint32_t active_dim, float theta,
 class VulkanRuntime
 {
 public:
-    VulkanRuntime() noexcept = default;
+    VulkanRuntime() noexcept
+    {
+    }
 };
 
 #endif // NCNN_MOE_WITH_VULKAN

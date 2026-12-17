@@ -2,6 +2,7 @@
 #define NCNN_MOE_ATTENTIONDECODE_VULKAN_H
 
 #include "backends/vulkan/core/context.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -36,18 +37,18 @@ struct AttentionDecodeCapabilities
 
 struct AttentionDecodeShape
 {
-    uint32_t query_heads = 0;
-    uint32_t kv_heads = 0;
-    uint32_t head_dimension = 0;
-    uint32_t kv_tokens = 0;
-    bool bfloat16_kv = false;
-    bool kv_storage_bfloat16 = true;
+    uint32_t query_heads;
+    uint32_t kv_heads;
+    uint32_t head_dimension;
+    uint32_t kv_tokens;
+    bool bfloat16_kv;
+    bool kv_storage_bfloat16;
 };
 
 struct AttentionDecodePlan
 {
     AttentionDecodePath path = AttentionDecodePath::Scalar;
-    AttentionDecodeShape shape;
+    AttentionDecodeShape shape{0, 0, 0, 0, false, true};
     uint32_t group_size = 0;
     uint32_t query_tile = 0;
     uint32_t kv_tile = 0;
@@ -63,9 +64,9 @@ struct AttentionDecodePlan
 
 // Workspace bound uses scratch_split_capacity since split count can decrease at tile boundaries.
 // Each split/head stores D numerator floats followed by max and sum.
-[[nodiscard]] inline bool make_attention_decode_plan(const AttentionDecodeCapabilities& capabilities,
-                                                     const AttentionDecodeShape& shape,
-                                                     AttentionDecodePlan& destination) noexcept
+NCNN_MOE_NODISCARD inline bool make_attention_decode_plan(const AttentionDecodeCapabilities& capabilities,
+                                                          const AttentionDecodeShape& shape,
+                                                          AttentionDecodePlan& destination) noexcept
 {
     destination = {};
     destination.shape = shape;
@@ -100,7 +101,7 @@ struct AttentionDecodePlan
     const uint64_t base_groups = query_groups * shape.kv_heads;
     const uint64_t blocks = divide_up(shape.kv_tokens, capabilities.kv_tile);
     // Multiple resident workgroups per SM hide K/V load latency.
-    constexpr uint64_t resident_workgroups_per_sm = 4;
+    const uint64_t resident_workgroups_per_sm = 4;
     const uint64_t desired_splits = divide_up(capabilities.device_parallelism * resident_workgroups_per_sm,
                                               base_groups);
     const uint64_t split_capacity = std::min({blocks, desired_splits,
@@ -136,28 +137,28 @@ struct AttentionDecodePlan
 
 #if NCNN_MOE_WITH_VULKAN
 
-[[nodiscard]] AttentionDecodeCapabilities query_attention_decode_capabilities(const ncnn::GpuInfo& info);
-[[nodiscard]] uint32_t query_attention_device_parallelism(const ncnn::GpuInfo& info);
+NCNN_MOE_NODISCARD AttentionDecodeCapabilities query_attention_decode_capabilities(const ncnn::GpuInfo& info);
+NCNN_MOE_NODISCARD uint32_t query_attention_device_parallelism(const ncnn::GpuInfo& info);
 
 class AttentionDecodeVulkan
 {
 public:
-    [[nodiscard]] bool create(const std::shared_ptr<VulkanContext>& context,
-                              const ncnn::Option& option,
-                              const AttentionDecodePlan& plan);
+    NCNN_MOE_NODISCARD bool create(const std::shared_ptr<VulkanContext>& context,
+                                   const ncnn::Option& option,
+                                   const AttentionDecodePlan& plan);
 
     // Caller owns command submission and retains workspace through completion.
-    [[nodiscard]] bool record(const AttentionDecodePlan& plan,
-                              const ncnn::VkMat& query,
-                              const ncnn::VkMat& key,
-                              const ncnn::VkMat& value,
-                              const ncnn::VkMat& sinks,
-                              bool attention_sink,
-                              float scale,
-                              ncnn::VkMat& output,
-                              ncnn::VkCompute& command,
-                              ncnn::VkAllocator* allocator,
-                              std::vector<ncnn::VkMat>& workspace) const;
+    NCNN_MOE_NODISCARD bool record(const AttentionDecodePlan& plan,
+                                   const ncnn::VkMat& query,
+                                   const ncnn::VkMat& key,
+                                   const ncnn::VkMat& value,
+                                   const ncnn::VkMat& sinks,
+                                   bool attention_sink,
+                                   float scale,
+                                   ncnn::VkMat& output,
+                                   ncnn::VkCompute& command,
+                                   ncnn::VkAllocator* allocator,
+                                   std::vector<ncnn::VkMat>& workspace) const;
 
 private:
     std::shared_ptr<VulkanContext> context;

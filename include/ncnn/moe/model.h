@@ -3,79 +3,118 @@
 
 #include "ncnn/moe/modeldescriptor.h"
 #include "ncnn/moe/multimodal.h"
-#include "ncnn/moe/result.h"
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/types.h"
 
-#include <memory>
+#include <stddef.h>
+#include <stdint.h>
+
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
 struct CompiledModel;
+class ModelPrivate;
 
-// Virtual visual-token range exposed by a multimodal tokenizer.
+// virtual visual-token range exposed by multimodal tokenizer
 struct VisionTokens
 {
-    uint32_t start = 0;
-    uint32_t count = 0;
+    VisionTokens()
+        : start(0), count(0)
+    {
+    }
 
-    [[nodiscard]] bool enabled() const noexcept
+    VisionTokens(uint32_t _start, uint32_t _count)
+        : start(_start), count(_count)
+    {
+    }
+
+    uint32_t start;
+    uint32_t count;
+
+    bool enabled() const
     {
         return count != 0;
     }
 };
 
+// compiled model, shared weights, and tokenizer/multimodal assets
 class Model
 {
 public:
-    [[nodiscard]] const MoeModelDescriptor& descriptor() const noexcept;
-    [[nodiscard]] HybridMode hybrid_mode() const noexcept;
-    [[nodiscard]] uint32_t vulkan_device_index() const noexcept;
-    [[nodiscard]] const std::vector<uint32_t>& vulkan_device_indices() const noexcept;
+    // empty init
+    Model();
+    // clear and destroy
+    ~Model();
 
-    // Format a UTF-8 JSON array of text messages with the model's chat template.
-    // Invalid UTF-8 is rejected; callers handle console or locale conversion.
-    // Tokenizer assets are loaded once with the model. An empty stop list
-    // means native text handling is unavailable; token-ID execution still works.
-    // reasoning_effort applies to Qwen4-family chat encodings only.
-    [[nodiscard]] Result<std::vector<int32_t>> encode(std::string_view messages,
-                                                      bool enable_thinking = true,
-                                                      std::string_view reasoning_effort = {},
-                                                      bool preserve_thinking = true) const;
-    // Encode plain text with the model tokenizer, without chat framing.
-    [[nodiscard]] Result<std::vector<int32_t>> encode_text(std::string_view text) const;
-    // Each text stream owns its pending UTF-8 bytes. Pass -1 and final=true
-    // to flush an incomplete final character without appending another token.
-    [[nodiscard]] Result<std::string> decode(int32_t token_id, std::string& pending, bool final = false) const;
-    [[nodiscard]] const std::vector<int32_t>& stop_tokens() const noexcept;
-    [[nodiscard]] bool plain_chat() const noexcept;
-    // Virtual visual tokens; count is zero when the model has no vision
-    // vocabulary.
-    [[nodiscard]] VisionTokens vision_tokens() const noexcept;
-    // Returns multimodal capability metadata.
-    [[nodiscard]] const MmInfo& mm_info() const noexcept;
-    // Encodes an uncompressed 24/32-bit BMP image.
-    [[nodiscard]] Result<VisOut> encode_bmp(std::span<const uint8_t> bmp) const;
-    // Encodes a sequence of uncompressed 24/32-bit BMP video frames.
-    [[nodiscard]] Result<VisOut> encode_bmp_frames(std::span<const std::span<const uint8_t>> bmps) const;
-    // Decodes discrete visual codes into a 24-bit BMP image buffer.
-    [[nodiscard]] Result<std::vector<uint8_t>> decode_bmp(std::span<const int32_t> codes, uint32_t h, uint32_t w) const;
-    // Encodes an uncompressed 16-bit PCM WAV audio clip.
-    [[nodiscard]] Result<AudOut> encode_wav(std::span<const uint8_t> wav) const;
+    bool empty() const;
+
+    // unload model weights and caches
+    void clear();
+
+    // return last error string, or empty string if none
+    const char* last_error() const;
+
+    const MoeModelDescriptor& descriptor() const;
+
+    HybridMode hybrid_mode() const;
+
+    uint32_t vulkan_device_index() const;
+
+    const std::vector<uint32_t>& vulkan_device_indices() const;
+
+    const std::vector<int32_t>& stop_tokens() const;
+
+    bool plain_chat() const;
+
+    VisionTokens vision_tokens() const;
+
+    const MmInfo& mm_info() const;
+
+    // encode plain UTF-8 text without chat framing
+    // return 0 if success
+    int encode_text(const char* text, size_t text_len, std::vector<int32_t>* out_tokens) const;
+
+    // encode UTF-8 JSON message array with chat template
+    // return 0 if success
+    int encode_chat(const char* messages,
+                    size_t messages_len,
+                    std::vector<int32_t>* out_tokens,
+                    bool enable_thinking = true,
+                    const char* reasoning_effort = 0,
+                    bool preserve_thinking = true) const;
+
+    // decode one token id with caller-owned pending UTF-8 state
+    // return 0 if success
+    int decode_token(int32_t token_id, std::string* pending, std::string* out_text, bool final = false) const;
+
+    // encode uncompressed 24/32-bit BMP image
+    // return 0 if success
+    int encode_bmp(const uint8_t* bmp_data, size_t bmp_size, VisOut* out) const;
+
+    // encode sequence of uncompressed 24/32-bit BMP frames
+    // return 0 if success
+    int encode_bmp_frames(const uint8_t* const* frames, const size_t* frame_sizes, size_t frame_count, VisOut* out) const;
+
+    // decode discrete visual codes into 24-bit BMP buffer
+    // return 0 if success
+    int decode_bmp(const int32_t* codes, size_t code_count, uint32_t h, uint32_t w, std::vector<uint8_t>* out_bmp) const;
+
+    // encode uncompressed 16-bit PCM WAV audio
+    // return 0 if success
+    int encode_wav(const uint8_t* wav_data, size_t wav_size, AudOut* out) const;
 
 private:
-    explicit Model(std::shared_ptr<const CompiledModel> _compiled);
+    Model(const Model&);
+    Model& operator=(const Model&);
 
-    std::shared_ptr<const CompiledModel> compiled;
+    ModelPrivate* const d;
 
     friend class Runtime;
     friend const CompiledModel& model_compiled(const Model& model) noexcept;
 };
-
-using ModelPtr = std::shared_ptr<Model>;
 
 } // namespace moe
 } // namespace ncnn

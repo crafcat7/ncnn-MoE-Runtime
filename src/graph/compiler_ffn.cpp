@@ -6,10 +6,10 @@
 #include "kernels/qnk.h"
 #include "models/tensornames.h"
 #include "storage/expertcache.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstdint>
 #include <limits>
-#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -206,8 +206,8 @@ Result<void> finalize_expert(WeightStore& weights,
                 combined_bias.shape = {packed_rows};
                 if (gate_bias.dtype == DType::Float32)
                 {
-                    const std::span<const float> gate_values = gate_bias.float32_values();
-                    const std::span<const float> up_values = up_bias.float32_values();
+                    const Span<const float> gate_values = gate_bias.float32_values();
+                    const Span<const float> up_values = up_bias.float32_values();
                     if (gate_values.size() != rows || up_values.size() != rows)
                         return Error{ErrorCode::InvalidModel, "invalid Qn_K gate/up F32 Expert bias data"};
                     combined_bias.float32_data.reserve(static_cast<size_t>(rows) * 2);
@@ -216,8 +216,8 @@ Result<void> finalize_expert(WeightStore& weights,
                 }
                 else
                 {
-                    const std::span<const uint16_t> gate_values = gate_bias.bfloat16_values();
-                    const std::span<const uint16_t> up_values = up_bias.bfloat16_values();
+                    const Span<const uint16_t> gate_values = gate_bias.bfloat16_values();
+                    const Span<const uint16_t> up_values = up_bias.bfloat16_values();
                     if (gate_values.size() != rows || up_values.size() != rows)
                         return Error{ErrorCode::InvalidModel, "invalid Qn_K gate/up BF16 Expert bias data"};
                     combined_bias.bfloat16_data.reserve(static_cast<size_t>(rows) * 2);

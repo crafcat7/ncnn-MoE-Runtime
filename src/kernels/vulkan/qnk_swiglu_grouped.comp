@@ -1,0 +1,87 @@
+#version 450
+
+// Grouped gated activation for the routed-Expert wave: one dispatch applies
+// SwiGLU/GeGLU/... to every Expert slot of a chunk. Slot rows live at
+// slot * rows_per_slot inside the chunk-contiguous projection buffers; the row
+// table supplies each slot's valid row count so padding rows are skipped.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer gate_up_blob
+{
+    float gate_up_data[];
+};
+layout(binding = 1) writeonly buffer activated_blob
+{
+    float activated_data[];
+};
+layout(binding = 2) readonly buffer up_blob
+{
+    float up_data[];
+};
+layout(binding = 3) readonly buffer row_table_blob
+{
+    uvec2 row_table[];
+};
+
+layout(constant_id = 0) const uint ACTIVATION = 1u;
+layout(constant_id = 1) const uint HAS_LIMIT = 0u;
+layout(constant_id = 2) const uint PACKED_MODE = 1u;
+
+layout(push_constant) uniform parameter
+{
+    uint intermediate_columns;
+    uint rows_per_slot;
+    float activation_limit;
+    uint row_table_base;
+    uint expert_count;
+}
+p;
+
+float gelu_tanh(float x)
+{
+    return 0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+}
+
+float eval_gated(uint token, uint column)
+{
+    if (ACTIVATION == 4u)
+    {
+        const uint base = token * p.intermediate_columns;
+        const float value = max(gate_up_data[base + column], 0.0);
+        return value * value;
+    }
+    const bool separate = PACKED_MODE == 2u;
+    const uint row_stride = separate ? p.intermediate_columns : (p.intermediate_columns * 2u);
+    const uint base = token * row_stride;
+    const uint gate_index = PACKED_MODE != 0u ? base + column : base + column * 2u;
+    const uint up_index = PACKED_MODE != 0u ? base + p.intermediate_columns + column : base + column * 2u + 1u;
+    float gate = gate_up_data[gate_index];
+    float up = separate ? up_data[base + column] : gate_up_data[up_index];
+    if (HAS_LIMIT != 0u)
+    {
+        gate = min(gate, p.activation_limit);
+        up = clamp(up, -p.activation_limit, p.activation_limit);
+    }
+    if (ACTIVATION == 0u)
+        return (gate / (1.0 + exp(-1.702 * gate))) * (up + 1.0);
+    if (ACTIVATION == 3u)
+        return gelu_tanh(gate) * up;
+    return (gate / (1.0 + exp(-gate))) * up;
+}
+
+void main()
+{
+    const uint slot = gl_WorkGroupID.z;
+    if (slot >= p.expert_count)
+        return;
+    const uint local_row = gl_WorkGroupID.y;
+    const uvec2 range = row_table[p.row_table_base + slot];
+    const uint rows = range.y - range.x;
+    if (local_row >= rows)
+        return;
+    const uint column = gl_GlobalInvocationID.x;
+    if (column >= p.intermediate_columns)
+        return;
+    const uint token = slot * p.rows_per_slot + local_row;
+    activated_data[token * p.intermediate_columns + column] = eval_gated(token, column);
+}

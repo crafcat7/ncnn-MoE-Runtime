@@ -19,6 +19,7 @@
 #include "kernels/bfloat16.h"
 #include "kernels/qnk.h"
 #include "storage/weightstore.h"
+#include "ncnn/moe/platform.h"
 
 #include <gpu.h>
 
@@ -201,7 +202,7 @@ static uint32_t effective_submission_rows(const CompiledModel& model, uint32_t o
     {
         // Live replanning may narrow the budget, but a copied model that
         // overrides the prepared value must not inherit a wider one.
-        const uint32_t live = model.graph_resources->resident_submission_rows.load(std::memory_order_acquire);
+        const uint32_t live = static_cast<uint32_t>(model.graph_resources->resident_submission_rows.load());
         if (live != 0)
             return model.resident_submission_rows != 0
                        ? std::min(live, model.resident_submission_rows)
@@ -300,10 +301,10 @@ bool bf16_projection_supported(const CompiledModel& compiled,
 // INT8 dense matrices execute as an owned BF16 device expansion, so their
 // single-binding payload needs the same 32-wide subgroup and storage-buffer
 // range limits as native BF16 weights.
-[[nodiscard]] static bool int8_projection_supported(const CompiledModel& compiled,
-                                                    const TensorData& matrix,
-                                                    uint64_t alignment,
-                                                    uint32_t device_index)
+NCNN_MOE_NODISCARD static bool int8_projection_supported(const CompiledModel& compiled,
+                                                         const TensorData& matrix,
+                                                         uint64_t alignment,
+                                                         uint32_t device_index)
 {
     if (Bfloat16Linear_vulkan::int8_storage_bytes(matrix, alignment) == 0)
         return false;
@@ -1227,8 +1228,9 @@ const GpuResourcePlan* ResourcePlanner::find(uint32_t device) const
 Result<bool> prepare_resource_group(CompiledModel& model, ResourcePlanner& resources,
                                     uint32_t device, GpuResourceRequest request,
                                     CompiledLayerPlan* layer, const std::string& operation,
-                                    const std::function<Result<void>()>& prepare,
-                                    const std::function<bool()>& supported,
+                                    ResourcePrepareFunc prepare,
+                                    ResourceSupportedFunc supported,
+                                    void* userdata,
                                     bool allow_budget_fallback)
 {
     // Zero denotes a capability decision made before selecting a GPU product.
@@ -1250,8 +1252,8 @@ Result<bool> prepare_resource_group(CompiledModel& model, ResourcePlanner& resou
     CompiledLayerPlan previous_layer;
     if (layer)
         previous_layer = *layer;
-    const auto prepared = prepare();
-    const bool executable = prepared && supported();
+    const auto prepared = prepare(userdata);
+    const bool executable = prepared && supported(userdata);
     const bool allocation_fits = executable && resources.allocation_fits(device, request);
     if (!prepared || !executable || !allocation_fits)
     {
@@ -1274,7 +1276,7 @@ Result<GpuResourceRequest> attention_resource_request(const CompiledModel& model
 {
     const AttentionBlockPlan& attention = layer.attention;
     const uint32_t device = layer.vulkan_device_index;
-    GpuResourceRequest request;
+    GpuResourceRequest request{};
     const uint64_t session_state_size = attention_session_state_size(model, attention, device);
     if (session_state_size == UINT64_MAX)
         return Error{ErrorCode::InvalidArgument, "Vulkan Attention state size exceeds the allocation range"};
@@ -1951,10 +1953,11 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
             // one normalized upload. Its gathered allocation is counted here;
             // the retained upload and final aggregate are opaque node scratch.
             // Shared and dense FFN own independent host-normalized operands.
-            const std::pair<uint32_t, uint32_t> key{device, host_normalized ? consumer.id : invalid_layer_id};
-            auto [it, inserted] = copies.try_emplace(key, starts[consumer_id], positions[consumer_id]);
-            if (!inserted)
-                it->second.second = std::max(it->second.second, positions[consumer_id]);
+            const std::pair<uint32_t, uint32_t> key(device, host_normalized ? consumer.id : invalid_layer_id);
+            const std::pair<uint32_t, uint32_t> span(starts[consumer_id], positions[consumer_id]);
+            auto inserted = copies.emplace(key, span);
+            if (!inserted.second)
+                inserted.first->second.second = std::max(inserted.first->second.second, positions[consumer_id]);
             uint64_t consumed = elements;
             if (consumer.kind == LayerKind::LmHead)
                 consumed = saturating_multiply_u64(logits_rows, model.descriptor.hidden_size);
@@ -1981,8 +1984,10 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
             if (!ret)
                 return ret.error();
         }
-        for (const auto& [key, lifetime] : copies)
+        for (const auto& copy_item : copies)
         {
+            const std::pair<uint32_t, uint32_t>& key = copy_item.first;
+            const std::pair<uint32_t, uint32_t>& lifetime = copy_item.second;
             const uint32_t device = key.first;
             auto ret = append_graph_buffer(buffers, device, copy_elements[key],
                                            std::max<uint64_t>(4, gpu_buffer_alignment(model, device)), lifetime.first, lifetime.second);
@@ -2217,7 +2222,7 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compil
                 return plan.error();
             for (const auto& device : plan.value().devices)
             {
-                auto target = std::find_if(result.prefill.devices.begin(), result.prefill.devices.end(), [&](const auto& candidate) {
+                auto target = std::find_if(result.prefill.devices.begin(), result.prefill.devices.end(), [&](const GraphMemoryDevice& candidate) {
                     return candidate.device_index == device.device_index;
                 });
                 if (target == result.prefill.devices.end())
@@ -2300,8 +2305,10 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compil
                 growth[device] = std::max(growth[device], previous);
             }
     }
-    for (const auto& [device, bytes] : states)
+    for (const auto& state_item : states)
     {
+        const uint32_t device = state_item.first;
+        const uint64_t bytes = state_item.second;
         const uint64_t peak = saturating_add_u64(bytes, growth[device]);
         if (peak == UINT64_MAX)
             return Error{ErrorCode::InvalidArgument, "Vulkan graph Session state exceeds the allocation range"};

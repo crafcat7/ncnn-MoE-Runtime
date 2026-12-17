@@ -9,10 +9,10 @@
 #include "storage/expertcache.h"
 #include "storage/mappedfile.h"
 #include "tensornames.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -21,8 +21,6 @@
 #include <limits>
 #include <memory>
 #include <sstream>
-#include <span>
-#include <string_view>
 #include <utility>
 
 namespace ncnn {
@@ -190,7 +188,7 @@ static bool append_json_codepoint(uint32_t codepoint, std::string& output)
     return true;
 }
 
-static bool parse_json_hex_escape(std::string_view json, size_t& position, uint32_t& codepoint)
+static bool parse_json_hex_escape(StringView json, size_t& position, uint32_t& codepoint)
 {
     if (json.size() - position < 4)
         return false;
@@ -207,7 +205,7 @@ static bool parse_json_hex_escape(std::string_view json, size_t& position, uint3
     return true;
 }
 
-bool parse_json_string(std::string_view json,
+bool parse_json_string(StringView json,
                        size_t& position,
                        std::string* decoded)
 {
@@ -328,7 +326,7 @@ bool parse_json_string(std::string_view json,
     return false;
 }
 
-static bool is_json_number(std::string_view value) noexcept
+static bool is_json_number(StringView value) noexcept
 {
     size_t position = 0;
     if (position < value.size() && value[position] == '-')
@@ -374,7 +372,7 @@ static bool is_json_number(std::string_view value) noexcept
     return position == value.size();
 }
 
-bool parse_json_value(std::string_view json, size_t& position)
+bool parse_json_value(StringView json, size_t& position)
 {
     enum : uint8_t
     {
@@ -458,70 +456,70 @@ bool parse_json_value(std::string_view json, size_t& position)
             while (position < json.size() && !is_space(json[position])
                    && json[position] != ',' && json[position] != ']' && json[position] != '}')
                 ++position;
-            const std::string_view token = json.substr(start, position - start);
+            const StringView token = json.substr(start, position - start);
             if (token != "true" && token != "false" && token != "null" && !is_json_number(token))
                 return false;
         }
     }
 }
 
-std::optional<std::string_view> find_manifest_member(std::string_view json,
-                                                     std::string_view key)
+Optional<StringView> find_manifest_member(StringView json,
+                                          StringView key)
 {
     size_t position = 0;
     position = skip_space(json, position);
     if (position >= json.size() || json[position++] != '{')
-        return std::nullopt;
+        return nullopt;
     position = skip_space(json, position);
     if (position < json.size() && json[position] == '}')
-        return std::nullopt;
+        return nullopt;
 
     while (position < json.size())
     {
         std::string name;
         if (!parse_json_string(json, position, &name))
-            return std::nullopt;
+            return nullopt;
         position = skip_space(json, position);
         if (position >= json.size() || json[position++] != ':')
-            return std::nullopt;
+            return nullopt;
         position = skip_space(json, position);
         const size_t value_start = position;
         if (!parse_json_value(json, position))
-            return std::nullopt;
+            return nullopt;
         const size_t value_end = position;
         size_t delimiter = value_end;
         delimiter = skip_space(json, delimiter);
         if (delimiter >= json.size() || (json[delimiter] != ',' && json[delimiter] != '}'))
-            return std::nullopt;
-        if (std::string_view(name) == key)
+            return nullopt;
+        if (StringView(name) == key)
             return json.substr(value_start, value_end - value_start);
 
         position = delimiter;
         if (position >= json.size())
-            return std::nullopt;
+            return nullopt;
         if (json[position] == '}')
-            return std::nullopt;
+            return nullopt;
         if (json[position++] != ',')
-            return std::nullopt;
+            return nullopt;
         position = skip_space(json, position);
         if (position >= json.size() || json[position] == '}')
-            return std::nullopt;
+            return nullopt;
     }
-    return std::nullopt;
+    return nullopt;
 }
 
-std::optional<std::string> find_manifest_member(const std::string& json,
-                                                const std::string& key)
+Optional<std::string> find_manifest_member(const std::string& json,
+                                           const std::string& key)
 {
-    const std::optional<std::string_view> value = find_manifest_member(std::string_view(json), std::string_view(key));
+    const Optional<StringView> value = find_manifest_member(StringView(json), StringView(key));
     if (!value)
-        return std::nullopt;
+        return nullopt;
     return std::string(*value);
 }
 
 Result<std::string> read_manifest_object(const std::string& json, const std::string& key, const char* prefix)
 {
-    const std::optional<std::string_view> value = find_manifest_member(std::string_view(json), std::string_view(key));
+    const Optional<StringView> value = find_manifest_member(StringView(json), StringView(key));
     if (!value)
         return Error{ErrorCode::InvalidModel, std::string(prefix) + "manifest is missing object field: " + key};
 
@@ -530,7 +528,7 @@ Result<std::string> read_manifest_object(const std::string& json, const std::str
     return std::string(*value);
 }
 
-static bool is_json_uint(std::string_view value) noexcept
+static bool is_json_uint(StringView value) noexcept
 {
     if (value.empty())
         return false;
@@ -548,15 +546,14 @@ static bool is_json_uint(std::string_view value) noexcept
 
 Result<uint32_t> read_manifest_uint32(const std::string& json, const std::string& key, const char* prefix)
 {
-    const std::optional<std::string_view> value = find_manifest_member(std::string_view(json), std::string_view(key));
+    const Optional<StringView> value = find_manifest_member(StringView(json), StringView(key));
     if (!value)
         return Error{ErrorCode::InvalidModel, std::string(prefix) + "manifest is missing integer field: " + key};
     if (!is_json_uint(*value))
         return Error{ErrorCode::InvalidModel, "invalid " + std::string(prefix) + "integer field: " + key};
 
-    unsigned long long parsed_value = 0;
-    const auto parsed = std::from_chars(value->data(), value->data() + value->size(), parsed_value);
-    if (parsed.ec != std::errc() || parsed.ptr != value->data() + value->size())
+    uint64_t parsed_value = 0;
+    if (!parse_u64(value->data(), value->data() + value->size(), &parsed_value))
         return Error{ErrorCode::InvalidModel, "invalid " + std::string(prefix) + "integer field: " + key};
     if (parsed_value > std::numeric_limits<uint32_t>::max())
         return Error{ErrorCode::InvalidModel, std::string(prefix) + "manifest integer is out of range: " + key};
@@ -565,7 +562,7 @@ Result<uint32_t> read_manifest_uint32(const std::string& json, const std::string
 
 Result<std::string> read_manifest_string(const std::string& json, const std::string& key, const char* prefix)
 {
-    const std::optional<std::string_view> value = find_manifest_member(std::string_view(json), std::string_view(key));
+    const Optional<StringView> value = find_manifest_member(StringView(json), StringView(key));
     if (!value)
         return Error{ErrorCode::InvalidModel, std::string(prefix) + "manifest is missing string field: " + key};
 
@@ -583,7 +580,7 @@ Result<std::string> read_manifest_string(const std::string& json, const std::str
 
 Result<float> read_manifest_float(const std::string& json, const std::string& key, const char* prefix)
 {
-    const std::optional<std::string_view> value = find_manifest_member(std::string_view(json), std::string_view(key));
+    const Optional<StringView> value = find_manifest_member(StringView(json), StringView(key));
     if (!value)
         return Error{ErrorCode::InvalidModel, std::string(prefix) + "manifest is missing numeric field: " + key};
     if (!is_json_number(*value))
@@ -605,7 +602,7 @@ Result<float> read_manifest_float(const std::string& json, const std::string& ke
 
 Result<bool> read_manifest_bool(const std::string& json, const std::string& key, const char* prefix)
 {
-    const std::optional<std::string_view> value = find_manifest_member(std::string_view(json), std::string_view(key));
+    const Optional<StringView> value = find_manifest_member(StringView(json), StringView(key));
     if (!value)
         return Error{ErrorCode::InvalidModel, std::string(prefix) + "manifest is missing boolean field: " + key};
     if (*value != "true" && *value != "false")
@@ -615,12 +612,12 @@ Result<bool> read_manifest_bool(const std::string& json, const std::string& key,
 
 Result<std::vector<uint32_t>> read_manifest_uint32_array(const std::string& json, const std::string& key, const char* prefix)
 {
-    const std::optional<std::string_view> value = find_manifest_member(std::string_view(json), std::string_view(key));
+    const Optional<StringView> value = find_manifest_member(StringView(json), StringView(key));
     if (!value)
         return Error{ErrorCode::InvalidModel, std::string(prefix) + "manifest is missing integer array: " + key};
 
     // Member lookup validates the complete JSON value; this loop checks the array elements.
-    const std::string_view array = *value;
+    const StringView array = *value;
     if (array.empty() || array.front() != '[')
         return Error{ErrorCode::InvalidModel, "invalid " + std::string(prefix) + "integer array: " + key};
 
@@ -634,12 +631,11 @@ Result<std::vector<uint32_t>> read_manifest_uint32_array(const std::string& json
         while (position < array.size() && !is_space(array[position])
                && array[position] != ',' && array[position] != ']')
             ++position;
-        const std::string_view element = array.substr(value_start, position - value_start);
+        const StringView element = array.substr(value_start, position - value_start);
         if (!is_json_uint(element))
             return Error{ErrorCode::InvalidModel, "invalid " + std::string(prefix) + "integer array: " + key};
-        unsigned long long parsed_value = 0;
-        const auto parsed = std::from_chars(element.data(), element.data() + element.size(), parsed_value);
-        if (parsed.ec != std::errc() || parsed.ptr != element.data() + element.size())
+        uint64_t parsed_value = 0;
+        if (!parse_u64(element.data(), element.data() + element.size(), &parsed_value))
             return Error{ErrorCode::InvalidModel, "invalid " + std::string(prefix) + "integer array: " + key};
         if (parsed_value > std::numeric_limits<uint32_t>::max())
             return Error{ErrorCode::InvalidModel,
@@ -662,11 +658,11 @@ Result<std::vector<uint32_t>> read_manifest_uint32_array(const std::string& json
 
 Result<std::vector<std::string>> read_manifest_string_array(const std::string& json, const std::string& key, const char* prefix)
 {
-    const std::optional<std::string_view> value = find_manifest_member(std::string_view(json), std::string_view(key));
+    const Optional<StringView> value = find_manifest_member(StringView(json), StringView(key));
     if (!value)
         return Error{ErrorCode::InvalidModel, std::string(prefix) + "manifest is missing string array: " + key};
 
-    const std::string_view array = *value;
+    const StringView array = *value;
     if (array.empty() || array.front() != '[')
         return Error{ErrorCode::InvalidModel, "invalid " + std::string(prefix) + "string array: " + key};
 
@@ -723,10 +719,10 @@ Result<uint32_t> get_rotary_dimension(uint32_t head_dimension,
     return dimension;
 }
 
-static Result<uint64_t> fnv1a64_file(const std::filesystem::path& path,
+static Result<uint64_t> fnv1a64_file(const FilePath& path,
                                      const char* description)
 {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream = fs_open_ifstream(path, std::ios::binary);
     if (!stream)
         return Error{ErrorCode::IoError, "cannot open " + std::string(description) + ": " + path.string()};
 
@@ -749,17 +745,12 @@ static Result<uint64_t> fnv1a64_file(const std::filesystem::path& path,
     return hash;
 }
 
-Result<bool> optional_artifact_exists(const std::filesystem::path& path,
+Result<bool> optional_artifact_exists(const FilePath& path,
                                       const char* description)
 {
-    std::error_code error;
-    const bool exists = std::filesystem::exists(path, error);
-    if (error)
-        return Error{ErrorCode::IoError, "cannot inspect the optional " + std::string(description)};
-    if (exists && !std::filesystem::is_regular_file(path, error))
+    const bool exists = fs_exists(path);
+    if (exists && !fs_is_regular_file(path))
         return Error{ErrorCode::InvalidModel, "the optional " + std::string(description) + " path is not a regular file"};
-    if (error)
-        return Error{ErrorCode::IoError, "cannot inspect the optional " + std::string(description)};
     return exists;
 }
 
@@ -1396,14 +1387,18 @@ Result<void> parse_qwen_vision_config(const std::string& root_json,
         mm.std[i] = 0.5f;
     }
 
-    if (const auto id = json_integer(root_json, "image_token_id"); id && *id >= 0)
-        mm.img_tok = static_cast<int32_t>(*id);
-    if (const auto id = json_integer(root_json, "video_token_id"); id && *id >= 0)
-        mm.vid_tok = static_cast<int32_t>(*id);
-    if (const auto id = json_integer(root_json, "vision_start_token_id"); id && *id >= 0)
-        mm.vis_start = static_cast<int32_t>(*id);
-    if (const auto id = json_integer(root_json, "vision_end_token_id"); id && *id >= 0)
-        mm.vis_end = static_cast<int32_t>(*id);
+    const auto img_id = json_integer(root_json, "image_token_id");
+    if (img_id && *img_id >= 0)
+        mm.img_tok = static_cast<int32_t>(*img_id);
+    const auto vid_id = json_integer(root_json, "video_token_id");
+    if (vid_id && *vid_id >= 0)
+        mm.vid_tok = static_cast<int32_t>(*vid_id);
+    const auto start_id = json_integer(root_json, "vision_start_token_id");
+    if (start_id && *start_id >= 0)
+        mm.vis_start = static_cast<int32_t>(*start_id);
+    const auto end_id = json_integer(root_json, "vision_end_token_id");
+    if (end_id && *end_id >= 0)
+        mm.vis_end = static_cast<int32_t>(*end_id);
 
     descriptor.mm_info = mm.to_info();
     descriptor.mm_cfg = std::make_shared<MmCfg>(std::move(mm));

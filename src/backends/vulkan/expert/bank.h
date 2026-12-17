@@ -5,11 +5,10 @@
 #include "backends/vulkan/expert/plan.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <span>
 #include <vector>
 
 #if NCNN_MOE_WITH_VULKAN
@@ -20,6 +19,7 @@ namespace ncnn {
 class VkCompute;
 namespace moe {
 class VulkanContext;
+struct ExpertDispatchPlan;
 
 struct ExpertBankWeights_vulkan
 {
@@ -33,12 +33,10 @@ struct ExpertBankWeights_vulkan
     ExpertLayout layout = ExpertLayout::InterleavedGateUpDown;
     ExpertActivation activation = ExpertActivation::Silu;
     float activation_limit = 0.0f;
-    // A loader may retain a cache lease here. create copies this pair into
-    // mapped upload storage before releasing it or loading the next expert.
-    std::shared_ptr<const void> owner;
 };
 
-using ExpertBankLoader_vulkan = std::function<Result<ExpertBankWeights_vulkan>(uint32_t expert)>;
+// The returned tensors must stay valid until the next load or the end of create().
+typedef Result<ExpertBankWeights_vulkan> (*ExpertBankLoaderFunc_vulkan)(uint32_t expert, void* userdata);
 
 // Immutable full-layer expert weights. Unsupported capability is decided by
 // plan before selection; failure to create or record a selected bank is an error.
@@ -48,26 +46,29 @@ public:
     ~ExpertBank_vulkan();
     // Metadata only: TensorData payloads may be deferred. UnsupportedModel
     // means the existing GPU streaming plan must be selected before execution.
-    [[nodiscard]] static Result<ExpertBankPlan_vulkan> plan(std::span<const ExpertBankWeights_vulkan> experts,
-                                                            const std::shared_ptr<VulkanContext>& context);
-    [[nodiscard]] static std::vector<uint64_t> scratch_elements(const ExpertBankPlan_vulkan& plan,
-                                                                uint64_t rows, uint32_t top_k);
-    [[nodiscard]] static Result<std::shared_ptr<ExpertBank_vulkan>> create(const ExpertBankPlan_vulkan& plan,
-                                                                           const std::shared_ptr<VulkanContext>& context,
-                                                                           const ExpertBankLoader_vulkan& loader);
-    [[nodiscard]] const std::shared_ptr<VulkanContext>& context() const noexcept;
-    [[nodiscard]] const ExpertBankPlan_vulkan& description() const noexcept;
-    [[nodiscard]] uint64_t physical_size() const noexcept;
+    NCNN_MOE_NODISCARD static Result<ExpertBankPlan_vulkan> plan(Span<const ExpertBankWeights_vulkan> experts,
+                                                                 const std::shared_ptr<VulkanContext>& context);
+    NCNN_MOE_NODISCARD static std::vector<uint64_t> scratch_elements(const ExpertBankPlan_vulkan& plan,
+                                                                     uint64_t rows, uint32_t top_k);
+    NCNN_MOE_NODISCARD static Result<std::shared_ptr<ExpertBank_vulkan>> create(const ExpertBankPlan_vulkan& plan,
+                                                                                const std::shared_ptr<VulkanContext>& context,
+                                                                                ExpertBankLoaderFunc_vulkan loader,
+                                                                                void* userdata);
+    NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
+    NCNN_MOE_NODISCARD const ExpertBankPlan_vulkan& description() const noexcept;
+    NCNN_MOE_NODISCARD uint64_t physical_size() const noexcept;
 #if NCNN_MOE_WITH_VULKAN
     // Caller owns the command lock and retains bank, operands, output, and
     // workspace until its fence or command reset. Never submits or locks.
     // selected is FP32 [rows, 2*K+1]: IDs, weights, router status. validation
     // is a caller-zeroed shared GPU uint32 flag, ORed on invalid routes. The
     // caller must read it after the final fence and reject a nonzero value.
-    [[nodiscard]] bool record(const ncnn::VkMat& normalized, const ncnn::VkMat& selected,
-                              uint32_t top_k, ncnn::VkMat& combined, ncnn::VkMat& validation,
-                              ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
-                              const ncnn::VkMat* shared = nullptr, const ncnn::VkMat* residual = nullptr) const;
+    // Pass the decoded router batches for grouped prefill.
+    NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& normalized, const ncnn::VkMat& selected,
+                                   uint32_t top_k, ncnn::VkMat& combined, ncnn::VkMat& validation,
+                                   ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
+                                   const ncnn::VkMat* shared = nullptr, const ncnn::VkMat* residual = nullptr,
+                                   const ExpertDispatchPlan* routes = nullptr) const;
 #endif
 
 private:

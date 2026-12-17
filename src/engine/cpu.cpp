@@ -72,30 +72,31 @@ CpuTaskWorker::CpuTaskWorker(size_t maximum_outstanding_tasks)
 
 CpuTaskWorker::~CpuTaskWorker()
 {
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        stop = true;
-    }
-    task_ready.notify_all();
+    mutex.lock();
+    stop = true;
+    mutex.unlock();
+    task_ready.broadcast();
     if (worker.joinable())
         worker.join();
 }
 
-bool CpuTaskWorker::try_submit(std::function<void()> task)
+bool CpuTaskWorker::try_submit(CpuTaskFunc fn, void* userdata)
 {
-    if (!task)
+    if (!fn)
         return false;
+    mutex.lock();
+    if (stop || outstanding_tasks >= task_limit)
     {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (stop
-            || outstanding_tasks >= task_limit)
-        {
-            return false;
-        }
-        tasks.push_back(std::move(task));
-        ++outstanding_tasks;
+        mutex.unlock();
+        return false;
     }
-    task_ready.notify_one();
+    CpuTaskItem item;
+    item.fn = fn;
+    item.userdata = userdata;
+    tasks.push_back(item);
+    ++outstanding_tasks;
+    mutex.unlock();
+    task_ready.signal();
     return true;
 }
 
@@ -103,28 +104,32 @@ void CpuTaskWorker::worker_loop()
 {
     for (;;)
     {
-        std::function<void()> task;
+        CpuTaskItem task;
+        task.fn = 0;
+        task.userdata = 0;
         {
-            std::unique_lock<std::mutex> lock(mutex);
-            task_ready.wait(lock, [this] {
-                return stop || !tasks.empty();
-            });
+            mutex.lock();
+            while (!stop && tasks.empty())
+                task_ready.wait(mutex);
             if (stop && tasks.empty())
+            {
+                mutex.unlock();
                 return;
-            task = std::move(tasks.front());
+            }
+            task = tasks.front();
             tasks.pop_front();
+            mutex.unlock();
         }
         try
         {
-            task();
+            task.fn(task.userdata);
         }
         catch (...)
         {
         }
-        {
-            const std::lock_guard<std::mutex> lock(mutex);
-            --outstanding_tasks;
-        }
+        mutex.lock();
+        --outstanding_tasks;
+        mutex.unlock();
     }
 }
 
@@ -598,10 +603,13 @@ CpuThreadBudgetController::Lease::~Lease()
 }
 
 CpuThreadBudgetController::Lease::Lease(Lease&& other) noexcept
-    : owner(std::exchange(other.owner, nullptr)),
-      count(std::exchange(other.count, 0)),
-      base_count(std::exchange(other.base_count, 0))
+    : owner(other.owner),
+      count(other.count),
+      base_count(other.base_count)
 {
+    other.owner = nullptr;
+    other.count = 0;
+    other.base_count = 0;
 }
 
 CpuThreadBudgetController::Lease& CpuThreadBudgetController::Lease::operator=(Lease&& other) noexcept
@@ -609,9 +617,12 @@ CpuThreadBudgetController::Lease& CpuThreadBudgetController::Lease::operator=(Le
     if (this == &other)
         return *this;
     release();
-    owner = std::exchange(other.owner, nullptr);
-    count = std::exchange(other.count, 0);
-    base_count = std::exchange(other.base_count, 0);
+    owner = other.owner;
+    count = other.count;
+    base_count = other.base_count;
+    other.owner = nullptr;
+    other.count = 0;
+    other.base_count = 0;
     return *this;
 }
 
@@ -624,62 +635,100 @@ void CpuThreadBudgetController::Lease::release() noexcept
     base_count = 0;
 }
 
+static NCNN_MOE_FORCEINLINE uint64_t pack_budget_state(uint32_t active, uint32_t active_base)
+{
+    return (static_cast<uint64_t>(active_base) << 32) | static_cast<uint64_t>(active);
+}
+
+static NCNN_MOE_FORCEINLINE uint32_t unpack_active_threads(uint64_t state)
+{
+    return static_cast<uint32_t>(state & 0xffffffffULL);
+}
+
+static NCNN_MOE_FORCEINLINE uint32_t unpack_active_base_threads(uint64_t state)
+{
+    return static_cast<uint32_t>(state >> 32);
+}
+
 CpuThreadBudgetController::CpuThreadBudgetController(CpuThreadBudget _thread_budget) noexcept
     : thread_budget(_thread_budget)
 {
     thread_budget.max_threads = std::max(1u, thread_budget.max_threads);
     thread_budget.num_threads = std::max(1u, std::min(thread_budget.num_threads, thread_budget.max_threads));
-}
-
-uint32_t CpuThreadBudgetController::available_locked(bool use_extra_threads) const noexcept
-{
-    const uint32_t remaining = thread_budget.max_threads - active_threads;
-    if (use_extra_threads)
-        return remaining;
-    return std::min(remaining, thread_budget.num_threads - active_base_threads);
-}
-
-CpuThreadBudgetController::Lease CpuThreadBudgetController::acquire_locked(uint32_t requested, bool use_extra_threads) noexcept
-{
-    const uint32_t count = std::min(requested, available_locked(use_extra_threads));
-    if (count == 0)
-        return {};
-    const uint32_t base_count = std::min(count, thread_budget.num_threads - active_base_threads);
-    active_threads += count;
-    active_base_threads += base_count;
-    return Lease(this, count, base_count);
+    packed_state.init(0);
+    waiters.init(0);
 }
 
 CpuThreadBudgetController::Lease CpuThreadBudgetController::acquire_compute(uint32_t requested, bool use_extra_threads)
 {
     requested = std::max(1u, requested);
-    std::unique_lock<std::mutex> lock(mutex);
-    changed.wait(lock, [this, use_extra_threads] {
-        return available_locked(use_extra_threads) != 0;
-    });
-    return acquire_locked(requested, use_extra_threads);
+    Lease lease = try_acquire_compute(requested, use_extra_threads);
+    if (!lease.empty())
+        return lease;
+
+    waiters.fetch_add(1);
+    wait_mutex.lock();
+    for (;;)
+    {
+        lease = try_acquire_compute(requested, use_extra_threads);
+        if (!lease.empty())
+        {
+            wait_mutex.unlock();
+            waiters.fetch_sub(1);
+            return lease;
+        }
+        changed.wait(wait_mutex);
+    }
 }
 
 CpuThreadBudgetController::Lease CpuThreadBudgetController::try_acquire_compute(uint32_t requested, bool use_extra_threads) noexcept
 {
-    const std::lock_guard<std::mutex> lock(mutex);
-    return acquire_locked(requested, use_extra_threads);
+    if (requested == 0)
+        return Lease();
+
+    uint64_t expected = packed_state.load();
+    for (;;)
+    {
+        const uint32_t active = unpack_active_threads(expected);
+        const uint32_t active_base = unpack_active_base_threads(expected);
+        const uint32_t remaining = thread_budget.max_threads - active;
+        const uint32_t avail = use_extra_threads
+                                   ? remaining
+                                   : std::min(remaining, thread_budget.num_threads - active_base);
+        const uint32_t count = std::min(requested, avail);
+        if (count == 0)
+            return Lease();
+        const uint32_t base_count = std::min(count, thread_budget.num_threads - active_base);
+        const uint64_t desired = pack_budget_state(active + count, active_base + base_count);
+        if (packed_state.compare_exchange(&expected, desired))
+            return Lease(this, count, base_count);
+        cpu_pause();
+    }
 }
 
 uint32_t CpuThreadBudgetController::available(bool use_extra_threads) const noexcept
 {
-    const std::lock_guard<std::mutex> lock(mutex);
-    return available_locked(use_extra_threads);
+    const uint64_t state = packed_state.load();
+    const uint32_t active = unpack_active_threads(state);
+    const uint32_t active_base = unpack_active_base_threads(state);
+    const uint32_t remaining = thread_budget.max_threads - active;
+    if (use_extra_threads)
+        return remaining;
+    return std::min(remaining, thread_budget.num_threads - active_base);
 }
 
 void CpuThreadBudgetController::release(const Lease& lease) noexcept
 {
+    if (lease.count == 0)
+        return;
+    const uint64_t delta = pack_budget_state(lease.count, lease.base_count);
+    packed_state.fetch_sub(delta);
+    if (waiters.load() > 0)
     {
-        const std::lock_guard<std::mutex> lock(mutex);
-        active_threads -= lease.count;
-        active_base_threads -= lease.base_count;
+        wait_mutex.lock();
+        wait_mutex.unlock();
+        changed.broadcast();
     }
-    changed.notify_all();
 }
 
 uint32_t choose_cpu_team_size(uint64_t work_units,

@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstdio>
 #include <limits>
 #include <map>
@@ -38,6 +37,59 @@
 
 namespace ncnn {
 namespace moe {
+
+struct PrepareAttentionOpContext
+{
+    CompiledModel* compiled;
+    CompiledLayerPlan* layer;
+    bool attention_enabled;
+};
+
+struct PrepareSharedOpContext
+{
+    CompiledModel* compiled;
+    CompiledLayerPlan* layer;
+};
+
+struct PrepareLmHeadContext
+{
+    CompiledModel* compiled;
+    uint64_t alignment;
+    uint32_t device;
+};
+
+struct PrepareDenseFfnContext
+{
+    CompiledModel* compiled;
+    CompiledLayerPlan* layer;
+};
+
+struct PrepareDenseSegmentContext
+{
+    CompiledModel* compiled;
+    CompiledLayerPlan* layer;
+    std::shared_ptr<GpuSegment_vulkan>* segment;
+};
+
+static Result<void> prepare_attn_group_cb(void* userdata);
+static bool support_attn_group_cb(void* userdata);
+static Result<void> prepare_shared_group_cb(void* userdata);
+static bool support_shared_group_cb(void* userdata);
+static Result<void> prepare_lm_head_group_cb(void* userdata);
+static bool support_lm_head_group_cb(void* userdata);
+static Result<void> prepare_dense_ffn_group_cb(void* userdata);
+static bool support_dense_ffn_group_cb(void* userdata);
+static Result<void> prepare_dense_segment_group_cb(void* userdata);
+static bool support_dense_segment_group_cb(void* userdata);
+
+// Holds resolved Vulkan linear operator variants for one dense projection weight.
+struct ProjectionOperators
+{
+    std::shared_ptr<Bfloat16Linear_vulkan> bf16;
+    std::shared_ptr<Linear> fp32;
+    std::shared_ptr<QnkLinear_vulkan> qnk;
+    std::shared_ptr<Float8Linear_vulkan> fp8;
+};
 
 // Hybrid mode intentionally keeps components without a complete device product
 // on the CPU, but a device-requested component that ends up there must stay
@@ -68,10 +120,17 @@ static const char* fallback_name(FallbackOp operation) noexcept
 
 static void note_vulkan_cpu_fallback(FallbackOp operation, uint32_t layer_id)
 {
-    static std::atomic<uint32_t> reported{0};
+    static AtomicInt32 reported = {0};
     const uint32_t bit = 1u << static_cast<uint32_t>(operation);
-    if (reported.fetch_or(bit, std::memory_order_relaxed) & bit)
-        return;
+    int32_t expected = reported.load();
+    for (;;)
+    {
+        if ((static_cast<uint32_t>(expected) & bit) != 0)
+            return;
+        const int32_t desired = static_cast<int32_t>(static_cast<uint32_t>(expected) | bit);
+        if (reported.compare_exchange(&expected, desired))
+            break;
+    }
     std::fprintf(stderr,
                  "[ncnn-moe] Vulkan %s stays on the CPU (first at layer %u): the device product is "
                  "unsupported for this model or exceeds the device budget\n",
@@ -274,7 +333,7 @@ static void release_dense(CompiledModel& compiled, TensorHandle handle)
 
 void release_host_copies(CompiledModel& compiled)
 {
-    using MappedOwners = std::map<std::shared_ptr<const uint8_t>, uint64_t, std::owner_less<std::shared_ptr<const uint8_t>>>;
+    typedef std::map<std::shared_ptr<const uint8_t>, uint64_t, std::owner_less<std::shared_ptr<const uint8_t>>> MappedOwners;
     const auto mapped_owners = [&compiled] {
         MappedOwners owners;
         for (TensorHandle handle = 0; handle < compiled.weights.size(); ++handle)
@@ -440,12 +499,12 @@ void release_host_copies(CompiledModel& compiled)
     }
 
     const MappedOwners retained_owners = mapped_owners();
-    for (const auto& [owner, bytes] : previous_owners)
+    for (const auto& owner : previous_owners)
     {
         // Tied embeddings and aliased ranges keep their mapping resident until
         // the last model reference is gone. Partial owner release grants no credit.
-        if (!retained_owners.contains(owner))
-            compiled.released_dense_host_size = saturating_add_u64(compiled.released_dense_host_size, bytes);
+        if (retained_owners.find(owner.first) == retained_owners.end())
+            compiled.released_dense_host_size = saturating_add_u64(compiled.released_dense_host_size, owner.second);
     }
 }
 
@@ -536,10 +595,12 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
             && has_flag(optimization_flags, OptimizationVulkanQnK)
             && support_vulkan_expert(ffn, up, down, optimization_flags, nullptr))
         {
+            // Dense and shared FFN chains are per-layer operators, so their
+            // gate/up/down projections can share the dense prefill decode path.
             auto chain = QnkExpert_vulkan::create(up, nullptr, down, nullptr,
                                                   ffn.activation_limit, vulkan_device_index,
                                                   ffn.activation, vulkan_runtime,
-                                                  optimization_flags);
+                                                  optimization_flags, true);
             if (chain)
             {
                 ffn.vulkan_operator = operators.allocate();
@@ -567,7 +628,7 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
     {
         auto chain = QnkExpert_vulkan::create_separate(gate, nullptr, up, nullptr, down, nullptr,
                                                        ffn.activation_limit, vulkan_device_index,
-                                                       ffn.activation, vulkan_runtime, optimization_flags);
+                                                       ffn.activation, vulkan_runtime, optimization_flags, true);
         if (!chain)
             return Error{ErrorCode::InternalError, "failed to create the selected Vulkan FFN chain"};
         ffn.vulkan_operator = operators.allocate();
@@ -660,7 +721,7 @@ static Result<void> prepare_shared_ops(WeightStore& weights,
             auto chain = QnkExpert_vulkan::create(up, nullptr, down, nullptr,
                                                   shared.activation_limit, vulkan_device_index,
                                                   shared.activation, vulkan_runtime,
-                                                  optimization_flags);
+                                                  optimization_flags, true);
             if (chain)
             {
                 if (has_router_gate
@@ -1192,6 +1253,7 @@ static void prepare_gdn_ops(CompiledModel& compiled,
                 return;
         }
         GatedDeltaProjectionSet_vulkan projections;
+        projections.inputs.resize(delta_input_matrices.size());
         const TensorHandle input_handles[] = {plan.delta_qkv_weight, plan.delta_z_weight, plan.delta_beta_weight, plan.delta_alpha_weight};
         for (size_t index = 0; index < delta_input_matrices.size(); ++index)
         {
@@ -1240,24 +1302,34 @@ static void prepare_gdn_ops(CompiledModel& compiled,
         {
             return;
         }
-        // Native dense projections all resolve to the Qn_K operator, so they fill
-        // the same projection set the FP8/mixed branch builds and share its entry
-        // point.
         GatedDeltaProjectionSet_vulkan projections;
-        for (size_t index = 0; index < delta_input_matrices.size(); ++index)
+        const uint32_t device = layer_plan.vulkan_device_index;
+        const VulkanRuntimePtr& runtime = compiled.vulkan_runtime;
+        const uint64_t flags = compiled.opt.optimization_flags;
+        const Span<const TensorData* const> inputs(delta_input_matrices);
+        const Span<const TensorData* const> biases(delta_input_biases);
+
+        // Fuse before uploading individual weights. A mixed QKV/Z layout may
+        // still allow beta and alpha to share the final slice.
+        auto fused = QnkLinear_vulkan::create_fused(inputs, biases, device, runtime, flags);
+        size_t count = 0;
+        if (!fused)
         {
-            auto projection = QnkLinear_vulkan::create(*delta_input_matrices[index], nullptr,
-                                                       layer_plan.vulkan_device_index,
-                                                       compiled.vulkan_runtime, compiled.opt.optimization_flags);
-            if (!projection)
-                return;
-            projections.inputs[index].qnk = std::move(projection);
+            fused = QnkLinear_vulkan::create_fused(inputs.subspan(2), biases.subspan(2), device, runtime, flags);
+            count = fused ? 2 : inputs.size();
         }
-        auto output = QnkLinear_vulkan::create(output_matrix, nullptr, layer_plan.vulkan_device_index,
-                                               compiled.vulkan_runtime, compiled.opt.optimization_flags);
-        if (!output)
+        projections.inputs.resize(count + (fused ? 1 : 0));
+        for (size_t i = 0; i < count; ++i)
+        {
+            projections.inputs[i].qnk = QnkLinear_vulkan::create(*inputs[i], nullptr, device, runtime, flags);
+            if (!projections.inputs[i].qnk)
+                return;
+        }
+        if (fused)
+            projections.inputs.back().qnk = fused;
+        projections.output.qnk = QnkLinear_vulkan::create(output_matrix, nullptr, device, runtime, flags);
+        if (!projections.output.qnk)
             return;
-        projections.output.qnk = std::move(output);
         auto gated = GatedDeltaNet_vulkan::create_projections(projections,
                                                               compiled.weights.at(plan.delta_convolution_weight),
                                                               compiled.weights.at(plan.delta_time_bias),
@@ -1274,9 +1346,14 @@ static void prepare_gdn_ops(CompiledModel& compiled,
         const CompiledOperatorHandle handle = compiled.operators.allocate();
         compiled.operators.at_mutable(handle).gated_delta = std::move(gated);
         plan.gated_delta_vulkan_operator = handle;
-        const TensorHandle input_handles[] = {plan.delta_qkv_weight, plan.delta_z_weight, plan.delta_beta_weight, plan.delta_alpha_weight};
-        for (size_t index = 0; index < projections.inputs.size(); ++index)
-            compiled.operators.at_weight_mutable(input_handles[index]).qnk = std::move(projections.inputs[index].qnk);
+        if (count == 0)
+        {
+            plan.fused_delta_input_operator = compiled.operators.allocate();
+            compiled.operators.at_mutable(plan.fused_delta_input_operator).qnk = std::move(fused);
+        }
+        const TensorHandle handles[] = {plan.delta_qkv_weight, plan.delta_z_weight, plan.delta_beta_weight, plan.delta_alpha_weight};
+        for (size_t i = 0; i < count; ++i)
+            compiled.operators.at_weight_mutable(handles[i]).qnk = std::move(projections.inputs[i].qnk);
         compiled.operators.at_weight_mutable(plan.output_weight).qnk = std::move(projections.output.qnk);
         return;
     }
@@ -1372,13 +1449,6 @@ static void prepare_mamba2_ops(CompiledModel& compiled,
     // therefore keeps both projections on the device instead of silently
     // falling back to the CPU; families without a dense device operator remain
     // a CPU placement decision made by the resource predicate.
-    struct ProjectionOperators
-    {
-        std::shared_ptr<Bfloat16Linear_vulkan> bf16;
-        std::shared_ptr<Linear> fp32;
-        std::shared_ptr<QnkLinear_vulkan> qnk;
-        std::shared_ptr<Float8Linear_vulkan> fp8;
-    };
     const auto create_projection = [&](const TensorData& matrix) {
         ProjectionOperators result;
         if (matrix.shape.size() != 2)
@@ -1559,7 +1629,7 @@ static Result<void> prepare_native_attention(CompiledModel& compiled,
     {
         shadows.reserve(5);
         bool complete = true;
-        for (size_t index = 0; index < std::size(weights) && complete; ++index)
+        for (size_t index = 0; index < sizeof(weights) / sizeof(weights[0]) && complete; ++index)
         {
             const TensorHandle handle = weights[index];
             if (handle == invalid_tensor_handle)
@@ -1965,12 +2035,12 @@ static Result<void> prepare_gated_residual_pipeline(CompiledModel& compiled)
                                       ? QnkExpert_vulkan::create(compiled.weights.at(plan.up_weight), nullptr,
                                                                  compiled.weights.at(plan.down_weight), nullptr,
                                                                  plan.activation_limit, layer.vulkan_device_index, plan.activation,
-                                                                 compiled.vulkan_runtime, compiled.opt.optimization_flags)
+                                                                 compiled.vulkan_runtime, compiled.opt.optimization_flags, true)
                                       : QnkExpert_vulkan::create_separate(compiled.weights.at(plan.gate_weight), nullptr,
                                                                           compiled.weights.at(plan.up_weight), nullptr,
                                                                           compiled.weights.at(plan.down_weight), nullptr,
                                                                           plan.activation_limit, layer.vulkan_device_index, plan.activation,
-                                                                          compiled.vulkan_runtime, compiled.opt.optimization_flags);
+                                                                          compiled.vulkan_runtime, compiled.opt.optimization_flags, true);
                     if (!shared || (layer.moe.shared_expert_gate_weight != invalid_tensor_handle && !shared->prepare_router_gate(compiled.weights.at(layer.moe.shared_expert_gate_weight))))
                         return Error{ErrorCode::InternalError, "failed to create required Vulkan shared Expert for gated residual layer " + std::to_string(layer.layer_id)};
                     const auto handle = compiled.operators.allocate();
@@ -2063,7 +2133,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
     {
         const uint32_t device = compiled.opt.vulkan_device_index;
         const uint64_t alignment = gpu_buffer_alignment(compiled, device);
-        GpuResourceRequest request;
+        GpuResourceRequest request{};
         request.persistent_size = projection_storage(compiled, compiled.lm_head_weight, alignment, device, compiled.lm_head_bias);
         const std::initializer_list<TensorHandle> head_constants = {
             compiled.gated_residual_head.norm_weight, compiled.gated_residual_head.mix_down_weight,
@@ -2182,31 +2252,13 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             if (!request_result)
                 return request_result.error();
             const GpuResourceRequest request = std::move(request_result).value();
-            auto prepared = prepare_resource_group(compiled, resources, layer.vulkan_device_index, request, &layer, "attention at layer " + std::to_string(layer.layer_id), [&]() -> Result<void> {
-                    if (kind == AttentionKind::Standard) return prepare_attn_ops(compiled, layer);
-                    if (kind == AttentionKind::GatedDeltaNet)
-                    {
-                        prepare_gdn_ops(compiled, layer);
-                        // A planned device product must not silently degrade to
-                        // CPU execution: report the missing operator explicitly.
-                        return support_vulkan_attention(compiled.operators, layer.attention)
-                                   ? Result<void>{}
-                                   : Result<void>(Error{ErrorCode::InternalError,
-                                                        "failed to create the requested Vulkan Gated DeltaNet operator at layer "
-                                                            + std::to_string(layer.layer_id)});
-                    }
-                    if (kind == AttentionKind::Mamba2)
-                    {
-                        prepare_mamba2_ops(compiled, layer);
-                        return support_vulkan_attention(compiled.operators, layer.attention)
-                                   ? Result<void>{}
-                                   : Result<void>(Error{ErrorCode::InternalError,
-                                                        "failed to create the requested Vulkan Mamba2 operator at layer "
-                                                            + std::to_string(layer.layer_id)});
-                    }
-                    auto prepared = prepare_latent_ops(compiled, layer, "", attention_enabled);
-                    if (prepared) prepare_latent_layer_ops(compiled, layer);
-                    return prepared; }, [&] { return support_vulkan_attention(compiled.operators, layer.attention); });
+            PrepareAttentionOpContext attn_ctx;
+            attn_ctx.compiled = &compiled;
+            attn_ctx.layer = &layer;
+            attn_ctx.attention_enabled = attention_enabled;
+            auto prepared = prepare_resource_group(compiled, resources, layer.vulkan_device_index, request, &layer,
+                                                   "attention at layer " + std::to_string(layer.layer_id),
+                                                   &prepare_attn_group_cb, &support_attn_group_cb, &attn_ctx);
             if (!prepared)
                 return prepared.error();
             if (!prepared.value())
@@ -2226,8 +2278,13 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
         {
             if (layer.moe.has_shared_expert)
             {
-                auto prepared = prepare_resource_group(compiled, resources, layer.vulkan_device_index, ffn_resource_request(compiled, layer, true), &layer, "Shared Expert at layer " + std::to_string(layer.layer_id), [&] { return prepare_shared_ops(compiled.weights, compiled.operators, layer.moe,
-                                                                                                                                                                                                                                                        layer.vulkan_device_index, compiled.vulkan_runtime, compiled.opt.optimization_flags); }, [&] { return support_vulkan_shared_experts(compiled.operators, layer.moe); });
+                PrepareSharedOpContext shared_ctx;
+                shared_ctx.compiled = &compiled;
+                shared_ctx.layer = &layer;
+                auto prepared = prepare_resource_group(compiled, resources, layer.vulkan_device_index,
+                                                       ffn_resource_request(compiled, layer, true), &layer,
+                                                       "Shared Expert at layer " + std::to_string(layer.layer_id),
+                                                       &prepare_shared_group_cb, &support_shared_group_cb, &shared_ctx);
                 if (!prepared)
                     return prepared.error();
                 if (!prepared.value())
@@ -2246,19 +2303,14 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             head_size = saturating_add_u64(head_size, constant_storage(compiled,
                                                                        {compiled.hyper_head_function, compiled.hyper_head_scale, compiled.hyper_head_base}, alignment));
     }
-    auto head_prepared = prepare_resource_group(compiled, resources, device, {head_size, 0, saturating_multiply_u64(compiled.descriptor.vocabulary_size, sizeof(float))}, nullptr, "LM head", [&]() -> Result<void> {
-            auto prepared = prepare_lm_head_operator(compiled, false,
-                bf16_projection_supported(compiled, compiled.weights.at(compiled.lm_head_weight), alignment, device));
-            if (!prepared) return prepared;
-            if (compiled.descriptor.hyper_connection_kind == HyperConnectionKind::Sinkhorn
-                && compiled.descriptor.final_norm == NormType::RmsNorm && compiled.descriptor.norm_weight_offset == 0.0f
-                && !has_flag(compiled.opt.flags, OptionRouterPrediction))
-                compiled.operators.at_weight_mutable(compiled.hyper_head_function).layer_head = LayerHead_vulkan::create(compiled.weights.at(compiled.hyper_head_function), compiled.weights.at(compiled.hyper_head_scale),
-                    compiled.weights.at(compiled.hyper_head_base), compiled.weights.at(compiled.final_norm_weight),
-                    compiled.operators.at_weight(compiled.lm_head_weight), compiled.descriptor.hyper_connection_multiplier,
-                    compiled.descriptor.norm_epsilon, compiled.descriptor.hyper_connection_epsilon,
-                    device, compiled.vulkan_runtime, compiled.opt.optimization_flags);
-            return {}; }, [&] { return uses_vulkan_dense_operator(compiled.operators.at_weight(compiled.lm_head_weight)); });
+    PrepareLmHeadContext head_ctx;
+    head_ctx.compiled = &compiled;
+    head_ctx.alignment = alignment;
+    head_ctx.device = device;
+    auto head_prepared = prepare_resource_group(compiled, resources, device,
+                                                {head_size, 0, saturating_multiply_u64(compiled.descriptor.vocabulary_size, sizeof(float))},
+                                                nullptr, "LM head",
+                                                &prepare_lm_head_group_cb, &support_lm_head_group_cb, &head_ctx);
     if (!head_prepared)
         return head_prepared.error();
     if (!head_prepared.value())
@@ -2278,9 +2330,12 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                 continue;
             const bool cached = ffn.use_gpu_cache;
             const GpuResourceRequest request = ffn_resource_request(compiled, layer, false);
-            auto prepared = prepare_resource_group(compiled, resources, layer.vulkan_device_index, request, &layer, "dense FFN at layer " + std::to_string(layer.layer_id), [&] { return prepare_ffn_operators(compiled.weights, compiled.operators, layer.dense_ffn,
-                                                                                                                                                                                                               layer.vulkan_device_index, compiled.vulkan_runtime,
-                                                                                                                                                                                                               compiled.opt.optimization_flags, false); }, [&] { return support_vulkan_ffn(compiled.operators, layer.dense_ffn); }, cached);
+            PrepareDenseFfnContext ffn_ctx;
+            ffn_ctx.compiled = &compiled;
+            ffn_ctx.layer = &layer;
+            auto prepared = prepare_resource_group(compiled, resources, layer.vulkan_device_index, request, &layer,
+                                                   "dense FFN at layer " + std::to_string(layer.layer_id),
+                                                   &prepare_dense_ffn_group_cb, &support_dense_ffn_group_cb, &ffn_ctx, cached);
             if (!prepared)
                 return prepared.error();
             if (!prepared.value() && !cached)
@@ -2298,7 +2353,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
         && !has_flag(compiled.opt.flags, OptionDisableGpuExpertExecution))
     {
         const bool dense_chain = !compiled.net.layer_plans.empty() && GpuSegment_vulkan::supports_head(compiled)
-                                 && std::all_of(compiled.net.layer_plans.begin(), compiled.net.layer_plans.end(), [&](const auto& layer) {
+                                 && std::all_of(compiled.net.layer_plans.begin(), compiled.net.layer_plans.end(), [&](const CompiledLayerPlan& layer) {
                                         // The resident dense chain models pure dense
                                         // models; parallel FFN+MoE layers keep the
                                         // per-node hybrid path.
@@ -2308,7 +2363,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                                     });
         if (dense_chain)
         {
-            GpuResourceRequest request;
+            GpuResourceRequest request{};
             request.persistent_size = constant_storage(compiled, {compiled.final_norm_weight, compiled.final_norm_bias}, alignment);
             for (const auto& layer : compiled.net.layer_plans)
                 request.persistent_size = saturating_add_u64(request.persistent_size,
@@ -2349,17 +2404,19 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                 continue;
             const uint32_t dense_device = layer.vulkan_device_index;
             const uint64_t dense_alignment = gpu_buffer_alignment(compiled, dense_device);
-            GpuResourceRequest request;
+            GpuResourceRequest request{};
             request.persistent_size = constant_storage(compiled, {layer.dense_pre_ffn_norm_weight, layer.dense_pre_ffn_norm_bias}, dense_alignment);
             request.persistent_size = saturating_add_u64(request.persistent_size, saturating_multiply_u64(dense_alignment, 8));
             request.workspace_size = saturating_multiply_u64(default_prefill_rows,
                                                              saturating_multiply_u64(compiled.descriptor.hidden_size, 4 * sizeof(float)));
             std::shared_ptr<GpuSegment_vulkan> segment;
-            auto prepared = prepare_resource_group(compiled, resources, dense_device, request, &layer, "dense segment at layer " + std::to_string(layer.layer_id), [&]() -> Result<void> {
-                                                       segment = GpuSegment_vulkan::create(compiled, layer);
-                                                       if (!segment)
-                                                           return Error{ErrorCode::InternalError, "cannot prepare selected dense Vulkan segment at layer " + std::to_string(layer.layer_id)};
-                                                       return {}; }, [&] { return GpuSegment_vulkan::supports(compiled, layer); }, true);
+            PrepareDenseSegmentContext seg_ctx;
+            seg_ctx.compiled = &compiled;
+            seg_ctx.layer = &layer;
+            seg_ctx.segment = &segment;
+            auto prepared = prepare_resource_group(compiled, resources, dense_device, request, &layer,
+                                                   "dense segment at layer " + std::to_string(layer.layer_id),
+                                                   &prepare_dense_segment_group_cb, &support_dense_segment_group_cb, &seg_ctx, true);
             if (!prepared)
                 return prepared.error();
             if (prepared.value())
@@ -2379,7 +2436,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             // Router's InnerProduct owns FP32 weights; the two Norm recorders
             // own FP32 constants. Account those products before creating them.
             const auto& router = compiled.weights.at(layer.moe.router_weight);
-            GpuResourceRequest request;
+            GpuResourceRequest request{};
             request.persistent_size = saturating_add_u64(saturating_multiply_u64(router.element_count(), sizeof(float)),
                                                          constant_storage(compiled, {layer.moe.pre_ffn_norm_weight, layer.moe.pre_ffn_norm_bias, layer.attention.pre_attention_norm_weight, layer.attention.pre_attention_norm_bias, layer.moe.router_bias, layer.moe.router_selection_bias}, segment_alignment));
             request.persistent_size = saturating_add_u64(request.persistent_size, saturating_multiply_u64(segment_alignment, 8));
@@ -2412,6 +2469,124 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
     }
     bind_dense_operators(compiled.operators);
     return {};
+}
+
+static Result<void> prepare_attn_group_cb(void* userdata)
+{
+    PrepareAttentionOpContext* ctx = static_cast<PrepareAttentionOpContext*>(userdata);
+    CompiledModel& compiled = *ctx->compiled;
+    CompiledLayerPlan& layer = *ctx->layer;
+    const AttentionKind kind = layer.attention.kind;
+    if (kind == AttentionKind::Standard)
+        return prepare_attn_ops(compiled, layer);
+    if (kind == AttentionKind::GatedDeltaNet)
+    {
+        prepare_gdn_ops(compiled, layer);
+        return support_vulkan_attention(compiled.operators, layer.attention)
+                   ? Result<void>{}
+                   : Result<void>(Error{ErrorCode::InternalError,
+                                        "failed to create the requested Vulkan Gated DeltaNet operator at layer "
+                                            + std::to_string(layer.layer_id)});
+    }
+    if (kind == AttentionKind::Mamba2)
+    {
+        prepare_mamba2_ops(compiled, layer);
+        return support_vulkan_attention(compiled.operators, layer.attention)
+                   ? Result<void>{}
+                   : Result<void>(Error{ErrorCode::InternalError,
+                                        "failed to create the requested Vulkan Mamba2 operator at layer "
+                                            + std::to_string(layer.layer_id)});
+    }
+    Result<void> prepared = prepare_latent_ops(compiled, layer, "", ctx->attention_enabled);
+    if (prepared)
+        prepare_latent_layer_ops(compiled, layer);
+    return prepared;
+}
+
+static bool support_attn_group_cb(void* userdata)
+{
+    PrepareAttentionOpContext* ctx = static_cast<PrepareAttentionOpContext*>(userdata);
+    return support_vulkan_attention(ctx->compiled->operators, ctx->layer->attention);
+}
+
+static Result<void> prepare_shared_group_cb(void* userdata)
+{
+    PrepareSharedOpContext* ctx = static_cast<PrepareSharedOpContext*>(userdata);
+    return prepare_shared_ops(ctx->compiled->weights, ctx->compiled->operators, ctx->layer->moe,
+                              ctx->layer->vulkan_device_index, ctx->compiled->vulkan_runtime,
+                              ctx->compiled->opt.optimization_flags);
+}
+
+static bool support_shared_group_cb(void* userdata)
+{
+    PrepareSharedOpContext* ctx = static_cast<PrepareSharedOpContext*>(userdata);
+    return support_vulkan_shared_experts(ctx->compiled->operators, ctx->layer->moe);
+}
+
+static Result<void> prepare_lm_head_group_cb(void* userdata)
+{
+    PrepareLmHeadContext* ctx = static_cast<PrepareLmHeadContext*>(userdata);
+    CompiledModel& compiled = *ctx->compiled;
+    Result<void> prepared = prepare_lm_head_operator(compiled, false,
+                                                     bf16_projection_supported(compiled, compiled.weights.at(compiled.lm_head_weight),
+                                                                               ctx->alignment, ctx->device));
+    if (!prepared)
+        return prepared;
+    if (compiled.descriptor.hyper_connection_kind == HyperConnectionKind::Sinkhorn
+        && compiled.descriptor.final_norm == NormType::RmsNorm && compiled.descriptor.norm_weight_offset == 0.0f
+        && !has_flag(compiled.opt.flags, OptionRouterPrediction))
+    {
+        compiled.operators.at_weight_mutable(compiled.hyper_head_function).layer_head = LayerHead_vulkan::create(compiled.weights.at(compiled.hyper_head_function),
+                                                                                                                 compiled.weights.at(compiled.hyper_head_scale),
+                                                                                                                 compiled.weights.at(compiled.hyper_head_base),
+                                                                                                                 compiled.weights.at(compiled.final_norm_weight),
+                                                                                                                 compiled.operators.at_weight(compiled.lm_head_weight),
+                                                                                                                 compiled.descriptor.hyper_connection_multiplier,
+                                                                                                                 compiled.descriptor.norm_epsilon,
+                                                                                                                 compiled.descriptor.hyper_connection_epsilon,
+                                                                                                                 ctx->device,
+                                                                                                                 compiled.vulkan_runtime,
+                                                                                                                 compiled.opt.optimization_flags);
+    }
+    return {};
+}
+
+static bool support_lm_head_group_cb(void* userdata)
+{
+    PrepareLmHeadContext* ctx = static_cast<PrepareLmHeadContext*>(userdata);
+    return uses_vulkan_dense_operator(ctx->compiled->operators.at_weight(ctx->compiled->lm_head_weight));
+}
+
+static Result<void> prepare_dense_ffn_group_cb(void* userdata)
+{
+    PrepareDenseFfnContext* ctx = static_cast<PrepareDenseFfnContext*>(userdata);
+    return prepare_ffn_operators(ctx->compiled->weights, ctx->compiled->operators, ctx->layer->dense_ffn,
+                                 ctx->layer->vulkan_device_index, ctx->compiled->vulkan_runtime,
+                                 ctx->compiled->opt.optimization_flags, false);
+}
+
+static bool support_dense_ffn_group_cb(void* userdata)
+{
+    PrepareDenseFfnContext* ctx = static_cast<PrepareDenseFfnContext*>(userdata);
+    return support_vulkan_ffn(ctx->compiled->operators, ctx->layer->dense_ffn);
+}
+
+static Result<void> prepare_dense_segment_group_cb(void* userdata)
+{
+    PrepareDenseSegmentContext* ctx = static_cast<PrepareDenseSegmentContext*>(userdata);
+    *ctx->segment = GpuSegment_vulkan::create(*ctx->compiled, *ctx->layer);
+    if (!*ctx->segment)
+    {
+        return Error{ErrorCode::InternalError,
+                     "cannot prepare selected dense Vulkan segment at layer " + std::to_string(ctx->layer->layer_id)};
+    }
+    return {};
+}
+
+static bool support_dense_segment_group_cb(void* userdata)
+{
+    PrepareDenseSegmentContext* ctx = static_cast<PrepareDenseSegmentContext*>(userdata);
+    return GpuSegment_vulkan::supports(*ctx->compiled, *ctx->layer);
 }
 
 } // namespace moe

@@ -2,6 +2,7 @@
 
 #include "kernels/qnk.h"
 #include "kernels/vector.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <array>
@@ -37,7 +38,7 @@ static void scalar_qnk_dequantize_block_32(DType dtype, const uint8_t* block, fl
         std::fill_n(output, qnk_block_elements, 0.0f);
         return;
     }
-    static constexpr int8_t iq4_nl_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    static const int8_t iq4_nl_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
     const float scale = load_f16_scalar(block);
     if (dtype == DType::Q4_0 || dtype == DType::Q4_1)
     {
@@ -88,7 +89,7 @@ static float scalar_qnk_dot_block(DType dtype, const uint8_t* block, const float
 {
     if (qnk_block_size(dtype) == 32)
     {
-        static constexpr int8_t iq4_nl_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        static const int8_t iq4_nl_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
         const float scale = load_f16_scalar(block);
         float sum = 0.0f;
         if (dtype == DType::Q5_1)
@@ -189,7 +190,7 @@ static void scalar_qnk_q8k_quantize(const float* source, uint8_t* output, uint32
         for (uint32_t index = 0; index < qnk_block_elements; ++index)
         {
             const long rounded = std::lrintf(inverse_scale * values[index]);
-            quantized[index] = static_cast<int8_t>(std::clamp<long>(rounded, -127, 127));
+            quantized[index] = static_cast<int8_t>(clamp_i64(rounded, -127, 127));
         }
         for (uint32_t sum_index = 0; sum_index < qnk_block_elements / 16; ++sum_index)
         {

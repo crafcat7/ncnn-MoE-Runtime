@@ -8,8 +8,8 @@
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/layer/router_vulkan.h"
 #include "backends/vulkan/net/layer_head.h"
+#include "ncnn/moe/compat.h"
 
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -24,7 +24,6 @@ public:
     // Publication swaps old caller storage back into these pending buffers.
     // They belong to the session workspace rather than one layer invocation.
     ActivationBuffer normalized_host;
-    ActivationBuffer selected_host;
     ExpertDispatchPlan routes;
     ActivationBuffer hidden_host;
     ActivationBuffer logits_host;
@@ -48,7 +47,7 @@ public:
 
     uint64_t allocated_bytes() const noexcept
     {
-        uint64_t bytes = normalized_host.allocated_bytes() + selected_host.allocated_bytes()
+        uint64_t bytes = normalized_host.allocated_bytes()
                          + hidden_host.allocated_bytes() + logits_host.allocated_bytes()
                          + pending.allocated_bytes();
         bytes += static_cast<uint64_t>(routes.batches.capacity()) * sizeof(ExpertBatch)
@@ -65,7 +64,6 @@ public:
     void release_host()
     {
         normalized_host = ActivationBuffer();
-        selected_host = ActivationBuffer();
         routes = ExpertDispatchPlan();
         hidden_host = ActivationBuffer();
         logits_host = ActivationBuffer();
@@ -147,8 +145,10 @@ void LatentLayerWorkspace_vulkan::reset()
     const auto post_owner = d->ffn_post;
     const auto combine_owner = d->combiner;
     {
-        const std::lock_guard<std::mutex> lock(context_owner->command_mutex());
+        Mutex& command_mutex = context_owner->command_mutex();
+        command_mutex.lock();
         d->clear_buffers();
+        command_mutex.unlock();
     }
     d->clear();
 }
@@ -205,8 +205,8 @@ std::shared_ptr<LatentLayer_vulkan> LatentLayer_vulkan::create(std::shared_ptr<L
 }
 
 bool LatentLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
-                                 std::span<const uint64_t> positions,
-                                 std::span<LayerCache* const> caches,
+                                 Span<const uint64_t> positions,
+                                 Span<LayerCache* const> caches,
                                  const ExpertDispatchOptions& options,
                                  ActivationBuffer& normalized,
                                  ExpertDispatchPlan& routes,
@@ -219,101 +219,103 @@ bool LatentLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     auto lease = context->acquire_transfer_slot();
     auto& slot = lease.slot();
     auto& state = context->runtime_state();
-    const std::lock_guard<std::mutex> lock(context->command_mutex());
-
-    std::vector<ncnn::VkMat> combine_storage;
-    uint64_t combine_uploads = 0;
-    if (slot.command_used && slot.command->reset() != 0)
-        return false;
-    slot.command_used = true;
-    auto& cmd = *slot.command;
-
-    ncnn::VkMat input;
-    ncnn::VkMat uploaded;
-    if (previous.context)
-    {
-        if (!previous.record_hidden(input, uploaded, slot.upload, cmd, combine_storage, combine_uploads))
+    Mutex& command_mutex = context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        std::vector<ncnn::VkMat> combine_storage;
+        uint64_t combine_uploads = 0;
+        if (slot.command_used && slot.command->reset() != 0)
             return false;
-    }
-    else
-    {
-        if (!fill_staging_upload(initial_hidden, slot.upload, slot.staging_allocator)
-            || !record_mapped_upload(slot.upload, input, cmd, attention->option()))
+        slot.command_used = true;
+        auto& cmd = *slot.command;
+
+        ncnn::VkMat input;
+        ncnn::VkMat uploaded;
+        if (previous.context)
+        {
+            if (!previous.record_hidden(input, uploaded, slot.upload, cmd, combine_storage, combine_uploads))
+                return false;
+        }
+        else
+        {
+            if (!fill_staging_upload(initial_hidden, slot.upload, slot.staging_allocator)
+                || !record_mapped_upload(slot.upload, input, cmd, attention->option()))
+            {
+                return false;
+            }
+            ++state.batch_uploads;
+        }
+
+        HyperConnectionMix_vulkan attention_mix;
+        HyperConnectionMix_vulkan ffn_mix;
+        HyperConnectionWorkspace_vulkan attention_work;
+        HyperConnectionWorkspace_vulkan ffn_work;
+        LatentAttentionWork_vulkan latent_work;
+        RouterWorkspace_vulkan router_work;
+        ncnn::VkMat attention_output;
+        ncnn::VkMat residual;
+        ncnn::VkMat normalized_gpu;
+        if (!attention_hyper->record_pre(input, attention_mix, attention_work, cmd)
+            || !attention->record_batch(attention_mix.reduced, positions, caches, attention_output, cmd, latent_work)
+            || !attention_hyper->record_post(attention_output, input, attention_mix, residual, cmd)
+            || !ffn_hyper->record_pre(residual, ffn_mix, ffn_work, cmd)
+            || !ffn_norm->record(ffn_mix.reduced, normalized_gpu, cmd)
+            || !router->record(normalized_gpu, options, router_work, cmd))
         {
             return false;
         }
-        ++state.batch_uploads;
-    }
 
-    HyperConnectionMix_vulkan attention_mix;
-    HyperConnectionMix_vulkan ffn_mix;
-    HyperConnectionWorkspace_vulkan attention_work;
-    HyperConnectionWorkspace_vulkan ffn_work;
-    LatentAttentionWork_vulkan latent_work;
-    RouterWorkspace_vulkan router_work;
-    ncnn::VkMat attention_output;
-    ncnn::VkMat residual;
-    ncnn::VkMat normalized_gpu;
-    if (!attention_hyper->record_pre(input, attention_mix, attention_work, cmd)
-        || !attention->record_batch(attention_mix.reduced, positions, caches, attention_output, cmd, latent_work)
-        || !attention_hyper->record_post(attention_output, input, attention_mix, residual, cmd)
-        || !ffn_hyper->record_pre(residual, ffn_mix, ffn_work, cmd)
-        || !ffn_norm->record(ffn_mix.reduced, normalized_gpu, cmd)
-        || !router->record(normalized_gpu, options, router_work, cmd))
-    {
-        return false;
-    }
+        ncnn::VkMat selected_staging;
+        const uint32_t selected_columns = Router_vulkan::selected_columns(options.top_k);
+        if (!prepare_staging_batch(slot.download, positions.size(), normalized_gpu.w, slot.staging_allocator)
+            || !prepare_staging_batch(selected_staging, positions.size(), selected_columns, slot.staging_allocator)
+            || !record_staging_download(normalized_gpu, positions.size(), normalized_gpu.w, slot.download,
+                                        cmd, context->device(), attention->option())
+            || !record_staging_download(router_work.selected, positions.size(), selected_columns, selected_staging,
+                                        cmd, context->device(), router->option()))
+        {
+            return false;
+        }
 
-    ncnn::VkMat selected_staging;
-    const uint32_t selected_columns = Router_vulkan::selected_columns(options.top_k);
-    if (!prepare_staging_batch(slot.download, positions.size(), normalized_gpu.w, slot.staging_allocator)
-        || !prepare_staging_batch(selected_staging, positions.size(), selected_columns, slot.staging_allocator)
-        || !record_staging_download(normalized_gpu, positions.size(), normalized_gpu.w, slot.download,
-                                    cmd, context->device(), attention->option())
-        || !record_staging_download(router_work.selected, positions.size(), selected_columns, selected_staging,
-                                    cmd, context->device(), router->option()))
-    {
-        return false;
-    }
+        if (submit_wait(cmd, context->device()) != 0)
+            return false;
 
-    if (submit_wait(cmd, context->device()) != 0)
-        return false;
+        const uint32_t int4_ops = attention_hyper->int4_ops() + ffn_hyper->int4_ops();
+        if (int4_ops != 0)
+            state.int4_dispatches += int4_ops;
+        ++state.compute_submissions;
+        state.batch_downloads += 2;
 
-    const uint32_t int4_ops = attention_hyper->int4_ops() + ffn_hyper->int4_ops();
-    if (int4_ops != 0)
-        state.int4_dispatches += int4_ops;
-    ++state.compute_submissions;
-    state.batch_downloads += 2;
+        LatentLayerWorkspace_vulkan::Implementation::prepare_host(previous.normalized_host, positions.size(), normalized_gpu.w);
+        auto device_input = std::make_shared<DeviceTensor_vulkan>();
+        if (!copy_staging_to_cpu_batch(slot.download, previous.normalized_host)
+            || !Router_vulkan::decode_selected(selected_staging, options, previous.routes)
+            || !device_input->assign_completed(normalized_gpu, context)
+            || !latent_work.commit())
+        {
+            return false;
+        }
 
-    LatentLayerWorkspace_vulkan::Implementation::prepare_host(previous.normalized_host, positions.size(), normalized_gpu.w);
-    LatentLayerWorkspace_vulkan::Implementation::prepare_host(previous.selected_host, positions.size(), selected_columns);
-    auto device_input = std::make_shared<DeviceTensor_vulkan>();
-    if (!copy_staging_to_cpu_batch(slot.download, previous.normalized_host)
-        || !copy_staging_to_cpu_batch(selected_staging, previous.selected_host)
-        || !Router_vulkan::decode_selected(previous.selected_host, options, previous.routes)
-        || !device_input->assign_completed(normalized_gpu, context)
-        || !latent_work.commit())
-    {
-        return false;
-    }
-
-    if (previous.pending_combine)
-        state.batch_uploads += combine_uploads;
-    previous.context = std::move(context);
-    previous.ffn_post = ffn_hyper;
-    previous.combiner = combiner;
-    previous.residual = std::move(residual);
-    previous.mix = std::move(ffn_mix);
-    previous.pending.clear();
-    previous.pending_device.reset();
-    previous.pending_combine.reset();
-    previous.normalized_device = std::move(device_input);
-    normalized.swap(previous.normalized_host);
-    std::swap(routes, previous.routes);
-    return true;
+        if (previous.pending_combine)
+            state.batch_uploads += combine_uploads;
+        previous.context = context;
+        previous.ffn_post = ffn_hyper;
+        previous.combiner = combiner;
+        previous.residual = std::move(residual);
+        previous.mix = std::move(ffn_mix);
+        previous.pending.clear();
+        previous.pending_device.reset();
+        previous.pending_combine.reset();
+        previous.normalized_device = std::move(device_input);
+        normalized.swap(previous.normalized_host);
+        std::swap(routes, previous.routes);
+        return true;
+    }();
+    command_mutex.unlock();
+    return ok;
 }
 
-bool LatentLayer_vulkan::combine_device(std::span<const MoeCombineInput_vulkan> inputs,
+bool LatentLayer_vulkan::combine_device(Span<const MoeCombineInput_vulkan> inputs,
                                         size_t rows,
                                         uint32_t columns,
                                         const ActivationBuffer* shared_host,
@@ -325,7 +327,7 @@ bool LatentLayer_vulkan::combine_device(std::span<const MoeCombineInput_vulkan> 
            && workspace.d->combiner->combine(inputs, rows, columns, shared_host, std::move(shared_device), output);
 }
 
-bool LatentLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan> inputs,
+bool LatentLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan> inputs,
                                        size_t rows,
                                        uint32_t columns,
                                        const ActivationBuffer* shared_host,
@@ -343,10 +345,12 @@ bool LatentLayer_vulkan::defer_combine(std::span<const MoeCombineInput_vulkan> i
     if (!pending)
         return false;
 
-    const std::lock_guard<std::mutex> lock(workspace.d->context->command_mutex());
+    Mutex& command_mutex = workspace.d->context->command_mutex();
+    command_mutex.lock();
     workspace.d->pending.clear();
     workspace.d->pending_device.reset();
     workspace.d->pending_combine = std::move(pending);
+    command_mutex.unlock();
     return true;
 }
 
@@ -360,10 +364,12 @@ bool LatentLayer_vulkan::defer_combine(ActivationBuffer& combined,
         return false;
     }
 
-    const std::lock_guard<std::mutex> lock(workspace.d->context->command_mutex());
+    Mutex& command_mutex = workspace.d->context->command_mutex();
+    command_mutex.lock();
     workspace.d->pending_device.reset();
     workspace.d->pending_combine.reset();
     workspace.d->pending.swap(combined);
+    command_mutex.unlock();
     return true;
 }
 
@@ -373,10 +379,12 @@ bool LatentLayer_vulkan::defer_combine(std::shared_ptr<const DeviceTensor_vulkan
     if (!workspace.active())
         return false;
 
-    const std::lock_guard<std::mutex> lock(workspace.d->context->command_mutex());
+    Mutex& command_mutex = workspace.d->context->command_mutex();
+    command_mutex.lock();
     workspace.d->pending.clear();
     workspace.d->pending_combine.reset();
     workspace.d->pending_device = std::move(combined);
+    command_mutex.unlock();
     return true;
 }
 
@@ -391,45 +399,50 @@ bool LatentLayer_vulkan::materialize_hidden(LatentLayerWorkspace_vulkan& workspa
     auto lease = impl.context->acquire_transfer_slot();
     auto& slot = lease.slot();
     auto& state = impl.context->runtime_state();
-    std::unique_lock<std::mutex> lock(impl.context->command_mutex());
+    Mutex& command_mutex = impl.context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        std::vector<ncnn::VkMat> combine_storage;
+        uint64_t combine_uploads = 0;
+        if (slot.command_used && slot.command->reset() != 0)
+            return false;
+        slot.command_used = true;
+        auto& cmd = *slot.command;
 
-    std::vector<ncnn::VkMat> combine_storage;
-    uint64_t combine_uploads = 0;
-    if (slot.command_used && slot.command->reset() != 0)
+        ncnn::VkMat result;
+        ncnn::VkMat uploaded;
+        if (!impl.record_hidden(result, uploaded, slot.upload, cmd, combine_storage, combine_uploads)
+            || !prepare_staging_batch(slot.download, result.h, result.w, slot.staging_allocator)
+            || !record_staging_download(result, result.h, result.w, slot.download, cmd,
+                                        impl.context->device(), impl.ffn_post->option()))
+        {
+            return false;
+        }
+
+        if (submit_wait(cmd, impl.context->device()) != 0)
+            return false;
+
+        ++state.compute_submissions;
+        ++state.batch_downloads;
+
+        LatentLayerWorkspace_vulkan::Implementation::prepare_host(impl.hidden_host, result.h, result.w);
+        if (!copy_staging_to_cpu_batch(slot.download, impl.hidden_host))
+            return false;
+        hidden.swap(impl.hidden_host);
+        if (impl.pending_combine)
+            state.batch_uploads += combine_uploads;
+
+        // Release buffers under the allocator's command mutex; operator owners
+        // stay alive until the mutex is released.
+        result.release();
+        uploaded.release();
+        combine_storage.clear();
+        impl.clear_buffers();
+        return true;
+    }();
+    command_mutex.unlock();
+    if (!ok)
         return false;
-    slot.command_used = true;
-    auto& cmd = *slot.command;
-
-    ncnn::VkMat result;
-    ncnn::VkMat uploaded;
-    if (!impl.record_hidden(result, uploaded, slot.upload, cmd, combine_storage, combine_uploads)
-        || !prepare_staging_batch(slot.download, result.h, result.w, slot.staging_allocator)
-        || !record_staging_download(result, result.h, result.w, slot.download, cmd,
-                                    impl.context->device(), impl.ffn_post->option()))
-    {
-        return false;
-    }
-
-    if (submit_wait(cmd, impl.context->device()) != 0)
-        return false;
-
-    ++state.compute_submissions;
-    ++state.batch_downloads;
-
-    LatentLayerWorkspace_vulkan::Implementation::prepare_host(impl.hidden_host, result.h, result.w);
-    if (!copy_staging_to_cpu_batch(slot.download, impl.hidden_host))
-        return false;
-    hidden.swap(impl.hidden_host);
-    if (impl.pending_combine)
-        state.batch_uploads += combine_uploads;
-
-    // Release buffers under the allocator's command mutex; operator owners
-    // stay alive until the mutex is released.
-    result.release();
-    uploaded.release();
-    combine_storage.clear();
-    impl.clear_buffers();
-    lock.unlock();
     impl.clear();
     return true;
 }
@@ -455,92 +468,97 @@ bool LatentLayer_vulkan::finish(LatentLayerWorkspace_vulkan& workspace,
     auto lease = impl.context->acquire_transfer_slot();
     auto& slot = lease.slot();
     auto& state = impl.context->runtime_state();
-    std::unique_lock<std::mutex> lock(impl.context->command_mutex());
-
-    std::vector<ncnn::VkMat> combine_storage;
-    uint64_t combine_uploads = 0;
-    if (slot.command_used && slot.command->reset() != 0)
-        return false;
-    slot.command_used = true;
-    auto& cmd = *slot.command;
-
-    ncnn::VkMat expanded;
-    ncnn::VkMat uploaded;
-    ncnn::VkMat normalized;
-    ncnn::VkMat output;
-    std::vector<ncnn::VkMat> temporaries;
-    HyperConnectionWorkspace_vulkan hc_work;
-    if (!impl.record_hidden(expanded, uploaded, slot.upload, cmd, combine_storage, combine_uploads)
-        || !head.record_hidden(expanded, normalized, hc_work, temporaries, cmd))
-    {
-        return false;
-    }
-
-    if (produce_logits)
-    {
-        const ncnn::VkMat input = last_row_only ? row_view(normalized, normalized.h - 1, 1) : normalized;
-        if (!head.record_logits(input, output, temporaries, cmd))
+    Mutex& command_mutex = impl.context->command_mutex();
+    command_mutex.lock();
+    const bool ok = [&]() -> bool {
+        std::vector<ncnn::VkMat> combine_storage;
+        uint64_t combine_uploads = 0;
+        if (slot.command_used && slot.command->reset() != 0)
             return false;
-    }
+        slot.command_used = true;
+        auto& cmd = *slot.command;
 
-    ncnn::VkMat hidden_staging;
-    if (!prepare_staging_batch(hidden_staging, normalized.h, normalized.w, slot.staging_allocator)
-        || !record_staging_download(normalized, normalized.h, normalized.w, hidden_staging,
-                                    cmd, impl.context->device(), head.option()))
-    {
-        return false;
-    }
-
-    if (produce_logits
-        && (!prepare_staging_batch(slot.download, output.h, output.w, slot.staging_allocator)
-            || !record_staging_download(output, output.h, output.w, slot.download,
-                                        cmd, impl.context->device(), head.option())))
-    {
-        return false;
-    }
-
-    if (submit_wait(cmd, impl.context->device()) != 0)
-        return false;
-
-    ++state.compute_submissions;
-    state.batch_downloads += produce_logits ? 2 : 1;
-    const uint32_t int4_ops = head.int4_ops(produce_logits);
-    if (int4_ops != 0)
-        state.int4_dispatches += int4_ops;
-
-    LatentLayerWorkspace_vulkan::Implementation::prepare_host(impl.hidden_host, normalized.h, normalized.w);
-    if (!copy_staging_to_cpu_batch(hidden_staging, impl.hidden_host))
-        return false;
-
-    if (produce_logits)
-    {
-        LatentLayerWorkspace_vulkan::Implementation::prepare_host(impl.logits_host, output.h, output.w);
-        if (!copy_staging_to_cpu_batch(slot.download, impl.logits_host))
+        ncnn::VkMat expanded;
+        ncnn::VkMat uploaded;
+        ncnn::VkMat normalized;
+        ncnn::VkMat output;
+        std::vector<ncnn::VkMat> temporaries;
+        HyperConnectionWorkspace_vulkan hc_work;
+        if (!impl.record_hidden(expanded, uploaded, slot.upload, cmd, combine_storage, combine_uploads)
+            || !head.record_hidden(expanded, normalized, hc_work, temporaries, cmd))
+        {
             return false;
-        logits.swap(impl.logits_host);
-    }
-    else
-    {
-        logits.clear();
-    }
+        }
 
-    hidden.swap(impl.hidden_host);
-    if (impl.pending_combine)
-        state.batch_uploads += combine_uploads;
+        if (produce_logits)
+        {
+            const ncnn::VkMat input = last_row_only ? row_view(normalized, normalized.h - 1, 1) : normalized;
+            if (!head.record_logits(input, output, temporaries, cmd))
+                return false;
+        }
 
-    // Release buffers under the allocator's command mutex; operator owners
-    // stay alive until the mutex is released.
-    expanded.release();
-    uploaded.release();
-    normalized.release();
-    output.release();
-    temporaries.clear();
-    hc_work.projection.release();
-    hc_work.pre.release();
-    hidden_staging.release();
-    combine_storage.clear();
-    impl.clear_buffers();
-    lock.unlock();
+        ncnn::VkMat hidden_staging;
+        if (!prepare_staging_batch(hidden_staging, normalized.h, normalized.w, slot.staging_allocator)
+            || !record_staging_download(normalized, normalized.h, normalized.w, hidden_staging,
+                                        cmd, impl.context->device(), head.option()))
+        {
+            return false;
+        }
+
+        if (produce_logits
+            && (!prepare_staging_batch(slot.download, output.h, output.w, slot.staging_allocator)
+                || !record_staging_download(output, output.h, output.w, slot.download,
+                                            cmd, impl.context->device(), head.option())))
+        {
+            return false;
+        }
+
+        if (submit_wait(cmd, impl.context->device()) != 0)
+            return false;
+
+        ++state.compute_submissions;
+        state.batch_downloads += produce_logits ? 2 : 1;
+        const uint32_t int4_ops = head.int4_ops(produce_logits);
+        if (int4_ops != 0)
+            state.int4_dispatches += int4_ops;
+
+        LatentLayerWorkspace_vulkan::Implementation::prepare_host(impl.hidden_host, normalized.h, normalized.w);
+        if (!copy_staging_to_cpu_batch(hidden_staging, impl.hidden_host))
+            return false;
+
+        if (produce_logits)
+        {
+            LatentLayerWorkspace_vulkan::Implementation::prepare_host(impl.logits_host, output.h, output.w);
+            if (!copy_staging_to_cpu_batch(slot.download, impl.logits_host))
+                return false;
+            logits.swap(impl.logits_host);
+        }
+        else
+        {
+            logits.clear();
+        }
+
+        hidden.swap(impl.hidden_host);
+        if (impl.pending_combine)
+            state.batch_uploads += combine_uploads;
+
+        // Release buffers under the allocator's command mutex; operator owners
+        // stay alive until the mutex is released.
+        expanded.release();
+        uploaded.release();
+        normalized.release();
+        output.release();
+        temporaries.clear();
+        hc_work.projection.release();
+        hc_work.pre.release();
+        hidden_staging.release();
+        combine_storage.clear();
+        impl.clear_buffers();
+        return true;
+    }();
+    command_mutex.unlock();
+    if (!ok)
+        return false;
     impl.clear();
     return true;
 }

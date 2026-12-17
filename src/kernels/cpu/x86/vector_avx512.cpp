@@ -5,8 +5,8 @@
 #include "kernels/cpu/gemm_tile.h"
 #include "kernels/bfloat16.h"
 #include "kernels/fastmath.h"
+#include "ncnn/moe/platform.h"
 #include <algorithm>
-#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -320,7 +320,7 @@ void avx512_bfloat16_rms_norm(float* output,
     }
     for (; index < count; ++index)
     {
-        const float weight_value = std::bit_cast<float>(static_cast<uint32_t>(weight[index]) << 16);
+        const float weight_value = bit_cast_u32_to_f32(static_cast<uint32_t>(weight[index]) << 16);
         output[index] = input[index] * inverse_rms * (weight_value + weight_offset);
     }
 }
@@ -810,8 +810,8 @@ static void avx512_bfloat16_gemm_tile_4x8(const uint16_t* weights,
             const float value = input[static_cast<size_t>(token) * input_stride + column];
             for (uint32_t output_index = 0; output_index < output_count; ++output_index)
             {
-                const float weight = std::bit_cast<float>(static_cast<uint32_t>(weights[static_cast<size_t>(output_index) * weight_stride + column])
-                                                          << 16);
+                const float weight = bit_cast_u32_to_f32(static_cast<uint32_t>(weights[static_cast<size_t>(output_index) * weight_stride + column])
+                                                         << 16);
                 results[token][output_index] += value * weight;
             }
         }
@@ -1075,7 +1075,7 @@ void avx512_bfloat16_weighted_scale(float* output, const float* input, const uin
     }
     for (; index < count; ++index)
     {
-        const float value = std::bit_cast<float>(static_cast<uint32_t>(weight[index]) << 16);
+        const float value = bit_cast_u32_to_f32(static_cast<uint32_t>(weight[index]) << 16);
         output[index] = input[index] * scale * (value + weight_offset);
     }
 }
@@ -1117,7 +1117,7 @@ size_t avx512_float_argmax(const float* values, size_t count) noexcept
         const __m512 current = _mm512_loadu_ps(values + index);
         const unsigned lanes_equal = static_cast<unsigned>(_mm512_cmp_ps_mask(current, target, _CMP_EQ_OQ));
         if (lanes_equal != 0)
-            return index + std::countr_zero(lanes_equal);
+            return index + static_cast<size_t>(countr_zero_u32(lanes_equal));
     }
     for (; index < count; ++index)
         if (values[index] == maximum)

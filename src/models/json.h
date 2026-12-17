@@ -1,17 +1,16 @@
 #ifndef NCNN_MOE_MODELS_JSON_H
 #define NCNN_MOE_MODELS_JSON_H
 
-#include <charconv>
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iomanip>
-#include <optional>
 #include <sstream>
 #include <string>
-#include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -19,53 +18,53 @@ namespace ncnn {
 namespace moe {
 
 // Member lookup inspects only direct members of the supplied JSON object.
-[[nodiscard]] std::optional<std::string_view> find_manifest_member(std::string_view json,
-                                                                   std::string_view key);
-[[nodiscard]] std::optional<std::string> find_manifest_member(const std::string& json,
+NCNN_MOE_NODISCARD Optional<StringView> find_manifest_member(StringView json,
+                                                             StringView key);
+NCNN_MOE_NODISCARD Optional<std::string> find_manifest_member(const std::string& json,
                                                               const std::string& key);
-[[nodiscard]] bool parse_json_string(std::string_view json,
-                                     std::size_t& position,
-                                     std::string* decoded);
-[[nodiscard]] bool parse_json_value(std::string_view json, std::size_t& position);
+NCNN_MOE_NODISCARD bool parse_json_string(StringView json,
+                                          std::size_t& position,
+                                          std::string* decoded);
+NCNN_MOE_NODISCARD bool parse_json_value(StringView json, std::size_t& position);
 
 inline bool is_space(char value) noexcept
 {
     return value == ' ' || value == '\t' || value == '\r' || value == '\n';
 }
 
-inline std::size_t skip_space(std::string_view value, std::size_t offset)
+inline std::size_t skip_space(StringView value, std::size_t offset)
 {
     while (offset < value.size() && is_space(value[offset]))
         ++offset;
     return offset;
 }
 
-inline std::optional<std::size_t> json_value_offset(std::string_view object, std::string_view key)
+inline Optional<std::size_t> json_value_offset(StringView object, StringView key)
 {
-    const std::optional<std::string_view> value = find_manifest_member(object, key);
+    const Optional<StringView> value = find_manifest_member(object, key);
     if (!value)
-        return std::nullopt;
+        return nullopt;
     return static_cast<std::size_t>(value->data() - object.data());
 }
 
-inline std::optional<std::string> json_string(std::string_view object, std::string_view key)
+inline Optional<std::string> json_string(StringView object, StringView key)
 {
-    const std::optional<std::string_view> value = find_manifest_member(object, key);
+    const Optional<StringView> value = find_manifest_member(object, key);
     if (!value || value->empty() || value->front() != '"')
-        return std::nullopt;
+        return nullopt;
 
     std::size_t position = 0;
     std::string decoded;
     if (!parse_json_string(*value, position, &decoded) || position != value->size())
-        return std::nullopt;
+        return nullopt;
     return decoded;
 }
 
-inline std::optional<int64_t> json_integer(std::string_view object, std::string_view key)
+inline Optional<int64_t> json_integer(StringView object, StringView key)
 {
     const auto offset_result = json_value_offset(object, key);
     if (!offset_result)
-        return std::nullopt;
+        return nullopt;
     std::size_t end = *offset_result;
     while (end < object.size()
            && object[end] != ','
@@ -76,17 +75,16 @@ inline std::optional<int64_t> json_integer(std::string_view object, std::string_
         ++end;
     }
     int64_t result = 0;
-    const auto parsed = std::from_chars(object.data() + *offset_result, object.data() + end, result);
-    if (parsed.ec != std::errc() || parsed.ptr != object.data() + end)
-        return std::nullopt;
+    if (!parse_i64(object.data() + *offset_result, object.data() + end, &result))
+        return nullopt;
     return result;
 }
 
-inline std::optional<double> json_number(std::string_view object, std::string_view key)
+inline Optional<double> json_number(StringView object, StringView key)
 {
     const auto offset_result = json_value_offset(object, key);
     if (!offset_result)
-        return std::nullopt;
+        return nullopt;
     std::size_t end = *offset_result;
     while (end < object.size()
            && object[end] != ','
@@ -100,35 +98,35 @@ inline std::optional<double> json_number(std::string_view object, std::string_vi
     char* parsed_end = nullptr;
     const double result = std::strtod(token.c_str(), &parsed_end);
     if (parsed_end == token.c_str() || *parsed_end != '\0')
-        return std::nullopt;
+        return nullopt;
     return result;
 }
 
-inline std::optional<bool> json_boolean(std::string_view object, std::string_view key)
+inline Optional<bool> json_boolean(StringView object, StringView key)
 {
-    const std::optional<std::string_view> value = find_manifest_member(object, key);
+    const Optional<StringView> value = find_manifest_member(object, key);
     if (!value)
-        return std::nullopt;
+        return nullopt;
     if (*value == "true")
         return true;
     if (*value == "false")
         return false;
-    return std::nullopt;
+    return nullopt;
 }
 
-inline std::optional<std::vector<int64_t>> json_integer_array(std::string_view object, std::string_view key)
+inline Optional<std::vector<int64_t>> json_integer_array(StringView object, StringView key)
 {
-    const std::optional<std::string_view> value = find_manifest_member(object, key);
+    const Optional<StringView> value = find_manifest_member(object, key);
     if (!value || value->empty() || value->front() != '[')
-        return std::nullopt;
+        return nullopt;
 
-    const std::string_view array = *value;
+    const StringView array = *value;
     std::vector<int64_t> result;
     std::size_t offset = skip_space(array, 1);
     if (offset < array.size() && array[offset] == ']')
     {
         if (offset + 1 != array.size())
-            return std::nullopt;
+            return nullopt;
         return result;
     }
     while (offset < array.size())
@@ -142,27 +140,26 @@ inline std::optional<std::vector<int64_t>> json_integer_array(std::string_view o
             ++offset;
         }
         int64_t item = 0;
-        const auto parsed = std::from_chars(array.data() + value_start, array.data() + offset, item);
-        if (parsed.ec != std::errc() || parsed.ptr != array.data() + offset)
-            return std::nullopt;
+        if (!parse_i64(array.data() + value_start, array.data() + offset, &item))
+            return nullopt;
         result.push_back(item);
         offset = skip_space(array, offset);
         if (offset >= array.size())
-            return std::nullopt;
+            return nullopt;
         if (array[offset] == ']')
         {
             if (offset + 1 != array.size())
-                return std::nullopt;
+                return nullopt;
             return result;
         }
         if (array[offset] != ',')
-            return std::nullopt;
+            return nullopt;
         offset = skip_space(array, offset + 1);
     }
-    return std::nullopt;
+    return nullopt;
 }
 
-inline std::string json_escape(std::string_view value)
+inline std::string json_escape(StringView value)
 {
     std::string result;
     result.reserve(value.size() + 2);
@@ -181,7 +178,7 @@ inline std::string json_escape(std::string_view value)
         default:
             if (static_cast<unsigned char>(character) < 0x20)
             {
-                constexpr char hex[] = "0123456789abcdef";
+                static const char hex[] = "0123456789abcdef";
                 const unsigned char value = static_cast<unsigned char>(character);
                 result += "\\u00";
                 result.push_back(hex[value >> 4]);
@@ -199,19 +196,19 @@ inline std::string json_escape(std::string_view value)
 class JsonObject
 {
 public:
-    void add_string(std::string_view name, std::string_view value)
+    void add_string(StringView name, StringView value)
     {
         key(name);
         text += json_escape(value);
     }
 
-    void add_uint(std::string_view name, uint64_t value)
+    void add_uint(StringView name, uint64_t value)
     {
         key(name);
         text += std::to_string(value);
     }
 
-    void add_optional_uint(std::string_view name, const std::optional<uint64_t>& value)
+    void add_optional_uint(StringView name, const Optional<uint64_t>& value)
     {
         if (value)
             add_uint(name, *value);
@@ -219,19 +216,19 @@ public:
             add_null(name);
     }
 
-    void add_int(std::string_view name, int64_t value)
+    void add_int(StringView name, int64_t value)
     {
         key(name);
         text += std::to_string(value);
     }
 
-    void add_bool(std::string_view name, bool value)
+    void add_bool(StringView name, bool value)
     {
         key(name);
         text += value ? "true" : "false";
     }
 
-    void add_double(std::string_view name, double value)
+    void add_double(StringView name, double value)
     {
         key(name);
         if (!std::isfinite(value))
@@ -244,7 +241,7 @@ public:
         text += stream.str();
     }
 
-    void add_optional_double(std::string_view name, const std::optional<double>& value)
+    void add_optional_double(StringView name, const Optional<double>& value)
     {
         if (value)
             add_double(name, *value);
@@ -252,26 +249,26 @@ public:
             add_null(name);
     }
 
-    void add_null(std::string_view name)
+    void add_null(StringView name)
     {
         key(name);
         text += "null";
     }
 
-    void add_raw(std::string_view name, std::string_view value)
+    void add_raw(StringView name, StringView value)
     {
         key(name);
-        text.append(value);
+        append_string_view(text, value);
     }
 
-    [[nodiscard]] std::string finish()
+    NCNN_MOE_NODISCARD std::string finish()
     {
         text.push_back('}');
         return std::move(text);
     }
 
 private:
-    void key(std::string_view name)
+    void key(StringView name)
     {
         if (!first)
             text.push_back(',');

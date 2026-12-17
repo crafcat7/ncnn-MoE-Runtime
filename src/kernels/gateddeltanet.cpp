@@ -11,6 +11,7 @@
 #include "graph/compiledoperator.h"
 #include "engine/cpu.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cassert>
@@ -537,7 +538,7 @@ bool forward_gated_delta_batch(const WeightStore& weights,
                                const CompiledOperatorTable& operators,
                                const AttentionBlockPlan& plan,
                                ExecutionBackend backend,
-                               std::span<GatedDeltaBatchEntry> entries,
+                               Span<GatedDeltaBatchEntry> entries,
                                std::vector<GatedDeltaBatchEntry_vulkan>& device_entries,
                                uint64_t optimization_flags)
 {

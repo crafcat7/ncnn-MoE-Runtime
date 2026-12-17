@@ -2,194 +2,265 @@
 #define NCNN_MOE_SESSION_H
 
 #include "ncnn/moe/model.h"
-#include "ncnn/moe/result.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/sampler.h"
 #include "ncnn/moe/statistics.h"
 
-#include <array>
-#include <chrono>
-#include <cstdint>
-#include <functional>
-#include <memory>
-#include <mutex>
-#include <random>
-#include <span>
+#include <stddef.h>
+#include <stdint.h>
+
 #include <string>
 #include <vector>
+
+#define NCNN_MOE_SESSION_ERROR_CAPACITY 160
 
 namespace ncnn {
 namespace moe {
 
 class BatchSchedulerPrivate;
-
-class SessionState;
-
-struct PrefillResult
-{
-    std::vector<float> logits;
-    uint32_t processed_tokens = 0;
-};
-
-struct DecodeResult
-{
-    std::vector<float> logits;
-    uint64_t sequence_length = 0;
-};
-
-// Model-neutral token-ID distribution controls.
-struct SamplingOptions
-{
-    float temperature = 1.0f;
-    uint32_t top_k = 0;
-    float top_p = 1.0f;
-    float min_p = 0.0f;
-};
-
-struct SampledToken
-{
-    int32_t token_id = -1;
-    float probability = 0.0f;
-};
+class Session;
+class SessionPrivate;
 
 struct StreamToken
 {
-    uint32_t index = 0;
-    int32_t token_id = -1;
-    float probability = 0.0f;
-    // Optional decoded text supplied by the generation decoder.
+    StreamToken()
+        : index(0), token_id(-1), probability(0.0f), is_stop_token(false)
+    {
+    }
+
+    uint32_t index;
+    int32_t token_id;
+    float probability;
     std::string text;
-    bool is_stop_token = false;
+    bool is_stop_token;
 };
 
-// Token-ID generation controls; use Model::stop_tokens() for text generation.
+// token-ID generation controls
 struct GenerationOptions
 {
-    uint32_t max_new_tokens = 1;
+    GenerationOptions()
+        : max_new_tokens(1),
+          use_speculative(true),
+          speculative_confidence_threshold(0.5f),
+          speculative_max_draft_tokens(0)
+    {
+    }
+
+    uint32_t max_new_tokens;
     SamplingOptions sampling;
     std::vector<int32_t> stop_tokens;
-    bool use_speculative = true;
-    float speculative_confidence_threshold = 0.5f;
-    uint32_t speculative_max_draft_tokens = 0;
+    bool use_speculative;
+    float speculative_confidence_threshold;
+    uint32_t speculative_max_draft_tokens;
 };
 
 struct GenerationResult
 {
+    GenerationResult()
+        : stopped_by_stop_token(false), stopped_by_callback(false)
+    {
+    }
+
     std::vector<StreamToken> tokens;
-    bool stopped_by_stop_token = false;
-    bool stopped_by_callback = false;
+    bool stopped_by_stop_token;
+    bool stopped_by_callback;
 };
 
-// A generation decoder can use Model::decode with stream-local UTF-8 state.
-using TokenTextDecoder = std::function<std::string(int32_t token_id)>;
-using TokenStreamCallback = std::function<bool(const StreamToken& token)>;
+typedef int (*TokenStreamFunc)(const StreamToken* token, void* userdata);
+typedef int (*TokenTextDecodeFunc)(int32_t token_id, std::string* out_text, void* userdata);
 
 struct SessionOptions
 {
-    uint64_t sampling_seed = 0;
-    // Prompt rows per prefill chunk; zero prefills the whole prompt in one batch.
-    uint32_t prefill_chunk_size = 512;
-    bool use_speculative_context = true;
+    SessionOptions()
+        : sampling_seed(0), prefill_chunk_size(2048), use_speculative_context(true)
+    {
+    }
+
+    uint64_t sampling_seed;
+    // Zero selects automatic GPU chunking or a single CPU batch.
+    uint32_t prefill_chunk_size;
+    bool use_speculative_context;
 };
 
-// Multimodal prefill payload. One contiguous run of prompt rows replaced by
-// caller-supplied embeddings.
+// contiguous prompt rows replaced by caller embeddings
 struct MultimodalEmbeddingSpan
 {
-    // Prompt row of the first replaced token.
-    uint32_t row_begin = 0;
-    // Row-major hidden-size vectors, one row per replaced token.
-    std::span<const float> values;
-    // MmModFlag bits for this span (e.g. MmModImage).
-    uint32_t modality = 0;
+    MultimodalEmbeddingSpan()
+        : row_begin(0), values(0), value_count(0), modality(0)
+    {
+    }
+
+    uint32_t row_begin;
+    const float* values;
+    size_t value_count;
+    uint32_t modality;
 };
 
+// multimodal prefill payload
 struct MultimodalPrefill
 {
-    // Each span replaces the token-table embeddings of a contiguous prompt
-    // range; spans may be separated by text (e.g. multiple images).
-    std::span<const MultimodalEmbeddingSpan> embedding_spans;
-    // Three int64 positions (temporal, height, width) per prompt row for
-    // multimodal RoPE; empty keeps the standard text positions.
-    std::span<const int64_t> mrope_positions;
+    MultimodalPrefill()
+        : embedding_spans(0), embedding_span_count(0), mrope_positions(0), mrope_position_count(0)
+    {
+    }
+
+    const MultimodalEmbeddingSpan* embedding_spans;
+    size_t embedding_span_count;
+    const int64_t* mrope_positions;
+    size_t mrope_position_count;
 };
 
+// prompt prefill role bound to Session
+class Prefill
+{
+public:
+    Prefill();
+
+    // bind target session
+    void init(Session* session);
+
+    // unbind session and clear status
+    void clear();
+
+    // run prefill over input_ids[0..count); compute final logits when compute_logits != 0
+    // return 0 if success
+    int run(const int32_t* input_ids,
+            size_t count,
+            int compute_logits,
+            const MultimodalPrefill* multimodal = 0);
+
+    // return read-only logits pointer, or 0 if unavailable
+    const float* logits() const;
+
+    // return float count in logits(), or 0 if unavailable
+    size_t logits_size() const;
+
+    // copy last computed logits into out[0..capacity)
+    // return 0 if success
+    int extract_logits(float* out, size_t capacity) const;
+
+    uint32_t processed_tokens() const;
+
+    const char* last_error() const;
+
+private:
+    Session* session;
+    uint32_t last_processed_tokens;
+    int last_has_logits;
+    char error_message[NCNN_MOE_SESSION_ERROR_CAPACITY];
+};
+
+// single-token decode role bound to Session
+class Decode
+{
+public:
+    Decode();
+
+    // bind target session
+    void init(Session* session);
+
+    // unbind session and clear status
+    void clear();
+
+    // advance session by one token; compute logits when compute_logits != 0
+    // return 0 if success
+    int step(int32_t input_id, int compute_logits = 1);
+
+    // return read-only logits pointer, or 0 if unavailable
+    const float* logits() const;
+
+    // return float count in logits(), or 0 if unavailable
+    size_t logits_size() const;
+
+    // copy last computed logits into out[0..capacity)
+    // return 0 if success
+    int extract_logits(float* out, size_t capacity) const;
+
+    uint64_t sequence_length() const;
+
+    const char* last_error() const;
+
+private:
+    Session* session;
+    int last_has_logits;
+    char error_message[NCNN_MOE_SESSION_ERROR_CAPACITY];
+};
+
+// autoregressive / speculative generation loop bound to Session
+class Generator
+{
+public:
+    Generator();
+
+    // bind target session
+    void init(Session* session);
+
+    // unbind session and clear status
+    void clear();
+
+    // run prefill and generation loop
+    // return 0 if success
+    int run(const int32_t* input_ids,
+            size_t count,
+            const GenerationOptions& opt,
+            GenerationResult* out_result,
+            TokenStreamFunc on_token = 0,
+            void* on_token_userdata = 0,
+            TokenTextDecodeFunc decode_text = 0,
+            void* decode_text_userdata = 0,
+            const MultimodalPrefill* multimodal = 0);
+
+    const char* last_error() const;
+
+private:
+    Session* session;
+    char error_message[NCNN_MOE_SESSION_ERROR_CAPACITY];
+};
+
+// per-conversation KV/recurrent state container and role factory
 class Session
 {
 public:
+    // empty init
+    Session();
+    // clear and destroy
     ~Session();
 
-    // Argument validation leaves the session usable; an execution failure may
-    // leave partial state and requires reset before another operation.
-    // Multimodal prefill requires CPU attention for the multimodal RoPE path.
-    [[nodiscard]] Result<PrefillResult> prefill(std::span<const int32_t> input_ids,
-                                                const MultimodalPrefill* multimodal = nullptr);
-    [[nodiscard]] Result<DecodeResult> decode(int32_t input_id);
-    [[nodiscard]] Result<SampledToken> sample(std::span<const float> logits, const SamplingOptions& opt = {});
-    // Callback and text-decoder exceptions are reported as
-    // Error{InternalError} with the original message; they do not escape.
-    // Multimodal generation carries image embeddings and mRoPE positions in the
-    // prefill; decode continues from the last mRoPE position.
-    [[nodiscard]] Result<GenerationResult> generate(std::span<const int32_t> input_ids,
-                                                    const GenerationOptions& opt = {},
-                                                    TokenStreamCallback on_token = {},
-                                                    TokenTextDecoder decode_text = {},
-                                                    const MultimodalPrefill* multimodal = nullptr);
-    [[nodiscard]] Result<void> reset();
+    bool empty() const;
 
-    [[nodiscard]] uint64_t sequence_length() const noexcept
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        return token_count;
-    }
-    [[nodiscard]] SessionStatistics statistics() const;
-    [[nodiscard]] SessionMetrics metrics() const;
+    // release caches and unbind model
+    void clear();
+
+    // reset KV/recurrent caches while keeping scratch
+    // return 0 if success
+    int reset();
+
+    // return committed token count without locking
+    uint64_t sequence_length() const;
+
+    SessionStatistics statistics() const;
+
+    SessionMetrics metrics() const;
+
+    const char* last_error() const;
+
+    // construct bound execution roles
+    Prefill create_prefill();
+    Decode create_decode();
+    Generator create_generator();
 
 private:
-    explicit Session(ModelPtr _model, const SessionOptions& opt);
-    [[nodiscard]] static uint32_t context_limit(const MoeModelDescriptor& descriptor) noexcept;
-    [[nodiscard]] Result<void> prefill_unlocked(std::span<const int32_t> input_ids, const MultimodalPrefill* multimodal = nullptr);
-    [[nodiscard]] Result<void> decode_unlocked(int32_t input_id);
-    [[nodiscard]] Result<SampledToken> sample_unlocked(std::span<const float> logits, const SamplingOptions& opt);
-    [[nodiscard]] Result<GenerationResult> generate_unlocked(std::span<const int32_t> input_ids, const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock, const MultimodalPrefill* multimodal = nullptr);
-    [[nodiscard]] Result<GenerationResult> generate_speculative(const GenerationOptions& opt, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock);
-    [[nodiscard]] Result<bool> emit_token(StreamToken& token, const TokenStreamCallback& on_token, const TokenTextDecoder& decode_text, std::unique_lock<std::mutex>& lock);
-    void begin_generation(uint64_t input_tokens);
-    void finish_generation() noexcept;
-    // Resource counters are sampled on read, never on the execution path.
-    [[nodiscard]] SessionStatistics snapshot_stats() const;
-    // Publish counters and position; callers still own cache transactions.
-    void commit_execution(uint64_t prefill_tokens, uint64_t decode_tokens);
+    Session(const Session&);
+    Session& operator=(const Session&);
 
-    ModelPtr model;
-    uint64_t token_count = 0;
-    SessionStatistics stats;
-    // Tentative execution counters are published when the step commits.
-    SessionStatistics stats_scratch;
-    std::unique_ptr<SessionState> state;
-    std::mt19937_64 random_generator;
-    uint32_t prefill_chunk_size = 512;
-    bool use_speculative_context = true;
-    // Multimodal prefill leaves the next decode position past the last mRoPE
-    // position (which is not the token count after image spans).
-    bool mrope_active = false;
-    int64_t mrope_next_position = 0;
-    RuntimeMetricCounters metrics_base;
-    bool metrics_valid = false;
-    bool generation_active = false;
-    uint64_t generation_input_tokens = 0;
-    uint64_t generation_output_tokens = 0;
-    uint64_t generation_elapsed_microseconds = 0;
-    std::chrono::steady_clock::time_point generation_start_time;
-    std::chrono::steady_clock::time_point generation_first_token_time;
-    mutable std::mutex mutex;
-    std::vector<int32_t> sampling_token_ids;
-    std::array<std::vector<SampledToken>, 2> sampling_candidates;
-    std::vector<float> sampling_residual;
+    SessionPrivate* const d;
 
     friend class Runtime;
     friend class BatchSchedulerPrivate;
+    friend class Prefill;
+    friend class Decode;
+    friend class Generator;
 };
-
-using SessionPtr = std::shared_ptr<Session>;
 
 } // namespace moe
 } // namespace ncnn

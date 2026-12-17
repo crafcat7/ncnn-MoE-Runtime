@@ -3,11 +3,11 @@
 #include "kernels/cpu/cpu_macro_ops.h"
 #include "ops_internal.h"
 #include "vector.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <span>
 
 namespace ncnn {
 namespace moe {
@@ -105,14 +105,14 @@ void add_bias_inplace(ActivationBuffer& destination, const TensorData& bias)
     const uint32_t cols = destination.columns();
     if (bias.dtype == DType::Float32)
     {
-        const std::span<const float> vals = bias.float32_values();
+        const Span<const float> vals = bias.float32_values();
         for (size_t r = 0; r < rows; ++r)
             float_scaled_add(destination.row(r), vals.data(), 1.0f, cols);
         return;
     }
     if (bias.dtype == DType::BFloat16)
     {
-        const std::span<const uint16_t> vals = bias.bfloat16_values();
+        const Span<const uint16_t> vals = bias.bfloat16_values();
         for (size_t r = 0; r < rows; ++r)
             bfloat16_scaled_add(destination.row(r), vals.data(), 1.0f, cols);
         return;

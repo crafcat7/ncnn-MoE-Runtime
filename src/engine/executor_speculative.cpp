@@ -17,6 +17,7 @@
 #include "backends/vulkan/net/residual_layer.h"
 #include "backends/vulkan/vulkan.h"
 #include "ncnn/moe/session.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -27,15 +28,6 @@
 
 namespace ncnn {
 namespace moe {
-
-struct ScopedMtpResidualWorkspace
-{
-    GatedResidualWorkspace_vulkan& workspace;
-    explicit ScopedMtpResidualWorkspace(GatedResidualWorkspace_vulkan& value) : workspace(value)
-    { workspace.reset(); }
-    ~ScopedMtpResidualWorkspace()
-    { workspace.reset(); }
-};
 
 static uint32_t mtp_columns(const CompiledModel& model) noexcept
 {
@@ -351,7 +343,7 @@ static Result<void> forward_speculative_layer(const CompiledModel& model,
 }
 
 static void forward_mtp_input(const CompiledModel& model,
-                              std::span<const int32_t> input_ids,
+                              Span<const int32_t> input_ids,
                               const ActivationBuffer& target_hidden,
                               AttentionScratch& scratch,
                               ActivationBuffer& output)
@@ -474,7 +466,7 @@ static void forward_mtp_input(const CompiledModel& model,
 
 static Result<void> forward_mtp(const CompiledModel& model,
                                 const SpeculativeModelPlan::LayerNodes& execution,
-                                std::span<const int32_t> input_ids, const ActivationBuffer& target_hidden,
+                                Span<const int32_t> input_ids, const ActivationBuffer& target_hidden,
                                 uint64_t position_offset, SessionStatistics& statistics,
                                 SessionState& state, ActivationBuffer& output)
 {
@@ -505,7 +497,7 @@ static Result<void> forward_mtp(const CompiledModel& model,
 }
 
 static Result<void> append_mtp_context(const CompiledModel& model,
-                                       std::span<const int32_t> input_ids,
+                                       Span<const int32_t> input_ids,
                                        const ActivationBuffer& target_hidden,
                                        uint64_t position_offset,
                                        SessionState& state)
@@ -529,21 +521,32 @@ static Result<void> append_mtp_context(const CompiledModel& model,
         if (model.gated_residual_chain)
         {
             const auto& fused = model.operators.at_weight(layer.attention.output_weight).gated_residual_layer;
-            const ScopedMtpResidualWorkspace workspace_scope(state.gated_residual_layer);
+            state.gated_residual_layer.reset();
             ExpertDispatchOptions dummy_options;
             ExpertDispatchPlan dummy_routes;
             std::string device_error;
-            if (!fused->forward(prepared,
-                                input_ids,
-                                position_offset,
-                                state.speculative_layers.front(),
-                                dummy_options,
-                                dummy_routes,
-                                state.gated_residual_layer,
-                                device_error,
-                                {},
-                                false,
-                                true))
+            bool ok = false;
+            try
+            {
+                ok = fused->forward(prepared,
+                                    input_ids,
+                                    position_offset,
+                                    state.speculative_layers.front(),
+                                    dummy_options,
+                                    dummy_routes,
+                                    state.gated_residual_layer,
+                                    device_error,
+                                    {},
+                                    false,
+                                    true);
+            }
+            catch (...)
+            {
+                state.gated_residual_layer.reset();
+                throw;
+            }
+            state.gated_residual_layer.reset();
+            if (!ok)
             {
                 return Error{ErrorCode::InternalError, "speculative gated residual Vulkan context append failed: " + device_error};
             }
@@ -779,7 +782,8 @@ static Result<void> propose_mtp(const CompiledModel& model,
                                 SessionState& state,
                                 uint64_t position_offset,
                                 SpeculativeProposal& proposal,
-                                const SpeculativeSampler& sampler)
+                                SpeculativeSamplerFunc sampler,
+                                void* sampler_userdata)
 {
     if (!sampler)
     {
@@ -833,8 +837,8 @@ static Result<void> propose_mtp(const CompiledModel& model,
          row < model.speculative.block_size;
          ++row)
     {
-        const std::span<const int32_t> token(&previous_token,
-                                             1);
+        const Span<const int32_t> token(&previous_token,
+                                        1);
         if (gpu_chain)
         {
             const Net& graph = model.speculative.net;
@@ -842,71 +846,87 @@ static Result<void> propose_mtp(const CompiledModel& model,
             const Layer& expert_group_node = graph.layers[execution.expert_group];
             forward_mtp_input(model, token, *input_hidden, state.attention_scratch, *output_hidden);
             const auto& fused = model.operators.at_weight(layer.attention.output_weight).gated_residual_layer;
-            const ScopedMtpResidualWorkspace workspace_scope(state.gated_residual_layer);
+            state.gated_residual_layer.reset();
             LayerState& layer_state = state.execution_state;
             layer_state.reset();
             ExpertDispatchOptions options;
             init_route_options(model, layer.moe, options);
             const bool hybrid_experts = model.opt.hybrid_mode == HybridMode::HybridExperts;
             std::string device_error;
-            if (!fused->forward(*output_hidden, token, state.mtp_pending_target_position + row,
-                                state.speculative_layers.front(), options, layer_state.dispatch_plan,
-                                state.gated_residual_layer, device_error, {}, hybrid_experts))
+            try
             {
-                layer_state.reset();
-                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan forward failed: " + device_error};
-            }
-            if (hybrid_experts && state.gated_residual_layer.host_input().rows() == token.size())
-            {
-                const ActivationBuffer& downloaded = state.gated_residual_layer.host_input();
-                layer_state.normalized.reset(downloaded.rows(), downloaded.columns(), false);
-                std::memcpy(layer_state.normalized.row(0), downloaded.row(0), downloaded.bytes().size());
-            }
-            else
-            {
-                layer_state.normalized.reset(token.size(), model.descriptor.hidden_size, false);
-            }
-            layer_state.normalized_device = state.gated_residual_layer.device_input();
-            layer_state.shared_expert_device_output = state.gated_residual_layer.device_shared();
-            layer_state.require_device_execution = !hybrid_experts;
-            prepare_experts(layer.moe, layer_state, &statistics);
-            const ExecutionBackend expert_backend = expert_group_node.backend;
-            const bool cpu_prefetch = has_flag(expert_group_node.flags, LayerCpuPrefetch);
-            auto executed = forward_moe(model, layer.moe, layer_state, &statistics,
-                                        state.expert_scratch, layer.layer_id, expert_backend, cpu_prefetch);
-            if (!executed)
-            {
-                layer_state.reset();
-                return executed.error();
-            }
-            std::vector<MoeCombineInput_vulkan>& inputs = state.expert_scratch.combine_inputs;
-            if (!collect_combine_inputs(layer_state, inputs))
-            {
-                layer_state.reset();
-                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan Expert output is missing"};
-            }
-            if ((layer.moe.has_shared_expert && !layer_state.shared_expert_device_output)
-                || !GatedResidualLayer_vulkan::defer_combine(inputs, token.size(), model.descriptor.hidden_size,
-                                                             layer_state.shared_expert_device_output, state.gated_residual_layer))
-            {
+                if (!fused->forward(*output_hidden, token, state.mtp_pending_target_position + row,
+                                    state.speculative_layers.front(), options, layer_state.dispatch_plan,
+                                    state.gated_residual_layer, device_error, {}, hybrid_experts))
+                {
+                    layer_state.reset();
+                    state.gated_residual_layer.reset();
+                    return Error{ErrorCode::InternalError, "speculative gated residual Vulkan forward failed: " + device_error};
+                }
+                if (hybrid_experts && state.gated_residual_layer.host_input().rows() == token.size())
+                {
+                    const ActivationBuffer& downloaded = state.gated_residual_layer.host_input();
+                    layer_state.normalized.reset(downloaded.rows(), downloaded.columns(), false);
+                    std::memcpy(layer_state.normalized.row(0), downloaded.row(0), downloaded.bytes().size());
+                }
+                else
+                {
+                    layer_state.normalized.reset(token.size(), model.descriptor.hidden_size, false);
+                }
+                layer_state.normalized_device = state.gated_residual_layer.device_input();
+                layer_state.shared_expert_device_output = state.gated_residual_layer.device_shared();
+                layer_state.require_device_execution = !hybrid_experts;
+                prepare_experts(layer.moe, layer_state, &statistics);
+                const ExecutionBackend expert_backend = expert_group_node.backend;
+                const bool cpu_prefetch = has_flag(expert_group_node.flags, LayerCpuPrefetch);
+                auto executed = forward_moe(model, layer.moe, layer_state, &statistics,
+                                            state.expert_scratch, layer.layer_id, expert_backend, cpu_prefetch);
+                if (!executed)
+                {
+                    layer_state.reset();
+                    state.gated_residual_layer.reset();
+                    return executed.error();
+                }
+                std::vector<MoeCombineInput_vulkan>& inputs = state.expert_scratch.combine_inputs;
+                if (!collect_combine_inputs(layer_state, inputs))
+                {
+                    layer_state.reset();
+                    state.gated_residual_layer.reset();
+                    return Error{ErrorCode::InternalError, "speculative gated residual Vulkan Expert output is missing"};
+                }
+                if ((layer.moe.has_shared_expert && !layer_state.shared_expert_device_output)
+                    || !GatedResidualLayer_vulkan::defer_combine(inputs, token.size(), model.descriptor.hidden_size,
+                                                                 layer_state.shared_expert_device_output, state.gated_residual_layer))
+                {
+                    inputs.clear();
+                    layer_state.reset();
+                    state.gated_residual_layer.reset();
+                    return Error{ErrorCode::InternalError, "speculative gated residual Vulkan Expert combine failed"};
+                }
                 inputs.clear();
                 layer_state.reset();
-                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan Expert combine failed"};
+                ActivationBuffer* next_hidden = row + 1 < model.speculative.block_size ? output_hidden : nullptr;
+                if (!GatedResidualLayer_vulkan::finish(model,
+                                                       true,
+                                                       false,
+                                                       proposal.logits[row],
+                                                       state.gated_residual_layer,
+                                                       next_hidden,
+                                                       model.speculative.gated_residual_device_head.get()))
+                {
+                    state.gated_residual_layer.reset();
+                    return Error{ErrorCode::InternalError, "speculative gated residual Vulkan LM head execution failed"};
+                }
             }
-            inputs.clear();
-            layer_state.reset();
-            ActivationBuffer* next_hidden = row + 1 < model.speculative.block_size ? output_hidden : nullptr;
-            if (!GatedResidualLayer_vulkan::finish(model,
-                                                   true,
-                                                   false,
-                                                   proposal.logits[row],
-                                                   state.gated_residual_layer,
-                                                   next_hidden,
-                                                   model.speculative.gated_residual_device_head.get()))
+            catch (...)
             {
-                return Error{ErrorCode::InternalError, "speculative gated residual Vulkan LM head execution failed"};
+                layer_state.reset();
+                state.gated_residual_layer.reset();
+                throw;
             }
-            auto sampled = sampler(proposal.logits[row].values());
+            state.gated_residual_layer.reset();
+            const Span<const float> row_logits_span = proposal.logits[row].values();
+            Result<int32_t> sampled = sampler(row_logits_span.data(), row_logits_span.size(), sampler_userdata);
             if (!sampled)
                 return sampled.error();
             previous_token = sampled.value();
@@ -942,7 +962,8 @@ static Result<void> propose_mtp(const CompiledModel& model,
                        model.opt.optimization_flags,
                        lm_head_operator,
                        lm_head_backend);
-        auto sampled = sampler(proposal.logits[row].values());
+        const Span<const float> row_logits_span = proposal.logits[row].values();
+        Result<int32_t> sampled = sampler(row_logits_span.data(), row_logits_span.size(), sampler_userdata);
         if (!sampled)
             return sampled.error();
         previous_token = sampled.value();
@@ -963,8 +984,14 @@ static Result<void> propose_mtp(const CompiledModel& model,
     return {};
 }
 
-Result<void> propose_speculative(const CompiledModel& model, int32_t input_id, SessionStatistics& statistics, SessionState& state, uint64_t position_offset,
-                                 SpeculativeProposal& proposal, const SpeculativeSampler& sampler)
+Result<void> propose_speculative(const CompiledModel& model,
+                                 int32_t input_id,
+                                 SessionStatistics& statistics,
+                                 SessionState& state,
+                                 uint64_t position_offset,
+                                 SpeculativeProposal& proposal,
+                                 SpeculativeSamplerFunc sampler,
+                                 void* sampler_userdata)
 {
     proposal.token_ids.clear();
     proposal.confidence_logits.clear();
@@ -977,14 +1004,14 @@ Result<void> propose_speculative(const CompiledModel& model, int32_t input_id, S
     }
     if (model.speculative.kind == SpeculativeModelKind::Mtp)
     {
-        auto proposed = propose_mtp(model,
-                                    input_id,
-                                    statistics,
-                                    state,
-                                    position_offset,
-                                    proposal,
-                                    sampler);
-        return proposed;
+        return propose_mtp(model,
+                           input_id,
+                           statistics,
+                           state,
+                           position_offset,
+                           proposal,
+                           sampler,
+                           sampler_userdata);
     }
     if (!sampler)
     {
@@ -1090,7 +1117,7 @@ Result<void> propose_speculative(const CompiledModel& model, int32_t input_id, S
     ActivationBuffer markov_embedding;
     for (uint32_t row = 0; row < model.speculative.block_size; ++row)
     {
-        const std::span<const int32_t> previous(&previous_token, 1);
+        const Span<const int32_t> previous(&previous_token, 1);
         forward_embedding(markov_embedding_weight, previous, markov_embedding);
         forward_linear(markov_head_weight,
                        markov_embedding,
@@ -1102,7 +1129,8 @@ Result<void> propose_speculative(const CompiledModel& model, int32_t input_id, S
         {
             row_logits[token_id] += base_logits.row(row)[token_id];
         }
-        auto sampled = sampler(proposal.logits[row].values());
+        const Span<const float> row_logits_span = proposal.logits[row].values();
+        Result<int32_t> sampled = sampler(row_logits_span.data(), row_logits_span.size(), sampler_userdata);
         if (!sampled)
             return sampled.error();
         const int32_t selected = sampled.value();

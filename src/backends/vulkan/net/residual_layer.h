@@ -4,11 +4,11 @@
 #include "backends/vulkan/vulkan.h"
 #include "graph/router.h"
 #include "kernels/activationbuffer.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <span>
 #include <string>
 
 namespace ncnn {
@@ -18,6 +18,7 @@ struct CompiledModel;
 struct CompiledLayerPlan;
 struct LayerCache;
 class DeviceTensor_vulkan;
+class ExpertBank_vulkan;
 struct MoeCombineInput_vulkan;
 
 class PleState_vulkan
@@ -26,9 +27,9 @@ public:
     PleState_vulkan();
     ~PleState_vulkan();
 
-    [[nodiscard]] uint64_t allocated_bytes() const noexcept;
-    [[nodiscard]] bool begin_transaction(size_t expected_rows) noexcept;
-    [[nodiscard]] bool prepare_transaction_finish(size_t committed_rows, size_t recorded_rows) noexcept;
+    NCNN_MOE_NODISCARD uint64_t allocated_bytes() const noexcept;
+    NCNN_MOE_NODISCARD bool begin_transaction(size_t expected_rows) noexcept;
+    NCNN_MOE_NODISCARD bool prepare_transaction_finish(size_t committed_rows, size_t recorded_rows) noexcept;
     void complete_transaction() noexcept;
 
 private:
@@ -45,10 +46,11 @@ public:
     ~GatedResidualWorkspace_vulkan();
 
     void reset();
-    [[nodiscard]] bool active() const noexcept;
-    [[nodiscard]] const std::shared_ptr<const DeviceTensor_vulkan>& device_input() const noexcept;
-    [[nodiscard]] const std::shared_ptr<const DeviceTensor_vulkan>& device_shared() const noexcept;
-    [[nodiscard]] const ActivationBuffer& host_input() const noexcept;
+    NCNN_MOE_NODISCARD bool active() const noexcept;
+    NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_input() const noexcept;
+    NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_shared() const noexcept;
+    NCNN_MOE_NODISCARD bool combined() const noexcept;
+    NCNN_MOE_NODISCARD const ActivationBuffer& host_input() const noexcept;
 
 private:
     friend class GatedResidualLayer_vulkan;
@@ -63,41 +65,39 @@ class GatedResidualLayer_vulkan
 public:
     ~GatedResidualLayer_vulkan();
 
-    [[nodiscard]] static std::shared_ptr<GatedResidualLayer_vulkan> create(const CompiledModel& model,
-                                                                           const CompiledLayerPlan& layer);
-    [[nodiscard]] static std::shared_ptr<GatedResidualLayer_vulkan> create_head(const CompiledModel& model,
-                                                                                const struct GatedResidualPlan* head = nullptr);
+    NCNN_MOE_NODISCARD static std::shared_ptr<GatedResidualLayer_vulkan> create(const CompiledModel& model,
+                                                                                const CompiledLayerPlan& layer);
+    NCNN_MOE_NODISCARD static std::shared_ptr<GatedResidualLayer_vulkan> create_head(const CompiledModel& model,
+                                                                                     const struct GatedResidualPlan* head = nullptr);
 
-    // continuous gated residual chain for one layer batch. mrope_positions
-    // carries three interleaved positions per token for mRoPE attention;
-    // download_normalized additionally copies the normalized FFN input to the
-    // host for hybrid CPU Experts; attn_only stops after the Attention half so
-    // the MTP draft layer can commit its cache without running the FFN.
-    [[nodiscard]] bool forward(const ActivationBuffer& initial_hidden,
-                               std::span<const int32_t> tokens,
-                               uint64_t position,
-                               LayerCache& cache,
-                               const ExpertDispatchOptions& options,
-                               ExpertDispatchPlan& routes,
-                               GatedResidualWorkspace_vulkan& workspace,
-                               std::string& error,
-                               std::span<const int64_t> mrope_positions = {},
-                               bool download_normalized = false,
-                               bool attn_only = false) const;
+    // A resident bank leaves the combined FFN output in the workspace. Otherwise
+    // the caller runs the experts and supplies their outputs to defer_combine().
+    NCNN_MOE_NODISCARD bool forward(const ActivationBuffer& initial_hidden,
+                                    Span<const int32_t> tokens,
+                                    uint64_t position,
+                                    LayerCache& cache,
+                                    const ExpertDispatchOptions& options,
+                                    ExpertDispatchPlan& routes,
+                                    GatedResidualWorkspace_vulkan& workspace,
+                                    std::string& error,
+                                    Span<const int64_t> mrope_positions = {},
+                                    bool download_normalized = false,
+                                    bool attn_only = false,
+                                    const ExpertBank_vulkan* bank = nullptr) const;
 
-    [[nodiscard]] static bool defer_combine(std::span<const MoeCombineInput_vulkan> inputs,
-                                            size_t rows,
-                                            uint32_t columns,
-                                            std::shared_ptr<const DeviceTensor_vulkan> shared,
-                                            GatedResidualWorkspace_vulkan& workspace);
+    NCNN_MOE_NODISCARD static bool defer_combine(Span<const MoeCombineInput_vulkan> inputs,
+                                                 size_t rows,
+                                                 uint32_t columns,
+                                                 std::shared_ptr<const DeviceTensor_vulkan> shared,
+                                                 GatedResidualWorkspace_vulkan& workspace);
 
-    [[nodiscard]] static bool finish(const CompiledModel& model,
-                                     bool produce_logits,
-                                     bool last_only,
-                                     ActivationBuffer& logits,
-                                     GatedResidualWorkspace_vulkan& workspace,
-                                     ActivationBuffer* pre_head_hidden = nullptr,
-                                     const GatedResidualLayer_vulkan* head = nullptr);
+    NCNN_MOE_NODISCARD static bool finish(const CompiledModel& model,
+                                          bool produce_logits,
+                                          bool last_only,
+                                          ActivationBuffer& logits,
+                                          GatedResidualWorkspace_vulkan& workspace,
+                                          ActivationBuffer* pre_head_hidden = nullptr,
+                                          const GatedResidualLayer_vulkan* head = nullptr);
 
 private:
     class Implementation;
@@ -112,8 +112,8 @@ private:
 // INT4 quantization group size (0 for other dtypes); INT4/INT8 rows append their
 // scale metadata after the packed payload. Returns false for dtypes the device
 // decoder does not implement.
-[[nodiscard]] bool ple_row_encoding(DType dtype, uint32_t dimension, uint32_t group_size,
-                                    uint32_t& encoding, uint32_t& stride);
+NCNN_MOE_NODISCARD bool ple_row_encoding(DType dtype, uint32_t dimension, uint32_t group_size,
+                                         uint32_t& encoding, uint32_t& stride);
 #endif
 
 } // namespace moe

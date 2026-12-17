@@ -1,15 +1,14 @@
 #ifndef NCNN_MOE_EXPERTCACHE_VICTIM_H
 #define NCNN_MOE_EXPERTCACHE_VICTIM_H
 
+#include "ncnn/moe/platform.h"
 #include "ncnn/moe/types.h"
+#include "ncnn/moe/compat.h"
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <list>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -36,34 +35,36 @@ struct ExpertVictimExecutionMetadata
 
 struct ExpertVictimCacheStatistics
 {
-    uint64_t hits = 0;
-    uint64_t misses = 0;
-    uint64_t admissions = 0;
-    uint64_t filtered_admissions = 0;
-    uint64_t reused_admissions = 0;
-    uint64_t probe_admissions = 0;
-    uint64_t stores = 0;
-    uint64_t evictions = 0;
-    uint64_t dropped_admissions = 0;
-    uint64_t restore_failures = 0;
-    uint64_t bytes_uploaded = 0;
-    uint64_t bytes_downloaded = 0;
-    uint64_t mapped_stores = 0;
-    uint64_t mapped_restores = 0;
-    uint64_t resident_size = 0;
-    uint64_t pending_size = 0;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t admissions;
+    uint64_t filtered_admissions;
+    uint64_t reused_admissions;
+    uint64_t probe_admissions;
+    uint64_t stores;
+    uint64_t evictions;
+    uint64_t dropped_admissions;
+    uint64_t restore_failures;
+    uint64_t bytes_uploaded;
+    uint64_t bytes_downloaded;
+    uint64_t mapped_stores;
+    uint64_t mapped_restores;
+    uint64_t resident_size;
+    uint64_t pending_size;
 };
 
 struct ExpertKeySize
 {
     std::string key;
-    uint64_t size = 0;
+    uint64_t size;
 };
 
 class ExpertVictimCache
 {
 public:
-    virtual ~ExpertVictimCache() = default;
+    virtual ~ExpertVictimCache()
+    {
+    }
 
     // Only concrete device caches publish successfully completed resident
     // copies. Wrappers forward the same coordinator without fabricating
@@ -75,10 +76,10 @@ public:
 
     // Admission is asynchronous and best effort.
     virtual void admit(std::string key, std::shared_ptr<const TensorData> gate_up, std::shared_ptr<const TensorData> down, ExpertVictimExecutionMetadata execution = {}) = 0;
-    [[nodiscard]] virtual std::optional<ExpertVictimPair> restore(const std::string& key, const TensorData& gate_up_source, const TensorData& down_source) = 0;
+    NCNN_MOE_NODISCARD virtual Optional<ExpertVictimPair> restore(const std::string& key, const TensorData& gate_up_source, const TensorData& down_source) = 0;
     virtual void wait_for_background_work() = 0;
-    [[nodiscard]] virtual ExpertVictimCacheStatistics statistics() const = 0;
-    [[nodiscard]] virtual uint64_t capacity() const noexcept = 0;
+    NCNN_MOE_NODISCARD virtual ExpertVictimCacheStatistics statistics() const = 0;
+    NCNN_MOE_NODISCARD virtual uint64_t capacity() const noexcept = 0;
 };
 
 class ReuseFilteredExpertVictimCache final : public ExpertVictimCache
@@ -93,9 +94,9 @@ public:
                std::shared_ptr<const TensorData> down,
                ExpertVictimExecutionMetadata execution) override;
 
-    std::optional<ExpertVictimPair> restore(const std::string& key,
-                                            const TensorData& gate_up_source,
-                                            const TensorData& down_source) override;
+    Optional<ExpertVictimPair> restore(const std::string& key,
+                                       const TensorData& gate_up_source,
+                                       const TensorData& down_source) override;
 
     void wait_for_background_work() override;
 
@@ -112,14 +113,14 @@ private:
 
     std::shared_ptr<ExpertVictimCache> inner;
     uint32_t reuse_probe_interval = 1;
-    std::mutex history_mutex;
+    Mutex history_mutex;
     std::list<ExpertKeySize> history;
     std::unordered_map<std::string, std::list<ExpertKeySize>::iterator> history_index;
     uint64_t history_size = 0;
-    std::atomic<uint64_t> reuse_probe_ticket{0};
-    std::atomic<uint64_t> filtered_admissions{0};
-    std::atomic<uint64_t> reused_admissions{0};
-    std::atomic<uint64_t> probe_admissions{0};
+    AtomicUint64 reuse_probe_ticket;
+    AtomicUint64 filtered_admissions;
+    AtomicUint64 reused_admissions;
+    AtomicUint64 probe_admissions;
 };
 
 class ShardedExpertVictimCache final : public ExpertVictimCache
@@ -134,9 +135,9 @@ public:
                std::shared_ptr<const TensorData> down,
                ExpertVictimExecutionMetadata execution) override;
 
-    std::optional<ExpertVictimPair> restore(const std::string& key,
-                                            const TensorData& gate_up_source,
-                                            const TensorData& down_source) override;
+    Optional<ExpertVictimPair> restore(const std::string& key,
+                                       const TensorData& gate_up_source,
+                                       const TensorData& down_source) override;
 
     void wait_for_background_work() override;
 
@@ -152,10 +153,10 @@ private:
 };
 
 // Payload-bounded reuse filter for upper-cache evictions.
-[[nodiscard]] std::shared_ptr<ExpertVictimCache> create_reuse_victim_cache(std::shared_ptr<ExpertVictimCache> inner, uint32_t reuse_probe_interval);
+NCNN_MOE_NODISCARD std::shared_ptr<ExpertVictimCache> create_reuse_victim_cache(std::shared_ptr<ExpertVictimCache> inner, uint32_t reuse_probe_interval);
 
 // Deterministic sharding across independent cache devices.
-[[nodiscard]] std::shared_ptr<ExpertVictimCache> create_sharded_victim_cache(std::vector<std::shared_ptr<ExpertVictimCache>> shards);
+NCNN_MOE_NODISCARD std::shared_ptr<ExpertVictimCache> create_sharded_victim_cache(std::vector<std::shared_ptr<ExpertVictimCache>> shards);
 
 } // namespace moe
 } // namespace ncnn

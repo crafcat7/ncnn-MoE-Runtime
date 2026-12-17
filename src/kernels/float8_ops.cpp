@@ -3,13 +3,14 @@
 #include "backends/dispatch.h"
 #include "float8.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/platform.h"
 #include "ops_internal.h"
 #include "vector.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
-#include <span>
 
 namespace ncnn {
 namespace moe {
@@ -37,14 +38,14 @@ static void apply_float8_gate_up_activation(float* output,
         if (activation == ExpertActivation::DeepSeekSwiGlu
             && activation_limit > 0.0f)
         {
-            up_value = std::clamp(up_value, -activation_limit,
-                                  activation_limit);
+            up_value = clamp_f32(up_value, -activation_limit,
+                                 activation_limit);
         }
         if (activation == ExpertActivation::GptOssSwiGlu)
         {
             const float gate_value = activation_limit > 0.0f ? std::min(gate[column], activation_limit) : gate[column];
             if (activation_limit > 0.0f)
-                up_value = std::clamp(up_value, -activation_limit, activation_limit);
+                up_value = clamp_f32(up_value, -activation_limit, activation_limit);
             output[column] = scaled_silu(gate_value, 1.702f, optimization_flags) * (up_value + 1.0f);
         }
         else
@@ -77,7 +78,7 @@ void float8_linear_group_into(const TensorData& matrix,
                               uint64_t optimization_flags)
 {
     const uint32_t input_columns = matrix.shape[1];
-    const std::span<const uint8_t> matrix_values = matrix.float8_values();
+    const Span<const uint8_t> matrix_values = matrix.float8_values();
     const uint8_t* weights = matrix_values.data()
                              + static_cast<size_t>(first_output_column) * input_columns;
     const float* scales = matrix.quantization_scales.data()
@@ -130,7 +131,7 @@ void float8_linear_quantized_into(const TensorData& matrix,
     const uint32_t output_columns = matrix.shape[0];
     const uint32_t input_columns = matrix.shape[1];
     assert(quantized_input.columns() == input_columns);
-    constexpr uint32_t block_size = 128;
+    const uint32_t block_size = 128;
     const uint32_t input_blocks = (input_columns + block_size - 1) / block_size;
     const uint32_t output_blocks = (output_columns + matrix.float8_scale_row_size - 1) / matrix.float8_scale_row_size;
     assert(matrix.float8_values().size() == matrix.element_count());
@@ -184,7 +185,7 @@ bool forward_gate_up_float8(const TensorData& gate,
         return false;
     }
 
-    constexpr uint32_t block_size = 128;
+    const uint32_t block_size = 128;
     const uint32_t output_columns = gate.shape[0];
     const uint32_t input_columns = gate.shape[1];
     const uint32_t input_blocks = (input_columns + block_size - 1) / block_size;
@@ -224,8 +225,8 @@ bool forward_gate_up_float8(const TensorData& gate,
                                      * 2;
     const int team_size = cpu_linear_team_size(operation_count, DType::Float8E4M3);
     const bool parallelize = team_size > 1;
-    const std::span<const uint8_t> gate_values = gate.float8_values();
-    const std::span<const uint8_t> up_values = up.float8_values();
+    const Span<const uint8_t> gate_values = gate.float8_values();
+    const Span<const uint8_t> up_values = up.float8_values();
 #pragma omp parallel for num_threads(team_size) if (parallelize)
     for (int64_t output_group = 0; output_group < output_group_count;
          ++output_group)

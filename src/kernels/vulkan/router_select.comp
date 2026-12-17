@@ -1,5 +1,8 @@
 #version 450
-
+#ifdef NCNN_ROUTER_SHARED_GATE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly buffer logits_blob
 { float logits[]; };
@@ -9,6 +12,14 @@ layout(binding = 2) readonly buffer ids_blob
 { uint explicit_ids[]; };
 layout(binding = 3) writeonly buffer selected_blob
 { float selected[]; };
+#ifdef NCNN_ROUTER_SHARED_GATE
+layout(binding = 4) readonly buffer input_blob
+{ float input_data[]; };
+layout(binding = 5) readonly buffer gate_weight_blob
+{ float gate_weight[]; };
+layout(binding = 6) writeonly buffer gate_logits_blob
+{ float gate_logits[]; };
+#endif
 
 layout(push_constant) uniform parameter
 {
@@ -22,6 +33,10 @@ layout(push_constant) uniform parameter
     float jitter;
     uint group_count;
     uint top_k_groups;
+#ifdef NCNN_ROUTER_SHARED_GATE
+    uint gate_columns;
+    uint rows;
+#endif
 }
 p;
 
@@ -78,7 +93,28 @@ float softplus(float value)
 void main()
 {
     const uint lane = gl_LocalInvocationID.x;
+#ifdef NCNN_ROUTER_SHARED_GATE
+    const uint work = gl_WorkGroupID.y;
+    if (work >= p.rows)
+    {
+        const uint gate_row = (work - p.rows) * 4u + (lane >> 5u);
+        if (gate_row < p.rows && p.gate_columns != 0u)
+        {
+            const uint gate_base = gate_row * p.gate_columns;
+            const uint gate_lane = lane & 31u;
+            float gate_sum = 0.0;
+            for (uint c = gate_lane; c < p.gate_columns; c += 32u)
+                gate_sum += input_data[gate_base + c] * gate_weight[c];
+            const float gate_total = subgroupAdd(gate_sum);
+            if (gate_lane == 0u)
+                gate_logits[gate_row] = gate_total;
+        }
+        return;
+    }
+    const uint row = work;
+#else
     const uint row = gl_WorkGroupID.y;
+#endif
     const uint input_base = row * p.expert_count;
     const uint output_base = row * (p.top_k * 2 + 1);
     if (lane == 0)

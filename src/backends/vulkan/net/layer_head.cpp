@@ -29,7 +29,9 @@ LayerHead_vulkan::LayerHead_vulkan()
 {
 }
 
-LayerHead_vulkan::~LayerHead_vulkan() = default;
+LayerHead_vulkan::~LayerHead_vulkan()
+{
+}
 
 uint32_t LayerHead_vulkan::int4_ops(bool include_logits) const noexcept
 {

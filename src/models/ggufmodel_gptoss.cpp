@@ -1,36 +1,36 @@
 #include "ggufmodel_gptoss.h"
 #include "json.h"
+#include "ncnn/moe/platform.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <limits>
-#include <string_view>
 
 namespace ncnn {
 namespace moe {
 
-static std::optional<uint64_t> gpt_oss_integer(const GgufArchive& archive, const std::string& key)
+static Optional<uint64_t> gpt_oss_integer(const GgufArchive& archive, const std::string& key)
 {
     const auto* value = archive.find_metadata("gpt-oss." + key);
     if (!value)
-        return std::nullopt;
+        return nullopt;
     if (const auto scalar = value->unsigned_integer())
         return scalar;
     const auto* values = value->array();
     if (!values || values->empty())
-        return std::nullopt;
+        return nullopt;
     const auto first = values->front().unsigned_integer();
     for (const auto& item : *values)
         if (!first || item.unsigned_integer() != first)
-            return std::nullopt;
+            return nullopt;
     return first;
 }
 
-static std::optional<double> gpt_oss_number(const GgufArchive& archive, const std::string& key)
+static Optional<double> gpt_oss_number(const GgufArchive& archive, const std::string& key)
 {
     const auto* value = archive.find_metadata("gpt-oss." + key);
-    return value ? value->number() : std::nullopt;
+    return value ? value->number() : nullopt;
 }
 
 Result<std::string> gguf_gpt_oss_manifest(const GgufArchive& archive)
@@ -57,8 +57,10 @@ Result<std::string> gguf_gpt_oss_manifest(const GgufArchive& archive)
         {"attention.head_count_kv", "num_key_value_heads"},
         {"attention.sliding_window", "sliding_window"},
         {"context_length", "max_position_embeddings"}};
-    for (const auto& [source, target] : fields)
+    for (const auto& field : fields)
     {
+        const char* source = field.first;
+        const char* target = field.second;
         const auto value = gpt_oss_integer(archive, source);
         if (!value || *value == 0 || *value > UINT32_MAX)
             return Error{ErrorCode::InvalidModel, std::string("invalid GPT-OSS GGUF metadata: ") + source};
@@ -95,8 +97,11 @@ Result<std::string> gguf_gpt_oss_manifest(const GgufArchive& archive)
     if (*dimension == 0 || *dimension > UINT32_MAX)
         return Error{ErrorCode::InvalidModel, "invalid GPT-OSS GGUF head dimension"};
     for (const char* key : {"attention.value_length", "attention.key_length_swa", "attention.value_length_swa", "rope.dimension_count_swa"})
-        if (const auto* value = archive.find_metadata(std::string("gpt-oss.") + key); value && value->unsigned_integer() != dimension)
+    {
+        const auto* value = archive.find_metadata(std::string("gpt-oss.") + key);
+        if (value && value->unsigned_integer() != dimension)
             return Error{ErrorCode::UnsupportedModel, "GPT-OSS GGUF requires matching key, value and rotary dimensions"};
+    }
     const auto rotary = gpt_oss_integer(archive, "rope.dimension_count");
     if (rotary && *rotary != *dimension)
         return Error{ErrorCode::UnsupportedModel, "GPT-OSS requires full-head rotary dimensions"};
@@ -107,14 +112,16 @@ Result<std::string> gguf_gpt_oss_manifest(const GgufArchive& archive)
         return Error{ErrorCode::UnsupportedModel, "unsupported GPT-OSS GGUF RoPE scaling type"};
     if (factor != 1 && (!scaling || *scaling->string() != "yarn"))
         return Error{ErrorCode::UnsupportedModel, "GPT-OSS GGUF scaled RoPE requires explicit YaRN metadata"};
-    if (const auto* attention_factor = archive.find_metadata("gpt-oss.rope.scaling.attn_factor"); attention_factor && attention_factor->number() != 1.0)
+    const auto* attention_factor = archive.find_metadata("gpt-oss.rope.scaling.attn_factor");
+    if (attention_factor && attention_factor->number() != 1.0)
         return Error{ErrorCode::UnsupportedModel, "unsupported GPT-OSS GGUF RoPE attention factor"};
     const auto original = gpt_oss_integer(archive, "rope.scaling.original_context_length");
     if (!std::isfinite(factor) || factor < 1 || (factor != 1 && (!original || *original == 0)))
         return Error{ErrorCode::InvalidModel, "GPT-OSS GGUF scaled RoPE requires its original context length"};
     config.add_uint("initial_context_length", original.value_or(*gpt_oss_integer(archive, "context_length")));
     const double theta = gpt_oss_number(archive, "rope.freq_base").value_or(10000);
-    if (const auto swa_theta = gpt_oss_number(archive, "rope.freq_base_swa"); swa_theta && *swa_theta != theta)
+    const auto swa_theta = gpt_oss_number(archive, "rope.freq_base_swa");
+    if (swa_theta && *swa_theta != theta)
         return Error{ErrorCode::UnsupportedModel, "GPT-OSS GGUF requires one RoPE frequency base across attention layers"};
     config.add_double("rope_theta", theta);
     config.add_double("rms_norm_eps", gpt_oss_number(archive, "attention.layer_norm_rms_epsilon").value_or(1e-5));
@@ -128,18 +135,22 @@ Result<std::string> gguf_gpt_oss_manifest(const GgufArchive& archive)
     {
         if (const auto number = value->number())
             clamp = *number;
-        else if (const auto* values = value->array(); values && values->size() >= layers)
-        {
-            const auto first = values->front().number();
-            if (!first)
-                return Error{ErrorCode::InvalidModel, "invalid GPT-OSS GGUF activation clamp"};
-            clamp = *first;
-            for (size_t i = 0; i < layers; ++i)
-                if ((*values)[i].number() != first)
-                    return Error{ErrorCode::UnsupportedModel, "nonuniform GPT-OSS GGUF activation clamps are unsupported"};
-        }
         else
-            return Error{ErrorCode::InvalidModel, "invalid GPT-OSS GGUF activation clamp"};
+        {
+            const auto* values = value->array();
+            if (values && values->size() >= layers)
+            {
+                const auto first = values->front().number();
+                if (!first)
+                    return Error{ErrorCode::InvalidModel, "invalid GPT-OSS GGUF activation clamp"};
+                clamp = *first;
+                for (size_t i = 0; i < layers; ++i)
+                    if ((*values)[i].number() != first)
+                        return Error{ErrorCode::UnsupportedModel, "nonuniform GPT-OSS GGUF activation clamps are unsupported"};
+            }
+            else
+                return Error{ErrorCode::InvalidModel, "invalid GPT-OSS GGUF activation clamp"};
+        }
     }
     if (!std::isfinite(clamp) || clamp <= 0)
         return Error{ErrorCode::InvalidModel, "invalid GPT-OSS GGUF activation clamp"};
@@ -198,21 +209,23 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_gpt_oss_tensors(con
         return result.size() < 1024 * 1024
                && result.emplace(name, SafetensorInfo{info.path, gpt_oss_dtype(info.ggml_type), std::move(shape), offset, size, info.ggml_type}).second;
     };
-    for (const auto& [name, info] : archive.tensor_infos())
+    for (const auto& entry : archive.tensor_infos())
     {
-        if (const auto root = roots.find(name); root != roots.end())
+        const std::string& name = entry.first;
+        const GgufTensorInfo& info = entry.second;
+        const auto root = roots.find(name);
+        if (root != roots.end())
         {
             if (!add(root->second, info, info.shape, info.offset, info.size))
                 return Error{ErrorCode::InvalidModel, "duplicate or excessive GPT-OSS GGUF tensors"};
             continue;
         }
-        std::string_view number;
-        std::string_view role;
+        StringView number;
+        StringView role;
         if (!gguf_layer_name(name, number, role))
             return Error{ErrorCode::UnsupportedModel, "unknown GPT-OSS GGUF tensor: " + name};
         uint64_t layer = 0;
-        const auto parsed = std::from_chars(number.data(), number.data() + number.size(), layer);
-        if (parsed.ec != std::errc() || parsed.ptr != number.data() + number.size() || layer >= layers)
+        if (!parse_u64(number.data(), number.data() + number.size(), &layer) || layer >= layers)
             return Error{ErrorCode::InvalidModel, "GPT-OSS GGUF tensor layer is out of range"};
         const std::string prefix = "model.layers." + std::string(number) + ".";
         const bool gate = role == "ffn_gate_exps.weight" || role == "ffn_gate_exps.bias";
@@ -221,7 +234,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_gpt_oss_tensors(con
         if (gate || up || down_bank)
         {
             const bool down = down_bank;
-            const bool bias = role.ends_with(".bias");
+            const bool bias = str_ends_with(role.data(), role.size(), ".bias");
             const std::vector<uint32_t> expected = bias ? std::vector<uint32_t>{static_cast<uint32_t>(experts), static_cast<uint32_t>(down ? hidden : intermediate)}
                                                         : std::vector<uint32_t>{static_cast<uint32_t>(experts), static_cast<uint32_t>(down ? hidden : intermediate), static_cast<uint32_t>(down ? intermediate : hidden)};
             if (info.shape != expected || info.size % experts != 0 || experts > 1024 * 1024 - result.size())

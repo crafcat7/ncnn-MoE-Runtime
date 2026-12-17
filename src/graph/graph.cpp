@@ -303,7 +303,8 @@ static BlobId add_blob(Net& graph, std::string name, DType dtype, std::vector<ui
                        BlobLifetime lifetime = BlobLifetime::Activation)
 {
     const BlobId id = static_cast<BlobId>(graph.blobs.size());
-    Blob& tensor = graph.blobs.emplace_back();
+    graph.blobs.emplace_back();
+    Blob& tensor = graph.blobs.back();
     tensor.id = id;
     tensor.name = std::move(name);
     tensor.dtype = dtype;
@@ -317,7 +318,8 @@ static LayerId add_node(Net& graph, LayerKind kind, ExecutionBackend backend, ui
                         uint32_t plan_index, uint32_t flags)
 {
     const LayerId node_id = static_cast<LayerId>(graph.layers.size());
-    Layer& node = graph.layers.emplace_back();
+    graph.layers.emplace_back();
+    Layer& node = graph.layers.back();
     node.id = node_id;
     node.kind = kind;
     node.backend = backend;

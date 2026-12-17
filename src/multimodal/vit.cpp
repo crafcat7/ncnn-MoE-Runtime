@@ -4,6 +4,7 @@
 #include "kernels/ops.h"
 #include "kernels/ops_internal.h"
 #include "kernels/vector.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -112,7 +113,7 @@ static void run_vit_attn(const float* q_base,
                          float scale,
                          size_t seg_count,
                          uint32_t seg_len,
-                         std::span<const size_t> valid_idx)
+                         Span<const size_t> valid_idx)
 {
     const uint32_t kv_grp = nh / kv_nh;
     const bool dense_all = valid_idx.empty();
@@ -225,7 +226,7 @@ void build_split_rope(uint32_t gh,
     }
 }
 
-void build_gemma4_rope(std::span<const int32_t> pos,
+void build_gemma4_rope(Span<const int32_t> pos,
                        uint32_t hd,
                        float theta,
                        std::vector<uint8_t>& valid,
@@ -272,9 +273,9 @@ void build_gemma4_rope(std::span<const int32_t> pos,
 Result<void> vit_fwd(const VitSpec& spec,
                      const std::vector<VitBlk>& blocks,
                      ActivationBuffer& hidden,
-                     std::span<const float> rope_cos,
-                     std::span<const float> rope_sin,
-                     std::span<const uint8_t> valid_mask,
+                     Span<const float> rope_cos,
+                     Span<const float> rope_sin,
+                     Span<const uint8_t> valid_mask,
                      uint32_t seg_len,
                      uint64_t opt_flags)
 {

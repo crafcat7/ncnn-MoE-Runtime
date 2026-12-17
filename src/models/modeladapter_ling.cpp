@@ -5,10 +5,10 @@
 #include "modeladapter.h"
 #include "safetensors.h"
 #include "tensornames.h"
+#include "ncnn/moe/compat.h"
 
 #include <cmath>
 #include <cstring>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -272,7 +272,7 @@ static Result<void> add_row_concat(WeightMapping& mapping, const SafetensorsArch
         const TensorData& tensor = loaded.value();
         if (tensor.dtype != DType::BFloat16)
             return Error{ErrorCode::InvalidModel, "Ling fused projection is not BF16: " + source};
-        const std::span<const uint16_t> values = tensor.bfloat16_values();
+        const Span<const uint16_t> values = tensor.bfloat16_values();
         combined.bfloat16_data.insert(combined.bfloat16_data.end(), values.begin(), values.end());
     }
     if (combined.bfloat16_data.size() != elements)
@@ -343,8 +343,8 @@ static Result<void> add_ling_absorbed(WeightMapping& mapping, const SafetensorsA
         return key_value_b.error();
     if (query_b.value().dtype != DType::BFloat16 || key_value_b.value().dtype != DType::BFloat16)
         return Error{ErrorCode::InvalidModel, "Ling MLA absorption requires BF16 projections"};
-    const std::span<const uint16_t> q = query_b.value().bfloat16_values();
-    const std::span<const uint16_t> kv = key_value_b.value().bfloat16_values();
+    const Span<const uint16_t> q = query_b.value().bfloat16_values();
+    const Span<const uint16_t> kv = key_value_b.value().bfloat16_values();
 
     const float scale = std::sqrt(static_cast<float>(width) / static_cast<float>(qdim));
     TensorData absorbed;
@@ -466,9 +466,10 @@ Result<WeightMapping> LingModelAdapter::map_weights(const ModelPackage& package,
             return status.error();
 
         const LayerDescriptor& layer = descriptor.layers[layer_id];
+        static const std::pair<const char*, const char*> projections[] = {{"gate", "gate_proj"}, {"up", "up_proj"}, {"down", "down_proj"}};
         if (layer.dense.enabled())
         {
-            for (const auto& projection : {std::pair{"gate", "gate_proj"}, std::pair{"up", "up_proj"}, std::pair{"down", "down_proj"}})
+            for (const auto& projection : projections)
             {
                 status = add_tensor(mapping, archive, target + "ffn." + projection.first + ".weight",
                                     source + "mlp." + projection.second + ".weight");
@@ -484,7 +485,7 @@ Result<WeightMapping> LingModelAdapter::map_weights(const ModelPackage& package,
             status = add_tensor(mapping, archive, target + "router.selection_bias", source + "mlp.gate.expert_bias");
             if (!status)
                 return status.error();
-            for (const auto& projection : {std::pair{"gate", "gate_proj"}, std::pair{"up", "up_proj"}, std::pair{"down", "down_proj"}})
+            for (const auto& projection : projections)
             {
                 status = add_tensor(mapping, archive, target + "shared_expert." + projection.first + ".weight",
                                     source + "mlp.shared_experts." + projection.second + ".weight");
@@ -496,7 +497,7 @@ Result<WeightMapping> LingModelAdapter::map_weights(const ModelPackage& package,
             {
                 const std::string expert_source = source + "mlp.experts." + std::to_string(expert_id) + ".";
                 const std::string expert_target = expert_prefix(layer_id, expert_id);
-                for (const auto& projection : {std::pair{"gate", "gate_proj"}, std::pair{"up", "up_proj"}, std::pair{"down", "down_proj"}})
+                for (const auto& projection : projections)
                 {
                     status = add_tensor(mapping, archive, expert_target + projection.first + ".weight",
                                         expert_source + projection.second + ".weight");

@@ -4,9 +4,9 @@
 #include "activationbuffer.h"
 
 #include "ncnn/moe/result.h"
+#include "ncnn/moe/compat.h"
 
 #include <cstdint>
-#include <span>
 
 namespace ncnn {
 namespace moe {
@@ -19,15 +19,15 @@ struct AttentionScratch;
 struct MoeModelDescriptor;
 
 // Hidden must not alias the attention scratch buffers.
-[[nodiscard]] Result<void> forward_ple(const WeightStore& weights,
-                                       const CompiledOperatorTable& operators,
-                                       const PleBlockPlan& plan,
-                                       const MoeModelDescriptor& descriptor,
-                                       std::span<const int32_t> input_ids,
-                                       LayerCache& cache,
-                                       AttentionScratch& scratch,
-                                       ActivationBuffer& hidden,
-                                       uint64_t flags);
+NCNN_MOE_NODISCARD Result<void> forward_ple(const WeightStore& weights,
+                                            const CompiledOperatorTable& operators,
+                                            const PleBlockPlan& plan,
+                                            const MoeModelDescriptor& descriptor,
+                                            Span<const int32_t> input_ids,
+                                            LayerCache& cache,
+                                            AttentionScratch& scratch,
+                                            ActivationBuffer& hidden,
+                                            uint64_t flags);
 
 } // namespace moe
 } // namespace ncnn

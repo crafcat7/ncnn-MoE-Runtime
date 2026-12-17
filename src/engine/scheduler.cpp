@@ -1,281 +1,261 @@
 #include "ncnn/moe/scheduler.h"
 
-#include "executor.h"
 #include "cpu.h"
-#include "sessionstate.h"
+#include "executor.h"
 #include "graph/compiledmodel.h"
+#include "ncnn/moe/compat.h"
+#include "session_private.h"
+#include "sessionstate.h"
 
 #include <algorithm>
-#include <atomic>
-#include <condition_variable>
 #include <exception>
-#include <functional>
-#include <list>
-#include <limits>
-#include <mutex>
-#include <span>
-#include <string>
 #include <thread>
-#include <unordered_map>
-#include <utility>
+#include <vector>
 
 namespace ncnn {
 namespace moe {
 
-static constexpr const char* token_id_error_message = "token id is outside the model vocabulary";
-static constexpr const char* execution_failure_error_message = "session is unavailable after an execution failure; reset is required";
-
-[[nodiscard]] static bool valid_token_id(const MoeModelDescriptor& descriptor, int32_t token_id) noexcept
+// The synchronous caller owns this batch until the last worker signals done.
+// Only the queue mutex protects the links and the two work counters.
+struct Batch
 {
-    return token_id >= 0 && static_cast<uint32_t>(token_id) < descriptor.vocabulary_size;
-}
+    const PrefillBatchRequest* prefill = 0;
+    const DecodeBatchRequest* decode = 0;
+    PrefillBatchOutput* prefill_out = 0;
+    DecodeBatchOutput* decode_out = 0;
+    size_t count = 0;
+
+    Batch* next = 0;
+    size_t jobs = 0;
+    size_t claimed = 0;
+    size_t remaining = 0;
+    ConditionVariable done;
+
+    Session* session(size_t i) const
+    {
+        return prefill ? prefill[i].session : decode[i].session;
+    }
+
+    void finish(size_t i, uint64_t length) const;
+    int fail(int status, const char* message, size_t index = SIZE_MAX) const;
+};
 
 class BatchSchedulerPrivate
 {
 public:
-    explicit BatchSchedulerPrivate(const SchedulerOptions& opt);
+    BatchSchedulerPrivate();
     ~BatchSchedulerPrivate();
 
-    std::future<std::vector<Result<PrefillResult>>> submit_prefill(std::vector<PrefillBatchRequest> requests);
-    std::future<std::vector<Result<DecodeResult>>> submit_decode(std::vector<DecodeBatchRequest> requests);
-    SchedulerStatistics statistics() const noexcept;
+    int init(const SchedulerOptions& opt);
+    void clear();
+    bool empty() const;
+    int run(Batch& batch);
+    SchedulerStatistics statistics() const;
 
-private:
-    using Work = std::function<void(BatchWorkspace&)>;
-
-    [[nodiscard]] static Result<void> sort_sessions(std::vector<Session*>& sessions,
-                                                    const char* duplicate_message);
-    [[nodiscard]] static Result<std::vector<Result<PrefillResult>>> prefill(std::span<Session* const> lock_order,
-                                                                            std::span<const PrefillBatchRequest> requests,
-                                                                            BatchWorkspace& workspace);
-    [[nodiscard]] static Result<std::vector<Result<DecodeResult>>> decode(std::span<Session* const> lock_order,
-                                                                          std::span<const DecodeBatchRequest> requests,
-                                                                          BatchWorkspace& workspace);
-
-    void stop_workers();
     void worker_loop();
-    void enqueue_session(Session* session, Work work);
-    bool try_enqueue_batch(const std::vector<Session*>& sessions, Work work);
-    void release_sessions(std::span<Session* const> sessions);
+    static void run_single(const Batch& batch, size_t i);
+    void run_staged(const Batch& batch, BatchWorkspace& workspace, std::vector<DecodeBatchEntry>& entries);
 
 #if defined(_OPENMP)
-    [[nodiscard]] uint32_t prepare_staging_team(uint64_t work_units,
-                                                uint32_t independent_work_items,
-                                                CpuThreadBudgetController::Lease& extra_compute);
-#endif // defined(_OPENMP)
+    uint32_t prepare_staging_team(uint64_t work_units,
+                                  uint32_t independent_work_items,
+                                  CpuThreadBudgetController::Lease& extra_compute);
+#endif
 
     CpuThreadBudgetController cpu_budget;
-    bool use_staged_decode = true;
-    bool stopping = false;
-    uint32_t team_size = 1;
+    AtomicInt32 num_workers;
+    bool use_staged_decode;
+    bool stopping;
+    uint32_t team_size;
     std::vector<std::thread> workers;
-    std::list<Work> queue;
-    // Presence reserves a Session, even while its pending queue is empty.
-    std::unordered_map<Session*, std::list<Work>> session_queues;
-    std::mutex queue_mutex;
-    std::condition_variable queue_ready;
-    std::atomic<uint64_t> prefill_batches{0};
-    std::atomic<uint64_t> decode_batches{0};
-    std::atomic<uint64_t> staged_prefill_batches{0};
-    std::atomic<uint64_t> staged_decode_batches{0};
+    Batch* head = 0;
+    Batch* tail = 0;
+    Mutex queue_mutex;
+    ConditionVariable queue_ready;
+    AtomicUint64 prefill_batches;
+    AtomicUint64 decode_batches;
+    AtomicUint64 staged_prefill_batches;
+    AtomicUint64 staged_decode_batches;
 };
 
-Result<void> BatchSchedulerPrivate::sort_sessions(std::vector<Session*>& sessions,
-                                                  const char* duplicate_message)
+static const char* const token_id_error_message = "token id is outside the model vocabulary";
+static const char* const execution_failure_error_message = "session is unavailable after an execution failure; reset is required";
+
+void Batch::finish(size_t i, uint64_t length) const
 {
-    std::sort(sessions.begin(), sessions.end(), std::less<Session*>());
-    if (std::adjacent_find(sessions.begin(), sessions.end()) != sessions.end())
-        return Error{ErrorCode::InvalidArgument, duplicate_message};
-    return {};
+    if (prefill)
+    {
+        prefill_out[i].processed_tokens = static_cast<uint32_t>(prefill[i].input_count);
+        prefill_out[i].status = NCNN_MOE_OK;
+        prefill_out[i].error_message[0] = '\0';
+    }
+    else
+    {
+        decode_out[i].sequence_length = length;
+        decode_out[i].status = NCNN_MOE_OK;
+        decode_out[i].error_message[0] = '\0';
+    }
 }
 
-Result<std::vector<Result<PrefillResult>>> BatchSchedulerPrivate::prefill(std::span<Session* const> lock_order,
-                                                                          std::span<const PrefillBatchRequest> requests,
-                                                                          BatchWorkspace& workspace)
+int Batch::fail(int status, const char* message, size_t index) const
 {
-    if (lock_order.empty() || lock_order.size() != requests.size())
+    // Independent decode jobs own one output each. Staged failures affect all rows.
+    const size_t first = index == SIZE_MAX ? 0 : index;
+    const size_t end = index == SIZE_MAX ? count : index + 1;
+    for (size_t i = first; i < end; ++i)
     {
-        return Error{
-            ErrorCode::InvalidArgument,
-            "staged prefill requires one input sequence per session"};
+        if (prefill)
+        {
+            PrefillBatchOutput& out = prefill_out[i];
+            out.logits.clear();
+            out.processed_tokens = 0;
+            out.status = status;
+            copy_session_error(out.error_message, sizeof(out.error_message), message);
+        }
+        else
+        {
+            DecodeBatchOutput& out = decode_out[i];
+            out.logits.clear();
+            out.sequence_length = 0;
+            out.status = status;
+            copy_session_error(out.error_message, sizeof(out.error_message), message);
+        }
+    }
+    return status;
+}
+
+void BatchSchedulerPrivate::run_single(const Batch& batch, size_t i)
+{
+    SessionPrivate& session = *batch.session(i)->d;
+    const Result<void> result = batch.prefill
+                                    ? session.prefill_unlocked(batch.prefill[i].input_ids, batch.prefill[i].input_count, 0, 1)
+                                    : session.decode_unlocked(batch.decode[i].input_id, 1);
+    if (!result)
+    {
+        batch.fail(error_to_status_code(result.error().code), result.error().message.c_str(), i);
+        return;
     }
 
-    std::vector<std::unique_lock<std::mutex>> locks;
-    locks.reserve(lock_order.size());
-    for (Session* session : lock_order)
-        locks.emplace_back(session->mutex);
+    std::vector<float>& logits = batch.prefill ? batch.prefill_out[i].logits : batch.decode_out[i].logits;
+    const Span<const float> values = session.state->logits.values();
+    logits.assign(values.begin(), values.end());
+    batch.finish(i, session.token_count);
+}
 
-    const ModelPtr& model = requests.front().session->model;
-    const CompiledModel& compiled = model_compiled(*model);
-    const uint32_t max_context_length = Session::context_limit(model->descriptor());
-    size_t maximum_tokens = 0;
-    for (size_t index = 0; index < requests.size(); ++index)
+void BatchSchedulerPrivate::run_staged(const Batch& batch, BatchWorkspace& workspace, std::vector<DecodeBatchEntry>& entries)
+{
+    const CompiledModel& model = *batch.session(0)->d->compiled;
+    const uint32_t limit = SessionPrivate::context_limit(model.descriptor);
+    const PrefillBatchRequest* prefill = batch.prefill;
+    size_t steps = 1;
+#if defined(_OPENMP)
+    uint64_t work_units = 0;
+#endif
+
+    // Validate the entire batch before changing any session.
+    for (size_t i = 0; i < batch.count; ++i)
     {
-        Session& session = *requests[index].session;
+        const SessionPrivate& session = *batch.session(i)->d;
+        const size_t count = prefill ? prefill[i].input_count : 1;
+        const int32_t* ids = prefill ? prefill[i].input_ids : &batch.decode[i].input_id;
         if (session.state->execution_failed)
-            return Error{ErrorCode::InternalError, execution_failure_error_message};
-        if (requests[index].input_ids.empty())
         {
-            return Error{
-                ErrorCode::InvalidArgument,
-                "staged prefill requires non-empty input sequences"};
+            batch.fail(NCNN_MOE_ERR_INTERNAL, execution_failure_error_message);
+            return;
         }
-        if (requests[index].input_ids.size()
-            > std::numeric_limits<uint32_t>::max())
+        if (count > UINT32_MAX || (limit && count > limit - std::min<uint64_t>(session.token_count, limit)))
         {
-            return Error{
-                ErrorCode::InvalidArgument,
-                "prefill token count exceeds uint32 range"};
+            batch.fail(NCNN_MOE_ERR_INVALID_ARG, "batch exceeds the model context length");
+            return;
         }
-        if (max_context_length > 0
-            && requests[index].input_ids.size()
-                   > max_context_length
-                         - std::min<uint64_t>(session.token_count,
-                                              max_context_length))
+        for (size_t j = 0; j < count; ++j)
         {
-            return Error{
-                ErrorCode::InvalidArgument,
-                "prefill exceeds the model context length"};
+            if (ids[j] < 0 || static_cast<uint32_t>(ids[j]) >= model.descriptor.vocabulary_size)
+            {
+                batch.fail(NCNN_MOE_ERR_INVALID_ARG, token_id_error_message);
+                return;
+            }
         }
-        for (int32_t token_id : requests[index].input_ids)
-        {
-            if (!valid_token_id(model->descriptor(), token_id))
-                return Error{ErrorCode::InvalidArgument, token_id_error_message};
-        }
-        maximum_tokens = std::max(maximum_tokens, requests[index].input_ids.size());
+        steps = std::max(steps, count);
+#if defined(_OPENMP)
+        work_units += prefill ? count : team_size;
+#endif
     }
 
-    for (Session* session : lock_order)
-    {
-        session->state->execution_failed = true;
-        session->stats_scratch = session->stats;
-    }
+#if defined(_OPENMP)
+    CpuOpenMpThreadLimitScope thread_limit;
+    CpuThreadBudgetController::Lease extra_compute;
+    thread_limit.set(prepare_staging_team(work_units, static_cast<uint32_t>(batch.count), extra_compute));
+#endif
+    entries.reserve(batch.count);
+    for (size_t i = 0; i < batch.count; ++i)
+        batch.session(i)->d->state->execution_failed = true;
 
-    std::vector<Result<PrefillResult>> results(requests.size(), PrefillResult{});
-    std::vector<DecodeBatchEntry> entries;
-    entries.reserve(requests.size());
-
-    for (size_t token_index = 0; token_index < maximum_tokens; ++token_index)
+    // Decode is one step. Prefill drops completed rows and only needs final logits.
+    for (size_t pos = 0; pos < steps; ++pos)
     {
         entries.clear();
-        for (size_t session_index = 0;
-             session_index < requests.size();
-             ++session_index)
+        for (size_t i = 0; i < batch.count; ++i)
         {
-            if (token_index >= requests[session_index].input_ids.size())
+            if (prefill && pos >= prefill[i].input_count)
                 continue;
-            Session& session = *requests[session_index].session;
-            entries.push_back({
-                requests[session_index].input_ids[token_index],
-                &session.stats_scratch,
-                session.state.get(),
-                session.token_count + token_index,
-                token_index + 1 == requests[session_index].input_ids.size()
-                    ? &results[session_index].value().logits
-                    : nullptr,
-            });
+            SessionPrivate& session = *batch.session(i)->d;
+            DecodeBatchEntry entry;
+            entry.input_id = prefill ? prefill[i].input_ids[pos] : batch.decode[i].input_id;
+            entry.statistics = &session.stats;
+            entry.state = session.state;
+            entry.position_offset = session.token_count + pos;
+            entry.logits = prefill ? (pos + 1 == prefill[i].input_count ? &batch.prefill_out[i].logits : 0)
+                                   : &batch.decode_out[i].logits;
+            entries.push_back(entry);
         }
 
-        auto executed = forward_decode_batch(compiled,
-                                             entries,
-                                             workspace);
-        if (!executed)
-            return executed.error();
-        for (size_t session_index = 0;
-             session_index < requests.size();
-             ++session_index)
+        Result<void> result = forward_decode_batch(model, entries, workspace);
+        if (!result)
         {
-            if (token_index >= requests[session_index].input_ids.size())
-                continue;
-            Session& session = *requests[session_index].session;
-            auto speculative_context = update_speculative_context(compiled,
-                                                                  session.stats_scratch,
-                                                                  *session.state);
-            if (!speculative_context)
-                return speculative_context.error();
+            batch.fail(error_to_status_code(result.error().code), result.error().message.c_str());
+            return;
+        }
+        for (const DecodeBatchEntry& entry : entries)
+        {
+            result = update_speculative_context(model, *entry.statistics, *entry.state);
+            if (!result)
+            {
+                batch.fail(error_to_status_code(result.error().code), result.error().message.c_str());
+                return;
+            }
         }
     }
 
-    for (size_t index = 0; index < requests.size(); ++index)
+    for (size_t i = 0; i < batch.count; ++i)
     {
-        Session& session = *requests[index].session;
-        session.commit_execution(requests[index].input_ids.size(), 0);
-        results[index].value().processed_tokens = static_cast<uint32_t>(requests[index].input_ids.size());
+        SessionPrivate& session = *batch.session(i)->d;
+        session.commit_execution(prefill ? prefill[i].input_count : 0, prefill ? 0 : 1);
+        batch.finish(i, session.token_count);
     }
-    return results;
 }
 
-Result<std::vector<Result<DecodeResult>>> BatchSchedulerPrivate::decode(std::span<Session* const> lock_order,
-                                                                        std::span<const DecodeBatchRequest> requests,
-                                                                        BatchWorkspace& workspace)
-{
-    if (lock_order.empty() || lock_order.size() != requests.size())
-    {
-        return Error{ErrorCode::InvalidArgument, "staged decode requires one input id per session"};
-    }
-
-    std::vector<std::unique_lock<std::mutex>> locks;
-    locks.reserve(lock_order.size());
-    for (Session* session : lock_order)
-        locks.emplace_back(session->mutex);
-
-    const ModelPtr& model = requests.front().session->model;
-    const CompiledModel& compiled = model_compiled(*model);
-    const uint32_t max_context_length = Session::context_limit(model->descriptor());
-    for (size_t index = 0; index < requests.size(); ++index)
-    {
-        Session& session = *requests[index].session;
-        if (session.state->execution_failed)
-            return Error{ErrorCode::InternalError, execution_failure_error_message};
-        if (max_context_length > 0 && session.token_count >= max_context_length)
-        {
-            return Error{ErrorCode::InvalidArgument, "decode exceeds the model context length"};
-        }
-        if (!valid_token_id(model->descriptor(), requests[index].input_id))
-            return Error{ErrorCode::InvalidArgument, token_id_error_message};
-    }
-
-    std::vector<Result<DecodeResult>> results(requests.size(), DecodeResult{});
-    std::vector<DecodeBatchEntry> entries(requests.size());
-    for (size_t index = 0; index < requests.size(); ++index)
-    {
-        Session& session = *requests[index].session;
-        session.state->execution_failed = true;
-        session.stats_scratch = session.stats;
-        entries[index] = {
-            requests[index].input_id,
-            &session.stats_scratch,
-            session.state.get(),
-            session.token_count,
-            &results[index].value().logits,
-        };
-    }
-
-    auto executed = forward_decode_batch(compiled, entries, workspace);
-    if (!executed)
-        return executed.error();
-    for (size_t index = 0; index < requests.size(); ++index)
-    {
-        auto speculative_context = update_speculative_context(compiled,
-                                                              requests[index].session->stats_scratch,
-                                                              *requests[index].session->state);
-        if (!speculative_context)
-            return speculative_context.error();
-    }
-
-    for (size_t index = 0; index < requests.size(); ++index)
-    {
-        Session& session = *requests[index].session;
-        session.commit_execution(0, 1);
-        results[index].value().sequence_length = session.token_count;
-    }
-    return results;
-}
-
-BatchSchedulerPrivate::BatchSchedulerPrivate(const SchedulerOptions& opt)
+BatchSchedulerPrivate::BatchSchedulerPrivate()
     : cpu_budget(resolve_cpu_thread_budget()),
-      use_staged_decode(opt.use_staged_decode)
+      use_staged_decode(true),
+      stopping(false),
+      team_size(1)
 {
+    num_workers.init(0);
+    prefill_batches.init(0);
+    decode_batches.init(0);
+    staged_prefill_batches.init(0);
+    staged_decode_batches.init(0);
+}
+
+BatchSchedulerPrivate::~BatchSchedulerPrivate()
+{
+    clear();
+}
+
+int BatchSchedulerPrivate::init(const SchedulerOptions& opt)
+{
+    clear();
     const CpuThreadBudget& thread_budget = cpu_budget.budget();
     uint32_t num_threads = opt.num_threads == 0 ? std::min(4u, thread_budget.num_threads) : opt.num_threads;
     num_threads = std::max(1u, std::min(num_threads, thread_budget.num_threads));
@@ -284,272 +264,140 @@ BatchSchedulerPrivate::BatchSchedulerPrivate(const SchedulerOptions& opt)
 #else
     team_size = 1;
 #endif
+    use_staged_decode = opt.use_staged_decode;
+    stopping = false;
     try
     {
         workers.reserve(num_threads);
-        for (uint32_t i = 0; i < num_threads; i++)
-            workers.emplace_back([this] { worker_loop(); });
+        for (uint32_t i = 0; i < num_threads; ++i)
+            workers.emplace_back(&BatchSchedulerPrivate::worker_loop, this);
+        num_workers.store(static_cast<int32_t>(num_threads));
+        return NCNN_MOE_OK;
     }
     catch (...)
     {
-        stop_workers();
-        throw;
+        clear();
+        return NCNN_MOE_ERR_INTERNAL;
     }
 }
 
-BatchSchedulerPrivate::~BatchSchedulerPrivate()
+void BatchSchedulerPrivate::clear()
 {
-    stop_workers();
-}
-
-void BatchSchedulerPrivate::stop_workers()
-{
+    if (!workers.empty())
     {
-        const std::lock_guard<std::mutex> lock(queue_mutex);
+        queue_mutex.lock();
+        num_workers.store(0);
         stopping = true;
+        queue_mutex.unlock();
+        queue_ready.broadcast();
+        for (size_t i = 0; i < workers.size(); ++i)
+        {
+            if (workers[i].joinable())
+                workers[i].join();
+        }
+        workers.clear();
     }
-    queue_ready.notify_all();
-    for (std::thread& worker : workers)
-    {
-        if (worker.joinable())
-            worker.join();
-    }
+    prefill_batches.store(0);
+    decode_batches.store(0);
+    staged_prefill_batches.store(0);
+    staged_decode_batches.store(0);
 }
 
-std::future<std::vector<Result<PrefillResult>>> BatchSchedulerPrivate::submit_prefill(std::vector<PrefillBatchRequest> requests)
+bool BatchSchedulerPrivate::empty() const
 {
-    prefill_batches.fetch_add(1, std::memory_order_relaxed);
-    auto promise = std::make_shared<std::promise<std::vector<Result<PrefillResult>>>>();
-    auto future = promise->get_future();
-    auto reject = [promise, count = requests.size()](const char* message) {
-        promise->set_value(std::vector<Result<PrefillResult>>(count, Error{ErrorCode::InvalidArgument, message}));
-    };
-    if (requests.empty())
-    {
-        promise->set_value({});
-        return future;
-    }
-
-    if (requests.size() == 1)
-    {
-        if (!requests.front().session || requests.front().input_ids.empty())
-        {
-            reject("a prefill batch requires unique sessions and non-empty inputs");
-            return future;
-        }
-        PrefillBatchRequest request = std::move(requests.front());
-        Session* session = request.session.get();
-        enqueue_session(session, [this, promise, session, request = std::move(request)](BatchWorkspace&) mutable {
-            std::vector<Result<PrefillResult>> results;
-            try
-            {
-                results.emplace_back(request.session->prefill(request.input_ids));
-            }
-            catch (const std::exception& error)
-            {
-                results.assign(1, Error{ErrorCode::InternalError, std::string("prefill worker failed: ") + error.what()});
-            }
-            catch (...)
-            {
-                results.assign(1, Error{ErrorCode::InternalError, "prefill worker failed"});
-            }
-            release_sessions({&session, 1});
-            promise->set_value(std::move(results));
-        });
-        return future;
-    }
-
-    std::vector<Session*> lock_order;
-    lock_order.reserve(requests.size());
-    const Model* model = nullptr;
-    for (const PrefillBatchRequest& request : requests)
-    {
-        Session* session = request.session.get();
-        if (!session || request.input_ids.empty())
-        {
-            reject("a prefill batch requires unique sessions and non-empty inputs");
-            return future;
-        }
-        if (!model)
-            model = session->model.get();
-        else if (session->model.get() != model)
-        {
-            reject("staged prefill sessions must share one loaded model");
-            return future;
-        }
-        lock_order.push_back(session);
-    }
-
-    auto lock_result = sort_sessions(lock_order, "staged prefill requires unique sessions");
-    if (!lock_result)
-    {
-        reject("a prefill batch requires unique sessions and non-empty inputs");
-        return future;
-    }
-
-    Work work = [this, promise, lock_order, requests = std::move(requests)](BatchWorkspace& workspace) mutable {
-        std::vector<Result<PrefillResult>> results;
-        try
-        {
-#if defined(_OPENMP)
-            CpuOpenMpThreadLimitScope thread_limit;
-            CpuThreadBudgetController::Lease extra_compute;
-            uint64_t work_units = 0;
-            for (const PrefillBatchRequest& request : requests)
-                work_units += static_cast<uint64_t>(request.input_ids.size());
-            thread_limit.set(prepare_staging_team(work_units, static_cast<uint32_t>(requests.size()), extra_compute));
-#endif
-            auto ret = prefill(lock_order, requests, workspace);
-            staged_prefill_batches.fetch_add(1, std::memory_order_relaxed);
-            if (ret)
-                results = std::move(ret).value();
-            else
-            {
-                results.assign(requests.size(), ret.error());
-            }
-        }
-        catch (const std::exception& error)
-        {
-            results.assign(requests.size(), Error{ErrorCode::InternalError, std::string("staged prefill worker failed: ") + error.what()});
-        }
-        catch (...)
-        {
-            results.assign(requests.size(), Error{ErrorCode::InternalError, "staged prefill worker failed"});
-        }
-        release_sessions(lock_order);
-        promise->set_value(std::move(results));
-    };
-    if (!try_enqueue_batch(lock_order, std::move(work)))
-        reject("staged prefill sessions have pending scheduler work");
-    return future;
+    return num_workers.load() == 0;
 }
 
-std::future<std::vector<Result<DecodeResult>>> BatchSchedulerPrivate::submit_decode(std::vector<DecodeBatchRequest> requests)
+int BatchSchedulerPrivate::run(Batch& batch)
 {
-    decode_batches.fetch_add(1, std::memory_order_relaxed);
-    struct BatchState
+    // Serialize reservation with shutdown so a batch cannot arrive after workers exit.
+    queue_mutex.lock();
+    if (empty())
     {
-        std::vector<Result<DecodeResult>> results;
-        std::atomic<size_t> remaining{0};
-        std::promise<std::vector<Result<DecodeResult>>> promise;
-    };
-
-    auto state = std::make_shared<BatchState>();
-    auto future = state->promise.get_future();
-    if (requests.empty())
-    {
-        state->promise.set_value({});
-        return future;
+        queue_mutex.unlock();
+        return batch.fail(NCNN_MOE_ERR_INVALID_ARG, "scheduler is not initialized");
     }
 
-    const bool attempt_stage = use_staged_decode && requests.size() > 1;
-    std::vector<Session*> lock_order;
-    const Model* model = nullptr;
-    bool same_model = true;
-    lock_order.reserve(requests.size());
-    for (const DecodeBatchRequest& request : requests)
+    // Acquisition never waits. Only a conflict needs a duplicate check.
+    size_t held = 0;
+    int status = NCNN_MOE_OK;
+    bool staged = batch.count > 1 && (batch.prefill || use_staged_decode);
+    for (size_t i = 0; i < batch.count; ++i)
     {
-        Session* session = request.session.get();
-        if (!session)
+        Session* session = batch.session(i);
+        if (!session || (batch.prefill && (!batch.prefill[i].input_ids || !batch.prefill[i].input_count)))
         {
-            state->promise.set_value(std::vector<Result<DecodeResult>>(requests.size(), Error{ErrorCode::InvalidArgument, "a decode batch requires unique non-null sessions"}));
-            return future;
+            status = batch.fail(NCNN_MOE_ERR_INVALID_ARG, "batch requires sessions and non-empty inputs");
+            break;
         }
-        lock_order.push_back(session);
-        if (attempt_stage)
+        status = session->d->acquire();
+        if (status == NCNN_MOE_ERR_BUSY)
         {
-            if (!model)
-                model = session->model.get();
-            else if (session->model.get() != model)
-                same_model = false;
+            for (size_t j = 0; j < i; ++j)
+            {
+                if (batch.session(j) == session)
+                    status = NCNN_MOE_ERR_INVALID_ARG;
+            }
+            batch.fail(status, status == NCNN_MOE_ERR_BUSY ? "session is busy" : "batch requires unique sessions");
+            break;
+        }
+        if (status != NCNN_MOE_OK)
+        {
+            batch.fail(status, "batch requires initialized sessions");
+            break;
+        }
+        ++held;
+        if (staged && i && session->d->compiled != batch.session(0)->d->compiled)
+        {
+            if (batch.prefill)
+            {
+                status = batch.fail(NCNN_MOE_ERR_INVALID_ARG, "staged prefill sessions must share one loaded model");
+                break;
+            }
+            staged = false;
         }
     }
 
-    auto lock_result = sort_sessions(lock_order, "a decode batch requires unique non-null sessions");
-    if (!lock_result)
+    if (status == NCNN_MOE_OK)
     {
-        state->promise.set_value(std::vector<Result<DecodeResult>>(requests.size(), lock_result.error()));
-        return future;
+        batch.jobs = staged ? 1 : batch.count;
+        batch.remaining = batch.jobs;
+        if (tail)
+            tail->next = &batch;
+        else
+            head = &batch;
+        tail = &batch;
+        if (batch.jobs == 1)
+            queue_ready.signal();
+        else
+            queue_ready.broadcast();
+        while (batch.remaining)
+            batch.done.wait(queue_mutex);
     }
+    queue_mutex.unlock();
 
-    const bool can_stage = attempt_stage && same_model;
-    if (can_stage)
+    while (held)
+        batch.session(--held)->d->release_busy();
+    if (status != NCNN_MOE_OK)
+        return status;
+    if (batch.prefill)
+        return batch.prefill_out[0].status;
+    for (size_t i = 0; i < batch.count; ++i)
     {
-        Work work = [this, state, requests, lock_order](BatchWorkspace& workspace) mutable {
-            std::vector<Result<DecodeResult>>& results = state->results;
-            try
-            {
-#if defined(_OPENMP)
-                CpuOpenMpThreadLimitScope thread_limit;
-                CpuThreadBudgetController::Lease extra_compute;
-                const uint64_t work_units = static_cast<uint64_t>(requests.size()) * team_size;
-                thread_limit.set(prepare_staging_team(work_units, static_cast<uint32_t>(requests.size()), extra_compute));
-#endif
-                auto ret = decode(lock_order, requests, workspace);
-                staged_decode_batches.fetch_add(1, std::memory_order_relaxed);
-                if (ret)
-                    results = std::move(ret).value();
-                else
-                {
-                    results.assign(requests.size(), ret.error());
-                }
-            }
-            catch (const std::exception& error)
-            {
-                results.assign(requests.size(), Error{ErrorCode::InternalError, std::string("staged decode worker failed: ") + error.what()});
-            }
-            catch (...)
-            {
-                results.assign(requests.size(), Error{ErrorCode::InternalError, "staged decode worker failed"});
-            }
-            release_sessions(lock_order);
-            state->promise.set_value(std::move(results));
-        };
-        if (try_enqueue_batch(lock_order, std::move(work)))
-            return future;
+        if (batch.decode_out[i].status != NCNN_MOE_OK)
+            return batch.decode_out[i].status;
     }
-
-    // Only independent workers need a result slot for each request.
-    state->results.assign(requests.size(), Error{});
-    state->remaining.store(requests.size(), std::memory_order_relaxed);
-    auto complete = [state](size_t index, Result<DecodeResult> result) {
-        state->results[index] = std::move(result);
-        if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            state->promise.set_value(std::move(state->results));
-    };
-    for (size_t i = 0; i < requests.size(); i++)
-    {
-        DecodeBatchRequest request = std::move(requests[i]);
-        Session* session = request.session.get();
-        enqueue_session(session, [this, session, request = std::move(request), i, complete](BatchWorkspace&) mutable {
-            Result<DecodeResult> result = Error{};
-            try
-            {
-                result = request.session->decode(request.input_id);
-            }
-            catch (const std::exception& error)
-            {
-                result = Error{ErrorCode::InternalError, std::string("decode worker failed: ") + error.what()};
-            }
-            catch (...)
-            {
-                result = Error{ErrorCode::InternalError, "decode worker failed"};
-            }
-            release_sessions({&session, 1});
-            complete(i, std::move(result));
-        });
-    }
-    return future;
+    return status;
 }
 
-SchedulerStatistics BatchSchedulerPrivate::statistics() const noexcept
+SchedulerStatistics BatchSchedulerPrivate::statistics() const
 {
     SchedulerStatistics result;
-    result.prefill_batches = prefill_batches.load(std::memory_order_relaxed);
-    result.decode_batches = decode_batches.load(std::memory_order_relaxed);
-    result.staged_prefill_batches = staged_prefill_batches.load(std::memory_order_relaxed);
-    result.staged_decode_batches = staged_decode_batches.load(std::memory_order_relaxed);
-    result.num_threads = static_cast<uint32_t>(workers.size());
+    result.prefill_batches = prefill_batches.load();
+    result.decode_batches = decode_batches.load();
+    result.staged_prefill_batches = staged_prefill_batches.load();
+    result.staged_decode_batches = staged_decode_batches.load();
+    result.num_threads = static_cast<uint32_t>(num_workers.load());
     return result;
 }
 
@@ -567,134 +415,154 @@ uint32_t BatchSchedulerPrivate::prepare_staging_team(uint64_t work_units,
                                                             team_size,
                                                             available_for_team);
     if (desired_team_size > current_team_size)
-    {
-        extra_compute = cpu_budget.try_acquire_compute(desired_team_size - current_team_size,
-                                                       true);
-    }
-    return std::max(1u,
-                    std::min(desired_team_size,
-                             current_team_size + extra_compute.size()));
+        extra_compute = cpu_budget.try_acquire_compute(desired_team_size - current_team_size, true);
+    return std::max(1u, std::min(desired_team_size, current_team_size + extra_compute.size()));
 }
-#endif // defined(_OPENMP)
-
-void BatchSchedulerPrivate::enqueue_session(Session* session, Work work)
-{
-    {
-        const std::lock_guard<std::mutex> lock(queue_mutex);
-        auto pending = session_queues.try_emplace(session);
-        try
-        {
-            if (pending.second)
-                queue.push_back(std::move(work));
-            else
-                pending.first->second.push_back(std::move(work));
-        }
-        catch (...)
-        {
-            if (pending.second)
-                session_queues.erase(pending.first);
-            throw;
-        }
-    }
-    queue_ready.notify_one();
-}
-
-bool BatchSchedulerPrivate::try_enqueue_batch(const std::vector<Session*>& sessions, Work work)
-{
-    {
-        const std::lock_guard<std::mutex> lock(queue_mutex);
-        for (Session* session : sessions)
-        {
-            if (session_queues.find(session) != session_queues.end())
-            {
-                return false;
-            }
-        }
-        size_t reserved = 0;
-        try
-        {
-            for (Session* session : sessions)
-            {
-                session_queues.try_emplace(session);
-                ++reserved;
-            }
-            queue.push_back(std::move(work));
-        }
-        catch (...)
-        {
-            for (size_t i = 0; i < reserved; i++)
-                session_queues.erase(sessions[i]);
-            throw;
-        }
-    }
-    queue_ready.notify_one();
-    return true;
-}
-
-void BatchSchedulerPrivate::release_sessions(std::span<Session* const> sessions)
-{
-    {
-        const std::lock_guard<std::mutex> lock(queue_mutex);
-        for (Session* session : sessions)
-        {
-            auto pending = session_queues.find(session);
-            if (pending == session_queues.end())
-                continue;
-            if (pending->second.empty())
-            {
-                session_queues.erase(pending);
-            }
-            else
-            {
-                // Reuse the pending node so releasing a batch cannot allocate.
-                queue.splice(queue.end(), pending->second, pending->second.begin());
-            }
-        }
-    }
-    queue_ready.notify_all();
-}
+#endif
 
 void BatchSchedulerPrivate::worker_loop()
 {
     CpuOpenMpThreadLimitScope thread_limit;
     BatchWorkspace workspace;
+    std::vector<DecodeBatchEntry> entries;
     for (;;)
     {
-        Work work;
+        queue_mutex.lock();
+        while (!stopping && !head)
+            queue_ready.wait(queue_mutex);
+        if (!head)
         {
-            std::unique_lock<std::mutex> lock(queue_mutex);
-            queue_ready.wait(lock, [this] { return stopping || !queue.empty(); });
-            if (stopping && queue.empty())
-                return;
-            work = std::move(queue.front());
-            queue.pop_front();
+            queue_mutex.unlock();
+            return;
         }
-        CpuThreadBudgetController::Lease compute_lease = cpu_budget.acquire_compute(team_size,
-                                                                                    false);
-        thread_limit.set(std::max(1u, compute_lease.size()));
-        work(workspace);
+        Batch& batch = *head;
+        const size_t index = batch.claimed++;
+        if (batch.claimed == batch.jobs)
+        {
+            head = batch.next;
+            if (!head)
+                tail = 0;
+        }
+        queue_mutex.unlock();
+
+        const bool staged = batch.jobs == 1 && batch.count > 1;
+        try
+        {
+            CpuThreadBudgetController::Lease lease = cpu_budget.acquire_compute(team_size, false);
+            thread_limit.set(std::max(1u, lease.size()));
+            if (staged)
+            {
+                run_staged(batch, workspace, entries);
+                (batch.prefill ? staged_prefill_batches : staged_decode_batches).fetch_add(1);
+            }
+            else
+            {
+                run_single(batch, index);
+            }
+        }
+        catch (const std::exception& error)
+        {
+            batch.fail(NCNN_MOE_ERR_INTERNAL, error.what(), staged ? SIZE_MAX : index);
+        }
+        catch (...)
+        {
+            batch.fail(NCNN_MOE_ERR_INTERNAL, "batch worker failed", staged ? SIZE_MAX : index);
+        }
+
+        // The caller cannot leave its stack frame until it reacquires this lock.
+        queue_mutex.lock();
+        if (--batch.remaining == 0)
+            batch.done.signal();
+        queue_mutex.unlock();
     }
 }
 
-BatchScheduler::BatchScheduler(const SchedulerOptions& opt)
-    : d(new BatchSchedulerPrivate(opt))
+BatchScheduler::BatchScheduler()
+    : d(new BatchSchedulerPrivate)
 {
 }
 
-BatchScheduler::~BatchScheduler() = default;
-
-std::future<std::vector<Result<PrefillResult>>> BatchScheduler::submit_prefill(std::vector<PrefillBatchRequest> requests)
+BatchScheduler::~BatchScheduler()
 {
-    return d->submit_prefill(std::move(requests));
+    delete d;
 }
 
-std::future<std::vector<Result<DecodeResult>>> BatchScheduler::submit_decode(std::vector<DecodeBatchRequest> requests)
+int BatchScheduler::init(const SchedulerOptions& opt)
 {
-    return d->submit_decode(std::move(requests));
+    if (!d)
+        return NCNN_MOE_ERR_INTERNAL;
+    return d->init(opt);
 }
 
-SchedulerStatistics BatchScheduler::statistics() const noexcept
+void BatchScheduler::clear()
 {
+    if (d)
+        d->clear();
+}
+
+bool BatchScheduler::empty() const
+{
+    return !d || d->empty();
+}
+
+int BatchScheduler::run_prefill(const PrefillBatchRequest* requests,
+                                size_t count,
+                                std::vector<PrefillBatchOutput>* out_results)
+{
+    if (empty() || !out_results || (count && !requests))
+        return NCNN_MOE_ERR_INVALID_ARG;
+
+    d->prefill_batches.fetch_add(1);
+    try
+    {
+        out_results->resize(count);
+    }
+    catch (const std::exception&)
+    {
+        out_results->clear();
+        return NCNN_MOE_ERR_INTERNAL;
+    }
+    if (!count)
+        return NCNN_MOE_OK;
+
+    Batch batch;
+    batch.count = count;
+    batch.prefill = requests;
+    batch.prefill_out = out_results->data();
+    return d->run(batch);
+}
+
+int BatchScheduler::run_decode(const DecodeBatchRequest* requests,
+                               size_t count,
+                               std::vector<DecodeBatchOutput>* out_results)
+{
+    if (empty() || !out_results || (count && !requests))
+        return NCNN_MOE_ERR_INVALID_ARG;
+
+    d->decode_batches.fetch_add(1);
+    try
+    {
+        out_results->resize(count);
+    }
+    catch (const std::exception&)
+    {
+        out_results->clear();
+        return NCNN_MOE_ERR_INTERNAL;
+    }
+    if (!count)
+        return NCNN_MOE_OK;
+
+    Batch batch;
+    batch.count = count;
+    batch.decode = requests;
+    batch.decode_out = out_results->data();
+    return d->run(batch);
+}
+
+SchedulerStatistics BatchScheduler::statistics() const
+{
+    if (!d)
+        return SchedulerStatistics();
     return d->statistics();
 }
 

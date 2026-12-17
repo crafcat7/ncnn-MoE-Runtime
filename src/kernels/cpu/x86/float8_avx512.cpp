@@ -3,6 +3,7 @@
 #include "kernels/cpu/x86/x86_internal.h"
 
 #include "kernels/float8.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +17,12 @@
 #else
 #define NCNN_MOE_FORCE_INLINE inline
 #endif
+
+#define NCNN_MOE_ACCUMULATE_FLOAT8_ROW(row)                                                                                                                                    \
+    accumulator##row = _mm512_dpbf16_ps(accumulator##row,                                                                                                                      \
+                                        decode_float8_e4m3_bfloat16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + static_cast<size_t>(row) * weight_row_stride \
+                                                                                                                        + index))),                                            \
+                                        input_values)
 
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512vl"))), apply_to = function)
@@ -117,7 +124,7 @@ void avx512_quantize_float8_e4m3(const float* source,
         }
         for (; index < block_end; ++index)
         {
-            const float normalized = std::clamp(source[index] / scale, -448.0f, 448.0f);
+            const float normalized = clamp_f32(source[index] / scale, -448.0f, 448.0f);
             values[index] = float8_e4m3_to_float(float_to_float8_e4m3(normalized))
                             * scale;
         }
@@ -285,11 +292,6 @@ static void bfloat16_float8_e4m3_block_dot_rows8(const uint8_t* weights,
         for (; index + 32 <= block_end; index += 32)
         {
             const __m512bh input_values = pack_input_bfloat16(input + index);
-#define NCNN_MOE_ACCUMULATE_FLOAT8_ROW(row)                                                                                                                                    \
-    accumulator##row = _mm512_dpbf16_ps(accumulator##row,                                                                                                                      \
-                                        decode_float8_e4m3_bfloat16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + static_cast<size_t>(row) * weight_row_stride \
-                                                                                                                        + index))),                                            \
-                                        input_values)
             NCNN_MOE_ACCUMULATE_FLOAT8_ROW(0);
             NCNN_MOE_ACCUMULATE_FLOAT8_ROW(1);
             NCNN_MOE_ACCUMULATE_FLOAT8_ROW(2);
@@ -298,7 +300,6 @@ static void bfloat16_float8_e4m3_block_dot_rows8(const uint8_t* weights,
             NCNN_MOE_ACCUMULATE_FLOAT8_ROW(5);
             NCNN_MOE_ACCUMULATE_FLOAT8_ROW(6);
             NCNN_MOE_ACCUMULATE_FLOAT8_ROW(7);
-#undef NCNN_MOE_ACCUMULATE_FLOAT8_ROW
         }
         float partials[8] = {
             _mm512_reduce_add_ps(accumulator0),

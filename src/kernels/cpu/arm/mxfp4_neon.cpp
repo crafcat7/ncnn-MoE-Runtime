@@ -5,8 +5,27 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <array>
-#include <bit>
 #include <cstring>
+
+#define NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(function_name, row_pair_function)                                                                     \
+    void function_name(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, uint32_t row_pair_count, const float* input,             \
+                       size_t input_stride, size_t token_count, float* first_output, size_t first_pair_stride, size_t first_token_stride,           \
+                       float* second_output, size_t second_pair_stride, size_t second_token_stride) noexcept                                        \
+    {                                                                                                                                               \
+        const size_t packed_row_bytes = static_cast<size_t>(block_count) * 16;                                                                      \
+        for (uint32_t pair = 0; pair < row_pair_count; ++pair)                                                                                      \
+        {                                                                                                                                           \
+            const size_t first_row = static_cast<size_t>(pair) * 2;                                                                                 \
+            row_pair_function(packed + first_row * packed_row_bytes, scales + first_row * block_count, packed + (first_row + 1) * packed_row_bytes, \
+                              scales + (first_row + 1) * block_count, block_count, input, input_stride, token_count,                                \
+                              first_output + static_cast<size_t>(pair) * first_pair_stride, first_token_stride,                                     \
+                              second_output + static_cast<size_t>(pair) * second_pair_stride, second_token_stride);                                 \
+        }                                                                                                                                           \
+    }
+
+#define NCNN_MOE_ACCUMULATE_MXFP4_NEON(values16, input_offset)                                                                     \
+    accumulator = vfmaq_f32(accumulator, vcvtq_f32_s32(vmovl_s16(vget_low_s16(values16))), vld1q_f32(input_block + input_offset)); \
+    accumulator = vfmaq_f32(accumulator, vcvtq_f32_s32(vmovl_s16(vget_high_s16(values16))), vld1q_f32(input_block + input_offset + 4))
 
 namespace ncnn {
 namespace moe {
@@ -33,25 +52,9 @@ static const std::array<float, 256>& scale_table()
     return values;
 }
 
-#define NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(function_name, row_pair_function)                                                                     \
-    void function_name(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, uint32_t row_pair_count, const float* input,             \
-                       size_t input_stride, size_t token_count, float* first_output, size_t first_pair_stride, size_t first_token_stride,           \
-                       float* second_output, size_t second_pair_stride, size_t second_token_stride) noexcept                                        \
-    {                                                                                                                                               \
-        const size_t packed_row_bytes = static_cast<size_t>(block_count) * 16;                                                                      \
-        for (uint32_t pair = 0; pair < row_pair_count; ++pair)                                                                                      \
-        {                                                                                                                                           \
-            const size_t first_row = static_cast<size_t>(pair) * 2;                                                                                 \
-            row_pair_function(packed + first_row * packed_row_bytes, scales + first_row * block_count, packed + (first_row + 1) * packed_row_bytes, \
-                              scales + (first_row + 1) * block_count, block_count, input, input_stride, token_count,                                \
-                              first_output + static_cast<size_t>(pair) * first_pair_stride, first_token_stride,                                     \
-                              second_output + static_cast<size_t>(pair) * second_pair_stride, second_token_stride);                                 \
-        }                                                                                                                                           \
-    }
-
 float neon_mxfp4_dot(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input) noexcept
 {
-    static constexpr int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    static const int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     const int8x16_t value_table = vld1q_s8(value_bytes);
     const uint8x16_t nibble_mask = vdupq_n_u8(0x0f);
     const std::array<float, 256>& scales_by_exponent = scale_table();
@@ -73,14 +76,10 @@ float neon_mxfp4_dot(const uint8_t* packed, const uint8_t* scales, uint32_t bloc
         const int16x8_t low_high_16 = vmovl_s8(vget_high_s8(decoded_low));
         const int16x8_t high_16 = vmovl_s8(vget_low_s8(decoded_high));
         const int16x8_t high_high_16 = vmovl_s8(vget_high_s8(decoded_high));
-#define NCNN_MOE_ACCUMULATE_MXFP4_NEON(values16, input_offset)                                                                     \
-    accumulator = vfmaq_f32(accumulator, vcvtq_f32_s32(vmovl_s16(vget_low_s16(values16))), vld1q_f32(input_block + input_offset)); \
-    accumulator = vfmaq_f32(accumulator, vcvtq_f32_s32(vmovl_s16(vget_high_s16(values16))), vld1q_f32(input_block + input_offset + 4))
         NCNN_MOE_ACCUMULATE_MXFP4_NEON(low_16, 0);
         NCNN_MOE_ACCUMULATE_MXFP4_NEON(low_high_16, 8);
         NCNN_MOE_ACCUMULATE_MXFP4_NEON(high_16, 16);
         NCNN_MOE_ACCUMULATE_MXFP4_NEON(high_high_16, 24);
-#undef NCNN_MOE_ACCUMULATE_MXFP4_NEON
         sum += vaddvq_f32(accumulator) * (scales_by_exponent[scales[block_index]]);
     }
     return sum;
@@ -89,7 +88,7 @@ float neon_mxfp4_dot(const uint8_t* packed, const uint8_t* scales, uint32_t bloc
 void neon_mxfp4_gemm_row(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const float* input, size_t input_stride, size_t token_count,
                          float* output, size_t output_stride) noexcept
 {
-    static constexpr int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    static const int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     const int8x16_t value_table = vld1q_s8(value_bytes);
     const uint8x16_t nibble_mask = vdupq_n_u8(0x0f);
     const std::array<float, 256>& scales_by_exponent = scale_table();
@@ -130,7 +129,7 @@ void neon_mxfp4_matmul_rows2(const uint8_t* first_packed, const uint8_t* first_s
                              uint32_t block_count, const float* input, size_t input_stride, size_t token_count, float* first_output,
                              size_t first_output_stride, float* second_output, size_t second_output_stride) noexcept
 {
-    static constexpr int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    static const int8_t value_bytes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
     const int8x16_t value_table = vld1q_s8(value_bytes);
     const uint8x16_t nibble_mask = vdupq_n_u8(0x0f);
     const std::array<float, 256>& scales_by_exponent = scale_table();
@@ -186,5 +185,8 @@ NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL(neon_mxfp4_matmul_row_pairs, neon_mxfp4_ma
 
 } // namespace moe
 } // namespace ncnn
+
+#undef NCNN_MOE_ACCUMULATE_MXFP4_NEON
+#undef NCNN_MOE_DEFINE_MXFP4_ROW_PAIR_KERNEL
 
 #endif

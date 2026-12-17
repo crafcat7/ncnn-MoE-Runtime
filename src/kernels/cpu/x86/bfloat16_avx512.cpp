@@ -4,9 +4,9 @@
 #include "kernels/cpu/scalar/scalar_internal.h"
 
 #include "engine/cpu.h"
+#include "ncnn/moe/platform.h"
 
 #include <algorithm>
-#include <bit>
 #include <cstring>
 #include <immintrin.h>
 #include <vector>
@@ -18,6 +18,23 @@
 #else
 #define NCNN_MOE_FORCE_INLINE inline
 #endif
+
+#define NCNN_MOE_BF16_ROW2_LOAD(ptr, off) _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((ptr) + (off)))), 16))
+
+#define NCNN_MOE_BF16_TILE4X6_STEP(index)                                                                                    \
+    do                                                                                                                       \
+    {                                                                                                                        \
+        const __m512bh weight = (__m512bh)_mm512_loadu_si512(weights + static_cast<size_t>(index) * input_columns + column); \
+        a0##index = _mm512_dpbf16_ps(a0##index, input0, weight);                                                             \
+        a1##index = _mm512_dpbf16_ps(a1##index, input1, weight);                                                             \
+        a2##index = _mm512_dpbf16_ps(a2##index, input2, weight);                                                             \
+        a3##index = _mm512_dpbf16_ps(a3##index, input3, weight);                                                             \
+    } while (0)
+
+#define NCNN_MOE_BF16_SINGLE_TOKEN_FMA(accumulator, packed, input_values)                                    \
+    accumulator = _mm512_fmadd_ps(_mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(packed), 16)), \
+                                  input_values,                                                              \
+                                  accumulator)
 
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512vl"))), apply_to = function)
@@ -112,7 +129,6 @@ void avx512_pv_bf16(float* output,
                     uint32_t columns) noexcept
 {
     uint32_t column = 0;
-#define NCNN_MOE_BF16_ROW2_LOAD(ptr, off) _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((ptr) + (off)))), 16))
     for (; column + 256 <= columns; column += 256)
     {
         __m512 a0 = _mm512_setzero_ps();
@@ -256,7 +272,6 @@ void avx512_pv_bf16(float* output,
         }
         _mm512_storeu_ps(output + column, _mm512_add_ps(_mm512_loadu_ps(output + column), accumulator));
     }
-#undef NCNN_MOE_BF16_ROW2_LOAD
     for (; column < columns; ++column)
     {
         const uint16_t* row = values0 + column;
@@ -355,8 +370,8 @@ float avx512_bfloat16_pair_dot(const uint16_t* left,
     float sum = _mm512_reduce_add_ps(accumulator);
     for (; index < count; ++index)
     {
-        const float left_value = std::bit_cast<float>(static_cast<uint32_t>(left[index]) << 16);
-        const float right_value = std::bit_cast<float>(static_cast<uint32_t>(right[index]) << 16);
+        const float left_value = bit_cast_u32_to_f32(static_cast<uint32_t>(left[index]) << 16);
+        const float right_value = bit_cast_u32_to_f32(static_cast<uint32_t>(right[index]) << 16);
         sum += left_value * right_value;
     }
     return sum;
@@ -407,22 +422,12 @@ static NCNN_MOE_FORCE_INLINE void avx512_bfloat16_linear_tile4x6(const uint16_t*
         const __m512bh input1 = (__m512bh)_mm512_loadu_si512(input + input_columns + column);
         const __m512bh input2 = (__m512bh)_mm512_loadu_si512(input + static_cast<size_t>(input_columns) * 2 + column);
         const __m512bh input3 = (__m512bh)_mm512_loadu_si512(input + static_cast<size_t>(input_columns) * 3 + column);
-#define NCNN_MOE_BF16_TILE4X6_STEP(index)                                                                                    \
-    do                                                                                                                       \
-    {                                                                                                                        \
-        const __m512bh weight = (__m512bh)_mm512_loadu_si512(weights + static_cast<size_t>(index) * input_columns + column); \
-        a0##index = _mm512_dpbf16_ps(a0##index, input0, weight);                                                             \
-        a1##index = _mm512_dpbf16_ps(a1##index, input1, weight);                                                             \
-        a2##index = _mm512_dpbf16_ps(a2##index, input2, weight);                                                             \
-        a3##index = _mm512_dpbf16_ps(a3##index, input3, weight);                                                             \
-    } while (0)
         NCNN_MOE_BF16_TILE4X6_STEP(0);
         NCNN_MOE_BF16_TILE4X6_STEP(1);
         NCNN_MOE_BF16_TILE4X6_STEP(2);
         NCNN_MOE_BF16_TILE4X6_STEP(3);
         NCNN_MOE_BF16_TILE4X6_STEP(4);
         NCNN_MOE_BF16_TILE4X6_STEP(5);
-#undef NCNN_MOE_BF16_TILE4X6_STEP
     }
     output[0] = _mm512_reduce_add_ps(a00);
     output[1] = _mm512_reduce_add_ps(a01);
@@ -634,10 +639,6 @@ void avx512_bfloat16_single_token_linear(const uint16_t* weights,
             const __m256i packed31 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(group_weights + static_cast<size_t>(input_columns) * 3 + column + 16));
             const __m256i packed32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(group_weights + static_cast<size_t>(input_columns) * 3 + column + 32));
             const __m256i packed33 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(group_weights + static_cast<size_t>(input_columns) * 3 + column + 48));
-#define NCNN_MOE_BF16_SINGLE_TOKEN_FMA(accumulator, packed, input_values)                                    \
-    accumulator = _mm512_fmadd_ps(_mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(packed), 16)), \
-                                  input_values,                                                              \
-                                  accumulator)
             NCNN_MOE_BF16_SINGLE_TOKEN_FMA(accumulator00, packed00, input0);
             NCNN_MOE_BF16_SINGLE_TOKEN_FMA(accumulator01, packed01, input1);
             NCNN_MOE_BF16_SINGLE_TOKEN_FMA(accumulator02, packed02, input2);
@@ -654,7 +655,6 @@ void avx512_bfloat16_single_token_linear(const uint16_t* weights,
             NCNN_MOE_BF16_SINGLE_TOKEN_FMA(accumulator31, packed31, input1);
             NCNN_MOE_BF16_SINGLE_TOKEN_FMA(accumulator32, packed32, input2);
             NCNN_MOE_BF16_SINGLE_TOKEN_FMA(accumulator33, packed33, input3);
-#undef NCNN_MOE_BF16_SINGLE_TOKEN_FMA
         }
         __m512 sum0 = _mm512_add_ps(_mm512_add_ps(accumulator00, accumulator01),
                                     _mm512_add_ps(accumulator02, accumulator03));

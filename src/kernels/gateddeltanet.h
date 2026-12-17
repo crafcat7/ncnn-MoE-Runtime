@@ -7,8 +7,8 @@
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 #include "storage/weightstore.h"
+#include "ncnn/moe/compat.h"
 
-#include <span>
 #include <vector>
 
 namespace ncnn {
@@ -35,27 +35,27 @@ struct LayerCache;
 
 struct GatedDeltaBatchEntry
 {
-    const ActivationBuffer* hidden = nullptr;
-    GatedDeltaScratch* scratch = nullptr;
-    LayerCache* cache = nullptr;
-    ActivationBuffer* output = nullptr;
+    const ActivationBuffer* hidden;
+    GatedDeltaScratch* scratch;
+    LayerCache* cache;
+    ActivationBuffer* output;
 };
 
-[[nodiscard]] Result<void> forward_gated_delta(const WeightStore& weights,
-                                               const CompiledOperatorTable& operators,
-                                               const AttentionBlockPlan& plan,
-                                               ExecutionBackend backend,
-                                               LayerCache& cache,
-                                               GatedDeltaScratch& scratch,
-                                               const ActivationBuffer& hidden,
-                                               ActivationBuffer& output,
-                                               uint64_t optimization_flags);
+NCNN_MOE_NODISCARD Result<void> forward_gated_delta(const WeightStore& weights,
+                                                    const CompiledOperatorTable& operators,
+                                                    const AttentionBlockPlan& plan,
+                                                    ExecutionBackend backend,
+                                                    LayerCache& cache,
+                                                    GatedDeltaScratch& scratch,
+                                                    const ActivationBuffer& hidden,
+                                                    ActivationBuffer& output,
+                                                    uint64_t optimization_flags);
 
 bool forward_gated_delta_batch(const WeightStore& weights,
                                const CompiledOperatorTable& operators,
                                const AttentionBlockPlan& plan,
                                ExecutionBackend backend,
-                               std::span<GatedDeltaBatchEntry> entries,
+                               Span<GatedDeltaBatchEntry> entries,
                                std::vector<GatedDeltaBatchEntry_vulkan>& device_entries,
                                uint64_t optimization_flags);
 

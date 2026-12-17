@@ -104,6 +104,7 @@ Desktop.ini
 
 # Local benchmark workspace (models, reference runtimes, results, scripts)
 /bench/
+/bench_out/
 
 # Local runtime scratch
 /tmp/

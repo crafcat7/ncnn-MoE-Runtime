@@ -30,7 +30,11 @@ GpuResourcePlan make_gpu_resource_plan(GpuResourceSnapshot initial,
                                        uint32_t num_concurrent_sessions,
                                        uint64_t expert_cache_reserve) noexcept
 {
-    return {initial, std::max(1u, num_concurrent_sessions), expert_cache_reserve, {}};
+    GpuResourcePlan plan;
+    plan.initial = initial;
+    plan.num_concurrent_sessions = std::max(1u, num_concurrent_sessions);
+    plan.expert_cache_reserve = expert_cache_reserve;
+    return plan;
 }
 
 static uint64_t execution_reserve(const GpuResourcePlan& plan, GpuResourceRequest request) noexcept

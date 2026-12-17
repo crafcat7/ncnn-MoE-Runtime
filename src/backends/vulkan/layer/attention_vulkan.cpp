@@ -24,6 +24,7 @@
 #include "kernels/vulkan/attn_prefill.comp.hex.h"
 #include "kernels/vulkan/attn_prefill_cm2.comp.hex.h"
 #include "kernels/vulkan/attn_prefill_cm2_merge.comp.hex.h"
+#include "ncnn/moe/compat.h"
 
 #include <allocator.h>
 #include <command.h>
@@ -43,26 +44,76 @@
 #include <deque>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <utility>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
+// Holds device staging and intermediate tensors prepared for one decode attention entry.
+struct PreparedAttentionEntry
+{
+    const AttentionBatchEntry_vulkan* entry = nullptr;
+    ncnn::VkMat upload;
+    ncnn::VkMat download;
+    ncnn::VkMat rope_cosine;
+    ncnn::VkMat rope_sine;
+    ncnn::VkMat attention_mask;
+    ncnn::VkMat input_gpu;
+    ncnn::VkMat cosine_gpu;
+    ncnn::VkMat sine_gpu;
+    ncnn::VkMat mask_gpu;
+    ncnn::VkMat normalized_gpu;
+    ncnn::VkMat normalized_unpacked_gpu;
+    ncnn::VkMat fused_gpu;
+    ncnn::VkMat fused_qkv_unpacked_gpu;
+    std::vector<ncnn::VkMat> qkv;
+    ncnn::VkMat query_shaped_gpu;
+    ncnn::VkMat key_shaped_gpu;
+    ncnn::VkMat value_shaped_gpu;
+    ncnn::VkMat query_heads_gpu;
+    ncnn::VkMat key_heads_gpu;
+    ncnn::VkMat query_rope;
+    ncnn::VkMat key_rope;
+    ncnn::VkMat value_heads;
+    ncnn::VkMat output_gate;
+    std::vector<ncnn::VkMat> query_rope_output;
+    std::vector<ncnn::VkMat> key_rope_output;
+    ncnn::VkMat combined_key;
+    ncnn::VkMat combined_value;
+    ncnn::VkMat attention_matrix;
+    std::vector<ncnn::VkMat> sdpa_output;
+    ncnn::VkMat attention_token_major;
+    ncnn::VkMat projected_gpu;
+    std::vector<ncnn::VkMat> add_output;
+    ncnn::VkMat download_gpu;
+    std::vector<ncnn::VkMat> retained_gpu;
+    std::vector<ncnn::VkMat> projection_workspace;
+    std::shared_ptr<AttentionCache_vulkan> next_cache;
+    uint64_t actual_token_count = 0;
+    uint64_t destination_count = 0;
+    uint64_t retained_tokens = 0;
+    uint64_t dropped_tokens = 0;
+    uint64_t ring_first_slot = 0;
+    uint64_t next_first_slot = 0;
+    uint64_t allocated_cache_size = 0;
+    bool use_decode_sdpa = false;
+    bool device_rope = false;
+};
+
 // Longest cache the single-workgroup mask-free decode kernel scans without a
 // split. Above split_min_tokens record_decode can split the scan across
 // workgroups; neither path needs the additive mask plane.
-static constexpr uint64_t decode_single_workgroup_tokens = 4096;
+static const uint64_t decode_single_workgroup_tokens = 4096;
 
 // KV rows per split workgroup and the widest split. Splitting starts well
 // below the 4096-row single-workgroup ceiling so one-row decode keeps multiple
 // resident workgroups per SM to hide KV latency at long context.
-static constexpr uint64_t split_tokens = 64;
-static constexpr uint64_t split_max = 256;
+static const uint64_t split_tokens = 64;
+static const uint64_t split_max = 256;
 // Shared-KV scan carries several query heads per warp, so it needs more splits.
-static constexpr uint64_t share_split_max = 1024;
-static constexpr uint64_t split_min_tokens = 256;
+static const uint64_t share_split_max = 1024;
+static const uint64_t split_min_tokens = 256;
 
 AttnSplitRange split_range(uint64_t destination_count, bool available) noexcept
 {
@@ -222,12 +273,14 @@ public:
             cm2_merge[1].reset();
             ring_append_pipeline.reset();
             ring_zero_pipeline.reset();
-            const std::lock_guard<std::mutex> lock(vulkan_context->command_mutex());
+            Mutex& cmd_mutex = vulkan_context->command_mutex();
+            cmd_mutex.lock();
             for (ncnn::Layer* layer : layers)
             {
                 layer->destroy_pipeline(option);
                 delete layer;
             }
+            cmd_mutex.unlock();
         }
         layers.clear();
         attention_sinks = ncnn::VkMat();
@@ -311,7 +364,9 @@ Attention_vulkan::Attention_vulkan()
 {
 }
 
-Attention_vulkan::~Attention_vulkan() = default;
+Attention_vulkan::~Attention_vulkan()
+{
+}
 
 static bool fill_rope_staging_pair(ncnn::VkMat& cosine_staging, ncnn::VkMat& sine_staging,
                                    size_t token_count, uint64_t position_offset,
@@ -369,7 +424,7 @@ static bool fill_attention_mask_staging(ncnn::VkMat& staging, size_t token_count
         return false;
 
     // Finite sentinel avoids BF16 NaNs and still underflows after softmax.
-    constexpr float masked_logit = -10000.0f;
+    const float masked_logit = -10000.0f;
     ncnn::Mat mapped = staging.mapped();
     const uint64_t actual_end = cache.token_count + token_count;
     const bool use_attention_sink = has_flag(config.flags, AttentionSink);
@@ -1045,7 +1100,7 @@ static bool record_flash(const ncnn::Pipeline* pipeline, const ncnn::VkMat& quer
     constants[12].u32 = has_flag(config.flags, AttentionSink) ? 1u : 0u;
 
     ncnn::VkMat dispatcher;
-    constexpr int workgroup = 256;
+    const int workgroup = 256;
     dispatcher.w = static_cast<int>((query_count + query_tile - 1u) / query_tile) * workgroup;
     dispatcher.h = static_cast<int>(config.head_count);
     dispatcher.c = 1;
@@ -1271,7 +1326,7 @@ static bool attention_promotion_within_budget(const VulkanContext& context, uint
         return false;
     const uint64_t heap_budget = static_cast<uint64_t>(device->get_heap_budget()) * 1024 * 1024;
     // Keep opportunistic promotion to a small per-layer share; larger caches stay on CPU.
-    constexpr uint64_t maximum_per_layer_working_set = 32ull * 1024 * 1024;
+    const uint64_t maximum_per_layer_working_set = 32ull * 1024 * 1024;
     const uint64_t admission_bytes = std::min(maximum_per_layer_working_set, heap_budget / 256);
     return admission_bytes != 0 && ring_bytes + transfer_bytes <= admission_bytes;
 }
@@ -1473,7 +1528,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
 #endif
     const bool use_native = fused_native_qkv
                             || std::any_of(native_projections.begin(), native_projections.end(),
-                                           [](const auto& projection) { return projection.qnk || projection.float8; });
+                                           [](const DenseProjection& projection) { return projection.qnk || projection.float8; });
     const bool use_bfloat16 = fused_qkv_gate || output_projection_bfloat16;
     const bool query_key_norm = query_norm_weight != nullptr;
     const bool output_gate = has_flag(config.flags, AttentionOutputGate);
@@ -1558,7 +1613,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
             return {};
         if (plan.path == AttentionDecodePath::Matrix)
         {
-            implementation.decode_matrix = std::make_unique<AttentionDecodeVulkan>();
+            implementation.decode_matrix = std::unique_ptr<AttentionDecodeVulkan>(new AttentionDecodeVulkan());
             if (!implementation.decode_matrix->create(implementation.vulkan_context, implementation.option, plan))
                 return {};
         }
@@ -1914,29 +1969,44 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
         std::copy(implementation.sinks.begin(), implementation.sinks.end(), sink_values);
 
     {
-        const std::lock_guard<std::mutex> lock(implementation.vulkan_context->command_mutex());
-        ncnn::VkTransfer command(vkdev);
-        ncnn::Option upload_option = implementation.option;
-        upload_option.blob_vkallocator = implementation.weight_allocator.get();
-        upload_option.workspace_vkallocator = implementation.weight_allocator.get();
-        upload_option.staging_vkallocator = implementation.weight_staging_allocator.get();
-        if (query_key_norm)
+        Mutex& cmd_mutex = implementation.vulkan_context->command_mutex();
+        cmd_mutex.lock();
+        bool upload_ok = false;
+        try
         {
-            command.record_upload(query_norm_model, implementation.query_norm_weight, upload_option);
-            command.record_upload(key_norm_model, implementation.key_norm_weight, upload_option);
+            ncnn::VkTransfer command(vkdev);
+            ncnn::Option upload_option = implementation.option;
+            upload_option.blob_vkallocator = implementation.weight_allocator.get();
+            upload_option.workspace_vkallocator = implementation.weight_allocator.get();
+            upload_option.staging_vkallocator = implementation.weight_staging_allocator.get();
+            if (query_key_norm)
+            {
+                command.record_upload(query_norm_model, implementation.query_norm_weight, upload_option);
+                command.record_upload(key_norm_model, implementation.key_norm_weight, upload_option);
+            }
+            command.record_upload(rope_inverse_model, implementation.rope_inverse_frequencies_gpu, upload_option);
+            command.record_upload(sink_model, implementation.attention_sinks, upload_option);
+            if ((!query_key_norm
+                 || (!implementation.query_norm_weight.empty() && !implementation.key_norm_weight.empty()))
+                && !implementation.rope_inverse_frequencies_gpu.empty()
+                && !implementation.attention_sinks.empty()
+                && command.submit_and_wait() == 0)
+            {
+                rearm_read(implementation.query_norm_weight);
+                rearm_read(implementation.key_norm_weight);
+                rearm_read(implementation.rope_inverse_frequencies_gpu);
+                rearm_read(implementation.attention_sinks);
+                upload_ok = true;
+            }
         }
-        command.record_upload(rope_inverse_model, implementation.rope_inverse_frequencies_gpu, upload_option);
-        command.record_upload(sink_model, implementation.attention_sinks, upload_option);
-        if ((query_key_norm
-             && (implementation.query_norm_weight.empty() || implementation.key_norm_weight.empty()))
-            || implementation.rope_inverse_frequencies_gpu.empty()
-            || implementation.attention_sinks.empty()
-            || command.submit_and_wait() != 0)
+        catch (...)
+        {
+            cmd_mutex.unlock();
+            throw;
+        }
+        cmd_mutex.unlock();
+        if (!upload_ok)
             return {};
-        rearm_read(implementation.query_norm_weight);
-        rearm_read(implementation.key_norm_weight);
-        rearm_read(implementation.rope_inverse_frequencies_gpu);
-        rearm_read(implementation.attention_sinks);
     }
     implementation.weight_staging_allocator.reset();
     return attention;
@@ -2014,7 +2084,9 @@ AttentionWork_vulkan::AttentionWork_vulkan()
 {
 }
 
-AttentionWork_vulkan::~AttentionWork_vulkan() = default;
+AttentionWork_vulkan::~AttentionWork_vulkan()
+{
+}
 
 void AttentionWork_vulkan::retire() noexcept
 {
@@ -2783,67 +2855,83 @@ bool Attention_vulkan::forward(uint64_t position_offset, LayerCache& cache,
         || !prepare_staging_batch(slot.download, input.rows(), input.columns(), slot.staging_allocator))
         return false;
 
-    const std::lock_guard<std::mutex> lock(context->command_mutex());
+    Mutex& cmd_mutex = context->command_mutex();
+    cmd_mutex.lock();
     auto& command = *slot.command;
-    if (slot.command_used && command.reset() != 0)
-        return false;
-    slot.command_used = true;
-
     AttentionWork_vulkan work;
-    ncnn::VkMat input_gpu;
-    ncnn::VkMat packed_input;
-    ncnn::VkMat output_gpu;
     bool attempted = false;
     bool successful = false;
-    const auto cleanup = [&](void*) {
+    try
+    {
+        if (!slot.command_used || command.reset() == 0)
+        {
+            slot.command_used = true;
+
+            ncnn::VkMat input_gpu;
+            ncnn::VkMat packed_input;
+            ncnn::VkMat output_gpu;
+            const bool direct_host_input = input.rows() == 1 && activation_variant(implementation.option) == 0
+                                           && context->support_direct_host_buffer(static_cast<size_t>(input.columns()) * sizeof(float),
+                                                                                  input.dtype());
+            bool input_ok = true;
+            if (direct_host_input)
+                input_gpu = bind_host_in(slot.upload);
+            else if (!record_mapped_act_upload(slot.upload, input_gpu, command, context->device(),
+                                               implementation.option, input.dtype()))
+                input_ok = false;
+
+            // Public recorder expects unpacked FP32; legacy host upload may pick pack4.
+            if (input_ok && input_gpu.elempack != 1)
+            {
+                packed_input = input_gpu;
+                context->device()->convert_packing(packed_input, input_gpu, 1, command, implementation.option);
+                if (input_gpu.empty())
+                    input_ok = false;
+            }
+            if (input_ok
+                && record_forward(position_offset, cache, input_gpu, output_gpu, command, work)
+                && record_staging_download(output_gpu, input.rows(), input.columns(), slot.download,
+                                           command, context->device(), implementation.option))
+            {
+                attempted = true;
+                if (submit_wait(command, context->device()) == 0)
+                {
+                    ActivationBuffer completed(input.rows(), input.columns());
+                    if (copy_staging_to_cpu_batch(slot.download, completed)
+                        && !std::any_of(completed.values().begin(), completed.values().end(),
+                                        [](float value) { return !std::isfinite(value); })
+                        && work.commit())
+                    {
+                        output.swap(completed);
+                        auto& counters = context->runtime_state();
+                        ++counters.compute_submissions;
+                        ++counters.batch_uploads;
+                        ++counters.batch_downloads;
+                        successful = true;
+                    }
+                }
+            }
+        }
+    }
+    catch (...)
+    {
         if (!successful)
         {
             if (attempted)
                 work.mark_submit_failed();
             (void)command.reset();
         }
-    };
-    std::unique_ptr<void, decltype(cleanup)> guard(reinterpret_cast<void*>(1), cleanup);
-
-    const bool direct_host_input = input.rows() == 1 && activation_variant(implementation.option) == 0
-                                   && context->support_direct_host_buffer(static_cast<size_t>(input.columns()) * sizeof(float),
-                                                                          input.dtype());
-    if (direct_host_input)
-        input_gpu = bind_host_in(slot.upload);
-    else if (!record_mapped_act_upload(slot.upload, input_gpu, command, context->device(),
-                                       implementation.option, input.dtype()))
-        return false;
-
-    // Public recorder expects unpacked FP32; legacy host upload may pick pack4.
-    if (input_gpu.elempack != 1)
-    {
-        packed_input = input_gpu;
-        context->device()->convert_packing(packed_input, input_gpu, 1, command, implementation.option);
-        if (input_gpu.empty())
-            return false;
+        cmd_mutex.unlock();
+        throw;
     }
-    if (!record_forward(position_offset, cache, input_gpu, output_gpu, command, work)
-        || !record_staging_download(output_gpu, input.rows(), input.columns(), slot.download,
-                                    command, context->device(), implementation.option))
-        return false;
-    attempted = true;
-    if (submit_wait(command, context->device()) != 0)
-        return false;
-
-    ActivationBuffer completed(input.rows(), input.columns());
-    if (!copy_staging_to_cpu_batch(slot.download, completed)
-        || std::any_of(completed.values().begin(), completed.values().end(),
-                       [](float value) { return !std::isfinite(value); })
-        || !work.commit())
-        return false;
-
-    output.swap(completed);
-    auto& counters = context->runtime_state();
-    ++counters.compute_submissions;
-    ++counters.batch_uploads;
-    ++counters.batch_downloads;
-    successful = true;
-    return true;
+    if (!successful)
+    {
+        if (attempted)
+            work.mark_submit_failed();
+        (void)command.reset();
+    }
+    cmd_mutex.unlock();
+    return successful;
 }
 
 bool Attention_vulkan::materialize_device_cache(LayerCache& cache) const
@@ -2868,160 +2956,175 @@ bool Attention_vulkan::materialize_device_cache(LayerCache& cache) const
                            element_size, transfer_slot.staging_allocator))
         return false;
 
-    std::unique_lock<std::mutex> lock(implementation.vulkan_context->command_mutex());
-    ncnn::VkCompute& command = *transfer_slot.command;
-    if (transfer_slot.command_used && command.reset() != 0)
-        return false;
-    transfer_slot.command_used = true;
-
-    ncnn::VkMat& key_staging = transfer_slot.attention_cache_key;
-    ncnn::VkMat& value_staging = transfer_slot.attention_cache_value;
-    if (!record_attention_copy(implementation.ring_append_pipeline.get(), device_cache.key,
-                               device_cache.value, key_staging, value_staging,
-                               cache.capacity_tokens, 0, false, cache.first_slot, true, false, command))
-        return false;
-
-    if (submit_wait(command, implementation.vulkan_context->device()) != 0)
-        return false;
-    key_staging.allocator->invalidate(key_staging.data);
-    value_staging.allocator->invalidate(value_staging.data);
-    const ncnn::Mat key_mapped = key_staging.mapped();
-    const ncnn::Mat value_mapped = value_staging.mapped();
-
-    const size_t storage_variant = activation_variant(implementation.kv_option);
-    ncnn::Mat key_float_storage;
-    ncnn::Mat value_float_storage;
-    const ncnn::Mat* key_float_source = &key_mapped;
-    const ncnn::Mat* value_float_source = &value_mapped;
-    if (storage_variant == 1 || (storage_variant == 2 && cache.dtype == DType::Float32))
+    Mutex& cmd_mutex = implementation.vulkan_context->command_mutex();
+    cmd_mutex.lock();
+    bool ok = false;
+    try
     {
-        ncnn::Option cast_option = implementation.option;
-        if (storage_variant == 1)
+        do
         {
-            // Cast is not part of the trimmed layer set; widen fp16 directly.
-            key_float_storage.create(key_mapped.w, key_mapped.h, key_mapped.c, sizeof(float));
-            value_float_storage.create(value_mapped.w, value_mapped.h, value_mapped.c, sizeof(float));
-            if (key_float_storage.empty() || value_float_storage.empty())
-                return false;
-            for (int channel = 0; channel < key_mapped.c; ++channel)
+            ncnn::VkCompute& command = *transfer_slot.command;
+            if (transfer_slot.command_used && command.reset() != 0)
+                break;
+            transfer_slot.command_used = true;
+
+            ncnn::VkMat& key_staging = transfer_slot.attention_cache_key;
+            ncnn::VkMat& value_staging = transfer_slot.attention_cache_value;
+            if (!record_attention_copy(implementation.ring_append_pipeline.get(), device_cache.key,
+                                       device_cache.value, key_staging, value_staging,
+                                       cache.capacity_tokens, 0, false, cache.first_slot, true, false, command))
+                break;
+
+            if (submit_wait(command, implementation.vulkan_context->device()) != 0)
+                break;
+            key_staging.allocator->invalidate(key_staging.data);
+            value_staging.allocator->invalidate(value_staging.data);
+            const ncnn::Mat key_mapped = key_staging.mapped();
+            const ncnn::Mat value_mapped = value_staging.mapped();
+
+            const size_t storage_variant = activation_variant(implementation.kv_option);
+            ncnn::Mat key_float_storage;
+            ncnn::Mat value_float_storage;
+            const ncnn::Mat* key_float_source = &key_mapped;
+            const ncnn::Mat* value_float_source = &value_mapped;
+            if (storage_variant == 1 || (storage_variant == 2 && cache.dtype == DType::Float32))
             {
-                const ncnn::Mat key_channel = key_mapped.channel(channel);
-                const ncnn::Mat value_channel = value_mapped.channel(channel);
-                ncnn::Mat key_float_channel = key_float_storage.channel(channel);
-                ncnn::Mat value_float_channel = value_float_storage.channel(channel);
-                for (int row = 0; row < key_mapped.h; ++row)
+                ncnn::Option cast_option = implementation.option;
+                if (storage_variant == 1)
                 {
-                    const uint16_t* key_source = key_channel.row<uint16_t>(row);
-                    const uint16_t* value_source = value_channel.row<uint16_t>(row);
-                    float* key_destination = key_float_channel.row<float>(row);
-                    float* value_destination = value_float_channel.row<float>(row);
-                    for (int column = 0; column < key_mapped.w; ++column)
+                    // Cast is not part of the trimmed layer set; widen fp16 directly.
+                    key_float_storage.create(key_mapped.w, key_mapped.h, key_mapped.c, sizeof(float));
+                    value_float_storage.create(value_mapped.w, value_mapped.h, value_mapped.c, sizeof(float));
+                    if (key_float_storage.empty() || value_float_storage.empty())
+                        break;
+                    for (int channel = 0; channel < key_mapped.c; ++channel)
                     {
-                        key_destination[column] = ncnn::float16_to_float32(key_source[column]);
-                        value_destination[column] = ncnn::float16_to_float32(value_source[column]);
+                        const ncnn::Mat key_channel = key_mapped.channel(channel);
+                        const ncnn::Mat value_channel = value_mapped.channel(channel);
+                        ncnn::Mat key_float_channel = key_float_storage.channel(channel);
+                        ncnn::Mat value_float_channel = value_float_storage.channel(channel);
+                        for (int row = 0; row < key_mapped.h; ++row)
+                        {
+                            const uint16_t* key_source = key_channel.row<uint16_t>(row);
+                            const uint16_t* value_source = value_channel.row<uint16_t>(row);
+                            float* key_destination = key_float_channel.row<float>(row);
+                            float* value_destination = value_float_channel.row<float>(row);
+                            for (int column = 0; column < key_mapped.w; ++column)
+                            {
+                                key_destination[column] = ncnn::float16_to_float32(key_source[column]);
+                                value_destination[column] = ncnn::float16_to_float32(value_source[column]);
+                            }
+                        }
                     }
-                }
-            }
-        }
-        else
-        {
-            ncnn::cast_bfloat16_to_float32(key_mapped, key_float_storage, cast_option);
-            ncnn::cast_bfloat16_to_float32(value_mapped, value_float_storage, cast_option);
-        }
-        if (key_float_storage.empty() || value_float_storage.empty())
-            return false;
-        key_float_source = &key_float_storage;
-        value_float_source = &value_float_storage;
-    }
-
-    const uint64_t columns_u64 = static_cast<uint64_t>(config.kv_head_count) * config.head_dimension;
-    if (columns_u64 == 0
-        || cache.token_count > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / columns_u64))
-        return false;
-
-    const uint32_t columns = static_cast<uint32_t>(columns_u64);
-    const size_t element_count = static_cast<size_t>(cache.token_count) * columns;
-    if (cache.dtype == DType::BFloat16)
-    {
-        std::vector<uint16_t> keys(element_count);
-        std::vector<uint16_t> values(element_count);
-        for (uint32_t head = 0; head < config.kv_head_count; ++head)
-        {
-            const ncnn::Mat key_channel = key_mapped.channel(head);
-            const ncnn::Mat value_channel = value_mapped.channel(head);
-            const ncnn::Mat key_float_channel = key_float_source->channel(head);
-            const ncnn::Mat value_float_channel = value_float_source->channel(head);
-            for (uint64_t token = 0; token < cache.token_count; ++token)
-            {
-                uint16_t* key_destination = keys.data() + static_cast<size_t>(token) * columns
-                                            + static_cast<size_t>(head) * config.head_dimension;
-                uint16_t* value_destination = values.data() + static_cast<size_t>(token) * columns
-                                              + static_cast<size_t>(head) * config.head_dimension;
-                if (storage_variant == 2)
-                {
-                    std::copy_n(key_channel.row<uint16_t>(static_cast<int>(token)),
-                                config.head_dimension, key_destination);
-                    std::copy_n(value_channel.row<uint16_t>(static_cast<int>(token)),
-                                config.head_dimension, value_destination);
                 }
                 else
                 {
-                    const float* key_source = key_float_channel.row<float>(static_cast<int>(token));
-                    const float* value_source = value_float_channel.row<float>(static_cast<int>(token));
-                    for (uint32_t column = 0; column < config.head_dimension; ++column)
+                    ncnn::cast_bfloat16_to_float32(key_mapped, key_float_storage, cast_option);
+                    ncnn::cast_bfloat16_to_float32(value_mapped, value_float_storage, cast_option);
+                }
+                if (key_float_storage.empty() || value_float_storage.empty())
+                    break;
+                key_float_source = &key_float_storage;
+                value_float_source = &value_float_storage;
+            }
+
+            const uint64_t columns_u64 = static_cast<uint64_t>(config.kv_head_count) * config.head_dimension;
+            if (columns_u64 == 0
+                || cache.token_count > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / columns_u64))
+                break;
+
+            const uint32_t columns = static_cast<uint32_t>(columns_u64);
+            const size_t element_count = static_cast<size_t>(cache.token_count) * columns;
+            if (cache.dtype == DType::BFloat16)
+            {
+                std::vector<uint16_t> keys(element_count);
+                std::vector<uint16_t> values(element_count);
+                for (uint32_t head = 0; head < config.kv_head_count; ++head)
+                {
+                    const ncnn::Mat key_channel = key_mapped.channel(head);
+                    const ncnn::Mat value_channel = value_mapped.channel(head);
+                    const ncnn::Mat key_float_channel = key_float_source->channel(head);
+                    const ncnn::Mat value_float_channel = value_float_source->channel(head);
+                    for (uint64_t token = 0; token < cache.token_count; ++token)
                     {
-                        key_destination[column] = float_to_bfloat16(key_source[column]);
-                        value_destination[column] = float_to_bfloat16(value_source[column]);
+                        uint16_t* key_destination = keys.data() + static_cast<size_t>(token) * columns
+                                                    + static_cast<size_t>(head) * config.head_dimension;
+                        uint16_t* value_destination = values.data() + static_cast<size_t>(token) * columns
+                                                      + static_cast<size_t>(head) * config.head_dimension;
+                        if (storage_variant == 2)
+                        {
+                            std::copy_n(key_channel.row<uint16_t>(static_cast<int>(token)),
+                                        config.head_dimension, key_destination);
+                            std::copy_n(value_channel.row<uint16_t>(static_cast<int>(token)),
+                                        config.head_dimension, value_destination);
+                        }
+                        else
+                        {
+                            const float* key_source = key_float_channel.row<float>(static_cast<int>(token));
+                            const float* value_source = value_float_channel.row<float>(static_cast<int>(token));
+                            for (uint32_t column = 0; column < config.head_dimension; ++column)
+                            {
+                                key_destination[column] = float_to_bfloat16(key_source[column]);
+                                value_destination[column] = float_to_bfloat16(value_source[column]);
+                            }
+                        }
                     }
                 }
+                cache.bfloat16_keys = std::move(keys);
+                cache.bfloat16_values = std::move(values);
+                std::vector<float>{}.swap(cache.keys);
+                std::vector<float>{}.swap(cache.values);
             }
-        }
-        cache.bfloat16_keys = std::move(keys);
-        cache.bfloat16_values = std::move(values);
-        std::vector<float>{}.swap(cache.keys);
-        std::vector<float>{}.swap(cache.values);
-    }
-    else if (cache.dtype == DType::Float32)
-    {
-        std::vector<float> keys(element_count);
-        std::vector<float> values(element_count);
-        for (uint32_t head = 0; head < config.kv_head_count; ++head)
-        {
-            const ncnn::Mat key_channel = key_float_source->channel(head);
-            const ncnn::Mat value_channel = value_float_source->channel(head);
-            for (uint64_t token = 0; token < cache.token_count; ++token)
+            else if (cache.dtype == DType::Float32)
             {
-                std::copy_n(key_channel.row<float>(static_cast<int>(token)), config.head_dimension,
-                            keys.data() + static_cast<size_t>(token) * columns
-                                + static_cast<size_t>(head) * config.head_dimension);
-                std::copy_n(value_channel.row<float>(static_cast<int>(token)), config.head_dimension,
-                            values.data() + static_cast<size_t>(token) * columns
-                                + static_cast<size_t>(head) * config.head_dimension);
+                std::vector<float> keys(element_count);
+                std::vector<float> values(element_count);
+                for (uint32_t head = 0; head < config.kv_head_count; ++head)
+                {
+                    const ncnn::Mat key_channel = key_float_source->channel(head);
+                    const ncnn::Mat value_channel = value_float_source->channel(head);
+                    for (uint64_t token = 0; token < cache.token_count; ++token)
+                    {
+                        std::copy_n(key_channel.row<float>(static_cast<int>(token)), config.head_dimension,
+                                    keys.data() + static_cast<size_t>(token) * columns
+                                        + static_cast<size_t>(head) * config.head_dimension);
+                        std::copy_n(value_channel.row<float>(static_cast<int>(token)), config.head_dimension,
+                                    values.data() + static_cast<size_t>(token) * columns
+                                        + static_cast<size_t>(head) * config.head_dimension);
+                    }
+                }
+                cache.keys = std::move(keys);
+                cache.values = std::move(values);
+                std::vector<uint16_t>{}.swap(cache.bfloat16_keys);
+                std::vector<uint16_t>{}.swap(cache.bfloat16_values);
             }
-        }
-        cache.keys = std::move(keys);
-        cache.values = std::move(values);
-        std::vector<uint16_t>{}.swap(cache.bfloat16_keys);
-        std::vector<uint16_t>{}.swap(cache.bfloat16_values);
-    }
-    else
-    {
-        return false;
-    }
+            else
+            {
+                break;
+            }
 
-    cache.first_slot = 0;
-    cache.capacity_tokens = cache.token_count;
-    cache.vulkan_attention_cache.reset();
-    cache.device_allocated_size = 0;
-    cache.vulkan_attention_state_unknown = false;
-    // Restore a valid host shadow and avoid repeating the same promotion next call.
-    cache.vulkan_attention_promotion_disabled = true;
-    ++runtime_state.compute_submissions;
-    ++runtime_state.batch_downloads;
-    return true;
+            cache.first_slot = 0;
+            cache.capacity_tokens = cache.token_count;
+            cache.vulkan_attention_cache.reset();
+            cache.device_allocated_size = 0;
+            cache.vulkan_attention_state_unknown = false;
+            // Restore a valid host shadow and avoid repeating the same promotion next call.
+            cache.vulkan_attention_promotion_disabled = true;
+            ++runtime_state.compute_submissions;
+            ++runtime_state.batch_downloads;
+            ok = true;
+        } while (false);
+    }
+    catch (...)
+    {
+        cmd_mutex.unlock();
+        throw;
+    }
+    cmd_mutex.unlock();
+    return ok;
 }
 
-AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const AttentionBatchEntry_vulkan> entries) const
+AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const AttentionBatchEntry_vulkan> entries) const
 {
     const uint64_t optimization_flags = d->config.optimization_flags;
     if (entries.size() < 2
@@ -3061,56 +3164,6 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const Atte
     const bool direct_host_input = activation_variant(implementation.option) == 0
                                    && implementation.vulkan_context->support_direct_host_buffer(static_cast<size_t>(config.hidden_size) * sizeof(float),
                                                                                                 DType::Float32);
-
-    struct PreparedAttentionEntry
-    {
-        const AttentionBatchEntry_vulkan* entry = nullptr;
-        ncnn::VkMat upload;
-        ncnn::VkMat download;
-        ncnn::VkMat rope_cosine;
-        ncnn::VkMat rope_sine;
-        ncnn::VkMat attention_mask;
-        ncnn::VkMat input_gpu;
-        ncnn::VkMat cosine_gpu;
-        ncnn::VkMat sine_gpu;
-        ncnn::VkMat mask_gpu;
-        ncnn::VkMat normalized_gpu;
-        ncnn::VkMat normalized_unpacked_gpu;
-        ncnn::VkMat fused_gpu;
-        ncnn::VkMat fused_qkv_unpacked_gpu;
-        std::vector<ncnn::VkMat> qkv;
-        ncnn::VkMat query_shaped_gpu;
-        ncnn::VkMat key_shaped_gpu;
-        ncnn::VkMat value_shaped_gpu;
-        ncnn::VkMat query_heads_gpu;
-        ncnn::VkMat key_heads_gpu;
-        ncnn::VkMat query_rope;
-        ncnn::VkMat key_rope;
-        ncnn::VkMat value_heads;
-        ncnn::VkMat output_gate;
-        std::vector<ncnn::VkMat> query_rope_output;
-        std::vector<ncnn::VkMat> key_rope_output;
-        ncnn::VkMat combined_key;
-        ncnn::VkMat combined_value;
-        ncnn::VkMat attention_matrix;
-        std::vector<ncnn::VkMat> sdpa_output;
-        ncnn::VkMat attention_token_major;
-        ncnn::VkMat projected_gpu;
-        std::vector<ncnn::VkMat> add_output;
-        ncnn::VkMat download_gpu;
-        std::vector<ncnn::VkMat> retained_gpu;
-        std::vector<ncnn::VkMat> projection_workspace;
-        std::shared_ptr<AttentionCache_vulkan> next_cache;
-        uint64_t actual_token_count = 0;
-        uint64_t destination_count = 0;
-        uint64_t retained_tokens = 0;
-        uint64_t dropped_tokens = 0;
-        uint64_t ring_first_slot = 0;
-        uint64_t next_first_slot = 0;
-        uint64_t allocated_cache_size = 0;
-        bool use_decode_sdpa = false;
-        bool device_rope = false;
-    };
 
     std::vector<PreparedAttentionEntry> prepared;
     prepared.reserve(entries.size());
@@ -3173,332 +3226,424 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(std::span<const Atte
         entry.output->reset(1, config.hidden_size, false);
     }
 
-    std::unique_lock<std::mutex> lock(implementation.vulkan_context->command_mutex());
-    ncnn::VulkanDevice* vkdev = implementation.vulkan_context->device();
-    ncnn::VkCompute& command = *transfer_slot.command;
-    if (transfer_slot.command_used && command.reset() != 0)
-        return AttentionBatchResult_vulkan::NotExecuted;
-    transfer_slot.command_used = true;
-
-    const auto unpack_in_place = [&](std::vector<ncnn::VkMat>& retained, ncnn::VkMat& mat) {
-        if (mat.elempack == 1)
-            return;
-        retained.push_back(mat);
-        ncnn::VkMat unpacked;
-        vkdev->convert_packing(mat, unpacked, 1, command, implementation.option);
-        mat = unpacked;
-    };
-
-    for (PreparedAttentionEntry& work : prepared)
+    Mutex& cmd_mutex = implementation.vulkan_context->command_mutex();
+    cmd_mutex.lock();
+    AttentionBatchResult_vulkan result = AttentionBatchResult_vulkan::NotExecuted;
+    try
     {
-        LayerCache& cache = *work.entry->cache;
-        if (work.device_rope)
+        do
         {
-            work.cosine_gpu = implementation.rope_inverse_frequencies_gpu;
-            work.sine_gpu = implementation.rope_inverse_frequencies_gpu;
-        }
-        if (direct_host_input && work.entry->input->dtype() == DType::Float32)
-            work.input_gpu = bind_host_in(work.upload);
-        else if (!record_prepared_staging_upload(work.upload, 1, work.input_gpu, command, vkdev,
-                                                 implementation.option, work.entry->input->dtype()))
-            return AttentionBatchResult_vulkan::NotExecuted;
+            ncnn::VulkanDevice* vkdev = implementation.vulkan_context->device();
+            ncnn::VkCompute& command = *transfer_slot.command;
+            if (transfer_slot.command_used && command.reset() != 0)
+                break;
+            transfer_slot.command_used = true;
 
-        if (!work.device_rope
-            && (!record_mapped_act_upload(work.rope_cosine, work.cosine_gpu, command, vkdev, implementation.option)
-                || !record_mapped_act_upload(work.rope_sine, work.sine_gpu, command, vkdev, implementation.option)))
-            return AttentionBatchResult_vulkan::NotExecuted;
-        if (!work.use_decode_sdpa
-            && !record_mapped_act_upload(work.attention_mask, work.mask_gpu, command, vkdev, implementation.option))
-            return AttentionBatchResult_vulkan::NotExecuted;
+            const auto unpack_in_place = [&](std::vector<ncnn::VkMat>& retained, ncnn::VkMat& mat) {
+                if (mat.elempack == 1)
+                    return;
+                retained.push_back(mat);
+                ncnn::VkMat unpacked;
+                vkdev->convert_packing(mat, unpacked, 1, command, implementation.option);
+                mat = unpacked;
+            };
 
-        const bool normalized = implementation.layer_norm
-                                    ? implementation.layer_norm->record(work.input_gpu, work.normalized_gpu, command)
-                                    : implementation.norm->record(work.input_gpu, work.normalized_gpu, command);
-        if (!normalized)
-            return AttentionBatchResult_vulkan::NotExecuted;
-
-        if (use_native || use_norm_rope || fused_gate)
-        {
-            work.normalized_unpacked_gpu = work.normalized_gpu;
-            unpack_in_place(work.retained_gpu, work.normalized_unpacked_gpu);
-            if (use_native)
+            bool record_ok = true;
+            for (PreparedAttentionEntry& work : prepared)
             {
-                if (!record_native_qkv(work.normalized_unpacked_gpu, work.fused_gpu,
-                                       command, work.projection_workspace))
-                    return AttentionBatchResult_vulkan::NotExecuted;
-            }
-            else if (!fused_gate || work.normalized_unpacked_gpu.empty()
-                     || fused_gate->forward(work.normalized_unpacked_gpu, work.fused_gpu,
-                                            command, implementation.option)
-                            != 0)
-            {
-                return AttentionBatchResult_vulkan::NotExecuted;
-            }
-        }
-        else if (!fused || fused->forward(work.normalized_gpu, work.fused_gpu, command, implementation.option) != 0)
-        {
-            return AttentionBatchResult_vulkan::NotExecuted;
-        }
+                LayerCache& cache = *work.entry->cache;
+                if (work.device_rope)
+                {
+                    work.cosine_gpu = implementation.rope_inverse_frequencies_gpu;
+                    work.sine_gpu = implementation.rope_inverse_frequencies_gpu;
+                }
+                if (direct_host_input && work.entry->input->dtype() == DType::Float32)
+                    work.input_gpu = bind_host_in(work.upload);
+                else if (!record_prepared_staging_upload(work.upload, 1, work.input_gpu, command, vkdev,
+                                                         implementation.option, work.entry->input->dtype()))
+                {
+                    record_ok = false;
+                    break;
+                }
 
-        const uint64_t ring_capacity = cache.capacity_tokens;
-        const uint64_t ring_first_slot = cache.first_slot;
-        const uint64_t append_slot = (ring_first_slot + cache.token_count) % ring_capacity;
-        work.fused_qkv_unpacked_gpu = work.fused_gpu;
-        unpack_in_place(work.retained_gpu, work.fused_qkv_unpacked_gpu);
-        if (use_qkv_rope)
-        {
-            const AttentionCache_vulkan* ring = use_qkv_ring ? work.next_cache.get() : nullptr;
-            const bool recorded_rope = use_norm_rope
-                                           ? record_qkv_norm_rope(work.fused_qkv_unpacked_gpu, work.cosine_gpu,
-                                                                  work.sine_gpu, 1, work.entry->position_offset,
-                                                                  work.device_rope, ring, ring_capacity,
-                                                                  append_slot, work.query_rope, work.key_rope,
-                                                                  work.value_heads, work.output_gate, command)
-                                           : record_qkv_rope(work.fused_qkv_unpacked_gpu, work.cosine_gpu,
-                                                             work.sine_gpu, 1, work.entry->position_offset,
-                                                             work.device_rope, ring, ring_capacity,
-                                                             append_slot, work.query_rope, work.key_rope,
-                                                             work.value_heads, command);
-            if (!recorded_rope)
-                return AttentionBatchResult_vulkan::NotExecuted;
-        }
-        else
-        {
-            std::vector<ncnn::VkMat> qkv_input(1, work.fused_gpu);
-            work.qkv.resize(3);
-            if (implementation.slice_qkv->forward(qkv_input, work.qkv, command, implementation.option) != 0
-                || implementation.reshape_query->forward(work.qkv[0], work.query_shaped_gpu,
-                                                         command, implementation.option)
-                       != 0
-                || implementation.reshape_key_value->forward(work.qkv[1], work.key_shaped_gpu,
-                                                             command, implementation.option)
-                       != 0
-                || implementation.reshape_key_value->forward(work.qkv[2], work.value_shaped_gpu,
-                                                             command, implementation.option)
-                       != 0
-                || implementation.permute_heads_tokens->forward(work.query_shaped_gpu, work.query_heads_gpu,
-                                                                command, implementation.option)
-                       != 0
-                || implementation.permute_heads_tokens->forward(work.key_shaped_gpu, work.key_heads_gpu,
-                                                                command, implementation.option)
-                       != 0
-                || implementation.permute_heads_tokens->forward(work.value_shaped_gpu, work.value_heads,
-                                                                command, implementation.option)
-                       != 0)
-                return AttentionBatchResult_vulkan::NotExecuted;
+                if (!work.device_rope
+                    && (!record_mapped_act_upload(work.rope_cosine, work.cosine_gpu, command, vkdev, implementation.option)
+                        || !record_mapped_act_upload(work.rope_sine, work.sine_gpu, command, vkdev, implementation.option)))
+                {
+                    record_ok = false;
+                    break;
+                }
+                if (!work.use_decode_sdpa
+                    && !record_mapped_act_upload(work.attention_mask, work.mask_gpu, command, vkdev, implementation.option))
+                {
+                    record_ok = false;
+                    break;
+                }
 
-            unpack_in_place(work.retained_gpu, work.query_heads_gpu);
-            unpack_in_place(work.retained_gpu, work.key_heads_gpu);
-            unpack_in_place(work.retained_gpu, work.value_heads);
+                const bool normalized = implementation.layer_norm
+                                            ? implementation.layer_norm->record(work.input_gpu, work.normalized_gpu, command)
+                                            : implementation.norm->record(work.input_gpu, work.normalized_gpu, command);
+                if (!normalized)
+                {
+                    record_ok = false;
+                    break;
+                }
 
-            if (has_flag(config.flags, AttentionNoRope))
-            {
-                work.query_rope = work.query_heads_gpu;
-                work.key_rope = work.key_heads_gpu;
-            }
-            else
-            {
-                std::vector<ncnn::VkMat> query_rope_input = {work.query_heads_gpu, work.cosine_gpu, work.sine_gpu};
-                std::vector<ncnn::VkMat> key_rope_input = {work.key_heads_gpu, work.cosine_gpu, work.sine_gpu};
-                work.query_rope_output.resize(1);
-                work.key_rope_output.resize(1);
-                if (implementation.rotary->forward(query_rope_input, work.query_rope_output,
-                                                   command, implementation.option)
-                        != 0
-                    || implementation.rotary->forward(key_rope_input, work.key_rope_output,
-                                                      command, implementation.option)
-                           != 0)
-                    return AttentionBatchResult_vulkan::NotExecuted;
-                work.query_rope = work.query_rope_output[0];
-                work.key_rope = work.key_rope_output[0];
-            }
-        }
+                if (use_native || use_norm_rope || fused_gate)
+                {
+                    work.normalized_unpacked_gpu = work.normalized_gpu;
+                    unpack_in_place(work.retained_gpu, work.normalized_unpacked_gpu);
+                    if (use_native)
+                    {
+                        if (!record_native_qkv(work.normalized_unpacked_gpu, work.fused_gpu,
+                                               command, work.projection_workspace))
+                        {
+                            record_ok = false;
+                            break;
+                        }
+                    }
+                    else if (!fused_gate || work.normalized_unpacked_gpu.empty()
+                             || fused_gate->forward(work.normalized_unpacked_gpu, work.fused_gpu,
+                                                    command, implementation.option)
+                                    != 0)
+                    {
+                        record_ok = false;
+                        break;
+                    }
+                }
+                else if (!fused || fused->forward(work.normalized_gpu, work.fused_gpu, command, implementation.option) != 0)
+                {
+                    record_ok = false;
+                    break;
+                }
 
-        if (!use_qkv_ring
-            && !record_attention_copy(implementation.ring_append_pipeline.get(), work.key_rope,
-                                      work.value_heads, work.next_cache->key, work.next_cache->value,
-                                      ring_capacity, append_slot, config.kv_dtype == DType::BFloat16,
-                                      0, false, config.sliding_window != 0, command))
-            return AttentionBatchResult_vulkan::NotExecuted;
+                const uint64_t ring_capacity = cache.capacity_tokens;
+                const uint64_t ring_first_slot = cache.first_slot;
+                const uint64_t append_slot = (ring_first_slot + cache.token_count) % ring_capacity;
+                work.fused_qkv_unpacked_gpu = work.fused_gpu;
+                unpack_in_place(work.retained_gpu, work.fused_qkv_unpacked_gpu);
+                if (use_qkv_rope)
+                {
+                    const AttentionCache_vulkan* ring = use_qkv_ring ? work.next_cache.get() : nullptr;
+                    const bool recorded_rope = use_norm_rope
+                                                   ? record_qkv_norm_rope(work.fused_qkv_unpacked_gpu, work.cosine_gpu,
+                                                                          work.sine_gpu, 1, work.entry->position_offset,
+                                                                          work.device_rope, ring, ring_capacity,
+                                                                          append_slot, work.query_rope, work.key_rope,
+                                                                          work.value_heads, work.output_gate, command)
+                                                   : record_qkv_rope(work.fused_qkv_unpacked_gpu, work.cosine_gpu,
+                                                                     work.sine_gpu, 1, work.entry->position_offset,
+                                                                     work.device_rope, ring, ring_capacity,
+                                                                     append_slot, work.query_rope, work.key_rope,
+                                                                     work.value_heads, command);
+                    if (!recorded_rope)
+                    {
+                        record_ok = false;
+                        break;
+                    }
+                }
+                else
+                {
+                    std::vector<ncnn::VkMat> qkv_input(1, work.fused_gpu);
+                    work.qkv.resize(3);
+                    if (implementation.slice_qkv->forward(qkv_input, work.qkv, command, implementation.option) != 0
+                        || implementation.reshape_query->forward(work.qkv[0], work.query_shaped_gpu,
+                                                                 command, implementation.option)
+                               != 0
+                        || implementation.reshape_key_value->forward(work.qkv[1], work.key_shaped_gpu,
+                                                                     command, implementation.option)
+                               != 0
+                        || implementation.reshape_key_value->forward(work.qkv[2], work.value_shaped_gpu,
+                                                                     command, implementation.option)
+                               != 0
+                        || implementation.permute_heads_tokens->forward(work.query_shaped_gpu, work.query_heads_gpu,
+                                                                        command, implementation.option)
+                               != 0
+                        || implementation.permute_heads_tokens->forward(work.key_shaped_gpu, work.key_heads_gpu,
+                                                                        command, implementation.option)
+                               != 0
+                        || implementation.permute_heads_tokens->forward(work.value_shaped_gpu, work.value_heads,
+                                                                        command, implementation.option)
+                               != 0)
+                    {
+                        record_ok = false;
+                        break;
+                    }
 
-        if (sink_token_count != 0 && !use_qkv_ring)
-        {
-            const uint64_t sink_row = ring_first_slot + work.actual_token_count;
-            if (!record_attention_ring_zero(implementation.ring_zero_pipeline.get(),
-                                            work.next_cache->key, work.next_cache->value, sink_row, command))
-                return AttentionBatchResult_vulkan::NotExecuted;
-        }
-        work.combined_key = attention_ring_view(work.next_cache->key, ring_first_slot, work.destination_count);
-        work.combined_value = attention_ring_view(work.next_cache->value, ring_first_slot, work.destination_count);
-        if (work.combined_key.empty() || work.combined_value.empty())
-            return AttentionBatchResult_vulkan::NotExecuted;
+                    unpack_in_place(work.retained_gpu, work.query_heads_gpu);
+                    unpack_in_place(work.retained_gpu, work.key_heads_gpu);
+                    unpack_in_place(work.retained_gpu, work.value_heads);
 
-        if (work.use_decode_sdpa)
-        {
-            if (!record_decode(work.query_rope, work.combined_key, work.combined_value,
-                               work.destination_count, work.attention_matrix, command,
-                               work.projection_workspace))
-                return AttentionBatchResult_vulkan::Failed;
-        }
-        else
-        {
-            if (sink_token_count != 0 && use_qkv_ring)
-            {
-                const uint64_t sink_row = ring_first_slot + work.actual_token_count;
-                if (!record_attention_ring_zero(implementation.ring_zero_pipeline.get(),
-                                                work.next_cache->key, work.next_cache->value, sink_row, command))
-                    return AttentionBatchResult_vulkan::NotExecuted;
-            }
-            ncnn::VkMat sdpa_key;
-            ncnn::VkMat sdpa_value;
-            if (low_precision_kv)
-            {
-                ncnn::VkMat converted_key;
-                ncnn::VkMat converted_value;
-                converted_key.create(work.combined_key.w, work.combined_key.h, work.combined_key.c,
-                                     sizeof(float), implementation.option.blob_vkallocator);
-                converted_value.create(work.combined_value.w, work.combined_value.h, work.combined_value.c,
-                                       sizeof(float), implementation.option.blob_vkallocator);
-                if (converted_key.empty() || converted_value.empty()
-                    || !record_attention_copy(implementation.ring_append_pipeline.get(),
-                                              work.next_cache->key, work.next_cache->value,
-                                              converted_key, converted_value, ring_capacity, 0,
-                                              false, ring_first_slot, true, false, command))
-                    return AttentionBatchResult_vulkan::NotExecuted;
-                work.retained_gpu.push_back(converted_key);
-                work.retained_gpu.push_back(converted_value);
-                sdpa_key = converted_key;
-                sdpa_value = converted_value;
-            }
-            else
-            {
-                sdpa_key = work.combined_key;
-                sdpa_value = work.combined_value;
-            }
-            std::vector<ncnn::VkMat> sdpa_input = {work.query_rope, sdpa_key, sdpa_value, work.mask_gpu};
-            work.sdpa_output.resize(1);
-            if (implementation.sdpa->forward(sdpa_input, work.sdpa_output, command, implementation.option) != 0
-                || implementation.permute_heads_tokens->forward(work.sdpa_output[0], work.attention_token_major,
-                                                                command, implementation.option)
-                       != 0
-                || implementation.reshape_attention->forward(work.attention_token_major, work.attention_matrix,
-                                                             command, implementation.option)
-                       != 0)
-                return AttentionBatchResult_vulkan::NotExecuted;
-        }
+                    if (has_flag(config.flags, AttentionNoRope))
+                    {
+                        work.query_rope = work.query_heads_gpu;
+                        work.key_rope = work.key_heads_gpu;
+                    }
+                    else
+                    {
+                        std::vector<ncnn::VkMat> query_rope_input = {work.query_heads_gpu, work.cosine_gpu, work.sine_gpu};
+                        std::vector<ncnn::VkMat> key_rope_input = {work.key_heads_gpu, work.cosine_gpu, work.sine_gpu};
+                        work.query_rope_output.resize(1);
+                        work.key_rope_output.resize(1);
+                        if (implementation.rotary->forward(query_rope_input, work.query_rope_output,
+                                                           command, implementation.option)
+                                != 0
+                            || implementation.rotary->forward(key_rope_input, work.key_rope_output,
+                                                              command, implementation.option)
+                                   != 0)
+                        {
+                            record_ok = false;
+                            break;
+                        }
+                        work.query_rope = work.query_rope_output[0];
+                        work.key_rope = work.key_rope_output[0];
+                    }
+                }
 
-        if (implementation.output_gate || use_native || projection_bfloat16)
-        {
-            unpack_in_place(work.retained_gpu, work.attention_matrix);
-            if (implementation.output_gate
-                && !record_attention_output_gate(implementation.output_gate_pipeline.get(),
-                                                 work.attention_matrix, work.output_gate, 1,
-                                                 query_columns, command))
-                return AttentionBatchResult_vulkan::NotExecuted;
-        }
+                if (!use_qkv_ring
+                    && !record_attention_copy(implementation.ring_append_pipeline.get(), work.key_rope,
+                                              work.value_heads, work.next_cache->key, work.next_cache->value,
+                                              ring_capacity, append_slot, config.kv_dtype == DType::BFloat16,
+                                              0, false, config.sliding_window != 0, command))
+                {
+                    record_ok = false;
+                    break;
+                }
 
-        if (projection_bfloat16)
-        {
-            if (work.attention_matrix.empty()
-                || projection_bfloat16->forward(work.attention_matrix, work.projected_gpu,
+                if (sink_token_count != 0 && !use_qkv_ring)
+                {
+                    const uint64_t sink_row = ring_first_slot + work.actual_token_count;
+                    if (!record_attention_ring_zero(implementation.ring_zero_pipeline.get(),
+                                                    work.next_cache->key, work.next_cache->value, sink_row, command))
+                    {
+                        record_ok = false;
+                        break;
+                    }
+                }
+                work.combined_key = attention_ring_view(work.next_cache->key, ring_first_slot, work.destination_count);
+                work.combined_value = attention_ring_view(work.next_cache->value, ring_first_slot, work.destination_count);
+                if (work.combined_key.empty() || work.combined_value.empty())
+                {
+                    record_ok = false;
+                    break;
+                }
+
+                if (work.use_decode_sdpa)
+                {
+                    if (!record_decode(work.query_rope, work.combined_key, work.combined_value,
+                                       work.destination_count, work.attention_matrix, command,
+                                       work.projection_workspace))
+                    {
+                        result = AttentionBatchResult_vulkan::Failed;
+                        record_ok = false;
+                        break;
+                    }
+                }
+                else
+                {
+                    if (sink_token_count != 0 && use_qkv_ring)
+                    {
+                        const uint64_t sink_row = ring_first_slot + work.actual_token_count;
+                        if (!record_attention_ring_zero(implementation.ring_zero_pipeline.get(),
+                                                        work.next_cache->key, work.next_cache->value, sink_row, command))
+                        {
+                            record_ok = false;
+                            break;
+                        }
+                    }
+                    ncnn::VkMat sdpa_key;
+                    ncnn::VkMat sdpa_value;
+                    if (low_precision_kv)
+                    {
+                        ncnn::VkMat converted_key;
+                        ncnn::VkMat converted_value;
+                        converted_key.create(work.combined_key.w, work.combined_key.h, work.combined_key.c,
+                                             sizeof(float), implementation.option.blob_vkallocator);
+                        converted_value.create(work.combined_value.w, work.combined_value.h, work.combined_value.c,
+                                               sizeof(float), implementation.option.blob_vkallocator);
+                        if (converted_key.empty() || converted_value.empty()
+                            || !record_attention_copy(implementation.ring_append_pipeline.get(),
+                                                      work.next_cache->key, work.next_cache->value,
+                                                      converted_key, converted_value, ring_capacity, 0,
+                                                      false, ring_first_slot, true, false, command))
+                        {
+                            record_ok = false;
+                            break;
+                        }
+                        work.retained_gpu.push_back(converted_key);
+                        work.retained_gpu.push_back(converted_value);
+                        sdpa_key = converted_key;
+                        sdpa_value = converted_value;
+                    }
+                    else
+                    {
+                        sdpa_key = work.combined_key;
+                        sdpa_value = work.combined_value;
+                    }
+                    std::vector<ncnn::VkMat> sdpa_input = {work.query_rope, sdpa_key, sdpa_value, work.mask_gpu};
+                    work.sdpa_output.resize(1);
+                    if (implementation.sdpa->forward(sdpa_input, work.sdpa_output, command, implementation.option) != 0
+                        || implementation.permute_heads_tokens->forward(work.sdpa_output[0], work.attention_token_major,
+                                                                        command, implementation.option)
+                               != 0
+                        || implementation.reshape_attention->forward(work.attention_token_major, work.attention_matrix,
+                                                                     command, implementation.option)
+                               != 0)
+                    {
+                        record_ok = false;
+                        break;
+                    }
+                }
+
+                if (implementation.output_gate || use_native || projection_bfloat16)
+                {
+                    unpack_in_place(work.retained_gpu, work.attention_matrix);
+                    if (implementation.output_gate
+                        && !record_attention_output_gate(implementation.output_gate_pipeline.get(),
+                                                         work.attention_matrix, work.output_gate, 1,
+                                                         query_columns, command))
+                    {
+                        record_ok = false;
+                        break;
+                    }
+                }
+
+                if (projection_bfloat16)
+                {
+                    if (work.attention_matrix.empty()
+                        || projection_bfloat16->forward(work.attention_matrix, work.projected_gpu,
+                                                        command, implementation.option)
+                               != 0)
+                    {
+                        record_ok = false;
+                        break;
+                    }
+                }
+                else if (use_native)
+                {
+                    const DenseProjection& output_operator = implementation.native_projections[3];
+                    const bool recorded = output_operator.qnk
+                                              ? output_operator.qnk->record_forward(work.attention_matrix,
+                                                                                    work.projected_gpu, command)
+                                              : output_operator.float8
+                                                    && output_operator.float8->record_forward(work.attention_matrix,
+                                                                                              work.projected_gpu,
+                                                                                              command,
+                                                                                              work.projection_workspace);
+                    if (!recorded)
+                    {
+                        record_ok = false;
+                        break;
+                    }
+                }
+                else if (!projection
+                         || projection->forward(work.attention_matrix, work.projected_gpu,
                                                 command, implementation.option)
-                       != 0)
-                return AttentionBatchResult_vulkan::NotExecuted;
-        }
-        else if (use_native)
-        {
-            const DenseProjection& output_operator = implementation.native_projections[3];
-            const bool recorded = output_operator.qnk
-                                      ? output_operator.qnk->record_forward(work.attention_matrix,
-                                                                            work.projected_gpu, command)
-                                      : output_operator.float8
-                                            && output_operator.float8->record_forward(work.attention_matrix,
-                                                                                      work.projected_gpu,
-                                                                                      command,
-                                                                                      work.projection_workspace);
-            if (!recorded)
-                return AttentionBatchResult_vulkan::NotExecuted;
-        }
-        else if (!projection
-                 || projection->forward(work.attention_matrix, work.projected_gpu,
-                                        command, implementation.option)
-                        != 0)
-        {
-            return AttentionBatchResult_vulkan::NotExecuted;
-        }
+                                != 0)
+                {
+                    record_ok = false;
+                    break;
+                }
 
-        std::vector<ncnn::VkMat> add_input = {work.input_gpu, work.projected_gpu};
-        work.add_output.resize(1);
-        if (implementation.add->forward(add_input, work.add_output, command, implementation.option) != 0)
-            return AttentionBatchResult_vulkan::NotExecuted;
-        work.download_gpu = work.add_output[0];
-        unpack_in_place(work.retained_gpu, work.download_gpu);
-        if (!record_staging_download(work.download_gpu, 1, config.hidden_size, work.download,
-                                     command, vkdev, implementation.option, work.entry->output->dtype()))
-            return AttentionBatchResult_vulkan::NotExecuted;
-    }
+                std::vector<ncnn::VkMat> add_input = {work.input_gpu, work.projected_gpu};
+                work.add_output.resize(1);
+                if (implementation.add->forward(add_input, work.add_output, command, implementation.option) != 0)
+                {
+                    record_ok = false;
+                    break;
+                }
+                work.download_gpu = work.add_output[0];
+                unpack_in_place(work.retained_gpu, work.download_gpu);
+                if (!record_staging_download(work.download_gpu, 1, config.hidden_size, work.download,
+                                             command, vkdev, implementation.option, work.entry->output->dtype()))
+                {
+                    record_ok = false;
+                    break;
+                }
+            }
+            if (!record_ok)
+                break;
 
-    const auto mark_device_states_unknown = [&]() noexcept {
-        for (const PreparedAttentionEntry& work : prepared)
-            work.entry->cache->vulkan_attention_state_unknown = true;
-    };
-    if (submit_wait(command, implementation.vulkan_context->device()) != 0)
-    {
-        mark_device_states_unknown();
-        return AttentionBatchResult_vulkan::Failed;
-    }
-    for (PreparedAttentionEntry& work : prepared)
-    {
-        if (!copy_staging_to_cpu_batch(work.download, *work.entry->output))
-        {
-            mark_device_states_unknown();
-            return AttentionBatchResult_vulkan::Failed;
-        }
-        for (uint32_t column = 0; column < work.entry->output->columns(); ++column)
-        {
-            if (!std::isfinite(work.entry->output->row(0)[column]))
+            const auto mark_device_states_unknown = [&]() noexcept {
+                for (const PreparedAttentionEntry& work : prepared)
+                    work.entry->cache->vulkan_attention_state_unknown = true;
+            };
+            if (submit_wait(command, implementation.vulkan_context->device()) != 0)
             {
                 mark_device_states_unknown();
-                return AttentionBatchResult_vulkan::Failed;
+                result = AttentionBatchResult_vulkan::Failed;
+                break;
             }
-        }
-    }
+            bool copy_ok = true;
+            for (PreparedAttentionEntry& work : prepared)
+            {
+                if (!copy_staging_to_cpu_batch(work.download, *work.entry->output))
+                {
+                    mark_device_states_unknown();
+                    result = AttentionBatchResult_vulkan::Failed;
+                    copy_ok = false;
+                    break;
+                }
+                for (uint32_t column = 0; column < work.entry->output->columns(); ++column)
+                {
+                    if (!std::isfinite(work.entry->output->row(0)[column]))
+                    {
+                        mark_device_states_unknown();
+                        result = AttentionBatchResult_vulkan::Failed;
+                        copy_ok = false;
+                        break;
+                    }
+                }
+                if (!copy_ok)
+                    break;
+            }
+            if (!copy_ok)
+                break;
 
-    for (PreparedAttentionEntry& work : prepared)
+            for (PreparedAttentionEntry& work : prepared)
+            {
+                LayerCache& cache = *work.entry->cache;
+                const uint64_t previous_start = cache.start_position;
+                cache.start_position = previous_start + work.dropped_tokens;
+                cache.token_count = work.retained_tokens;
+                cache.first_slot = work.next_first_slot;
+                cache.capacity_tokens = work.retained_tokens == 0 ? 0 : cache.capacity_tokens;
+                cache.columns = config.kv_head_count * config.head_dimension;
+                cache.dtype = config.kv_cache_dtype;
+                cache.vulkan_attention_cache = work.retained_tokens == 0 ? nullptr : work.next_cache;
+                cache.device_allocated_size = work.allocated_cache_size;
+                cache.vulkan_attention_state_unknown = false;
+            }
+
+            const PreparedAttentionEntry& representative = prepared.front();
+            runtime_state.dispatches += 2;
+            ++runtime_state.attention_blocks;
+            if (use_qkv_rope)
+                ++runtime_state.attention_qkv_rope_fusions;
+            if (representative.device_rope)
+                ++runtime_state.attention_device_rope_fusions;
+            if (use_qkv_ring)
+                ++runtime_state.attention_qkv_ring_fusions;
+            if (representative.use_decode_sdpa)
+                ++runtime_state.attention_decode_sdpa_fusions;
+            if (representative.use_decode_sdpa && implementation.decode_matrix)
+                ++runtime_state.kv_ring_appends;
+            if (representative.ring_first_slot + representative.destination_count
+                > representative.entry->cache->capacity_tokens)
+                ++runtime_state.kv_ring_wrapped_views;
+            ++runtime_state.compute_submissions;
+            ++runtime_state.batch_uploads;
+            ++runtime_state.batch_downloads;
+            result = AttentionBatchResult_vulkan::Executed;
+        } while (false);
+    }
+    catch (...)
     {
-        LayerCache& cache = *work.entry->cache;
-        const uint64_t previous_start = cache.start_position;
-        cache.start_position = previous_start + work.dropped_tokens;
-        cache.token_count = work.retained_tokens;
-        cache.first_slot = work.next_first_slot;
-        cache.capacity_tokens = work.retained_tokens == 0 ? 0 : cache.capacity_tokens;
-        cache.columns = config.kv_head_count * config.head_dimension;
-        cache.dtype = config.kv_cache_dtype;
-        cache.vulkan_attention_cache = work.retained_tokens == 0 ? nullptr : work.next_cache;
-        cache.device_allocated_size = work.allocated_cache_size;
-        cache.vulkan_attention_state_unknown = false;
+        cmd_mutex.unlock();
+        throw;
     }
-
-    const PreparedAttentionEntry& representative = prepared.front();
-    runtime_state.dispatches += 2;
-    ++runtime_state.attention_blocks;
-    if (use_qkv_rope)
-        ++runtime_state.attention_qkv_rope_fusions;
-    if (representative.device_rope)
-        ++runtime_state.attention_device_rope_fusions;
-    if (use_qkv_ring)
-        ++runtime_state.attention_qkv_ring_fusions;
-    if (representative.use_decode_sdpa)
-        ++runtime_state.attention_decode_sdpa_fusions;
-    if (representative.use_decode_sdpa && implementation.decode_matrix)
-        ++runtime_state.kv_ring_appends;
-    if (representative.ring_first_slot + representative.destination_count
-        > representative.entry->cache->capacity_tokens)
-        ++runtime_state.kv_ring_wrapped_views;
-    ++runtime_state.compute_submissions;
-    ++runtime_state.batch_uploads;
-    ++runtime_state.batch_downloads;
-    return AttentionBatchResult_vulkan::Executed;
+    cmd_mutex.unlock();
+    return result;
 }
 
 } // namespace moe

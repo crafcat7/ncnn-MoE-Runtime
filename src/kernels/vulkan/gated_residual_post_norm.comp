@@ -1,0 +1,146 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Combines the expanded gated-residual post update with the per-copy RMSNorm
+// of the following hyper-connection pre block. One workgroup owns one
+// (row, copy) pair; post arithmetic and the RMS summation order match
+// residual_ple.comp modes 4 and 0. The default 256-thread build is retained
+// as fallback; the host selects a 512-thread specialization and, when hidden
+// is a multiple of four, a vec4-loaded/stored specialization; hidden <= 2048
+// additionally caches the post values in shared memory for the sum/norm pass.
+
+#ifndef NCNN_POST_NORM_THREADS
+#define NCNN_POST_NORM_THREADS 256
+#endif
+
+layout(local_size_x = NCNN_POST_NORM_THREADS, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef NCNN_POST_NORM_VEC4
+layout(binding = 0) readonly buffer residual_input_blob
+{ vec4 residual_input4[]; };
+layout(binding = 1) readonly buffer branch_blob
+{ vec4 branch_input4[]; };
+#else
+layout(binding = 0) readonly buffer residual_input_blob
+{ float residual_input[]; };
+layout(binding = 1) readonly buffer branch_blob
+{ float branch_input[]; };
+#endif
+layout(binding = 2) readonly buffer injection_blob
+{ float injection_data[]; };
+#ifdef NCNN_POST_NORM_VEC4
+layout(binding = 3) readonly buffer norm_weight_blob
+{ vec4 norm_weight4[]; };
+#else
+layout(binding = 3) readonly buffer norm_weight_blob
+{ float norm_weight[]; };
+#endif
+#ifdef NCNN_POST_NORM_VEC4
+layout(binding = 4) buffer residual_output_blob
+{ vec4 residual_output4[]; };
+#else
+layout(binding = 4) buffer residual_output_blob
+{ float residual_output[]; };
+#endif
+#ifdef NCNN_POST_NORM_VEC4
+layout(binding = 5) writeonly buffer normalized_output_blob
+{ vec4 normalized_output4[]; };
+#else
+layout(binding = 5) writeonly buffer normalized_output_blob
+{ float normalized_output[]; };
+#endif
+
+layout(push_constant) uniform parameter
+{
+    uint hidden;
+    uint copies;
+    uint rows;
+    float epsilon;
+    float weight_offset;
+}
+p;
+
+shared float partial[NCNN_POST_NORM_THREADS];
+#ifdef NCNN_POST_NORM_SMEM
+shared float values[2048];
+#endif
+
+void main()
+{
+    const uint lane = gl_LocalInvocationID.x;
+    const uint copy = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    if (row >= p.rows || copy >= p.copies)
+        return;
+
+    const uint offset = (row * p.copies + copy) * p.hidden;
+    const uint branch_base = row * p.hidden;
+    const float injection = injection_data[row * p.copies + copy];
+#ifdef NCNN_POST_NORM_VEC4
+    for (uint i4 = lane; i4 * 4u < p.hidden; i4 += NCNN_POST_NORM_THREADS)
+    {
+        const vec4 value = residual_input4[(offset >> 2u) + i4]
+                           + branch_input4[(branch_base >> 2u) + i4] * injection;
+        residual_output4[(offset >> 2u) + i4] = value;
+#ifdef NCNN_POST_NORM_SMEM
+        const uint s = i4 * 4u;
+        values[s] = value.x;
+        values[s + 1u] = value.y;
+        values[s + 2u] = value.z;
+        values[s + 3u] = value.w;
+#endif
+    }
+#else
+    for (uint i = lane; i < p.hidden; i += NCNN_POST_NORM_THREADS)
+        residual_output[offset + i] = residual_input[offset + i] + branch_input[branch_base + i] * injection;
+#endif
+    barrier();
+
+    // Threads 0..127 reproduce the old 128-thread RMS summation order
+    // (stride-128 column walks and four 32-lane subgroup sums combined in
+    // subgroup order). The post and normalization passes use all 256 threads.
+    if (lane < 128u)
+    {
+        float square_sum = 0.0;
+        for (uint i = lane; i < p.hidden; i += 128u)
+        {
+#ifdef NCNN_POST_NORM_SMEM
+            const float value = values[i];
+#elif defined(NCNN_POST_NORM_VEC4)
+            const float value = residual_output4[(offset + i) >> 2u][i & 3u];
+#else
+            const float value = residual_output[offset + i];
+#endif
+            square_sum += value * value;
+        }
+        const float subgroup_sum = subgroupAdd(square_sum);
+        if (gl_SubgroupInvocationID == 0u)
+            partial[gl_SubgroupID] = subgroup_sum;
+    }
+    barrier();
+
+    const float total_sum = partial[0] + partial[1] + partial[2] + partial[3];
+    const float scale = inversesqrt(total_sum / float(p.hidden) + p.epsilon);
+#ifdef NCNN_POST_NORM_VEC4
+    for (uint i4 = lane; i4 * 4u < p.hidden; i4 += NCNN_POST_NORM_THREADS)
+    {
+#ifdef NCNN_POST_NORM_SMEM
+        const uint s = i4 * 4u;
+        const vec4 residual = vec4(values[s], values[s + 1u], values[s + 2u], values[s + 3u]);
+#else
+        const vec4 residual = residual_output4[(offset >> 2u) + i4];
+#endif
+        normalized_output4[(offset >> 2u) + i4] = residual * scale
+                                                  * (norm_weight4[(copy * p.hidden >> 2u) + i4]
+                                                     + p.weight_offset);
+    }
+#else
+    for (uint i = lane; i < p.hidden; i += NCNN_POST_NORM_THREADS)
+    {
+        normalized_output[offset + i] = residual_output[offset + i] * scale
+                                        * (norm_weight[copy * p.hidden + i] + p.weight_offset);
+    }
+#endif
+}

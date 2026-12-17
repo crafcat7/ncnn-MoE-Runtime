@@ -5,13 +5,13 @@
 #include "kernels/int4.h"
 #include "kernels/qnk.h"
 #include "kernels/mxfp4.h"
+#include "ncnn/moe/platform.h"
 #include "storage/mappedfile.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cctype>
-#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <cmath>
@@ -38,7 +38,7 @@ static std::string lower_quant(std::string value)
     return value;
 }
 
-static Result<SourceQuantizationConfig> parse_quant_config(std::string_view json)
+static Result<SourceQuantizationConfig> parse_quant_config(StringView json)
 {
     if (json.empty() || json.front() != '{')
         return Error{ErrorCode::InvalidModel, "quantization_config must be an object"};
@@ -107,27 +107,23 @@ static Result<SourceQuantizationConfig> parse_quant_config(std::string_view json
         config.symmetric = json_boolean(json, "sym").value_or(true);
         for (const char* key : {"is_marlin_format", "use_marlin"})
         {
-            if (const auto value = find_manifest_member(json, key); value && *value != "false" && *value != "null")
+            const auto value = find_manifest_member(json, key);
+            if (value && *value != "false" && *value != "null")
                 return Error{ErrorCode::UnsupportedModel, "Marlin GPTQ checkpoints are unsupported"};
         }
     }
     return config;
 }
 
-static Result<SourceQuantizationConfig> read_quant_config(const std::filesystem::path& root, std::string_view manifest_json)
+static Result<SourceQuantizationConfig> read_quant_config(const FilePath& root, StringView manifest_json)
 {
-    const std::filesystem::path path = root / "config.json";
+    const FilePath path = root / "config.json";
     std::string owned_json;
     if (manifest_json.empty())
     {
-        std::error_code error;
-        if (!std::filesystem::exists(path, error))
-        {
-            if (error)
-                return Error{ErrorCode::IoError, "cannot inspect model config: " + path.string()};
+        if (!fs_exists(path))
             return SourceQuantizationConfig{};
-        }
-        std::ifstream stream(path, std::ios::binary);
+        std::ifstream stream = fs_open_ifstream(path, std::ios::binary);
         if (!stream)
             return Error{ErrorCode::IoError, "cannot read model config: " + path.string()};
         std::ostringstream buffer;
@@ -135,16 +131,16 @@ static Result<SourceQuantizationConfig> read_quant_config(const std::filesystem:
         owned_json = buffer.str();
         manifest_json = owned_json;
     }
-    const std::string_view json = manifest_json;
+    const StringView json = manifest_json;
     size_t position = skip_space(json, 0);
     if (position >= json.size() || json[position] != '{' || !parse_json_value(json, position) || skip_space(json, position) != json.size())
         return Error{ErrorCode::InvalidModel, "invalid model config JSON: " + path.string()};
-    const std::string_view object(json);
+    const StringView object(json);
     const auto outer = find_manifest_member(object, "quantization_config");
     const auto text = find_manifest_member(object, "text_config");
     if (text && (text->empty() || text->front() != '{'))
         return Error{ErrorCode::InvalidModel, "model text_config must be an object"};
-    const auto inner = text ? find_manifest_member(*text, "quantization_config") : std::nullopt;
+    const auto inner = text ? find_manifest_member(*text, "quantization_config") : nullopt;
     const auto selected = outer && *outer != "null" ? outer : inner;
     if (!selected || *selected == "null")
         return SourceQuantizationConfig{};
@@ -165,12 +161,12 @@ static Result<SourceQuantizationConfig> read_quant_config(const std::filesystem:
     return config;
 }
 
-static Result<std::vector<uint8_t>> read_range(const std::filesystem::path& path, uint64_t offset, uint64_t size)
+static Result<std::vector<uint8_t>> read_range(const FilePath& path, uint64_t offset, uint64_t size)
 {
     if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) || size > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
         return Error{ErrorCode::InvalidModel, "safetensors range is too large: " + path.string()};
 
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream = fs_open_ifstream(path, std::ios::binary);
     if (!stream)
         return Error{ErrorCode::IoError, "cannot open safetensors shard: " + path.string()};
     stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
@@ -188,7 +184,7 @@ static std::string packed_tensor_name(const std::string& name)
     return "__ncnn_moe_packed__." + name;
 }
 
-static Result<std::vector<uint32_t>> parse_shape(std::string_view object)
+static Result<std::vector<uint32_t>> parse_shape(StringView object)
 {
     const auto dimensions = json_integer_array(object, "shape");
     if (!dimensions)
@@ -204,8 +200,8 @@ static Result<std::vector<uint32_t>> parse_shape(std::string_view object)
     return shape;
 }
 
-static Result<void> parse_header(const std::filesystem::path& path,
-                                 std::string_view json,
+static Result<void> parse_header(const FilePath& path,
+                                 StringView json,
                                  uint64_t data_start,
                                  uint64_t file_size,
                                  std::unordered_map<std::string, SafetensorInfo>& tensors)
@@ -231,7 +227,7 @@ static Result<void> parse_header(const std::filesystem::path& path,
         const size_t object_start = position;
         if (json[position] != '{' || !parse_json_value(json, position))
             return Error{ErrorCode::InvalidModel, "invalid safetensors tensor object: " + path.string()};
-        const std::string_view object = json.substr(object_start, position - object_start);
+        const StringView object = json.substr(object_start, position - object_start);
         position = skip_space(json, position);
         if (json[position] == ',')
             ++position;
@@ -249,10 +245,12 @@ static Result<void> parse_header(const std::filesystem::path& path,
         size_t offset_position = skip_space(*offsets, 1);
         for (size_t index = 0; index < 2; ++index)
         {
-            const auto parsed = std::from_chars(offsets->data() + offset_position, offsets->data() + offsets->size(), range[index]);
-            if (parsed.ec != std::errc())
+            size_t number_end = offset_position;
+            while (number_end < offsets->size() && (*offsets)[number_end] >= '0' && (*offsets)[number_end] <= '9')
+                ++number_end;
+            if (!parse_u64(offsets->data() + offset_position, offsets->data() + number_end, &range[index]))
                 return Error{ErrorCode::InvalidModel, "invalid safetensors data offsets: " + name};
-            offset_position = skip_space(*offsets, static_cast<size_t>(parsed.ptr - offsets->data()));
+            offset_position = skip_space(*offsets, number_end);
             if (offset_position >= offsets->size() || (*offsets)[offset_position++] != (index == 0 ? ',' : ']'))
                 return Error{ErrorCode::InvalidModel, "invalid safetensors data offsets: " + name};
             offset_position = skip_space(*offsets, offset_position);
@@ -294,22 +292,21 @@ static Result<void> parse_header(const std::filesystem::path& path,
                 || end - begin != element_count * element_size)
                 return Error{ErrorCode::InvalidModel, "safetensors tensor byte count disagrees with its shape: " + name};
         }
-        if (tensors.contains(name))
+        if (tensors.find(name) != tensors.end())
             return Error{ErrorCode::InvalidModel, "duplicate safetensors tensor: " + name};
         tensors.emplace(std::move(name), SafetensorInfo{path, std::move(*dtype), std::move(shape).value(), data_start + begin, end - begin});
     }
     return {};
 }
 
-static Result<void> open_safetensors_file(const std::filesystem::path& path,
+static Result<void> open_safetensors_file(const FilePath& path,
                                           std::unordered_map<std::string, SafetensorInfo>& tensors)
 {
-    std::error_code size_error;
-    const uint64_t file_size = std::filesystem::file_size(path, size_error);
-    if (size_error)
+    uint64_t file_size = 0;
+    if (!fs_file_size(path, &file_size))
         return Error{ErrorCode::IoError, "cannot inspect safetensors shard: " + path.string()};
 
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream = fs_open_ifstream(path, std::ios::binary);
     if (!stream)
         return Error{ErrorCode::IoError, "cannot open safetensors shard: " + path.string()};
     uint64_t header_length = 0;
@@ -319,7 +316,8 @@ static Result<void> open_safetensors_file(const std::filesystem::path& path,
     if (header_length > file_size - std::min<uint64_t>(file_size, sizeof(header_length)))
         return Error{ErrorCode::InvalidModel, "truncated safetensors header: " + path.string()};
     std::string header(static_cast<size_t>(header_length), '\0');
-    stream.read(header.data(), static_cast<std::streamsize>(header_length));
+    if (header_length > 0)
+        stream.read(&header[0], static_cast<std::streamsize>(header_length));
     if (!stream)
         return Error{ErrorCode::InvalidModel, "truncated safetensors header: " + path.string()};
     return parse_header(path,
@@ -331,9 +329,9 @@ static Result<void> open_safetensors_file(const std::filesystem::path& path,
 
 static std::string source_quantized_prefix(const std::string& name)
 {
-    if (name.ends_with(".weight"))
+    if (str_ends_with(name, ".weight"))
         return name.substr(0, name.size() - 6);
-    if (name.ends_with(".qweight"))
+    if (str_ends_with(name, ".qweight"))
         return name.substr(0, name.size() - 7);
     return {};
 }
@@ -341,19 +339,20 @@ static std::string source_quantized_prefix(const std::string& name)
 // Sharded embedding tables (for example Qwen4 PLE ngram tables) store one
 // per-tensor dequantization scale on the parent module while the weight itself
 // is split into <module>.shard_<n>.weight. Return that parent prefix.
-static std::optional<std::string> sharded_module_prefix(const std::string& name)
+static Optional<std::string> sharded_module_prefix(const std::string& name)
 {
-    if (!name.ends_with(".weight"))
-        return std::nullopt;
+    if (!str_ends_with(name, ".weight"))
+        return nullopt;
     const std::string base = name.substr(0, name.size() - 7);
-    constexpr std::string_view marker = ".shard_";
+    static const char* const marker = ".shard_";
+    const size_t marker_len = sizeof(".shard_") - 1;
     const size_t separator = base.rfind(marker);
-    if (separator == std::string::npos || separator + marker.size() == base.size())
-        return std::nullopt;
-    for (size_t index = separator + marker.size(); index < base.size(); ++index)
+    if (separator == std::string::npos || separator + marker_len == base.size())
+        return nullopt;
+    for (size_t index = separator + marker_len; index < base.size(); ++index)
     {
         if (base[index] < '0' || base[index] > '9')
-            return std::nullopt;
+            return nullopt;
     }
     return base.substr(0, separator);
 }
@@ -361,26 +360,32 @@ static std::optional<std::string> sharded_module_prefix(const std::string& name)
 static bool find_float8_scale_name(const SafetensorsArchive& archive, const std::string& name,
                                    std::string& scale_name)
 {
-    const std::string_view base = name.ends_with(".weight") ? std::string_view(name.data(), name.size() - 7)
-                                                            : std::string_view(name);
-    const std::string_view base_suffixes[] = {".weight_scale_inv", ".weight_scale", ".scale", ".scale_inv"};
-    for (std::string_view suffix : base_suffixes)
+    const StringView base = str_ends_with(name, ".weight") ? StringView(name.data(), name.size() - 7)
+                                                           : StringView(name);
+    static const char* const base_suffixes[] = {".weight_scale_inv", ".weight_scale", ".scale", ".scale_inv"};
+    for (const char* suffix : base_suffixes)
     {
-        scale_name.assign(base).append(suffix);
+        scale_name.assign(base.data(), base.size());
+        scale_name += suffix;
         if (archive.find(scale_name))
             return true;
     }
-    for (std::string_view suffix : {"_scale_inv", "_scale"})
+    static const char* const direct_suffixes[] = {"_scale_inv", "_scale"};
+    for (const char* suffix : direct_suffixes)
     {
-        scale_name.assign(name).append(suffix);
+        scale_name = name;
+        scale_name += suffix;
         if (archive.find(scale_name))
             return true;
     }
-    if (const auto module = sharded_module_prefix(name))
+    const auto module = sharded_module_prefix(name);
+    if (module)
     {
-        for (std::string_view suffix : {".weight_scale_inv", ".weight_scale", ".scale"})
+        static const char* const module_suffixes[] = {".weight_scale_inv", ".weight_scale", ".scale"};
+        for (const char* suffix : module_suffixes)
         {
-            scale_name.assign(*module).append(suffix);
+            scale_name = *module;
+            scale_name += suffix;
             if (archive.find(scale_name))
                 return true;
         }
@@ -454,7 +459,7 @@ static Result<Int4Info> int4_info(const SafetensorsArchive& archive,
     return info;
 }
 
-Result<SafetensorsArchive> SafetensorsArchive::open(const std::filesystem::path& root, std::string_view manifest_json)
+Result<SafetensorsArchive> SafetensorsArchive::open(const FilePath& root, StringView manifest_json)
 {
     SafetensorsArchive archive;
     if (has_gguf_source(root))
@@ -469,15 +474,15 @@ Result<SafetensorsArchive> SafetensorsArchive::open(const std::filesystem::path&
         archive.gguf_source = true;
         return archive;
     }
-    std::error_code filesystem_error;
-    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(root, filesystem_error))
+    std::vector<FilePath> entries;
+    if (!fs_list_directory(root, &entries))
+        return Error{ErrorCode::IoError, "cannot enumerate model directory: " + root.string()};
+    for (size_t i = 0; i < entries.size(); ++i)
     {
-        if (filesystem_error)
-            return Error{ErrorCode::IoError, "cannot enumerate model directory: " + root.string()};
-        if (!entry.is_regular_file() || entry.path().extension() != ".safetensors")
+        if (!fs_is_regular_file(entries[i]) || entries[i].extension().string() != ".safetensors")
             continue;
 
-        auto status = open_safetensors_file(entry.path(), archive.tensors);
+        auto status = open_safetensors_file(entries[i], archive.tensors);
         if (!status)
             return status.error();
     }
@@ -491,7 +496,7 @@ Result<SafetensorsArchive> SafetensorsArchive::open(const std::filesystem::path&
     archive.quant_desc_act = config.value().desc_act;
     for (const auto& item : archive.tensors)
     {
-        if (item.first.ends_with(".qweight"))
+        if (str_ends_with(item.first, ".qweight"))
         {
             auto info = int4_info(archive, item.first, archive.quant_method,
                                   archive.quant_group_size, archive.quant_desc_act);
@@ -499,9 +504,9 @@ Result<SafetensorsArchive> SafetensorsArchive::open(const std::filesystem::path&
                 return info.error();
         }
         else if (!archive.quant_method.empty()
-                 && (item.first.ends_with(".qzeros") || item.first.ends_with(".g_idx")))
+                 && (str_ends_with(item.first, ".qzeros") || str_ends_with(item.first, ".g_idx")))
         {
-            const std::string prefix = item.first.substr(0, item.first.size() - (item.first.ends_with(".g_idx") ? 5 : 6));
+            const std::string prefix = item.first.substr(0, item.first.size() - (str_ends_with(item.first, ".g_idx") ? 5 : 6));
             if (!archive.find(prefix + "qweight"))
                 return Error{ErrorCode::InvalidModel, "orphan AWQ/GPTQ quantization metadata: " + item.first};
         }
@@ -509,7 +514,7 @@ Result<SafetensorsArchive> SafetensorsArchive::open(const std::filesystem::path&
     return archive;
 }
 
-Result<SafetensorsArchive> SafetensorsArchive::open_file(const std::filesystem::path& path)
+Result<SafetensorsArchive> SafetensorsArchive::open_file(const FilePath& path)
 {
     SafetensorsArchive archive;
     auto status = open_safetensors_file(path, archive.tensors);
@@ -525,8 +530,8 @@ const SafetensorInfo* SafetensorsArchive::find(const std::string& name) const no
     const auto iterator = tensors.find(name);
     if (iterator != tensors.end())
         return &iterator->second;
-    constexpr std::string_view prefix = "model.language_model.";
-    if (name.starts_with(prefix))
+    const StringView prefix = "model.language_model.";
+    if (str_starts_with(name.data(), name.size(), prefix.data(), prefix.size()))
     {
         const auto alias = tensors.find("model." + name.substr(prefix.size()));
         if (alias != tensors.end())
@@ -549,17 +554,17 @@ bool SafetensorsArchive::has_native_quantized_tensors() const noexcept
         return true;
     for (const auto& item : tensors)
     {
-        if (item.first.ends_with(".__int4_shape") || item.first.ends_with(".__qnk_shape")
-            || item.first.ends_with(".__mxfp4_columns"))
+        if (str_ends_with(item.first, ".__int4_shape") || str_ends_with(item.first, ".__qnk_shape")
+            || str_ends_with(item.first, ".__mxfp4_columns"))
             return true;
-        if (item.second.dtype == "I8" && item.first.ends_with(".weight"))
+        if (item.second.dtype == "I8" && str_ends_with(item.first, ".weight"))
         {
             const std::string scale_name = item.first.substr(0, item.first.size() - 6) + "scale";
             const auto scale = tensors.find(scale_name);
             if (scale != tensors.end() && scale->second.dtype == "F8_E8M0")
                 return true;
         }
-        if (!quant_method.empty() && item.first.ends_with(".qweight"))
+        if (!quant_method.empty() && str_ends_with(item.first, ".qweight"))
             return true;
     }
     return false;
@@ -572,7 +577,7 @@ bool SafetensorsArchive::has_int4_experts() const noexcept
         const std::string& name = item.first;
         if (name.find(".experts.") == std::string::npos)
             continue;
-        if (name.ends_with(".qweight") || name.ends_with(".__int4_shape"))
+        if (str_ends_with(name, ".qweight") || str_ends_with(name, ".__int4_shape"))
             return true;
     }
     return false;
@@ -580,17 +585,17 @@ bool SafetensorsArchive::has_int4_experts() const noexcept
 
 bool SafetensorsArchive::has_float8_tensors() const noexcept
 {
-    return std::any_of(tensors.begin(), tensors.end(), [](const auto& item) {
+    return std::any_of(tensors.begin(), tensors.end(), [](const std::pair<const std::string, SafetensorInfo>& item) {
         return item.second.dtype == "F8_E4M3";
     });
 }
 
 struct QuantizedTensorInfo
 {
-    DType dtype = DType::Float32;
-    uint32_t rows = 0;
-    uint32_t columns = 0;
-    uint32_t group_size = 0;
+    DType dtype;
+    uint32_t rows;
+    uint32_t columns;
+    uint32_t group_size;
 };
 
 static Result<std::array<int64_t, 3>> read_quantized_shape(const SafetensorsArchive& archive,
@@ -615,7 +620,7 @@ static Result<std::array<int64_t, 3>> read_quantized_shape(const SafetensorsArch
     return values;
 }
 
-static constexpr DType gguf_quantized_dtypes[] = {
+static const DType gguf_quantized_dtypes[] = {
     DType::Q2K,
     DType::Q3K,
     DType::Q4K,
@@ -632,7 +637,7 @@ static constexpr DType gguf_quantized_dtypes[] = {
     DType::NvFp4,
 };
 
-static std::optional<DType> gguf_quantized_dtype(uint32_t type) noexcept
+static Optional<DType> gguf_quantized_dtype(uint32_t type) noexcept
 {
     switch (type)
     {
@@ -685,7 +690,7 @@ static Result<QuantizedTensorInfo> tensor_encoding(const SafetensorsArchive& arc
             return Error{ErrorCode::InvalidModel, "invalid GGUF MXFP4 matrix: " + name};
         return QuantizedTensorInfo{DType::MxFp4, source->shape[0], source->shape[1], 0};
     }
-    if (source->dtype == "I8" && name.ends_with(".weight"))
+    if (source->dtype == "I8" && str_ends_with(name, ".weight"))
     {
         const std::string scale_name = name.substr(0, name.size() - 6) + "scale";
         const SafetensorInfo* scales = archive.find(scale_name);
@@ -829,10 +834,10 @@ Result<DType> SafetensorsArchive::tensor_dtype(const std::string& name) const
     return encoding.value().dtype;
 }
 
-std::optional<DType> SafetensorsArchive::find_qnk_expert_dtype(const std::string& name,
-                                                               uint32_t expert_count,
-                                                               uint32_t rows,
-                                                               uint32_t columns) const noexcept
+Optional<DType> SafetensorsArchive::find_qnk_expert_dtype(const std::string& name,
+                                                          uint32_t expert_count,
+                                                          uint32_t rows,
+                                                          uint32_t columns) const noexcept
 {
     if (expert_count == 0 || rows == 0 || columns == 0)
         return {};
@@ -859,8 +864,8 @@ std::optional<DType> SafetensorsArchive::find_qnk_expert_dtype(const std::string
     const bool untagged = source->ggml_type == UINT32_MAX;
     if (!untagged && !source_dtype)
         return {};
-    const std::span<const DType> dtypes = source_dtype ? std::span<const DType>(&*source_dtype, 1)
-                                                       : std::span<const DType>(gguf_quantized_dtypes);
+    const Span<const DType> dtypes = source_dtype ? Span<const DType>(&*source_dtype, 1)
+                                                  : Span<const DType>(gguf_quantized_dtypes);
     for (const DType dtype : dtypes)
     {
         if (untagged && (dtype == DType::Q4_0 || dtype == DType::Q4_1 || dtype == DType::Q5_0 || dtype == DType::Q5_1 || dtype == DType::IQ4NL || dtype == DType::IQ4XS))
@@ -910,17 +915,17 @@ static float safetensor_half_to_float(uint16_t value) noexcept
         bits |= 0x7f800000u | (mantissa << 13);
     else
         bits |= (exponent + 112) << 23 | (mantissa << 13);
-    return std::bit_cast<float>(bits);
+    return bit_cast_u32_to_f32(bits);
 }
 
 static float read_safetensor_float(const uint8_t* data, size_t index, const std::string& dtype) noexcept
 {
     if (dtype == "F32")
-        return std::bit_cast<float>(read_packed_u32(data, index));
+        return bit_cast_u32_to_f32(read_packed_u32(data, index));
     uint16_t value;
     std::memcpy(&value, data + index * sizeof(value), sizeof(value));
     if (dtype == "BF16")
-        return std::bit_cast<float>(static_cast<uint32_t>(value) << 16);
+        return bit_cast_u32_to_f32(static_cast<uint32_t>(value) << 16);
     return safetensor_half_to_float(value);
 }
 
@@ -967,7 +972,7 @@ Result<TensorData> SafetensorsArchive::load_int4_tensor(const std::string& name)
     if (!zeros)
         return zeros.error();
     const bool awq = quant_method == "awq";
-    constexpr std::array<uint32_t, 8> awq_reverse_order = {0, 4, 1, 5, 2, 6, 3, 7};
+    static const std::array<uint32_t, 8> awq_reverse_order = {0, 4, 1, 5, 2, 6, 3, 7};
     const size_t metadata_count = static_cast<size_t>(info.rows) * info.groups;
     tensor.quantization_scales.resize(metadata_count);
     tensor.quantization_zero_points.resize(metadata_count);
@@ -1028,7 +1033,7 @@ Result<TensorData> SafetensorsArchive::load_float32_tensor(const std::string& na
 {
     const SafetensorInfo* info = find(name);
     if (info && info->transform)
-        return load_gguf_tensor(*info, std::nullopt, {}, true);
+        return load_gguf_tensor(*info, nullopt, {}, true);
     if (info && (gguf_source || info->ggml_type != UINT32_MAX) && info->dtype != "F32")
     {
         TensorData tensor;
@@ -1128,7 +1133,7 @@ Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint
     if (encoding.value().dtype == DType::MxFp4)
     {
         std::string scales_name;
-        if (info->dtype == "I8" && name.ends_with(".weight"))
+        if (info->dtype == "I8" && str_ends_with(name, ".weight"))
             scales_name = name.substr(0, name.size() - 6) + "scale";
         auto tensor = load_mxfp4_tensor(name, scales_name, encoding.value().rows, encoding.value().columns, flags);
         if (!tensor)
@@ -1362,11 +1367,11 @@ static float gguf_float_value(const TensorData& tensor, size_t index)
 {
     if (tensor.dtype == DType::Float32)
         return tensor.float32_values()[index];
-    return std::bit_cast<float>(static_cast<uint32_t>(tensor.bfloat16_values()[index]) << 16);
+    return bit_cast_u32_to_f32(static_cast<uint32_t>(tensor.bfloat16_values()[index]) << 16);
 }
 
 Result<TensorData> SafetensorsArchive::load_gguf_tensor(const SafetensorInfo& info,
-                                                        std::optional<uint32_t> slice,
+                                                        Optional<uint32_t> slice,
                                                         std::vector<uint32_t> shape,
                                                         bool preserve_float32) const
 {
@@ -1610,7 +1615,7 @@ Result<TensorData> SafetensorsArchive::load_gguf_tensor(const SafetensorInfo& in
 }
 
 Result<TensorData> SafetensorsArchive::load_gguf_source(SafetensorInfo info,
-                                                        std::optional<uint32_t> slice,
+                                                        Optional<uint32_t> slice,
                                                         bool preserve_float32)
 {
     info.transform.reset();
@@ -1657,7 +1662,7 @@ static Result<TensorData> defer_gguf_qnk(const SafetensorInfo& info,
                                          DType dtype,
                                          uint32_t rows,
                                          uint32_t columns,
-                                         std::optional<uint32_t> slice = std::nullopt,
+                                         Optional<uint32_t> slice = nullopt,
                                          uint32_t expert_count = 0)
 {
     if (!info.transform)
@@ -1836,7 +1841,8 @@ Result<TensorData> SafetensorsArchive::load_qnk_expert(const std::string& name,
                                                        uint32_t columns,
                                                        uint32_t flags) const
 {
-    if (const auto* info = find(name); info && info->transform)
+    const auto* info = find(name);
+    if (info && info->transform)
     {
         if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
         {
@@ -2002,7 +2008,7 @@ Result<TensorData> SafetensorsArchive::load_mxfp4_tensor(const std::string& bloc
             return Error{ErrorCode::InvalidModel, "invalid GGUF MXFP4 blocks: " + blocks_name};
         return tensor;
     }
-    const SafetensorInfo* scales = scales_name.empty() && blocks_name.ends_with(".weight")
+    const SafetensorInfo* scales = scales_name.empty() && str_ends_with(blocks_name, ".weight")
                                        ? find(blocks_name.substr(0, blocks_name.size() - 6) + "scale")
                                        : find(scales_name);
     const SafetensorInfo* packed_blocks = find(packed_tensor_name(blocks_name));
@@ -2098,10 +2104,10 @@ Result<TensorData> SafetensorsArchive::load_mxfp4(const std::string& gate_blocks
     }
     if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
     {
-        const std::string resolved_gate_scales_name = gate_scales_name.empty() && gate_blocks_name.ends_with(".weight")
+        const std::string resolved_gate_scales_name = gate_scales_name.empty() && str_ends_with(gate_blocks_name, ".weight")
                                                           ? gate_blocks_name.substr(0, gate_blocks_name.size() - 6) + "scale"
                                                           : gate_scales_name;
-        const std::string resolved_up_scales_name = up_scales_name.empty() && up_blocks_name.ends_with(".weight")
+        const std::string resolved_up_scales_name = up_scales_name.empty() && str_ends_with(up_blocks_name, ".weight")
                                                         ? up_blocks_name.substr(0, up_blocks_name.size() - 6) + "scale"
                                                         : up_scales_name;
         const SafetensorInfo* gate_blocks = find(gate_blocks_name);

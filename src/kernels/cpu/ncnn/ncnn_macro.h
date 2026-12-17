@@ -2,6 +2,7 @@
 #define NCNN_MOE_KERNELS_CPU_NCNN_MACRO_H
 
 #include "kernels/cpu/cpu_macro_ops.h"
+#include "ncnn/moe/platform.h"
 
 namespace ncnn {
 namespace moe {
@@ -19,9 +20,9 @@ void register_ncnn_micro_ops(CpuMicroOps& ops, uint64_t enabled_isa) noexcept;
 
 // Queries ncnn base CPU capability, version, and KMP blocktime state without
 // exposing `<cpu.h>` or `<platform.h>` outside `src/kernels/cpu/ncnn/`.
-[[nodiscard]] const char* ncnn_cpu_arch_name() noexcept;
-[[nodiscard]] const char* ncnn_version_string() noexcept;
-[[nodiscard]] int ncnn_kmp_blocktime() noexcept;
+NCNN_MOE_NODISCARD const char* ncnn_cpu_arch_name() noexcept;
+NCNN_MOE_NODISCARD const char* ncnn_version_string() noexcept;
+NCNN_MOE_NODISCARD int ncnn_kmp_blocktime() noexcept;
 void ncnn_set_kmp_blocktime(int blocktime) noexcept;
 
 } // namespace moe

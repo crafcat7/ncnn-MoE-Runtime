@@ -7,6 +7,7 @@
 #include "ops.h"
 #include "vector.h"
 #include "ncnn/moe/option.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -24,8 +25,8 @@ namespace moe {
 
 void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t position_offset, const ActivationBuffer& query,
                const LayerCache& cache, ActivationBuffer& output, AttentionScratch& scratch,
-               std::span<const size_t> selected_offsets,
-               std::span<const uint32_t> selected_indices,
+               Span<const size_t> selected_offsets,
+               Span<const uint32_t> selected_indices,
                uint64_t optimization_flags)
 {
     std::vector<float>& key_cache = scratch.key_cache;
@@ -229,7 +230,7 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
                                    * static_cast<uint64_t>(head_dimension)
                                    * cache.token_count;
     // Amortize split-KV coordination over enough head-key elements.
-    constexpr uint64_t minimum_split_kv_work = 256u * 1024u;
+    const uint64_t minimum_split_kv_work = 256u * 1024u;
     const bool split_kv_enabled = has_flag(optimization_flags,
                                            OptimizationCpuSplitKvAttention)
                                   && query.rows() == 1
@@ -410,7 +411,7 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
     if (use_flash || split_kv_enabled)
     {
         // Keep adjacent workers off a shared cache line, including 128-byte lines.
-        constexpr size_t worker_padding = 128 / sizeof(float);
+        const size_t worker_padding = 128 / sizeof(float);
         const auto valid_key = [&](size_t query_index, uint64_t key_index) {
             if (decode_all_keys_valid)
                 return true;
@@ -459,12 +460,12 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
         if (use_flash)
         {
             const int num_threads = query.rows() == 1 ? head_threads : attention_team_size;
-            constexpr uint32_t query_tile_size = 64;
+            static const uint32_t query_tile_size = 64;
             const uint32_t rows = query.rows() == 1 ? 1 : query_tile_size;
             const uint64_t query_group_count = (query.rows() + rows - 1) / rows;
             const uint64_t job_count = query_group_count * head_count;
-            constexpr uint64_t key_tile_size = 64;
-            constexpr uint32_t key_gemm_tile_size = 8;
+            static const uint64_t key_tile_size = 64;
+            static const uint32_t key_gemm_tile_size = 8;
             const auto process_flash_group = [&](uint64_t job,
                                                  float* running,
                                                  float* tile_output,
@@ -926,7 +927,7 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
             if (scratch.workspace.size() < worker_size)
                 scratch.workspace.resize(worker_size);
             const size_t q16_elems = static_cast<size_t>(rows) * head_dimension;
-            constexpr size_t f16_align = 128 / sizeof(uint16_t);
+            const size_t f16_align = 128 / sizeof(uint16_t);
             const size_t f16_stride = (q16_elems + key_tile_size + f16_align) & ~(f16_align - 1);
             uint16_t* f16_work = nullptr;
             if (f16)
