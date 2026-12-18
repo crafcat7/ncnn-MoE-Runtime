@@ -480,7 +480,7 @@ struct ExpertCache::FileRangeReader
                 "cannot complete direct Expert read: " + path};
         }
 
-        std::shared_ptr<uint8_t> view(buffer.value().storage, allocation + static_cast<size_t>(plan.prefix));
+        std::shared_ptr<uint8_t> view(buffer.value().storage, allocation + static_cast<size_t>(plan.prefix_size));
         return MxFp4ByteBuffer(std::move(view), static_cast<size_t>(size));
     }
 
@@ -640,7 +640,7 @@ struct ExpertCache::FileRangeReader
                 if (!read_status)
                     return read_status.error();
             }
-            const uint8_t* payload = slot.base + (direct_complete ? static_cast<size_t>(slot.plan.prefix) : 0);
+            const uint8_t* payload = slot.base + (direct_complete ? static_cast<size_t>(slot.plan.prefix_size) : 0);
             auto converted = convert(conversion_context, cursor + selected, Span<const uint8_t>(payload, static_cast<size_t>(slot.range->size)));
             if (!converted)
                 return converted.error();

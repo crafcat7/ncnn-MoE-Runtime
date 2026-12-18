@@ -591,6 +591,14 @@ foreach(NCNN_MOE_LAYER_DECLARATION IN LISTS NCNN_MOE_LAYER_DECLARATIONS)
     endif()
 endforeach()
 add_subdirectory("${NCNN_MOE_NCNN_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/third_party/ncnn")
+
+# Drop CMake's explicit /Ob2 before applying /Ob3 to the runtime and worker.
+# /O2 already implies /Ob2. Keep the bundled ncnn flags unchanged.
+if(MSVC AND NCNN_MOE_OPT_LEVEL STREQUAL "O3")
+    string(REGEX REPLACE "(^|[ \t])[-/]Ob2([ \t]|$)" " "
+        CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+endif()
+
 if(TARGET ncnn)
     if(NCNN_OPENMP AND NOT NCNN_SIMPLEOMP AND TARGET OpenMP::OpenMP_CXX
         AND NOT OpenMP_CXX_FOUND AND NOT OPENMP_FOUND)
