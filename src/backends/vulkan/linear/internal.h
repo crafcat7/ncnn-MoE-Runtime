@@ -32,7 +32,7 @@ NCNN_MOE_NODISCARD bool create_matvec_pipeline(const std::shared_ptr<VulkanConte
                                                uint32_t input_columns, uint32_t output_columns,
                                                std::shared_ptr<ncnn::Pipeline>& output);
 NCNN_MOE_NODISCARD bool single_row_input(const ncnn::VkMat& input, uint32_t columns);
-void record_matvec(const ncnn::Pipeline* pipeline, bool bfloat16,
+void record_matvec(const std::shared_ptr<ncnn::Pipeline>& pipeline, bool bfloat16,
                    uint32_t input_columns, uint32_t output_columns, bool has_bias,
                    const ncnn::VkMat& input, const ncnn::VkMat& weights,
                    const ncnn::VkMat& bias, ncnn::VkMat& output, ncnn::VkCompute& command);
@@ -355,6 +355,7 @@ public:
 class QnkExpert_vulkan::Implementation
 {
 public:
+    std::unique_ptr<VkFfnPlan> ffn_plan;
     std::shared_ptr<VulkanContext> vulkan_context;
     std::shared_ptr<QnkLinear_vulkan> gate_up;
     std::shared_ptr<QnkLinear_vulkan> up;

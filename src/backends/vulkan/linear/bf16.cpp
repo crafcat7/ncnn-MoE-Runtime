@@ -951,7 +951,7 @@ bool create_coop_gemm(const std::shared_ptr<VulkanContext>& context,
                       std::shared_ptr<ncnn::Layer>& destination,
                       ncnn::Option& destination_option)
 {
-    if (!context || context->graph_arena_sealed())
+    if (!context || context->blob_allocator()->sealed())
         return false;
     ncnn::VulkanDevice* device = context->device();
     if (!device->info.support_cooperative_matrix()
@@ -1633,7 +1633,7 @@ bool Bfloat16Linear_vulkan::prepare_rms_norm(const TensorData& weight,
 
     implementation.weight_staging_allocator.reset(new ncnn::VkWeightStagingAllocator(implementation.vulkan_context->device()));
     ncnn::VkAllocator* weight_alloc = implementation.weight_allocator
-                                          ? implementation.weight_allocator.get()
+                                          ? static_cast<ncnn::VkAllocator*>(implementation.weight_allocator.get())
                                           : implementation.vulkan_context->blob_allocator();
     ncnn::Option upload_option = implementation.option;
     upload_option.blob_vkallocator = weight_alloc;
@@ -1688,8 +1688,16 @@ bool Bfloat16Linear_vulkan::record_rms_norm_chain(const ncnn::VkMat& input,
     const Implementation& implementation = *d;
     // Keep a distinct destination even if a caller supplies another view of
     // input. The fused shader still needs the original input while writing.
-    ncnn::VkMat destination(static_cast<int>(implementation.output_columns), input.h,
-                            sizeof(float), implementation.vulkan_context->blob_allocator());
+    ncnn::VkMat destination;
+    if (!output.empty() && !output.refcount)
+    {
+        const bool disjoint = input.buffer() != output.buffer()
+                              || input.buffer_offset() + input.buffer_capacity() <= output.buffer_offset()
+                              || output.buffer_offset() + output.buffer_capacity() <= input.buffer_offset();
+        if (disjoint) destination = output;
+    }
+    destination.create(static_cast<int>(implementation.output_columns), input.h,
+                       sizeof(float), implementation.vulkan_context->blob_allocator());
     if (destination.empty())
         return false;
     record_rms_norm_projection(input, destination, command);
@@ -1739,7 +1747,7 @@ bool Bfloat16Linear_vulkan::Implementation::record_projection(const ncnn::VkMat&
     if (single_row_pipeline && token_count == 1 && single_row_input(input, input_columns)
         && output.elempack == 1 && output.elemsize == sizeof(float))
     {
-        record_matvec(single_row_pipeline.get(), true, input_columns, output_columns, true,
+        record_matvec(single_row_pipeline, true, input_columns, output_columns, true,
                       input, packed, bias, output, command);
         return false;
     }
@@ -1861,7 +1869,7 @@ void Bfloat16Linear_vulkan::record_scalar_projection(const ncnn::VkMat& input,
     if (implementation.single_row_pipeline && single_row_input(input, implementation.input_columns)
         && output.elempack == 1 && output.elemsize == sizeof(float))
     {
-        record_matvec(implementation.single_row_pipeline.get(), true, implementation.input_columns,
+        record_matvec(implementation.single_row_pipeline, true, implementation.input_columns,
                       implementation.output_columns, true, input, implementation.packed,
                       implementation.bias, output, cmd);
         return;
@@ -1887,20 +1895,14 @@ void Bfloat16Linear_vulkan::record_scalar_projection(const ncnn::VkMat& input,
         return;
     }
 
-    const std::vector<ncnn::VkMat> bindings = {input, implementation.packed, implementation.bias, output};
-    std::vector<ncnn::vk_constant_type> constants(4);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(4);
     constants[0].u32 = implementation.input_columns;
     constants[1].u32 = implementation.output_columns;
     constants[2].u32 = implementation.block_count;
     constants[3].u32 = static_cast<uint32_t>(input.h);
 
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(implementation.output_columns * 32);
-    dispatcher.h = input.h;
-    dispatcher.c = 1;
-    cmd.record_pipeline_readonly(implementation.pipeline.get(),
-                                 bindings, {1, 0, 0, 0},
-                                 constants, dispatcher);
+    record_dispatch(cmd, implementation.pipeline, {input, implementation.packed, implementation.bias, output},
+                    {1, 0, 0, 0}, constants, implementation.output_columns, input.h);
 }
 
 bool Bfloat16Linear_vulkan::use_cm2() const noexcept
@@ -1930,9 +1932,10 @@ void Bfloat16Linear_vulkan::record_norm_projection(const ncnn::VkMat& input,
                                 {static_cast<uint32_t>(input.h), implementation.input_columns,
                                  implementation.output_columns, implementation.output_columns, 0, 1},
                                 implementation.vulkan_context.get(), cmd, cm2_bindings, cm2_constants))
-            {
                 return;
-            }
+            // Normalization is already recorded. Keep its destination
+            // alive and fall back without overwriting the retained handle.
+            row_scale_workspace = nullptr;
         }
     }
     if (implementation.coop_gemm && record_coop(input, output, cmd, true))
@@ -1952,26 +1955,17 @@ void Bfloat16Linear_vulkan::record_rms_norm_projection(const ncnn::VkMat& input,
         && input.h >= 8
         && implementation.input_columns % 16 == 0)
     {
-        // Exactly `token_count` floats of graph-arena scratch, retained by the
-        // caller until the submission completes. The per-token byte count is far
-        // below the arena slack, so this allocation never grows the plan.
+        // A matching prebound per-row view survives create() unchanged.
         row_scale_workspace->create(input.h, sizeof(float),
                                     implementation.vulkan_context->blob_allocator());
         if (!row_scale_workspace->empty())
         {
-            std::vector<ncnn::vk_constant_type> scale_constants(2);
+            static thread_local std::vector<ncnn::vk_constant_type> scale_constants(2);
             scale_constants[0].u32 = implementation.input_columns;
             scale_constants[1].f = implementation.rms_norm_epsilon;
 
-            ncnn::VkMat scale_dispatcher;
-            scale_dispatcher.w = 256 * input.h;
-            scale_dispatcher.h = 1;
-            scale_dispatcher.c = 1;
-            cmd.record_pipeline_readonly(implementation.row_rms_scale_pipeline.get(),
-                                         {input, *row_scale_workspace},
-                                         {1, 0},
-                                         scale_constants,
-                                         scale_dispatcher);
+            record_dispatch(cmd, implementation.row_rms_scale_pipeline, {input, *row_scale_workspace},
+                            {1, 0}, scale_constants, input.h);
             if (implementation.record_tile(input, output, static_cast<uint32_t>(input.h),
                                            *row_scale_workspace, implementation.rms_norm_weight, cmd))
             {
@@ -1980,13 +1974,7 @@ void Bfloat16Linear_vulkan::record_rms_norm_projection(const ncnn::VkMat& input,
         }
     }
 
-    const std::vector<ncnn::VkMat> bindings = {
-        input,
-        implementation.packed,
-        implementation.bias,
-        implementation.rms_norm_weight,
-        output};
-    std::vector<ncnn::vk_constant_type> constants(6);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(6);
     constants[0].u32 = implementation.input_columns;
     constants[1].u32 = implementation.output_columns;
     constants[2].u32 = implementation.block_count;
@@ -1994,16 +1982,11 @@ void Bfloat16Linear_vulkan::record_rms_norm_projection(const ncnn::VkMat& input,
     constants[4].f = implementation.rms_norm_epsilon;
     constants[5].u32 = implementation.rms_norm_output_subgroups;
 
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(((static_cast<uint64_t>(implementation.output_columns)
-                                      + implementation.rms_norm_output_subgroups - 1)
-                                     / implementation.rms_norm_output_subgroups)
-                                    * implementation.rms_norm_output_subgroups * 32);
-    dispatcher.h = input.h;
-    dispatcher.c = 1;
-    cmd.record_pipeline_readonly(implementation.rms_norm_projection_pipeline.get(),
-                                 bindings, {1, 0, 0, 0, 0},
-                                 constants, dispatcher);
+    const uint32_t width = implementation.rms_norm_output_subgroups;
+    const uint32_t groups = (implementation.output_columns + width - 1) / width;
+    record_dispatch(cmd, implementation.rms_norm_projection_pipeline,
+                    {input, implementation.packed, implementation.bias, implementation.rms_norm_weight, output},
+                    {1, 0, 0, 0, 0}, constants, groups, input.h);
 }
 
 int Bfloat16Linear_vulkan::forward(const ncnn::VkMat& input,

@@ -36,19 +36,19 @@ static __m512 avx512_expf(__m512 value) noexcept
         return _mm512_load_ps(lanes);
     }
 
-    const __m512 rounding = _mm512_set1_ps(0x1.8p23f);
-    const __m512 scaled = _mm512_fmadd_ps(value, _mm512_set1_ps(0x1.715476p+0f), rounding);
+    const __m512 rounding = _mm512_set1_ps(12582912.0f);
+    const __m512 scaled = _mm512_fmadd_ps(value, _mm512_set1_ps(1.44269502f), rounding);
     const __m512 exponent = _mm512_sub_ps(scaled, rounding);
-    const __m512 remainder = _mm512_fnmadd_ps(exponent, _mm512_set1_ps(0x1.7f7d1cp-20f),
-                                              _mm512_fnmadd_ps(exponent, _mm512_set1_ps(0x1.62e4p-1f), value));
+    const __m512 remainder = _mm512_fnmadd_ps(exponent, _mm512_set1_ps(1.42860677e-06f),
+                                              _mm512_fnmadd_ps(exponent, _mm512_set1_ps(0.693145752f), value));
     const __m512 remainder_squared = _mm512_mul_ps(remainder, remainder);
-    const __m512 polynomial = _mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_set1_ps(0x1.0e4020p-7f), remainder,
-                                                                              _mm512_set1_ps(0x1.573e2ep-5f)),
+    const __m512 polynomial = _mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_set1_ps(0.00824739039f), remainder,
+                                                                              _mm512_set1_ps(0.0418997668f)),
                                                               remainder_squared,
-                                                              _mm512_fmadd_ps(_mm512_set1_ps(0x1.555e66p-3f), remainder,
-                                                                              _mm512_set1_ps(0x1.fffdb6p-2f))),
+                                                              _mm512_fmadd_ps(_mm512_set1_ps(0.166683957f), remainder,
+                                                                              _mm512_set1_ps(0.499991268f))),
                                               remainder_squared,
-                                              _mm512_fmadd_ps(_mm512_set1_ps(0x1.ffffecp-1f), remainder,
+                                              _mm512_fmadd_ps(_mm512_set1_ps(0.999999404f), remainder,
                                                               _mm512_set1_ps(1.0f)));
     return _mm512_scalef_ps(polynomial, exponent);
 }

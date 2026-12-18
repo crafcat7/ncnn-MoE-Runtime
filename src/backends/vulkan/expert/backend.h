@@ -211,6 +211,10 @@ public:
 
     ExpertBackendStatistics statistics() const override;
     NCNN_MOE_NODISCARD uint64_t physical_bytes() const;
+    uint64_t cache_physical_bytes(uint32_t device) const override
+    {
+        return device == vulkan_device_index ? physical_bytes() : 0;
+    }
     NCNN_MOE_NODISCARD uint64_t physical_limit_rejections() const;
 
 private:

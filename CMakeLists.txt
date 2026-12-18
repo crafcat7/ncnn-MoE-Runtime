@@ -11,7 +11,7 @@ option(NCNN_MOE_BUILD_TESTS "Build ncnn_moe tests" ON)
 option(NCNN_MOE_BUILD_EXAMPLES "Build ncnn_moe examples" ON)
 option(NCNN_MOE_ENABLE_MSVC_MP "Enable MSVC multiprocessor compilation" ON)
 option(NCNN_MOE_ENABLE_LTO "Enable Release LTO (smaller worker, much larger static .lib)" OFF)
-option(NCNN_MOE_SIZE_OPTIMIZE_COLD_PATHS "Compile load/import/tokenizer paths for size in Release" ON)
+option(NCNN_MOE_SIZE_OPTIMIZE_COLD_PATHS "Compile loading, planning and worker code for size in Release" ON)
 set(NCNN_MOE_OPT_LEVEL "O3" CACHE STRING "Release optimization level: O0, O1, O2, O3, or Os")
 # Optional CPU ISA extensions. Disable these for portable/minimal builds; the
 # runtime selector falls back to scalar kernels when they are off.
@@ -123,12 +123,14 @@ set(NCNN_MOE_SOURCES
     src/backends/capabilities.cpp
     src/backends/dispatch.cpp
     src/backends/vulkan/expert/host_offload.cpp
+    src/backends/vulkan/layer/qsalayout.cpp
     # Execution
     src/engine/cpu.cpp
     src/engine/executor.cpp
     src/engine/executor_speculative.cpp
     src/engine/expert.cpp
     src/engine/expertbackend.cpp
+    src/engine/memorysnapshot.cpp
     src/engine/modelloader.cpp
     src/engine/platform.cpp
     src/engine/runtime.cpp
@@ -214,10 +216,13 @@ set(NCNN_MOE_SOURCES
 add_library(ncnn_moe STATIC ${NCNN_MOE_SOURCES})
 ncnn_moe_optimize_target(ncnn_moe)
 
-# Loading, importing and tokenization are cold paths. Optimize them for size
-# while keeping kernels and execution at the target's Release optimization.
+# Optimize the worker protocol, loading and memory planning for size.
+# Keep the execution engine and kernels at the target's Release optimization.
 if(NCNN_MOE_SIZE_OPTIMIZE_COLD_PATHS AND NOT NCNN_MOE_OPT_LEVEL STREQUAL "O0")
     set(NCNN_MOE_COLD_SOURCES
+        examples/ncnn_moe_worker.cpp
+        src/backends/vulkan/net/memory.cpp
+        src/engine/memorysnapshot.cpp
         src/engine/modelloader.cpp
         src/engine/runtime.cpp
         src/graph/compiler.cpp
@@ -638,6 +643,7 @@ if(TARGET ncnn)
             src/backends/vulkan/net/model.cpp
             src/backends/vulkan/net/residual_layer.cpp
             src/backends/vulkan/net/segment.cpp
+            src/backends/vulkan/net/workspaceplan.cpp
         )
         target_sources(ncnn_moe PRIVATE ${NCNN_MOE_VULKAN_BACKEND_SOURCES})
         source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${NCNN_MOE_VULKAN_BACKEND_SOURCES})
@@ -843,6 +849,7 @@ if(NCNN_MOE_BUILD_TESTS)
     # CPU reference checks for shader math and weight layouts, also on CPU-only builds.
     ncnn_moe_add_test(vulkan_numerics)
     ncnn_moe_add_test(storage_cache)
+    ncnn_moe_add_test(memory)
     ncnn_moe_add_test(session)
     # Keep the allocation failure simulation in its own executable.
     ncnn_moe_add_test(session_alloc)

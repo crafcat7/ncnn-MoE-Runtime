@@ -1730,7 +1730,7 @@ static size_t qnk_expert_scratch_shapes(uint32_t intermediate_columns, uint32_t 
                                         bool separate_up, bool router_gate, uint64_t columns[5],
                                         bool up_down = false) noexcept
 {
-    if (intermediate_columns == 0 || output_columns == 0)
+    if (intermediate_columns == 0 || (router_gate && output_columns == 0))
         return 0;
     size_t count = 0;
     columns[count++] = (separate_up || up_down) ? intermediate_columns
@@ -1770,6 +1770,90 @@ std::vector<uint64_t> QnkExpert_vulkan::scratch_elements(uint32_t intermediate_c
     return result;
 }
 
+bool VkFfnPlan::create(uint64_t alignment, uint32_t width, bool separate_up, bool up_down)
+{
+    total_elems = num_slices = 0;
+    // VkMat rounds each FP32 row to 16 bytes. All operands overlap in time.
+    const uint64_t limit = std::min<uint64_t>(SIZE_MAX, uint64_t(INT_MAX) * sizeof(float));
+    if (!width || width % 4 || (separate_up && up_down)
+        || !alignment || (alignment & (alignment - 1)) || alignment > limit)
+        return false;
+
+    uint64_t columns[5]{};
+    const size_t n = qnk_expert_scratch_shapes(width, 0, separate_up, false, columns, up_down);
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const uint64_t offset = align_up(bytes, alignment);
+        bytes = offset + columns[i] * sizeof(float);
+        if (bytes > limit)
+            return false;
+        slices[i] = {static_cast<size_t>(offset), static_cast<int>(columns[i])};
+    }
+    total_elems = static_cast<uint32_t>(bytes / sizeof(float));
+    num_slices = static_cast<uint32_t>(n);
+    return true;
+}
+
+bool VkFfnPlan::bind(ncnn::VkAllocator* allocator, VkFfnWorkspace& packed,
+                     QnkExpert_vulkan::PhaseScratch& scratch, std::vector<ncnn::VkMat>& retained) const
+{
+    if (!total_elems)
+        return false;
+    if (packed.submission)
+    {
+        scratch.gate_gpu = packed.submission->view(VkWorkspace::FfnGate);
+        scratch.intermediate_gpu = packed.submission->view(VkWorkspace::FfnActivation);
+        if (num_slices == 3)
+            scratch.up_gpu = packed.submission->view(VkWorkspace::FfnUp);
+        return true;
+    }
+    retained.emplace_back(static_cast<int>(total_elems), sizeof(float), allocator);
+    const auto& range = retained.back();
+    if (range.empty())
+    {
+        retained.pop_back();
+        return false; // A fragmented pool may still satisfy the individual requests.
+    }
+    // External VkMats borrow the range. Sharing range.data directly would
+    // conflate access_flags and pipeline barriers for distinct descriptors.
+    const auto view = [&](uint32_t i) {
+        auto& binding = packed.bindings[i];
+        binding = *range.data;
+        binding.offset += slices[i].offset;
+        binding.capacity = static_cast<size_t>(slices[i].columns) * sizeof(float);
+        binding.refcount = 0;
+        return ncnn::VkMat(slices[i].columns, 1, &binding, sizeof(float), allocator);
+    };
+    scratch.gate_gpu = view(0);
+    if (num_slices == 3)
+        scratch.up_gpu = view(1);
+    scratch.intermediate_gpu = view(num_slices - 1);
+    return true;
+}
+
+void QnkExpert_vulkan::create_workspace_plan()
+{
+    // Q8's fused decode produces only the activation, so there is no pair to pack.
+    if (d->router_gate || d->q8_gate_up_pipe)
+        return;
+    const auto& info = d->vulkan_context->device()->info;
+    // Gate is the widest descriptor. The backing range itself is never bound.
+    if (d->gate_up->output_columns() > info.physicalDeviceProperties().limits.maxStorageBufferRange / sizeof(float))
+        return;
+    const auto alignment = std::max<uint64_t>(4, info.buffer_offset_alignment());
+    std::unique_ptr<VkFfnPlan> plan(new VkFfnPlan);
+    if (plan->create(alignment, d->intermediate_columns, d->up != nullptr,
+                     d->activation == ExpertActivation::Relu2))
+        d->ffn_plan = std::move(plan);
+}
+
+const VkFfnPlan* QnkExpert_vulkan::workspace_plan(uint32_t rows) const noexcept
+{
+    // Multi-row BF16 intermediates need a different layout.
+    return rows >= 8 && d->swiglu_pipe[1] ? nullptr : d->ffn_plan.get();
+}
+
 bool QnkExpert_vulkan::use_cm2() const noexcept
 {
     return d->gate_up && d->gate_up->use_cm2()
@@ -1780,7 +1864,8 @@ bool QnkExpert_vulkan::use_cm2() const noexcept
 bool QnkExpert_vulkan::record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps,
                                       ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
                                       std::vector<ncnn::VkMat>& bindings,
-                                      std::vector<ncnn::vk_constant_type>& constants) const
+                                      std::vector<ncnn::vk_constant_type>& constants,
+                                      VkFfnWorkspace* packed) const
 {
     const Implementation& implementation = *d;
     const QnkLinear_vulkan::Implementation& gate = *implementation.gate_up->d;
@@ -1791,11 +1876,16 @@ bool QnkExpert_vulkan::record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps
                           && implementation.swiglu_pipe[2] != nullptr
                           && gate.cm2_bf16_ok
                           && (!implementation.up || implementation.up->d->cm2_bf16_ok);
-    ps.intermediate_gpu.create(static_cast<int>(implementation.intermediate_columns), static_cast<int>(ps.rows),
-                               ps.use_bf16_inter ? sizeof(uint16_t) : sizeof(float), 1, alloc);
-    if (ps.intermediate_gpu.empty())
-        return false;
-    workspace.push_back(ps.intermediate_gpu);
+    const auto* plan = packed && (ps.rows == 1 || packed->submission) ? workspace_plan(ps.rows) : nullptr;
+    const bool bound = plan && plan->bind(alloc, *packed, ps, workspace);
+    if (!bound)
+    {
+        ps.intermediate_gpu.create(static_cast<int>(implementation.intermediate_columns), static_cast<int>(ps.rows),
+                                   ps.use_bf16_inter ? sizeof(uint16_t) : sizeof(float), 1, alloc);
+        if (ps.intermediate_gpu.empty())
+            return false;
+        workspace.push_back(ps.intermediate_gpu);
+    }
 
     if (ps.rows == 1 && implementation.q8_gate_up_pipe && input.dims == 2
         && input.w == static_cast<int>(gate.input_columns) && input.elemsize == sizeof(float) && input.elempack == 1)
@@ -1817,17 +1907,20 @@ bool QnkExpert_vulkan::record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps
         return true;
     }
 
-    const size_t elem_size = ps.use_bf16_gate_up ? sizeof(uint16_t) : sizeof(float);
-    ps.gate_gpu.create(static_cast<int>(gate.output_columns), static_cast<int>(ps.rows), elem_size, 1, alloc);
-    if (ps.gate_gpu.empty())
-        return false;
-    workspace.push_back(ps.gate_gpu);
-    if (implementation.up)
+    if (!bound)
     {
-        ps.up_gpu.create(static_cast<int>(implementation.intermediate_columns), static_cast<int>(ps.rows), elem_size, 1, alloc);
-        if (ps.up_gpu.empty())
+        const size_t elem_size = ps.use_bf16_gate_up ? sizeof(uint16_t) : sizeof(float);
+        ps.gate_gpu.create(static_cast<int>(gate.output_columns), static_cast<int>(ps.rows), elem_size, 1, alloc);
+        if (ps.gate_gpu.empty())
             return false;
-        workspace.push_back(ps.up_gpu);
+        workspace.push_back(ps.gate_gpu);
+        if (implementation.up)
+        {
+            ps.up_gpu.create(static_cast<int>(implementation.intermediate_columns), static_cast<int>(ps.rows), elem_size, 1, alloc);
+            if (ps.up_gpu.empty())
+                return false;
+            workspace.push_back(ps.up_gpu);
+        }
     }
 
     implementation.gate_up->record(input, ps.gate_gpu, command, 0, bindings, constants, nullptr, nullptr, ps.use_bf16_gate_up);
@@ -1949,10 +2042,10 @@ bool QnkExpert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output,
                               std::vector<ncnn::vk_constant_type>& constants,
                               const ncnn::VkMat* res,
                               bool* res_fused,
-                              const ncnn::VkMat* router_logits) const
+                              const ncnn::VkMat* router_logits, VkFfnWorkspace* packed) const
 {
     PhaseScratch ps;
-    if (!record_gate_up(input, ps, command, workspace, bindings, constants))
+    if (!record_gate_up(input, ps, command, workspace, bindings, constants, packed))
         return false;
     record_swiglu(ps, command, bindings, constants);
     return record_down(input, ps, output, command, workspace, bindings, constants, res, res_fused,

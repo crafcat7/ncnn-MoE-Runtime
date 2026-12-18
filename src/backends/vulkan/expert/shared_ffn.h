@@ -19,6 +19,7 @@ struct CompiledModel;
 class CompiledOperatorTable;
 struct MoeBlockPlan;
 struct ExpertPlan;
+struct VkFfnWorkspace;
 class VulkanContext;
 
 NCNN_MOE_NODISCARD bool support_vulkan_shared_experts(const CompiledOperatorTable& operators,
@@ -46,7 +47,8 @@ public:
                                    FfnRecordStatistics_vulkan& statistics,
                                    const ncnn::VkMat* res = nullptr,
                                    bool* res_fused = nullptr,
-                                   const ncnn::VkMat* router_logits = nullptr) const;
+                                   const ncnn::VkMat* router_logits = nullptr,
+                                   VkFfnWorkspace* packed = nullptr) const;
 #endif
 
 private:

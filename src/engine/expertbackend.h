@@ -213,6 +213,10 @@ public:
         return false;
     }
 
+    // Only materialized backing can be credited against a live heap sample.
+    virtual uint64_t cache_physical_bytes(uint32_t) const
+    { return 0; }
+
     // Weight ownership is retained until asynchronous admission completes.
     virtual void admit(const ExpertDemandRequest& request) = 0;
 

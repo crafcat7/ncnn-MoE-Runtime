@@ -1,6 +1,7 @@
 #include "modeladapter_fixture.h"
 #include "testutil.h"
 
+#include "engine/memorysnapshot.h"
 #include "graph/memoryplan.h"
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/platform.h"
@@ -32,6 +33,7 @@ struct StreamCapture
     int32_t stop_on_index;
     Session* busy_probe_session;
     int busy_probe_rc;
+    bool snapshot_rejected = false;
     std::vector<StreamToken> tokens;
 };
 
@@ -41,6 +43,11 @@ static int capture_stream_token(const StreamToken* token, void* userdata)
     capture->tokens.push_back(*token);
     if (capture->busy_probe_session)
     {
+        capture->snapshot_rejected = !MemorySnapshot::capture(*capture->busy_probe_session);
+#if NCNN_MOE_WITH_VULKAN
+        const auto image = MemorySnapshot::capture_qsa(*capture->busy_probe_session, {0, MemoryRole::Qsa, false}, 4096, 65536);
+        capture->snapshot_rejected &= !image && image.error().message == "session is busy";
+#endif
         Decode probe = capture->busy_probe_session->create_decode();
         capture->busy_probe_rc = probe.step(0, 1);
         capture->busy_probe_session = 0;
@@ -360,6 +367,7 @@ static int test_sampling_and_streaming_generation()
                              &decode_test_token_text, 0)
                == NCNN_MOE_OK);
     TEST_CHECK(full_capture.busy_probe_rc == NCNN_MOE_ERR_BUSY);
+    TEST_CHECK(full_capture.snapshot_rejected);
     TEST_CHECK(full_gen.tokens.size() == 4);
     TEST_CHECK(full_capture.tokens.size() == 4);
     TEST_CHECK(!full_gen.stopped_by_callback);

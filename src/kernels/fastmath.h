@@ -27,12 +27,12 @@ inline float float_approximate_exp(float value) noexcept
     // exp(value) = 2^i * exp(f), f in approximately [-log(2)/2, log(2)/2].
     // The magic rounding constant is the same technique used by ncnn's x86
     // exp kernels and avoids a scalar libm round call.
-    const float inverse_log_two = 0x1.715476p+0f;
-    const float rounding = 0x1.8p23f;
+    const float inverse_log_two = 1.44269502f;
+    const float rounding = 12582912.0f;
     const float exponent = std::fma(value, inverse_log_two, rounding) - rounding;
     const float remainder = std::fma(exponent,
-                                     -0x1.62e4p-1f,
-                                     std::fma(exponent, -0x1.7f7d1cp-20f, value));
+                                     -0.693145752f,
+                                     std::fma(exponent, -1.42860677e-06f, value));
 
     // Degree-7 minimax-like polynomial from ncnn/simplemath.cpp.
     float polynomial = 1.37805939e-3f;

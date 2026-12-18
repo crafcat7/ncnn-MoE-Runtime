@@ -34,6 +34,8 @@ class Option;
 #endif
 namespace moe {
 
+struct VkWorkspace;
+
 struct LayerCache;
 class Linear;
 class Bfloat16Linear_vulkan;
@@ -64,6 +66,10 @@ public:
     // publication or failure. Release all operands now, retain empty CPU slots.
     // As with recording, the caller holds the Context command mutex.
     void retire() noexcept;
+#if NCNN_MOE_WITH_VULKAN
+    // After the attention fence, keep the cache ticket for commit or abort.
+    void release_scratch() noexcept;
+#endif
 
 private:
     AttentionWork_vulkan(const AttentionWork_vulkan&);
@@ -122,6 +128,7 @@ struct AttentionConfig_vulkan
     DType kv_dtype = DType::Float32;
     uint32_t flags = 0;
     uint64_t optimization_flags = OptimizationDefaultFlags;
+    bool has_norm_bias = false;
 };
 
 // Cache rows reserved for a context. Sliding-window caches use a power-of-two
@@ -158,18 +165,27 @@ struct AttentionBatchEntry_vulkan
     ActivationBuffer* output;
 };
 
+enum class VkWorkspaceMode
+{
+    Dynamic,
+    Packed,
+    Split
+};
+
 class Attention_vulkan
 {
 public:
+    NCNN_MOE_NODISCARD static uint64_t fused_columns(uint64_t query, uint64_t key, bool gate) noexcept;
     // Metadata-only private FP32 allocation sizes; excludes graph outputs,
     // projection-owned clones, cache/state and decode_workspace_bytes().
     // direct_ring may be true only when the prepared recorder proves support.
     NCNN_MOE_NODISCARD static std::vector<uint64_t> scratch_elements(const AttentionConfig_vulkan& config, uint32_t rows,
                                                                      uint32_t context_tokens, uint32_t sequence_count,
                                                                      uint64_t kv_element_size, bool direct_ring = false,
-                                                                     bool flash = false);
+                                                                     bool flash = false, VkWorkspaceMode mode = VkWorkspaceMode::Dynamic, uint64_t alignment = 0);
     // True when the prefill flash pipeline was created for this operator.
     NCNN_MOE_NODISCARD bool flash_ok() const noexcept;
+    NCNN_MOE_NODISCARD bool uses_packed_qkv(size_t rows) const noexcept;
     ~Attention_vulkan();
 
     NCNN_MOE_NODISCARD static std::shared_ptr<Attention_vulkan> create(const TensorData& norm_weight, const TensorData* sinks,
@@ -216,6 +232,13 @@ public:
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
     NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
     NCNN_MOE_NODISCARD bool uses_qkv_ring(size_t token_count) const noexcept;
+    // First input height whose unused Attended slice covers both converted
+    // operands for the entire admitted context. UINT64_MAX disables reuse.
+    NCNN_MOE_NODISCARD static uint64_t sdpa_slot_rows(const AttentionConfig_vulkan& config, uint32_t context_tokens,
+                                                      uint64_t alignment) noexcept;
+    // FP32 conversion buffers for general SDPA, retained through the same fence.
+    NCNN_MOE_NODISCARD static bool create_sdpa_scratch(int w, int h, int c, ncnn::VkAllocator* allocator,
+                                                       ncnn::VkMat& key, ncnn::VkMat& value, VkWorkspace* scratch = nullptr);
     // Upper bound for the selected decode path's retained private workspace.
     NCNN_MOE_NODISCARD bool decode_workspace_bytes(uint32_t context_tokens, uint64_t& bytes) const noexcept;
     // Caller owns the command lock and retains work through its fence. The
@@ -223,7 +246,7 @@ public:
     NCNN_MOE_NODISCARD bool record_forward(uint64_t position_offset, LayerCache& cache,
                                            const ncnn::VkMat& input, ncnn::VkMat& output,
                                            ncnn::VkCompute& command, AttentionWork_vulkan& work,
-                                           bool add_residual = true) const;
+                                           bool add_residual = true, VkWorkspace* scratch = nullptr) const;
 #endif
 
 private:

@@ -10,6 +10,8 @@
 namespace ncnn {
 namespace moe {
 
+struct VkWorkspace;
+
 struct RouterWorkspace_vulkan
 {
 #if NCNN_MOE_WITH_VULKAN
@@ -69,7 +71,7 @@ public:
     NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input,
                                    const ExpertDispatchOptions& options,
                                    RouterWorkspace_vulkan& workspace,
-                                   ncnn::VkCompute& cmd) const;
+                                   ncnn::VkCompute& cmd, VkWorkspace* scratch = nullptr) const;
 #endif
 
 private:

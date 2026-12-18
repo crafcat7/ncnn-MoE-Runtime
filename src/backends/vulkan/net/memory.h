@@ -1,9 +1,9 @@
 #ifndef NCNN_MOE_NET_MEMORY_H
 #define NCNN_MOE_NET_MEMORY_H
 
-#include "backends/vulkan/layer/attention_vulkan.h"
 #include "graph/memoryplan.h"
 #include "graph/resourceplan.h"
+#include "storage/weightstore.h"
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 
@@ -17,11 +17,13 @@ namespace moe {
 
 class CompiledOperatorTable;
 struct AttentionBlockPlan;
+struct AttentionConfig_vulkan;
 struct CompiledLayerPlan;
 struct CompiledModel;
 struct CompiledOperator;
 struct CompilerOption;
-struct TensorData;
+struct Net;
+struct Layer;
 
 // One model-wide ledger shared by persistent preparation and Expert caching.
 // Shape-specific operators supply requests; policy is independent of family.
@@ -30,8 +32,8 @@ class ResourcePlanner
 public:
     ResourcePlanner(CompiledModel& model, const CompilerOption& opt);
 
-    NCNN_MOE_NODISCARD bool can_admit(uint32_t device, GpuResourceRequest request) const;
-    NCNN_MOE_NODISCARD bool allocation_fits(uint32_t device, GpuResourceRequest request) const;
+    NCNN_MOE_NODISCARD bool check_budget(uint32_t device, GpuResourceRequest request) const;
+    NCNN_MOE_NODISCARD bool check_allocation(uint32_t device, GpuResourceRequest request) const;
     NCNN_MOE_NODISCARD bool explicit_cache_reserve(uint32_t device) const;
     void refresh_expert_reserve(uint32_t device);
     void commit(uint32_t device, GpuResourceRequest request);
@@ -40,7 +42,6 @@ private:
     NCNN_MOE_NODISCARD const GpuResourcePlan* find(uint32_t device) const;
 
     CompiledModel& model;
-    std::map<uint32_t, uint64_t> usage_baselines;
     std::map<uint32_t, uint64_t> explicit_cache_reserves;
 };
 
@@ -147,7 +148,16 @@ NCNN_MOE_NODISCARD Result<ModelGraphMemoryPlan> plan_model_graph_memory(const Co
                                                                         uint32_t prefill_rows,
                                                                         uint32_t sequence_count = 1,
                                                                         uint32_t context_tokens = 0,
-                                                                        uint32_t submission_rows_override = 0);
+                                                                        uint32_t submission_rows_override = 0,
+                                                                        PrefillMode prefill = PrefillMode::LastLogits);
+
+#if NCNN_MOE_WITH_VULKAN
+// Diagnostic per-layer demand, excluding shared growth margins. Contiguous
+// KV has a sizing estimate here even though it reserves no graph storage.
+NCNN_MOE_NODISCARD Result<uint64_t> vulkan_layer_bytes(const CompiledModel& model, const Net& graph,
+                                                       const Layer& node, uint32_t rows, uint32_t context_tokens,
+                                                       uint32_t sequence_count);
+#endif
 
 } // namespace moe
 } // namespace ncnn

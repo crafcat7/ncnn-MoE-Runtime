@@ -5,108 +5,102 @@
 namespace ncnn {
 namespace moe {
 
-static uint64_t add_size(uint64_t left, uint64_t right) noexcept
+static uint64_t add_size(uint64_t a, uint64_t b) noexcept
 {
-    return right > std::numeric_limits<uint64_t>::max() - left
-               ? std::numeric_limits<uint64_t>::max()
-               : left + right;
+    return b > UINT64_MAX - a ? UINT64_MAX : a + b;
 }
 
-static uint64_t multiply_size(uint64_t size, uint64_t count) noexcept
+static GpuResourceRequest combine_requests(GpuResourceRequest a, GpuResourceRequest b) noexcept
 {
-    return count != 0 && size > std::numeric_limits<uint64_t>::max() / count
-               ? std::numeric_limits<uint64_t>::max()
-               : size * count;
+    return {add_size(a.persistent_size, b.persistent_size),
+            add_size(a.session_state_size, b.session_state_size),
+            std::max(a.workspace_size, b.workspace_size)};
 }
 
-static GpuResourceRequest combine_requests(GpuResourceRequest admitted, GpuResourceRequest request) noexcept
+bool GpuResourceRequest::get_execution_size(uint32_t num_sessions, uint64_t& size) const noexcept
 {
-    return {add_size(admitted.persistent_size, request.persistent_size),
-            add_size(admitted.session_state_size, request.session_state_size),
-            std::max(admitted.workspace_size, request.workspace_size)};
+    if (!num_sessions || session_state_size > UINT64_MAX - workspace_size)
+        return false;
+
+    const uint64_t session_size = session_state_size + workspace_size;
+    if (session_size > UINT64_MAX / num_sessions)
+        return false;
+
+    size = session_size * num_sessions;
+    return true;
 }
 
-GpuResourcePlan make_gpu_resource_plan(GpuResourceSnapshot initial,
-                                       uint32_t num_concurrent_sessions,
-                                       uint64_t expert_cache_reserve) noexcept
+GpuResourcePlan::GpuResourcePlan(GpuResourceSnapshot initial, uint32_t num_sessions, uint64_t cache_reserve) noexcept
+    : initial(initial), num_sessions(std::max(1u, num_sessions)), expert_cache_reserve(cache_reserve)
 {
-    GpuResourcePlan plan;
-    plan.initial = initial;
-    plan.num_concurrent_sessions = std::max(1u, num_concurrent_sessions);
-    plan.expert_cache_reserve = expert_cache_reserve;
-    return plan;
 }
 
-static uint64_t execution_reserve(const GpuResourcePlan& plan, GpuResourceRequest request) noexcept
+uint64_t GpuResourcePlan::execution_size() const noexcept
 {
-    const uint64_t workspace = multiply_size(request.workspace_size, plan.num_concurrent_sessions);
-    return add_size(multiply_size(request.session_state_size, plan.num_concurrent_sessions), workspace);
+    uint64_t size = 0;
+    return reserved.get_execution_size(num_sessions, size) ? size : UINT64_MAX;
 }
 
-uint64_t gpu_exec_reserve(const GpuResourcePlan& plan) noexcept
+static uint64_t remaining(uint64_t budget, uint64_t used) noexcept
 {
-    return execution_reserve(plan, plan.admitted);
+    return budget > used ? budget - used : 0;
 }
 
-static uint64_t remaining_size(uint64_t budget, uint64_t used, uint64_t reserved) noexcept
+bool GpuResourcePlan::get_budget(GpuResourceSnapshot live, uint64_t persistent_size,
+                                 uint64_t pending_cache, GpuExecutionBudget& budget) const noexcept
 {
-    if (used >= budget || reserved >= budget - used)
+    const uint64_t limit = std::min(initial.heap_budget, remaining(live.heap_budget, usage_baseline));
+    const uint64_t usage = remaining(live.heap_usage, usage_baseline);
+    if (initial.device_index != live.device_index || !limit || !num_sessions
+        || initial.heap_usage > limit || usage > limit)
+        return false;
+
+    uint64_t total = limit - initial.heap_usage;
+    uint64_t additional = limit - usage;
+    if (reserved.persistent_size > total || persistent_size > total - reserved.persistent_size
+        || persistent_size > additional)
+        return false;
+
+    total -= reserved.persistent_size + persistent_size;
+    additional -= persistent_size;
+    if (expert_cache_reserve > total || pending_cache > additional)
+        return false;
+
+    budget = {total - expert_cache_reserve, additional - pending_cache};
+    return true;
+}
+
+bool GpuResourcePlan::check_budget(GpuResourceSnapshot live, GpuResourceRequest request) const noexcept
+{
+    GpuExecutionBudget budget;
+    uint64_t size = 0;
+    if (!get_budget(live, request.persistent_size, expert_cache_reserve, budget)
+        || request.session_state_size > UINT64_MAX - reserved.session_state_size
+        || !combine_requests(reserved, request).get_execution_size(num_sessions, size))
+        return false;
+
+    size = std::max(size, allocated_execution_size);
+    return size <= budget.total && size - allocated_execution_size <= budget.additional;
+}
+
+void GpuResourcePlan::commit(GpuResourceRequest request) noexcept
+{
+    reserved = combine_requests(reserved, request);
+}
+
+uint64_t GpuResourcePlan::cache_capacity(GpuResourceSnapshot live, uint64_t entry_size, uint64_t total_size) const noexcept
+{
+    // Include the cache reservation in the capacity available after loading.
+    GpuResourcePlan plan = *this;
+    plan.expert_cache_reserve = 0;
+    GpuExecutionBudget budget;
+    if (!entry_size || !plan.get_budget(live, 0, 0, budget))
         return 0;
-    return budget - used - reserved;
-}
 
-bool can_admit_gpu_resources(const GpuResourcePlan& plan,
-                             GpuResourceSnapshot live,
-                             GpuResourceRequest request) noexcept
-{
-    if (plan.initial.device_index != live.device_index || plan.initial.heap_budget == 0 || live.heap_budget == 0)
-        return false;
-    const uint64_t budget = std::min(plan.initial.heap_budget, live.heap_budget);
-    const GpuResourceRequest combined = combine_requests(plan.admitted, request);
-    if (combined.persistent_size < plan.admitted.persistent_size
-        || request.persistent_size > std::numeric_limits<uint64_t>::max() - plan.admitted.persistent_size
-        || request.session_state_size > std::numeric_limits<uint64_t>::max() - plan.admitted.session_state_size
-        || combined.session_state_size > std::numeric_limits<uint64_t>::max() / plan.num_concurrent_sessions
-        || combined.workspace_size > std::numeric_limits<uint64_t>::max() / plan.num_concurrent_sessions)
-        return false;
-    const uint64_t state_size = combined.session_state_size * plan.num_concurrent_sessions;
-    const uint64_t workspace_size = combined.workspace_size * plan.num_concurrent_sessions;
-    if (workspace_size > std::numeric_limits<uint64_t>::max() - state_size
-        || plan.expert_cache_reserve > std::numeric_limits<uint64_t>::max() - state_size - workspace_size)
-        return false;
-    const uint64_t execution = std::max(state_size + workspace_size, plan.allocated_execution_size);
-    if (plan.expert_cache_reserve > std::numeric_limits<uint64_t>::max() - execution)
-        return false;
-    const uint64_t reserved = execution + plan.expert_cache_reserve;
-    const uint64_t live_reserved = reserved - plan.allocated_execution_size;
-    if (plan.initial.heap_usage > budget || live.heap_usage > budget
-        || reserved > budget - plan.initial.heap_usage || live_reserved > budget - live.heap_usage)
-        return false;
-    const uint64_t baseline_available = remaining_size(budget, plan.initial.heap_usage, reserved);
-    const uint64_t live_available = remaining_size(budget, live.heap_usage, live_reserved);
-    return combined.persistent_size <= baseline_available && request.persistent_size <= live_available;
-}
-
-void commit_gpu_resources(GpuResourcePlan& plan, GpuResourceRequest request) noexcept
-{
-    plan.admitted = combine_requests(plan.admitted, request);
-}
-
-uint64_t gpu_resource_cache_capacity(const GpuResourcePlan& plan,
-                                     GpuResourceSnapshot live,
-                                     uint64_t minimum_entry_size,
-                                     uint64_t total_size) noexcept
-{
-    if (plan.initial.device_index != live.device_index || plan.initial.heap_budget == 0
-        || live.heap_budget == 0 || minimum_entry_size == 0)
-        return 0;
-    const uint64_t budget = std::min(plan.initial.heap_budget, live.heap_budget);
-    const uint64_t reserved = std::max(execution_reserve(plan, plan.admitted), plan.allocated_execution_size);
-    const uint64_t baseline_available = remaining_size(budget,
-                                                       add_size(plan.initial.heap_usage, plan.admitted.persistent_size), reserved);
-    const uint64_t live_available = remaining_size(budget, live.heap_usage, reserved - plan.allocated_execution_size);
-    const uint64_t capacity = std::min({baseline_available, live_available, total_size});
-    return capacity - capacity % minimum_entry_size;
+    const uint64_t size = std::max(execution_size(), allocated_execution_size);
+    const uint64_t capacity = std::min({remaining(budget.total, size),
+                                        remaining(budget.additional, size - allocated_execution_size), total_size});
+    return capacity - capacity % entry_size;
 }
 
 } // namespace moe

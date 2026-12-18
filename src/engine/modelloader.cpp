@@ -112,27 +112,19 @@ static Result<std::vector<uint64_t>> distribute_gpu_cache_size(uint64_t total_si
     return sizes;
 }
 
-static GpuResourcePlan cache_resource_plan(const CompiledModel& model, const GpuInfo& gpu)
+static uint64_t gpu_cache_capacity(const CompiledModel& model, const GpuInfo& gpu, uint64_t entry_size)
 {
-    const auto found = std::find_if(model.memory_plan.gpu_devices.begin(), model.memory_plan.gpu_devices.end(),
-                                    [&](const GpuResourcePlan& plan) { return plan.initial.device_index == gpu.device_index; });
-    if (found != model.memory_plan.gpu_devices.end())
-        return *found;
-    auto plan = make_gpu_resource_plan({gpu.device_index, gpu.heap_budget, gpu.heap_usage},
-                                       model.opt.num_concurrent_sessions);
-    const uint64_t pending = vulkan_pending_reserve(model, gpu.device_index);
-    const uint64_t sessions = plan.num_concurrent_sessions;
-    plan.admitted.workspace_size = pending / sessions + (pending % sessions != 0);
-    return plan;
-}
+    const GpuResourceSnapshot live{gpu.device_index, gpu.heap_budget, gpu.heap_usage};
+    for (const GpuResourcePlan& plan : model.memory_plan.gpu_devices)
+    {
+        if (plan.initial.device_index == gpu.device_index)
+            return plan.cache_capacity(live, entry_size);
+    }
 
-static uint64_t available_gpu_cache_size(const CompiledModel& model, const GpuInfo& gpu,
-                                         uint64_t minimum_entry_size,
-                                         uint64_t total_size = std::numeric_limits<uint64_t>::max())
-{
-    return gpu_resource_cache_capacity(cache_resource_plan(model, gpu),
-                                       {gpu.device_index, gpu.heap_budget, gpu.heap_usage},
-                                       minimum_entry_size, total_size);
+    GpuResourcePlan plan(live, model.opt.num_concurrent_sessions);
+    const uint64_t size = vulkan_pending_reserve(model, gpu.device_index);
+    plan.reserved.workspace_size = size / plan.num_sessions + (size % plan.num_sessions != 0);
+    return plan.cache_capacity(live, entry_size);
 }
 
 static std::vector<uint64_t> get_auto_gpu_cache_sizes(uint64_t expert_pair_size,
@@ -147,7 +139,7 @@ static std::vector<uint64_t> get_auto_gpu_cache_sizes(uint64_t expert_pair_size,
     {
         if (device_indices[i] >= gpu_infos.size())
             return {};
-        const uint64_t available = available_gpu_cache_size(model, gpu_infos[device_indices[i]], expert_pair_size);
+        const uint64_t available = gpu_cache_capacity(model, gpu_infos[device_indices[i]], expert_pair_size);
         const uint64_t headroom = available >= UINT64_C(1024) * 1024 * 1024
                                       ? UINT64_C(256) * 1024 * 1024
                                       : (available >= UINT64_C(512) * 1024 * 1024
@@ -811,7 +803,7 @@ Result<void> ModelLoader::resolve_gpu_cache_sizes(std::vector<uint64_t>& gpu_cac
         if (heap_budget == 0 || cache_size + victim_size > heap_budget)
             return Error{ErrorCode::InvalidArgument, "combined per-device Expert GPU caches exceed the Vulkan heap budget"};
         const auto& gpu = gpu_infos[device_indices[i]];
-        if (cache_size + victim_size > available_gpu_cache_size(model, gpu, 1))
+        if (cache_size + victim_size > gpu_cache_capacity(model, gpu, 1))
             return Error{ErrorCode::InvalidArgument, "combined Expert GPU caches leave insufficient memory for Vulkan attention state and workspace"};
     }
 
@@ -1126,7 +1118,7 @@ Result<void> ModelLoader::configure_resident()
             if (heap_budget == 0 || cache_sizes[index] > heap_budget)
                 return Error{ErrorCode::InvalidArgument, "the quantized Expert GPU cache exceeds the Vulkan heap budget"};
             const auto& gpu = gpu_infos[resident_devices[index]];
-            if (cache_sizes[index] > available_gpu_cache_size(model, gpu, 1))
+            if (cache_sizes[index] > gpu_cache_capacity(model, gpu, 1))
                 return Error{ErrorCode::InvalidArgument, "the quantized Expert GPU cache leaves insufficient memory for Vulkan attention state and workspace"};
             cache_sizes[index] = std::min(cache_sizes[index], total_sizes[active_indices[index]]);
         }
@@ -1214,7 +1206,7 @@ Result<void> ModelLoader::load(const FilePath& model_path)
     }
     else
     {
-        ret = prepare_model_expert_banks(model, default_prefill_rows, opt.expert_gpu_cache_size);
+        ret = prepare_expert_banks(model, default_prefill_rows, opt.expert_gpu_cache_size);
     }
     if (!ret)
         return ret.error();
@@ -1271,7 +1263,7 @@ Result<void> ModelLoader::load(const FilePath& model_path)
 
     if (model.gated_residual_chain && opt.expert_host_layers == 0)
     {
-        ret = prepare_model_expert_banks(model, default_prefill_rows, opt.expert_gpu_cache_size);
+        ret = prepare_expert_banks(model, default_prefill_rows, opt.expert_gpu_cache_size);
         if (!ret)
             return ret.error();
     }

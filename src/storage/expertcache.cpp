@@ -386,39 +386,19 @@ struct ExpertCache::FileRangeReader
 
 #if defined(_WIN32)
     static const uint64_t direct_alignment = 64 * 1024;
-    struct DirectPlan
-    {
-        uint64_t aligned_offset = 0;
-        uint64_t prefix = 0;
-        uint64_t logical_size = 0;
-        uint64_t request_size = 0;
-    };
 
-    static Result<DirectPlan> plan_direct_read(const std::string& path, uint64_t offset, uint64_t size)
+    static Result<FileReadRange> plan_direct_read(const std::string& path, uint64_t offset, uint64_t size)
     {
-        const uint64_t aligned_offset = offset - offset % direct_alignment;
-        const uint64_t prefix = offset - aligned_offset;
-        if (size > std::numeric_limits<uint64_t>::max() - prefix)
-        {
-            return Error{
-                ErrorCode::InvalidModel,
-                "direct Expert range overflows: " + path};
-        }
-        const uint64_t logical_size = prefix + size;
-        if (logical_size > std::numeric_limits<uint64_t>::max() - (direct_alignment - 1))
-        {
-            return Error{
-                ErrorCode::InvalidModel,
-                "aligned direct Expert range overflows: " + path};
-        }
-        const uint64_t request_size = (logical_size + direct_alignment - 1) / direct_alignment * direct_alignment;
-        if (request_size == 0 || request_size > std::numeric_limits<DWORD>::max())
+        FileReadRange range;
+        if (!range.init(offset, size, direct_alignment, direct_alignment))
+            return Error{ErrorCode::InvalidModel, "invalid aligned direct Expert range: " + path};
+        if (range.request_size > std::numeric_limits<DWORD>::max())
         {
             return Error{
                 ErrorCode::InvalidArgument,
                 "direct Expert range is outside the supported size"};
         }
-        return DirectPlan{aligned_offset, prefix, logical_size, request_size};
+        return range;
     }
 
     Result<MxFp4ByteBuffer> direct_buffer(uint64_t request_size, MxFp4ByteBuffer* scratch, uint64_t scratch_limit)
@@ -463,7 +443,7 @@ struct ExpertCache::FileRangeReader
         auto planned = plan_direct_read(path, offset, size);
         if (!planned)
             return planned.error();
-        const DirectPlan plan = planned.value();
+        const FileReadRange plan = planned.value();
         auto handle_result = direct_handle_for(path);
         if (!handle_result)
             return handle_result.error();
@@ -493,7 +473,7 @@ struct ExpertCache::FileRangeReader
                 "cannot start direct Expert read: " + path};
         }
         const BOOL completed = GetOverlappedResult(handle, &operation, &read_bytes, TRUE);
-        if (!completed || static_cast<uint64_t>(read_bytes) < plan.logical_size)
+        if (!completed || static_cast<uint64_t>(read_bytes) < plan.required_size())
         {
             return Error{
                 ErrorCode::IoError,
@@ -513,7 +493,7 @@ struct ExpertCache::FileRangeReader
 
     struct DirectSlot
     {
-        DirectPlan plan;
+        FileReadRange plan{};
         const DirectRange* range = nullptr;
         HANDLE handle = INVALID_HANDLE_VALUE;
         OVERLAPPED operation{};
@@ -545,7 +525,7 @@ struct ExpertCache::FileRangeReader
             DWORD bytes = 0;
             const BOOL completed = GetOverlappedResult(slot.handle, &slot.operation, &bytes, TRUE);
             slot.active = false;
-            if (completed && static_cast<uint64_t>(bytes) >= slot.plan.logical_size)
+            if (completed && static_cast<uint64_t>(bytes) >= slot.plan.required_size())
                 completed_direct_slot(slot);
             // An intentional cancellation is not a failed Direct-policy
             // probe and must not force Auto to Buffered or request retry.
@@ -557,7 +537,7 @@ struct ExpertCache::FileRangeReader
     Result<void> load_direct_batch_impl(Span<const DirectRange> ranges,
                                         size_t cursor,
                                         size_t count,
-                                        const std::array<DirectPlan, 3>& plans,
+                                        const std::array<FileReadRange, 3>& plans,
                                         MxFp4ByteBuffer& arena,
                                         std::array<ThreadReadEvent, 3>& events,
                                         ExpertIoMode io_mode,
@@ -641,7 +621,7 @@ struct ExpertCache::FileRangeReader
                 if (!completed && GetLastError() == ERROR_IO_INCOMPLETE)
                     continue;
                 slot.active = false;
-                if (completed && static_cast<uint64_t>(bytes) >= slot.plan.logical_size)
+                if (completed && static_cast<uint64_t>(bytes) >= slot.plan.required_size())
                 {
                     completed_direct_slot(slot);
                     direct_complete = true;
@@ -678,7 +658,7 @@ struct ExpertCache::FileRangeReader
         size_t cursor = 0;
         while (cursor < ranges.size())
         {
-            std::array<DirectPlan, 3> plans{};
+            std::array<FileReadRange, 3> plans{};
             size_t count = 0;
             uint64_t arena_size = 0;
             const bool direct = io_mode == ExpertIoMode::Direct

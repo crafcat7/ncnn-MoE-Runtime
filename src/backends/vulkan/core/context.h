@@ -1,7 +1,7 @@
 #ifndef NCNN_MOE_BACKENDS_VULKAN_CORE_CONTEXT_H
 #define NCNN_MOE_BACKENDS_VULKAN_CORE_CONTEXT_H
 
-#include "backends/vulkan/vulkan.h"
+#include "backends/vulkan/core/memory.h"
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/platform.h"
 #include "ncnn/moe/compat.h"
@@ -65,9 +65,7 @@ NCNN_MOE_NODISCARD inline DType kv_device_dtype(DType dtype, uint32_t device_ind
 #if NCNN_MOE_WITH_VULKAN
 
 class ActivationBuffer;
-class VkGraphAllocator;
 class VkKvAllocator;
-class VkWeightAllocator;
 class VkTransferPool;
 class VkComputeBatch;
 class VulkanContext;
@@ -242,8 +240,9 @@ public:
 
     NCNN_MOE_NODISCARD ncnn::VulkanDevice* device() const noexcept
     { return vkdev; }
-    NCNN_MOE_NODISCARD ncnn::VkAllocator* blob_allocator() const noexcept
-    { return blob_alloc; }
+    NCNN_MOE_NODISCARD VkGraphAllocator* blob_allocator() const noexcept
+    { return graph_allocator.get(); }
+    NCNN_MOE_NODISCARD ncnn::VkAllocator* state_allocator() const noexcept;
     NCNN_MOE_NODISCARD ncnn::VkAllocator* staging_allocator() const noexcept
     { return staging_alloc; }
     NCNN_MOE_NODISCARD VkKvAllocator* kv_allocator() const noexcept
@@ -264,10 +263,6 @@ public:
         // UMA direct binding avoids staging copies for small FP32 inputs.
         return dtype == DType::Float32 && size <= 64 * 1024 && vkdev && vkdev->info.type() > 0;
     }
-
-    NCNN_MOE_NODISCARD bool graph_arena_sealed() const noexcept;
-    NCNN_MOE_NODISCARD bool reserve_graph_compute(uint64_t bytes);
-    NCNN_MOE_NODISCARD VulkanGraphArenaSize graph_compute_physical_size() const;
 
     // Persistent device-local scratch reused under command_mutex().
     // h == 0 yields a 1D view of w elements; h > 0 yields a 2D (w, h) view.
@@ -354,7 +349,6 @@ private:
     ncnn::VulkanDevice* vkdev = nullptr;
     VulkanRuntimePtr vulkan_runtime;
     uint64_t flags = OptimizationDefaultFlags;
-    ncnn::VkAllocator* blob_alloc = nullptr;
     std::unique_ptr<VkGraphAllocator> graph_allocator;
     ncnn::VkAllocator* staging_alloc = nullptr;
     // Growable device-local pool for long-lived KV rings and CM2 scratch.
@@ -478,12 +472,25 @@ inline void record_dispatch(ncnn::VkCompute& cmd,
     cmd.record_pipeline_readonly(pipeline.get(), bindings, readonly, constants, dispatcher);
 }
 
-void record_dispatch(ncnn::VkCompute& cmd,
-                     const std::shared_ptr<ncnn::Pipeline>& pipeline,
+// The dispatcher takes invocation counts. Callers with workgroup counts
+// use record_dispatch so the pipeline supplies the local width.
+void record_pipeline(ncnn::VkCompute& cmd,
+                     const ncnn::Pipeline* pipeline,
                      std::initializer_list<ncnn::VkMat> values,
                      std::initializer_list<unsigned char> flags,
                      const std::vector<ncnn::vk_constant_type>& constants,
-                     uint32_t groups, uint32_t rows = 1, uint32_t depth = 1);
+                     int w, int h = 1, int c = 1);
+
+inline void record_dispatch(ncnn::VkCompute& cmd,
+                            const std::shared_ptr<ncnn::Pipeline>& pipeline,
+                            std::initializer_list<ncnn::VkMat> values,
+                            std::initializer_list<unsigned char> flags,
+                            const std::vector<ncnn::vk_constant_type>& constants,
+                            uint32_t groups, uint32_t rows = 1, uint32_t depth = 1)
+{
+    record_pipeline(cmd, pipeline.get(), values, flags, constants,
+                    static_cast<int>(pipeline->local_size_x() * groups), static_cast<int>(rows), static_cast<int>(depth));
+}
 
 // --- Command wait, staging, and pipeline utilities ---------------------------
 

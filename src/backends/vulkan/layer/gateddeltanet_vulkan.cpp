@@ -1,7 +1,8 @@
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
-#include "backends/vulkan/core/context.h"
-#include "backends/vulkan/linear/linear.h"
 
+#include "backends/vulkan/core/context.h"
+#include "backends/vulkan/core/tensor.h"
+#include "backends/vulkan/linear/linear.h"
 #include "kernels/statecache.h"
 #include "kernels/vulkan/gated_delta_conv.comp.hex.h"
 #include "kernels/vulkan/gated_delta_conv_history.comp.hex.h"
@@ -76,7 +77,7 @@ std::vector<uint64_t> GatedDeltaNet_vulkan::scratch_elements(uint32_t head_count
                                                              uint32_t head_dimension,
                                                              uint32_t value_head_dimension,
                                                              uint32_t gate_channels,
-                                                             uint32_t rows)
+                                                             uint32_t rows, bool packed)
 {
     uint32_t convolution_columns = 0;
     uint32_t value_columns = 0;
@@ -99,8 +100,12 @@ std::vector<uint64_t> GatedDeltaNet_vulkan::scratch_elements(uint32_t head_count
     if (rows >= 8)
     {
         const uint64_t bf16_stage = saturating_multiply_u64((value_columns + 1u) / 2u, rows);
+        if (packed)
+            return {bf16_stage, bf16_stage};
         return {fused_elements, recurrent_elements, fused_elements, bf16_stage, bf16_stage};
     }
+    if (packed)
+        return {};
     return {fused_elements, recurrent_elements, fused_elements};
 }
 
@@ -351,12 +356,9 @@ RecurrentWork_vulkan::~RecurrentWork_vulkan()
 {
 }
 
-void RecurrentWork_vulkan::reset() noexcept
+void RecurrentWork_vulkan::release_scratch() noexcept
 {
     Implementation& impl = *d;
-    impl.cleanup();
-    impl.cache = nullptr;
-    impl.state.reset();
     impl.input.release();
     impl.fused.release();
     impl.conv_out.release();
@@ -365,6 +367,15 @@ void RecurrentWork_vulkan::reset() noexcept
     impl.rec_bf16.release();
     impl.projected.release();
     storage.clear();
+}
+
+void RecurrentWork_vulkan::reset() noexcept
+{
+    Implementation& impl = *d;
+    impl.cleanup();
+    impl.cache = nullptr;
+    impl.state.reset();
+    release_scratch();
     impl.rows = 0;
     impl.dispatches = 0;
     impl.int4_ops = 0;
@@ -634,13 +645,16 @@ RecurrentState_vulkan::create(const std::shared_ptr<VulkanContext>& context,
     Implementation& implementation = *result->d;
     implementation.vulkan_context = context;
     implementation.opt = opt;
+    // record_clone recreates its destination if the allocator differs.
+    // Initialization, checkpoint and restore must keep the same placement.
+    implementation.opt.blob_vkallocator = context->state_allocator();
     implementation.convolution_size = convolution_size;
     implementation.kernel_size = kernel_size;
     implementation.head_count = head_count;
     implementation.head_dimension = head_dimension;
     implementation.value_head_dimension = value_head_dimension;
-    if (!create_state_storage(implementation.convolution, convolution_elements, context->blob_allocator())
-        || !create_state_storage(implementation.recurrent, recurrent_elements, context->blob_allocator())
+    if (!create_state_storage(implementation.convolution, convolution_elements, implementation.opt.blob_vkallocator)
+        || !create_state_storage(implementation.recurrent, recurrent_elements, implementation.opt.blob_vkallocator)
         || !create_state_storage(implementation.zero_convolution, convolution_elements, context->staging_allocator())
         || !create_state_storage(implementation.zero_recurrent, recurrent_elements, context->staging_allocator())
         || !fill_zero_staging(implementation.zero_convolution, convolution_elements)
@@ -686,9 +700,9 @@ bool RecurrentState_vulkan::begin_transaction(size_t expected_rows) noexcept
     try
     {
         if (!create_state_storage(implementation.initial_convolution, convolution_elements,
-                                  implementation.vulkan_context->blob_allocator())
+                                  implementation.opt.blob_vkallocator)
             || !create_state_storage(implementation.initial_recurrent, recurrent_elements,
-                                     implementation.vulkan_context->blob_allocator()))
+                                     implementation.opt.blob_vkallocator))
         {
             complete_transaction();
             return false;
@@ -700,9 +714,9 @@ bool RecurrentState_vulkan::begin_transaction(size_t expected_rows) noexcept
         for (size_t index = 0; index < snapshot_count; ++index)
         {
             if (!create_state_storage(implementation.convolution_snapshots[index], convolution_elements,
-                                      implementation.vulkan_context->blob_allocator())
+                                      implementation.opt.blob_vkallocator)
                 || !create_state_storage(implementation.recurrent_snapshots[index], recurrent_elements,
-                                         implementation.vulkan_context->blob_allocator()))
+                                         implementation.opt.blob_vkallocator))
             {
                 complete_transaction();
                 return false;
@@ -898,15 +912,18 @@ bool RecurrentState_vulkan::download(std::vector<float>& convolution,
     return downloaded;
 }
 
+uint64_t RecurrentState_vulkan::staging_bytes() const noexcept
+{
+    return vkmat_allocated_bytes(d->zero_convolution) + vkmat_allocated_bytes(d->zero_recurrent)
+           + vkmat_allocated_bytes(d->cpu_convolution) + vkmat_allocated_bytes(d->cpu_recurrent);
+}
+
 uint64_t RecurrentState_vulkan::allocated_bytes() const noexcept
 {
     const Implementation& implementation = *d;
     uint64_t bytes = vkmat_allocated_bytes(implementation.convolution)
                      + vkmat_allocated_bytes(implementation.recurrent)
-                     + vkmat_allocated_bytes(implementation.zero_convolution)
-                     + vkmat_allocated_bytes(implementation.zero_recurrent)
-                     + vkmat_allocated_bytes(implementation.cpu_convolution)
-                     + vkmat_allocated_bytes(implementation.cpu_recurrent)
+                     + staging_bytes()
                      + vkmat_allocated_bytes(implementation.initial_convolution)
                      + vkmat_allocated_bytes(implementation.initial_recurrent);
     for (const ncnn::VkMat& snapshot : implementation.convolution_snapshots)
@@ -1366,10 +1383,25 @@ const ncnn::Option& GatedDeltaNet_vulkan::option() const noexcept
     return d->opt;
 }
 
+void GatedDeltaNet_vulkan::get_workspace_columns(size_t rows, uint32_t& fused, uint32_t& conv, uint32_t& recurrent) const noexcept
+{
+    fused = d->fused_columns;
+    recurrent = d->value_size;
+    const bool parallel = rows >= 8 && rows >= d->convolution_kernel_size && d->conv_par && d->conv_hist;
+    conv = parallel ? (d->rule_multi ? d->convolution_size : fused) : 0;
+}
+
+bool GatedDeltaNet_vulkan::needs_bf16_staging() const noexcept
+{
+    // Keep the upper bound for mixed projections. The fused path only
+    // materializes BF16 activations for cooperative matrix kernels.
+    return d->projections || d->fused_input->use_cm2() || d->output_projection->use_cm2();
+}
+
 bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& cache,
                                           size_t token_count, ncnn::VkMat& projected,
                                           ncnn::VkCompute& command, RecurrentWork_vulkan& work,
-                                          bool apply_input_rms_norm, bool window_mode) const
+                                          bool apply_input_rms_norm, bool window_mode, VkWorkspace* scratch) const
 {
     Implementation& implementation = *d;
     auto& pending = *work.d;
@@ -1419,21 +1451,28 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
         recurrent_state = implementation.window_recurrent;
     }
 
-    pending.fused.create(static_cast<int>(implementation.fused_columns), static_cast<int>(token_count),
+    if (scratch)
+    {
+        if (token_count >= 8 && apply_input_rms_norm) pending.row_scale = scratch->view(VkWorkspace::RowScale);
+        pending.fused = scratch->view(VkWorkspace::Fused);
+        pending.recurrent_output = scratch->view(VkWorkspace::Attended);
+        pending.projected = scratch->view(VkWorkspace::Branch);
+    }
+    uint32_t fused, parallel_columns, recurrent;
+    get_workspace_columns(token_count, fused, parallel_columns, recurrent);
+    pending.fused.create(static_cast<int>(fused), static_cast<int>(token_count),
                          sizeof(float), implementation.vulkan_context->blob_allocator());
-    pending.recurrent_output.create(static_cast<int>(implementation.value_size), static_cast<int>(token_count),
+    pending.recurrent_output.create(static_cast<int>(recurrent), static_cast<int>(token_count),
                                     sizeof(float), implementation.vulkan_context->blob_allocator());
     pending.projected.create(static_cast<int>(implementation.output_columns), static_cast<int>(token_count),
                              sizeof(float), implementation.vulkan_context->blob_allocator());
 
-    // Prefill spreads conv over (channel, token); sequential kernel stays for decode/short chunks.
-    const bool par_conv = implementation.conv_par && implementation.conv_hist && token_count >= 8
-                          && token_count >= implementation.convolution_kernel_size;
-    const bool compact_conv = par_conv && implementation.rule_multi != nullptr;
-    const uint32_t conv_stride = compact_conv ? implementation.convolution_size : implementation.fused_columns;
+    const bool par_conv = parallel_columns != 0;
+    const uint32_t conv_stride = par_conv ? parallel_columns : fused;
     const bool use_fused_conv = !par_conv && implementation.conv_fused;
     if (par_conv)
     {
+        if (scratch) pending.conv_out = scratch->view(VkWorkspace::Conv);
         pending.conv_out.create(static_cast<int>(conv_stride), static_cast<int>(token_count),
                                 sizeof(float), implementation.vulkan_context->blob_allocator());
     }

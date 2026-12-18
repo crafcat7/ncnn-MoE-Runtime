@@ -12,6 +12,22 @@
 namespace ncnn {
 namespace moe {
 
+// A view into an aligned file request. The caller owns the destination and
+// checks its address alignment separately. An EOF short read is sufficient
+// only if it includes the complete prefix and payload.
+struct FileReadRange
+{
+    uint64_t aligned_offset;
+    uint64_t prefix_size;
+    uint64_t payload_size;
+    uint64_t request_size;
+
+    NCNN_MOE_NODISCARD bool init(uint64_t offset, uint64_t size, uint64_t offset_alignment,
+                                 uint64_t length_alignment) noexcept;
+    NCNN_MOE_NODISCARD uint64_t required_size() const noexcept
+    { return prefix_size + payload_size; }
+};
+
 class MappedFileRange final : public std::enable_shared_from_this<MappedFileRange>
 {
 public:

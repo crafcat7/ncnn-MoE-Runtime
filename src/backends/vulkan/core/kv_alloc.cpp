@@ -58,6 +58,11 @@ void VkKvAllocator::clear()
     pool->clear();
 }
 
+VkPoolUsage VkKvAllocator::usage() const
+{
+    return pool->usage();
+}
+
 uint64_t VkKvAllocator::add_reclaimer(ReclaimFunc fn, void* userdata)
 {
     if (!fn)

@@ -143,22 +143,18 @@ bool single_row_input(const ncnn::VkMat& input, uint32_t columns)
         ;
 }
 
-void record_matvec(const ncnn::Pipeline* pipeline, bool bfloat16,
+void record_matvec(const std::shared_ptr<ncnn::Pipeline>& pipeline, bool bfloat16,
                    uint32_t input_columns, uint32_t output_columns, bool has_bias,
                    const ncnn::VkMat& input, const ncnn::VkMat& weights,
                    const ncnn::VkMat& bias, ncnn::VkMat& output, ncnn::VkCompute& command)
 {
-    std::vector<ncnn::vk_constant_type> constants(3);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(3);
     constants[0].u32 = input_columns;
     constants[1].u32 = output_columns;
     constants[2].u32 = has_bias ? 1 : 0;
 
-    ncnn::VkMat dispatch;
-    const uint64_t outputs_per_group = bfloat16 ? 2 : 1;
-    dispatch.w = static_cast<int>(((static_cast<uint64_t>(output_columns) + outputs_per_group - 1) / outputs_per_group) * 128);
-    dispatch.h = 1;
-    dispatch.c = 1;
-    command.record_pipeline_readonly(pipeline, {input, weights, bias, output}, {1, 0, 0, 0}, constants, dispatch);
+    const uint32_t groups = bfloat16 ? (output_columns + 1) / 2 : output_columns;
+    record_dispatch(command, pipeline, {input, weights, bias, output}, {1, 0, 0, 0}, constants, groups);
 }
 
 ncnn::VkMat aligned_row_view(const ncnn::VkMat& source,
@@ -466,7 +462,7 @@ int Linear::forward(const ncnn::VkMat& input, ncnn::VkMat& output,
             return -100;
 
         const auto& ip = *static_cast<const ncnn::InnerProduct_vulkan*>(d->layer);
-        record_matvec(d->single_row_pipeline.get(), false, d->input_columns, d->output_columns,
+        record_matvec(d->single_row_pipeline, false, d->input_columns, d->output_columns,
                       d->has_bias, input, ip.weight_data_gpu, ip.bias_data_gpu, dst, cmd);
         output = dst;
         return 0;

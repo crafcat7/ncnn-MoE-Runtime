@@ -1,6 +1,7 @@
 #include "backends/vulkan/net/memory.h"
 
 #include "backends/vulkan/core/context.h"
+#include "backends/vulkan/core/memory.h"
 #include "backends/vulkan/expert/backend.h"
 #include "backends/vulkan/expert/bank.h"
 #include "backends/vulkan/layer/attention_vulkan.h"
@@ -8,10 +9,12 @@
 #include "backends/vulkan/layer/latentattention_vulkan.h"
 #include "backends/vulkan/layer/mamba2_vulkan.h"
 #include "backends/vulkan/layer/qsaattention_vulkan.h"
+#include "backends/vulkan/layer/qsalayout.h"
 #include "backends/vulkan/layer/router_vulkan.h"
 #include "backends/vulkan/linear/linear.h"
+#include "backends/vulkan/net/residual_layer.h"
 #include "backends/vulkan/net/segment.h"
-#include "engine/graphresources.h"
+#include "backends/vulkan/net/workspaceplan.h"
 #include "graph/compiledmodel.h"
 #include "graph/compiler.h"
 #include "graph/memoryplan.h"
@@ -60,13 +63,13 @@ static uint64_t const_buf_size(std::initializer_list<uint64_t> buffers,
 // Recurrent mixers (Gated DeltaNet and Mamba2) share the convolution and
 // recurrent state shapes; only their kernel formulas differ.
 static uint64_t recurrent_state_size(const CompiledModel& compiled,
-                                     const AttentionBlockPlan& attention) noexcept
+                                     const AttentionBlockPlan& attention, uint64_t alignment) noexcept
 {
     const uint64_t convolution = saturating_multiply_u64(saturating_multiply_u64(mamba2_plan_size(attention).conv, attention.convolution_kernel_size), sizeof(float));
     const uint64_t recurrent = saturating_multiply_u64(saturating_multiply_u64(attention.head_count, attention.head_dimension),
                                                        static_cast<uint64_t>(attention.value_head_dimension) * sizeof(float));
     // Cached decode keeps the live state and an initial transaction copy.
-    return saturating_multiply_u64(saturating_add_u64(convolution, recurrent),
+    return saturating_multiply_u64(saturating_add_u64(align_page_size(convolution, alignment), align_page_size(recurrent, alignment)),
                                    static_cast<uint64_t>(std::max(1u, compiled.opt.num_concurrent_sessions)) * 2);
 }
 
@@ -100,6 +103,19 @@ static uint64_t attn_init_size(const CompiledModel& compiled,
                                    std::max(1u, compiled.opt.num_concurrent_sessions));
 }
 
+static bool get_qsa_layout(const CompiledModel& compiled, const AttentionBlockPlan& attention,
+                           uint64_t tokens, QsaCacheLayout& layout) noexcept
+{
+    uint32_t max_range = UINT32_MAX;
+    if (attention.vulkan_attention_operator != invalid_compiled_operator_handle)
+    {
+        const auto& op = compiled.operators.at(attention.vulkan_attention_operator).qsa_attention;
+        if (op)
+            max_range = op->context()->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange;
+    }
+    return layout.init(attention, tokens, max_range);
+}
+
 static uint64_t attention_session_state_size(const CompiledModel& compiled,
                                              const AttentionBlockPlan& attention,
                                              uint32_t device_index,
@@ -108,29 +124,17 @@ static uint64_t attention_session_state_size(const CompiledModel& compiled,
 {
     const uint64_t sessions = std::max(1u, compiled.opt.num_concurrent_sessions);
     if (attention.kind == AttentionKind::GatedDeltaNet || attention.kind == AttentionKind::Mamba2)
-        return recurrent_state_size(compiled, attention) / sessions;
+        return recurrent_state_size(compiled, attention, gpu_buffer_alignment(compiled, device_index)) / sessions;
     if (attention.kind == AttentionKind::Standard)
     {
         if (has_flag(attention.flags, AttentionBlockQsa))
         {
-            uint64_t capacity = 16;
+            QsaCacheLayout layout;
             const uint64_t tokens = context_tokens == 0 ? default_prefill_rows : context_tokens;
-            while (capacity < tokens)
-                capacity = saturating_multiply_u64(capacity, 2);
-            const uint64_t key = saturating_multiply_u64(attention.kv_head_count, attention.head_dimension);
-            const uint64_t kv = saturating_multiply_u64(saturating_multiply_u64(capacity, key),
-                                                        attention.kv_cache_dtype == DType::BFloat16 ? sizeof(uint16_t) * 2 : sizeof(float) * 2);
-            const uint64_t blocks = std::max<uint64_t>(1, capacity / std::max(1u, attention.compression_ratio));
-            const uint64_t index_raw_elem = (attention.kv_cache_dtype == DType::BFloat16
-                                             && (attention.index_head_dimension & 1u) == 0)
-                                                ? sizeof(uint16_t)
-                                                : sizeof(float);
-            const uint64_t index_raw = saturating_multiply_u64(saturating_multiply_u64(capacity, attention.index_head_dimension), index_raw_elem);
-            const uint64_t index_pool = saturating_multiply_u64(saturating_multiply_u64(blocks, attention.index_head_dimension), sizeof(float));
-            return saturating_add_u64(kv, saturating_add_u64(index_raw, index_pool));
+            return get_qsa_layout(compiled, attention, tokens, layout) ? layout.bytes() : UINT64_MAX;
         }
         // The planner sizes contiguous K/V from context_tokens and the runtime
-        // allocates it once from the staging arena. Reserving the same bytes as
+        // allocates it once from the KV pool. Reserving the same bytes as
         // session state would back a second copy of the cache.
         if (attention.sliding_window == 0)
             return 0;
@@ -194,31 +198,14 @@ static uint32_t graph_node_device(const CompiledModel& model, const Net& graph,
                : model.opt.vulkan_device_index;
 }
 
-static uint32_t effective_submission_rows(const CompiledModel& model, uint32_t override_rows = 0) noexcept
+static bool has_resident_chain(const CompiledModel& model, const Net& graph)
 {
-    if (override_rows != 0)
-        return override_rows;
-    if (model.graph_resources)
-    {
-        // Live replanning may narrow the budget, but a copied model that
-        // overrides the prepared value must not inherit a wider one.
-        const uint32_t live = static_cast<uint32_t>(model.graph_resources->resident_submission_rows.load());
-        if (live != 0)
-            return model.resident_submission_rows != 0
-                       ? std::min(live, model.resident_submission_rows)
-                       : live;
-    }
-    return model.resident_submission_rows;
+    return &graph == &model.net && !graph.layer_plans.empty() && model.submission_rows() != 0;
 }
 
-static bool graph_has_resident_chain(const CompiledModel& model, const Net& graph, uint32_t submission_rows_override = 0)
+static bool has_expert_banks(const CompiledModel& model, const Net& graph)
 {
-    return &graph == &model.net && effective_submission_rows(model, submission_rows_override) != 0 && !graph.layer_plans.empty();
-}
-
-static bool graph_has_expert_banks(const CompiledModel& model, const Net& graph, uint32_t submission_rows_override = 0)
-{
-    return graph_has_resident_chain(model, graph, submission_rows_override) && model.resident_bank_layers != 0
+    return has_resident_chain(model, graph) && model.resident_bank_layers != 0
            && model.gpu_expert_bank_plans.size() == graph.layer_plans.size();
 }
 
@@ -230,7 +217,7 @@ static uint64_t graph_tensor_elements(const CompiledModel& model, const Net& gra
     // into one output. The ExpertGroup tensor is not materialized there.
     if (tensor.lifetime != BlobLifetime::Activation)
         return 0;
-    if (producer.kind == LayerKind::ExpertGroup && graph_has_expert_banks(model, graph))
+    if (producer.kind == LayerKind::ExpertGroup && has_expert_banks(model, graph))
         return 0;
     uint64_t elements = 1;
     for (size_t dimension = 0; dimension < tensor.shape.size(); ++dimension)
@@ -255,7 +242,10 @@ static Result<void> append_graph_buffer(std::vector<GraphMemoryBuffer>& buffers,
 {
     if (elements == 0)
         return {};
-    const uint64_t bytes = saturating_multiply_u64(elements, element_size);
+    // Independent requests may each open a page. Never rely on packing
+    // across operators to make admission succeed. Internal packed views
+    // are priced once through their parent, with the shader layout intact.
+    const uint64_t bytes = align_page_size(saturating_multiply_u64(elements, element_size), alignment);
     if (bytes == UINT64_MAX || buffers.size() >= UINT32_MAX)
         return Error{ErrorCode::InvalidArgument, "Vulkan graph memory shape exceeds the allocation range"};
     buffers.push_back({static_cast<uint32_t>(buffers.size()), device, bytes, alignment, first, last});
@@ -605,6 +595,7 @@ AttentionConfig_vulkan attn_vk_config(const CompiledModel& compiled,
     config.rope_active = plan.rope_active;
     config.activation_dtype = compiled.descriptor.activation_dtype;
     config.kv_cache_dtype = plan.kv_cache_dtype;
+    config.has_norm_bias = plan.pre_attention_norm_bias != invalid_tensor_handle;
     config.kv_dtype = kv_device_dtype(plan.kv_cache_dtype, device_index);
     config.optimization_flags = compiled.opt.optimization_flags;
     if (has_flag(plan.flags, AttentionBlockSink))
@@ -789,7 +780,7 @@ uint64_t attn_vk_size(const CompiledModel& compiled,
                                     static_cast<uint64_t>(attention.head_count) * sizeof(float),
                                     static_cast<uint64_t>(attention.value_head_dimension) * sizeof(float)},
                                    alignment);
-        state = recurrent_state_size(compiled, attention);
+        state = recurrent_state_size(compiled, attention, alignment);
     }
     else if (attention.kind == AttentionKind::Mamba2)
     {
@@ -807,7 +798,7 @@ uint64_t attn_vk_size(const CompiledModel& compiled,
                                     static_cast<uint64_t>(attention.head_count) * sizeof(float),
                                     mamba.inner * sizeof(float)},
                                    alignment);
-        state = recurrent_state_size(compiled, attention);
+        state = recurrent_state_size(compiled, attention, alignment);
         return saturating_add_u64(saturating_add_u64(input, out_size), saturating_add_u64(constants, state));
     }
     else
@@ -864,9 +855,6 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
     const uint64_t expanded = saturating_multiply_u64(hidden, copies);
     const uint64_t rank = descriptor.hyper_connection_low_rank;
     const uint64_t rows = std::max<uint64_t>(1, default_prefill_rows);
-    uint64_t capacity = 1;
-    while (capacity < rows)
-        capacity = saturating_multiply_u64(capacity, 2);
 
     uint64_t peak_layer_elements = 0;
     uint64_t persistent_states = 0;
@@ -931,34 +919,23 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
             const uint64_t key = saturating_multiply_u64(attention.kv_head_count, attention.head_dimension);
             const uint64_t index = saturating_multiply_u64(static_cast<uint64_t>(attention.index_head_count) + 1,
                                                            attention.index_head_dimension);
-            const uint64_t ratio = std::max<uint64_t>(1, attention.compression_ratio);
+            QsaCacheLayout layout;
+            if (!get_qsa_layout(compiled, attention, rows, layout))
+            {
+                persistent_states = UINT64_MAX;
+                return;
+            }
+            // Score scratch covers a partial final block. The cache stores
+            // only complete pooled rows, with one minimum backing row.
+            const uint64_t capacity = layout.kv.rows;
+            const uint64_t ratio = layout.compression_ratio;
             const uint64_t blocks = capacity / ratio + (capacity % ratio != 0);
             elements = saturating_add_u64(elements,
                                           saturating_add_u64(saturating_multiply_u64(query, 4),
                                                              saturating_add_u64(saturating_multiply_u64(key, 3),
                                                                                 saturating_add_u64(saturating_multiply_u64(index, 2), saturating_add_u64(hidden, blocks + 2)))));
-            const uint64_t kv_element_size = attention.kv_cache_dtype == DType::BFloat16 ? sizeof(uint16_t) : sizeof(float);
-            const uint64_t kv = saturating_multiply_u64(saturating_multiply_u64(capacity, key), kv_element_size * 2);
-            const uint64_t index_raw_elem = (attention.kv_cache_dtype == DType::BFloat16
-                                             && (attention.index_head_dimension & 1u) == 0)
-                                                ? sizeof(uint16_t)
-                                                : sizeof(float);
-            const uint64_t index_raw = saturating_multiply_u64(saturating_multiply_u64(capacity, attention.index_head_dimension), index_raw_elem);
-            const uint64_t index_pool = saturating_multiply_u64(saturating_multiply_u64(std::max<uint64_t>(1, blocks),
-                                                                                        attention.index_head_dimension),
-                                                                sizeof(float));
-            const uint64_t index_state = saturating_add_u64(index_raw, index_pool);
-            uint64_t state = saturating_add_u64(kv, index_state);
-            if (attention.vulkan_attention_operator != invalid_compiled_operator_handle)
-            {
-                const auto& qsa = compiled.operators.at(attention.vulkan_attention_operator).qsa_attention;
-                if (qsa)
-                    state = std::max(state, qsa->initial_state_bytes());
-            }
-            // A growing QSA cache keeps its old prefix and replacement buffers
-            // alive together through the fence. Reserve two default chunks,
-            // rather than the model's maximum context length.
-            persistent_states = saturating_add_u64(persistent_states, saturating_multiply_u64(state, 2));
+            // Keep the existing two-generation allowance through the fence.
+            persistent_states = saturating_add_u64(persistent_states, saturating_multiply_u64(layout.bytes(), 2));
             for (TensorHandle weight : {attention.query_weight, attention.key_weight, attention.value_weight,
                                         attention.qsa_query_key_weight, attention.output_gate_weight,
                                         attention.output_weight})
@@ -1014,7 +991,7 @@ uint64_t vulkan_pending_reserve(const CompiledModel& compiled,
 {
     for (const GpuResourcePlan& plan : compiled.memory_plan.gpu_devices)
         if (plan.initial.device_index == device_index)
-            return gpu_exec_reserve(plan);
+            return plan.execution_size();
     if (compiled.gated_residual_chain)
     {
         const GpuResourceRequest request = gated_residual_resources(compiled, device_index);
@@ -1149,9 +1126,9 @@ ResourcePlanner::ResourcePlanner(CompiledModel& model, const CompilerOption& opt
     {
         GpuResourceSnapshot initial = live_gpu_resources(model, device);
         const bool direct_allowance = opt.gpu_resources.empty() && opt.gpu_heap_budget != 0;
+        const uint64_t baseline = direct_allowance ? initial.heap_usage : 0;
         if (direct_allowance)
         {
-            usage_baselines[device] = initial.heap_usage;
             initial.heap_budget = initial.heap_budget > initial.heap_usage ? initial.heap_budget - initial.heap_usage : 0;
             initial.heap_budget = std::min(initial.heap_budget, opt.gpu_heap_budget);
             initial.heap_usage = 0;
@@ -1169,32 +1146,26 @@ ResourcePlanner::ResourcePlanner(CompiledModel& model, const CompilerOption& opt
         if (has_flag(opt.flags, BackendVulkanExperts)
             && !has_flag(model.opt.flags, OptionDisableGpuExpertExecution))
             reserve = std::max(reserve, minimum_gpu_expert_reserve(model, device));
-        GpuResourcePlan plan = make_gpu_resource_plan(initial, model.opt.num_concurrent_sessions, reserve);
+        GpuResourcePlan plan(initial, model.opt.num_concurrent_sessions, reserve);
+        plan.usage_baseline = baseline;
         if (has_flag(opt.flags, BackendVulkanExperts) && !has_flag(model.opt.flags, OptionDisableGpuExpertExecution))
-            commit_gpu_resources(plan, {0, 0, expert_wave_workspace_size(model, device)});
+            plan.commit({0, 0, expert_wave_workspace_size(model, device)});
         model.memory_plan.gpu_devices.push_back(plan);
     }
 }
 
-bool ResourcePlanner::can_admit(uint32_t device, GpuResourceRequest request) const
+bool ResourcePlanner::check_budget(uint32_t device, GpuResourceRequest request) const
 {
     const GpuResourcePlan* plan = find(device);
-    GpuResourceSnapshot live = live_gpu_resources(model, device);
-    const auto baseline = usage_baselines.find(device);
-    if (baseline != usage_baselines.end())
-    {
-        live.heap_budget = live.heap_budget > baseline->second ? live.heap_budget - baseline->second : 0;
-        live.heap_usage = live.heap_usage > baseline->second ? live.heap_usage - baseline->second : 0;
-    }
-    return plan && can_admit_gpu_resources(*plan, live, request);
+    return plan && plan->check_budget(live_gpu_resources(model, device), request);
 }
 
 // Allocation has already happened. Only the additional unallocated state
 // and workspace belong in the live check; the preflight checked weights.
-bool ResourcePlanner::allocation_fits(uint32_t device, GpuResourceRequest request) const
+bool ResourcePlanner::check_allocation(uint32_t device, GpuResourceRequest request) const
 {
     request.persistent_size = 0;
-    return can_admit(device, request);
+    return check_budget(device, request);
 }
 
 bool ResourcePlanner::explicit_cache_reserve(uint32_t device) const
@@ -1214,7 +1185,7 @@ void ResourcePlanner::commit(uint32_t device, GpuResourceRequest request)
 {
     for (GpuResourcePlan& plan : model.memory_plan.gpu_devices)
         if (plan.initial.device_index == device)
-            commit_gpu_resources(plan, request);
+            plan.commit(request);
 }
 
 const GpuResourcePlan* ResourcePlanner::find(uint32_t device) const
@@ -1239,7 +1210,7 @@ Result<bool> prepare_resource_group(CompiledModel& model, ResourcePlanner& resou
     if (request.persistent_size == 0)
         return false;
     const std::string location = operation + " on device " + std::to_string(device);
-    if (!resources.can_admit(device, request))
+    if (!resources.check_budget(device, request))
     {
         if (allow_budget_fallback)
             return false;
@@ -1254,8 +1225,7 @@ Result<bool> prepare_resource_group(CompiledModel& model, ResourcePlanner& resou
         previous_layer = *layer;
     const auto prepared = prepare(userdata);
     const bool executable = prepared && supported(userdata);
-    const bool allocation_fits = executable && resources.allocation_fits(device, request);
-    if (!prepared || !executable || !allocation_fits)
+    if (!executable || !resources.check_allocation(device, request))
     {
         model.operators = std::move(previous);
         if (layer)
@@ -1505,8 +1475,9 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
                                               const Layer& node, uint32_t rows, uint32_t context_tokens,
                                               uint32_t sequence_count,
                                               uint64_t alignment, uint32_t first, uint32_t last,
-                                              std::vector<GraphMemoryBuffer>& buffers)
+                                              std::vector<GraphMemoryBuffer>& buffers, VkWorkspaceMode mode = VkWorkspaceMode::Dynamic)
 {
+    const bool packed_submission = mode == VkWorkspaceMode::Packed;
     const uint32_t device = graph_node_device(model, graph, node);
     const uint64_t hidden = model.descriptor.hidden_size;
     const auto add = [&](uint64_t columns, uint64_t count = 0) {
@@ -1555,9 +1526,12 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
         std::vector<uint64_t> elements;
         if (attention.kind == AttentionKind::GatedDeltaNet)
         {
-            elements = GatedDeltaNet_vulkan::scratch_elements(attention.head_count, attention.kv_head_count,
-                                                              attention.head_dimension, attention.value_head_dimension,
-                                                              attention.delta_gate_channels, rows);
+            // Once all fixed views are bound, only BF16 staging can remain.
+            const auto& delta = model.operators.at(attention.gated_delta_vulkan_operator).gated_delta;
+            if (!packed_submission || !delta || delta->needs_bf16_staging())
+                elements = GatedDeltaNet_vulkan::scratch_elements(attention.head_count, attention.kv_head_count,
+                                                                  attention.head_dimension, attention.value_head_dimension,
+                                                                  attention.delta_gate_channels, rows, packed_submission);
             // FP8 DeltaNet projections own one quantized activation copy per
             // recording, both for the fused input slices and the output.
             for (TensorHandle weight : {attention.delta_qkv_weight, attention.delta_z_weight,
@@ -1598,7 +1572,8 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
                 return Error{ErrorCode::InvalidArgument, "Vulkan Attention KV device is invalid"};
             const bool flash = op && op->flash_ok();
             elements = Attention_vulkan::scratch_elements(attn_vk_config(model, attention, device),
-                                                          rows, context_tokens, sequence_count, kv_size, direct_ring, flash);
+                                                          rows, context_tokens, sequence_count, kv_size, direct_ring,
+                                                          flash && rows > 1, op && op->uses_packed_qkv(rows) ? mode : VkWorkspaceMode::Dynamic, alignment);
             for (TensorHandle weight : {attention.query_weight, attention.key_weight, attention.value_weight,
                                         attention.output_gate_weight, attention.output_weight})
             {
@@ -1609,7 +1584,7 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
         }
         else if (attention.kind == AttentionKind::Standard)
         {
-            elements = QsaAttention_vulkan::scratch_elements(attention, model.descriptor.hidden_size, rows, context_tokens);
+            elements = QsaAttention_vulkan::scratch_elements(attention, model.descriptor.hidden_size, rows, context_tokens, packed_submission);
             // FP8 QSA projections own one quantized activation copy per
             // recording; each is sized to that projection's input columns.
             for (TensorHandle weight : {attention.query_weight, attention.key_weight, attention.value_weight,
@@ -1647,7 +1622,7 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
     {
         const bool routed = node.kind == LayerKind::ExpertGroup;
         const bool shared = node.kind == LayerKind::SharedExpertGroup;
-        if (routed && graph_has_expert_banks(model, graph)
+        if (routed && has_expert_banks(model, graph)
             && node.plan_index < model.resident_bank_layers)
         {
             const ExpertBankPlan_vulkan& bank = model.gpu_expert_bank_plans[node.plan_index];
@@ -1660,7 +1635,7 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
             return {};
         }
         const bool segment_input = graph_has_gpu_segment(model, graph, node.plan_index);
-        if (node.kind == LayerKind::DenseFfn && graph_has_resident_chain(model, graph))
+        if (!packed_submission && node.kind == LayerKind::DenseFfn && has_resident_chain(model, graph))
         {
             auto branch = add(hidden);
             if (!branch)
@@ -1684,7 +1659,19 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
                                     || (shared && model.operators.at(layer.moe.fused_shared_input_bfloat16_operator).bfloat16)
                                     || (routed && expert.gate_up_weight != invalid_tensor_handle && dtype == DType::BFloat16
                                         && model.weights.at(expert.down_weight).dtype == DType::BFloat16);
-        const bool qnk = model.operators.at(expert.vulkan_operator).qnk_expert
+        const auto& native = model.operators.at(expert.vulkan_operator).qnk_expert;
+        if (packed_submission && native)
+        {
+            if (rows >= 16 && native->use_cm2())
+            {
+                auto norm = add((hidden + 1) / 2);
+                if (!norm)
+                    return norm.error();
+            }
+            if (native->workspace_plan(rows))
+                return {};
+        }
+        const bool qnk = native
                          || dtype == DType::Int4 || dtype == DType::MxFp4 || is_qnk_dtype(dtype) || dtype == DType::Float32
                          || (dtype == DType::BFloat16 && !fused_bfloat16);
         if (intermediate > UINT32_MAX / 2)
@@ -1700,7 +1687,13 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
                                             || static_cast<bool>(model.operators.at_weight(expert.up_weight).float8)
                                             || static_cast<bool>(model.operators.at_weight(expert.down_weight).float8));
         std::vector<uint64_t> scratch;
-        if (qnk)
+        // The same local plan supplies the reservation and the recorded views.
+        const auto* packed = node.kind == LayerKind::DenseFfn && count == 1 && native && has_resident_chain(model, graph)
+                                 ? native->workspace_plan(1)
+                                 : nullptr;
+        if (packed)
+            scratch = {packed->elements()};
+        else if (qnk)
             scratch = QnkExpert_vulkan::scratch_elements(width, model.descriptor.hidden_size,
                                                          expert.gate_up_weight == invalid_tensor_handle, router_gate, count);
         else if (fp8_chain)
@@ -1776,7 +1769,7 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
                     return ret.error();
             }
         }
-        if (shared && segment_input && !graph_has_expert_banks(model, graph))
+        if (shared && segment_input && !has_expert_banks(model, graph))
         {
             // Non-bank recorded tails retain aggregate + shared before
             // adding the residual. Bank recording folds both additions into
@@ -1798,57 +1791,103 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
     return {};
 }
 
+// Recording boundaries indexed by the compiled layer, independent of node order.
+struct LayerSchedule
+{
+    LayerId attention = invalid_layer_id;
+    LayerId combine = invalid_layer_id;
+    uint32_t shared_begin = UINT32_MAX;
+    uint32_t finish = 0;
+    bool fused = false;
+};
+
 static Result<void> append_graph_region_memory(const CompiledModel& model, const Net& graph,
                                                uint32_t rows, uint32_t logits_rows,
                                                uint32_t context_tokens, uint32_t sequence_count, uint32_t node_offset,
                                                std::vector<GraphMemoryBuffer>& buffers,
                                                std::vector<GraphMemorySubmission>& submissions,
-                                               uint32_t submission_rows_override = 0)
+                                               uint32_t submission_rows, uint64_t packed_bytes = 0, bool split_fallback = false,
+                                               const std::vector<VkWorkspacePlan>* moe_fallback = nullptr)
 {
     if (graph.layers.empty())
         return {};
-    std::vector<uint32_t> positions(graph.layers.size());
-    for (uint32_t position = 0; position < graph.order.size(); ++position)
-        positions[graph.order[position]] = node_offset + position;
-    const uint32_t submission_rows = effective_submission_rows(model, submission_rows_override);
     const bool resident_chain = &graph == &model.net && submission_rows != 0 && !graph.layer_plans.empty();
+    const bool packed_moe = model.gated_residual_chain && packed_bytes && !resident_chain;
+    const bool overlap = moe_fallback || has_flag(model.opt.optimization_flags, OptimizationVulkanSharedExpertOverlap);
+    const auto shared_source = moe_fallback ? LayerKind::Attention : LayerKind::ExpertGroup;
+    std::vector<uint32_t> positions(graph.layers.size());
+    std::vector<LayerSchedule> schedule(graph.layer_plans.size());
+    LayerId head = invalid_layer_id;
+    for (uint32_t i = 0; i < graph.order.size(); ++i)
+    {
+        const auto& node = graph.layers[graph.order[i]];
+        positions[node.id] = node_offset + i;
+        if (node.kind == LayerKind::LmHead) head = node.id;
+        if (node.plan_index >= schedule.size()) continue;
+        auto& layer = schedule[node.plan_index];
+        if (node.kind == LayerKind::Attention) layer.attention = node.id;
+        if (node.kind == LayerKind::Combine || node.kind == LayerKind::DenseFfn) layer.combine = node.id;
+        if (overlap && node.kind == shared_source && node.backend == ExecutionBackend::Vulkan)
+            layer.shared_begin = std::min(layer.shared_begin, positions[node.id]);
+    }
     if (resident_chain)
     {
-        const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(graph.layer_plans.size(),
-                                                                      std::max(1u, submission_rows / std::max(1u, rows))));
-        std::vector<LayerId> attention(graph.layer_plans.size(), invalid_layer_id);
-        std::vector<LayerId> combine(graph.layer_plans.size(), invalid_layer_id);
-        LayerId head = invalid_layer_id;
-        for (const Layer& node : graph.layers)
-        {
-            if (node.kind == LayerKind::LmHead)
-                head = node.id;
-            if (node.plan_index >= graph.layer_plans.size())
-                continue;
-            if (node.kind == LayerKind::Attention)
-                attention[node.plan_index] = node.id;
-            if (node.kind == LayerKind::Combine || node.kind == LayerKind::DenseFfn)
-                combine[node.plan_index] = node.id;
-        }
+        const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(schedule.size(), std::max(1u, submission_rows / std::max(1u, rows))));
         for (uint32_t first = 0; first < graph.layer_plans.size(); first += chunk)
         {
             const uint32_t last = std::min<uint32_t>(static_cast<uint32_t>(graph.layer_plans.size()), first + chunk) - 1;
-            const LayerId finish = last + 1 == graph.layer_plans.size() ? head : combine[last];
-            if (attention[first] == invalid_layer_id || finish == invalid_layer_id)
+            const LayerId finish = last + 1 == graph.layer_plans.size() ? head : schedule[last].combine;
+            if (schedule[first].attention == invalid_layer_id || finish == invalid_layer_id)
                 return Error{ErrorCode::InvalidModel, "resident graph has no recording boundary"};
-            const uint32_t device = graph_node_device(model, graph, graph.layers[attention[first]]);
-            submissions.push_back({device, positions[attention[first]], positions[finish]});
+            const uint32_t device = graph_node_device(model, graph, graph.layers[schedule[first].attention]);
+            submissions.push_back({device, positions[schedule[first].attention], positions[finish]});
             // One zeroed validation word is shared by the entire chunk. Its
             // blob allocation is rounded to the real device alignment; host
             // upload/download slots use the separate staging allocator.
-            if (graph_has_expert_banks(model, graph))
+            if (has_expert_banks(model, graph)
+                && std::any_of(graph.layer_plans.begin() + first, graph.layer_plans.begin() + last + 1,
+                               [](const CompiledLayerPlan& layer) { return layer.dense_ffn.down_weight == invalid_tensor_handle; }))
             {
                 const uint64_t alignment = std::max<uint64_t>(4, gpu_buffer_alignment(model, device));
                 auto flag = append_graph_buffer(buffers, device, alignment, alignment,
-                                                positions[attention[first]], positions[finish], 1);
+                                                positions[schedule[first].attention], positions[finish], 1);
                 if (!flag)
                     return flag.error();
             }
+        }
+        if (packed_bytes)
+        {
+            // All fixed segments share the parent's page budget and span
+            // every fence. The initial upload and private
+            // operator temporaries retire with the chunk that recorded them.
+            const uint32_t device = submissions.front().device_index;
+            const uint64_t alignment = std::max<uint64_t>(4, gpu_buffer_alignment(model, device));
+            const uint32_t first = submissions.front().first_node;
+            const uint32_t last = submissions.back().last_node;
+            auto ret = append_graph_buffer(buffers, device, packed_bytes, alignment, first, last, 1);
+            if (!ret)
+                return ret.error();
+            const uint64_t hidden = model.descriptor.hidden_size;
+            ret = append_graph_buffer(buffers, device, hidden * rows, alignment, first, first);
+            if (!ret)
+                return ret.error();
+            if (logits_rows < rows && (hidden * sizeof(float)) % alignment)
+            {
+                ret = append_graph_buffer(buffers, device, hidden, alignment, last, last);
+                if (!ret)
+                    return ret.error();
+            }
+            for (LayerId id : graph.order)
+            {
+                const Layer& node = graph.layers[id];
+                if (node.backend != ExecutionBackend::Vulkan)
+                    continue;
+                ret = append_graph_node_scratch(model, graph, node, node.kind == LayerKind::LmHead ? logits_rows : rows,
+                                                context_tokens, sequence_count, alignment, positions[id], positions[id], buffers, VkWorkspaceMode::Packed);
+                if (!ret)
+                    return ret.error();
+            }
+            return {};
         }
     }
     else if (&graph == &model.net)
@@ -1872,30 +1911,18 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
         }
     std::vector<uint32_t> starts = positions;
     std::vector<uint32_t> ends = positions;
-    std::vector<uint32_t> layer_finish(graph.layer_plans.size(), 0);
-    std::vector<bool> fused_layers(graph.layer_plans.size(), false);
     for (size_t index = 0; index < graph.layer_plans.size(); ++index)
     {
         const CompiledLayerPlan& layer = graph.layer_plans[index];
-        fused_layers[index] = graph_has_gpu_segment(model, graph, index) || model.gated_residual_chain
-                              || (&graph == &model.net && !has_flag(model.opt.flags, OptionRouterPrediction)
-                                  && model.operators.at_weight(layer.attention.query_a_weight).latent_layer);
+        schedule[index].fused = graph_has_gpu_segment(model, graph, index) || model.gated_residual_chain
+                                || (&graph == &model.net && !has_flag(model.opt.flags, OptionRouterPrediction)
+                                    && model.operators.at_weight(layer.attention.query_a_weight).latent_layer);
     }
-    if (has_flag(model.opt.optimization_flags, OptimizationVulkanSharedExpertOverlap))
-        for (const Layer& shared : graph.layers)
-        {
-            if (shared.kind != LayerKind::SharedExpertGroup || shared.backend != ExecutionBackend::Vulkan)
-                continue;
-            for (const Layer& expert : graph.layers)
-                if (expert.kind == LayerKind::ExpertGroup && expert.backend == ExecutionBackend::Vulkan
-                    && expert.plan_index == shared.plan_index)
-                    starts[shared.id] = std::min(starts[shared.id], positions[expert.id]);
-        }
     for (size_t index = 0; index < graph.order.size(); ++index)
     {
         const Layer& node = graph.layers[graph.order[index]];
-        if ((node.kind != LayerKind::Combine && !(resident_chain && node.kind == LayerKind::DenseFfn)) || node.plan_index >= fused_layers.size()
-            || !fused_layers[node.plan_index])
+        if ((node.kind != LayerKind::Combine && !(resident_chain && node.kind == LayerKind::DenseFfn)) || node.plan_index >= schedule.size()
+            || !schedule[node.plan_index].fused)
             continue;
         // Fused layers defer the combine and FFN post until the next device
         // Attention, materialization, or final head submission actually runs.
@@ -1908,33 +1935,38 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
                 && index + 2 < graph.order.size())
                 finish = positions[graph.order[index + 2]];
         }
-        layer_finish[node.plan_index] = finish;
+        schedule[node.plan_index].finish = finish;
     }
-    // The logical Shared Expert and residual nodes are recorded in the next
-    // device segment. Their operands coexist with that segment's Attention.
-    for (const Layer& node : graph.layers)
+    for (const auto& node : graph.layers)
     {
-        if (!graph_has_gpu_segment(model, graph, node.plan_index))
-            continue;
+        if (node.plan_index >= schedule.size()) continue;
+        const auto& layer = schedule[node.plan_index];
+        // Gated prefill records the shared FFN alongside the router.
+        if (node.kind == LayerKind::SharedExpertGroup && node.backend == ExecutionBackend::Vulkan && layer.shared_begin != UINT32_MAX)
+        {
+            starts[node.id] = std::min(starts[node.id], layer.shared_begin);
+            if (moe_fallback) ends[node.id] = starts[node.id];
+        }
+        if (!graph_has_gpu_segment(model, graph, node.plan_index)) continue;
+        // Deferred shared and residual operands overlap the next attention.
         if (!resident_chain && (node.kind == LayerKind::SharedExpertGroup || node.kind == LayerKind::Combine))
-            starts[node.id] = ends[node.id] = layer_finish[node.plan_index];
-        if (node.kind == LayerKind::Router)
-            for (const Layer& attention : graph.layers)
-                if (attention.kind == LayerKind::Attention && attention.plan_index == node.plan_index)
-                    starts[node.id] = positions[attention.id];
+            starts[node.id] = ends[node.id] = layer.finish;
+        if (node.kind == LayerKind::Router && layer.attention != invalid_layer_id)
+            starts[node.id] = positions[layer.attention];
     }
     for (const Blob& tensor : graph.blobs)
     {
         if (tensor.producer >= graph.layers.size())
             return Error{ErrorCode::InvalidModel, "graph memory tensor has no scheduled producer"};
         const Layer& producer = graph.layers[tensor.producer];
+        if (packed_moe && producer.kind == LayerKind::ExpertGroup)
+            continue; // Route-major output lives in the fixed bank slices.
         const uint64_t elements = graph_tensor_elements(model, graph, tensor, rows, logits_rows);
         if (elements == 0)
             continue;
         const uint32_t producer_device = graph_node_device(model, graph, producer);
         uint32_t last = ends[tensor.producer];
-        std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> copies;
-        std::map<std::pair<uint32_t, uint32_t>, uint64_t> copy_elements;
+        std::map<std::pair<uint32_t, uint32_t>, GraphMemoryBuffer> copies;
         for (LayerId consumer_id : tensor.consumers)
         {
             if (consumer_id >= graph.layers.size() || positions[consumer_id] <= positions[tensor.producer])
@@ -1946,18 +1978,13 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
             const uint32_t device = graph_node_device(model, graph, consumer);
             const bool host_normalized = (consumer.kind == LayerKind::ExpertGroup || consumer.kind == LayerKind::SharedExpertGroup
                                           || consumer.kind == LayerKind::DenseFfn)
-                                         && (consumer.plan_index >= fused_layers.size() || !fused_layers[consumer.plan_index]);
+                                         && (consumer.plan_index >= schedule.size() || !schedule[consumer.plan_index].fused);
             if (producer.backend == ExecutionBackend::Vulkan && device == producer_device && !host_normalized)
                 continue;
             // Generic routed FFN gathers route-major input on the device from
             // one normalized upload. Its gathered allocation is counted here;
             // the retained upload and final aggregate are opaque node scratch.
             // Shared and dense FFN own independent host-normalized operands.
-            const std::pair<uint32_t, uint32_t> key(device, host_normalized ? consumer.id : invalid_layer_id);
-            const std::pair<uint32_t, uint32_t> span(starts[consumer_id], positions[consumer_id]);
-            auto inserted = copies.emplace(key, span);
-            if (!inserted.second)
-                inserted.first->second.second = std::max(inserted.first->second.second, positions[consumer_id]);
             uint64_t consumed = elements;
             if (consumer.kind == LayerKind::LmHead)
                 consumed = saturating_multiply_u64(logits_rows, model.descriptor.hidden_size);
@@ -1966,12 +1993,16 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
                 consumed = saturating_multiply_u64(rows, model.descriptor.hidden_size);
             if (host_normalized && consumer.kind == LayerKind::ExpertGroup)
                 consumed = saturating_multiply_u64(consumed, graph.layer_plans[consumer.plan_index].moe.top_k);
-            copy_elements[key] = std::max(copy_elements[key], consumed);
+            const auto key = std::make_pair(device, host_normalized ? consumer.id : invalid_layer_id);
+            auto& copy = copies[key];
+            copy.first_node = copy.size ? std::min(copy.first_node, starts[consumer_id]) : starts[consumer_id];
+            copy.last_node = std::max(copy.last_node, positions[consumer_id]);
+            copy.size = std::max(copy.size, saturating_multiply_u64(consumed, sizeof(float)));
         }
-        if (producer.plan_index < layer_finish.size()
+        if (producer.plan_index < schedule.size()
             && (producer.kind == LayerKind::Attention || producer.kind == LayerKind::ExpertGroup
                 || producer.kind == LayerKind::SharedExpertGroup))
-            last = std::max(last, layer_finish[producer.plan_index]);
+            last = std::max(last, schedule[producer.plan_index].finish);
         // Separate submissions release route-major slots at this Expert node.
         // Selected continuation ranges retain them through the shared fence.
         if (producer.kind == LayerKind::ExpertGroup && graph_has_gpu_segment(model, graph, producer.plan_index))
@@ -1984,17 +2015,17 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
             if (!ret)
                 return ret.error();
         }
-        for (const auto& copy_item : copies)
+        for (const auto& item : copies)
         {
-            const std::pair<uint32_t, uint32_t>& key = copy_item.first;
-            const std::pair<uint32_t, uint32_t>& lifetime = copy_item.second;
-            const uint32_t device = key.first;
-            auto ret = append_graph_buffer(buffers, device, copy_elements[key],
-                                           std::max<uint64_t>(4, gpu_buffer_alignment(model, device)), lifetime.first, lifetime.second);
+            const uint32_t device = item.first.first;
+            const auto& copy = item.second;
+            auto ret = append_graph_buffer(buffers, device, copy.size, std::max<uint64_t>(4, gpu_buffer_alignment(model, device)),
+                                           copy.first_node, copy.last_node, 1);
             if (!ret)
                 return ret.error();
         }
     }
+    std::vector<uint64_t> widths;
     for (LayerId node_id : graph.order)
     {
         const Layer& node = graph.layers[node_id];
@@ -2009,18 +2040,18 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
             // submission ranges also retain final-wave route-major operands
             // when that segment is recorded before the same fence.
             auto aggregate = append_graph_buffer(buffers, device, saturating_multiply_u64(model.descriptor.hidden_size, rows), alignment,
-                                                 position, std::max(position, layer_finish[node.plan_index]));
+                                                 position, std::max(position, schedule[node.plan_index].finish));
             if (!aggregate)
                 return aggregate.error();
         }
-        if (node.kind == LayerKind::Attention && node.plan_index < fused_layers.size()
-            && fused_layers[node.plan_index])
+        if (node.kind == LayerKind::Attention && node.plan_index < schedule.size()
+            && schedule[node.plan_index].fused)
         {
             const CompiledLayerPlan& layer = graph.layer_plans[node.plan_index];
             const uint64_t hidden = model.descriptor.hidden_size;
             const uint64_t copies = model.descriptor.hyper_connection_multiplier;
             const uint64_t expanded = saturating_multiply_u64(hidden, copies);
-            std::vector<uint64_t> private_columns;
+            widths.clear();
             const bool resident_segment = graph_has_gpu_segment(model, graph, node.plan_index);
             if (resident_segment)
             {
@@ -2028,14 +2059,14 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
                 // recorded together with Attention. Hidden itself is a graph
                 // output; normalized is retained separately below.
                 const bool dense = layer.dense_ffn.down_weight != invalid_tensor_handle;
-                private_columns = dense ? std::vector<uint64_t>{hidden}
-                                        : std::vector<uint64_t>{hidden, Router_vulkan::selected_columns(layer.moe.top_k)};
+                widths.push_back(hidden);
+                if (!dense) widths.push_back(Router_vulkan::selected_columns(layer.moe.top_k));
                 if (layer.attention.kind == AttentionKind::GatedDeltaNet || layer.attention.kind == AttentionKind::Mamba2)
-                    private_columns.push_back(hidden);
+                    widths.push_back(hidden);
                 // InnerProduct can pack groups of four rows. The Router's
                 // pack1 logits then coexist with the projection allocation.
                 if (!dense && rows % 4 == 0)
-                    private_columns.push_back(layer.moe.experts.size());
+                    widths.push_back(layer.moe.experts.size());
             }
             else if (model.gated_residual_chain)
             {
@@ -2043,24 +2074,32 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
                 {
                     const TensorData& down = model.weights.at(pre->mix_down_weight);
                     const uint64_t rank = down.shape[0];
-                    private_columns.insert(private_columns.end(), {expanded, rank, rank, expanded});
+                    widths.insert(widths.end(), {expanded, rank, rank, expanded});
                     if (pre == &layer.attention_gated_residual)
-                        private_columns.push_back(hidden);
+                        widths.push_back(hidden);
                     if (pre->inject_weight != invalid_tensor_handle)
                     {
-                        private_columns.push_back(copies);
+                        widths.push_back(copies);
                         if (pre == &layer.attention_gated_residual)
-                            private_columns.push_back(copies);
+                            widths.push_back(copies);
                     }
                 }
                 // Raw Attention branch before expanded residual publication,
                 // and the delayed token-major Expert sum before FFN post.
-                private_columns.insert(private_columns.end(), {hidden, hidden});
+                if (!packed_moe && !moe_fallback)
+                    widths.push_back(hidden);
+                widths.push_back(hidden);
                 if (layer.attention.kind == AttentionKind::Standard)
-                    private_columns.push_back(expanded);
+                    widths.push_back(expanded);
                 if (layer.ple.enabled())
-                    private_columns.insert(private_columns.end(), {layer.ple.embedding_dimension, layer.ple.embedding_dimension,
-                                                                   expanded, expanded, expanded, expanded, expanded, expanded, expanded});
+                {
+                    widths.insert(widths.end(), {layer.ple.embedding_dimension, layer.ple.embedding_dimension});
+                    // Two PLE ranges come from the layer plan (individually
+                    // priced below on a miss), two reuse the dead norms.
+                    const bool reuse = (packed_moe || moe_fallback) && layer.attention.kind == AttentionKind::GatedDeltaNet
+                                       && GatedResidualWorkspace_vulkan::pack_ple(rows);
+                    widths.insert(widths.end(), reuse ? 3 : 7, expanded);
+                }
             }
             else
             {
@@ -2069,49 +2108,169 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
                 const uint64_t projection = saturating_multiply_u64(copies, copies + 2);
                 for (uint32_t pre = 0; pre < 2; ++pre)
                 {
-                    private_columns.insert(private_columns.end(), {expanded, projection, copies});
+                    widths.insert(widths.end(), {expanded, projection, copies});
                     if (pre == 0)
-                        private_columns.insert(private_columns.end(), {hidden, copies, saturating_multiply_u64(copies, copies)});
+                        widths.insert(widths.end(), {hidden, copies, saturating_multiply_u64(copies, copies)});
                 }
-                private_columns.insert(private_columns.end(), {hidden, hidden});
+                widths.insert(widths.end(), {hidden, hidden});
             }
             // Fused GPU router projection and compact selected ids/weights.
-            if (!resident_segment)
-                private_columns.insert(private_columns.end(), {layer.moe.experts.size(), Router_vulkan::selected_columns(layer.moe.top_k)});
+            if (!resident_segment && !packed_moe)
+                widths.insert(widths.end(), {layer.moe.experts.size(), Router_vulkan::selected_columns(layer.moe.top_k)});
             if (layer.moe.token_experts != invalid_tensor_handle)
-                private_columns.push_back(layer.moe.top_k);
-            for (uint64_t columns : private_columns)
+                widths.push_back(layer.moe.top_k);
+            // The next FFN post still needs the normalized and mixing inputs.
+            const size_t retained = widths.size();
+            widths.push_back(hidden);
+            if (!resident_segment)
             {
-                auto extra = append_graph_buffer(buffers, device, saturating_multiply_u64(columns, rows), alignment,
-                                                 position, resident_segment ? position : layer_finish[node.plan_index] > position ? layer_finish[node.plan_index] - 1
-                                                                                                                                  : position);
-                if (!extra)
-                    return extra.error();
+                widths.push_back(copies);
+                if (!model.gated_residual_chain) widths.push_back(saturating_multiply_u64(copies, copies));
             }
-            // Only the next FFN post's normalized input and mixing operands
-            // survive reset of the old command's private recording storage.
-            std::vector<uint64_t> retained = resident_segment ? std::vector<uint64_t>{hidden} : std::vector<uint64_t>{hidden, copies};
-            if (!resident_segment && !model.gated_residual_chain)
-                retained.push_back(saturating_multiply_u64(copies, copies));
-            for (uint64_t columns : retained)
+            const uint32_t finish = std::max(position, schedule[node.plan_index].finish);
+            const uint32_t last = !resident_segment && finish > position ? finish - 1 : position;
+            for (size_t i = 0; i < widths.size(); ++i)
             {
-                auto extra = append_graph_buffer(buffers, device, saturating_multiply_u64(columns, rows), alignment,
-                                                 position, std::max(position, layer_finish[node.plan_index]));
-                if (!extra)
-                    return extra.error();
+                auto extra = append_graph_buffer(buffers, device, saturating_multiply_u64(widths[i], rows), alignment,
+                                                 position, i < retained ? last : finish);
+                if (!extra) return extra.error();
+            }
+        }
+        if (packed_moe && node.kind == LayerKind::ExpertGroup)
+        {
+            // Grouped GEMM uploads one four-word task per tile (at most
+            // one per route) and two words per assignment. Direct bank
+            // dispatch consumes the compact selection without either list.
+            if (GatedResidualWorkspace_vulkan::grouped_bank_rows(rows))
+                for (uint64_t words : {4u, 2u})
+                {
+                    auto ret = append_graph_buffer(buffers, device, words * rows * graph.layer_plans[node.plan_index].moe.top_k,
+                                                   alignment, position, position);
+                    if (!ret) return ret.error();
+                }
+            continue;
+        }
+        auto mode = split_fallback ? VkWorkspaceMode::Split : VkWorkspaceMode::Dynamic;
+        if ((packed_moe || moe_fallback) && node.kind == LayerKind::Attention && node.plan_index < graph.layer_plans.size())
+        {
+            mode = VkWorkspaceMode::Packed;
+            if (moe_fallback)
+            {
+                // A failed parent binding allocates the same attention
+                // operands individually, each with its own page rounding.
+                // The state tickets survive the wait, these operands do not.
+                // Router and streaming expert storage are still priced above.
+                const auto& plan = (*moe_fallback)[node.plan_index];
+                for (size_t id = 0; id < plan.slices.size(); ++id)
+                {
+                    const auto slot = static_cast<VkWorkspace::Slot>(id);
+                    if (slot == VkWorkspace::RouterLogits || slot == VkWorkspace::Routes
+                        || slot == VkWorkspace::ExpertIntermediate || slot == VkWorkspace::ExpertOutputs) continue;
+                    auto ret = append_graph_buffer(buffers, device, plan.slices[id].bytes, alignment, position, position, 1);
+                    if (!ret) return ret.error();
+                }
             }
         }
         auto ret = append_graph_node_scratch(model, graph, node, node.kind == LayerKind::LmHead ? logits_rows : rows,
-                                             context_tokens, sequence_count, alignment, starts[node_id], ends[node_id], buffers);
+                                             context_tokens, sequence_count, alignment, starts[node_id], ends[node_id], buffers, mode);
         if (!ret)
             return ret.error();
     }
     return {};
 }
 
+static uint64_t recurrent_graph_bytes(const CompiledModel& model, uint64_t state_bytes)
+{
+    // Live state, initial state and one snapshot per nonfinal verification row.
+    const uint64_t copies = model.speculative.enabled() ? std::max<uint64_t>(2, static_cast<uint64_t>(model.speculative.block_size) + 1) : 1;
+    return saturating_multiply_u64(state_bytes / 2, copies);
+}
+
+Result<uint64_t> vulkan_layer_bytes(const CompiledModel& model, const Net& graph,
+                                    const Layer& node, uint32_t rows, uint32_t context_tokens,
+                                    uint32_t sequence_count)
+{
+    const auto& layer = graph.layer_plans[node.plan_index];
+    const uint32_t device = layer.vulkan_device_index;
+    if (node.kind == LayerKind::DenseFfn)
+    {
+        std::vector<GraphMemoryBuffer> buffers;
+        const uint64_t alignment = std::max<uint64_t>(4, gpu_buffer_alignment(model, device));
+        auto ret = append_graph_node_scratch(model, graph, node, rows, context_tokens, sequence_count, alignment, 0, 0, buffers);
+        if (!ret)
+            return ret.error();
+        uint64_t bytes = 0;
+        for (const auto& buffer : buffers)
+            bytes = saturating_add_u64(bytes, buffer.size);
+        return bytes;
+    }
+    const auto& attention = layer.attention;
+    if (attention.kind == AttentionKind::Standard && !attention.sliding_window && !has_flag(attention.flags, AttentionBlockQsa))
+    {
+        const uint64_t total = attn_init_size(model, attention, device, context_tokens, rows);
+        return total == UINT64_MAX ? total : total / std::max(1u, model.opt.num_concurrent_sessions);
+    }
+    const uint64_t bytes = attention_session_state_size(model, attention, device, context_tokens, rows);
+    if (attention.kind == AttentionKind::GatedDeltaNet || attention.kind == AttentionKind::Mamba2)
+        return recurrent_graph_bytes(model, bytes);
+    return bytes;
+}
+
+static void update_workspace_budget(WorkspaceBudget& budget, GraphMemoryDevice& device, uint32_t rows,
+                                    uint64_t fixed_bytes, uint64_t fallback_bytes)
+{
+    if (device.peak_size > budget.fixed_bytes + budget.dynamic_bytes)
+    {
+        budget.device_index = device.device_index;
+        budget.peak_rows = rows;
+        budget.fixed_bytes = fixed_bytes;
+        budget.dynamic_bytes = device.peak_size - fixed_bytes;
+    }
+    budget.fallback_bytes = std::max(budget.fallback_bytes, fallback_bytes);
+    device.peak_size = std::max(device.peak_size, fallback_bytes);
+}
+
+static Result<GraphMemoryPlan> plan_workspace(const CompiledModel& compiled, const VkWorkspacePlan& fixed,
+                                              uint32_t context_tokens, uint32_t submission_rows,
+                                              WorkspaceBudget& budget)
+{
+    std::vector<GraphMemoryBuffer> buffers;
+    std::vector<GraphMemorySubmission> submissions;
+    const auto plan_region = [&](uint32_t max_rows, uint64_t fixed_bytes) -> Result<GraphMemoryPlan> {
+        buffers.clear();
+        submissions.clear();
+        auto ret = append_graph_region_memory(compiled, compiled.net, fixed.rows, fixed.logits_rows, context_tokens,
+                                              1, 0, buffers, submissions, max_rows, fixed_bytes, !fixed_bytes);
+        if (!ret)
+            return ret.error();
+        if (!fixed_bytes)
+        {
+            // Attention is a single-node submission. Its private scratch
+            // expires there, but graph edges into the FFN reach its fence.
+            for (auto& range : submissions)
+                if (range.first_node < range.last_node)
+                    ++range.first_node;
+        }
+        return plan_graph_memory(buffers, submissions);
+    };
+    // Binding happens before any recording. On failure the same
+    // arena serves the attention and FFN of each layer in turn.
+    auto fallback = plan_region(1, 0);
+    if (!fallback)
+        return fallback.error();
+    auto packed = plan_region(submission_rows, fixed.bytes);
+    if (!packed)
+        return packed.error();
+    auto& peak = packed.value().devices.front();
+    if (fallback.value().devices.size() != 1 || fallback.value().devices.front().device_index != peak.device_index)
+        return Error{ErrorCode::InvalidModel, "packed submission spans multiple devices"};
+    update_workspace_budget(budget, peak, fixed.rows, buffers.front().size, fallback.value().devices.front().peak_size);
+    return std::move(packed).value();
+}
+
 Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compiled, uint32_t prefill_rows,
                                                      uint32_t sequence_count, uint32_t context_tokens,
-                                                     uint32_t submission_rows_override)
+                                                     uint32_t submission_rows_override, PrefillMode prefill)
 {
     if (prefill_rows == 0 || sequence_count == 0)
         return Error{ErrorCode::InvalidArgument, "graph memory planning requires nonzero prefill rows and sequence count"};
@@ -2149,12 +2308,40 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compil
     const uint64_t total_nodes = static_cast<uint64_t>(compiled.net.layers.size()) + compiled.speculative.net.layers.size();
     if (total_nodes > UINT32_MAX)
         return Error{ErrorCode::InvalidModel, "graph memory schedule exceeds the node position range"};
-    const auto shape_plan = [&](uint32_t rows) -> Result<GraphMemoryPlan> {
-        std::vector<GraphMemoryBuffer> buffers;
-        std::vector<GraphMemorySubmission> submissions;
-        auto ret = append_graph_region_memory(compiled, compiled.net, rows, rows,
+    const uint32_t submission_rows = submission_rows_override ? submission_rows_override : compiled.submission_rows();
+    const bool resident_chain = submission_rows != 0 && !compiled.net.layer_plans.empty();
+    const bool use_packed = resident_chain && prefill != PrefillMode::Unpacked
+                            && has_flag(compiled.opt.optimization_flags, OptimizationVulkanPackedSubmission)
+                            && compiled.speculative.net.layers.empty()
+                            && (!compiled.resident_bank_layers || compiled.resident_bank_layers == compiled.net.layer_plans.size());
+    const bool use_packed_moe = compiled.gated_residual_chain && !resident_chain
+                                && has_flag(compiled.opt.optimization_flags, OptimizationVulkanPackedSubmission);
+    VkWorkspacePlan fixed;
+    std::vector<VkWorkspacePlan> moe_plans;
+    std::vector<GraphMemoryBuffer> buffers;
+    std::vector<GraphMemorySubmission> submissions;
+    const auto plan_shape = [&](uint32_t rows, bool decode) -> Result<GraphMemoryPlan> {
+        // A batch of independent sessions cannot share the resident slices.
+        if (use_packed && (!decode || sequence_count == 1))
+        {
+            const uint32_t logits_rows = prefill == PrefillMode::AllLogits ? rows : 1;
+            fixed.create(compiled, rows, logits_rows);
+            if (fixed.bytes)
+            {
+                result.packed.logits_rows = prefill == PrefillMode::AllLogits ? prefill_rows : 1;
+                return plan_workspace(compiled, fixed, result.context_tokens, submission_rows, result.packed);
+            }
+        }
+        buffers.clear();
+        submissions.clear();
+        // The gated head slices the last hidden row before projecting logits,
+        // including when a bank is unavailable or its parent cannot bind.
+        const uint32_t logits_rows = use_packed_moe && !decode && prefill == PrefillMode::LastLogits ? 1 : rows;
+        const uint64_t fixed_bytes = use_packed_moe ? VkWorkspacePlan::create_moe(compiled, rows, moe_plans) : 0;
+        const bool split_moe = fixed_bytes && rows > GatedResidualWorkspace_vulkan::direct_bank_rows;
+        auto ret = append_graph_region_memory(compiled, compiled.net, rows, logits_rows,
                                               result.context_tokens, sequence_count, 0, buffers, submissions,
-                                              submission_rows_override);
+                                              submission_rows, 0, false, split_moe ? &moe_plans : nullptr);
         if (!ret)
             return ret.error();
         // Target and draft graphs execute serially, sharing the same arena.
@@ -2163,24 +2350,55 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compil
         ret = append_graph_region_memory(compiled, compiled.speculative.net,
                                          draft_rows, draft_rows,
                                          result.context_tokens, sequence_count, static_cast<uint32_t>(compiled.net.layers.size()), buffers, submissions,
-                                         submission_rows_override);
+                                         submission_rows);
         if (!ret)
             return ret.error();
         auto plan = plan_graph_memory(buffers, submissions);
         if (!plan)
             return plan.error();
+        if (!use_packed_moe)
+            return std::move(plan).value();
+
+        auto& budget = result.packed;
+        budget.logits_rows = prefill == PrefillMode::LastLogits ? 1 : prefill_rows;
+        if (!fixed_bytes)
+            return std::move(plan).value();
+
+        // Bank availability is decided after initial admission. Keep the
+        // unbound graph for streaming and failed bindings.
+        buffers.clear();
+        submissions.clear();
+        ret = append_graph_region_memory(compiled, compiled.net, rows, logits_rows, result.context_tokens,
+                                         sequence_count, 0, buffers, submissions, 0, fixed_bytes);
+        if (!ret) return ret.error();
+        auto dynamic = plan_graph_memory(buffers, submissions);
+        if (!dynamic) return dynamic.error();
+        if (dynamic.value().devices.size() != 1)
+            return Error{ErrorCode::InvalidModel, "gated submission spans multiple devices"};
+        const auto& region = dynamic.value().devices.front();
+        // Two private recordings may coexist until the preceding queue
+        // fence. Either slot can independently fall back before recording.
+        const bool overlap = rows <= GatedResidualWorkspace_vulkan::direct_bank_rows && compiled.opt.num_concurrent_sessions <= 1;
+        const uint64_t num_slots = overlap ? 2 : 1;
+        for (auto& peak : plan.value().devices)
+        {
+            if (peak.device_index != region.device_index) continue;
+            const uint64_t fallback = saturating_multiply_u64(num_slots, peak.peak_size);
+            peak.peak_size = saturating_multiply_u64(num_slots, saturating_add_u64(fixed_bytes, region.peak_size));
+            if (peak.peak_size == UINT64_MAX || fallback == UINT64_MAX)
+                return Error{ErrorCode::InvalidArgument, "gated workspace exceeds allocation range"};
+            update_workspace_budget(budget, peak, rows, fixed_bytes * num_slots, fallback);
+        }
         return std::move(plan).value();
     };
     for (bool decode : {false, true})
     {
-        auto plan = shape_plan(decode ? sequence_count : prefill_rows);
+        auto plan = plan_shape(decode ? sequence_count : prefill_rows, decode);
         if (!plan)
             return plan.error();
         (decode ? result.decode : result.prefill) = std::move(plan).value();
     }
-    const uint32_t submission_rows = effective_submission_rows(compiled, submission_rows_override);
-    const bool resident_chain = submission_rows != 0 && !compiled.net.layer_plans.empty();
-    if (resident_chain)
+    if (resident_chain || use_packed_moe)
     {
         // Smaller row counts record more layers before a fence. A reservation
         // for P rows therefore needs the peak envelope across all distinct
@@ -2188,36 +2406,45 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compil
         std::vector<uint32_t> shapes;
         const uint32_t enumerated = std::min(prefill_rows, submission_rows);
         const uint32_t layer_count = static_cast<uint32_t>(compiled.net.layer_plans.size());
-        for (uint32_t base : {1u, 7u, 8u, enumerated})
+        for (uint32_t base : {1u, 7u, 8u, 15u, 16u, enumerated})
             if (base <= enumerated)
                 shapes.push_back(base);
+        const auto add_boundary = [&](uint32_t rows) {
+            shapes.push_back(rows);
+            const uint32_t pack4_rows = rows - rows % 4;
+            if (pack4_rows) shapes.push_back(pack4_rows);
+            if (pack4_rows == rows) shapes.push_back(rows - 1);
+        };
         const uint32_t max_chunk = std::min(layer_count, submission_rows);
         for (uint32_t chunk = 1; chunk <= max_chunk; ++chunk)
+            add_boundary(std::min(enumerated, submission_rows / chunk));
+        if (prefill_rows > enumerated) add_boundary(prefill_rows);
+
+        // A shorter prefill can lose the fixed SDPA slot while still
+        // seeing the full admitted context. Cover the last such height
+        // and its pack4 neighbour before publishing the shape envelope.
+        if (resident_chain && result.packed.fixed_bytes)
         {
-            const uint32_t r_max = std::min(enumerated, submission_rows / chunk);
-            shapes.push_back(r_max);
-            const uint32_t packed = r_max - r_max % 4;
-            if (packed >= 1)
-                shapes.push_back(packed);
-            if (r_max % 4 == 0 && r_max > 1)
-                shapes.push_back(r_max - 1);
+            for (const auto& layer : compiled.net.layer_plans)
+            {
+                const auto& attention = layer.attention;
+                if (attention.kind != AttentionKind::Standard || has_flag(attention.flags, AttentionBlockQsa))
+                    continue;
+                const auto config = attn_vk_config(compiled, attention, layer.vulkan_device_index);
+                if (config.kv_dtype == DType::Float32) continue;
+                const uint64_t first = Attention_vulkan::sdpa_slot_rows(config, result.context_tokens, fixed.alignment);
+                if (first > 1 && first <= prefill_rows) add_boundary(static_cast<uint32_t>(first - 1));
+            }
         }
-        if (prefill_rows > enumerated)
-        {
-            shapes.push_back(prefill_rows);
-            const uint32_t packed = prefill_rows - prefill_rows % 4;
-            if (packed > enumerated)
-                shapes.push_back(packed);
-            if (prefill_rows % 4 == 0 && prefill_rows - 1 > enumerated)
-                shapes.push_back(prefill_rows - 1);
-        }
+        if (use_packed_moe && prefill_rows > GatedResidualWorkspace_vulkan::direct_bank_rows)
+            shapes.push_back(GatedResidualWorkspace_vulkan::direct_bank_rows);
         std::sort(shapes.begin(), shapes.end());
         shapes.erase(std::unique(shapes.begin(), shapes.end()), shapes.end());
         for (uint32_t rows : shapes)
         {
             if (rows == prefill_rows)
                 continue;
-            auto plan = shape_plan(rows);
+            auto plan = plan_shape(rows, false);
             if (!plan)
                 return plan.error();
             for (const auto& device : plan.value().devices)
@@ -2262,10 +2489,7 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compil
             }
             else if (layer.attention.kind == AttentionKind::GatedDeltaNet || layer.attention.kind == AttentionKind::Mamba2)
             {
-                // A verification transaction stores live + initial + one
-                // snapshot for each nonfinal recorded row across all layers.
-                const uint64_t copies = compiled.speculative.enabled() ? std::max<uint64_t>(2, static_cast<uint64_t>(compiled.speculative.block_size) + 1) : 1;
-                bytes = saturating_multiply_u64(bytes / 2, copies);
+                bytes = recurrent_graph_bytes(compiled, bytes);
             }
             else if (layer.attention.kind == AttentionKind::MultiHeadLatent)
             {

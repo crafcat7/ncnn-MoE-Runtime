@@ -26,11 +26,11 @@ static float32x4_t neon_expf(float32x4_t values) noexcept
     const uint32x4_t below_limit = vcltq_u32(magnitude_bits, vdupq_n_u32(0x42d00000u));
     const float32x4_t magnitude = vreinterpretq_f32_u32(vandq_u32(magnitude_bits, below_limit));
 
-    const float32x4_t rounding = vdupq_n_f32(0x1.8p23f);
-    float32x4_t exponent = vfmaq_f32(rounding, magnitude, vdupq_n_f32(0x1.715476p+0f));
+    const float32x4_t rounding = vdupq_n_f32(12582912.0f);
+    float32x4_t exponent = vfmaq_f32(rounding, magnitude, vdupq_n_f32(1.44269502f));
     exponent = vsubq_f32(exponent, rounding);
-    float32x4_t remainder = vfmaq_f32(magnitude, exponent, vdupq_n_f32(-0x1.7f7d1cp-20f));
-    remainder = vfmaq_f32(remainder, exponent, vdupq_n_f32(-0x1.62e4p-1f));
+    float32x4_t remainder = vfmaq_f32(magnitude, exponent, vdupq_n_f32(-1.42860677e-06f));
+    remainder = vfmaq_f32(remainder, exponent, vdupq_n_f32(-0.693145752f));
 
     float32x4_t polynomial = vdupq_n_f32(1.37805939e-3f);
     polynomial = vfmaq_f32(vdupq_n_f32(8.37312452e-3f), polynomial, remainder);

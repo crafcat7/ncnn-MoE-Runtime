@@ -2,6 +2,7 @@
 
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/memory.h"
+#include "backends/vulkan/core/tensor.h"
 #include "backends/vulkan/core/transfer.h"
 #include "graph/router.h"
 #include "kernels/int4.h"
@@ -798,7 +799,7 @@ bool ExpertBank_vulkan::record(const ncnn::VkMat& normalized, const ncnn::VkMat&
                                uint32_t top_k, ncnn::VkMat& combined, ncnn::VkMat& validation,
                                ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
                                const ncnn::VkMat* shared, const ncnn::VkMat* residual,
-                               const ExpertDispatchPlan* routes) const
+                               const ExpertDispatchPlan* routes, VkWorkspace* scratch) const
 {
     const auto& plan = d->plan;
     const uint32_t rows = static_cast<uint32_t>(normalized.h);
@@ -836,10 +837,17 @@ bool ExpertBank_vulkan::record(const ncnn::VkMat& normalized, const ncnn::VkMat&
 
     try
     {
-        ncnn::VkMat intermediate(static_cast<int>(scratch_columns[0]), static_cast<int>(scratch_heights[0]),
-                                 sizeof(float), d->context->blob_allocator());
-        ncnn::VkMat outputs(static_cast<int>(scratch_columns[1]), static_cast<int>(scratch_heights[1]),
+        ncnn::VkMat intermediate, outputs;
+        if (scratch)
+        {
+            intermediate = scratch->view(VkWorkspace::ExpertIntermediate);
+            outputs = scratch->view(VkWorkspace::ExpertOutputs);
+        }
+        intermediate.create(static_cast<int>(scratch_columns[0]), static_cast<int>(scratch_heights[0]),
                             sizeof(float), d->context->blob_allocator());
+        outputs.create(static_cast<int>(scratch_columns[1]), static_cast<int>(scratch_heights[1]),
+                       sizeof(float), d->context->blob_allocator());
+        // The next layer reads the combined output after this slot retires.
         ncnn::VkMat destination(static_cast<int>(scratch_columns[2]), static_cast<int>(scratch_heights[2]),
                                 sizeof(float), d->context->blob_allocator());
         if (intermediate.empty() || outputs.empty() || destination.empty())

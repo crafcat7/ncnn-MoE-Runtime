@@ -8,13 +8,36 @@
 #include "graphmemory.h"
 
 #include <cstdint>
+#include <map>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
+// Ordinary prefill produces at most one logits row. Full projections and
+// execution that bypasses resident segments need their own admission.
+enum class PrefillMode
+{
+    LastLogits,
+    AllLogits,
+    Unpacked
+};
+
+struct WorkspaceBudget
+{
+    uint32_t device_index = 0;
+    uint32_t peak_rows = 0;
+    uint32_t logits_rows = 0;
+    // One resident device. The normal path uses fixed + dynamic together.
+    // The layer-at-a-time fallback needs no fixed allocation.
+    uint64_t fixed_bytes = 0;
+    uint64_t dynamic_bytes = 0;
+    uint64_t fallback_bytes = 0;
+};
+
 struct ModelGraphMemoryPlan
 {
+    WorkspaceBudget packed;
     uint32_t prefill_rows = 0;
     uint32_t sequence_count = 1;
     uint32_t context_tokens = 0;
@@ -25,6 +48,9 @@ struct ModelGraphMemoryPlan
     GraphMemoryPlan prefill;
     GraphMemoryPlan decode;
     std::vector<GraphMemoryDevice> session_state;
+
+    // Per-session demand by device, shared by admission and diagnostics.
+    NCNN_MOE_NODISCARD std::map<uint32_t, GpuResourceRequest> requests(uint32_t sessions) const;
 };
 
 struct ModelMemoryPlan

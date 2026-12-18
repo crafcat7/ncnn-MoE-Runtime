@@ -7,9 +7,18 @@
 #include "engine/executor.h"
 #include "engine/expert.h"
 #include "engine/expertbackend.h"
+#include "engine/memorysnapshot.h"
+#include "engine/graphresources.h"
 #include "engine/sessionstate.h"
+#if NCNN_MOE_WITH_VULKAN
+#include "backends/vulkan/core/context.h"
+#include "backends/vulkan/layer/attention_vulkan.h"
+#include "backends/vulkan/layer/gateddeltanet_vulkan.h"
+#include "backends/vulkan/net/workspaceplan.h"
+#endif
 #include "backends/vulkan/expert/backend.h"
 #include "backends/vulkan/net/model.h"
+#include "backends/vulkan/net/memory.h"
 #include "backends/vulkan/linear/qnk.h"
 #include "backends/vulkan/vulkan.h"
 #include "ncnn/moe/compat.h"
@@ -27,6 +36,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <unordered_set>
 #include <vector>
@@ -587,6 +597,318 @@ static void check_dynamic_cache_batch(const CompiledModel& cpu, const CompiledMo
     }
 }
 
+struct DenseDecodeSample
+{
+    std::vector<float> logits;
+    uint64_t suballocations = 0;
+    uint64_t saved = 0;
+    uint64_t prefill_allocations = 0;
+    uint64_t reserved = 0;
+    uint64_t physical = 0;
+    uint64_t peak = 0;
+};
+
+#if NCNN_MOE_WITH_VULKAN
+static void check_delta_ple_layout(const CompiledModel& model)
+{
+    // Use the fixture's projection shapes for a single routed layer.
+    CompiledModel gated = model;
+    gated.descriptor.hyper_connection_multiplier = 4;
+    gated.net.layer_plans.resize(1);
+    auto& layer = gated.net.layer_plans.front();
+    layer.moe.top_k = 8;
+    layer.moe.experts.resize(8);
+    layer.moe.experts.front().down_weight = layer.dense_ffn.down_weight;
+    std::vector<VkWorkspacePlan> plans;
+    for (uint32_t rows : {64u, 65u, 512u})
+    {
+        layer.ple.embedding_dimension = 0;
+        const auto base = VkWorkspacePlan::create_moe(gated, rows, plans);
+        layer.ple.embedding_dimension = model.descriptor.hidden_size;
+        const auto peak = VkWorkspacePlan::create_moe(gated, rows, plans);
+        check(peak && base, "missing gated layout");
+        const auto& slices = plans.front().slices;
+        const auto& key = slices[static_cast<size_t>(VkWorkspace::PleKeyNorm)];
+        const auto& gate = slices[static_cast<size_t>(VkWorkspace::PleGated)];
+        const auto& fused = slices[static_cast<size_t>(VkWorkspace::Fused)];
+        check(bool(key.bytes) == (rows > 64) && key.bytes == gate.bytes, "unexpected PLE slots");
+        if (!key.bytes) continue;
+        check(key.last < fused.first && gate.last < fused.first && fused.reused, "PLE to DeltaNet barrier");
+        check(key.offset + key.bytes <= gate.offset || gate.offset + gate.bytes <= key.offset, "overlapping PLE operands");
+        if (rows == 512) check(peak == base, "PLE extended the expert parent");
+    }
+}
+
+static void check_submission_lifetimes(const CompiledModel& model)
+{
+    check_delta_ple_layout(model);
+    using Slot = VkWorkspace::Slot;
+    const auto overlaps = [](const VkWorkspace::Slice& a, const VkWorkspace::Slice& b) {
+        return a.bytes && b.bytes && a.offset < b.offset + b.bytes && b.offset < a.offset + a.bytes;
+    };
+    // This fixture has a DeltaNet layer followed by standard attention.
+    for (uint32_t rows : {7u, 8u})
+    {
+        VkWorkspacePlan plan;
+        plan.create(model, rows, 1);
+        check(plan.bytes && plan.alignment, "missing resident layout");
+        const auto slice = [&](size_t layer, Slot id) -> const VkWorkspace::Slice& {
+            return plan.slices.at(layer * Slot::DenseSlotCount + id);
+        };
+        for (const auto& s : plan.slices)
+            check(s.offset % plan.alignment == 0 && s.offset + s.bytes <= plan.bytes, "slice outside parent");
+
+        const auto& delta = model.operators.at(model.net.layer_plans.at(0).attention.gated_delta_vulkan_operator).gated_delta;
+        const auto& scale = slice(0, Slot::RowScale);
+        check(delta && !!scale.bytes == (rows >= 8 && delta->has_input_rms_norm())
+                  && !overlaps(scale, slice(0, Slot::Fused)),
+              "invalid DeltaNet row scale lifetime");
+
+        const auto& attention = model.net.layer_plans.at(1).attention;
+        const auto& op = model.operators.at(attention.vulkan_attention_operator).attention;
+        const auto& k = slice(1, Slot::Key);
+        const auto& v = slice(1, Slot::Value);
+        if (op && op->uses_packed_qkv(rows))
+        {
+            check(k.bytes && k.bytes == v.bytes && !overlaps(k, v) && !overlaps(k, slice(1, Slot::Fused))
+                      && !overlaps(v, slice(1, Slot::Query)),
+                  "QKV operands overlap during rotation");
+            if (!op->flash_ok())
+            {
+                const auto& heads = slice(1, Slot::SdpaHeads);
+                const auto& tokens = slice(1, Slot::TokenMajor);
+                const auto& unpacked = slice(1, Slot::Unpacked);
+                check(heads.bytes && tokens.bytes && tokens.elempack == (rows == 8 ? 4 : 1)
+                          && tokens.c * tokens.elempack == static_cast<int>(rows) && !!unpacked.bytes == (rows == 8)
+                          && !overlaps(heads, tokens) && !overlaps(tokens, unpacked),
+                      "invalid SDPA layout");
+            }
+        }
+        bool reused = false;
+        for (Slot slot : {Slot::Fused, Slot::Query, Slot::Key, Slot::Value, Slot::Attended, Slot::Branch})
+        {
+            const auto& early = slice(1, slot);
+            check(!overlaps(early, slice(0, Slot::Result)) && !overlaps(early, slice(0, Slot::Sum)),
+                  "prior hidden state overwritten before residual");
+            for (Slot next : {Slot::FfnNorm, Slot::FfnGate, Slot::FfnActivation, Slot::Result, Slot::Sum})
+            {
+                const auto& later = slice(1, next);
+                if (!overlaps(early, later)) continue;
+                check(later.reused, "missing first-use barrier for aliased FFN storage");
+                reused = true;
+            }
+        }
+        check(reused, "attention storage was not reused by the FFN");
+    }
+}
+#endif
+
+static DenseDecodeSample check_memory_snapshot(Runtime& runtime, const FilePath& root, const Option& opt)
+{
+    DenseDecodeSample sample;
+    Model loaded;
+    const int status = runtime.load_model(root.c_str(), &loaded, opt);
+    check(!status, status ? runtime.last_error() : "");
+    const auto& model = model_compiled(loaded);
+    if (!model.resident_submission_rows)
+        return sample;
+    Session session;
+    check(!runtime.create_session(&loaded, &session), "cannot create memory test session");
+    const auto cold = MemorySnapshot::capture(session);
+    check(cold && cold.value().devices.size() == 1, "missing graph pool");
+    const int32_t ids[] = {1, 2, 3, 0, 1, 2, 3, 0};
+    auto prefill = session.create_prefill();
+    auto decode = session.create_decode();
+    check(!prefill.run(ids, 8, 1), "memory test prefill failed");
+    const auto warm = MemorySnapshot::capture(session);
+    check(warm && warm.value().devices.size() == 1, "missing prefill statistics");
+    const auto& initial = cold.value().devices.front();
+    const auto& pool = warm.value().devices.front();
+    check(pool.planned_graph_bytes > 0 && pool.planned_graph_bytes <= pool.graph.reserved_compute_bytes,
+          "graph reservation does not cover the plan");
+    check(pool.graph.peak_live_bytes <= pool.graph.physical_bytes && pool.graph.live_bytes <= pool.graph.peak_live_bytes,
+          "inconsistent graph counters");
+    check(pool.graph.suballocations > initial.graph.suballocations, "missing graph activity");
+    sample.logits.assign(prefill.logits(), prefill.logits() + prefill.logits_size());
+    sample.prefill_allocations = pool.graph.suballocations - initial.graph.suballocations;
+    sample.peak = pool.graph.peak_live_bytes;
+    sample.reserved = pool.graph.reserved_compute_bytes;
+    sample.physical = pool.graph.physical_bytes;
+    const bool submission = (opt.optimization_flags & OptimizationVulkanPackedSubmission) != 0;
+    const auto& pre = warm.value().submission;
+    const auto& budget = warm.value().packed;
+    const auto step = [&]() {
+        check(!decode.step(3, 1), "memory test decode failed");
+        sample.logits.insert(sample.logits.end(), decode.logits(), decode.logits() + decode.logits_size());
+    };
+    const int steps = 4;
+#if NCNN_MOE_WITH_VULKAN
+    if (opt.optimization_flags & OptimizationVulkanPackedFfn)
+    {
+        for (const auto& layer : model.net.layer_plans)
+        {
+            const auto& op = model.operators.at(layer.dense_ffn.vulkan_operator).qnk_expert;
+            const auto* plan = op ? op->workspace_plan(1) : nullptr;
+            if (plan) sample.saved += steps * (plan->up_columns() ? 2 : 1);
+        }
+    }
+#endif
+    for (int i = 0; i < steps; ++i) step();
+    const auto hot = MemorySnapshot::capture(session);
+    check(hot && hot.value().devices.size() == 1 && hot.value().objects.size() == 4, "missing decoder inventory");
+    const auto& after = hot.value().devices.front();
+    sample.suballocations = after.graph.suballocations - pool.graph.suballocations;
+    const auto& single = hot.value().submission;
+    if (!submission)
+    {
+        check(!pre.planned_bytes && !budget.fixed_bytes && !single.planned_bytes, "unexpected submission plan");
+        // Match the growth, fragmentation and recovery tokens below.
+        for (int i = 0; i < 3; ++i) step();
+        return sample;
+    }
+    check(single.planned_bytes && single.bound_bytes >= single.planned_bytes && single.bound_bytes < pre.bound_bytes,
+          "missing single-row workspace");
+    {
+        check(pre.bound_bytes && pre.bound_bytes >= pre.planned_bytes,
+              "missing multi-row submission workspace");
+        check(budget.device_index == pool.device_index && budget.peak_rows && budget.peak_rows <= warm.value().prefill_rows
+                  && budget.logits_rows == 1 && budget.fixed_bytes && budget.dynamic_bytes && budget.fallback_bytes
+                  && !pre.fallback_fences,
+              "incomplete packed workspace budget");
+        const auto workspace = std::max(budget.fixed_bytes + budget.dynamic_bytes, budget.fallback_bytes);
+        check(pool.per_session.workspace_size == workspace && pre.bound_bytes <= workspace,
+              "reservation must cover packed and split fallback recording");
+        check(pool.planned_graph_bytes == warm.value().sessions * (workspace + pool.per_session.session_state_size),
+              "state and packed workspace were not charged once per session");
+
+        // Compare the actual 8-row binding with a plan for exactly this input.
+        // Splitting its fences changes dynamic retention, never the parent.
+        const auto joined = plan_model_graph_memory(model, 8, 1, warm.value().context_tokens, 16);
+        const auto split = plan_model_graph_memory(model, 8, 1, warm.value().context_tokens, 1);
+        check(joined && split && !joined.value().prefill.allocations.empty() && !split.value().prefill.allocations.empty(),
+              "missing packed allocation schedule");
+#if NCNN_MOE_WITH_VULKAN
+        check_submission_lifetimes(model);
+#endif
+        const auto& parent = joined.value().prefill.allocations.front();
+        check(parent.size == pre.bound_bytes && parent.first_node < parent.last_node
+                  && split.value().prefill.allocations.front().size == parent.size
+                  && split.value().packed.fallback_bytes == joined.value().packed.fallback_bytes,
+              "binding, fence or fallback demand disagrees with the packed plan");
+    }
+    check(hot.value().borrowed_output_slots > 0 && hot.value().host_output_bytes > 0
+              && hot.value().host_output_bytes <= hot.value().planned_host_output_bytes,
+          "missing or oversized host output slots");
+    check(after.graph.physical_bytes == pool.graph.physical_bytes && after.kv.physical_bytes == pool.kv.physical_bytes,
+          "stable decode grew a device pool");
+    check(after.kv.suballocations == pool.kv.suballocations, "stable decode reallocated KV");
+    uint64_t allocated = 0;
+    for (const auto& item : hot.value().objects)
+    {
+        allocated += item.host_bytes + item.graph_bytes + item.kv_bytes + item.staging_bytes;
+        if (item.id.role == MemoryRole::DenseFfn)
+            check(item.planned_bytes > 0, "missing FFN scratch budget");
+        if (item.id.role == MemoryRole::Kv)
+            check(item.kv_bytes > 0 && item.kv_bytes <= item.planned_bytes, "incorrect KV pool attribution");
+        if (item.id.role == MemoryRole::Recurrent)
+            check(item.graph_bytes > 0 && item.graph_bytes <= item.planned_bytes, "incorrect recurrent attribution");
+    }
+    check(allocated == session.statistics().kv_cache_allocated_size, "inventory disagrees with published layer state");
+    const auto rows = hot.value().prefill_rows;
+    check(!reserve_graph(model, UINT64_MAX, 1) && !reserve_graph(model, 1, UINT64_MAX),
+          "truncated a shape before admission");
+    check(hot.value().generation == 1 && !hot.value().rejections, "stable decode replanned");
+    // Both requests describe exactly the same next generation.
+    int successes[2]{};
+    const auto grow = [&](size_t index) {
+        const auto next = reserve_graph(model, rows * 2, rows * 2);
+        successes[index] = next ? 1 : 0;
+    };
+    std::thread other(grow, 0);
+    grow(1);
+    other.join();
+    const auto grown = MemorySnapshot::capture(session);
+    check(grown && successes[0] && successes[1] && grown.value().generation == 2
+              && grown.value().prefill_rows == 2 * rows,
+          "concurrent graph replacement failed or published twice");
+    check(grown.value().devices.front().graph.reserved_compute_bytes >= grown.value().devices.front().planned_graph_bytes,
+          "new graph capacity is smaller than the shape");
+    check(grown.value().packed.fixed_bytes && grown.value().packed.logits_rows == 1 && grown.value().devices.front().graph.reserved_compute_bytes >= sample.reserved,
+          "growth lost the packed plan or shrank the live reservation");
+    check(grown.value().borrowed_output_slots == hot.value().borrowed_output_slots,
+          "replacement dropped a borrowed output");
+    {
+        CompiledModel limited = model;
+        auto& gpu_plan = limited.memory_plan.gpu_devices.front();
+        gpu_plan.initial.heap_budget = gpu_plan.reserved.persistent_size + gpu_plan.expert_cache_reserve + gpu_plan.allocated_execution_size;
+        auto denied = reserve_graph(limited, rows * 4, rows * 4, 1, PrefillMode::AllLogits);
+        const auto retry = MemorySnapshot::capture(session);
+        check(!denied && denied.error().message.find("budget exceeded") != std::string::npos
+                  && retry && retry.value().generation == 2 && retry.value().rejections == 1
+                  && retry.value().packed.logits_rows == 1 && retry.value().borrowed_output_slots == hot.value().borrowed_output_slots
+                  && retry.value().devices.front().graph.physical_bytes == grown.value().devices.front().graph.physical_bytes,
+              "rejected growth changed the admitted plan, backing or borrowed logits");
+    }
+    step();
+#if NCNN_MOE_WITH_VULKAN
+    // Leave holes large enough for individual tensors but too small for
+    // the parent. Compare this decode and its successor with the other modes.
+    {
+        const auto& ffn = model.net.layer_plans.front().dense_ffn;
+        const auto& context = *model.operators.at(ffn.vulkan_operator).qnk_expert->context();
+        const auto before = context.blob_allocator()->usage();
+        ncnn::VkAllocator* allocator = context.blob_allocator();
+        std::vector<ncnn::VkMat> holes, pins;
+        const int width = static_cast<int>(single.bound_bytes / (2 * sizeof(float)));
+        for (int i = 0; i < 12; ++i)
+        {
+            holes.emplace_back(width, sizeof(float), allocator);
+            pins.emplace_back(width, sizeof(float), allocator);
+            check(!holes.back().empty() && !pins.back().empty(), "cannot set up fragmented graph");
+        }
+        while (const auto bytes = context.blob_allocator()->usage().largest_free_bytes)
+        {
+            if (bytes < single.planned_bytes) break;
+            // Round down to whole VkMat channel strides before pinning.
+            pins.emplace_back(static_cast<int>(bytes / 16) * 4, sizeof(float), allocator);
+            check(!pins.back().empty(), "cannot pin free graph range");
+        }
+        holes.clear();
+        const auto fragmented = context.blob_allocator()->usage();
+        check(fragmented.largest_free_bytes < single.planned_bytes && fragmented.free_bytes > single.planned_bytes,
+              "graph has no fragmented workspace");
+        step();
+        const auto split = MemorySnapshot::capture(session);
+        check(split && split.value().submission.planned_bytes == single.planned_bytes
+                  && split.value().submission.bound_bytes && split.value().submission.bound_bytes <= single.bound_bytes
+                  && split.value().submission.segments > 1 && !split.value().submission.fallback_fences,
+              "fragmented workspace did not preserve the recording schedule");
+        pins.clear();
+        check(context.blob_allocator()->usage().free_bytes == before.free_bytes && context.blob_allocator()->usage().physical_bytes == before.physical_bytes,
+              "segmented recording grew the pool or leaked scratch");
+    }
+    step();
+    {
+        const auto resumed = MemorySnapshot::capture(session);
+        check(resumed && resumed.value().submission.bound_bytes == single.bound_bytes && resumed.value().submission.segments == 1
+                  && !resumed.value().submission.fallback_fences,
+              "decode did not resume packed recording after releasing the pins");
+    }
+#endif
+    check(!session.reset(), "memory test reset failed");
+    const auto reset = MemorySnapshot::capture(session);
+    check(reset && reset.value().devices.size() == 1, "missing reset statistics");
+    const auto& cleared = reset.value().devices.front();
+    check(cleared.graph.live_bytes < after.graph.live_bytes && cleared.kv.live_bytes < after.kv.live_bytes,
+          "reset retained session allocations");
+    check(reset.value().borrowed_output_slots == 0, "reset retained a published output");
+    check(!reset.value().submission.bound_bytes, "reset retained submission statistics");
+    for (const auto& item : reset.value().objects)
+        check(!item.graph_bytes && !item.kv_bytes && !item.staging_bytes,
+              "reset retained per-layer state");
+    return sample;
+}
+
 static bool test_dynamic_gpu_cache(const FilePath& root, const GpuInfo& gpu)
 {
     const std::string context = "dynamic dense device=" + std::to_string(gpu.device_index) + " (" + gpu.device_name + ")";
@@ -628,6 +950,25 @@ static bool test_dynamic_gpu_cache(const FilePath& root, const GpuInfo& gpu)
     opt.vulkan_device_index = gpu.device_index;
     opt.vulkan_device_indices = {gpu.device_index};
     opt.num_concurrent_sessions = 2;
+    const auto dynamic = check_memory_snapshot(runtime, root, opt);
+    Option packed_opt = opt;
+    packed_opt.optimization_flags |= OptimizationVulkanPackedFfn;
+    const auto packed = check_memory_snapshot(runtime, root, packed_opt);
+    check(packed.logits == dynamic.logits, "packed FFN changed decode logits");
+    if (!dynamic.logits.empty())
+        check(packed.saved && packed.suballocations + packed.saved == dynamic.suballocations, "wrong packed FFN allocation count");
+    Option submission_opt = opt;
+    submission_opt.optimization_flags |= OptimizationVulkanPackedSubmission;
+    const auto submission = check_memory_snapshot(runtime, root, submission_opt);
+    check(submission.logits == dynamic.logits, "submission workspace changed prefill or decode logits");
+    if (!dynamic.logits.empty())
+    {
+        check(submission.suballocations < packed.suballocations && submission.prefill_allocations < packed.prefill_allocations,
+              "submission workspace did not reduce graph suballocations");
+        check(submission.peak <= packed.peak, "submission workspace increased peak graph usage");
+        check(submission.reserved < packed.reserved && submission.physical <= packed.physical,
+              "packed planning did not reduce the reserved capacity");
+    }
     opt.optimization_flags &= ~OptimizationVulkanAttention;
     opt.expert_gpu_cache_size = entry_size;
     {
@@ -723,6 +1064,22 @@ static bool test_dynamic_gpu_cache(const FilePath& root, const GpuInfo& gpu)
         check((head.bfloat16 || head.command_graph_linear || head.qnk || head.float8)
                   && model.weights.at(model.lm_head_weight).bfloat16_values().empty(),
               "host-release fixture did not release a persistent Vulkan projection");
+        check(static_cast<bool>(prepare_graph(model, 8)), "direct compiler graph admission failed");
+        auto& gpu_plan = model.memory_plan.gpu_devices.front();
+        const uint64_t budget = gpu_plan.initial.heap_budget;
+        const auto& resources = *model.graph_resources;
+        gpu_plan.initial.heap_budget = gpu_plan.reserved.persistent_size + gpu_plan.expert_cache_reserve + gpu_plan.allocated_execution_size;
+        const auto rejected = reserve_graph(model, 512, 512);
+        check(!rejected && rejected.error().message.find("budget exceeded") != std::string::npos,
+              "graph replacement bypassed the compiler byte allowance");
+        check(resources.plan.prefill_rows == 8 && resources.generation == 1 && !resources.growing && resources.rejections == 1
+                  && reserve_graph(model, 8, 8),
+              "failed preflight invalidated a working plan");
+        const auto chunk_size = reserve_prefill(model, 512, 8);
+        check(chunk_size && chunk_size.value() <= 8, "budget rejection did not back off prefill");
+        gpu_plan.initial.heap_budget = budget;
+        check(reserve_graph(model, 512, 512) && resources.generation == 2,
+              "failed to reserve the graph after restoring the budget");
     }
     for (DenseCacheFault fault : {DenseCacheFault::Demand, DenseCacheFault::Execution, DenseCacheFault::Commit, DenseCacheFault::Publication})
     {
@@ -915,6 +1272,12 @@ static void run_dense_package(const FilePath& root, bool tied, bool quantized = 
         check(std::isfinite(decode_logits[i]), "dense decode returned non-finite logits");
     const SessionStatistics statistics = session.statistics();
     check(statistics.expert_assignments == 0 && statistics.expert_batches == 0, "dense FFN recorded routing work");
+    const auto memory = MemorySnapshot::capture(session);
+    check(memory && memory.value().objects.size() == 4 && memory.value().devices.empty(), "bad CPU memory inventory");
+    uint64_t host_state = 0;
+    for (const auto& object : memory.value().objects)
+        host_state += object.host_bytes;
+    check(host_state > 0 && host_state == statistics.kv_cache_allocated_size, "CPU layer accounting mismatch");
     const std::vector<GpuInfo>& gpu_infos = runtime.info().gpu_infos;
     const GpuInfo* gpu = 0;
     for (size_t i = 0; i < gpu_infos.size(); ++i)

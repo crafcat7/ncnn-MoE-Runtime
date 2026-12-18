@@ -1,5 +1,6 @@
 #include "backends/vulkan/layer/router_vulkan.h"
 
+#include "backends/vulkan/core/tensor.h"
 #include "backends/vulkan/linear/linear.h"
 #include "kernels/vulkan/router_select.comp.hex.h"
 #include "kernels/vulkan/router_select_raw.comp.hex.h"
@@ -209,7 +210,7 @@ const ncnn::Option& Router_vulkan::option() const noexcept
 bool Router_vulkan::record(const ncnn::VkMat& input,
                            const ExpertDispatchOptions& options,
                            RouterWorkspace_vulkan& workspace,
-                           ncnn::VkCompute& cmd) const
+                           ncnn::VkCompute& cmd, VkWorkspace* scratch) const
 {
     const Implementation& impl = *d;
     const uint32_t width = selected_columns(options.top_k);
@@ -258,6 +259,11 @@ bool Router_vulkan::record(const ncnn::VkMat& input,
             return false;
     }
 
+    if (scratch)
+    {
+        workspace.projected = scratch->view(VkWorkspace::RouterLogits);
+        workspace.selected = scratch->view(VkWorkspace::Routes);
+    }
     if (impl.projection->forward(input, workspace.projected, cmd, impl.opt) != 0
         || workspace.projected.empty())
         return false;
@@ -277,7 +283,10 @@ bool Router_vulkan::record(const ncnn::VkMat& input,
                           && options.selection_bias.empty() && options.explicit_expert_ids.empty();
     const bool raw = raw_topk && impl.raw_pipeline;
     if (!impl.shared_gate_weight.empty() && (raw || impl.pipeline_gate))
+    {
+        if (scratch) workspace.shared_gate_logits = scratch->view(VkWorkspace::SharedGate);
         workspace.shared_gate_logits.create(1, input.h, sizeof(float), impl.opt.blob_vkallocator);
+    }
     const bool has_gate = !workspace.shared_gate_logits.empty();
     if (raw)
     {

@@ -18,6 +18,8 @@ class VkCompute;
 
 namespace moe {
 
+struct VkWorkspace;
+
 class ActivationBuffer;
 class Bfloat16Linear_vulkan;
 class RecurrentWork_vulkan;
@@ -63,6 +65,7 @@ public:
     NCNN_MOE_NODISCARD bool download(std::vector<float>& convolution,
                                      std::vector<float>& recurrent) const;
     NCNN_MOE_NODISCARD uint64_t allocated_bytes() const noexcept;
+    NCNN_MOE_NODISCARD uint64_t staging_bytes() const noexcept;
 
 private:
     friend class GatedDeltaNet_vulkan;
@@ -104,6 +107,10 @@ public:
     void mark_submit_failed() noexcept;
     // Clean up any uncommitted state and release device buffers for reuse.
     void reset() noexcept;
+#if NCNN_MOE_WITH_VULKAN
+    // After the mixer fence, keep the state ticket for commit or abort.
+    void release_scratch() noexcept;
+#endif
 
 private:
     RecurrentWork_vulkan(const RecurrentWork_vulkan&);
@@ -213,8 +220,10 @@ public:
                                                                      uint32_t head_dimension,
                                                                      uint32_t value_head_dimension,
                                                                      uint32_t gate_channels,
-                                                                     uint32_t rows);
+                                                                     uint32_t rows, bool packed = false);
 #if NCNN_MOE_WITH_VULKAN
+    void get_workspace_columns(size_t rows, uint32_t& fused, uint32_t& conv, uint32_t& recurrent) const noexcept;
+    NCNN_MOE_NODISCARD bool needs_bf16_staging() const noexcept;
     // The caller holds the context command lock and retains work through submit/wait.
     // Discarding an unsubmitted recording leaves logical cache metadata unchanged.
     // window_mode leaves the live conv/recurrent state untouched for a batch
@@ -224,7 +233,7 @@ public:
                                            size_t token_count, ncnn::VkMat& projected,
                                            ncnn::VkCompute& command, RecurrentWork_vulkan& work,
                                            bool apply_input_rms_norm = false,
-                                           bool window_mode = false) const;
+                                           bool window_mode = false, VkWorkspace* scratch = nullptr) const;
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
     NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
 #endif

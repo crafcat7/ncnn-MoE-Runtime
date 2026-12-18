@@ -113,15 +113,36 @@ static TensorData make_mapped_bf16_tensor(uint32_t rows, uint32_t cols, float ba
     return tensor;
 }
 
+static int test_aligned_file_read()
+{
+    FileReadRange range{};
+    const uint64_t base = UINT64_C(5) << 30;
+    TEST_CHECK(range.init(base + 4093, 7, 4096, 1));
+    TEST_CHECK(range.aligned_offset == base && range.prefix_size == 4093 && range.request_size == 4100);
+    TEST_CHECK(range.init(base + 4093, 7, 4096, 512));
+    TEST_CHECK(range.required_size() == 4100 && range.payload_size == 7 && range.request_size == 4608);
+    TEST_CHECK(range.init(base + 65536, 65536, 65536, 65536));
+    TEST_CHECK(range.aligned_offset == base + 65536 && range.prefix_size == 0 && range.request_size == 65536);
+    TEST_CHECK(range.init(base + 65535, 2, 65536, 65536));
+    TEST_CHECK(range.prefix_size == 65535 && range.required_size() == 65537 && range.request_size == 131072);
+    TEST_CHECK(!range.init(0, 1, 0, 512));
+    TEST_CHECK(!range.init(0, 1, 512, 0));
+    TEST_CHECK(!range.init(1, 0, 1, 1));
+    TEST_CHECK(!range.init(UINT64_MAX - 1, 2, 1, 1));
+    TEST_CHECK(!range.init(UINT64_MAX - 1, 1, 4096, 4096));
+    TEST_CHECK(range.init(UINT64_MAX - 1, 1, 4096, 1));
+    return 0;
+}
+
 static int test_mapped_file_range_and_share()
 {
     CacheTestDir tmp;
     TEST_CHECK(tmp.init("ncnn_moe_mapped_"));
 
     const std::string bin_path = tmp.dir + "/slice.bin";
-    std::vector<uint8_t> raw(256);
+    std::vector<uint8_t> raw(65536 + 23);
     for (size_t i = 0; i < raw.size(); ++i)
-        raw[i] = static_cast<uint8_t>((i * 13 + 5) & 0xffu);
+        raw[i] = static_cast<uint8_t>((i * 13 + i / 4096 + 5) & 0xffu);
     TEST_CHECK(write_binary_file(bin_path, raw.data(), raw.size()));
 
     Result<std::shared_ptr<MappedFileRange>> range_res = MappedFileRange::open(bin_path, 64, 96);
@@ -139,7 +160,11 @@ static int test_mapped_file_range_and_share()
     TEST_CHECK(static_cast<bool>(shared_ptr));
     TEST_CHECK(memcmp(shared_ptr.get(), raw.data() + 64, 96) == 0);
 
-    Result<std::shared_ptr<MappedFileRange>> bad_range = MappedFileRange::open(bin_path, 200, 96);
+    const auto cross_page = MappedFileRange::open(bin_path, 65535, 24);
+    TEST_CHECK(cross_page && memcmp(cross_page.value()->data(), raw.data() + 65535, 24) == 0);
+    const auto tail = MappedFileRange::open(bin_path, 65539, 20);
+    TEST_CHECK(tail && memcmp(tail.value()->data(), raw.data() + 65539, 20) == 0);
+    Result<std::shared_ptr<MappedFileRange>> bad_range = MappedFileRange::open(bin_path, 65539, 21);
     TEST_CHECK(!bad_range);
 
     tmp.cleanup();
@@ -363,6 +388,7 @@ int main()
     ncnn::moe::test_srand(7767517);
     return 0
            || ncnn::moe::test_file_cleanup_and_timestamps()
+           || ncnn::moe::test_aligned_file_read()
            || ncnn::moe::test_mapped_file_range_and_share()
            || ncnn::moe::test_expert_cache_bfloat16_and_read_ahead()
            || ncnn::moe::test_expert_cache_file_backed_mxfp4_and_residency()

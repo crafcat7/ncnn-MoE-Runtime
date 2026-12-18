@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace ncnn {
 namespace moe {
@@ -68,6 +69,90 @@ private:
 
 #if NCNN_MOE_WITH_VULKAN
 
+// One owner per resident batch or gated recording slot. All private views
+// and the last command referencing them must retire before this owner.
+struct VkWorkspace
+{
+    // Fixed operands of a resident chain. General SDPA may borrow
+    // the unused Attended slice for its conversion pair within the same interval.
+    enum Slot : uint32_t
+    {
+        InputNorm,
+        Fused,
+        Conv,
+        Query,
+        Key,
+        Value,
+        Gate,
+        Attended,
+        SdpaHeads,
+        TokenMajor,
+        Unpacked,
+        RowScale,
+        Branch,
+        Residual,
+        FfnNorm,
+        FfnGate,
+        FfnUp,
+        FfnActivation,
+        Result,
+        Sum,
+        HeadNorm,
+        Logits,
+        DenseSlotCount,
+        // The gated chain binds one layer at a time, with its own headers.
+        RouterLogits = DenseSlotCount,
+        Routes,
+        SharedGate,
+        ExpertIntermediate,
+        ExpertOutputs,
+        QsaIndex,
+        RotatedQuery,
+        RotatedKey,
+        PleKeyNorm,
+        PleGated,
+        MoeSlotCount
+    };
+
+    struct Slice
+    {
+        size_t offset = 0;
+        size_t bytes = 0;
+        size_t segment_offset = 0;
+        uint32_t first = 0, last = 0;
+        int w = 0, h = 0, c = 0;
+        uint8_t elemsize = sizeof(float);
+        uint8_t elempack = 1;
+        bool reused = false;
+        uint8_t segment = 0;
+        ncnn::VkBufferMemory binding{};
+    };
+
+    void clear() noexcept
+    {
+        range.release();
+        segments.clear();
+        slices = layer = nullptr;
+        usage = {};
+    }
+
+    NCNN_MOE_NODISCARD ncnn::VkMat view(Slot slot, size_t required_bytes = 0);
+
+    void set_layer(size_t index) noexcept
+    {
+        layer = slices + index * DenseSlotCount;
+    }
+
+    VkWorkspaceUsage usage;
+
+private:
+    friend struct VkWorkspacePlan;
+    ncnn::VkMat range;
+    std::vector<ncnn::VkMat> segments;
+    Slice* slices = nullptr;
+    Slice* layer = nullptr;
+};
+
 // Ordered asynchronous submissions on one leased compute queue.
 // Caller holds ctx.command_mutex() and retains all operands until reset().
 class VkComputeBatch
@@ -103,6 +188,7 @@ public:
                                     ncnn::VkMat& dst, ActivationBuffer& pending);
     NCNN_MOE_NODISCARD static bool complete(ncnn::VkMat& dst, const ActivationBuffer& pending);
     NCNN_MOE_NODISCARD uint64_t allocated_bytes() const noexcept;
+    NCNN_MOE_NODISCARD uint32_t borrowed_slots() const noexcept;
     NCNN_MOE_NODISCARD uint64_t planned_capacity() const noexcept
     { return slot_capacity; }
 

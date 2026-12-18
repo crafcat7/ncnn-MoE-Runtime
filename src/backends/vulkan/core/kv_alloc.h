@@ -41,6 +41,7 @@ public:
     NCNN_MOE_NODISCARD uint64_t add_reclaimer(ReclaimFunc fn, void* userdata);
     void remove_reclaimer(uint64_t id) noexcept;
     uint64_t reclaim(uint64_t target) noexcept;
+    NCNN_MOE_NODISCARD VkPoolUsage usage() const;
 
 private:
     struct Reclaimer

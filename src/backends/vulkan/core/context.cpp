@@ -327,12 +327,12 @@ bool prepare_float_upload(const TensorData& src, ncnn::Mat& dst)
     return false;
 }
 
-void record_dispatch(ncnn::VkCompute& cmd,
-                     const std::shared_ptr<ncnn::Pipeline>& pipeline,
+void record_pipeline(ncnn::VkCompute& cmd,
+                     const ncnn::Pipeline* pipeline,
                      std::initializer_list<ncnn::VkMat> values,
                      std::initializer_list<unsigned char> flags,
                      const std::vector<ncnn::vk_constant_type>& constants,
-                     uint32_t groups, uint32_t rows, uint32_t depth)
+                     int w, int h, int c)
 {
     // Keep the vector capacity across dispatches, but release all buffer references.
     static thread_local std::vector<ncnn::VkMat> bindings;
@@ -341,7 +341,11 @@ void record_dispatch(ncnn::VkCompute& cmd,
     {
         bindings.assign(values);
         readonly.assign(flags);
-        record_dispatch(cmd, pipeline, bindings, readonly, constants, groups, rows, depth);
+        ncnn::VkMat dispatcher;
+        dispatcher.w = w;
+        dispatcher.h = h;
+        dispatcher.c = c;
+        cmd.record_pipeline_readonly(pipeline, bindings, readonly, constants, dispatcher);
     }
     catch (...)
     {
@@ -650,7 +654,6 @@ VulkanContext::VulkanContext(ncnn::VulkanDevice* device, VulkanRuntimePtr _runti
     {
         weight_transfer_pool = std::unique_ptr<VkTransferPool>(new VkTransferPool(device));
         graph_allocator = std::unique_ptr<VkGraphAllocator>(new VkGraphAllocator(device));
-        blob_alloc = graph_allocator.get();
         kv_alloc = std::unique_ptr<VkKvAllocator>(new VkKvAllocator(device));
         staging_alloc = device->acquire_staging_allocator();
 
@@ -724,7 +727,6 @@ void VulkanContext::release_resources() noexcept
         staging_alloc = nullptr;
     }
 
-    blob_alloc = nullptr;
     cm2_scratch_buffer.release();
     bf16_weight_scratch_buffer.release();
     bf16_weight_alloc.reset();
@@ -865,21 +867,9 @@ ncnn::VkMat VulkanContext::bf16_weight_scratch(uint64_t bytes)
     return view;
 }
 
-bool VulkanContext::reserve_graph_compute(uint64_t bytes)
+ncnn::VkAllocator* VulkanContext::state_allocator() const noexcept
 {
-    if (graph_allocator->reserve(bytes))
-        return true;
-    return kv_alloc && kv_alloc->reclaim(bytes) > 0 && graph_allocator->reserve(bytes);
-}
-
-VulkanGraphArenaSize VulkanContext::graph_compute_physical_size() const
-{
-    return graph_allocator->physical_size();
-}
-
-bool VulkanContext::graph_arena_sealed() const noexcept
-{
-    return graph_allocator->sealed();
+    return flags & OptimizationVulkanPackedSubmission ? graph_allocator->state_allocator() : blob_allocator();
 }
 
 std::shared_ptr<VulkanContext> VulkanContext::find(uint32_t requested_device,
@@ -1138,62 +1128,6 @@ VkTransferLease VulkanContext::acquire_transfer_slot()
 VulkanRuntimePtr create_vulkan_runtime()
 {
     return std::make_shared<VulkanRuntime>();
-}
-
-std::shared_ptr<void> retain_vulkan_graph_context(const VulkanRuntimePtr& runtime,
-                                                  uint32_t device_index,
-                                                  uint64_t opt_flags) noexcept
-{
-    try
-    {
-        return VulkanContext::acquire(device_index, runtime, opt_flags);
-    }
-    catch (...)
-    {
-        return {};
-    }
-}
-
-Result<VulkanGraphArenaSize> reserve_vulkan_graph_compute(const VulkanRuntimePtr& runtime,
-                                                          uint32_t device_index,
-                                                          uint64_t opt_flags,
-                                                          uint64_t compute_bytes)
-{
-    try
-    {
-        const auto ctx = VulkanContext::find(device_index, runtime, opt_flags);
-        if (!ctx)
-            return Error{ErrorCode::InternalError,
-                         "Vulkan graph compute reservation has no prepared Context for device " + std::to_string(device_index)};
-
-        if (!ctx->reserve_graph_compute(compute_bytes))
-            return Error{ErrorCode::InternalError,
-                         "Vulkan graph compute reservation failed for device " + std::to_string(device_index)
-                             + ": " + std::to_string(compute_bytes) + " bytes"};
-
-        return ctx->graph_compute_physical_size();
-    }
-    catch (const std::exception& err)
-    {
-        return Error{ErrorCode::InternalError,
-                     "Vulkan graph compute reservation failed for device " + std::to_string(device_index)
-                         + ": " + err.what()};
-    }
-}
-
-VulkanGraphArenaSize query_vulkan_graph_compute(const VulkanRuntimePtr& runtime,
-                                                uint32_t device_index,
-                                                uint64_t opt_flags) noexcept
-{
-    try
-    {
-        const auto ctx = VulkanContext::find(device_index, runtime, opt_flags);
-        return ctx ? ctx->graph_compute_physical_size() : VulkanGraphArenaSize{};
-    }
-    catch (...)
-    {
-        return {};
-    }
 }
 
 uint32_t get_gpu_count() noexcept

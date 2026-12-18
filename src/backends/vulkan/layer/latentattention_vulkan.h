@@ -128,8 +128,7 @@ public:
     NCNN_MOE_NODISCARD bool prepare_value(const WeightStore& weights, const CompiledOperatorTable& operators);
 #if NCNN_MOE_WITH_VULKAN
     NCNN_MOE_NODISCARD bool record_value_forward(const ncnn::VkMat& input,
-                                                 Span<const uint64_t> positions,
-                                                 Span<LayerCache* const> caches,
+                                                 uint64_t start, LayerCache& cache, size_t rows,
                                                  ncnn::VkMat& output,
                                                  ncnn::VkCompute& cmd,
                                                  LatentValueWork_vulkan& work,

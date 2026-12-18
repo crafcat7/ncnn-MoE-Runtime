@@ -44,22 +44,6 @@ VulkanRuntimePtr create_vulkan_runtime()
     return std::make_shared<VulkanRuntime>();
 }
 
-std::shared_ptr<void> retain_vulkan_graph_context(const VulkanRuntimePtr&, uint32_t, uint64_t) noexcept
-{
-    return {};
-}
-
-Result<VulkanGraphArenaSize> reserve_vulkan_graph_compute(const VulkanRuntimePtr&, uint32_t,
-                                                          uint64_t, uint64_t)
-{
-    return Error{ErrorCode::UnsupportedModel, "Vulkan support is disabled in this build"};
-}
-
-VulkanGraphArenaSize query_vulkan_graph_compute(const VulkanRuntimePtr&, uint32_t, uint64_t) noexcept
-{
-    return {};
-}
-
 uint32_t get_gpu_count() noexcept
 {
     return 0;
@@ -958,9 +942,14 @@ Attention_vulkan::~Attention_vulkan()
 }
 
 std::vector<uint64_t> Attention_vulkan::scratch_elements(const AttentionConfig_vulkan&, uint32_t, uint32_t,
-                                                         uint32_t, uint64_t, bool, bool)
+                                                         uint32_t, uint64_t, bool, bool, VkWorkspaceMode, uint64_t)
 {
     return {};
+}
+
+bool Attention_vulkan::uses_packed_qkv(size_t) const noexcept
+{
+    return false;
 }
 
 bool Attention_vulkan::flash_ok() const noexcept
@@ -1177,14 +1166,9 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
     return {};
 }
 
-std::vector<uint64_t> QsaAttention_vulkan::scratch_elements(const AttentionBlockPlan&, uint32_t, uint32_t, uint32_t)
+std::vector<uint64_t> QsaAttention_vulkan::scratch_elements(const AttentionBlockPlan&, uint32_t, uint32_t, uint32_t, bool)
 {
     return {};
-}
-
-uint64_t QsaAttention_vulkan::initial_state_bytes() const noexcept
-{
-    return 0;
 }
 
 class RecurrentState_vulkan::Implementation
@@ -1237,6 +1221,11 @@ bool RecurrentState_vulkan::download(std::vector<float>&, std::vector<float>&) c
 }
 
 uint64_t RecurrentState_vulkan::allocated_bytes() const noexcept
+{
+    return 0;
+}
+
+uint64_t RecurrentState_vulkan::staging_bytes() const noexcept
 {
     return 0;
 }
@@ -1326,7 +1315,7 @@ GatedDeltaBatchResult_vulkan GatedDeltaNet_vulkan::forward_batch(Span<const Gate
     return GatedDeltaBatchResult_vulkan::NotExecuted;
 }
 
-std::vector<uint64_t> GatedDeltaNet_vulkan::scratch_elements(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t)
+std::vector<uint64_t> GatedDeltaNet_vulkan::scratch_elements(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool)
 {
     return {};
 }
@@ -1855,11 +1844,6 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel&, bool, bool, Activat
     return false;
 }
 
-uint32_t resident_chunk_layers(const CompiledModel&, uint32_t) noexcept
-{
-    return 0;
-}
-
 class GpuSegmentWorkspace_vulkan::Implementation
 {
 };
@@ -2055,7 +2039,7 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel&,
                                                      uint32_t prefill_rows,
                                                      uint32_t sequence_count,
                                                      uint32_t context_tokens,
-                                                     uint32_t)
+                                                     uint32_t, PrefillMode)
 {
     if (prefill_rows == 0 || sequence_count == 0)
         return Error{ErrorCode::InvalidArgument, "graph memory planning requires nonzero prefill rows and sequence count"};

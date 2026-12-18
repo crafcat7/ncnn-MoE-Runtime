@@ -51,6 +51,8 @@ for line in sys.stdin:
         send({"e": "decoded_image", "ok": True, "height": 16, "width": 16, "bytes": 768, "path": request.get("path", "")})
     elif op == "reset":
         send({"e": "reset"})
+    elif op == "stats":
+        send({"e": "stats", "request": request})
     elif op == "generate":
         send({"e": "t", "id": 5, "s": "hi"})
         send({"e": "v", "ids": [7, 8]})
@@ -100,6 +102,11 @@ class WorkerClientTests(unittest.TestCase):
         client = start_client(self.root, mode)
         self.addCleanup(client.close)
         return client
+
+    def test_memory_stats_are_opt_in(self) -> None:
+        client = self.open()
+        self.assertNotIn("memory", client.stats("s1")["request"])
+        self.assertIs(client.stats("s1", memory=True)["request"]["memory"], True)
 
     def test_generate_parses_token_and_visual_events(self) -> None:
         client = self.open()

@@ -21,6 +21,24 @@
 namespace ncnn {
 namespace moe {
 
+std::map<uint32_t, GpuResourceRequest> ModelGraphMemoryPlan::requests(uint32_t sessions) const
+{
+    sessions = std::max(1u, sessions);
+    std::map<uint32_t, GpuResourceRequest> requests;
+    for (const GraphMemoryDevice& device : prefill.devices)
+        requests[device.device_index].workspace_size = device.peak_size;
+    for (const GraphMemoryDevice& device : decode.devices)
+    {
+        // Decode includes every sequence. Divide the peak before charging each session.
+        const uint64_t per_session = device.peak_size / sessions + (device.peak_size % sessions != 0);
+        auto& workspace = requests[device.device_index].workspace_size;
+        workspace = std::max(workspace, per_session);
+    }
+    for (const GraphMemoryDevice& device : session_state)
+        requests[device.device_index].session_state_size = device.peak_size;
+    return requests;
+}
+
 // Tracks mapped storage footprint and retention across shared host owners.
 struct MappedOwner
 {

@@ -30,25 +30,40 @@ inline uint64_t saturating_multiply_u64(uint64_t left, uint64_t right) noexcept
 class VulkanRuntime;
 typedef std::shared_ptr<VulkanRuntime> VulkanRuntimePtr;
 
-struct VulkanGraphArenaSize
+// Last fixed workspace recording. A zero bound size indicates fallback.
+struct VkWorkspaceUsage
 {
-    uint64_t preparation_physical_size;
-    uint64_t total_physical_size;
+    uint64_t planned_bytes = 0;
+    uint64_t bound_bytes = 0;
+    uint32_t fallback_fences = 0;
+    uint64_t sdpa_reused_bytes = 0;
+    uint32_t segments = 0;
+    // Gated MoE records one layer per slot. Track simultaneous backing
+    // separately from the largest single-layer layout.
+    uint32_t moe_layers = 0;
+    uint32_t moe_fallbacks = 0;
+    uint64_t moe_peak_bytes = 0;
 };
 
-// Keeps the model VulkanContext alive outside VulkanRuntime to avoid a cycle.
-NCNN_MOE_NODISCARD std::shared_ptr<void> retain_vulkan_graph_context(const VulkanRuntimePtr& runtime,
-                                                                     uint32_t device_index,
-                                                                     uint64_t opt_flags) noexcept;
-
-NCNN_MOE_NODISCARD Result<VulkanGraphArenaSize> reserve_vulkan_graph_compute(const VulkanRuntimePtr& runtime,
-                                                                             uint32_t device_index,
-                                                                             uint64_t opt_flags,
-                                                                             uint64_t compute_bytes);
-
-NCNN_MOE_NODISCARD VulkanGraphArenaSize query_vulkan_graph_compute(const VulkanRuntimePtr& runtime,
-                                                                   uint32_t device_index,
-                                                                   uint64_t opt_flags) noexcept;
+// One device-local pool. Suballocations are aligned ranges, not driver allocations.
+struct VkPoolUsage
+{
+    uint64_t physical_bytes = 0;
+    uint64_t preparation_bytes = 0;
+    uint64_t reserved_compute_bytes = 0;
+    uint64_t live_bytes = 0;
+    uint64_t peak_live_bytes = 0;
+    uint64_t largest_free_bytes = 0;
+    uint64_t free_bytes = 0; // Non-retired ranges, excluding driver allocation padding.
+    uint64_t suballocations = 0;
+    uint64_t retired_bytes = 0;   // Still in physical_bytes, unavailable for placement.
+    uint64_t reclaimed_bytes = 0; // Cumulative obsolete compute backing returned.
+    uint64_t peak_physical_bytes = 0;
+    uint64_t page_bytes = 0;
+    uint64_t page_index_bytes = 0; // Host metadata for the active compute block.
+    uint64_t page_padding_bytes = 0;
+    uint64_t peak_page_padding_bytes = 0;
+};
 
 struct VulkanStatistics
 {
