@@ -9,8 +9,8 @@
 
 #include <cstdint>
 #include <initializer_list>
-#include <map>
 #include <string>
+#include <vector>
 
 namespace ncnn {
 namespace moe {
@@ -39,10 +39,10 @@ public:
     void commit(uint32_t device, GpuResourceRequest request);
 
 private:
-    NCNN_MOE_NODISCARD const GpuResourcePlan* find(uint32_t device) const;
+    NCNN_MOE_NODISCARD GpuResourcePlan* find(uint32_t device) const;
 
     CompiledModel& model;
-    std::map<uint32_t, uint64_t> explicit_cache_reserves;
+    std::vector<uint32_t> explicit_devices;
 };
 
 NCNN_MOE_NODISCARD uint64_t gpu_buffer_alignment(const CompiledModel& compiled,
@@ -89,11 +89,17 @@ NCNN_MOE_NODISCARD AttentionConfig_vulkan attn_vk_config(const CompiledModel& co
                                                          const AttentionBlockPlan& plan,
                                                          uint32_t device_index);
 
-NCNN_MOE_NODISCARD uint64_t minimum_gpu_expert_reserve(const CompiledModel& compiled,
-                                                       uint32_t device_index);
+struct GpuExpertSize
+{
+    uint64_t entry = 0; // Largest executable expert.
+    uint64_t min_dense = UINT64_MAX;
+    uint64_t payload = 0;
+    uint64_t reserve = 0;
+    uint64_t workspace = 0;
+};
 
-NCNN_MOE_NODISCARD uint64_t expert_wave_workspace_size(const CompiledModel& model,
-                                                       uint32_t device);
+NCNN_MOE_NODISCARD uint64_t gpu_expert_layer_reserve(const CompiledModel& model, const CompiledLayerPlan& layer);
+NCNN_MOE_NODISCARD GpuExpertSize gpu_expert_size(const CompiledModel& model, uint32_t device);
 
 NCNN_MOE_NODISCARD GpuResourceRequest gated_residual_resources(const CompiledModel& compiled,
                                                                uint32_t device_index) noexcept;
@@ -134,12 +140,6 @@ NCNN_MOE_NODISCARD uint64_t dense_weight_size(const CompiledModel& compiled,
 
 NCNN_MOE_NODISCARD uint64_t dense_pending_size(const CompiledModel& compiled,
                                                uint32_t device_index) noexcept;
-
-// The common resource plan's unallocated per-Session state and peak execution
-// workspace for this device. Shape estimates use the default prefill chunk;
-// larger chunks/contexts remain checked when their buffers are allocated.
-NCNN_MOE_NODISCARD uint64_t vulkan_pending_reserve(const CompiledModel& compiled,
-                                                   uint32_t device_index) noexcept;
 
 // Measure the already scheduled placement for representative prefill and
 // decode execution. Persistent KV/recurrent state is reported separately from

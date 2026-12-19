@@ -66,7 +66,6 @@ struct ModelMemoryPlan
     uint64_t host_memory_budget = 0;
     uint64_t estimated_dense_size = 0;
     uint64_t estimated_mapped_dense_size = 0;
-    uint64_t estimated_owned_dense_size = 0;
     uint64_t estimated_vulkan_dense_host_release_size = 0;
     uint64_t estimated_expert_size = 0;
     uint64_t estimated_gpu_expert_size = 0;
@@ -87,12 +86,11 @@ struct LoadOption;
 // Shared by graph planning and standalone Vulkan graph execution clients.
 NCNN_MOE_NODISCARD Result<uint64_t> plan_host_output_slot_size(uint64_t rows, uint32_t columns);
 
-// Vulkan dense availability grants conservative cache credit for automatically
-// reclaimed host copies. CPU fallback storage never contributes to that credit.
+// The loader normalizes the descriptor against mapped weights before planning.
+// Only reclaimable host copies of Vulkan weights count toward cache capacity.
 NCNN_MOE_NODISCARD Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& descriptor, const LoadOption& opt, uint64_t physical_memory_size,
                                                              bool use_vulkan_dense = false,
                                                              uint64_t available_memory_size = 0,
-                                                             bool reserve_cpu_packed_weights = false,
                                                              const WeightMapping* weights = nullptr,
                                                              bool use_vulkan_attention = false);
 

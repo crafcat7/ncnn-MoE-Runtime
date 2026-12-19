@@ -1,29 +1,27 @@
-#include "kernels/bfloat16.h"
-#include "kernels/qnk.h"
-
-#include <array>
 #include "modelloader.h"
 
+#include "backends/vulkan/expert/backend.h"
+#include "backends/vulkan/net/memory.h"
+#include "backends/vulkan/net/model.h"
+#include "backends/vulkan/vulkan.h"
 #include "cpu.h"
-#include "expertbackend.h"
 #include "expert.h"
-#include "graphresources.h"
+#include "expertbackend.h"
 #include "graph/compiler.h"
+#include "graph/memoryplan.h"
+#include "graphresources.h"
 #include "kernels/mxfp4.h"
+#include "kernels/qnk.h"
+#include "models/ggufmodel.h"
 #include "models/modeladapter.h"
 #include "models/safetensors.h"
 #include "models/tokenizer.h"
-#include "models/ggufmodel.h"
 #include "multimodal/mm.h"
-#include "storage/expertcache.h"
-#include "storage/expertresidency.h"
-#include "storage/expertcache_victim.h"
-#include "storage/mappedfile.h"
-#include "graph/memoryplan.h"
-#include "backends/vulkan/vulkan.h"
-#include "backends/vulkan/net/model.h"
-#include "backends/vulkan/expert/backend.h"
 #include "ncnn/moe/compat.h"
+#include "storage/expertcache.h"
+#include "storage/expertcache_victim.h"
+#include "storage/expertresidency.h"
+#include "storage/mappedfile.h"
 
 #include <algorithm>
 #include <fstream>
@@ -76,9 +74,8 @@ static Result<std::vector<uint64_t>> distribute_gpu_cache_size(uint64_t total_si
                                                                const std::vector<GpuInfo>& gpu_infos,
                                                                StringView cache_name)
 {
-    std::vector<uint64_t> sizes(device_indices.size(), 0);
     if (total_size == 0)
-        return sizes;
+        return std::vector<uint64_t>();
     if (device_indices.empty())
     {
         return Error{ErrorCode::InvalidArgument, std::string(cache_name) + " requires at least one active Vulkan device"};
@@ -97,6 +94,7 @@ static Result<std::vector<uint64_t>> distribute_gpu_cache_size(uint64_t total_si
         total_score += score;
     }
 
+    std::vector<uint64_t> sizes(device_indices.size());
     const uint64_t minimum_size = expert_pair_size * device_indices.size();
     const uint64_t remaining_size = total_size - minimum_size;
     uint64_t assigned_size = 0;
@@ -110,64 +108,6 @@ static Result<std::vector<uint64_t>> distribute_gpu_cache_size(uint64_t total_si
         assigned_size += extra_size;
     }
     return sizes;
-}
-
-static uint64_t gpu_cache_capacity(const CompiledModel& model, const GpuInfo& gpu, uint64_t entry_size)
-{
-    const GpuResourceSnapshot live{gpu.device_index, gpu.heap_budget, gpu.heap_usage};
-    for (const GpuResourcePlan& plan : model.memory_plan.gpu_devices)
-    {
-        if (plan.initial.device_index == gpu.device_index)
-            return plan.cache_capacity(live, entry_size);
-    }
-
-    GpuResourcePlan plan(live, model.opt.num_concurrent_sessions);
-    const uint64_t size = vulkan_pending_reserve(model, gpu.device_index);
-    plan.reserved.workspace_size = size / plan.num_sessions + (size % plan.num_sessions != 0);
-    return plan.cache_capacity(live, entry_size);
-}
-
-static std::vector<uint64_t> get_auto_gpu_cache_sizes(uint64_t expert_pair_size,
-                                                      const std::vector<uint32_t>& device_indices,
-                                                      const std::vector<GpuInfo>& gpu_infos,
-                                                      const CompiledModel& model)
-{
-    std::vector<uint64_t> sizes(device_indices.size(), 0);
-    if (expert_pair_size == 0 || device_indices.empty())
-        return sizes;
-    for (size_t i = 0; i < device_indices.size(); ++i)
-    {
-        if (device_indices[i] >= gpu_infos.size())
-            return {};
-        const uint64_t available = gpu_cache_capacity(model, gpu_infos[device_indices[i]], expert_pair_size);
-        const uint64_t headroom = available >= UINT64_C(1024) * 1024 * 1024
-                                      ? UINT64_C(256) * 1024 * 1024
-                                      : (available >= UINT64_C(512) * 1024 * 1024
-                                             ? UINT64_C(128) * 1024 * 1024
-                                             : 0);
-        if (headroom != 0 && available > expert_pair_size + headroom)
-        {
-            const uint64_t target = available - headroom;
-            sizes[i] = target - target % expert_pair_size;
-        }
-        else
-        {
-            sizes[i] = available;
-        }
-    }
-    return sizes;
-}
-
-static uint64_t sum_sizes(const std::vector<uint64_t>& sizes) noexcept
-{
-    uint64_t total = 0;
-    for (uint64_t size : sizes)
-    {
-        if (size > std::numeric_limits<uint64_t>::max() - total)
-            return std::numeric_limits<uint64_t>::max();
-        total += size;
-    }
-    return total;
 }
 
 ModelLoader::ModelLoader(const RuntimeInfo& _info,
@@ -355,7 +295,7 @@ Result<void> ModelLoader::load_package(const FilePath& model_path)
     return {};
 }
 
-Result<void> ModelLoader::plan_memory()
+Result<WeightMapping> ModelLoader::load_weights()
 {
     if (opt.expert_host_layers > descriptor.layers.size())
         return Error{ErrorCode::InvalidArgument, "expert_host_layers exceeds the model layer count"};
@@ -411,211 +351,133 @@ Result<void> ModelLoader::plan_memory()
     package.flags = old_flags;
     if (!mapped)
         return mapped.error();
-    native_weights = std::move(mapped).value();
-    normalize_expert_storage(descriptor, *native_weights);
-    // Dense projections keep their checkpoint encoding on the device. Every
-    // dense Vulkan path prepares
-    // its native block payload directly: QnkLinear_vulkan (including the fused
-    // QKVGI and QnkExpert chains) runs multi-row prefill through its 4-row Qn_K
-    // tile pipeline and one-row decode through the block-quantized stream, and
-    // the gated-residual macro chain, shared Experts, hyper-connections and the
-    // LM head all create their operator from the stored dtype. Expanding these
-    // matrices to BF16 at load time therefore bought a BF16/cooperative-matrix
-    // prefill epilogue at the cost of duplicating every dense weight in host
-    // RAM at load time and in the persistent GPU budget. Dropping the expansion
-    // keeps the device persistent size at the checkpoint's real block size,
-    // which is what `--gpu-cache-mb` is budgeted against: on the 40-layer
-    // 256-Expert Q4_K_XL Qwen4 model the dense persistent estimate drops by
-    // ~2 GiB, so a larger GPU Expert cache no longer trips the gated-residual
-    // persistent-weight admission check. A stored input-column permutation is
-    // no longer a reason to skip conversion because nothing is converted; the
-    // Qn_K shader keeps applying it during the GEMM.
-    native_quantized_experts = std::any_of(native_weights->begin(), native_weights->end(), [](const WeightMapping::value_type& item) {
-        return item.first.find(".experts.") != std::string::npos
-               && (item.second.dtype == DType::Int4 || is_qnk_dtype(item.second.dtype));
-    });
-    const bool use_vulkan_compute = uses_vulkan(opt.hybrid_mode);
-    const bool use_vulkan_dense_host_release = use_vulkan_compute && has_flag(info.flags, RuntimeVulkan);
+    WeightMapping& weights = mapped.value();
+    normalize_expert_storage(descriptor, weights);
 
-    const uint64_t available_size = available_memory_size();
+    const bool use_vulkan_compute = uses_vulkan(opt.hybrid_mode);
+    const bool vulkan = use_vulkan_compute && has_flag(info.flags, RuntimeVulkan);
     auto planned = plan_model_memory(descriptor,
                                      opt,
                                      info.physical_memory_size,
-                                     use_vulkan_dense_host_release,
-                                     available_size,
-                                     reserve_cpu_packed_weights,
-                                     !reserve_cpu_packed_weights && native_weights ? &*native_weights : nullptr,
+                                     vulkan,
+                                     available_memory_size(),
+                                     reserve_cpu_packed_weights ? nullptr : &weights,
                                      use_vulkan_compute && has_flag(info.flags, RuntimeVulkanAttention));
     if (!planned)
         return planned.error();
+    auto& plan = model.memory_plan;
     plan = std::move(planned).value();
 
-    // Static host/GPU Expert placement. Host
-    // layers keep pageable file-backed Experts, so they are not part of the
-    // device cache working set: both the explicit cache budget and the resident
-    // admission only cover the remaining layers.
-    if (plan.expert_host_layers != 0 && plan.expert_gpu_layers == 0)
+    // Limit explicit caches to the payload left on the GPU.
+    if (plan.expert_host_layers && !plan.expert_gpu_layers)
     {
-        // Every routed Expert lives on the host: a device cache would reserve
-        // heap that no layer can fill.
         opt.expert_gpu_cache_size = 0;
         opt.expert_gpu_victim_cache_size = 0;
     }
-    else if (plan.estimated_gpu_expert_size != 0 && plan.expert_pair_size != 0)
+    else if (plan.estimated_gpu_expert_size && plan.expert_pair_size)
     {
-        // A device cache can never hold more than the GPU-side Expert payload.
-        // Clamp an oversized explicit request instead of reserving device budget
-        // the placement cannot consume; this is what lets `--gpu-cache-mb` pair
-        // with a partially host-placed model. The per-layer admission still
-        // rejects caches which are too small for one active Expert set.
-        const uint64_t capacity = plan.estimated_gpu_expert_size / plan.expert_pair_size
-                                  * plan.expert_pair_size;
-        if (opt.expert_gpu_victim_cache_size > capacity)
-            opt.expert_gpu_victim_cache_size = capacity;
-        const uint64_t remaining = capacity - std::min(capacity, opt.expert_gpu_victim_cache_size);
-        if (opt.expert_gpu_cache_size > remaining)
-            opt.expert_gpu_cache_size = remaining;
+        const uint64_t payload = plan.estimated_gpu_expert_size;
+        const uint64_t capacity = payload - payload % plan.expert_pair_size;
+        opt.expert_gpu_victim_cache_size = std::min(opt.expert_gpu_victim_cache_size, capacity);
+        opt.expert_gpu_cache_size = std::min(opt.expert_gpu_cache_size, capacity - opt.expert_gpu_victim_cache_size);
     }
 
-    const bool use_file_backed_experts = plan.selected_mode == ExpertMemoryMode::OnDemand;
-    const bool use_file_backed_mxfp4 = use_file_backed_experts
-                                       && std::all_of(descriptor.layers.begin(),
-                                                      descriptor.layers.end(),
-                                                      [](const LayerDescriptor& layer) {
-                                                          return layer.moe.expert_count == 0
-                                                                 || layer.moe.expert_weight_dtype == DType::MxFp4;
-                                                      });
-    const bool native_file_backed_qnk_experts = native_weights
-                                                && std::any_of(native_weights->begin(),
-                                                               native_weights->end(),
-                                                               [](const WeightMapping::value_type& item) {
-                                                                   return item.first.find(".experts.") != std::string::npos
-                                                                          && is_qnk_dtype(item.second.dtype)
-                                                                          && static_cast<bool>(item.second.mxfp4_file_storage);
-                                                               });
-    const bool has_deferred_bf16 = native_weights
-                                   && std::any_of(native_weights->begin(),
-                                                  native_weights->end(),
-                                                  [](const WeightMapping::value_type& item) {
-                                                      return item.first.find(".experts.") != std::string::npos
-                                                             && is_deferred_f32_bf16(item.second);
-                                                  });
-    const bool use_file_backed_qnk = use_file_backed_experts && native_file_backed_qnk_experts;
-    const bool use_file_backed_bf16 = use_file_backed_experts && has_deferred_bf16;
-    if (plan.selected_mode == ExpertMemoryMode::Eager && native_weights
-        && std::any_of(native_weights->begin(), native_weights->end(), [](const WeightMapping::value_type& item) {
-               return static_cast<bool>(item.second.mxfp4_file_storage);
-           }))
+    const bool on_demand = plan.selected_mode == ExpertMemoryMode::OnDemand;
+    const bool file_backed = on_demand && std::all_of(descriptor.layers.begin(), descriptor.layers.end(), [](const LayerDescriptor& layer) {
+                                 return !layer.moe.expert_count || has_flag(layer.moe.flags, MoeDescriptorFileBackedExperts);
+                             });
+    const uint64_t requested = opt.expert_gpu_cache_size + opt.expert_gpu_victim_cache_size;
+    use_auto_gpu_cache = !requested && file_backed && plan.expert_gpu_layers;
+    if (requested && !vulkan)
+        return Error{ErrorCode::UnsupportedModel, "the Expert GPU cache requires Vulkan mixed execution"};
+    if (requested && (on_demand || opt.expert_gpu_victim_cache_size))
     {
-        bool ready = std::all_of(native_weights->begin(), native_weights->end(), [](const WeightMapping::value_type& item) {
-            return !item.second.mxfp4_file_storage || is_qnk_dtype(item.second.dtype);
+        const bool quantized = std::any_of(weights.begin(), weights.end(), [](const WeightMapping::value_type& item) {
+            return (item.second.dtype == DType::Int4 || is_qnk_dtype(item.second.dtype))
+                   && item.first.find(".experts.") != std::string::npos;
         });
-        if (ready)
-        {
-            for (auto& entry : *native_weights)
-            {
-                TensorData& tensor = entry.second;
-                const auto storage = tensor.mxfp4_file_storage;
-                if (!storage)
-                    continue;
-                auto primary = MappedFileRange::open(storage->blocks_path, storage->blocks_offset, storage->blocks_size);
-                if (!primary)
-                {
-                    ready = false;
-                    break;
-                }
-                if (storage->secondary_blocks_path.empty())
-                {
-                    if (package.weights_path.empty())
-                        primary.value()->prefault();
-                    tensor.mapped_data = primary.value()->share_data();
-                    tensor.mapped_size = storage->blocks_size;
-                }
-                else
-                {
-                    auto secondary = MappedFileRange::open(storage->secondary_blocks_path, storage->secondary_blocks_offset,
-                                                           storage->secondary_blocks_size);
-                    if (!secondary
-                        || storage->secondary_blocks_size > std::numeric_limits<size_t>::max()
-                        || storage->blocks_size > std::numeric_limits<size_t>::max() - storage->secondary_blocks_size)
-                    {
-                        ready = false;
-                        break;
-                    }
-                    tensor.quantized_data.resize(static_cast<size_t>(storage->blocks_size + storage->secondary_blocks_size));
-                    std::copy_n(primary.value()->data(), static_cast<size_t>(storage->blocks_size), tensor.quantized_data.data());
-                    std::copy_n(secondary.value()->data(), static_cast<size_t>(storage->secondary_blocks_size),
-                                tensor.quantized_data.data() + static_cast<size_t>(storage->blocks_size));
-                }
-                tensor.mxfp4_file_storage.reset();
-            }
-        }
-        if (!ready)
-            native_weights.reset();
-    }
-    const bool support_gpu_cache = use_file_backed_experts
-                                   && std::all_of(descriptor.layers.begin(),
-                                                  descriptor.layers.end(),
-                                                  [](const LayerDescriptor& layer) {
-                                                      if (layer.moe.expert_count == 0)
-                                                          return true;
-                                                      return has_flag(layer.moe.flags, MoeDescriptorFileBackedExperts);
-                                                  });
-    if (use_file_backed_mxfp4 || use_file_backed_qnk || use_file_backed_bf16)
-        package.flags |= ModelPackageDeferMxfp4Experts;
-
-    requested_gpu_cache_size = opt.expert_gpu_cache_size + opt.expert_gpu_victim_cache_size;
-    if (native_quantized_experts && opt.expert_gpu_victim_cache_size != 0)
-        return Error{ErrorCode::UnsupportedModel, "the Expert GPU victim cache requires MXFP4 Expert weights"};
-
-    // Storage capability enables a cache; each backend still checks the
-    // actual Expert dtype, layout, activation and device before execution.
-    use_auto_gpu_cache = use_vulkan_compute
-                         && !has_flag(opt.flags, OptionDisableGpuExpertExecution)
-                         && support_gpu_cache
-                         && plan.expert_gpu_layers != 0
-                         && requested_gpu_cache_size == 0;
-    if (requested_gpu_cache_size == 0)
-        return {};
-    const bool resident_dense_ffn = std::any_of(descriptor.layers.begin(), descriptor.layers.end(), [](const LayerDescriptor& layer) {
-        return layer.dense.enabled();
-    });
-    if (native_quantized_experts || resident_dense_ffn)
-    {
-        if (!use_vulkan_compute || !has_flag(info.flags, RuntimeVulkan))
-            return Error{ErrorCode::UnsupportedModel, "the Expert GPU cache requires Vulkan mixed execution"};
-        if (resident_dense_ffn && !use_file_backed_experts && opt.expert_gpu_victim_cache_size != 0)
+        const bool dense = std::any_of(descriptor.layers.begin(), descriptor.layers.end(), [](const LayerDescriptor& layer) {
+            return layer.dense.enabled();
+        });
+        if (quantized && opt.expert_gpu_victim_cache_size)
+            return Error{ErrorCode::UnsupportedModel, "the Expert GPU victim cache requires MXFP4 Expert weights"};
+        if (dense && !on_demand && opt.expert_gpu_victim_cache_size)
             return Error{ErrorCode::UnsupportedModel, "the Expert GPU victim cache requires file-backed Expert weights"};
-        return {};
+        if (on_demand && !quantized && !dense)
+        {
+            if (!file_backed)
+                return Error{ErrorCode::UnsupportedModel, "the Expert GPU cache requires file-backed MXFP4 or BF16 Expert weights"};
+            if (!has_flag(info.flags, RuntimeVulkanVictim))
+                return Error{ErrorCode::UnsupportedModel, "the Expert GPU cache requires Vulkan mixed execution"};
+            if (requested < plan.expert_pair_size)
+                return Error{ErrorCode::InvalidArgument, "the Expert GPU cache cannot hold one Expert pair"};
+        }
     }
-    if (!use_vulkan_compute || !has_flag(info.flags, RuntimeVulkan))
-        return Error{ErrorCode::UnsupportedModel, "the Expert GPU cache requires Vulkan mixed execution"};
-    if (!use_file_backed_experts)
-        return {}; // Resident tensors use the same remaining device budget.
-    if (!support_gpu_cache)
-        return Error{ErrorCode::UnsupportedModel, "the Expert GPU cache requires file-backed MXFP4 or BF16 Expert weights"};
-    if (!use_vulkan_compute || !has_flag(info.flags, RuntimeVulkanVictim))
-        return Error{ErrorCode::UnsupportedModel, "the Expert GPU cache requires Vulkan mixed execution"};
-    if (requested_gpu_cache_size < plan.expert_pair_size)
-        return Error{ErrorCode::InvalidArgument, "the Expert GPU cache cannot hold one Expert pair"};
 
-    return {};
+    if (on_demand)
+        return mapped;
+
+    // Eager Qn_K weights can use the mapped checkpoint blocks directly.
+    // Other deferred formats need the adapter's eager mapping.
+    bool remap = false;
+    for (auto& entry : weights)
+    {
+        TensorData& tensor = entry.second;
+        const auto& storage = tensor.mxfp4_file_storage;
+        if (!storage)
+            continue;
+        if (!is_qnk_dtype(tensor.dtype))
+        {
+            remap = true;
+            break;
+        }
+        auto primary = MappedFileRange::open(storage->blocks_path, storage->blocks_offset, storage->blocks_size);
+        if (!primary)
+        {
+            remap = true;
+            break;
+        }
+        if (storage->secondary_blocks_path.empty())
+        {
+            if (package.weights_path.empty())
+                primary.value()->prefault();
+            tensor.mapped_data = primary.value()->share_data();
+            tensor.mapped_size = storage->blocks_size;
+        }
+        else
+        {
+            auto secondary = MappedFileRange::open(storage->secondary_blocks_path, storage->secondary_blocks_offset,
+                                                   storage->secondary_blocks_size);
+            if (!secondary
+                || storage->secondary_blocks_size > std::numeric_limits<size_t>::max()
+                || storage->blocks_size > std::numeric_limits<size_t>::max() - storage->secondary_blocks_size)
+            {
+                remap = true;
+                break;
+            }
+            tensor.quantized_data.resize(static_cast<size_t>(storage->blocks_size + storage->secondary_blocks_size));
+            std::copy_n(primary.value()->data(), static_cast<size_t>(storage->blocks_size), tensor.quantized_data.data());
+            std::copy_n(secondary.value()->data(), static_cast<size_t>(storage->secondary_blocks_size),
+                        tensor.quantized_data.data() + static_cast<size_t>(storage->blocks_size));
+        }
+        tensor.mxfp4_file_storage.reset();
+    }
+    if (!remap)
+        return mapped;
+
+    weights.clear();
+    return adapter->map_weights(package, descriptor);
 }
 
-Result<void> ModelLoader::compile_model()
+Result<void> ModelLoader::compile_model(WeightMapping&& weights)
 {
     // Capability selection consumes these options during compilation, before
     // any host/device Expert cache is constructed.
     model.opt.flags = opt.flags;
     model.opt.expert_io_mode = opt.expert_io_mode;
-    // Published before execution so the Expert dispatch can route the first
-    // layers to the host-CPU lane without a per-layer graph marker.
     model.opt.expert_host_layers = opt.expert_host_layers;
+    auto& plan = model.memory_plan;
     const bool use_vulkan_compute = uses_vulkan(opt.hybrid_mode);
-    auto weights = native_weights ? Result<WeightMapping>(std::move(*native_weights)) : adapter->map_weights(package, descriptor);
-    native_weights.reset();
-    if (!weights)
-        return weights.error();
     const bool use_file_backed_experts = plan.selected_mode == ExpertMemoryMode::OnDemand;
     const GpuInfo* gpu_info = nullptr;
     if (opt.vulkan_device_index != automatic_vulkan_device_index)
@@ -627,10 +489,10 @@ Result<void> ModelLoader::compile_model()
         compiler_opt.vulkan_runtime = create_vulkan_runtime();
     compiler_opt.device_index = opt.vulkan_device_index;
     compiler_opt.num_concurrent_sessions = opt.num_concurrent_sessions;
-    compiler_opt.gpu_expert_cache_reserve = requested_gpu_cache_size;
+    compiler_opt.gpu_expert_cache_reserve = opt.expert_gpu_cache_size + opt.expert_gpu_victim_cache_size;
     compiler_opt.gpu_heap_budget = gpu_info ? gpu_info->heap_budget : 0;
 
-    auto cache_reserves = distribute_gpu_cache_size(requested_gpu_cache_size,
+    auto cache_reserves = distribute_gpu_cache_size(compiler_opt.gpu_expert_cache_reserve,
                                                     std::max<uint64_t>(1, plan.expert_pair_size),
                                                     opt.vulkan_device_indices,
                                                     info.gpu_infos,
@@ -678,19 +540,14 @@ Result<void> ModelLoader::compile_model()
         compiler_opt.flags |= BackendFileBackedExperts;
 
     auto ret = compile_model_validated(std::move(descriptor),
-                                       std::move(weights).value(),
+                                       std::move(weights),
                                        model,
                                        opt.hybrid_mode,
                                        compiler_opt);
     if (!ret)
         return ret.error();
 
-    auto finalized_plan = finalize_model_memory_plan(plan, opt, model.released_dense_host_size);
-    if (!finalized_plan)
-        return finalized_plan.error();
-    plan.gpu_devices = std::move(model.memory_plan.gpu_devices);
-    model.memory_plan = plan;
-    return {};
+    return finalize_model_memory_plan(plan, opt, model.released_dense_host_size);
 }
 
 uint32_t ModelLoader::resolve_expert_io_threads() const
@@ -702,10 +559,9 @@ uint32_t ModelLoader::resolve_expert_io_threads() const
     }
 
     uint32_t max_active_experts = 1;
-    for (const CompiledLayerPlan& layer : model.net.layer_plans)
-        max_active_experts = std::max(max_active_experts, layer.moe.top_k);
-    for (const CompiledLayerPlan& layer : model.speculative.net.layer_plans)
-        max_active_experts = std::max(max_active_experts, layer.moe.top_k);
+    for (const Net* graph : {&model.net, &model.speculative.net})
+        for (const auto& layer : graph->layer_plans)
+            max_active_experts = std::max(max_active_experts, layer.moe.top_k);
 
     const uint32_t max_io_threads = max_active_experts > std::numeric_limits<uint32_t>::max() / 2
                                         ? std::numeric_limits<uint32_t>::max()
@@ -713,199 +569,167 @@ uint32_t ModelLoader::resolve_expert_io_threads() const
     return std::min(max_io_threads, resolve_cpu_thread_budget().num_io_threads);
 }
 
-Result<void> ModelLoader::resolve_gpu_cache_sizes(std::vector<uint64_t>& gpu_cache_sizes,
-                                                  std::vector<uint64_t>& gpu_victim_cache_sizes)
+#if NCNN_MOE_WITH_VULKAN
+Result<void> ModelLoader::configure_gpu_cache(std::shared_ptr<ExpertVictimCache>& victim_cache)
 {
-    const std::vector<uint32_t>& device_indices = model.opt.vulkan_device_indices;
-    std::vector<GpuInfo> live_gpu_infos;
-
-#if defined(NCNN_MOE_WITH_VULKAN) && NCNN_MOE_WITH_VULKAN
-    if (uses_vulkan(model.opt.hybrid_mode))
-    {
-        // Dense weights have already been allocated, so use the live budget.
-        live_gpu_infos = get_gpu_infos();
-    }
-#endif
-    const bool use_live_gpu_infos = live_gpu_infos.size() == info.gpu_infos.size()
-                                    && std::all_of(device_indices.begin(), device_indices.end(),
-                                                   [&live_gpu_infos](uint32_t device_index) {
-                                                       return device_index < live_gpu_infos.size();
-                                                   });
-    const std::vector<GpuInfo>& gpu_infos = use_live_gpu_infos ? live_gpu_infos : info.gpu_infos;
-    if (model.gated_residual_chain && !use_live_gpu_infos)
-        return Error{ErrorCode::UnsupportedModel, "gated residual device execution requires a live Vulkan heap budget for Expert cache admission"};
-
-    // Loading-time free heap predates dense and persistent attention uploads.
-    // If the live query is unavailable, leave the automatic cache disabled
-    // instead of admitting Experts against stale free-memory information.
-    if (use_auto_gpu_cache && use_live_gpu_infos)
-    {
-        std::vector<uint64_t> sizes = get_auto_gpu_cache_sizes(plan.expert_pair_size,
-                                                               device_indices,
-                                                               gpu_infos,
-                                                               model);
-        const uint64_t pair_size = plan.expert_pair_size;
-        const bool valid = !sizes.empty()
-                           && std::any_of(sizes.begin(),
-                                          sizes.end(),
-                                          [pair_size](uint64_t size) {
-                                              return size >= pair_size;
-                                          });
-        if (valid)
-        {
-            // A device cache can only ever hold the GPU-side Expert payload.
-            // Host-placed layers are excluded from plan.estimated_gpu_expert_size,
-            // so an automatic size derived from free heap must not reserve (or
-            // report) capacity that no layer can fill.
-            if (plan.estimated_gpu_expert_size != 0)
-            {
-                const uint64_t entry = std::max<uint64_t>(1, plan.expert_pair_size);
-                const uint64_t capacity = plan.estimated_gpu_expert_size / entry * entry;
-                for (uint64_t& size : sizes)
-                    size = std::min(size, capacity);
-            }
-            model.opt.expert_gpu_cache_size = sum_sizes(sizes);
-            gpu_cache_sizes = std::move(sizes);
-        }
-    }
-
-    if (gpu_cache_sizes.empty())
-    {
-        auto sizes = distribute_gpu_cache_size(model.opt.expert_gpu_cache_size,
-                                               plan.expert_pair_size,
-                                               device_indices,
-                                               gpu_infos,
-                                               "the executable Expert GPU cache");
-        if (!sizes)
-            return sizes.error();
-        gpu_cache_sizes = std::move(sizes).value();
-    }
-
-    auto sizes = distribute_gpu_cache_size(model.opt.expert_gpu_victim_cache_size,
-                                           plan.expert_pair_size,
-                                           device_indices,
-                                           gpu_infos,
-                                           "the Expert GPU victim cache");
-    if (!sizes)
-        return sizes.error();
-    gpu_victim_cache_sizes = std::move(sizes).value();
-
-    for (size_t i = 0; i < device_indices.size(); ++i)
-    {
-        const uint64_t cache_size = gpu_cache_sizes[i];
-        const uint64_t victim_size = gpu_victim_cache_sizes[i];
-        if (cache_size == 0 && victim_size == 0)
-            continue;
-        if (cache_size > std::numeric_limits<uint64_t>::max() - victim_size)
-            return Error{ErrorCode::InvalidArgument, "the combined per-device Expert GPU cache capacity overflows"};
-
-        const uint64_t heap_budget = gpu_infos[device_indices[i]].heap_budget;
-        if (heap_budget == 0 || cache_size + victim_size > heap_budget)
-            return Error{ErrorCode::InvalidArgument, "combined per-device Expert GPU caches exceed the Vulkan heap budget"};
-        const auto& gpu = gpu_infos[device_indices[i]];
-        if (cache_size + victim_size > gpu_cache_capacity(model, gpu, 1))
-            return Error{ErrorCode::InvalidArgument, "combined Expert GPU caches leave insufficient memory for Vulkan attention state and workspace"};
-    }
-
-    return {};
-}
-
-Result<std::shared_ptr<ExpertVictimCache>> ModelLoader::create_expert_victim_cache(const std::vector<uint64_t>& gpu_victim_cache_sizes,
-                                                                                   std::vector<std::shared_ptr<ExpertVictimCache>>& victim_caches)
-{
-    if (model.opt.expert_gpu_victim_cache_size == 0)
-        return std::shared_ptr<ExpertVictimCache>();
-
-    const std::vector<uint32_t>& device_indices = model.opt.vulkan_device_indices;
-    victim_caches.reserve(device_indices.size());
-    for (size_t i = 0; i < device_indices.size(); ++i)
-    {
-        auto shard = create_vulkan_victim_cache(gpu_victim_cache_sizes[i],
-                                                device_indices[i],
-                                                model.vulkan_runtime,
-                                                model.opt.optimization_flags,
-                                                gpu_victim_cache_sizes[i]);
-        if (!shard)
-            return Error{ErrorCode::UnsupportedModel, "cannot create an Expert GPU victim-cache shard"};
-        victim_caches.push_back(std::move(shard));
-    }
-
-    std::shared_ptr<ExpertVictimCache> victim_cache = create_sharded_victim_cache(victim_caches);
-    if (!victim_cache)
-        return Error{ErrorCode::UnsupportedModel, "cannot create the sharded Expert GPU victim cache"};
-
-    return victim_cache;
-}
-
-Result<void> ModelLoader::create_expert_backend(const std::vector<uint64_t>& gpu_cache_sizes,
-                                                const std::vector<std::shared_ptr<ExpertVictimCache>>& victim_caches)
-{
-    const bool use_victim_source = !has_flag(opt.flags, OptionDisableGpuVictimExecution)
-                                   && !victim_caches.empty();
-    if (model.opt.expert_gpu_cache_size == 0 && !use_victim_source)
+    const auto& plan = model.memory_plan;
+    const bool on_demand = plan.selected_mode == ExpertMemoryMode::OnDemand;
+    const bool automatic = on_demand ? use_auto_gpu_cache : !opt.expert_gpu_cache_size;
+    if (!automatic && !opt.expert_gpu_cache_size && !opt.expert_gpu_victim_cache_size)
         return {};
 
-    const std::vector<uint32_t>& device_indices = model.opt.vulkan_device_indices;
-    std::vector<std::shared_ptr<ExpertBackend>> backends;
-    std::vector<uint32_t> cache_devices;
-    backends.reserve(device_indices.size());
-    for (size_t i = 0; i < device_indices.size(); ++i)
+    std::vector<uint32_t> devices;
+    std::vector<GpuExpertSize> sizes;
+    uint64_t entry = 0;
+    uint64_t min_dense = UINT64_MAX;
+    for (uint32_t device : model.opt.vulkan_device_indices)
     {
-        if (gpu_cache_sizes[i] == 0 && !use_victim_source)
+        auto size = gpu_expert_size(model, device);
+        if (size.payload == UINT64_MAX)
+            return Error{ErrorCode::InvalidArgument, "Expert GPU storage size overflows"};
+        if (!size.entry && !on_demand)
             continue;
-        auto backend = create_vulkan_expert_backend(gpu_cache_sizes[i],
-                                                    device_indices[i],
-                                                    !use_victim_source ? std::shared_ptr<ExpertVictimCache>() : victim_caches[i],
-                                                    model.vulkan_runtime,
-                                                    model.opt.optimization_flags);
-        if (!backend)
-            return Error{ErrorCode::UnsupportedModel, "cannot create a Vulkan Expert execution cache/source backend"};
-        backends.push_back(std::move(backend));
-        cache_devices.push_back(device_indices[i]);
+        // Deferred weights may only expose their file-side estimate.
+        if (!size.entry)
+        {
+            size.entry = plan.expert_pair_size;
+            size.payload = plan.estimated_gpu_expert_size ? plan.estimated_gpu_expert_size : UINT64_MAX;
+        }
+        devices.push_back(device);
+        sizes.push_back(size);
+        entry = std::max(entry, size.entry);
+        min_dense = std::min(min_dense, size.min_dense);
+    }
+    if (devices.empty())
+    {
+        if (!automatic)
+            return Error{ErrorCode::UnsupportedModel, "the Expert GPU cache has no eligible Experts"};
+        return {};
+    }
+    if (on_demand)
+        entry = plan.expert_pair_size;
+    else if (!model.descriptor.expert_count && min_dense != UINT64_MAX)
+    {
+        entry = min_dense;
+        if (!automatic && opt.expert_gpu_cache_size / devices.size() < entry)
+            return Error{ErrorCode::InvalidArgument, "the Expert GPU cache cannot hold one complete GPU FFN allocation"};
     }
 
-    if (use_victim_source)
+    // Automatic sizing needs a heap sample after persistent uploads.
+    const auto live = get_gpu_infos();
+    const bool current = live.size() == info.gpu_infos.size();
+    if (!current && model.gated_residual_chain)
+        return Error{ErrorCode::UnsupportedModel, "gated residual execution requires a live Vulkan heap budget"};
+    if (!current && automatic)
+        return {};
+    const auto& gpus = current ? live : info.gpu_infos;
+    for (uint32_t device : devices)
+        if (device >= gpus.size())
+            return Error{ErrorCode::InvalidArgument, "the Expert GPU cache references an unavailable Vulkan device"};
+
+    auto cache_sizes = distribute_gpu_cache_size(opt.expert_gpu_cache_size, entry, devices, gpus, "the executable Expert GPU cache");
+    if (!cache_sizes)
+        return cache_sizes.error();
+    auto victim_sizes = distribute_gpu_cache_size(opt.expert_gpu_victim_cache_size, entry, devices, gpus, "the Expert GPU victim cache");
+    if (!victim_sizes)
+        return victim_sizes.error();
+
+    const bool use_victim = opt.expert_gpu_victim_cache_size && !has_flag(opt.flags, OptionDisableGpuVictimExecution);
+    std::vector<std::shared_ptr<ExpertVictimCache>> shards;
+    std::vector<std::shared_ptr<ExpertBackend>> backends;
+    uint64_t total = 0;
+    for (size_t i = 0; i < devices.size(); ++i)
     {
-        model.expert_backend = create_key_sharded(std::move(backends),
-                                                  cache_devices);
+        const uint32_t device = devices[i];
+        const auto& gpu = gpus[device];
+        const GpuResourceSnapshot heap{device, gpu.heap_budget, gpu.heap_usage};
+        const auto resource = std::find_if(plan.gpu_devices.begin(), plan.gpu_devices.end(), [device](const GpuResourcePlan& item) {
+            return item.initial.device_index == device;
+        });
+        if (resource == plan.gpu_devices.end())
+            return Error{ErrorCode::InternalError, "Expert GPU device is missing from the resource plan"};
+        const uint64_t capacity = resource->cache_capacity(heap);
+        const uint64_t victim = victim_sizes.value().empty() ? 0 : victim_sizes.value()[i];
+        uint64_t cache = cache_sizes.value().empty() ? 0 : cache_sizes.value()[i];
+        if (automatic)
+            cache = gpu_cache_target(capacity, sizes[i].entry, sizes[i].payload, resource->expert_cache_reserve);
+        if (victim > capacity || cache > capacity - victim)
+            return Error{ErrorCode::InvalidArgument, "Expert GPU caches exceed the remaining budget on device " + std::to_string(device)
+                                                         + " (cache=" + std::to_string(cache) + ", victim=" + std::to_string(victim)
+                                                         + ", available=" + std::to_string(capacity) + ")"};
+        if (victim)
+        {
+            auto shard = create_vulkan_victim_cache(victim, device, model.vulkan_runtime, opt.optimization_flags, victim);
+            if (!shard)
+                return Error{ErrorCode::UnsupportedModel, "cannot create an Expert GPU victim-cache shard"};
+            shards.push_back(std::move(shard));
+        }
+        if (!cache && !use_victim)
+            continue;
+        if (!on_demand)
+            cache = std::min(cache, sizes[i].payload);
+        if (cache > UINT64_MAX - total)
+            return Error{ErrorCode::InvalidArgument, "Expert GPU cache size overflows"};
+        auto backend = create_vulkan_expert_backend(cache, device, use_victim ? shards.back() : nullptr,
+                                                    model.vulkan_runtime, opt.optimization_flags, gpu_cache_limit(cache, capacity - victim));
+        if (!backend)
+        {
+            if (automatic && !on_demand)
+                continue;
+            return Error{ErrorCode::UnsupportedModel, "cannot create a Vulkan Expert backend"};
+        }
+        devices[backends.size()] = device;
+        backends.push_back(std::move(backend));
+        total += cache;
     }
+
+    if (!shards.empty())
+    {
+        victim_cache = create_sharded_victim_cache(std::move(shards));
+        if (!victim_cache)
+            return Error{ErrorCode::UnsupportedModel, "cannot create the sharded Expert GPU victim cache"};
+    }
+    if (backends.empty())
+        return {};
+
+    devices.resize(backends.size());
+    if (use_victim)
+        model.expert_backend = create_key_sharded(std::move(backends), std::move(devices));
     else
     {
-        std::vector<uint32_t> group_device_indices;
-        group_device_indices.reserve(model.net.layer_plans.size() + model.speculative.net.layer_plans.size());
-        for (const CompiledLayerPlan& layer : model.net.layer_plans)
-            group_device_indices.push_back(layer.vulkan_device_index);
-        for (const CompiledLayerPlan& layer : model.speculative.net.layer_plans)
-            group_device_indices.push_back(layer.vulkan_device_index);
+        std::vector<uint32_t> groups;
+        groups.reserve(model.net.layer_plans.size() + model.speculative.net.layer_plans.size());
+        for (const Net* graph : {&model.net, &model.speculative.net})
+            for (const auto& layer : graph->layer_plans)
+                groups.push_back(layer.vulkan_device_index);
 
-        model.expert_backend = create_multi_device(std::move(backends),
-                                                   cache_devices,
-                                                   std::move(group_device_indices));
+        model.expert_backend = create_multi_device(std::move(backends), std::move(devices), std::move(groups));
     }
-
     if (!model.expert_backend)
-        return Error{ErrorCode::UnsupportedModel, "cannot create the Vulkan Expert execution cache/source backend"};
+        return Error{ErrorCode::UnsupportedModel, "cannot create the Vulkan Expert backend"};
+    model.opt.expert_gpu_cache_size = total;
     return {};
 }
+#endif
 
 Result<void> ModelLoader::configure_expert_cache()
 {
-    model.opt.expert_io_mode = opt.expert_io_mode;
-    // Host-placed Expert layers are dispatched in Expert execution, not by a
-    // graph-node backend, so this must survive even when no device cache is
-    // constructed below.
-    model.opt.expert_host_layers = opt.expert_host_layers;
-    model.opt.expert_gpu_cache_size = opt.expert_gpu_cache_size;
+    model.opt.expert_gpu_cache_size = 0;
     model.opt.expert_gpu_victim_cache_size = opt.expert_gpu_victim_cache_size;
-    model.opt.flags = opt.flags;
+    std::shared_ptr<ExpertVictimCache> victim_cache;
+#if NCNN_MOE_WITH_VULKAN
+    if (uses_vulkan(model.opt.hybrid_mode) && !has_flag(opt.flags, OptionDisableGpuExpertExecution))
+    {
+        auto ret = configure_gpu_cache(victim_cache);
+        if (!ret)
+            return ret.error();
+    }
+#endif
     if (model.memory_plan.selected_mode != ExpertMemoryMode::OnDemand)
         return {};
-    // BF16 Expert banks stay zero-copy mmap slices. For that storage the
-    // mapped-file loader feeds compute straight from the page cache and is
-    // substantially faster than the adaptive/buffered file reads used for
-    // deferred quantized blocks; keep the adaptive policy for those.
-    // The loader's descriptor was moved into the compiled model, so the
-    // decisions after compilation must read model.descriptor.
+
+    // Mapped BF16 weights can bypass buffered reads. Deferred FP32 blocks
+    // still need conversion before execution.
     const auto has_deferred_f32_bf16 = [&](const Net& graph) {
         return std::any_of(graph.layer_plans.begin(), graph.layer_plans.end(), [&](const CompiledLayerPlan& layer) {
             return std::any_of(layer.moe.experts.begin(), layer.moe.experts.end(), [&](const ExpertPlan& expert) {
@@ -916,32 +740,18 @@ Result<void> ModelLoader::configure_expert_cache()
         });
     };
     if (model.opt.expert_io_mode == ExpertIoMode::Auto
-        && !has_deferred_f32_bf16(model.net)
-        && !has_deferred_f32_bf16(model.speculative.net)
         && std::all_of(model.descriptor.layers.begin(), model.descriptor.layers.end(), [](const LayerDescriptor& layer) {
                return layer.moe.expert_count == 0
                       || (layer.moe.expert_weight_dtype == DType::BFloat16
                           && has_flag(layer.moe.flags, MoeDescriptorFileBackedExperts));
-           }))
+           })
+        && !has_deferred_f32_bf16(model.net) && !has_deferred_f32_bf16(model.speculative.net))
     {
         model.opt.expert_io_mode = ExpertIoMode::Mmap;
     }
 
     const uint32_t num_io_threads = resolve_expert_io_threads();
     model.opt.num_expert_io_threads = num_io_threads;
-
-    std::vector<uint64_t> gpu_cache_sizes;
-    std::vector<uint64_t> gpu_victim_cache_sizes;
-    auto ret = resolve_gpu_cache_sizes(gpu_cache_sizes, gpu_victim_cache_sizes);
-    if (!ret)
-        return ret.error();
-    std::vector<std::shared_ptr<ExpertVictimCache>> victim_caches;
-    auto victim_cache = create_expert_victim_cache(gpu_victim_cache_sizes, victim_caches);
-    if (!victim_cache)
-        return victim_cache.error();
-    ret = create_expert_backend(gpu_cache_sizes, victim_caches);
-    if (!ret)
-        return ret.error();
 
     const size_t group_count = model.net.layer_plans.size() + model.speculative.net.layer_plans.size();
     if (group_count > std::numeric_limits<uint32_t>::max())
@@ -955,10 +765,10 @@ Result<void> ModelLoader::configure_expert_cache()
     if (has_flag(opt.flags, OptionCrossExpertReadCoalescing))
         cache_flags |= ExpertCacheCrossExpertReadCoalescing;
 
-    const bool coordinate_gpu_caches = model.expert_backend || static_cast<bool>(victim_cache.value());
-    model.expert_cache = std::make_shared<ExpertCache>(plan.expert_cache_size,
+    const bool coordinate_gpu_caches = model.expert_backend || victim_cache;
+    model.expert_cache = std::make_shared<ExpertCache>(model.memory_plan.expert_cache_size,
                                                        num_io_threads,
-                                                       std::move(victim_cache).value(),
+                                                       std::move(victim_cache),
                                                        model.opt.expert_io_mode,
                                                        cache_flags,
                                                        static_cast<uint32_t>(group_count),
@@ -970,210 +780,6 @@ Result<void> ModelLoader::configure_expert_cache()
         if (model.expert_backend)
             model.expert_backend->set_residency_coordinator(std::move(residency));
     }
-    return {};
-}
-
-Result<void> ModelLoader::configure_resident()
-{
-    if (!uses_vulkan(opt.hybrid_mode)
-        || has_flag(opt.flags, OptionDisableGpuExpertExecution)
-        || model.expert_backend)
-    {
-        return {};
-    }
-
-    // Effective capacity describes a constructed cache, including when an
-    // undersized dense request leaves execution on the CPU.
-    model.opt.expert_gpu_cache_size = 0;
-    std::vector<uint32_t> device_indices = model.opt.vulkan_device_indices;
-    if (device_indices.empty())
-        device_indices.push_back(model.opt.vulkan_device_index);
-    std::vector<uint64_t> max_pair_sizes(device_indices.size());
-    std::vector<uint64_t> total_sizes(device_indices.size());
-    uint64_t smallest_dense_entry_size = std::numeric_limits<uint64_t>::max();
-    bool invalid_storage_size = false;
-    const auto add_size = [&](uint64_t& total, uint64_t size) {
-        if (size > std::numeric_limits<uint64_t>::max() - total)
-            invalid_storage_size = true;
-        else
-            total += size;
-    };
-    const auto inspect_graph = [&](const Net& graph, bool apply_host_layers) {
-        for (const CompiledLayerPlan& layer : graph.layer_plans)
-        {
-            // Host-placed Experts stay pageable and never enter the device
-            // cache budget or its active-set sizing.
-            if (apply_host_layers && layer.layer_id < opt.expert_host_layers)
-                continue;
-            const auto found = std::find(device_indices.begin(), device_indices.end(), layer.vulkan_device_index);
-            const size_t device = found == device_indices.end() ? 0 : static_cast<size_t>(found - device_indices.begin());
-            uint64_t layer_total = 0;
-            uint64_t layer_maximum = 0;
-            std::vector<const ExpertPlan*> experts;
-            experts.reserve(layer.moe.experts.size() + 1);
-            if (layer.dense_ffn.use_gpu_cache)
-                experts.push_back(&layer.dense_ffn);
-            for (const ExpertPlan& expert : layer.moe.experts)
-                experts.push_back(&expert);
-            for (const ExpertPlan* expert_ptr : experts)
-            {
-                const ExpertPlan& expert = *expert_ptr;
-                // Native cache sizing covers all executable Expert layouts.
-                if (expert.down_weight == invalid_tensor_handle)
-                    continue;
-                const TensorHandle primary = ffn_gate_weight(expert);
-                if (primary == invalid_tensor_handle)
-                    continue;
-
-                const TensorData& gate_up = model.weights.at(primary);
-                const TensorData& down = model.weights.at(expert.down_weight);
-                const TensorHandle separate_up = ffn_up_weight(expert);
-                const TensorData* up = separate_up == invalid_tensor_handle
-                                           ? nullptr
-                                           : &model.weights.at(separate_up);
-                const TensorHandle gate_bias = ffn_gate_bias(expert);
-                const auto quantized = [&](const TensorData& matrix) {
-                    return matrix.dtype == DType::Int4 || matrix.dtype == DType::MxFp4 || is_qnk_dtype(matrix.dtype)
-                           || matrix.dtype == DType::BFloat16 || matrix.dtype == DType::Float32
-                           || matrix.dtype == DType::Float8E4M3;
-                };
-                if (expert.use_gpu_cache
-                    || ((quantized(gate_up) || quantized(down) || (up && quantized(*up)))
-                        && support_vulkan_expert(expert, gate_up, down, model.opt.optimization_flags, up)))
-                {
-                    const uint64_t bytes = quant_expert_bytes(gate_up, up, down,
-                                                              device_indices[device],
-                                                              model.vulkan_runtime,
-                                                              model.opt.optimization_flags,
-                                                              gate_bias == invalid_tensor_handle ? nullptr : &model.weights.at(gate_bias),
-                                                              (!up || expert.up_bias == invalid_tensor_handle) ? nullptr : &model.weights.at(expert.up_bias),
-                                                              expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias),
-                                                              expert.activation, expert.activation_limit);
-                    // A storage size of zero also denotes an unsupported
-                    // device/dtype combination. Keep its CPU implementation.
-                    if (bytes == 0)
-                        continue;
-                    if (expert.use_gpu_cache && bytes != 0)
-                        smallest_dense_entry_size = std::min(smallest_dense_entry_size, bytes);
-                    add_size(layer_total, bytes);
-                    layer_maximum = std::max(layer_maximum, bytes);
-                }
-            }
-            if (layer_maximum == 0)
-                continue;
-            add_size(total_sizes[device], layer_total);
-            max_pair_sizes[device] = std::max(max_pair_sizes[device], layer_maximum);
-        }
-    };
-    inspect_graph(model.net, true);
-    inspect_graph(model.speculative.net, false);
-    if (invalid_storage_size)
-        return Error{ErrorCode::InvalidArgument, "resident quantized Expert GPU storage size is invalid or overflows"};
-
-    std::vector<size_t> active_indices;
-    std::vector<uint32_t> resident_devices;
-    uint64_t maximum_pair_size = 0;
-    for (size_t index = 0; index < device_indices.size(); ++index)
-    {
-        if (max_pair_sizes[index] == 0)
-            continue;
-        active_indices.push_back(index);
-        resident_devices.push_back(device_indices[index]);
-        maximum_pair_size = std::max(maximum_pair_size, max_pair_sizes[index]);
-    }
-    if (active_indices.empty())
-    {
-        if (opt.expert_gpu_cache_size != 0)
-            return Error{ErrorCode::UnsupportedModel, "the Expert GPU cache has no eligible quantized Experts"};
-        return {};
-    }
-
-    // Query after dense and persistent attention uploads. Automatic admission
-    // must not reserve against the stale loading-time free heap.
-    const std::vector<GpuInfo> live_gpu_infos = get_gpu_infos();
-    const bool live_budget_available = live_gpu_infos.size() == info.gpu_infos.size()
-                                       && std::all_of(resident_devices.begin(), resident_devices.end(), [&](uint32_t device) {
-                                              return device < live_gpu_infos.size();
-                                          });
-    const std::vector<GpuInfo>& gpu_infos = live_budget_available ? live_gpu_infos : info.gpu_infos;
-    std::vector<uint64_t> cache_sizes(resident_devices.size());
-    const bool explicit_cache = opt.expert_gpu_cache_size != 0;
-    if (explicit_cache)
-    {
-        if (std::any_of(resident_devices.begin(), resident_devices.end(), [&](uint32_t device) { return device >= gpu_infos.size(); }))
-            return Error{ErrorCode::InvalidArgument, "the Expert GPU cache references an unavailable Vulkan device"};
-        const bool pure_dense = model.descriptor.expert_count == 0
-                                && smallest_dense_entry_size != std::numeric_limits<uint64_t>::max();
-        const uint64_t minimum_entry_size = pure_dense ? smallest_dense_entry_size : maximum_pair_size;
-        if (pure_dense && opt.expert_gpu_cache_size / resident_devices.size() < minimum_entry_size)
-            return Error{ErrorCode::InvalidArgument, "the Expert GPU cache cannot hold one complete GPU FFN allocation"};
-        auto distributed = distribute_gpu_cache_size(opt.expert_gpu_cache_size, minimum_entry_size,
-                                                     resident_devices, gpu_infos, "the executable quantized Expert GPU cache");
-        if (!distributed)
-            return distributed.error();
-        cache_sizes = std::move(distributed).value();
-        for (size_t index = 0; index < cache_sizes.size(); ++index)
-        {
-            const uint64_t heap_budget = gpu_infos[resident_devices[index]].heap_budget;
-            if (heap_budget == 0 || cache_sizes[index] > heap_budget)
-                return Error{ErrorCode::InvalidArgument, "the quantized Expert GPU cache exceeds the Vulkan heap budget"};
-            const auto& gpu = gpu_infos[resident_devices[index]];
-            if (cache_sizes[index] > gpu_cache_capacity(model, gpu, 1))
-                return Error{ErrorCode::InvalidArgument, "the quantized Expert GPU cache leaves insufficient memory for Vulkan attention state and workspace"};
-            cache_sizes[index] = std::min(cache_sizes[index], total_sizes[active_indices[index]]);
-        }
-    }
-    else
-    {
-        if (!live_budget_available)
-            return {};
-        for (size_t index = 0; index < cache_sizes.size(); ++index)
-        {
-            const size_t device = active_indices[index];
-            const auto available = get_auto_gpu_cache_sizes(max_pair_sizes[device], {resident_devices[index]},
-                                                            gpu_infos, model);
-            if (available.size() != 1)
-                continue;
-            cache_sizes[index] = quant_cache_size(available.front(), total_sizes[device],
-                                                  max_pair_sizes[device]);
-        }
-    }
-
-    std::vector<std::shared_ptr<ExpertBackend>> backends;
-    std::vector<uint32_t> cache_devices;
-    uint64_t total_cache_size = 0;
-    for (size_t index = 0; index < resident_devices.size(); ++index)
-    {
-        const uint64_t cache_size = cache_sizes[index];
-        if (cache_size == 0)
-            continue;
-        if (cache_size > std::numeric_limits<uint64_t>::max() - total_cache_size)
-            return Error{ErrorCode::InvalidArgument, "resident quantized Expert GPU capacities overflow"};
-        auto backend = create_vulkan_expert_backend(cache_size, resident_devices[index], nullptr,
-                                                    model.vulkan_runtime, model.opt.optimization_flags);
-        if (!backend)
-        {
-            if (explicit_cache)
-                return Error{ErrorCode::UnsupportedModel, "cannot create a Vulkan quantized Expert execution backend"};
-            continue;
-        }
-        total_cache_size += cache_size;
-        backends.push_back(std::move(backend));
-        cache_devices.push_back(resident_devices[index]);
-    }
-    if (backends.empty())
-        return {};
-    std::vector<uint32_t> group_device_indices;
-    group_device_indices.reserve(model.net.layer_plans.size() + model.speculative.net.layer_plans.size());
-    for (const CompiledLayerPlan& layer : model.net.layer_plans)
-        group_device_indices.push_back(layer.vulkan_device_index);
-    for (const CompiledLayerPlan& layer : model.speculative.net.layer_plans)
-        group_device_indices.push_back(layer.vulkan_device_index);
-    model.expert_backend = create_multi_device(std::move(backends), std::move(cache_devices),
-                                               std::move(group_device_indices));
-    if (!model.expert_backend)
-        return Error{ErrorCode::UnsupportedModel, "cannot create the Vulkan quantized Expert execution backend"};
-    model.opt.expert_gpu_cache_size = total_cache_size;
     return {};
 }
 
@@ -1190,23 +796,26 @@ Result<void> ModelLoader::load(const FilePath& model_path)
     if (!ret)
         return ret.error();
 
-    ret = plan_memory();
+    // File payload estimates can be smaller than the aligned Vulkan banks.
+    // Keep the user's quota for admission against the actual allocation sizes.
+    const uint64_t bank_budget = opt.expert_gpu_cache_size;
+    auto weights = load_weights();
+    if (!weights)
+        return weights.error();
+
+    ret = compile_model(std::move(weights).value());
     if (!ret)
         return ret.error();
 
-    ret = compile_model();
-    if (!ret)
-        return ret.error();
-
-    // Gated residual layers retain the streaming cache as a prefill fallback.
-    // Admit their banks only after that cache has been configured.
-    if (opt.expert_host_layers != 0 || model.gated_residual_chain)
+    // An explicit victim cache needs the streaming backend. Gated residual
+    // layers also keep it as a fallback before admitting optional banks.
+    if (opt.expert_host_layers != 0 || opt.expert_gpu_victim_cache_size != 0 || model.gated_residual_chain)
     {
         ret = prepare_graph(model, default_prefill_rows);
     }
     else
     {
-        ret = prepare_expert_banks(model, default_prefill_rows, opt.expert_gpu_cache_size);
+        ret = prepare_expert_banks(model, default_prefill_rows, bank_budget);
     }
     if (!ret)
         return ret.error();
@@ -1224,40 +833,39 @@ Result<void> ModelLoader::load(const FilePath& model_path)
     }
     const bool partial_banks = model.resident_bank_layers != 0
                                && model.resident_bank_layers < model.net.layer_plans.size();
-    if (model.gpu_expert_banks.empty() || partial_banks)
+    const bool streaming = model.gpu_expert_banks.empty() || partial_banks;
+    if (streaming)
     {
+        // A resident prefix and its streaming tail share one explicit quota.
+        if (partial_banks && bank_budget)
+        {
+            if (model.gpu_expert_bank_size >= bank_budget)
+                return Error{ErrorCode::InvalidArgument, "resident Expert banks leave no budget for the streaming tail"};
+            opt.expert_gpu_cache_size = bank_budget - model.gpu_expert_bank_size;
+        }
         ret = configure_expert_cache();
         if (!ret)
             return ret.error();
-        ret = configure_resident();
-        if (!ret)
-            return ret.error();
     }
-    // A fully host-placed model has no device Expert payload left to back with
-    // a cache; Expert dispatch handles those layers from host storage.
-    const bool all_experts_host_placed = opt.expert_host_layers != 0 && plan.expert_gpu_layers == 0;
-    if (!model.expert_backend && (model.gpu_expert_banks.empty() || partial_banks)
-        && !all_experts_host_placed
-        && std::any_of(model.net.layers.begin(), model.net.layers.end(), [](const Layer& node) {
-               return node.kind == LayerKind::ExpertGroup && node.backend == ExecutionBackend::Vulkan;
-           }))
-        return Error{ErrorCode::UnsupportedModel, "GPU Expert placement requires an executable device cache; CPU retry is disabled"};
-    if (model.opt.hybrid_mode == HybridMode::GpuOnly && !model.expert_backend && (model.gpu_expert_banks.empty() || partial_banks))
+
+    bool experts_ready = !streaming || model.expert_backend;
+    if (!experts_ready)
     {
-        const bool needs_expert_backend = model.descriptor.expert_count != 0
-                                          || std::any_of(model.net.layer_plans.begin(), model.net.layer_plans.end(),
-                                                         [](const CompiledLayerPlan& lp) { return lp.dense_ffn.use_gpu_cache; });
-        if (needs_expert_backend)
+        const bool host_only = opt.expert_host_layers && !model.memory_plan.expert_gpu_layers;
+        if (!host_only && std::any_of(model.net.layers.begin(), model.net.layers.end(), [](const Layer& node) {
+                return node.kind == LayerKind::ExpertGroup && node.backend == ExecutionBackend::Vulkan;
+            }))
+            return Error{ErrorCode::UnsupportedModel, "GPU Expert placement requires an executable device cache; CPU retry is disabled"};
+
+        experts_ready = !model.descriptor.expert_count
+                        && std::none_of(model.net.layer_plans.begin(), model.net.layer_plans.end(), [](const CompiledLayerPlan& layer) {
+                               return layer.dense_ffn.use_gpu_cache;
+                           });
+        if (model.opt.hybrid_mode == HybridMode::GpuOnly && !experts_ready)
             return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires a Vulkan expert backend"};
-    }
-    if (model.gated_residual_chain && !model.expert_backend && model.gpu_expert_banks.empty())
-    {
-        // Hybrid execution can combine host Expert outputs on the GPU, so a
-        // checkpoint whose Expert encoding has no Vulkan kernel yet (for
-        // example blockwise FP8) still runs: Expert waves fall back to the CPU
-        // and the resident gated-residual chain uploads their results. Only
-        // GPU-only mode requires the Experts themselves to stay on the device.
-        if (model.opt.hybrid_mode != HybridMode::HybridExperts)
+
+        // Hybrid execution can combine host Expert outputs on the GPU.
+        if (model.gated_residual_chain && model.gpu_expert_banks.empty() && model.opt.hybrid_mode != HybridMode::HybridExperts)
             return Error{ErrorCode::UnsupportedModel, "continuous gated residual Vulkan execution requires an executable GPU Expert cache within the remaining memory budget"};
     }
 
@@ -1266,9 +874,11 @@ Result<void> ModelLoader::load(const FilePath& model_path)
         ret = prepare_expert_banks(model, default_prefill_rows, opt.expert_gpu_cache_size);
         if (!ret)
             return ret.error();
+        experts_ready = experts_ready || !model.gpu_expert_banks.empty();
     }
 
-    finalize_auto_hybrid_mode(partial_banks);
+    if (auto_hybrid_mode)
+        finalize_auto_hybrid_mode(experts_ready);
 
     auto tokenizer = std::make_shared<Tokenizer>();
     if (tokenizer->load((package.weights_path.empty() ? package.root : package.weights_path).string(), model.descriptor.vocabulary_size))
@@ -1331,14 +941,11 @@ static bool is_gpu_compute_node(LayerKind kind) noexcept
     return kind == LayerKind::Attention || kind == LayerKind::DenseFfn || kind == LayerKind::ExpertGroup || kind == LayerKind::SharedExpertGroup || kind == LayerKind::LmHead;
 }
 
-void ModelLoader::finalize_auto_hybrid_mode(bool partial_banks) noexcept
+void ModelLoader::finalize_auto_hybrid_mode(bool experts_ready) noexcept
 {
-    if (!auto_hybrid_mode)
-        return;
-
     bool has_vulkan = false;
     bool all_compute_vulkan = true;
-    const Net* graphs[2] = {&model.net, &model.speculative.net};
+    Net* graphs[2] = {&model.net, &model.speculative.net};
     for (const Net* graph : graphs)
     {
         for (const Layer& node : graph->layers)
@@ -1357,70 +964,49 @@ void ModelLoader::finalize_auto_hybrid_mode(bool partial_banks) noexcept
         model.opt.vulkan_device_index = automatic_vulkan_device_index;
         return;
     }
-    if (model.opt.expert_host_layers != 0)
-    {
-        // Static host placement is a mixed-execution policy. An automatic
-        // upgrade to GPU-only would make every Expert device-resident again and
-        // silently drop the requested placement.
-        model.opt.hybrid_mode = HybridMode::HybridExperts;
-        return;
-    }
 
-    const bool needs_expert_backend = model.descriptor.expert_count != 0
-                                      || std::any_of(model.net.layer_plans.begin(), model.net.layer_plans.end(),
-                                                     [](const CompiledLayerPlan& lp) { return lp.dense_ffn.use_gpu_cache; });
-    bool oversized_bf16 = false;
-    if (model.gpu_expert_banks.empty() && model.expert_backend != nullptr
-        && model.descriptor.expert_count != 0 && model.opt.expert_gpu_cache_size != 0)
+    model.opt.hybrid_mode = HybridMode::HybridExperts;
+    if (!all_compute_vulkan || !experts_ready || model.opt.expert_host_layers
+        || has_flag(model.opt.flags, OptionDisableGpuExpertExecution))
+        return;
+
+    // Keep CPU fallback for BF16 models whose routed weights exceed the cache.
+    if (model.gpu_expert_banks.empty() && model.expert_backend
+        && model.descriptor.expert_count && model.opt.expert_gpu_cache_size)
     {
-        uint64_t total_routed_bytes = 0;
-        bool has_bfloat16 = false;
-        bool all_bfloat16 = true;
-        for (const CompiledLayerPlan& layer : model.net.layer_plans)
+        uint64_t total = 0;
+        bool bf16 = true;
+        for (const auto& layer : model.net.layer_plans)
         {
-            for (const ExpertPlan& expert : layer.moe.experts)
+            for (const auto& expert : layer.moe.experts)
             {
                 const TensorHandle gate = ffn_gate_weight(expert);
                 if (gate == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
                     continue;
-                if (model.weights.at(gate).dtype == DType::BFloat16
-                    && model.weights.at(expert.down_weight).dtype == DType::BFloat16)
+                if (model.weights.at(gate).dtype != DType::BFloat16 || model.weights.at(expert.down_weight).dtype != DType::BFloat16)
                 {
-                    has_bfloat16 = true;
+                    bf16 = false;
+                    break;
                 }
-                else
-                {
-                    all_bfloat16 = false;
-                }
-                if (total_routed_bytes > std::numeric_limits<uint64_t>::max() - expert.weight_size)
-                    total_routed_bytes = std::numeric_limits<uint64_t>::max();
-                else
-                    total_routed_bytes += expert.weight_size;
+                total = saturating_add_u64(total, expert.weight_size);
             }
+            if (!bf16) break;
         }
-        oversized_bf16 = has_bfloat16 && all_bfloat16
-                         && total_routed_bytes > model.opt.expert_gpu_cache_size;
-    }
-    const bool gpu_experts_ready = !needs_expert_backend || model.expert_backend != nullptr || (!model.gpu_expert_banks.empty() && !partial_banks);
-    const bool gpu_experts_allowed = (model.opt.flags & OptionDisableGpuExpertExecution) == 0;
-    if (all_compute_vulkan && gpu_experts_allowed && gpu_experts_ready && !oversized_bf16)
-    {
-        model.opt.hybrid_mode = HybridMode::GpuOnly;
-        Net* mutable_graphs[2] = {&model.net, &model.speculative.net};
-        for (Net* graph : mutable_graphs)
-        {
-            for (Layer& node : graph->layers)
-            {
-                if (is_gpu_compute_node(node.kind))
-                    node.backend_mask = ExecutionBackendVulkan;
-                if (node.kind == LayerKind::ExpertGroup)
-                    node.flags &= ~LayerCpuPrefetch;
-            }
-        }
-        return;
+        if (bf16 && total > model.opt.expert_gpu_cache_size)
+            return;
     }
 
-    model.opt.hybrid_mode = HybridMode::HybridExperts;
+    model.opt.hybrid_mode = HybridMode::GpuOnly;
+    for (Net* graph : graphs)
+    {
+        for (Layer& node : graph->layers)
+        {
+            if (is_gpu_compute_node(node.kind))
+                node.backend_mask = ExecutionBackendVulkan;
+            if (node.kind == LayerKind::ExpertGroup)
+                node.flags &= ~LayerCpuPrefetch;
+        }
+    }
 }
 
 } // namespace moe

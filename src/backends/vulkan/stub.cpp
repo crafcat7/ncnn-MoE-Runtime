@@ -1584,14 +1584,6 @@ uint64_t quant_expert_bytes(const TensorData&, const TensorData*, const TensorDa
     return 0;
 }
 
-uint64_t quant_cache_size(uint64_t available_size, uint64_t total_size, uint64_t largest_expert_size) noexcept
-{
-    if (total_size < largest_expert_size || largest_expert_size == 0)
-        return 0;
-    const uint64_t available = std::min(available_size, total_size);
-    return available < largest_expert_size ? 0 : available;
-}
-
 std::shared_ptr<ExpertBackend> create_vulkan_expert_backend(uint64_t, uint32_t,
                                                             std::shared_ptr<ExpertVictimCache>,
                                                             const VulkanRuntimePtr&, uint64_t, uint64_t)
@@ -2026,11 +2018,6 @@ uint64_t dense_weight_size(const CompiledModel&, const TensorData&, uint64_t, ui
 }
 
 uint64_t dense_pending_size(const CompiledModel&, uint32_t) noexcept
-{
-    return 0;
-}
-
-uint64_t vulkan_pending_reserve(const CompiledModel&, uint32_t) noexcept
 {
     return 0;
 }

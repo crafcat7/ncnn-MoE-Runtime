@@ -285,8 +285,7 @@ static bool bank_metadata(const ExpertBankWeights_vulkan& weights, ExpertBankPla
         const bool interleaved_layout = weights.layout == ExpertLayout::InterleavedGateUpDown;
         if ((weights.gate_up->mxfp4_file_storage
              && weights.gate_up->mxfp4_file_storage->interleave_rows != interleaved_layout)
-            || (!interleaved_layout && weights.gate_up->qnk_interleave_rows)
-            || (interleaved_layout && is_qnk_dtype(dtype) && !weights.gate_up->qnk_interleave_rows))
+            || (is_qnk_dtype(dtype) && weights.gate_up->qnk_interleave_rows != interleaved_layout))
             return false;
     }
     else if (weights.gate_up->mxfp4_file_storage && weights.gate_up->mxfp4_file_storage->interleave_rows)

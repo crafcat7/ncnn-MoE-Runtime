@@ -887,7 +887,7 @@ inline FilePath operator/(const std::string& lhs, const FilePath& rhs)
 inline std::ifstream fs_open_ifstream(const FilePath& path, std::ios_base::openmode mode = std::ios::in)
 {
 #if defined(_WIN32)
-    return std::ifstream(path.wstring(), mode);
+    return std::ifstream(path.wstring().c_str(), mode);
 #else
     return std::ifstream(path.c_str(), mode);
 #endif
@@ -897,7 +897,7 @@ inline std::ifstream fs_open_ifstream(const FilePath& path, std::ios_base::openm
 inline std::ofstream fs_open_ofstream(const FilePath& path, std::ios_base::openmode mode = std::ios::out)
 {
 #if defined(_WIN32)
-    return std::ofstream(path.wstring(), mode);
+    return std::ofstream(path.wstring().c_str(), mode);
 #else
     return std::ofstream(path.c_str(), mode);
 #endif

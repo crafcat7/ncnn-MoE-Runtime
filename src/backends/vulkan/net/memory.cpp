@@ -15,6 +15,7 @@
 #include "backends/vulkan/net/residual_layer.h"
 #include "backends/vulkan/net/segment.h"
 #include "backends/vulkan/net/workspaceplan.h"
+#include "engine/expert.h"
 #include "graph/compiledmodel.h"
 #include "graph/compiler.h"
 #include "graph/memoryplan.h"
@@ -203,9 +204,9 @@ static bool has_resident_chain(const CompiledModel& model, const Net& graph)
     return &graph == &model.net && !graph.layer_plans.empty() && model.submission_rows() != 0;
 }
 
-static bool has_expert_banks(const CompiledModel& model, const Net& graph)
+static bool has_expert_bank(const CompiledModel& model, const Net& graph, uint32_t layer)
 {
-    return has_resident_chain(model, graph) && model.resident_bank_layers != 0
+    return has_resident_chain(model, graph) && layer < model.resident_bank_layers
            && model.gpu_expert_bank_plans.size() == graph.layer_plans.size();
 }
 
@@ -213,11 +214,11 @@ static uint64_t graph_tensor_elements(const CompiledModel& model, const Net& gra
                                       const Blob& tensor, uint32_t rows, uint32_t logits_rows)
 {
     const Layer& producer = graph.layers[tensor.producer];
-    // Full-bank recording folds routed aggregation and the following Combine
-    // into one output. The ExpertGroup tensor is not materialized there.
+    // Only the banked prefix folds routed aggregation and Combine into one
+    // output. The streaming tail still materializes the ExpertGroup tensor.
     if (tensor.lifetime != BlobLifetime::Activation)
         return 0;
-    if (producer.kind == LayerKind::ExpertGroup && has_expert_banks(model, graph))
+    if (producer.kind == LayerKind::ExpertGroup && has_expert_bank(model, graph, producer.plan_index))
         return 0;
     uint64_t elements = 1;
     for (size_t dimension = 0; dimension < tensor.shape.size(); ++dimension)
@@ -986,129 +987,77 @@ GpuResourceRequest gated_residual_resources(const CompiledModel& compiled, uint3
     return {0, persistent_states, saturating_add_u64(peak_initial_state, workspace)};
 }
 
-uint64_t vulkan_pending_reserve(const CompiledModel& compiled,
-                                uint32_t device_index) noexcept
+static uint64_t add_expert(const CompiledModel& model, const ExpertPlan& expert,
+                           uint32_t device, uint32_t top_k, GpuExpertSize& size)
 {
-    for (const GpuResourcePlan& plan : compiled.memory_plan.gpu_devices)
-        if (plan.initial.device_index == device_index)
-            return plan.execution_size();
-    if (compiled.gated_residual_chain)
+    const TensorHandle primary = ffn_gate_weight(expert);
+    if (primary == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
+        return 0;
+
+    const auto tensor = [&](TensorHandle handle) -> const TensorData* {
+        return handle == invalid_tensor_handle ? nullptr : &model.weights.at(handle);
+    };
+    const auto& gate = model.weights.at(primary);
+    const auto& down = model.weights.at(expert.down_weight);
+    const auto* up = tensor(ffn_up_weight(expert));
+    if (!expert.use_gpu_cache && !support_vulkan_expert(expert, gate, down, model.opt.optimization_flags, up))
+        return 0;
+
+    const uint64_t bytes = quant_expert_bytes(gate, up, down, device, model.vulkan_runtime, model.opt.optimization_flags,
+                                              tensor(ffn_gate_bias(expert)), up ? tensor(expert.up_bias) : nullptr, tensor(expert.down_bias),
+                                              expert.activation, expert.activation_limit);
+    if (!bytes)
+        return 0;
+    size.entry = std::max(size.entry, bytes);
+    size.payload = saturating_add_u64(size.payload, bytes);
+
+    // A wave can hold all routes, both projections and one output per token.
+    if (down.shape.size() == 2 && (gate.dtype == DType::BFloat16 || gate.dtype == DType::Float32 || gate.dtype == DType::Int4 || gate.dtype == DType::MxFp4 || is_qnk_dtype(gate.dtype)))
     {
-        const GpuResourceRequest request = gated_residual_resources(compiled, device_index);
-        return saturating_multiply_u64(saturating_add_u64(request.session_state_size, request.workspace_size),
-                                       std::max(1u, compiled.opt.num_concurrent_sessions));
+        const uint64_t tokens = default_prefill_rows;
+        const uint64_t routes = tokens * std::max(1u, top_k);
+        const uint64_t columns = saturating_add_u64(saturating_multiply_u64(down.shape[0], 2),
+                                                    saturating_add_u64(saturating_multiply_u64(down.shape[1], 2), 3));
+        const uint64_t elements = saturating_add_u64(saturating_multiply_u64(routes, columns),
+                                                     saturating_multiply_u64(tokens, down.shape[0]));
+        size.workspace = std::max(size.workspace, saturating_multiply_u64(elements, sizeof(float)));
     }
-    bool has_gpu_operator = false;
-    for (size_t handle = 0; handle < compiled.operators.size(); ++handle)
-    {
-        const CompiledOperator& op = compiled.operators.at(static_cast<CompiledOperatorHandle>(handle));
-        if (uses_vulkan_dense_operator(op) || op.gated_delta || op.qnk_expert)
-        {
-            has_gpu_operator = true;
-            break;
-        }
-    }
-    return has_gpu_operator ? dense_pending_size(compiled, device_index) : 0;
+    return bytes;
 }
 
-uint64_t minimum_gpu_expert_reserve(const CompiledModel& compiled, uint32_t device_index)
+static uint64_t add_expert_layer(const CompiledModel& model, const CompiledLayerPlan& layer, GpuExpertSize& size)
 {
-    uint64_t required = 0;
-    for (const Net* graph : {&compiled.net, &compiled.speculative.net})
+    const uint32_t device = layer.vulkan_device_index;
+    uint64_t largest = 0;
+    for (const auto& expert : layer.moe.experts)
+        largest = std::max(largest, add_expert(model, expert, device, layer.moe.top_k, size));
+
+    uint64_t active = saturating_multiply_u64(largest, layer.moe.top_k);
+    if (layer.dense_ffn.use_gpu_cache)
     {
-        for (const CompiledLayerPlan& layer : graph->layer_plans)
-        {
-            if (layer.vulkan_device_index != device_index)
-                continue;
-            uint64_t largest = 0;
-            for (const ExpertPlan& expert : layer.moe.experts)
-            {
-                // The native cache reserve covers all executable Expert layouts.
-                if (expert.down_weight == invalid_tensor_handle)
-                    continue;
-                const TensorHandle gate = ffn_gate_weight(expert);
-                if (gate == invalid_tensor_handle)
-                    continue;
-                const TensorHandle separate_up = ffn_up_weight(expert);
-                const TensorData* up = separate_up == invalid_tensor_handle
-                                           ? nullptr
-                                           : &compiled.weights.at(separate_up);
-                const TensorHandle gate_bias = ffn_gate_bias(expert);
-                const uint64_t bytes = quant_expert_bytes(compiled.weights.at(gate), up,
-                                                          compiled.weights.at(expert.down_weight), device_index, compiled.vulkan_runtime, compiled.opt.optimization_flags,
-                                                          gate_bias == invalid_tensor_handle ? nullptr : &compiled.weights.at(gate_bias),
-                                                          (!up || expert.up_bias == invalid_tensor_handle) ? nullptr : &compiled.weights.at(expert.up_bias),
-                                                          expert.down_bias == invalid_tensor_handle ? nullptr : &compiled.weights.at(expert.down_bias),
-                                                          expert.activation, expert.activation_limit);
-                largest = std::max(largest, bytes);
-            }
-            required = std::max(required, saturating_multiply_u64(largest, layer.moe.top_k));
-            if (layer.dense_ffn.use_gpu_cache)
-            {
-                const ExpertPlan& ffn = layer.dense_ffn;
-                const uint64_t bytes = quant_expert_bytes(compiled.weights.at(ffn.gate_weight),
-                                                          &compiled.weights.at(ffn.up_weight), compiled.weights.at(ffn.down_weight), device_index,
-                                                          compiled.vulkan_runtime, compiled.opt.optimization_flags, nullptr, nullptr, nullptr,
-                                                          ffn.activation, ffn.activation_limit);
-                required = std::max(required, bytes);
-            }
-        }
+        const uint64_t bytes = add_expert(model, layer.dense_ffn, device, 1, size);
+        if (bytes)
+            size.min_dense = std::min(size.min_dense, bytes);
+        active = std::max(active, bytes);
     }
-    return saturating_multiply_u64(required, std::max(1u, compiled.opt.num_concurrent_sessions));
+    return saturating_multiply_u64(active, std::max(1u, model.opt.num_concurrent_sessions));
 }
 
-uint64_t expert_wave_workspace_size(const CompiledModel& model, uint32_t device)
+uint64_t gpu_expert_layer_reserve(const CompiledModel& model, const CompiledLayerPlan& layer)
 {
-    uint64_t workspace = 0;
+    GpuExpertSize size;
+    return add_expert_layer(model, layer, size);
+}
+
+GpuExpertSize gpu_expert_size(const CompiledModel& model, uint32_t device)
+{
+    GpuExpertSize size;
+    const uint32_t first = std::max(model.opt.expert_host_layers, model.resident_bank_layers);
     for (const Net* graph : {&model.net, &model.speculative.net})
-    {
-        for (const CompiledLayerPlan& layer : graph->layer_plans)
-        {
-            if (layer.vulkan_device_index != device)
-                continue;
-            const auto inspect = [&](const ExpertPlan& expert, uint32_t top_k) {
-                if (expert.down_weight == invalid_tensor_handle)
-                    return;
-                const TensorData& down = model.weights.at(expert.down_weight);
-                if (down.shape.size() != 2)
-                    return;
-                const TensorHandle primary = ffn_gate_weight(expert);
-                if (primary == invalid_tensor_handle)
-                    return;
-                const TensorData& input = model.weights.at(primary);
-                if (input.dtype != DType::BFloat16 && input.dtype != DType::Float32
-                    && input.dtype != DType::Int4 && input.dtype != DType::MxFp4 && !is_qnk_dtype(input.dtype))
-                    return;
-                const TensorHandle separate_up = ffn_up_weight(expert);
-                const TensorData* up = separate_up == invalid_tensor_handle
-                                           ? nullptr
-                                           : &model.weights.at(separate_up);
-                const TensorHandle gate_bias = ffn_gate_bias(expert);
-                if (quant_expert_bytes(input, up, down, device, model.vulkan_runtime, model.opt.optimization_flags,
-                                       gate_bias == invalid_tensor_handle ? nullptr : &model.weights.at(gate_bias),
-                                       (!up || expert.up_bias == invalid_tensor_handle) ? nullptr : &model.weights.at(expert.up_bias),
-                                       expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias),
-                                       expert.activation, expert.activation_limit)
-                    == 0)
-                    return;
-                const uint64_t tokens = default_prefill_rows;
-                const uint64_t routes = saturating_multiply_u64(tokens, std::max(1u, top_k));
-                // An eight-Expert wave can contain all routes from the chunk.
-                // Gathered input/output and gate/up projections coexist; route
-                // aggregation also retains one token-sized output matrix.
-                const uint64_t columns = saturating_add_u64(saturating_multiply_u64(down.shape[0], 2),
-                                                            saturating_add_u64(saturating_multiply_u64(down.shape[1], 2), 3));
-                const uint64_t elements = saturating_add_u64(saturating_multiply_u64(routes, columns),
-                                                             saturating_multiply_u64(tokens, down.shape[0]));
-                workspace = std::max(workspace, saturating_multiply_u64(elements, sizeof(float)));
-            };
-            for (const ExpertPlan& expert : layer.moe.experts)
-                inspect(expert, layer.moe.top_k);
-            if (layer.dense_ffn.use_gpu_cache)
-                inspect(layer.dense_ffn, 1);
-        }
-    }
-    return workspace;
+        for (const auto& layer : graph->layer_plans)
+            if (layer.vulkan_device_index == device && (graph != &model.net || layer.layer_id >= first))
+                size.reserve = std::max(size.reserve, add_expert_layer(model, layer, size));
+    return size;
 }
 
 ResourcePlanner::ResourcePlanner(CompiledModel& model, const CompilerOption& opt)
@@ -1142,14 +1091,16 @@ ResourcePlanner::ResourcePlanner(CompiledModel& model, const CompilerOption& opt
             reserve = i < opt.gpu_expert_cache_reserves.size() ? opt.gpu_expert_cache_reserves[i] : reserve;
             break;
         }
-        explicit_cache_reserves[device] = reserve;
-        if (has_flag(opt.flags, BackendVulkanExperts)
-            && !has_flag(model.opt.flags, OptionDisableGpuExpertExecution))
-            reserve = std::max(reserve, minimum_gpu_expert_reserve(model, device));
+        if (reserve)
+            explicit_devices.push_back(device);
         GpuResourcePlan plan(initial, model.opt.num_concurrent_sessions, reserve);
         plan.usage_baseline = baseline;
         if (has_flag(opt.flags, BackendVulkanExperts) && !has_flag(model.opt.flags, OptionDisableGpuExpertExecution))
-            plan.commit({0, 0, expert_wave_workspace_size(model, device)});
+        {
+            const auto size = gpu_expert_size(model, device);
+            plan.expert_cache_reserve = std::max(reserve, size.reserve);
+            plan.reserved.workspace_size = size.workspace;
+        }
         model.memory_plan.gpu_devices.push_back(plan);
     }
 }
@@ -1170,27 +1121,25 @@ bool ResourcePlanner::check_allocation(uint32_t device, GpuResourceRequest reque
 
 bool ResourcePlanner::explicit_cache_reserve(uint32_t device) const
 {
-    const auto reserve = explicit_cache_reserves.find(device);
-    return reserve != explicit_cache_reserves.end() && reserve->second != 0;
+    return std::find(explicit_devices.begin(), explicit_devices.end(), device) != explicit_devices.end();
 }
 
 void ResourcePlanner::refresh_expert_reserve(uint32_t device)
 {
-    for (GpuResourcePlan& plan : model.memory_plan.gpu_devices)
-        if (plan.initial.device_index == device)
-            plan.expert_cache_reserve = std::max(explicit_cache_reserves.at(device), minimum_gpu_expert_reserve(model, device));
+    // Only automatic placement can move a cached FFN into resident storage.
+    if (GpuResourcePlan* plan = find(device))
+        plan->expert_cache_reserve = gpu_expert_size(model, device).reserve;
 }
 
 void ResourcePlanner::commit(uint32_t device, GpuResourceRequest request)
 {
-    for (GpuResourcePlan& plan : model.memory_plan.gpu_devices)
-        if (plan.initial.device_index == device)
-            plan.commit(request);
+    if (GpuResourcePlan* plan = find(device))
+        plan->commit(request);
 }
 
-const GpuResourcePlan* ResourcePlanner::find(uint32_t device) const
+GpuResourcePlan* ResourcePlanner::find(uint32_t device) const
 {
-    for (const GpuResourcePlan& plan : model.memory_plan.gpu_devices)
+    for (GpuResourcePlan& plan : model.memory_plan.gpu_devices)
         if (plan.initial.device_index == device)
             return &plan;
     return nullptr;
@@ -1622,8 +1571,7 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
     {
         const bool routed = node.kind == LayerKind::ExpertGroup;
         const bool shared = node.kind == LayerKind::SharedExpertGroup;
-        if (routed && has_expert_banks(model, graph)
-            && node.plan_index < model.resident_bank_layers)
+        if (routed && has_expert_bank(model, graph, node.plan_index))
         {
             const ExpertBankPlan_vulkan& bank = model.gpu_expert_bank_plans[node.plan_index];
             for (uint64_t elements : ExpertBank_vulkan::scratch_elements(bank, rows, layer.moe.top_k))
@@ -1769,7 +1717,7 @@ static Result<void> append_graph_node_scratch(const CompiledModel& model, const 
                     return ret.error();
             }
         }
-        if (shared && segment_input && !has_expert_banks(model, graph))
+        if (shared && segment_input && !has_expert_bank(model, graph, node.plan_index))
         {
             // Non-bank recorded tails retain aggregate + shared before
             // adding the residual. Bank recording folds both additions into
@@ -1812,6 +1760,7 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
     if (graph.layers.empty())
         return {};
     const bool resident_chain = &graph == &model.net && submission_rows != 0 && !graph.layer_plans.empty();
+    const size_t resident_layers = resident_chain ? (model.resident_bank_layers ? model.resident_bank_layers : graph.layer_plans.size()) : 0;
     const bool packed_moe = model.gated_residual_chain && packed_bytes && !resident_chain;
     const bool overlap = moe_fallback || has_flag(model.opt.optimization_flags, OptimizationVulkanSharedExpertOverlap);
     const auto shared_source = moe_fallback ? LayerKind::Attention : LayerKind::ExpertGroup;
@@ -1833,9 +1782,9 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
     if (resident_chain)
     {
         const uint32_t chunk = static_cast<uint32_t>(std::min<size_t>(schedule.size(), std::max(1u, submission_rows / std::max(1u, rows))));
-        for (uint32_t first = 0; first < graph.layer_plans.size(); first += chunk)
+        for (uint32_t first = 0; first < resident_layers; first += chunk)
         {
-            const uint32_t last = std::min<uint32_t>(static_cast<uint32_t>(graph.layer_plans.size()), first + chunk) - 1;
+            const uint32_t last = std::min<uint32_t>(static_cast<uint32_t>(resident_layers), first + chunk) - 1;
             const LayerId finish = last + 1 == graph.layer_plans.size() ? head : schedule[last].combine;
             if (schedule[first].attention == invalid_layer_id || finish == invalid_layer_id)
                 return Error{ErrorCode::InvalidModel, "resident graph has no recording boundary"};
@@ -1844,7 +1793,7 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
             // One zeroed validation word is shared by the entire chunk. Its
             // blob allocation is rounded to the real device alignment; host
             // upload/download slots use the separate staging allocator.
-            if (has_expert_banks(model, graph)
+            if (has_expert_bank(model, graph, first)
                 && std::any_of(graph.layer_plans.begin() + first, graph.layer_plans.begin() + last + 1,
                                [](const CompiledLayerPlan& layer) { return layer.dense_ffn.down_weight == invalid_tensor_handle; }))
             {
@@ -1890,11 +1839,11 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
             return {};
         }
     }
-    else if (&graph == &model.net)
+    if (&graph == &model.net && resident_layers < graph.layer_plans.size())
         for (LayerId node_id : graph.order)
         {
             const Layer& source = graph.layers[node_id];
-            if (source.kind != LayerKind::ExpertGroup)
+            if (source.kind != LayerKind::ExpertGroup || source.plan_index < resident_layers)
                 continue;
             uint32_t fence_id = invalid_layer_id;
             const auto resolved = GpuSegment_vulkan::continuation_target(model, node_id, fence_id);
@@ -1927,7 +1876,7 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
         // Fused layers defer the combine and FFN post until the next device
         // Attention, materialization, or final head submission actually runs.
         uint32_t finish = positions[node.id];
-        if (!resident_chain && index + 1 < graph.order.size())
+        if (node.plan_index >= resident_layers && index + 1 < graph.order.size())
         {
             finish = positions[graph.order[index + 1]];
             if ((model.gpu_head || model.gated_residual_device_head || model.operators.at_weight(model.hyper_head_function).layer_head)
@@ -1949,7 +1898,7 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
         }
         if (!graph_has_gpu_segment(model, graph, node.plan_index)) continue;
         // Deferred shared and residual operands overlap the next attention.
-        if (!resident_chain && (node.kind == LayerKind::SharedExpertGroup || node.kind == LayerKind::Combine))
+        if (node.plan_index >= resident_layers && (node.kind == LayerKind::SharedExpertGroup || node.kind == LayerKind::Combine))
             starts[node.id] = ends[node.id] = layer.finish;
         if (node.kind == LayerKind::Router && layer.attention != invalid_layer_id)
             starts[node.id] = positions[layer.attention];
@@ -2034,7 +1983,7 @@ static Result<void> append_graph_region_memory(const CompiledModel& model, const
         const uint32_t device = graph_node_device(model, graph, node);
         const uint32_t position = positions[node_id];
         const uint64_t alignment = std::max<uint64_t>(4, gpu_buffer_alignment(model, device));
-        if (!resident_chain && node.kind == LayerKind::ExpertGroup && graph_has_gpu_segment(model, graph, node.plan_index))
+        if (node.plan_index >= resident_layers && node.kind == LayerKind::ExpertGroup && graph_has_gpu_segment(model, graph, node.plan_index))
         {
             // One token-major aggregate survives to the next segment. The
             // submission ranges also retain final-wave route-major operands

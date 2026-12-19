@@ -132,27 +132,14 @@ struct ExpertScratch
     std::vector<ExpertCacheLease> cache_leases;
     std::vector<ExpertStatus> backend_status;
     std::vector<uint8_t> backend_aggregated;
-    std::vector<size_t> backend_indices;
     std::vector<ExpertRequest> backend_requests;
     // Final arrays are consumed synchronously before the next wait. Pending
     // submissions keep their own reservations and never borrow this storage.
     std::vector<ExpertStatus> backend_results;
-    // Reused sequentially for initial backend recovery and demand waves.
-    // Clear owners after execution, retain vector capacity.
+    // Retain wave capacity across calls and release owners after execution.
     std::vector<size_t> prestaged_indices;
-    std::vector<ExpertDemandRequest> prestaged_demands;
-    std::vector<std::shared_ptr<const void>> prestaged_pins;
-    std::vector<size_t> prestaged_candidates;
-    std::vector<ExpertCachePairRequest> prestaged_cache_requests;
-    std::vector<ExpertCacheLease> prestaged_cache_leases;
-    std::vector<size_t> current_wave_indices;
     std::vector<ExpertRequest> current_wave_requests;
-    std::vector<size_t> next_wave_indices;
-    std::vector<ExpertRequest> next_wave_requests;
-    std::vector<size_t> wave_failed_indices;
-    std::vector<size_t> wave_cpu_indices;
     std::vector<ExpertDemandRequest> wave_demands;
-    std::vector<size_t> wave_demand_indices;
     std::vector<std::shared_ptr<const void>> prepared_pins;
     std::vector<MoeCombineInput_vulkan> combine_inputs;
     std::vector<ExpertRoute> identity_routes;

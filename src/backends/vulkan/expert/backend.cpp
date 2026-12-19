@@ -6,6 +6,7 @@
 #include "backends/vulkan/core/transfer.h"
 #include "backends/vulkan/expert/ffn_region.h"
 #include "backends/vulkan/linear/linear.h"
+#include "graph/resourceplan.h"
 #include "kernels/int4.h"
 #include "kernels/qnk.h"
 #include "storage/expertcache.h"
@@ -27,8 +28,6 @@
 
 namespace ncnn {
 namespace moe {
-
-static const uint64_t default_physical_allowance = UINT64_C(64) * 1024 * 1024;
 
 // One demand window amortizes a transfer submission, its compute-visibility
 // fence, the host round trip, and the caller's bookkeeping across every Expert
@@ -58,9 +57,7 @@ static uint64_t resolve_physical_limit(uint64_t cache_size, uint64_t physical_li
 {
     if (physical_limit_bytes != 0)
         return physical_limit_bytes;
-    return cache_size > std::numeric_limits<uint64_t>::max() - default_physical_allowance
-               ? std::numeric_limits<uint64_t>::max()
-               : cache_size + default_physical_allowance;
+    return gpu_cache_limit(cache_size);
 }
 
 static bool is_packed_mxfp4_expert(const TensorData* gate_up,
@@ -399,7 +396,7 @@ VulkanExpertVictimCache::VulkanExpertVictimCache(std::shared_ptr<VulkanContext> 
     {
         const uint64_t physical_limit = resolve_physical_limit(cache_size, physical_limit_bytes);
         weight_allocator = std::make_shared<VkWeightAllocator>(context->device(),
-                                                               static_cast<size_t>(std::min(cache_size, default_physical_allowance)),
+                                                               static_cast<size_t>(std::min(cache_size, gpu_expert_block_size)),
                                                                physical_limit);
         upload_staging_allocator = context->device()->acquire_staging_allocator();
         for (DownloadSlot& slot : download_slots)
@@ -1238,7 +1235,7 @@ VulkanExpertBackend::VulkanExpertBackend(uint64_t _cache_size,
                                             optimization_flags);
     if (vulkan_context && cache_size != 0)
     {
-        const uint64_t allocator_block_size = std::min<uint64_t>(cache_size, default_physical_allowance);
+        const uint64_t allocator_block_size = std::min(cache_size, gpu_expert_block_size);
         const uint64_t physical_limit = resolve_physical_limit(cache_size, physical_limit_bytes);
         expert_weight_allocator = std::make_shared<VkWeightAllocator>(vulkan_context->device(),
                                                                       static_cast<size_t>(allocator_block_size),
@@ -1998,28 +1995,26 @@ std::unique_ptr<ExpertDemandSubmission> VulkanExpertBackend::begin_demand_batch(
 {
     auto work = std::make_shared<DemandWork>();
     work->keys.reserve(requests.size());
-    work->biases.reserve(requests.size() * 3);
     work->requests.assign(requests.begin(), requests.end());
     work->pins.resize(requests.size());
-    for (size_t index = 0; index < requests.size(); ++index)
+    size_t bias_count = 0;
+    for (auto& request : work->requests)
     {
-        work->keys.emplace_back(requests[index].key);
-        work->requests[index].key = work->keys.back();
-        for (size_t projection = 0; projection < 3; ++projection)
-        {
-            const TensorData* source = projection == 0   ? requests[index].gate_up_bias
-                                       : projection == 1 ? requests[index].down_bias
-                                                         : requests[index].up_bias;
-            if (!source)
-                continue;
-            work->biases.push_back(std::make_shared<const TensorData>(*source));
-            if (projection == 0)
-                work->requests[index].gate_up_bias = work->biases.back().get();
-            else if (projection == 1)
-                work->requests[index].down_bias = work->biases.back().get();
-            else
-                work->requests[index].up_bias = work->biases.back().get();
-        }
+        work->keys.emplace_back(request.key);
+        request.key = work->keys.back();
+        bias_count += (request.gate_up_bias != nullptr) + (request.down_bias != nullptr) + (request.up_bias != nullptr);
+    }
+    if (bias_count)
+    {
+        // Reserve once so the async requests keep stable pointers until completion.
+        work->biases.reserve(bias_count);
+        for (auto& request : work->requests)
+            for (auto bias : {&request.gate_up_bias, &request.down_bias, &request.up_bias})
+                if (*bias)
+                {
+                    work->biases.push_back(**bias);
+                    *bias = &work->biases.back();
+                }
     }
     {
         mutex.lock();
@@ -3563,15 +3558,6 @@ uint64_t quant_expert_bytes(const TensorData& gate_up, const TensorData* up,
         return 0;
     return exec_expert_bytes(gate_up, up, down, *context, optimization_flags,
                              gate_up_bias, up_bias, down_bias, activation, activation_limit);
-}
-
-uint64_t quant_cache_size(uint64_t available_size, uint64_t total_size,
-                          uint64_t largest_expert_size) noexcept
-{
-    if (total_size < largest_expert_size || largest_expert_size == 0)
-        return 0;
-    const uint64_t available = std::min(available_size, total_size);
-    return available < largest_expert_size ? 0 : available;
 }
 
 std::shared_ptr<ExpertBackend> create_vulkan_expert_backend(uint64_t cache_size, uint32_t device_index,

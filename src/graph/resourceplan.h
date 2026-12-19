@@ -30,6 +30,13 @@ struct GpuExecutionBudget
     uint64_t additional;
 };
 
+// The Vulkan expert allocator and the idle staging pool use the same block size.
+constexpr uint64_t gpu_expert_block_size = UINT64_C(64) * 1024 * 1024;
+
+NCNN_MOE_NODISCARD uint64_t gpu_cache_target(uint64_t capacity, uint64_t entry = 1,
+                                             uint64_t payload = UINT64_MAX, uint64_t reserve = 0) noexcept;
+NCNN_MOE_NODISCARD uint64_t gpu_cache_limit(uint64_t size, uint64_t capacity = UINT64_MAX) noexcept;
+
 struct GpuResourcePlan
 {
     GpuResourcePlan(GpuResourceSnapshot initial, uint32_t num_sessions, uint64_t cache_reserve = 0) noexcept;
@@ -41,8 +48,8 @@ struct GpuResourcePlan
     void commit(GpuResourceRequest request) noexcept;
 
     NCNN_MOE_NODISCARD uint64_t execution_size() const noexcept;
-    NCNN_MOE_NODISCARD uint64_t cache_capacity(GpuResourceSnapshot live, uint64_t entry_size,
-                                               uint64_t total_size = UINT64_MAX) const noexcept;
+    NCNN_MOE_NODISCARD uint64_t remaining_capacity(GpuResourceSnapshot live, uint64_t pending_cache) const noexcept;
+    NCNN_MOE_NODISCARD uint64_t cache_capacity(GpuResourceSnapshot live) const noexcept;
 
     GpuResourceSnapshot initial;
     uint32_t num_sessions;

@@ -135,6 +135,91 @@ static int test_page_index()
     return 0;
 }
 
+static int test_host_budget()
+{
+    const uint64_t mb = UINT64_C(1024) * 1024;
+    const uint64_t gb = 1024 * mb;
+    MoeModelDescriptor descriptor;
+    descriptor.hidden_size = descriptor.intermediate_size = 1024;
+    descriptor.vocabulary_size = 16384;
+    descriptor.expert_count = descriptor.experts_per_token = 4;
+    descriptor.layers.resize(1);
+    auto& layer = descriptor.layers.front();
+    layer.attention.kind = AttentionKind::None;
+    layer.moe.expert_count = layer.moe.top_k = 4;
+    layer.moe.flags = MoeDescriptorFileBackedExperts;
+    layer.moe.expert_weight_dtype = DType::BFloat16;
+
+    LoadOption opt;
+    opt.hybrid_mode = HybridMode::CpuOnly;
+    opt.expert_memory_mode = ExpertMemoryMode::OnDemand;
+    auto initial = plan_model_memory(descriptor, opt, 16 * gb, false, 2 * gb);
+    TEST_CHECK(initial);
+    const uint64_t dense = initial.value().estimated_dense_size;
+    const uint64_t active = initial.value().minimum_active_expert_size;
+    TEST_CHECK(active == 24 * mb && initial.value().expert_cache_size == gb - dense);
+    auto& plan = initial.value();
+    TEST_CHECK(finalize_model_memory_plan(plan, opt, 0) && plan.expert_cache_size == gb - dense);
+    TEST_CHECK(finalize_model_memory_plan(plan, opt, mb) && plan.expert_cache_size == gb - dense + mb);
+    TEST_CHECK(finalize_model_memory_plan(plan, opt, mb) && plan.estimated_dense_size == dense - mb);
+    auto full = plan_model_memory(descriptor, opt, 16 * gb, false, 16 * gb);
+    TEST_CHECK(full && full.value().expert_cache_size == 10 * gb - dense);
+    auto unknown = plan_model_memory(descriptor, opt, 0);
+    TEST_CHECK(unknown && unknown.value().host_memory_budget == 8 * gb && unknown.value().expert_cache_size == 2 * gb);
+
+    // One staging pool per active device, including with a small explicit budget.
+    opt.hybrid_mode = HybridMode::HybridExperts;
+    opt.vulkan_device_indices = {0, 1};
+    opt.expert_cache_size = active;
+    opt.host_memory_budget = dense + 128 * mb + active;
+    auto exact = plan_model_memory(descriptor, opt, 16 * gb);
+    TEST_CHECK(exact && finalize_model_memory_plan(exact.value(), opt, 0));
+    TEST_CHECK(exact.value().expert_cache_size == active);
+    --opt.host_memory_budget;
+    TEST_CHECK(!plan_model_memory(descriptor, opt, 16 * gb));
+    ++opt.host_memory_budget;
+    opt.expert_cache_size = active - 1;
+    TEST_CHECK(!plan_model_memory(descriptor, opt, 16 * gb));
+    opt.expert_cache_size = active;
+    opt.host_memory_budget = dense + active;
+    opt.expert_host_layers = 1;
+    TEST_CHECK(plan_model_memory(descriptor, opt, 16 * gb));
+    opt.expert_host_layers = 0;
+    opt.flags |= OptionDisableGpuExpertExecution;
+    TEST_CHECK(plan_model_memory(descriptor, opt, 16 * gb));
+    opt.flags &= ~OptionDisableGpuExpertExecution;
+
+    // Mapped dense slices may cover a live shortfall only for the active set.
+    // The fixture supplies metadata, without mapping a four-GiB weight file.
+    opt.vulkan_device_indices = {0};
+    opt.host_memory_budget = opt.expert_cache_size = 0;
+    WeightMapping weights;
+    weights["lm_head.weight"].mapped_size = 4 * gb;
+    for (uint32_t expert = 0; expert < descriptor.expert_count; ++expert)
+        for (bool gate : {true, false})
+        {
+            auto& t = weights["layers.0.experts." + std::to_string(expert) + (gate ? ".gate_up.weight" : ".down.weight")];
+            t.dtype = DType::BFloat16;
+            t.shape = {gate ? 2048u : 1024u, 1024u};
+            auto storage = std::make_shared<MxFp4FileStorage>();
+            storage->blocks_path = "metadata-only";
+            storage->blocks_size = t.element_count() * sizeof(float);
+            t.mxfp4_file_storage = storage;
+        }
+    const uint64_t fixed = 4 * gb + 64 * mb;
+    const uint64_t available = 2 * gb + fixed + active - 1;
+    auto mapped = plan_model_memory(descriptor, opt, 16 * gb, false, available, &weights);
+    TEST_CHECK(mapped && mapped.value().expert_cache_size == active);
+    TEST_CHECK(mapped.value().host_memory_budget == fixed + active);
+    TEST_CHECK(finalize_model_memory_plan(mapped.value(), opt, 0) && mapped.value().expert_cache_size == active);
+    TEST_CHECK(finalize_model_memory_plan(mapped.value(), opt, 4 * gb));
+    TEST_CHECK(mapped.value().expert_cache_size == 4 * gb + active - 1);
+    TEST_CHECK(!plan_model_memory(descriptor, opt, 4 * gb, false, 2 * gb, &weights));
+    opt.expert_cache_size = active + 1;
+    TEST_CHECK(!plan_model_memory(descriptor, opt, 16 * gb, false, available, &weights));
+    return 0;
+}
+
 static int test_resource_budget()
 {
     GpuResourcePlan plan({2, 1000, 100}, 2, 100);
@@ -147,15 +232,15 @@ static int test_resource_budget()
     TEST_CHECK(!plan.check_budget({2, 900, 300}, {120, 100, 100}));
     plan.allocated_execution_size = 280;
     TEST_CHECK(plan.check_budget({2, 1000, 580}, {120, 100, 100}));
-    TEST_CHECK(plan.cache_capacity({2, 1000, 580}, 64) == 384);
-    TEST_CHECK(plan.cache_capacity({2, 1000, 580}, 64, 128) == 128);
+    TEST_CHECK(plan.cache_capacity({2, 1000, 580}) == 420);
     GpuExecutionBudget budget{};
     TEST_CHECK(plan.get_budget({2, 1000, 680}, 0, 0, budget));
     TEST_CHECK(budget.total == 600 && budget.additional == 320);
+    TEST_CHECK(plan.remaining_capacity({2, 1000, 680}, 100) == 220);
     plan.usage_baseline = 500;
     TEST_CHECK(plan.check_budget({2, 1500, 1080}, {120, 100, 100}));
     TEST_CHECK(!plan.check_budget({2, 1500, 1081}, {120, 100, 100}));
-    TEST_CHECK(plan.cache_capacity({2, 1500, 1080}, 64) == 384);
+    TEST_CHECK(plan.cache_capacity({2, 1500, 1080}) == 420);
     TEST_CHECK(!plan.check_budget({2, 1500, 1080}, {UINT64_MAX, 0, 0}));
     TEST_CHECK(!plan.check_budget({2, 1500, 1080}, {0, UINT64_MAX, 0}));
     uint64_t bytes = 0;
@@ -164,6 +249,18 @@ static int test_resource_budget()
     TEST_CHECK(!(GpuResourceRequest{}).get_execution_size(0, bytes));
     plan.num_sessions = 0;
     TEST_CHECK(!plan.check_budget({2, 1500, 1080}, {}));
+
+    const uint64_t mb = UINT64_C(1024) * 1024;
+    const uint64_t gb = 1024 * mb;
+    TEST_CHECK(gpu_cache_target(512 * mb) == 384 * mb);
+    TEST_CHECK(gpu_cache_target(512 * mb, 100 * mb) == 300 * mb);
+    TEST_CHECK(gpu_cache_target(2 * gb) == 1792 * mb);
+    TEST_CHECK(gpu_cache_target(gb, 500 * mb, 750 * mb) == 750 * mb);
+    TEST_CHECK(gpu_cache_target(gb, 16 * mb, gb, 770 * mb) == 770 * mb);
+    TEST_CHECK(!gpu_cache_target(770 * mb - 1, 16 * mb, gb, 770 * mb));
+    TEST_CHECK(gpu_cache_limit(32 * mb, gb) == 96 * mb);
+    TEST_CHECK(gpu_cache_limit(32 * mb, 48 * mb) == 48 * mb);
+    TEST_CHECK(!gpu_cache_limit(32 * mb, 32 * mb - 1));
     return 0;
 }
 
@@ -946,6 +1043,7 @@ static int test_pools(uint32_t device)
 int main()
 {
     TEST_CHECK(ncnn::moe::test_page_index() == 0);
+    TEST_CHECK(ncnn::moe::test_host_budget() == 0);
     TEST_CHECK(ncnn::moe::test_resource_budget() == 0);
     TEST_CHECK(ncnn::moe::test_qsa_layout() == 0);
     TEST_CHECK(ncnn::moe::test_memory_snapshot() == 0);

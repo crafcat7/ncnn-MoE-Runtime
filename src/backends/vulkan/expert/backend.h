@@ -304,7 +304,7 @@ private:
     struct DemandWork
     {
         std::vector<std::string> keys;
-        std::vector<std::shared_ptr<const TensorData>> biases;
+        std::vector<TensorData> biases;
         std::vector<ExpertDemandRequest> requests;
         std::vector<std::shared_ptr<const void>> pins;
         Mutex mutex;
@@ -508,9 +508,6 @@ NCNN_MOE_NODISCARD uint64_t quant_expert_bytes(const TensorData& gate_up, const 
                                                const TensorData* gate_up_bias, const TensorData* up_bias,
                                                const TensorData* down_bias, ExpertActivation activation,
                                                float activation_limit);
-
-NCNN_MOE_NODISCARD uint64_t quant_cache_size(uint64_t available_size, uint64_t total_size,
-                                             uint64_t largest_expert_size) noexcept;
 
 NCNN_MOE_NODISCARD std::shared_ptr<ExpertBackend> create_vulkan_expert_backend(uint64_t cache_size, uint32_t device_index,
                                                                                std::shared_ptr<ExpertVictimCache> device_weight_source,

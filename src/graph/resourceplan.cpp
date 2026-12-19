@@ -49,6 +49,7 @@ static uint64_t remaining(uint64_t budget, uint64_t used) noexcept
 bool GpuResourcePlan::get_budget(GpuResourceSnapshot live, uint64_t persistent_size,
                                  uint64_t pending_cache, GpuExecutionBudget& budget) const noexcept
 {
+    budget = {};
     const uint64_t limit = std::min(initial.heap_budget, remaining(live.heap_budget, usage_baseline));
     const uint64_t usage = remaining(live.heap_usage, usage_baseline);
     if (initial.device_index != live.device_index || !limit || !num_sessions
@@ -88,19 +89,41 @@ void GpuResourcePlan::commit(GpuResourceRequest request) noexcept
     reserved = combine_requests(reserved, request);
 }
 
-uint64_t GpuResourcePlan::cache_capacity(GpuResourceSnapshot live, uint64_t entry_size, uint64_t total_size) const noexcept
+uint64_t GpuResourcePlan::remaining_capacity(GpuResourceSnapshot live, uint64_t pending_cache) const noexcept
 {
-    // Include the cache reservation in the capacity available after loading.
-    GpuResourcePlan plan = *this;
-    plan.expert_cache_reserve = 0;
     GpuExecutionBudget budget;
-    if (!entry_size || !plan.get_budget(live, 0, 0, budget))
+    if (!get_budget(live, 0, pending_cache, budget))
         return 0;
 
     const uint64_t size = std::max(execution_size(), allocated_execution_size);
-    const uint64_t capacity = std::min({remaining(budget.total, size),
-                                        remaining(budget.additional, size - allocated_execution_size), total_size});
-    return capacity - capacity % entry_size;
+    return std::min(remaining(budget.total, size), remaining(budget.additional, size - allocated_execution_size));
+}
+
+uint64_t GpuResourcePlan::cache_capacity(GpuResourceSnapshot live) const noexcept
+{
+    // The cache can spend its own reservation.
+    GpuResourcePlan plan = *this;
+    plan.expert_cache_reserve = 0;
+    return plan.remaining_capacity(live, 0);
+}
+
+uint64_t gpu_cache_target(uint64_t capacity, uint64_t entry, uint64_t payload, uint64_t reserve) noexcept
+{
+    // Mixed formats can require a working set between two entry multiples.
+    const uint64_t minimum = std::min(payload, std::max(entry, reserve));
+    if (!entry || entry > payload || capacity < minimum)
+        return 0;
+
+    const uint64_t target = capacity - std::min(capacity / 4, UINT64_C(256) * 1024 * 1024);
+    return payload <= target ? payload : std::max(minimum, target - target % entry);
+}
+
+uint64_t gpu_cache_limit(uint64_t size, uint64_t capacity) noexcept
+{
+    // Allow one block for padding and separate allocation classes.
+    if (!size || size > capacity)
+        return 0;
+    return size + std::min(capacity - size, gpu_expert_block_size);
 }
 
 } // namespace moe

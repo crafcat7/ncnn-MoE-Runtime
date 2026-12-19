@@ -121,6 +121,7 @@ struct DenseTestDimensions
 {
     uint32_t hidden = 4;
     uint32_t intermediate = 8;
+    uint32_t experts = 0;
     uint32_t vocabulary = 8;
     uint32_t full_head_dimension = 2;
     uint32_t linear_head_dimension = 2;
@@ -148,16 +149,20 @@ static void write_weights(const FilePath& root, bool tied, bool missing_down, bo
     for (uint32_t layer_id = 0; layer_id < 2; ++layer_id)
     {
         const std::string prefix = "model.language_model.layers." + std::to_string(layer_id) + ".";
-        const std::vector<Tensor> common = {
-            {"input_layernorm.weight", {hidden}},
-            {"post_attention_layernorm.weight", {hidden}},
-            {"mlp.gate_proj.weight", {intermediate, hidden}},
-            {"mlp.up_proj.weight", {intermediate, hidden}},
-        };
-        for (const auto& item : common)
-            tensors.push_back({prefix + item.first, item.second});
+        tensors.push_back({prefix + "input_layernorm.weight", {hidden}});
+        tensors.push_back({prefix + "post_attention_layernorm.weight", {hidden}});
+        const std::string ffn = prefix + (dims.experts ? "mlp.shared_expert." : "mlp.");
+        tensors.push_back({ffn + "gate_proj.weight", {intermediate, hidden}});
+        tensors.push_back({ffn + "up_proj.weight", {intermediate, hidden}});
         if (!missing_down || layer_id != 0)
-            tensors.push_back({prefix + "mlp.down_proj.weight", {hidden, intermediate}});
+            tensors.push_back({ffn + "down_proj.weight", {hidden, intermediate}});
+        if (dims.experts)
+        {
+            tensors.push_back({prefix + "mlp.shared_expert_gate.weight", {1, hidden}});
+            tensors.push_back({prefix + "mlp.gate.weight", {dims.experts, hidden}});
+            tensors.push_back({prefix + "mlp.experts.gate_up_proj", {dims.experts, 2 * intermediate, hidden}});
+            tensors.push_back({prefix + "mlp.experts.down_proj", {dims.experts, hidden, intermediate}});
+        }
         const std::vector<Tensor> attention = layer_id == 0
                                                   ? std::vector<Tensor>{
                                                         {"linear_attn.in_proj_qkv.weight", {linear_key_size * 2 + linear_value_size, hidden}},
@@ -269,8 +274,12 @@ static DenseBudgetTrace execute_budget_model(const CompiledModel& model)
     for (size_t index = 0; index < state.layers.size(); ++index)
         if (model.net.layer_plans[index].attention.kind == AttentionKind::GatedDeltaNet)
             trace.gated_delta_state_bytes += state.layers[index].device_allocated_size;
-    check(statistics.expert_assignments == 0 && statistics.expert_batches == 0,
-          "budgeted dense execution recorded expert routes");
+    if (model.descriptor.expert_count)
+        check(statistics.expert_assignments && statistics.expert_gpu_routes == statistics.expert_assignments,
+              "resident budget fixture did not execute its routes on Vulkan");
+    else
+        check(statistics.expert_assignments == 0 && statistics.expert_batches == 0,
+              "budgeted dense execution recorded expert routes");
     return trace;
 }
 
@@ -296,12 +305,17 @@ static ModelPackage write_dense_fixture(const FilePath& root, const DenseTestDim
     fs_create_directories(root);
     ModelPackage package;
     package.root = root;
-    package.manifest.model_type = "qwen3_5";
+    package.manifest.model_type = dims.experts ? "qwen3_5_moe" : "qwen3_5";
     std::ostringstream config;
-    config << R"({"model_type":"qwen3_5","text_config":{
-        "model_type":"qwen3_5_text","vocab_size":)"
-           << dims.vocabulary << R"(,"hidden_size":)" << dims.hidden
-           << R"(,"intermediate_size":)" << dims.intermediate << R"(,"num_hidden_layers":2,
+    config << R"({"model_type":")" << package.manifest.model_type << R"(","text_config":{"model_type":")"
+           << package.manifest.model_type << R"(_text","vocab_size":)" << dims.vocabulary << R"(,"hidden_size":)" << dims.hidden;
+    if (dims.experts)
+        config << R"(,"mtp_num_hidden_layers":1,"mtp_use_dedicated_embeddings":false,"num_experts":)"
+               << dims.experts << R"(,"num_experts_per_tok":2,"moe_intermediate_size":)"
+               << dims.intermediate << R"(,"shared_expert_intermediate_size":)" << dims.intermediate;
+    else
+        config << R"(,"intermediate_size":)" << dims.intermediate;
+    config << R"(,"num_hidden_layers":2,
         "num_attention_heads":2,"num_key_value_heads":1,"head_dim":)"
            << dims.full_head_dimension
            << R"(,"linear_num_key_heads":1,"linear_num_value_heads":)" << dims.linear_value_heads
@@ -320,6 +334,68 @@ static ModelPackage write_dense_fixture(const FilePath& root, const DenseTestDim
     write_weights(root, false, false, false, &dims);
     return package;
 }
+
+#if NCNN_MOE_WITH_VULKAN
+static void test_expert_bank_budget(const FilePath& root, const GpuInfo& gpu)
+{
+    if (!gpu.compute_queue_count || !gpu.heap_available)
+        return;
+    // The packed BF16 streaming kernel requires a 32-lane subgroup.
+    if (ncnn::get_gpu_device(gpu.device_index)->info.subgroup_size() != 32)
+    {
+        std::cout << "SKIP BF16 Expert bank transition on " << gpu.device_name << " (requires subgroup size 32)\n";
+        return;
+    }
+    DenseTestDimensions dims;
+    dims.hidden = dims.intermediate = 256;
+    dims.experts = 4;
+    dims.full_head_dimension = dims.linear_head_dimension = 4;
+    dims.linear_value_heads = 3;
+    write_dense_fixture(root, dims);
+    Runtime runtime;
+    Option opt;
+    opt.hybrid_mode = HybridMode::HybridExperts;
+    opt.vulkan_device_index = gpu.device_index;
+    opt.vulkan_device_indices = {gpu.device_index};
+    DenseBudgetTrace expected;
+    uint64_t bank = 0, tail = 0;
+    {
+        Model loaded;
+        const int status = runtime.load_model(root.c_str(), &loaded, opt);
+        check(!status, status ? runtime.last_error() : "");
+        const auto& model = model_compiled(loaded);
+        check(model.resident_bank_layers == 2 && model.gpu_expert_bank_size && !model.expert_backend,
+              "automatic Expert budget did not admit both banks");
+        bank = model.gpu_expert_bank_size / 2;
+        tail = gpu_expert_layer_reserve(model, model.net.layer_plans.back());
+        check(tail && tail < bank, "expected a smaller active set than the full bank");
+        expected = execute_budget_model(model);
+    }
+    for (uint64_t budget : {2 * bank, bank + tail, bank + tail - 1})
+    {
+        opt.expert_gpu_cache_size = budget;
+        Model loaded;
+        const int status = runtime.load_model(root.c_str(), &loaded, opt);
+        check(!status, status ? runtime.last_error() : "");
+        const auto& model = model_compiled(loaded);
+        if (budget == 2 * bank)
+        {
+            check(model.resident_bank_layers == 2 && model.gpu_expert_bank_size == budget && !model.expert_backend,
+                  "an exact explicit bank budget was clipped to the file payload");
+            continue;
+        }
+        const bool partial = budget == bank + tail;
+        check(model.resident_bank_layers == (partial ? 1u : 0u) && model.gpu_expert_bank_size == (partial ? bank : 0),
+              "resident prefix did not respect the streaming working set");
+        check(model.expert_backend && model.opt.expert_gpu_cache_size == budget - model.gpu_expert_bank_size,
+              "resident banks and streaming cache did not share the explicit quota");
+        check(model.memory_plan.gpu_devices.front().expert_cache_reserve == model.opt.expert_gpu_cache_size,
+              "graph lost the streaming tail reservation");
+        check_budget_trace(execute_budget_model(model), expected, "Expert bank admission");
+    }
+    std::cout << "Expert bank transition on " << gpu.device_name << " bank=" << bank << " tail=" << tail << '\n';
+}
+#endif
 
 static bool test_partial_gpu_budget(const FilePath& root, const GpuInfo& gpu)
 {
@@ -684,21 +760,30 @@ static void check_submission_lifetimes(const CompiledModel& model)
                       "invalid SDPA layout");
             }
         }
+        // The FFN can reclaim either attention scratch or the previous hidden
+        // state once the residual has consumed it. Check both layouts.
         bool reused = false;
-        for (Slot slot : {Slot::Fused, Slot::Query, Slot::Key, Slot::Value, Slot::Attended, Slot::Branch})
+        const auto check_ffn_reuse = [&](const VkWorkspace::Slice& early) {
+            for (Slot next : {Slot::FfnNorm, Slot::FfnGate, Slot::FfnUp, Slot::FfnActivation, Slot::Result, Slot::Sum})
+            {
+                const auto& later = slice(1, next);
+                if (!overlaps(early, later)) continue;
+                check(early.last < later.first, "FFN overwrote a live operand");
+                check(later.reused, "missing first-use barrier for aliased FFN storage");
+                reused = true;
+            }
+        };
+        for (Slot slot : {Slot::InputNorm, Slot::Fused, Slot::Query, Slot::Key, Slot::Value, Slot::Gate, Slot::Attended,
+                          Slot::SdpaHeads, Slot::TokenMajor, Slot::Unpacked, Slot::Branch})
         {
             const auto& early = slice(1, slot);
             check(!overlaps(early, slice(0, Slot::Result)) && !overlaps(early, slice(0, Slot::Sum)),
                   "prior hidden state overwritten before residual");
-            for (Slot next : {Slot::FfnNorm, Slot::FfnGate, Slot::FfnActivation, Slot::Result, Slot::Sum})
-            {
-                const auto& later = slice(1, next);
-                if (!overlaps(early, later)) continue;
-                check(later.reused, "missing first-use barrier for aliased FFN storage");
-                reused = true;
-            }
+            check_ffn_reuse(early);
         }
-        check(reused, "attention storage was not reused by the FFN");
+        check_ffn_reuse(slice(0, Slot::Result));
+        check_ffn_reuse(slice(0, Slot::Sum));
+        check(reused, "FFN did not reuse any expired storage");
     }
 }
 #endif
@@ -1002,6 +1087,8 @@ static bool test_dynamic_gpu_cache(const FilePath& root, const GpuInfo& gpu)
                   && after.stores >= first_pass.stores + 2 && after.bytes_uploaded >= entry_size * 4
                   && after.resident_size <= entry_size && after.pending_size == 0,
               "dense decode did not reload evicted FFNs within the one-entry cache");
+        const uint64_t physical = model.expert_backend->cache_physical_bytes(gpu.device_index);
+        check(physical && physical <= gpu_cache_limit(entry_size), "dense FFN physical cache exceeded the allocation limit");
         const SessionStatistics statistics = session.statistics();
         check(statistics.expert_assignments == 0 && statistics.expert_batches == 0,
               "dynamically cached dense FFNs recorded expert routes");
@@ -1450,6 +1537,9 @@ int main()
         size_t cached_devices = 0;
         for (const auto& gpu : gpus)
         {
+#if NCNN_MOE_WITH_VULKAN
+            ncnn::moe::test_expert_bank_budget(root / ("bank-device-" + std::to_string(gpu.device_index)), gpu);
+#endif
             if (ncnn::moe::test_partial_gpu_budget(root / ("budget-device-" + std::to_string(gpu.device_index)), gpu))
                 ++tested_devices;
             if (ncnn::moe::test_dynamic_gpu_cache(root / ("cache-device-" + std::to_string(gpu.device_index)), gpu))

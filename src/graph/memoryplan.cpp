@@ -7,7 +7,6 @@
 #include "kernels/mxfp4.h"
 #include "kernels/qnk.h"
 #include "kernels/int4.h"
-#include "models/modeladapter.h"
 #include "storage/expertcache.h"
 #include "ncnn/moe/compat.h"
 
@@ -72,7 +71,6 @@ Result<uint64_t> plan_host_output_slot_size(uint64_t rows, uint32_t columns)
 }
 
 static const uint64_t gibibyte = 1024ull * 1024ull * 1024ull;
-static const uint64_t mebibyte = 1024ull * 1024ull;
 
 static Result<uint64_t> checked_add(uint64_t left, uint64_t right, const char* name)
 {
@@ -1175,7 +1173,8 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
         // PLE accesses mapped table rows on demand. Its immutable file pages
         // are reclaimable rather than fixed resident storage. Keep every owned
         // allocation and metadata byte, including when a mapped view coexists.
-        if (mapped_ple_embedding_shard(name, tensor, descriptor) && tensor.mapped_size <= bytes)
+        const bool paged_ple = mapped_ple_embedding_shard(name, tensor, descriptor) && tensor.mapped_size <= bytes;
+        if (paged_ple)
             bytes -= tensor.mapped_size;
         uint64_t file_size = 0;
         if (is_deferred_f32_bf16(tensor))
@@ -1285,18 +1284,9 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
             if (!total)
                 return total.error();
             plan.estimated_dense_size = total.value();
-            auto mapped_total = checked_add(plan.estimated_mapped_dense_size, tensor.mapped_size,
-                                            "mapped dense slices");
-            if (!mapped_total)
-                return mapped_total.error();
-            plan.estimated_mapped_dense_size = mapped_total.value();
-            const uint64_t owned_bytes = bytes > tensor.mapped_size ? bytes - tensor.mapped_size : 0;
-
-            auto owned_total = checked_add(plan.estimated_owned_dense_size, owned_bytes,
-                                           "owned dense storage");
-            if (!owned_total)
-                return owned_total.error();
-            plan.estimated_owned_dense_size = owned_total.value();
+            // Each mapped slice is bounded by its contribution to the checked total.
+            if (!paged_ple)
+                plan.estimated_mapped_dense_size += std::min(tensor.mapped_size, bytes);
         }
     }
     for (const auto& entry : expert_sizes)
@@ -1327,16 +1317,93 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
     return {};
 }
 
-Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descriptor, const Option& opt, uint64_t physical_memory_size,
+struct HostMemoryBudget
+{
+    uint64_t limit;     // Upper bound before the live available-memory check.
+    uint64_t automatic; // Soft target for automatic residency and cache sizing.
+    uint64_t available;
+};
+
+static HostMemoryBudget host_memory_budget(const ModelMemoryPlan& plan, const Option& opt)
+{
+    if (opt.host_memory_budget)
+        return {opt.host_memory_budget, opt.host_memory_budget, opt.host_memory_budget};
+
+    const uint64_t physical = plan.physical_memory_size;
+    const uint64_t available = plan.available_memory_size;
+    const uint64_t limit = physical ? physical / 4 * 3 : 8 * gibibyte;
+    const uint64_t reserve = std::min(limit / 2, std::max(2 * gibibyte, physical / 8));
+    // Keep both bounds active. Switching reserves when the tighter bound
+    // changes can reduce capacity as more memory becomes available.
+    return {limit, limit - reserve, available ? available - std::min(available / 2, 2 * gibibyte) : limit};
+}
+
+static Result<void> plan_host_cache(ModelMemoryPlan& plan, const Option& opt, const HostMemoryBudget& budget)
+{
+    // Charge the idle staging pool once, independently of the system reserve.
+    uint64_t staging = 0;
+    if (uses_vulkan(opt.hybrid_mode) && !has_flag(opt.flags, OptionDisableGpuExpertExecution)
+        && plan.expert_gpu_layers != 0)
+    {
+        const uint64_t devices = std::max<size_t>(1, opt.vulkan_device_indices.size());
+        auto capacity = checked_multiply(devices, gpu_expert_block_size, "GPU Expert staging reserve");
+        if (!capacity)
+            return capacity.error();
+        staging = opt.expert_gpu_cache_size ? std::min(opt.expert_gpu_cache_size, capacity.value()) : capacity.value();
+    }
+
+    const uint64_t dense = plan.estimated_dense_size;
+    const uint64_t active = plan.minimum_active_expert_size;
+    const uint64_t limit = opt.expert_cache_size ? budget.limit : budget.automatic;
+    uint64_t available = std::min(limit, budget.available);
+    auto fixed = checked_add(dense, staging, "resident dense weights and staging");
+    if (!fixed)
+        return fixed.error();
+    auto minimum = checked_add(fixed.value(), active, "minimum resident Expert working set");
+    if (!minimum)
+        return minimum.error();
+
+    // Only pageable dense bytes can bridge a live shortfall. Conservatively
+    // exclude every byte already credited to a Vulkan upload. Never turn
+    // the exception into spare capacity for additional Experts.
+    if (minimum.value() > available && minimum.value() <= limit
+        && plan.estimated_mapped_dense_size > plan.estimated_vulkan_dense_host_release_size)
+    {
+        const uint64_t mapped = std::min(dense, plan.estimated_mapped_dense_size - plan.estimated_vulkan_dense_host_release_size);
+        if (minimum.value() - available <= mapped)
+            available = minimum.value();
+    }
+    if (minimum.value() > available)
+    {
+        const char* reason = dense >= available ? "host memory budget cannot hold the resident dense weights"
+                                                : "host memory budget cannot hold one layer's active Expert set";
+        return Error{ErrorCode::InvalidArgument, std::string(reason) + " (dense " + std::to_string(dense)
+                                                     + " bytes, staging " + std::to_string(staging)
+                                                     + " bytes, budget " + std::to_string(available)
+                                                     + " bytes, active Experts " + std::to_string(active) + " bytes)"};
+    }
+
+    const uint64_t capacity = available - fixed.value();
+    uint64_t cache = opt.expert_cache_size ? opt.expert_cache_size : capacity;
+    if (!opt.expert_cache_size && !plan.physical_memory_size && !opt.host_memory_budget)
+        cache = std::max(active, std::min(cache, 2 * gibibyte));
+    if (cache > capacity)
+        return Error{ErrorCode::InvalidArgument, "expert cache and dense weights exceed the host memory budget"};
+    if (cache < active)
+        return Error{ErrorCode::InvalidArgument, "expert cache is smaller than one layer's active Expert set"};
+
+    plan.host_memory_budget = std::max(std::min(budget.limit, budget.available), available);
+    plan.expert_cache_size = cache;
+    return {};
+}
+
+Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& descriptor, const Option& opt, uint64_t physical_memory_size,
                                           bool use_vulkan_dense,
                                           uint64_t available_memory_size,
-                                          bool reserve_cpu_packed_weights,
                                           const WeightMapping* weights,
                                           bool use_vulkan_attention)
 {
-    MoeModelDescriptor descriptor = input_descriptor;
-    if (weights)
-        normalize_expert_storage(descriptor, *weights);
+    const bool reserve_cpu_packed_weights = has_flag(opt.optimization_flags, OptimizationCpuPackedWeights);
     if (opt.expert_memory_mode != ExpertMemoryMode::Auto
         && opt.expert_memory_mode != ExpertMemoryMode::Eager
         && opt.expert_memory_mode != ExpertMemoryMode::OnDemand)
@@ -1345,7 +1412,6 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
     }
 
     ModelMemoryPlan plan;
-    bool budget_limited_by_available_memory = false;
     uint64_t expert_fixed_size = 0;
     uint64_t max_cache_pair_size = 0;
     plan.requested_mode = opt.expert_memory_mode;
@@ -1368,34 +1434,10 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
         // layer, so expert_host_layers never moves its Experts off the device.
         plan.expert_gpu_layers += descriptor.speculative_layer_count;
     }
-    if (opt.host_memory_budget != 0)
-    {
-        if (physical_memory_size != 0 && opt.host_memory_budget > physical_memory_size)
-        {
-            return Error{ErrorCode::InvalidArgument, "host memory budget exceeds detected physical memory"};
-        }
-        plan.host_memory_budget = opt.host_memory_budget;
-    }
-    else if (physical_memory_size != 0)
-    {
-        plan.host_memory_budget = physical_memory_size / 4 * 3;
-        if (available_memory_size != 0)
-        {
-            const uint64_t system_reserve = 2 * gibibyte;
-            const uint64_t available_budget = available_memory_size > system_reserve
-                                                  ? available_memory_size - system_reserve
-                                                  : available_memory_size / 2;
-            if (available_budget < plan.host_memory_budget)
-            {
-                plan.host_memory_budget = available_budget;
-                budget_limited_by_available_memory = true;
-            }
-        }
-    }
-    else
-    {
-        plan.host_memory_budget = 8 * gibibyte;
-    }
+    if (physical_memory_size && opt.host_memory_budget > physical_memory_size)
+        return Error{ErrorCode::InvalidArgument, "host memory budget exceeds detected physical memory"};
+    const HostMemoryBudget budget = host_memory_budget(plan, opt);
+    plan.host_memory_budget = std::min(budget.limit, budget.available);
 
     if (weights)
     {
@@ -1419,16 +1461,12 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
 
     if (descriptor.layers.empty())
         return Error{ErrorCode::InvalidModel, "memory planner requires at least one layer"};
-    if (std::all_of(descriptor.layers.begin(), descriptor.layers.end(), [](const LayerDescriptor& layer) {
-            return layer.moe.expert_count == 0;
-        }))
-    {
-        plan.selected_mode = ExpertMemoryMode::Eager;
-        return plan;
-    }
     const auto first_moe = std::find_if(descriptor.layers.begin(), descriptor.layers.end(), [](const LayerDescriptor& layer) {
         return layer.moe.expert_count != 0;
     });
+    if (first_moe == descriptor.layers.end())
+        return plan;
+
     const MoeDescriptor& moe = first_moe->moe;
     const auto add_expert_layers = [&](const MoeDescriptor& layer_moe,
                                        uint64_t layer_count,
@@ -1518,14 +1556,8 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
         plan.estimated_expert_resident_size = resident_expert_size.value();
     }
 
-    const uint64_t safety_reserve = budget_limited_by_available_memory
-                                        ? 0
-                                        : std::max(2 * gibibyte, physical_memory_size == 0 ? 2 * gibibyte : physical_memory_size / 8);
-    // Host budget left for Experts after the dense weights and a safety reserve.
-    const uint64_t initial_capacity = plan.host_memory_budget > plan.estimated_dense_size
-                                              && plan.host_memory_budget - plan.estimated_dense_size > safety_reserve
-                                          ? plan.host_memory_budget - plan.estimated_dense_size - safety_reserve
-                                          : 0;
+    const uint64_t target = std::min(budget.automatic, budget.available);
+    const uint64_t initial_capacity = target > plan.estimated_dense_size ? target - plan.estimated_dense_size : 0;
     const auto file_experts = [weights](const MoeDescriptor& moe) {
         if (weights)
             return has_flag(moe.flags, MoeDescriptorFileBackedExperts);
@@ -1540,15 +1572,8 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
         {
             return Error{ErrorCode::UnsupportedModel, "on-demand expert storage requires an explicitly file-backed Expert encoding"};
         }
-        if (reserve_cpu_packed_weights
-            && plan.estimated_expert_resident_size > initial_capacity)
-        {
-            return Error{ErrorCode::InvalidArgument, "host memory budget cannot hold the requested CPU packed Expert weights"};
-        }
-        return plan;
     }
-
-    if (opt.expert_cache_size != 0)
+    else if (opt.expert_cache_size != 0)
     {
         if (opt.expert_memory_mode == ExpertMemoryMode::Eager)
         {
@@ -1575,24 +1600,6 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
         return plan;
     }
 
-    // Reserve host budget for the idle staging pool, not peak upload memory.
-    uint64_t staging_reserve = 0;
-    if (uses_vulkan(opt.hybrid_mode)
-        && !has_flag(opt.flags, OptionDisableGpuExpertExecution))
-    {
-        const uint64_t device_count = opt.vulkan_device_indices.empty()
-                                          ? 1
-                                          : static_cast<uint64_t>(opt.vulkan_device_indices.size());
-        auto staging_capacity = checked_multiply(device_count, 64 * mebibyte,
-                                                 "GPU Expert staging reserve");
-        if (!staging_capacity)
-            return staging_capacity.error();
-        staging_reserve = opt.expert_gpu_cache_size != 0
-                              ? std::min(opt.expert_gpu_cache_size, staging_capacity.value())
-                              : staging_capacity.value();
-    }
-    const uint64_t cache_safety_reserve = std::max(safety_reserve, staging_reserve);
-    uint64_t reserve = cache_safety_reserve;
     for (const LayerDescriptor& layer : descriptor.layers)
     {
         if (layer.moe.expert_count == 0)
@@ -1618,7 +1625,7 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
         plan.estimated_vulkan_dense_host_release_size = std::min(releasable.value(), plan.estimated_dense_size);
         plan.estimated_dense_size -= plan.estimated_vulkan_dense_host_release_size;
     }
-    if (plan.selected_mode == ExpertMemoryMode::OnDemand && weights)
+    if (weights)
     {
         auto fixed_resident = checked_add(plan.estimated_dense_size, expert_fixed_size,
                                           "fixed Expert storage");
@@ -1634,63 +1641,9 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& input_descri
             return active.error();
         plan.minimum_active_expert_size = active.value();
     }
-    if (budget_limited_by_available_memory && physical_memory_size != 0)
-    {
-        // Demand-paged dense slices are reclaimable page cache, so a transient
-        // drop in free physical memory must not shrink the automatic budget
-        // below the plan's minimum working set. Owned dense allocations keep
-        // the strict available-memory admission policy.
-        const bool reclaimable_dense = plan.estimated_mapped_dense_size != 0
-                                       && plan.estimated_mapped_dense_size >= plan.estimated_owned_dense_size;
-        auto required = checked_add(plan.estimated_dense_size, plan.minimum_active_expert_size,
-                                    "minimum resident Expert working set");
-        if (!required)
-            return required.error();
-        const uint64_t physical_budget = physical_memory_size / 4 * 3;
-        if (reclaimable_dense && plan.host_memory_budget < required.value()
-            && physical_budget >= required.value())
-        {
-            plan.host_memory_budget = physical_budget;
-            budget_limited_by_available_memory = false;
-            reserve = std::max(2 * gibibyte, physical_memory_size / 8);
-        }
-    }
-    const uint64_t eager_capacity = plan.host_memory_budget > plan.estimated_dense_size
-                                            && plan.host_memory_budget - plan.estimated_dense_size > reserve
-                                        ? plan.host_memory_budget - plan.estimated_dense_size - reserve
-                                        : 0;
-    if (eager_capacity < plan.minimum_active_expert_size)
-    {
-        if (plan.estimated_dense_size >= plan.host_memory_budget)
-        {
-            return Error{ErrorCode::InvalidArgument,
-                         "host memory budget cannot hold the resident dense weights (dense "
-                             + std::to_string(plan.estimated_dense_size) + " bytes, budget "
-                             + std::to_string(plan.host_memory_budget) + " bytes)"};
-        }
-        return Error{ErrorCode::InvalidArgument,
-                     "host memory budget cannot hold one layer's active Expert set (dense "
-                         + std::to_string(plan.estimated_dense_size) + " bytes, budget "
-                         + std::to_string(plan.host_memory_budget) + " bytes, active Experts "
-                         + std::to_string(plan.minimum_active_expert_size) + " bytes)"};
-    }
-
-    const uint64_t automatic_target = physical_memory_size == 0 ? 2 * gibibyte : eager_capacity;
-    plan.expert_cache_size = opt.expert_cache_size != 0 ? opt.expert_cache_size : std::min(automatic_target, eager_capacity);
-    const uint64_t host_capacity = plan.host_memory_budget > plan.estimated_dense_size
-                                       ? plan.host_memory_budget - plan.estimated_dense_size
-                                       : 0;
-    const uint64_t cache_limit = opt.expert_cache_size != 0
-                                     ? (host_capacity > staging_reserve ? host_capacity - staging_reserve : 0)
-                                     : eager_capacity;
-    if (plan.expert_cache_size > cache_limit)
-    {
-        return Error{ErrorCode::InvalidArgument, "expert cache and dense weights exceed the host memory budget"};
-    }
-    if (plan.expert_cache_size < plan.minimum_active_expert_size)
-    {
-        return Error{ErrorCode::InvalidArgument, "expert cache is smaller than one layer's active Expert set"};
-    }
+    auto cache = plan_host_cache(plan, opt, budget);
+    if (!cache)
+        return cache.error();
     return plan;
 }
 
@@ -1701,55 +1654,13 @@ Result<void> finalize_model_memory_plan(ModelMemoryPlan& plan, const Option& opt
                                      "dense host storage before Vulkan reclamation");
     if (!retained_size)
         return retained_size.error();
-    plan.estimated_dense_size = retained_size.value() - std::min(retained_size.value(), released_dense_host_size);
-    plan.estimated_vulkan_dense_host_release_size = std::min(retained_size.value(), released_dense_host_size);
+    const uint64_t released = std::min(retained_size.value(), released_dense_host_size);
+    plan.estimated_dense_size = retained_size.value() - released;
+    plan.estimated_vulkan_dense_host_release_size = released;
     if (plan.selected_mode != ExpertMemoryMode::OnDemand)
         return {};
 
-    const bool budget_limited_by_available_memory = opt.host_memory_budget == 0
-                                                    && plan.physical_memory_size != 0
-                                                    && plan.available_memory_size != 0
-                                                    && plan.host_memory_budget < plan.physical_memory_size / 4 * 3;
-    const uint64_t safety_reserve = budget_limited_by_available_memory
-                                        ? 0
-                                        : std::max(2 * gibibyte, plan.physical_memory_size == 0 ? 2 * gibibyte : plan.physical_memory_size / 8);
-    uint64_t staging_reserve = 0;
-    if (uses_vulkan(opt.hybrid_mode)
-        && !has_flag(opt.flags, OptionDisableGpuExpertExecution))
-    {
-        const uint64_t device_count = opt.vulkan_device_indices.empty()
-                                          ? 1
-                                          : static_cast<uint64_t>(opt.vulkan_device_indices.size());
-        auto staging_capacity = checked_multiply(device_count, 64 * mebibyte,
-                                                 "GPU Expert staging reserve");
-        if (!staging_capacity)
-            return staging_capacity.error();
-        staging_reserve = opt.expert_gpu_cache_size != 0
-                              ? std::min(opt.expert_gpu_cache_size, staging_capacity.value())
-                              : staging_capacity.value();
-    }
-    const uint64_t cache_safety_reserve = std::max(safety_reserve, staging_reserve);
-    const uint64_t host_capacity = plan.host_memory_budget > plan.estimated_dense_size
-                                       ? plan.host_memory_budget - plan.estimated_dense_size
-                                       : 0;
-    const uint64_t cache_capacity = host_capacity > cache_safety_reserve
-                                        ? host_capacity - cache_safety_reserve
-                                        : 0;
-    if (cache_capacity < plan.minimum_active_expert_size)
-        return Error{ErrorCode::InvalidArgument, "host memory budget cannot hold one layer's active Expert set"};
-    if (opt.expert_cache_size == 0)
-    {
-        const uint64_t automatic_target = plan.physical_memory_size == 0 ? 2 * gibibyte : cache_capacity;
-        plan.expert_cache_size = std::min(automatic_target, cache_capacity);
-    }
-    const uint64_t explicit_cache_capacity = host_capacity > staging_reserve
-                                                 ? host_capacity - staging_reserve
-                                                 : 0;
-    if (plan.expert_cache_size > (opt.expert_cache_size != 0 ? explicit_cache_capacity : cache_capacity))
-        return Error{ErrorCode::InvalidArgument, "expert cache and dense weights exceed the host memory budget"};
-    if (plan.expert_cache_size < plan.minimum_active_expert_size)
-        return Error{ErrorCode::InvalidArgument, "expert cache is smaller than one layer's active Expert set"};
-    return {};
+    return plan_host_cache(plan, opt, host_memory_budget(plan, opt));
 }
 
 } // namespace moe
