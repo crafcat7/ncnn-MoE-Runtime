@@ -1,5 +1,5 @@
 #include "engine/cpu.h"
-#include "engine/graphresources.h"
+#include "engine/memorysnapshot.h"
 #include "graph/compiledmodel.h"
 #include "internal/gputelemetry.h"
 #include "kernels/bfloat16.h"
@@ -465,6 +465,137 @@ static std::string compact_timing_json(const GenerationTimingMetrics& timing)
     return result.finish();
 }
 
+static std::string pool_usage_json(const VkPoolUsage& usage)
+{
+    JsonObject result;
+    result.add_uint("physical_bytes", usage.physical_bytes);
+    result.add_uint("peak_physical_bytes", usage.peak_physical_bytes);
+    result.add_uint("retired_bytes", usage.retired_bytes);
+    result.add_uint("reclaimed_bytes", usage.reclaimed_bytes);
+    result.add_uint("live_bytes", usage.live_bytes);
+    result.add_uint("peak_live_bytes", usage.peak_live_bytes);
+    result.add_uint("largest_free_bytes", usage.largest_free_bytes);
+    result.add_uint("free_bytes", usage.free_bytes);
+    result.add_uint("suballocations", usage.suballocations);
+    if (usage.page_bytes)
+    {
+        result.add_uint("page_bytes", usage.page_bytes);
+        result.add_uint("page_index_bytes", usage.page_index_bytes);
+        result.add_uint("page_padding_bytes", usage.page_padding_bytes);
+        result.add_uint("peak_page_padding_bytes", usage.peak_page_padding_bytes);
+    }
+    return result.finish();
+}
+
+static const char* memory_role_name(MemoryRole role)
+{
+    switch (role)
+    {
+    case MemoryRole::Kv: return "kv";
+    case MemoryRole::SlidingKv: return "sliding_kv";
+    case MemoryRole::Qsa: return "qsa";
+    case MemoryRole::Recurrent: return "recurrent";
+    case MemoryRole::DenseFfn: return "dense_ffn";
+    }
+    return "unknown";
+}
+
+static std::string memory_snapshot_json(Session& session)
+{
+    auto snapshot = MemorySnapshot::capture(session);
+    if (!snapshot)
+        throw std::runtime_error(snapshot.error().message);
+    const auto& memory = snapshot.value();
+    JsonObject result;
+    result.add_uint("generation", memory.generation);
+    result.add_uint("rejections", memory.rejections);
+    result.add_uint("snapshot_bytes", memory.snapshot_bytes);
+    result.add_uint("peak_snapshot_bytes", memory.peak_snapshot_bytes);
+    if (!memory.last_rejection.empty())
+        result.add_string("last_rejection", memory.last_rejection);
+    result.add_uint("prefill_rows", memory.prefill_rows);
+    result.add_uint("context_tokens", memory.context_tokens);
+    result.add_uint("planned_sessions", memory.sessions);
+    result.add_uint("hidden_bytes", memory.host_hidden_bytes);
+    result.add_uint("logits_bytes", memory.host_logits_bytes);
+    result.add_uint("host_ffn_workspace_bytes", memory.host_ffn_bytes);
+    result.add_uint("planned_host_output_bytes", memory.planned_host_output_bytes);
+    result.add_uint("host_output_bytes", memory.host_output_bytes);
+    result.add_uint("borrowed_output_slots", memory.borrowed_output_slots);
+    if (memory.submission.planned_bytes)
+    {
+        result.add_uint("submission_planned_bytes", memory.submission.planned_bytes);
+        result.add_uint("submission_bound_bytes", memory.submission.bound_bytes);
+        result.add_uint("submission_segments", memory.submission.segments);
+        if (memory.submission.moe_layers)
+        {
+            result.add_uint("moe_layers", memory.submission.moe_layers);
+            result.add_uint("moe_fallbacks", memory.submission.moe_fallbacks);
+            result.add_uint("moe_peak_bytes", memory.submission.moe_peak_bytes);
+        }
+        if (memory.submission.sdpa_reused_bytes)
+            result.add_uint("submission_sdpa_reused_bytes", memory.submission.sdpa_reused_bytes);
+        if (memory.submission.fallback_fences)
+            result.add_uint("submission_fallback_fences", memory.submission.fallback_fences);
+    }
+    std::string objects = "[";
+    for (const auto& entry : memory.objects)
+    {
+        JsonObject item;
+        item.add_string("id", (entry.id.draft ? "draft." : "main.") + std::to_string(entry.id.layer_index) + "." + memory_role_name(entry.id.role));
+        item.add_string("scope", entry.id.role == MemoryRole::DenseFfn ? "execution" : "session");
+        if (entry.backend == ExecutionBackend::Vulkan)
+        {
+            item.add_uint("device", entry.device_index);
+            if (memory.prefill_rows != 0)
+                item.add_uint("planned_bytes", entry.planned_bytes);
+        }
+        if (entry.id.role != MemoryRole::DenseFfn)
+        {
+            item.add_uint("logical_bytes", entry.logical_bytes);
+            item.add_uint("host_bytes", entry.host_bytes);
+            item.add_uint("kv_bytes", entry.kv_bytes);
+            item.add_uint("graph_bytes", entry.graph_bytes);
+            item.add_uint("staging_bytes", entry.staging_bytes);
+            if (entry.id.role == MemoryRole::Qsa && entry.backend == ExecutionBackend::Vulkan)
+                item.add_uint("snapshot_payload_bytes", entry.snapshot_payload_bytes);
+        }
+        if (objects.size() > 1) objects += ",";
+        objects += item.finish();
+    }
+    result.add_raw("objects", objects + "]");
+    std::string devices = "[";
+    for (const auto& device : memory.devices)
+    {
+        JsonObject item;
+        item.add_uint("device", device.device_index);
+        item.add_uint("state_bytes_per_session", device.per_session.session_state_size);
+        item.add_uint("workspace_bytes_per_session", device.per_session.workspace_size);
+        if (memory.packed.fixed_bytes && memory.packed.device_index == device.device_index)
+        {
+            item.add_uint("packed_peak_rows", memory.packed.peak_rows);
+            item.add_uint("packed_logits_rows", memory.packed.logits_rows);
+            item.add_uint("packed_fixed_bytes", memory.packed.fixed_bytes);
+            item.add_uint("packed_dynamic_bytes", memory.packed.dynamic_bytes);
+            item.add_uint("packed_fallback_bytes", memory.packed.fallback_bytes);
+        }
+        item.add_uint("persistent_bytes", device.persistent_bytes);
+        item.add_uint("cache_reserve_bytes", device.cache_reserve_bytes);
+        item.add_uint("cache_physical_bytes", device.cache_physical_bytes);
+        item.add_uint("planned_graph_bytes", device.planned_graph_bytes);
+        item.add_uint("reserved_graph_bytes", device.graph.reserved_compute_bytes);
+        item.add_uint("unreserved_graph_bytes", device.planned_graph_bytes - std::min(device.planned_graph_bytes, device.graph.reserved_compute_bytes));
+        item.add_uint("graph_preparation_bytes", device.graph.preparation_bytes);
+        item.add_uint("kv_estimate_bytes_per_session", device.planned_kv_bytes);
+        item.add_raw("graph", pool_usage_json(device.graph));
+        item.add_raw("kv", pool_usage_json(device.kv));
+        if (devices.size() > 1) devices += ",";
+        devices += item.finish();
+    }
+    result.add_raw("devices", devices + "]");
+    return result.finish();
+}
+
 static std::string layer_profile_json(const SessionStatistics& statistics)
 {
     std::string result = "[";
@@ -697,6 +828,10 @@ static Option parse_options(int argc, char** argv, int first_argument)
             result.optimization_flags |= OptimizationVulkanDenseDecodeF16;
         else if (argument == "--no-dense-decode-f16")
             result.optimization_flags &= ~OptimizationVulkanDenseDecodeF16;
+        else if (argument == "--packed-submission")
+            result.optimization_flags |= OptimizationVulkanPackedSubmission;
+        else if (argument == "--packed-ffn")
+            result.optimization_flags |= OptimizationVulkanPackedFfn;
         else
             throw std::invalid_argument("unknown worker option: " + argument);
     }
@@ -1831,6 +1966,8 @@ private:
         result.add_raw("cumulative", detailed_expert_metrics_json(metrics.cumulative));
         const SessionStatistics cumulative_statistics = worker_session.session->statistics();
         result.add_raw("layers", layer_profile_json(cumulative_statistics));
+        if (request_bool(request, "memory", false))
+            result.add_raw("memory", memory_snapshot_json(*worker_session.session));
         result.add_uint("kv_cache_logical_bytes", metrics.cumulative.kv_cache_logical_size);
         result.add_uint("kv_cache_allocated_bytes", metrics.cumulative.kv_cache_allocated_size);
         result.add_raw("process", process_telemetry_json(telemetry_sampler));
@@ -2548,7 +2685,9 @@ static void print_usage(const char* executable)
               << "  --expert-memory auto|eager|on-demand\n"
               << "  --expert-io-mode auto|mmap|direct|buffered\n"
               << "  --io-threads N\n"
-              << "  --no-dense-decode-f16\n";
+              << "  --no-dense-decode-f16\n"
+              << "  --packed-ffn\n"
+              << "  --packed-submission\n";
 }
 
 static void print_json_error(StringView code, StringView message)

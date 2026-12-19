@@ -2,6 +2,8 @@
 
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/kv_alloc.h"
+#include "backends/vulkan/core/memory.h"
+#include "backends/vulkan/core/tensor.h"
 #include "backends/vulkan/layer/attentiondecode_vulkan.h"
 #include "backends/vulkan/layer/layernorm_vulkan.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
@@ -150,24 +152,128 @@ static AttnSplitRange compute_split_range(uint64_t destination_count, uint64_t m
     return range;
 }
 
+uint64_t Attention_vulkan::fused_columns(uint64_t query, uint64_t key, bool gate) noexcept
+{
+    return saturating_add_u64(saturating_multiply_u64(query, gate ? 2 : 1), saturating_multiply_u64(key, 2));
+}
+
+static uint64_t sdpa_operand_elements(uint64_t width, uint64_t rows, uint64_t heads, uint64_t element_size = sizeof(float)) noexcept
+{
+    // VkMat rounds each channel to 16 bytes. The planner counts FP32 words.
+    const uint64_t unit = element_size == sizeof(uint16_t) ? 8 : 4;
+    const uint64_t elements = saturating_multiply_u64(width, rows);
+    return saturating_multiply_u64(saturating_add_u64(elements, unit - 1) / unit * 4, heads);
+}
+
+#if NCNN_BATCH
+static uint64_t sdpa_pair_bytes(uint64_t operand, uint64_t alignment) noexcept
+{
+    if (!alignment || (alignment & (alignment - 1)) || operand > UINT64_MAX - (alignment - 1)) return UINT64_MAX;
+    return saturating_add_u64(align_up(operand, alignment), operand);
+}
+#endif
+
+uint64_t Attention_vulkan::sdpa_slot_rows(const AttentionConfig_vulkan& config, uint32_t context_tokens,
+                                          uint64_t alignment) noexcept
+{
+#if NCNN_BATCH
+    // The full context also bounds a sliding window and does not vary
+    // with the input height, so there is only one transition.
+    const uint64_t destinations = static_cast<uint64_t>(context_tokens) + (has_flag(config.flags, AttentionSink) ? 1 : 0);
+    const uint64_t elements = sdpa_operand_elements(config.head_dimension, destinations, config.kv_head_count);
+    const uint64_t pair = sdpa_pair_bytes(saturating_multiply_u64(elements, sizeof(float)), alignment);
+    const uint64_t row = saturating_multiply_u64(static_cast<uint64_t>(config.head_count) * config.head_dimension, sizeof(float));
+    if (row && row != UINT64_MAX && pair && pair != UINT64_MAX)
+        return pair / row + (pair % row != 0);
+#else
+    (void)config;
+    (void)context_tokens;
+    (void)alignment;
+#endif
+    return UINT64_MAX;
+}
+
+bool Attention_vulkan::create_sdpa_scratch(int w, int h, int c, ncnn::VkAllocator* allocator,
+                                           ncnn::VkMat& key, ncnn::VkMat& value, VkWorkspace* scratch)
+{
+    if (!allocator || w <= 0 || h <= 0 || c <= 0) return false;
+    const uint64_t bytes = saturating_multiply_u64(sdpa_operand_elements(w, h, c), sizeof(float));
+    if (bytes >= SIZE_MAX) return false;
+#if NCNN_BATCH
+    const auto& info = allocator->vkdev->info;
+    const uint64_t alignment = std::max<size_t>(4, info.buffer_offset_alignment());
+    if (scratch)
+    {
+        const uint64_t pair = sdpa_pair_bytes(bytes, alignment);
+        if (pair < SIZE_MAX)
+        {
+            auto slot = scratch->view(VkWorkspace::Attended, static_cast<size_t>(pair));
+            if (!slot.empty())
+            {
+                // Both views share the slot's access state and submission fence.
+                key = ncnn::VkMat(w, h, c, slot.data, sizeof(float), allocator);
+                value = key;
+                value.offset += pair - bytes;
+                scratch->usage.sdpa_reused_bytes += pair;
+                return true;
+            }
+        }
+    }
+    // Without a fixed slice, split a dynamic parent. Here each view
+    // must keep its own reference until the command retires.
+    if (bytes >= graph_page_size && bytes <= info.physicalDeviceProperties().limits.maxStorageBufferRange / 2
+        && bytes % alignment == 0 && c <= std::numeric_limits<int>::max() / 2)
+    {
+        key.create(w, h, 2 * c, sizeof(float), allocator);
+        if (!key.empty())
+        {
+            key.c = c;
+            key.nstep = key.total();
+            value = key;
+            value.offset += bytes;
+            return true;
+        }
+    }
+#endif
+    // The admitted split path still works with two disjoint holes.
+    key.create(w, h, c, sizeof(float), allocator);
+    value.create(w, h, c, sizeof(float), allocator);
+    return !key.empty() && !value.empty();
+}
+
 std::vector<uint64_t> Attention_vulkan::scratch_elements(const AttentionConfig_vulkan& config, uint32_t rows,
                                                          uint32_t context_tokens, uint32_t sequence_count,
                                                          uint64_t kv_element_size, bool direct_ring,
-                                                         bool flash)
+                                                         bool flash, VkWorkspaceMode mode, uint64_t alignment)
 {
+    const bool packed = mode == VkWorkspaceMode::Packed;
+    const bool split = mode == VkWorkspaceMode::Split;
+    std::vector<uint64_t> elements;
     const uint64_t query = saturating_multiply_u64(config.head_count, config.head_dimension);
     const uint64_t key = saturating_multiply_u64(config.kv_head_count, config.head_dimension);
     const bool gate = has_flag(config.flags, AttentionOutputGate);
     // Normalization, fused QKV[/gate], rotated query, attended values and the
     // projection before residual Add. Add's result belongs to the graph.
-    std::vector<uint64_t> columns = {config.hidden_size,
-                                     saturating_add_u64(query, saturating_add_u64(saturating_multiply_u64(key, 2), gate ? query : 0)),
-                                     query, query, config.hidden_size, 1, 1}; // RMSNorm mean and coefficient.
+    std::vector<uint64_t> columns;
+    if (split)
+    {
+        columns = {config.hidden_size, fused_columns(query, key, gate), config.hidden_size};
+        elements.insert(elements.end(), 2, sdpa_operand_elements(config.head_dimension, rows, config.head_count));
+    }
+    else if (!packed)
+        columns = {config.hidden_size, fused_columns(query, key, gate), query, query, config.hidden_size};
+    // Split recording uses the same fused RMSNorm and QKV kernels.
+    if (mode == VkWorkspaceMode::Dynamic || config.has_norm_bias) columns.insert(columns.end(), {1, 1});
     if (has_flag(config.flags, AttentionPostNorm))
         columns.push_back(config.hidden_size);
-    if (!direct_ring)
-        columns.insert(columns.end(), {key, key});
-    if (gate)
+    if (!direct_ring && !packed)
+    {
+        if (split)
+            elements.insert(elements.end(), 2, sdpa_operand_elements(config.head_dimension, rows, config.kv_head_count, kv_element_size));
+        else
+            columns.insert(columns.end(), {key, key});
+    }
+    if (gate && !packed)
         columns.push_back(query);
     if (rows >= 8)
     {
@@ -186,30 +292,44 @@ std::vector<uint64_t> Attention_vulkan::scratch_elements(const AttentionConfig_v
                                      && config.head_dimension <= 256))
                              && (config.sliding_window == 0 || effective_context <= config.sliding_window)
                              && has_flag(config.optimization_flags, OptimizationVulkanDecodeSdpa);
-    std::vector<uint64_t> elements;
     if (!decode_sdpa)
     {
         const uint64_t destinations = saturating_add_u64(effective_context, has_flag(config.flags, AttentionSink) ? 1 : 0);
-        if (!flash && kv_element_size == sizeof(uint16_t))
+        if (!flash && kv_element_size == sizeof(uint16_t)
+            && (!packed || sequence_count != 1 || rows < sdpa_slot_rows(config, context_tokens, alignment)))
         {
-            // General SDPA expands two KV operands per Session, with VkMat's
-            // 16-byte channel alignment. Ring views themselves alias state.
-            const uint64_t head_elements = saturating_multiply_u64(config.head_dimension, destinations);
-            const uint64_t kv_elements = saturating_multiply_u64(saturating_add_u64(head_elements, 3) / 4 * 4,
-                                                                 config.kv_head_count);
+            // Unless the fixed slot guarantees both views, two disjoint
+            // allocations must fit even if a single parent would be cheaper.
+            const uint64_t kv_elements = sdpa_operand_elements(config.head_dimension, destinations, config.kv_head_count);
             for (uint64_t operand = 0; operand < static_cast<uint64_t>(std::min(rows, sequence_count)) * 2; ++operand)
                 elements.push_back(kv_elements);
         }
         if (!flash)
         {
-            const uint64_t plane = saturating_multiply_u64(destinations, config.head_count);
-            columns.insert(columns.end(), {plane, plane, query}); // qk, mask, head-to-token permute.
-            if (rows % 4 == 0)
-                columns.push_back(query); // packed permute needs pack1 reshape.
-#if !NCNN_BATCH
+            if (packed || split)
+            {
+                // SDPA retains QK, a broadcast mask (per head for sinks)
+                // and Softmax's max and sum reductions on the last axis.
+                const uint32_t masks = has_flag(config.flags, AttentionSink) ? config.head_count : 1;
+                elements.push_back(sdpa_operand_elements(destinations, rows, config.head_count));
+                elements.push_back(sdpa_operand_elements(destinations, rows, masks));
+                columns.insert(columns.end(), {config.head_count, config.head_count});
+                if (split)
+                {
+                    // The base allowance already includes the SDPA output.
+                    elements.push_back(sdpa_operand_elements(config.head_dimension, config.head_count, rows));
+                    if (rows % 4 == 0) columns.push_back(query); // unpack to FP32
+                }
+                if (rows % 4 && query % 4)
+                    columns.push_back(query); // Padded pack1 needs a real reshape.
+            }
             else
-                columns.push_back(query);
-#endif
+            {
+                const uint64_t plane = saturating_multiply_u64(destinations, config.head_count);
+                columns.insert(columns.end(), {plane, plane, query});
+                if (rows % 4 == 0 || !NCNN_BATCH)
+                    columns.push_back(query);
+            }
         }
     }
     else
@@ -806,8 +926,7 @@ bool Attention_vulkan::record_native_qkv(const ncnn::VkMat& input,
     const auto& projections = decode_q8 ? implementation.projections_q8 : implementation.native_projections;
     const uint64_t query_columns = static_cast<uint64_t>(config.head_count) * config.head_dimension;
     const uint64_t key_value_columns = static_cast<uint64_t>(config.kv_head_count) * config.head_dimension;
-    const uint64_t total_columns = query_columns + key_value_columns * 2
-                                   + (implementation.output_gate ? query_columns : 0);
+    const uint64_t total_columns = fused_columns(query_columns, key_value_columns, implementation.output_gate);
     output.create(static_cast<int>(total_columns), input.h, sizeof(float), 1,
                   implementation.option.blob_vkallocator);
     if (output.empty())
@@ -815,13 +934,10 @@ bool Attention_vulkan::record_native_qkv(const ncnn::VkMat& input,
 
     const uint32_t query_offset = static_cast<uint32_t>(query_columns);
     const uint32_t value_offset = static_cast<uint32_t>(query_columns + key_value_columns);
-    std::vector<ncnn::VkMat> projection_bindings;
-    std::vector<ncnn::vk_constant_type> projection_constants;
     const auto record_projection = [&](const DenseProjection& projection, uint32_t offset) {
         if (projection.qnk)
         {
-            projection.qnk->record(input, output, command, offset, projection_bindings,
-                                   projection_constants);
+            projection.qnk->record(input, output, command, offset);
             return true;
         }
         return projection.float8
@@ -829,18 +945,21 @@ bool Attention_vulkan::record_native_qkv(const ncnn::VkMat& input,
                                                     offset, static_cast<uint32_t>(total_columns));
     };
     if (fused_qkv)
-        fused_qkv->record(input, output, command, 0u, projection_bindings, projection_constants);
+        fused_qkv->record(input, output, command, 0u);
     else if (!record_projection(projections[0], 0)
              || !record_projection(projections[1], query_offset)
              || !record_projection(projections[2], value_offset))
         return false;
-    if (implementation.output_gate)
-    {
-        if (!record_projection(projections[4],
-                               static_cast<uint32_t>(query_columns + key_value_columns * 2)))
-            return false;
-    }
-    return true;
+    return !implementation.output_gate || record_projection(projections[4], static_cast<uint32_t>(query_columns + key_value_columns * 2));
+}
+
+// ncnn copies push constants during recording. Keep only their host storage
+// across dispatches. Each caller writes every word before recording.
+static std::vector<ncnn::vk_constant_type>& attention_constants(size_t count)
+{
+    static thread_local std::vector<ncnn::vk_constant_type> values;
+    values.resize(count);
+    return values;
 }
 
 bool Attention_vulkan::record_qkv_rope(const ncnn::VkMat& fused_qkv,
@@ -893,15 +1012,7 @@ bool Attention_vulkan::record_qkv_rope(const ncnn::VkMat& fused_qkv,
     if (query.empty() || key.empty() || value.empty())
         return false;
 
-    const std::vector<ncnn::VkMat> bindings = {
-        fused_qkv,
-        cosine,
-        sine,
-        query,
-        key,
-        value,
-    };
-    std::vector<ncnn::vk_constant_type> constants(17);
+    auto& constants = attention_constants(17);
     constants[0].u32 = static_cast<uint32_t>(total_columns);
     constants[1].u32 = query_columns;
     constants[2].u32 = key_value_columns;
@@ -919,11 +1030,8 @@ bool Attention_vulkan::record_qkv_rope(const ncnn::VkMat& fused_qkv,
     constants[14].f = rope_concentration;
     constants[15].u32 = config.kv_dtype == DType::BFloat16 ? 1 : 0;
     constants[16].u32 = config.sliding_window != 0 ? 1 : 0;
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(work_items);
-    dispatcher.h = 1;
-    dispatcher.c = 1;
-    cmd.record_pipeline(pipeline, bindings, constants, dispatcher);
+    record_pipeline(cmd, pipeline, {fused_qkv, cosine, sine, query, key, value}, {}, constants,
+                    static_cast<int>(work_items));
     return true;
 }
 
@@ -995,18 +1103,7 @@ bool Attention_vulkan::record_qkv_norm_rope(const ncnn::VkMat& fused_qkv,
     if (query.empty() || key.empty() || value.empty() || gate.empty())
         return false;
 
-    const std::vector<ncnn::VkMat> bindings = {
-        fused_qkv,
-        cosine,
-        sine,
-        query_norm,
-        key_norm,
-        query,
-        key,
-        value,
-        gate,
-    };
-    std::vector<ncnn::vk_constant_type> constants(25);
+    auto& constants = attention_constants(25);
     constants[0].u32 = static_cast<uint32_t>(total_columns);
     constants[1].u32 = query_columns;
     constants[2].u32 = key_value_columns;
@@ -1032,11 +1129,8 @@ bool Attention_vulkan::record_qkv_norm_rope(const ncnn::VkMat& fused_qkv,
     constants[22].u32 = pipeline->local_size_x();
     constants[23].u32 = has_flag(config.flags, AttentionValueNorm) ? 1u : 0u;
     constants[24].u32 = config.sliding_window != 0 ? 1 : 0;
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(work_items * pipeline->local_size_x());
-    dispatcher.h = 1;
-    dispatcher.c = 1;
-    cmd.record_pipeline(pipeline, bindings, constants, dispatcher);
+    record_pipeline(cmd, pipeline, {fused_qkv, cosine, sine, query_norm, key_norm, query, key, value, gate}, {}, constants,
+                    static_cast<int>(work_items * pipeline->local_size_x()));
     return true;
 }
 
@@ -1053,14 +1147,9 @@ static bool record_attention_output_gate(const ncnn::Pipeline* pipeline,
     if (attention.empty())
         return false;
 
-    const std::vector<ncnn::VkMat> bindings = {attention, gate};
-    std::vector<ncnn::vk_constant_type> constants(1);
+    auto& constants = attention_constants(1);
     constants[0].u32 = static_cast<uint32_t>(elements);
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(elements);
-    dispatcher.h = 1;
-    dispatcher.c = 1;
-    command.record_pipeline(pipeline, bindings, constants, dispatcher);
+    record_pipeline(command, pipeline, {attention, gate}, {}, constants, static_cast<int>(elements));
     return true;
 }
 
@@ -1083,8 +1172,7 @@ static bool record_flash(const ncnn::Pipeline* pipeline, const ncnn::VkMat& quer
     if (output.empty())
         return false;
 
-    const std::vector<ncnn::VkMat> bindings = {query, key, value, output, sinks};
-    std::vector<ncnn::vk_constant_type> constants(13);
+    auto& constants = attention_constants(13);
     constants[0].u32 = static_cast<uint32_t>(query_count);
     constants[1].u32 = static_cast<uint32_t>(destination_count);
     constants[2].u32 = config.head_count;
@@ -1099,12 +1187,8 @@ static bool record_flash(const ncnn::Pipeline* pipeline, const ncnn::VkMat& quer
     constants[11].f = config.attn_scale;
     constants[12].u32 = has_flag(config.flags, AttentionSink) ? 1u : 0u;
 
-    ncnn::VkMat dispatcher;
-    const int workgroup = 256;
-    dispatcher.w = static_cast<int>((query_count + query_tile - 1u) / query_tile) * workgroup;
-    dispatcher.h = static_cast<int>(config.head_count);
-    dispatcher.c = 1;
-    command.record_pipeline(pipeline, bindings, constants, dispatcher);
+    record_pipeline(command, pipeline, {query, key, value, output, sinks}, {}, constants,
+                    static_cast<int>((query_count + query_tile - 1u) / query_tile) * 256, static_cast<int>(config.head_count));
     return true;
 }
 
@@ -1167,7 +1251,7 @@ static bool record_prefill_cm2(const ncnn::Pipeline* pipeline,
         }
     }
 
-    std::vector<ncnn::vk_constant_type> constants(13);
+    auto& constants = attention_constants(13);
     constants[0].u32 = static_cast<uint32_t>(query_count);
     constants[1].u32 = static_cast<uint32_t>(destination_count);
     constants[2].u32 = config.head_count;
@@ -1182,12 +1266,9 @@ static bool record_prefill_cm2(const ncnn::Pipeline* pipeline,
     constants[11].f = config.attn_scale;
     constants[12].u32 = split_count;
 
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(group_size * split_count * 128u);
-    dispatcher.h = static_cast<int>(query_tiles);
-    dispatcher.c = static_cast<int>(config.kv_head_count);
-    command.record_pipeline_readonly(pipeline, {query, key, value, output, partial, sinks},
-                                     {1, 1, 1, 0, 0, 1}, constants, dispatcher);
+    record_pipeline(command, pipeline, {query, key, value, output, partial, sinks}, {1, 1, 1, 0, 0, 1}, constants,
+                    static_cast<int>(group_size * split_count * 128u),
+                    static_cast<int>(query_tiles), static_cast<int>(config.kv_head_count));
 
     if (split_count > 1u)
     {
@@ -1198,12 +1279,8 @@ static bool record_prefill_cm2(const ncnn::Pipeline* pipeline,
         constants[3].u32 = static_cast<uint32_t>(query_columns);
         constants[4].u32 = split_count;
         constants[5].u32 = has_flag(config.flags, AttentionSink) ? 1u : 0u;
-        ncnn::VkMat merge_dispatcher;
-        merge_dispatcher.w = static_cast<int>(query_count * 128u);
-        merge_dispatcher.h = static_cast<int>(config.head_count);
-        merge_dispatcher.c = 1;
-        command.record_pipeline_readonly(merge_pipeline, {partial, output, sinks}, {1, 0, 1},
-                                         constants, merge_dispatcher);
+        record_pipeline(command, merge_pipeline, {partial, output, sinks}, {1, 0, 1}, constants,
+                        static_cast<int>(query_count * 128u), static_cast<int>(config.head_count));
     }
     return true;
 }
@@ -1222,8 +1299,7 @@ static bool record_attention_decode_sdpa(const ncnn::Pipeline* pipeline, const n
     if (output.empty())
         return false;
 
-    const std::vector<ncnn::VkMat> bindings = {query, key, value, sinks, output};
-    std::vector<ncnn::vk_constant_type> constants(9);
+    auto& constants = attention_constants(9);
     constants[0].u32 = config.head_dimension;
     constants[1].u32 = static_cast<uint32_t>(destination_count);
     constants[2].u32 = config.head_count;
@@ -1233,11 +1309,8 @@ static bool record_attention_decode_sdpa(const ncnn::Pipeline* pipeline, const n
     constants[6].u32 = static_cast<uint32_t>(value.cstep);
     constants[7].u32 = has_flag(config.flags, AttentionSink) ? 1 : 0;
     constants[8].f = config.attn_scale;
-    ncnn::VkMat dispatcher;
-    dispatcher.w = 256;
-    dispatcher.h = 1;
-    dispatcher.c = static_cast<int>(config.head_count);
-    command.record_pipeline(pipeline, bindings, constants, dispatcher);
+    record_pipeline(command, pipeline, {query, key, value, sinks, output}, {}, constants,
+                    256, 1, static_cast<int>(config.head_count));
     return true;
 }
 
@@ -1261,7 +1334,7 @@ static bool record_split_decode(const ncnn::Pipeline* split_pipeline, const ncnn
     if (partial.empty() || output.empty())
         return false;
 
-    std::vector<ncnn::vk_constant_type> constants(11);
+    auto& constants = attention_constants(11);
     constants[0].u32 = config.head_dimension;
     constants[1].u32 = static_cast<uint32_t>(destination_count);
     constants[2].u32 = config.head_count;
@@ -1273,20 +1346,15 @@ static bool record_split_decode(const ncnn::Pipeline* split_pipeline, const ncnn
     constants[8].f = config.attn_scale;
     constants[9].u32 = static_cast<uint32_t>(range.splits);
     constants[10].u32 = static_cast<uint32_t>(range.tokens);
-    ncnn::VkMat dispatcher;
-    dispatcher.w = dispatch_w;
-    dispatcher.h = dispatch_h;
-    dispatcher.c = dispatch_c;
-    command.record_pipeline(split_pipeline, {query, key, value, sinks, partial}, constants, dispatcher);
+    record_pipeline(command, split_pipeline, {query, key, value, sinks, partial}, {}, constants,
+                    dispatch_w, dispatch_h, dispatch_c);
 
-    std::vector<ncnn::vk_constant_type> merge_constants(3);
-    merge_constants[0].u32 = config.head_dimension;
-    merge_constants[1].u32 = config.head_count;
-    merge_constants[2].u32 = static_cast<uint32_t>(range.splits);
-    dispatcher.w = static_cast<int>(config.head_count * 256);
-    dispatcher.h = 1;
-    dispatcher.c = 1;
-    command.record_pipeline(merge_pipeline, {partial, output}, merge_constants, dispatcher);
+    constants.resize(3);
+    constants[0].u32 = config.head_dimension;
+    constants[1].u32 = config.head_count;
+    constants[2].u32 = static_cast<uint32_t>(range.splits);
+    record_pipeline(command, merge_pipeline, {partial, output}, {}, constants,
+                    static_cast<int>(config.head_count * 256));
     return true;
 }
 
@@ -1384,16 +1452,8 @@ static bool record_attention_copy(const ncnn::Pipeline* pipeline, const ncnn::Vk
     if (!pipeline || capacity == 0 || destination_start >= capacity)
         return false;
 
-    const std::vector<ncnn::VkMat> bindings = {
-        source_key,
-        source_value,
-        destination_fp32 ? source_key : destination_key,
-        destination_fp32 ? source_value : destination_value,
-        destination_fp32 ? destination_key : source_key,
-        destination_fp32 ? destination_value : source_value,
-    };
     const uint32_t rows = static_cast<uint32_t>(copy_only ? destination_key.h : source_key.h);
-    std::vector<ncnn::vk_constant_type> constants(13);
+    auto& constants = attention_constants(13);
     constants[0].u32 = static_cast<uint32_t>(source_key.w);
     constants[1].u32 = rows;
     constants[2].u32 = static_cast<uint32_t>(source_key.c);
@@ -1407,11 +1467,14 @@ static bool record_attention_copy(const ncnn::Pipeline* pipeline, const ncnn::Vk
     constants[10].u32 = copy_only ? 1 : 0;
     constants[11].u32 = destination_fp32 ? 1 : 0;
     constants[12].u32 = double_write ? 1 : 0;
-    ncnn::VkMat dispatcher;
-    dispatcher.w = source_key.w;
-    dispatcher.h = static_cast<int>(rows);
-    dispatcher.c = source_key.c;
-    command.record_pipeline(pipeline, bindings, constants, dispatcher);
+    record_pipeline(command, pipeline,
+                    {source_key, source_value,
+                     destination_fp32 ? source_key : destination_key,
+                     destination_fp32 ? source_value : destination_value,
+                     destination_fp32 ? destination_key : source_key,
+                     destination_fp32 ? destination_value : source_value},
+                    {}, constants,
+                    source_key.w, static_cast<int>(rows), source_key.c);
     return true;
 }
 
@@ -1422,17 +1485,13 @@ static bool record_attention_ring_zero(const ncnn::Pipeline* pipeline, ncnn::VkM
     if (destination_row >= static_cast<uint64_t>(destination_key.h))
         return false;
 
-    const std::vector<ncnn::VkMat> bindings = {destination_key, destination_value};
-    std::vector<ncnn::vk_constant_type> constants(4);
+    auto& constants = attention_constants(4);
     constants[0].u32 = static_cast<uint32_t>(destination_key.w);
     constants[1].u32 = static_cast<uint32_t>(destination_key.c);
     constants[2].u32 = static_cast<uint32_t>(destination_key.cstep);
     constants[3].u32 = static_cast<uint32_t>(destination_row);
-    ncnn::VkMat dispatcher;
-    dispatcher.w = destination_key.w;
-    dispatcher.h = 1;
-    dispatcher.c = destination_key.c;
-    command.record_pipeline(pipeline, bindings, constants, dispatcher);
+    record_pipeline(command, pipeline, {destination_key, destination_value}, {}, constants,
+                    destination_key.w, 1, destination_key.c);
     return true;
 }
 
@@ -2088,10 +2147,9 @@ AttentionWork_vulkan::~AttentionWork_vulkan()
 {
 }
 
-void AttentionWork_vulkan::retire() noexcept
+void AttentionWork_vulkan::release_scratch() noexcept
 {
-    // Slot objects remain stable for record_forward's references, while no VkMat
-    // survives retirement. Device allocation lifetimes are unchanged.
+    // Preserve the slot objects and cache ticket until publication or abort.
     for (size_t i = 0; i < d->buffers_used; ++i)
         d->buffers[i].release();
     for (size_t i = 0; i < d->lists_used; ++i)
@@ -2102,6 +2160,11 @@ void AttentionWork_vulkan::retire() noexcept
     d->attention_mask.release();
     d->attention_cache_key.release();
     d->attention_cache_value.release();
+}
+
+void AttentionWork_vulkan::retire() noexcept
+{
+    release_scratch();
     d->original.reset();
     d->next_cache.reset();
     d->context.reset();
@@ -2171,6 +2234,12 @@ const std::shared_ptr<VulkanContext>& Attention_vulkan::context() const noexcept
 const ncnn::Option& Attention_vulkan::option() const noexcept
 {
     return d->option;
+}
+
+bool Attention_vulkan::uses_packed_qkv(size_t rows) const noexcept
+{
+    // Generic Linear may change packing and replace a pre-bound output.
+    return !d->fused_qkv && !d->output_projection && support_qkv_rope(rows);
 }
 
 bool Attention_vulkan::uses_qkv_ring(size_t token_count) const noexcept
@@ -2304,7 +2373,7 @@ bool Attention_vulkan::record_decode(const ncnn::VkMat& query, const ncnn::VkMat
 bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cache,
                                       const ncnn::VkMat& input, ncnn::VkMat& output,
                                       ncnn::VkCompute& command, AttentionWork_vulkan& work,
-                                      bool add_residual) const
+                                      bool add_residual, VkWorkspace* scratch) const
 {
     const Implementation& implementation = *d;
     auto& ticket = *work.d;
@@ -2420,6 +2489,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
                                 && ((use_native && implementation.fused_native_qkv
                                      && implementation.fused_native_qkv->use_cm2())
                                     || (!use_native && fused_gate && fused_gate->use_cm2()));
+    if (scratch && !qkv_wants_bf16) normalized_gpu = scratch->view(VkWorkspace::InputNorm);
     const bool normalized = implementation.layer_norm
                                 ? implementation.layer_norm->record(input_gpu, normalized_gpu, command)
                                 : implementation.norm->record(input_gpu, normalized_gpu, command,
@@ -2428,6 +2498,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
         return false;
 
     auto& fused_gpu = ticket.keep_buffer();
+    if (scratch) fused_gpu = scratch->view(VkWorkspace::Fused);
     auto& normalized_unpacked_gpu = ticket.keep_buffer(normalized_gpu);
     auto& projection_workspace = ticket.keep_list();
     if ((use_native || use_norm_rope || fused_gate) && normalized_unpacked_gpu.elempack != 1)
@@ -2512,6 +2583,16 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     }
     if (use_qkv_rope)
     {
+        if (scratch)
+        {
+            query_rope = scratch->view(VkWorkspace::Query);
+            if (!use_qkv_ring)
+            {
+                key_rope = scratch->view(VkWorkspace::Key);
+                value_heads = scratch->view(VkWorkspace::Value);
+            }
+            if (implementation.output_gate) output_gate = scratch->view(VkWorkspace::Gate);
+        }
         const AttentionCache_vulkan* ring = use_qkv_ring ? next_cache.get() : nullptr;
         const bool recorded_rope = use_norm_rope
                                        ? record_qkv_norm_rope(fused_qkv_unpacked, cosine_gpu, sine_gpu,
@@ -2598,6 +2679,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
         return false;
 
     auto& attention_matrix = ticket.keep_buffer();
+    if (scratch && (use_decode_sdpa || flash)) attention_matrix = scratch->view(VkWorkspace::Attended);
     if (use_decode_sdpa)
     {
         if (!record_decode(query_rope, combined_key, combined_value, destination_count,
@@ -2661,11 +2743,8 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
             auto& sdpa_value = ticket.keep_buffer();
             if (low_precision_kv)
             {
-                sdpa_key.create(combined_key.w, combined_key.h, combined_key.c, sizeof(float),
-                                implementation.option.blob_vkallocator);
-                sdpa_value.create(combined_value.w, combined_value.h, combined_value.c, sizeof(float),
-                                  implementation.option.blob_vkallocator);
-                if (sdpa_key.empty() || sdpa_value.empty()
+                if (!create_sdpa_scratch(combined_key.w, combined_key.h, combined_key.c, implementation.option.blob_vkallocator,
+                                         sdpa_key, sdpa_value, flash ? nullptr : scratch)
                     || !record_attention_copy(implementation.ring_append_pipeline.get(),
                                               next_cache->key, next_cache->value,
                                               sdpa_key, sdpa_value, ring_capacity, 0,
@@ -2679,16 +2758,26 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
             }
             auto& sdpa_input = ticket.keep_list({query_rope, sdpa_key, sdpa_value, mask_gpu});
             auto& sdpa_output = ticket.keep_list(1);
+            if (scratch && !flash) sdpa_output[0] = scratch->view(VkWorkspace::SdpaHeads);
             if (implementation.sdpa->forward(sdpa_input, sdpa_output, command, implementation.option) != 0)
                 return false;
 
-            auto& attention_token_major = ticket.keep_buffer();
-            if (implementation.permute_heads_tokens->forward(sdpa_output[0], attention_token_major,
-                                                             command, implementation.option)
-                    != 0
-                || implementation.reshape_attention->forward(attention_token_major, attention_matrix,
-                                                             command, implementation.option)
-                       != 0)
+            auto& token_major = ticket.keep_buffer();
+            if (scratch && !flash) token_major = scratch->view(VkWorkspace::TokenMajor);
+            if (implementation.permute_heads_tokens->forward(sdpa_output[0], token_major, command, implementation.option) != 0)
+                return false;
+            // Permute(2) already packs along tokens. With no channel padding
+            // flattening [head_dim, heads] changes only the descriptor.
+            // The ticket retains an owning permute output until the same
+            // fence on split fallback. Its view can use the same shortcut.
+            if (!flash && token_major.cstep == query_columns
+                && ((scratch && !token_major.refcount)
+                    || (has_flag(config.optimization_flags, OptimizationVulkanPackedSubmission) && uses_packed_qkv(token_count))))
+            {
+                attention_matrix = ncnn::VkMat(static_cast<int>(query_columns), token_major.c, token_major.data,
+                                               token_major.elemsize, token_major.elempack, token_major.allocator);
+            }
+            else if (implementation.reshape_attention->forward(token_major, attention_matrix, command, implementation.option) != 0)
                 return false;
         }
     }
@@ -2696,6 +2785,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     if ((use_native || projection_bfloat16 || implementation.output_gate) && attention_matrix.elempack != 1)
     {
         auto& unpacked = ticket.keep_buffer();
+        if (scratch && !flash && !use_decode_sdpa) unpacked = scratch->view(VkWorkspace::Unpacked);
         vkdev->convert_packing(attention_matrix, unpacked, 1, command, implementation.option);
         attention_matrix = unpacked;
     }
@@ -2711,15 +2801,10 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
             if (gated_bf16.empty())
                 return false;
             const uint64_t elements = static_cast<uint64_t>(token_count) * query_columns;
-            std::vector<ncnn::vk_constant_type> gate_constants(1);
+            auto& gate_constants = attention_constants(1);
             gate_constants[0].u32 = static_cast<uint32_t>(elements);
-            ncnn::VkMat gate_dispatcher;
-            gate_dispatcher.w = static_cast<int>(elements >> 1u);
-            gate_dispatcher.h = 1;
-            gate_dispatcher.c = 1;
-            command.record_pipeline_readonly(implementation.output_gate_bf16_pipeline.get(),
-                                             {attention_matrix, output_gate, gated_bf16},
-                                             {1, 1, 0}, gate_constants, gate_dispatcher);
+            record_pipeline(command, implementation.output_gate_bf16_pipeline.get(),
+                            {attention_matrix, output_gate, gated_bf16}, {1, 1, 0}, gate_constants, static_cast<int>(elements >> 1u));
             attention_matrix = gated_bf16;
         }
         else if (!record_attention_output_gate(implementation.output_gate_pipeline.get(),
@@ -2731,6 +2816,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     }
 
     auto& projected_gpu = ticket.keep_buffer();
+    if (scratch) projected_gpu = scratch->view(VkWorkspace::Branch);
     if (projection_bfloat16)
     {
         if (attention_matrix.empty()
@@ -3455,25 +3541,18 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const Attention
                     ncnn::VkMat sdpa_value;
                     if (low_precision_kv)
                     {
-                        ncnn::VkMat converted_key;
-                        ncnn::VkMat converted_value;
-                        converted_key.create(work.combined_key.w, work.combined_key.h, work.combined_key.c,
-                                             sizeof(float), implementation.option.blob_vkallocator);
-                        converted_value.create(work.combined_value.w, work.combined_value.h, work.combined_value.c,
-                                               sizeof(float), implementation.option.blob_vkallocator);
-                        if (converted_key.empty() || converted_value.empty()
+                        if (!create_sdpa_scratch(work.combined_key.w, work.combined_key.h, work.combined_key.c,
+                                                 implementation.option.blob_vkallocator, sdpa_key, sdpa_value)
                             || !record_attention_copy(implementation.ring_append_pipeline.get(),
                                                       work.next_cache->key, work.next_cache->value,
-                                                      converted_key, converted_value, ring_capacity, 0,
+                                                      sdpa_key, sdpa_value, ring_capacity, 0,
                                                       false, ring_first_slot, true, false, command))
                         {
                             record_ok = false;
                             break;
                         }
-                        work.retained_gpu.push_back(converted_key);
-                        work.retained_gpu.push_back(converted_value);
-                        sdpa_key = converted_key;
-                        sdpa_value = converted_value;
+                        work.retained_gpu.push_back(sdpa_key);
+                        work.retained_gpu.push_back(sdpa_value);
                     }
                     else
                     {

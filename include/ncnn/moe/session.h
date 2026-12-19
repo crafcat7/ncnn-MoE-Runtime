@@ -257,6 +257,7 @@ private:
 
     friend class Runtime;
     friend class BatchSchedulerPrivate;
+    friend struct MemorySnapshot;
     friend class Prefill;
     friend class Decode;
     friend class Generator;

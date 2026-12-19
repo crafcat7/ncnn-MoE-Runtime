@@ -543,8 +543,10 @@ class WorkerClient:
 
     def stats(self, session_id: str, *, messages: list[dict[str, Any]] | None = None,
               enable_thinking: bool | None = None, reasoning_effort: str | None = None,
-              preserve_thinking: bool | None = None) -> dict[str, Any]:
+              preserve_thinking: bool | None = None, memory: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {"op": "stats", "session_id": session_id}
+        if memory:
+            payload["memory"] = True
         if messages is not None:
             payload["messages"] = messages
             _set_optional(payload, (("enable_thinking", enable_thinking), ("reasoning_effort", reasoning_effort),

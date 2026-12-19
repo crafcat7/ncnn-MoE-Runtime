@@ -23,13 +23,19 @@ namespace moe {
 class WeightStore;
 class VulkanContext;
 struct LayerCache;
+struct QsaSnapshotLayout;
+struct VkWorkspace;
 
-// Device-authoritative QSA state. All KV words preserve the configured cache
-// precision; QSA raw keys are rounded to BF16 before block averaging.
+// Device-authoritative QSA state. Odd-width KV rows use FP32 words.
+// QSA raw keys are rounded to BF16 before block averaging.
 class QsaCache_vulkan
 {
 public:
 #if NCNN_MOE_WITH_VULKAN
+    NCNN_MOE_NODISCARD static std::shared_ptr<QsaCache_vulkan> create(const std::shared_ptr<VulkanContext>& context,
+                                                                      const AttentionBlockPlan& plan, uint64_t tokens);
+    // Complete the raw transfer before the caller releases session ownership.
+    NCNN_MOE_NODISCARD bool download(const QsaSnapshotLayout& layout, uint8_t* dst) const;
     std::shared_ptr<VulkanContext> context;
     ncnn::VkMat keys;
     ncnn::VkMat values;
@@ -52,6 +58,10 @@ public:
     ~QsaAttentionWork_vulkan();
     // The caller must successfully wait for the recorded command first.
     NCNN_MOE_NODISCARD bool commit();
+#if NCNN_MOE_WITH_VULKAN
+    // After the attention fence, retain both cache owners until commit.
+    void release_scratch() noexcept;
+#endif
     // Release work state and retained buffers for slot reuse.
     void reset() noexcept;
 
@@ -78,11 +88,12 @@ public:
     NCNN_MOE_NODISCARD static std::vector<uint64_t> scratch_elements(const AttentionBlockPlan& plan,
                                                                      uint32_t hidden_size,
                                                                      uint32_t rows,
-                                                                     uint32_t context_tokens);
-    NCNN_MOE_NODISCARD uint64_t initial_state_bytes() const noexcept;
+                                                                     uint32_t context_tokens, bool packed = false);
 #if NCNN_MOE_WITH_VULKAN
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
     NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
+    NCNN_MOE_NODISCARD uint32_t fused_columns() const noexcept;
+    NCNN_MOE_NODISCARD bool uses_paired_cache() const noexcept;
     // Caller owns the context command lock and retains work until fence wait.
     // Input/output are row-major FP32 device activations. No CPU fallback or
     // implicit cache promotion is performed. Transactions and sliding QSA are
@@ -93,7 +104,8 @@ public:
                                            ncnn::VkMat& output,
                                            ncnn::VkCompute& command,
                                            QsaAttentionWork_vulkan& work,
-                                           Span<const int64_t> mrope_positions = {}) const;
+                                           Span<const int64_t> mrope_positions = {},
+                                           VkWorkspace* scratch = nullptr) const;
 #endif
 
 private:

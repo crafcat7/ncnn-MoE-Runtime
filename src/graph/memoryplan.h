@@ -8,13 +8,36 @@
 #include "graphmemory.h"
 
 #include <cstdint>
+#include <map>
 #include <vector>
 
 namespace ncnn {
 namespace moe {
 
+// Ordinary prefill produces at most one logits row. Full projections and
+// execution that bypasses resident segments need their own admission.
+enum class PrefillMode
+{
+    LastLogits,
+    AllLogits,
+    Unpacked
+};
+
+struct WorkspaceBudget
+{
+    uint32_t device_index = 0;
+    uint32_t peak_rows = 0;
+    uint32_t logits_rows = 0;
+    // One resident device. The normal path uses fixed + dynamic together.
+    // The layer-at-a-time fallback needs no fixed allocation.
+    uint64_t fixed_bytes = 0;
+    uint64_t dynamic_bytes = 0;
+    uint64_t fallback_bytes = 0;
+};
+
 struct ModelGraphMemoryPlan
 {
+    WorkspaceBudget packed;
     uint32_t prefill_rows = 0;
     uint32_t sequence_count = 1;
     uint32_t context_tokens = 0;
@@ -25,6 +48,9 @@ struct ModelGraphMemoryPlan
     GraphMemoryPlan prefill;
     GraphMemoryPlan decode;
     std::vector<GraphMemoryDevice> session_state;
+
+    // Per-session demand by device, shared by admission and diagnostics.
+    NCNN_MOE_NODISCARD std::map<uint32_t, GpuResourceRequest> requests(uint32_t sessions) const;
 };
 
 struct ModelMemoryPlan
@@ -40,7 +66,6 @@ struct ModelMemoryPlan
     uint64_t host_memory_budget = 0;
     uint64_t estimated_dense_size = 0;
     uint64_t estimated_mapped_dense_size = 0;
-    uint64_t estimated_owned_dense_size = 0;
     uint64_t estimated_vulkan_dense_host_release_size = 0;
     uint64_t estimated_expert_size = 0;
     uint64_t estimated_gpu_expert_size = 0;
@@ -61,12 +86,11 @@ struct LoadOption;
 // Shared by graph planning and standalone Vulkan graph execution clients.
 NCNN_MOE_NODISCARD Result<uint64_t> plan_host_output_slot_size(uint64_t rows, uint32_t columns);
 
-// Vulkan dense availability grants conservative cache credit for automatically
-// reclaimed host copies. CPU fallback storage never contributes to that credit.
+// The loader normalizes the descriptor against mapped weights before planning.
+// Only reclaimable host copies of Vulkan weights count toward cache capacity.
 NCNN_MOE_NODISCARD Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& descriptor, const LoadOption& opt, uint64_t physical_memory_size,
                                                              bool use_vulkan_dense = false,
                                                              uint64_t available_memory_size = 0,
-                                                             bool reserve_cpu_packed_weights = false,
                                                              const WeightMapping* weights = nullptr,
                                                              bool use_vulkan_attention = false);
 

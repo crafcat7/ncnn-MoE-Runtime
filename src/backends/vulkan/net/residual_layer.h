@@ -42,10 +42,26 @@ private:
 class GatedResidualWorkspace_vulkan
 {
 public:
+    static constexpr uint32_t direct_bank_rows = 64;
+    // Keep the two-slot direct path free of extra PLE write dependencies.
+    static bool pack_ple(uint32_t rows) noexcept
+    { return rows > direct_bank_rows; }
+
+    static bool grouped_bank_rows(uint32_t rows) noexcept
+    {
+        // Grouped GEMM rejects padded selections. The width (2K + 1)
+        // is odd, so only multiples of four have a tight FP32 cstep.
+        return rows > direct_bank_rows && rows % 4 == 0;
+    }
+
     GatedResidualWorkspace_vulkan();
     ~GatedResidualWorkspace_vulkan();
 
     void reset();
+#if NCNN_MOE_WITH_VULKAN
+    void prepare(const CompiledModel& model, uint32_t rows);
+    NCNN_MOE_NODISCARD VkWorkspaceUsage submission_usage() const noexcept;
+#endif
     NCNN_MOE_NODISCARD bool active() const noexcept;
     NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_input() const noexcept;
     NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_shared() const noexcept;

@@ -1581,8 +1581,7 @@ bool LatentAttention_vulkan::prepare_value(const WeightStore& weights,
 }
 
 bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
-                                                  Span<const uint64_t> positions,
-                                                  Span<LayerCache* const> caches,
+                                                  uint64_t start, LayerCache& cache, size_t rows,
                                                   ncnn::VkMat& output,
                                                   ncnn::VkCompute& cmd,
                                                   LatentValueWork_vulkan& work,
@@ -1590,7 +1589,6 @@ bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
 {
     const Implementation& implementation = *d;
     const AttentionBlockPlan& plan = implementation.plan;
-    const size_t rows = positions.size();
     const uint32_t heads = plan.head_count;
     const uint32_t width = plan.head_dimension;
     const uint32_t lora = plan.kv_lora_rank;
@@ -1639,8 +1637,7 @@ bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
 
     for (size_t row = 0; row < rows; ++row)
     {
-        LayerCache& cache = *caches[row];
-        const uint64_t position = positions[row];
+        const uint64_t position = start + row;
         std::vector<float> coefficients;
         prepare_latent_rope(plan, position, coefficients);
         ncnn::VkMat rope_staging;

@@ -4,6 +4,8 @@
 #include "graph/compiler.h"
 #include "engine/executor.h"
 #include "engine/sessionstate.h"
+#include "engine/memorysnapshot.h"
+#include "engine/graphresources.h"
 #include "kernels/ops.h"
 #include "ncnn/moe/compat.h"
 #include "ncnn/moe/runtime.h"
@@ -256,9 +258,19 @@ static void check_execution(const CompiledModel& model, const std::vector<Fixtur
     const auto expected = reference_logits(tensors, ids, tied);
     SessionState full;
     SessionStatistics statistics;
+    const auto* resources = model.graph_resources.get();
+    const bool packed = resources && resources->plan.packed.fixed_bytes;
+    if (packed)
+        check(resources->plan.packed.logits_rows == 1 && resources->generation == 1, "expected last-row admission at load");
     auto status = forward_model(model, ids, statistics, full, 0, LogitsOutput::All);
     check(static_cast<bool>(status), status ? "" : status.error().message);
     check(full.logits.rows() == ids.size(), "prefill did not return every token's logits");
+    if (packed)
+    {
+        check(resources->plan.packed.logits_rows == ids.size() && resources->generation == 2
+                  && reserve_graph(model, ids.size(), ids.size(), 1, PrefillMode::AllLogits) && resources->generation == 2,
+              "full logits must be admitted once even for a smaller input");
+    }
     for (size_t row = 0; row < ids.size(); ++row)
         check_logits({full.logits.row(row), full.logits.columns()}, expected[row], "scalar prefill reference");
     check(statistics.expert_assignments == 0 && statistics.expert_batches == 0, "dense prefill executed MoE routes");
@@ -460,6 +472,9 @@ static void test_gpu_fixture(const FilePath& root, uint32_t device_index)
     opt.hybrid_mode = HybridMode::HybridExperts;
     opt.vulkan_device_index = device_index;
     opt.optimization_flags &= ~OptimizationCpuFastSilu;
+    // The six-column FFN stays dynamic. The remaining fixed operands must
+    // survive split submissions, optional logits and a later recording failure.
+    opt.optimization_flags |= OptimizationVulkanPackedSubmission;
     Model loaded;
     check(runtime.load_model(root.c_str(), &loaded, opt) == NCNN_MOE_OK, runtime.last_error());
     const auto& compiled = model_compiled(loaded);
@@ -541,6 +556,9 @@ static void test_gpu_fixture(const FilePath& root, uint32_t device_index)
     std::vector<float> prefill_logits(prefill.logits_size());
     check(prefill.extract_logits(&prefill_logits[0], prefill_logits.size()) == NCNN_MOE_OK, "extract_logits");
     check_logits(prefill_logits, reference_logits(tensors, prompt, true).back(), "multi-submit dense prefill");
+    const auto memory = MemorySnapshot::capture(session);
+    check(memory && memory.value().submission.bound_bytes && memory.value().packed.logits_rows == 1,
+          "multi-submit dense prefill missed its planned workspace");
     const auto after_long = get_vulkan_statistics(compiled.vulkan_runtime);
     check(after_long.resident_graph_submissions - before_long.resident_graph_submissions >= 2
               && after_long.batch_uploads - before_long.batch_uploads == 1
@@ -549,6 +567,11 @@ static void test_gpu_fixture(const FilePath& root, uint32_t device_index)
               + std::to_string(after_long.resident_graph_submissions - before_long.resident_graph_submissions)
               + " uploads=" + std::to_string(after_long.batch_uploads - before_long.batch_uploads)
               + " downloads=" + std::to_string(after_long.batch_downloads - before_long.batch_downloads));
+
+    const auto& resources = *compiled.graph_resources;
+    check(reserve_graph(compiled, 2, 2, 1, PrefillMode::Unpacked) && !resources.plan.packed.fixed_bytes
+              && resources.generation == memory.value().generation + 1,
+          "a bypassed resident chain cannot use a packed admission");
 
     // Public Session chunking suppresses logits for intermediate chunks.
     session_opt.prefill_chunk_size = 2;

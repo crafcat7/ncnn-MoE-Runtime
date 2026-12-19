@@ -363,5 +363,39 @@ uint64_t VkHostOutput::allocated_bytes() const noexcept
     return total;
 }
 
+uint32_t VkHostOutput::borrowed_slots() const noexcept
+{
+    uint32_t count = 0;
+    for (const auto& slot : slots)
+        if (slot.use_count() > 1)
+            ++count;
+    return count;
+}
+
+ncnn::VkMat VkWorkspace::view(Slot slot, size_t required_bytes)
+{
+    auto& slice = layer[slot];
+    if (!slice.bytes || required_bytes > slice.bytes) return {};
+    auto& binding = slice.binding;
+    const bool split = !range.data;
+    const auto& buffer = split ? segments[slice.segment] : range;
+    binding = *buffer.data;
+    binding.offset += split ? slice.segment_offset : slice.offset;
+    binding.capacity = slice.bytes;
+    binding.refcount = 0;
+    // Alternate offsets have different predecessors. Conservatively seed
+    // every segmented view, even when bound before the previous producer.
+    if (slice.reused || split)
+    {
+        binding.access_flags = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        binding.stage_flags = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    }
+    if (slot == RowScale)
+        return ncnn::VkMat(slice.w, &binding, slice.elemsize, buffer.allocator);
+    if (slice.c)
+        return ncnn::VkMat(slice.w, slice.h, slice.c, &binding, slice.elemsize, slice.elempack, buffer.allocator);
+    return ncnn::VkMat(slice.w, slice.h, &binding, slice.elemsize, slice.elempack, buffer.allocator);
+}
+
 } // namespace moe
 } // namespace ncnn

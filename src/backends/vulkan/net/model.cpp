@@ -2211,13 +2211,13 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                     return layer_status.error();
             }
         }
-        if (!resources.can_admit(device, request))
+        if (!resources.check_budget(device, request))
             return Error{ErrorCode::InvalidArgument, "gated residual Vulkan persistent weights and minimum working set exceed the GPU heap budget on device " + std::to_string(device)};
         const auto previous_operators = compiled.operators;
         const auto previous_layers = compiled.net.layer_plans;
         const auto previous_speculative_layers = compiled.speculative.net.layer_plans;
         auto prepared = prepare_gated_residual_pipeline(compiled);
-        if (!prepared || !resources.allocation_fits(device, request))
+        if (!prepared || !resources.check_allocation(device, request))
         {
             compiled.gated_residual_device_head.reset();
             compiled.speculative.gated_residual_device_head.reset();
@@ -2370,7 +2370,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                                                              saturating_add_u64(constant_storage(compiled, {layer.dense_pre_ffn_norm_weight, layer.dense_pre_ffn_norm_bias}, alignment), alignment * 8));
             request.workspace_size = saturating_multiply_u64(default_prefill_rows,
                                                              saturating_multiply_u64(compiled.descriptor.hidden_size, 4 * sizeof(float)));
-            if (resources.can_admit(device, request))
+            if (resources.check_budget(device, request))
             {
                 for (size_t index = 0; index < compiled.net.layer_plans.size(); ++index)
                 {
@@ -2381,7 +2381,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
                 compiled.gpu_head = GpuSegment_vulkan::create_head(compiled);
                 if (!compiled.gpu_head)
                     return Error{ErrorCode::InternalError, "cannot prepare selected resident dense head"};
-                if (!resources.allocation_fits(device, request))
+                if (!resources.check_allocation(device, request))
                     return Error{ErrorCode::InvalidArgument, "resident dense graph exceeds the live device budget"};
                 resources.commit(device, request);
                 const uint32_t max_layers = static_cast<uint32_t>(std::max<size_t>(1, compiled.net.layer_plans.size()));
@@ -2443,12 +2443,12 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             const uint64_t columns = saturating_add_u64(saturating_multiply_u64(compiled.descriptor.hidden_size, 4),
                                                         saturating_add_u64(layer.moe.experts.size(), Router_vulkan::selected_columns(layer.moe.top_k)));
             request.workspace_size = saturating_multiply_u64(saturating_multiply_u64(default_prefill_rows, columns), sizeof(float));
-            if (!resources.can_admit(segment_device, request))
+            if (!resources.check_budget(segment_device, request))
                 return Error{ErrorCode::InvalidArgument, "Vulkan resource plan cannot allocate resident graph segment at layer " + std::to_string(layer.layer_id)};
             auto segment = GpuSegment_vulkan::create(compiled, layer);
             if (!segment)
                 return Error{ErrorCode::InternalError, "cannot prepare selected Vulkan graph segment at layer " + std::to_string(layer.layer_id)};
-            if (!resources.allocation_fits(segment_device, request))
+            if (!resources.check_allocation(segment_device, request))
                 return Error{ErrorCode::InvalidArgument, "Vulkan graph segment exceeds the live device budget"};
             compiled.gpu_segments[index] = std::move(segment);
             resources.commit(segment_device, request);
@@ -2457,12 +2457,12 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             && GpuSegment_vulkan::supports_head(compiled))
         {
             GpuResourceRequest request{constant_storage(compiled, {compiled.final_norm_weight, compiled.final_norm_bias}, alignment), 0, 0};
-            if (!resources.can_admit(device, request))
+            if (!resources.check_budget(device, request))
                 return Error{ErrorCode::InvalidArgument, "Vulkan resource plan cannot allocate resident graph head"};
             compiled.gpu_head = GpuSegment_vulkan::create_head(compiled);
             if (!compiled.gpu_head)
                 return Error{ErrorCode::InternalError, "cannot prepare selected Vulkan graph head"};
-            if (!resources.allocation_fits(device, request))
+            if (!resources.check_allocation(device, request))
                 return Error{ErrorCode::InvalidArgument, "Vulkan graph head exceeds the live device budget"};
             resources.commit(device, request);
         }
@@ -2560,9 +2560,17 @@ static bool support_lm_head_group_cb(void* userdata)
 static Result<void> prepare_dense_ffn_group_cb(void* userdata)
 {
     PrepareDenseFfnContext* ctx = static_cast<PrepareDenseFfnContext*>(userdata);
-    return prepare_ffn_operators(ctx->compiled->weights, ctx->compiled->operators, ctx->layer->dense_ffn,
-                                 ctx->layer->vulkan_device_index, ctx->compiled->vulkan_runtime,
-                                 ctx->compiled->opt.optimization_flags, false);
+    const auto flags = ctx->compiled->opt.optimization_flags;
+    auto& ffn = ctx->layer->dense_ffn;
+    auto result = prepare_ffn_operators(ctx->compiled->weights, ctx->compiled->operators, ffn,
+                                        ctx->layer->vulkan_device_index, ctx->compiled->vulkan_runtime, flags, false);
+    if (result && (flags & (OptimizationVulkanPackedFfn | OptimizationVulkanPackedSubmission)))
+    {
+        const auto& native = ctx->compiled->operators.at(ffn.vulkan_operator).qnk_expert;
+        if (native)
+            native->create_workspace_plan();
+    }
+    return result;
 }
 
 static bool support_dense_ffn_group_cb(void* userdata)

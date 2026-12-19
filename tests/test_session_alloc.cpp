@@ -1,6 +1,9 @@
 #include "modeladapter_fixture.h"
 #include "testutil.h"
 
+#include "engine/graphresources.h"
+#include "engine/memorysnapshot.h"
+#include "graph/compiledmodel.h"
 #include "ncnn/moe/runtime.h"
 #include "ncnn/moe/scheduler.h"
 #include "ncnn/moe/session.h"
@@ -39,6 +42,43 @@ void operator delete(void* ptr, size_t) noexcept
 namespace ncnn {
 namespace moe {
 
+static int test_reserve_graph()
+{
+    CompiledModel model;
+    model.memory_plan.gpu_devices.push_back(GpuResourcePlan({0, 1024, 0}, 1));
+    model.graph_resources = std::make_shared<GraphResources>();
+    auto& resources = *model.graph_resources;
+    resources.plan.prefill_rows = 8;
+    resources.plan.context_tokens = 16;
+    resources.plan.host_output_slot_size = 64;
+    resources.generation = 1;
+
+    fail_next = true;
+    const auto slot_size = reserve_graph(model, 8, 16);
+    const bool allocated = !fail_next;
+    fail_next = false;
+    TEST_CHECK(slot_size && slot_size.value() == 64 && !allocated && resources.generation == 1);
+#if NCNN_MOE_WITH_VULKAN
+    // Force the first planning allocation to fail before touching the arena.
+    model.net.layers.resize(1);
+    model.net.order.push_back(0);
+    bool failed = false;
+    try
+    {
+        fail_next = true;
+        (void)reserve_graph(model, 16, 16);
+    }
+    catch (const std::bad_alloc&)
+    {
+        failed = true;
+    }
+    fail_next = false;
+    TEST_CHECK(failed && !resources.growing && resources.generation == 1);
+    TEST_CHECK(reserve_graph(model, 8, 16));
+#endif
+    return 0;
+}
+
 static int test_session_allocation()
 {
     SessionTestPackage package;
@@ -74,6 +114,23 @@ static int test_session_allocation()
 
     Session second;
     TEST_CHECK(runtime.create_session(&model, &second) == NCNN_MOE_OK);
+    // Allocation failure in an optional diagnostic must not strand the busy
+    // flag or the shared graph lock. The next query and decode must still work.
+    auto& devices = model_compiled(model).graph_resources->plan.prefill.devices;
+    devices.push_back({0, 0}); // Exercise the device snapshot on CPU-only builds.
+    bool failed = false;
+    try
+    {
+        fail_next = true;
+        (void)MemorySnapshot::capture(first);
+    }
+    catch (const std::bad_alloc&)
+    {
+        failed = true;
+    }
+    fail_next = false;
+    TEST_CHECK(failed && MemorySnapshot::capture(first));
+    devices.pop_back();
     BatchScheduler scheduler;
     SchedulerOptions options;
     options.num_threads = 2;
@@ -109,5 +166,5 @@ static int test_session_allocation()
 
 int main()
 {
-    return ncnn::moe::test_session_allocation();
+    return ncnn::moe::test_reserve_graph() || ncnn::moe::test_session_allocation();
 }

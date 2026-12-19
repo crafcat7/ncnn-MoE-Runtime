@@ -808,18 +808,21 @@ static Result<void> forward_model_impl(const CompiledModel& model,
     VulkanStatistics initial_vulkan_execution;
     if (model.vulkan_runtime)
         initial_vulkan_execution = get_vulkan_statistics(model.vulkan_runtime);
-    const uint64_t required_context = std::max<uint64_t>(position_offset + input_ids.size(),
-                                                         state.planned_context);
-    state.planned_context = required_context;
-    auto planned = ensure_graph(model, input_ids.size(), required_context);
-    if (!planned)
-        return planned.error();
+    const uint64_t context_tokens = std::max<uint64_t>(position_offset + input_ids.size(),
+                                                       state.planned_context);
+    state.planned_context = context_tokens;
+    PrefillMode prefill = logits_output == LogitsOutput::All ? PrefillMode::AllLogits : PrefillMode::LastLogits;
+    if (!mrope_positions.empty() || !embedding_overrides.empty())
+        prefill = PrefillMode::Unpacked;
+    auto slot_size = reserve_graph(model, input_ids.size(), context_tokens, 1, prefill);
+    if (!slot_size)
+        return slot_size.error();
     reset_state(model, state);
     for (LayerCache& cache : state.layers)
-        cache.reserved_tokens = std::max(cache.reserved_tokens, required_context);
+        cache.reserved_tokens = std::max(cache.reserved_tokens, context_tokens);
     for (LayerCache& cache : state.speculative_layers)
-        cache.reserved_tokens = std::max(cache.reserved_tokens, required_context);
-    state.gpu_segment.reserve_host_output(planned.value());
+        cache.reserved_tokens = std::max(cache.reserved_tokens, context_tokens);
+    state.gpu_segment.reserve_host_output(slot_size.value());
 
     const bool use_speculative_context = model.speculative.enabled()
                                          && state.use_speculative_context;
@@ -892,6 +895,9 @@ static Result<void> forward_model_impl(const CompiledModel& model,
     LatentLayerWorkspace_vulkan& layer_workspace = state.latent_layer;
     begin_latent_layer_workspace(layer_workspace, state.expert_scratch.combine_inputs);
     state.gated_residual_layer.reset();
+#if NCNN_MOE_WITH_VULKAN
+    if (gpu_chain) state.gated_residual_layer.prepare(model, static_cast<uint32_t>(input_ids.size()));
+#endif
     state.gpu_segment.reset();
     bool resident_head_finished = false;
     if (gpu_chain && ((use_speculative_context && model.speculative.kind != SpeculativeModelKind::Mtp) || has_flag(model.opt.flags, OptionRouterPrediction)))
@@ -931,11 +937,7 @@ static Result<void> forward_model_impl(const CompiledModel& model,
         {
             if (use_speculative_context)
                 return Error{ErrorCode::InternalError, "resident graph plan cannot consume speculative hidden captures"};
-            auto& positions = state.attention_positions;
-            positions.resize(input_ids.size());
-            for (size_t row = 0; row < positions.size(); ++row) positions[row] = position_offset + row;
             auto& caches = state.attention_caches;
-            caches.clear();
             auto& options = state.expert_scratch.bank_options;
             auto& bank_ids = state.expert_scratch.bank_ids;
             const size_t layer_count = model.net.layer_plans.size();
@@ -943,24 +945,24 @@ static Result<void> forward_model_impl(const CompiledModel& model,
                                              ? static_cast<uint32_t>(layer_count)
                                              : model.resident_bank_layers;
             const bool partial = bank_layers < layer_count;
-            options.clear();
-            bank_ids.resize(layer_count);
-            options.resize(layer_count);
+            caches.resize(layer_count);
+            options.resize(model.gpu_expert_banks.size());
+            bank_ids.resize(options.size());
             uint64_t assignments = 0;
             for (size_t index = 0; index < layer_count; ++index)
             {
                 const auto& layer = model.net.layer_plans[index];
                 if (layer.layer_id >= state.layers.size())
                     return Error{ErrorCode::InternalError, "resident graph layer cache is out of range"};
-                caches.insert(caches.end(), input_ids.size(), &state.layers[layer.layer_id]);
-                if (index < bank_layers && !layer.moe.experts.empty())
+                caches[index] = &state.layers[layer.layer_id];
+                if (index < options.size() && index < bank_layers && !layer.moe.experts.empty())
                 {
                     options[index] = route_opt(model, layer.moe, input_ids, bank_ids[index]);
                     assignments += input_ids.size() * layer.moe.top_k;
                 }
             }
             std::string error;
-            const bool completed = GpuSegment_vulkan::forward_resident(model, hidden, positions, caches, options,
+            const bool completed = GpuSegment_vulkan::forward_resident(model, hidden, {&position_offset, 1}, caches, options,
                                                                        !partial && logits_output != LogitsOutput::None,
                                                                        !partial && logits_output == LogitsOutput::Last,
                                                                        state.logits, error, &state.gpu_segment,
@@ -1977,10 +1979,10 @@ static Result<void> forward_decode_batch_impl(const CompiledModel& model,
     }
     if (entries.size() > std::numeric_limits<uint32_t>::max())
         return Error{ErrorCode::InvalidArgument, "decode batch exceeds uint32 range"};
-    auto output_size = ensure_graph(model, 1, context_tokens, static_cast<uint32_t>(entries.size()));
-    if (!output_size)
-        return output_size.error();
-    workspace.gpu_segment.reserve_host_output(output_size.value());
+    auto slot_size = reserve_graph(model, 1, context_tokens, static_cast<uint32_t>(entries.size()));
+    if (!slot_size)
+        return slot_size.error();
+    workspace.gpu_segment.reserve_host_output(slot_size.value());
     const CpuOpenMpThreadLimitScope openmp_scope;
 
     if (model.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
@@ -2138,9 +2140,8 @@ static Result<void> forward_decode_batch_impl(const CompiledModel& model,
             caches.clear();
             auto& options = batch_scratch.bank_options;
             auto& bank_ids = batch_scratch.bank_ids;
-            options.clear();
-            bank_ids.resize(model.net.layer_plans.size());
-            options.resize(model.net.layer_plans.size());
+            options.resize(model.gpu_expert_banks.size());
+            bank_ids.resize(options.size());
             uint64_t assignments = 0;
             for (size_t index = 0; index < model.net.layer_plans.size(); ++index)
             {
@@ -2151,7 +2152,7 @@ static Result<void> forward_decode_batch_impl(const CompiledModel& model,
                         return Error{ErrorCode::InternalError, "resident staged graph cache is out of range"};
                     caches.push_back(&entry.state->layers[layer.layer_id]);
                 }
-                if (!layer.moe.experts.empty())
+                if (index < options.size() && !layer.moe.experts.empty())
                 {
                     options[index] = route_opt(model, layer.moe, input_ids, bank_ids[index]);
                     assignments += layer.moe.top_k;

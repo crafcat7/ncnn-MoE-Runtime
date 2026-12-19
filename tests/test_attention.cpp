@@ -22,8 +22,14 @@
 #include "backends/vulkan/layer/layernorm_vulkan.h"
 #include "backends/vulkan/layer/mamba2_vulkan.h"
 #include "backends/vulkan/layer/moecombine_vulkan.h"
+#include "backends/vulkan/layer/qsaattention_vulkan.h"
+#include "engine/graphresources.h"
+#include "engine/memorysnapshot.h"
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/linear/core.h"
+#include "backends/vulkan/net/memory.h"
+#include "backends/vulkan/net/workspaceplan.h"
+#include "graph/compiledmodel.h"
 #include "backends/vulkan/vulkan.h"
 #include "ncnn/moe/compat.h"
 #include <command.h>
@@ -33,6 +39,7 @@
 #include <algorithm>
 #include <cstring>
 #include <math.h>
+#include <thread>
 #include <vector>
 
 namespace ncnn {
@@ -922,6 +929,240 @@ static int test_gated_residual_and_hyper_connection()
     return 0;
 }
 
+static int test_qsa_cache_growth()
+{
+#if NCNN_MOE_WITH_VULKAN
+    if (get_gpu_count() == 0)
+        return 0;
+    const auto runtime = create_vulkan_runtime();
+    const auto device = get_default_gpu_index();
+    const auto ctx = VulkanContext::acquire(device, runtime, OptimizationDefaultFlags);
+    TEST_CHECK(ctx);
+    const auto& info = ctx->device()->info;
+    const uint32_t ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    if (info.subgroup_size() != 32 || (info.support_subgroup_ops() & ops) != ops)
+        return 0;
+
+    // Odd KV width forces FP32 words for both variants. The 32-column raw
+    // index changes packing independently and pooling starts at token 12.
+    CompiledModel model;
+    auto& weights = model.weights;
+    const auto weight = [&](uint32_t rows, uint32_t columns) {
+        auto tensor = rows ? test_make_bf16_tensor(rows, columns) : test_make_bf16_vector(columns, 0.8f, 1.2f);
+        return weights.add("qsa_" + std::to_string(weights.size()), std::move(tensor)).value();
+    };
+    AttentionBlockPlan plan;
+    plan.kind = AttentionKind::Standard;
+    plan.flags = AttentionBlockQsa;
+    plan.head_count = 4;
+    plan.kv_head_count = 1;
+    plan.head_dimension = 33;
+    plan.rope_head_dimension = 32;
+    plan.index_head_count = 2;
+    plan.index_head_dimension = 32;
+    plan.index_top_k = 2;
+    plan.compression_ratio = 4;
+    plan.query_weight = weight(132, 128);
+    plan.key_weight = weight(33, 128);
+    plan.value_weight = weight(33, 128);
+    plan.qsa_query_key_weight = weight(96, 128);
+    plan.output_weight = weight(128, 132);
+    plan.query_norm_weight = weight(0, 33);
+    plan.key_norm_weight = weight(0, 33);
+    plan.qsa_query_norm_weight = weight(0, 32);
+    plan.qsa_key_norm_weight = weight(0, 32);
+
+    const auto fp32 = QsaAttention_vulkan::create(weights, plan, device, runtime, OptimizationDefaultFlags);
+    plan.kv_cache_dtype = DType::BFloat16;
+    const auto bf16 = QsaAttention_vulkan::create(weights, plan, device, runtime, OptimizationDefaultFlags);
+    TEST_CHECK(fp32 && bf16);
+
+    // Keep the FP32 path dynamic and bind the BF16-cache variant to the
+    // actual gated-layer layout, including the later router/bank intervals.
+    model.descriptor.hidden_size = 128;
+    model.net.layer_plans.resize(1);
+    auto& layer_plan = model.net.layer_plans.front();
+    layer_plan.vulkan_device_index = device;
+    layer_plan.attention = plan;
+    layer_plan.attention.vulkan_attention_operator = model.operators.allocate();
+    model.operators.at_mutable(layer_plan.attention.vulkan_attention_operator).qsa_attention = bf16;
+    layer_plan.moe.top_k = 2;
+    layer_plan.moe.experts.resize(4);
+    layer_plan.moe.experts.front().down_weight = weight(128, 48);
+    std::vector<VkWorkspacePlan> plans;
+    for (uint32_t rows : {63u, 64u, 65u, 68u})
+    {
+        TEST_CHECK(VkWorkspacePlan::create_moe(model, rows, plans) != 0);
+        const auto& slices = plans[0].slices;
+        TEST_CHECK(slices[static_cast<size_t>(VkWorkspace::Routes)].bytes);
+        TEST_CHECK(bool(slices[static_cast<size_t>(VkWorkspace::ExpertOutputs)].bytes) == (rows != 65));
+    }
+    // Admission precedes bank creation. A 65-row plan must cover the
+    // two simultaneous 64-row recordings and the unbound alternative.
+    model.vulkan_runtime = runtime;
+    model.gated_residual_chain = true;
+    model.opt.optimization_flags |= OptimizationVulkanPackedSubmission;
+    model.descriptor.hyper_connection_multiplier = 4;
+    model.descriptor.vocabulary_size = 32768;
+    layer_plan.attention_gated_residual.mix_down_weight = weight(4, 512);
+    layer_plan.ffn_gated_residual.mix_down_weight = weight(4, 512);
+    for (LayerKind kind : {LayerKind::Attention, LayerKind::Router, LayerKind::ExpertGroup, LayerKind::Combine, LayerKind::LmHead})
+    {
+        Layer node;
+        node.id = static_cast<LayerId>(model.net.layers.size());
+        node.kind = kind;
+        node.plan_index = 0;
+        node.backend = ExecutionBackend::Vulkan;
+        node.backend_mask = ExecutionBackendVulkan;
+        model.net.layers.push_back(node);
+        model.net.order.push_back(node.id);
+    }
+    Blob logits;
+    logits.producer = model.net.order.back();
+    logits.shape = {0, model.descriptor.vocabulary_size};
+    model.net.blobs.push_back(logits);
+    const auto last = plan_model_graph_memory(model, 65, 1, 512);
+    const auto all = plan_model_graph_memory(model, 65, 1, 512, 0, PrefillMode::AllLogits);
+    TEST_CHECK(last && all && last.value().packed.logits_rows == 1 && all.value().packed.logits_rows == 65);
+    const auto& b = last.value().packed;
+    TEST_CHECK(b.fixed_bytes >= 2 * VkWorkspacePlan::create_moe(model, 64, plans));
+    TEST_CHECK(b.fallback_bytes && b.dynamic_bytes && last.value().prefill.devices.size() == 1);
+    TEST_CHECK(last.value().prefill.devices.front().peak_size == std::max(b.fixed_bytes + b.dynamic_bytes, b.fallback_bytes));
+    TEST_CHECK(all.value().prefill.devices.front().peak_size > last.value().prefill.devices.front().peak_size);
+
+    const auto budget = std::make_shared<SnapshotBudget>();
+    const uint64_t page = 4096;
+    const uint64_t charge = 5 * page - 1;
+    const MemoryId id{0, MemoryRole::Qsa, false};
+    QsaCacheSnapshot images[2];
+    std::weak_ptr<QsaCache_vulkan> snapshot_sources[2];
+    std::vector<uint8_t> expected[2];
+    LayerCache cache[2];
+    for (uint32_t rows : {8u, 4u, 4u, 2u, 1u, 16u})
+    {
+        const auto input = test_random_buffer(rows, 128);
+        const auto reserved = VkWorkspacePlan::create_moe(model, rows, plans);
+        TEST_CHECK(plans.size() == 1 && reserved >= plans[0].bytes && reserved % page == 0);
+        const auto& slices = plans[0].slices;
+        const auto& routes = slices[static_cast<size_t>(VkWorkspace::Routes)];
+        const auto& intermediate = slices[static_cast<size_t>(VkWorkspace::ExpertIntermediate)];
+        const auto& outputs = slices[static_cast<size_t>(VkWorkspace::ExpertOutputs)];
+        TEST_CHECK(routes.w == 5 && routes.h == static_cast<int>(rows));
+        TEST_CHECK(intermediate.w == 48 && outputs.w == 128);
+        TEST_CHECK(intermediate.h == static_cast<int>(2 * rows) && outputs.h == intermediate.h);
+        TEST_CHECK(routes.last == outputs.last && intermediate.last == outputs.first);
+        bool reused = false;
+        for (const auto& x : slices)
+        {
+            if (!x.bytes) continue;
+            TEST_CHECK(x.offset % plans[0].alignment == 0 && x.offset + x.bytes <= plans[0].bytes);
+            for (const auto& y : slices)
+            {
+                if (!y.bytes || &x == &y || x.offset >= y.offset + y.bytes || y.offset >= x.offset + x.bytes) continue;
+                TEST_CHECK(x.first > y.last || y.first > x.last);
+                reused = true;
+            }
+        }
+        TEST_CHECK(reused);
+        VkWorkspace scratch;
+        TEST_CHECK(plans[0].bind(scratch, ctx->blob_allocator()) && scratch.usage.bound_bytes <= reserved);
+        ActivationBuffer output[2];
+        for (int i = 0; i < 2; ++i)
+        {
+            const auto& op = i == 0 ? fp32 : bf16;
+            const auto& opt = op->option();
+            ncnn::VkMat upload, download, in, out;
+            TEST_CHECK(fill_staging_upload(input, upload, ctx->staging_allocator()));
+            TEST_CHECK(prepare_staging_batch(download, rows, 128, ctx->staging_allocator(), sizeof(float)));
+            QsaAttentionWork_vulkan work;
+            ncnn::VkCompute cmd(ctx->device());
+            const auto previous = cache[i].qsa_device_state;
+            const bool verify = cache[i].token_count == 12;
+            Span<LayerCache> layer(&cache[i], 1);
+            if (verify)
+                TEST_CHECK(begin_state_cache_transaction(layer, 4));
+            ctx->command_mutex().lock();
+            const bool ok = record_mapped_act_upload(upload, in, cmd, ctx->device(), opt, DType::Float32)
+                            && op->record_forward(in, cache[i], cache[i].token_count, out, cmd, work, {}, i ? &scratch : nullptr)
+                            && record_staging_download(out, rows, 128, download, cmd, ctx->device(), opt, DType::Float32)
+                            && submit_wait(cmd, ctx->device()) == 0;
+            ctx->command_mutex().unlock();
+            TEST_CHECK(ok);
+            // A grouped bank can reuse private attention scratch after
+            // the download fence, before publishing the next cache state.
+            work.release_scratch();
+            TEST_CHECK(cache[i].qsa_device_state == previous && work.commit());
+            const auto& state = *cache[i].qsa_device_state;
+            TEST_CHECK(state.keys.w == 33 && state.index_raw.w == (i == 0 ? 32 : 16));
+            auto shape = plan;
+            shape.kv_cache_dtype = i == 0 ? DType::Float32 : DType::BFloat16;
+            if (verify)
+            {
+                // Two accepted rows, two rolled back, then overwritten in place.
+                TEST_CHECK(!QsaCacheSnapshot::capture(cache[i], shape, id, budget, page, UINT64_MAX));
+                TEST_CHECK(finish_state_cache_transaction(layer, 2));
+                TEST_CHECK(cache[i].token_count == 14 && state.pooled_blocks == 3);
+            }
+            if (cache[i].token_count == 12)
+            {
+                snapshot_sources[i] = cache[i].qsa_device_state;
+                TEST_CHECK(!QsaCacheSnapshot::capture(cache[i], shape, id, budget, page, (i + 1) * charge - 1));
+                auto copy = QsaCacheSnapshot::capture(cache[i], shape, id, budget, page, 2 * charge);
+                TEST_CHECK(copy);
+                images[i] = std::move(copy).value();
+                const auto& image = images[i];
+                TEST_CHECK(budget->live_bytes == (i + 1) * charge && image.layout.padded_bytes == page * 4);
+                TEST_CHECK(reinterpret_cast<uintptr_t>(image.data.get()) % page == 0);
+                TEST_CHECK(image.is_io_aligned(65536, page, 65536, 512));
+                auto shifted = image;
+                shifted.data = std::shared_ptr<const uint8_t>(image.data, image.data.get() + 1);
+                TEST_CHECK(!shifted.is_io_aligned(0, page, page, page));
+                TEST_CHECK(!image.is_io_aligned(4096, page, 65536, 512));
+                TEST_CHECK(!image.is_io_aligned(0, page, page, 65536));
+                TEST_CHECK(!image.is_io_aligned(0, 0, page, page));
+                TEST_CHECK(!image.is_io_aligned(UINT64_MAX - page + 1, page, page, page));
+                TEST_CHECK(image.tokens == 12 && image.pooled_blocks == 3);
+                TEST_CHECK(image.layout.index_raw.bytes == (i == 0 ? 1536 : 768));
+                for (const auto range : {image.layout.keys, image.layout.values, image.layout.index_raw, image.layout.pooled_keys})
+                {
+                    const uint8_t* start = image.data.get() + range.offset;
+                    TEST_CHECK(std::any_of(start, start + range.bytes, [](uint8_t byte) { return byte != 0; }));
+                    TEST_CHECK(std::all_of(start + range.bytes, start + page, [](uint8_t byte) { return byte == 0; }));
+                }
+                expected[i].assign(image.data.get(), image.data.get() + image.layout.padded_bytes);
+            }
+            TEST_CHECK(state.pooled_blocks == (cache[i].token_count < 12 ? 0 : cache[i].token_count / 4));
+            output[i].reset(rows, 128, false);
+            TEST_CHECK(copy_staging_to_cpu_batch(download, output[i]));
+        }
+        TEST_CHECK(test_compare_buffer(output[0], output[1], 1e-3f, "QSA odd-width KV") == 0);
+    }
+    TEST_CHECK(cache[0].token_count == 33 && cache[1].capacity_tokens == 64);
+    TEST_CHECK(budget->live_bytes == 2 * charge && budget->peak_bytes == budget->live_bytes);
+    TEST_CHECK(!QsaCacheSnapshot::capture(cache[1], plan, id, budget, page, 2 * charge));
+    for (int i = 0; i < 2; ++i)
+    {
+        TEST_CHECK(snapshot_sources[i].expired());
+        std::weak_ptr<QsaCache_vulkan> previous = cache[i].qsa_device_state;
+        cache[i].qsa_device_state->rollback(4);
+        cache[i] = LayerCache{};
+        TEST_CHECK(previous.expired());
+        auto pending = images[i];
+        images[i] = {};
+        TEST_CHECK(budget->live_bytes == (2 - i) * charge);
+        bool intact = false;
+        std::thread writer([&]() {
+            intact = pending.is_io_aligned(0, page, page, page)
+                     && std::equal(expected[i].begin(), expected[i].end(), pending.data.get());
+            pending = {};
+        });
+        writer.join();
+        TEST_CHECK(intact && budget->live_bytes == (1 - i) * charge);
+    }
+#endif
+    return 0;
+}
+
 } // namespace moe
 } // namespace ncnn
 
@@ -934,5 +1175,6 @@ int main()
            || ncnn::moe::test_standard_attention()
            || ncnn::moe::test_latent_attention()
            || ncnn::moe::test_gated_delta_and_mamba2()
-           || ncnn::moe::test_gated_residual_and_hyper_connection();
+           || ncnn::moe::test_gated_residual_and_hyper_connection()
+           || ncnn::moe::test_qsa_cache_growth();
 }

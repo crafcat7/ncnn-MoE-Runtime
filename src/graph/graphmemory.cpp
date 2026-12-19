@@ -6,7 +6,6 @@
 #include <map>
 #include <numeric>
 #include <queue>
-#include <set>
 #include <string>
 #include <utility>
 
@@ -38,10 +37,9 @@ struct DeviceState
 
 static bool graph_memory_align(uint64_t offset, uint64_t alignment, uint64_t& aligned) noexcept
 {
-    const uint64_t remainder = offset % alignment;
-    const uint64_t padding = remainder == 0 ? 0 : alignment - remainder;
-    if (padding > std::numeric_limits<uint64_t>::max() - offset) return false;
-    aligned = offset + padding;
+    const uint64_t mask = alignment - 1;
+    if (offset > UINT64_MAX - mask) return false;
+    aligned = (offset + mask) & ~mask;
     return true;
 }
 
@@ -126,16 +124,21 @@ static Result<uint64_t> graph_memory_allocate(DeviceState& state, const GraphMem
 Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
                                           Span<const GraphMemorySubmission> submissions)
 {
-    std::set<std::pair<uint32_t, uint32_t>> identities;
+    std::vector<std::pair<uint32_t, uint32_t>> ids;
+    ids.reserve(buffers.size());
     for (const GraphMemoryBuffer& buffer : buffers)
     {
         if (buffer.first_node > buffer.last_node)
             return Error{ErrorCode::InvalidArgument, "graph memory lifetime ends before it begins for buffer " + std::to_string(buffer.id)};
         if (buffer.alignment == 0 || (buffer.alignment & (buffer.alignment - 1)) != 0)
             return Error{ErrorCode::InvalidArgument, "graph memory alignment must be a nonzero power of two for buffer " + std::to_string(buffer.id)};
-        if (!identities.emplace(buffer.device_index, buffer.id).second)
-            return Error{ErrorCode::InvalidArgument, "duplicate graph memory buffer " + std::to_string(buffer.id) + " on device " + std::to_string(buffer.device_index)};
+        ids.emplace_back(buffer.device_index, buffer.id);
     }
+    std::sort(ids.begin(), ids.end());
+    const auto duplicate = std::adjacent_find(ids.begin(), ids.end());
+    if (duplicate != ids.end())
+        return Error{ErrorCode::InvalidArgument, "duplicate graph memory buffer " + std::to_string(duplicate->second) + " on device " + std::to_string(duplicate->first)};
+
     std::map<uint32_t, std::vector<GraphMemorySubmission>> device_submissions;
     for (const GraphMemorySubmission& submission : submissions)
     {
@@ -184,24 +187,28 @@ Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
     });
     GraphMemoryPlan plan;
     plan.allocations.resize(buffers.size());
-    std::map<uint32_t, DeviceState> devices;
-    for (size_t index : order)
+    // Sorting by device lets each arena retire before the next one starts.
+    for (size_t i = 0; i < order.size();)
     {
-        const GraphMemoryBuffer& buffer = buffers[index];
-        DeviceState& state = devices[buffer.device_index];
-        while (!state.live_ranges.empty() && state.live_ranges.top().last_node < buffer.first_node)
+        DeviceState state;
+        const uint32_t device = buffers[order[i]].device_index;
+        do
         {
-            const LiveRange expired = state.live_ranges.top();
-            state.live_ranges.pop();
-            graph_memory_free(state, expired.offset, expired.size);
-        }
-        auto offset = graph_memory_allocate(state, buffer);
-        if (!offset) return offset.error();
-        plan.allocations[index] = {buffer.id, buffer.device_index, offset.value(), buffer.size, buffer.first_node, buffer.last_node};
-        if (buffer.size != 0) state.live_ranges.push({buffer.last_node, offset.value(), buffer.size});
+            const size_t index = order[i++];
+            const auto& buffer = buffers[index];
+            while (!state.live_ranges.empty() && state.live_ranges.top().last_node < buffer.first_node)
+            {
+                const auto expired = state.live_ranges.top();
+                state.live_ranges.pop();
+                graph_memory_free(state, expired.offset, expired.size);
+            }
+            auto offset = graph_memory_allocate(state, buffer);
+            if (!offset) return offset.error();
+            plan.allocations[index] = {buffer.id, device, offset.value(), buffer.size, buffer.first_node, buffer.last_node};
+            if (buffer.size) state.live_ranges.push({buffer.last_node, offset.value(), buffer.size});
+        } while (i < order.size() && buffers[order[i]].device_index == device);
+        plan.devices.push_back({device, state.peak_size});
     }
-    for (const auto& device : devices)
-        plan.devices.push_back({device.first, device.second.peak_size});
     return plan;
 }
 

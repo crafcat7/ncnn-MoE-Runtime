@@ -14,6 +14,7 @@ namespace ncnn {
 namespace moe {
 
 class DeviceTensor_vulkan;
+class VkHostOutput;
 class VulkanContext;
 struct CompiledModel;
 struct CompiledLayerPlan;
@@ -27,6 +28,10 @@ public:
     ~GpuSegmentWorkspace_vulkan();
     void reset();
     void reserve_host_output(uint64_t slot_capacity) noexcept;
+#if NCNN_MOE_WITH_VULKAN
+    NCNN_MOE_NODISCARD VkWorkspaceUsage submission_usage() const noexcept;
+    NCNN_MOE_NODISCARD const VkHostOutput* host_output() const noexcept;
+#endif
     NCNN_MOE_NODISCARD bool active() const noexcept;
     NCNN_MOE_NODISCARD uint64_t allocated_bytes() const noexcept;
     NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_input() const noexcept;
@@ -39,8 +44,6 @@ private:
     class Implementation;
     std::unique_ptr<Implementation> d;
 };
-
-NCNN_MOE_NODISCARD uint32_t resident_chunk_layers(const CompiledModel& model, uint32_t rows) noexcept;
 
 // A model-neutral device segment can continue through resident dense or routed
 // FFNs, or end at a host ExpertStore boundary with validated compact routes.
@@ -60,9 +63,9 @@ public:
     NCNN_MOE_NODISCARD static Result<uint32_t> continuation_target(const CompiledModel& model, uint32_t expert_node_id,
                                                                    uint32_t& fence_id);
 
-    // Execute an admitted resident chain. Cache pointers are layer-major,
-    // with one entry per input row. Routed layers require layer-major options;
-    // an all-dense chain also accepts an empty options span.
+    // Each session supplies one start position and one cache per layer.
+    // Prefill records consecutive rows of one session. Batched decode
+    // records one row per session. Caches and route options are layer-major.
     // The owner submits bounded recording chunks and validates each fence
     // before publishing cache state. Hidden remains on the device between chunks.
     NCNN_MOE_NODISCARD static bool forward_resident(const CompiledModel& model, const ActivationBuffer& initial_hidden,

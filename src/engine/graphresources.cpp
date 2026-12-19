@@ -1,10 +1,13 @@
 #include "graphresources.h"
+#include "expertbackend.h"
 
+#include "backends/vulkan/net/memory.h"
 #include "backends/vulkan/net/model.h"
 #include "backends/vulkan/net/segment.h"
 #include "backends/vulkan/expert/bank.h"
 #include "backends/vulkan/vulkan.h"
 #include "backends/vulkan/core/context.h"
+#include "backends/vulkan/core/kv_alloc.h"
 #include "graph/compiledmodel.h"
 #include "kernels/qnk.h"
 #include "storage/expertcache.h"
@@ -23,57 +26,182 @@
 namespace ncnn {
 namespace moe {
 
-static std::map<uint32_t, GpuResourceRequest> graph_resource_requests(const ModelGraphMemoryPlan& graph, uint32_t sessions)
+#if NCNN_MOE_WITH_VULKAN
+// Serialize graph allocations per GPU across runtimes. Release the mutex
+// before calling the driver or reclaiming KV buffers.
+static Mutex graph_alloc_mutex;
+static ConditionVariable graph_alloc_ready;
+static std::map<uint32_t, bool> graph_alloc_busy;
+
+static void release_graph_devices(const std::vector<uint32_t>& devices)
 {
-    std::map<uint32_t, GpuResourceRequest> requests;
-    for (const GraphMemoryDevice& device : graph.prefill.devices)
-        requests[device.device_index].workspace_size = device.peak_size;
-    for (const GraphMemoryDevice& device : graph.decode.devices)
-    {
-        // Decode already describes the complete multi-sequence graph. Divide
-        // its peak before applying the per-Session ledger multiplier below.
-        const uint64_t per_session = device.peak_size / sessions + (device.peak_size % sessions != 0);
-        requests[device.device_index].workspace_size = std::max(requests[device.device_index].workspace_size, per_session);
-    }
-    for (const GraphMemoryDevice& device : graph.session_state)
-        requests[device.device_index].session_state_size = device.peak_size;
-    return requests;
+    graph_alloc_mutex.lock();
+    for (uint32_t device : devices)
+        graph_alloc_busy.at(device) = false;
+    graph_alloc_ready.broadcast();
+    graph_alloc_mutex.unlock();
 }
 
-static Result<void> allocate_graph_resources(const CompiledModel& model,
-                                             const std::map<uint32_t, GpuResourceRequest>& requests,
-                                             uint32_t sessions,
-                                             std::vector<GpuResourcePlan>* initial_resources)
+static GpuResourceSnapshot live_heap(const ncnn::VulkanDevice* gpu, uint32_t device)
 {
+    return {device, static_cast<uint64_t>(gpu->get_heap_budget()) * 1024 * 1024,
+            static_cast<uint64_t>(gpu->get_heap_usage()) * 1024 * 1024};
+}
+
+static uint64_t pending_cache(const CompiledModel& model, const GpuResourcePlan& resource)
+{
+    const uint64_t cached = model.expert_backend ? model.expert_backend->cache_physical_bytes(resource.initial.device_index) : 0;
+    return resource.expert_cache_reserve - std::min(cached, resource.expert_cache_reserve);
+}
+
+struct GraphReservation
+{
+    std::shared_ptr<VulkanContext> context;
+    size_t index;
+    uint64_t bytes;
+    uint64_t limit;
+    const GpuResourceRequest* request;
+};
+
+static Result<void> reserve_buffers(GraphResources& graph, const CompiledModel& model,
+                                    const std::map<uint32_t, GpuResourceRequest>& requests, uint32_t sessions,
+                                    bool& allocation_started, std::vector<GpuResourcePlan>* initial)
+{
+    const auto& devices = initial ? *initial : model.memory_plan.gpu_devices;
+    std::vector<GraphReservation> reservations;
+    reservations.reserve(requests.size());
     for (const auto& entry : requests)
     {
         const uint32_t device = entry.first;
-        const GpuResourceRequest& request = entry.second;
-        if (request.session_state_size > std::numeric_limits<uint64_t>::max() - request.workspace_size
-            || request.session_state_size + request.workspace_size > std::numeric_limits<uint64_t>::max() / sessions)
+        const auto& request = entry.second;
+        uint64_t size = 0;
+        if (!request.get_execution_size(sessions, size))
             return Error{ErrorCode::InvalidArgument, "GPU graph memory size overflows"};
-        const uint64_t size = (request.session_state_size + request.workspace_size) * sessions;
-        if (size == 0)
+        if (!size)
             continue;
-        auto allocated = reserve_vulkan_graph_compute(model.vulkan_runtime, device, model.opt.optimization_flags, size);
-        if (!allocated)
-            return Error{allocated.error().code, "GPU graph allocation failed on device " + std::to_string(device) + ": " + allocated.error().message};
-        if (!initial_resources)
-            continue;
-        auto resource = std::find_if(initial_resources->begin(), initial_resources->end(), [device](const GpuResourcePlan& plan) {
+        auto resource = std::find_if(devices.begin(), devices.end(), [&](const GpuResourcePlan& plan) {
             return plan.initial.device_index == device;
         });
-        if (resource == initial_resources->end())
+        if (resource == devices.end())
             return Error{ErrorCode::InternalError, "GPU graph device is missing from the resource plan"};
-        resource->admitted.session_state_size = request.session_state_size;
-        resource->admitted.workspace_size = request.workspace_size;
-        // A successful reservation covers the complete execution capacity,
-        // including any free preparation backing reused by the arena.
-        const VulkanGraphArenaSize& physical = allocated.value();
-        const uint64_t compute_physical_size = physical.total_physical_size - physical.preparation_physical_size;
-        resource->allocated_execution_size = std::max(size, compute_physical_size);
+        auto context = initial ? VulkanContext::acquire(device, model.vulkan_runtime, model.opt.optimization_flags)
+                               : VulkanContext::find(device, model.vulkan_runtime, model.opt.optimization_flags);
+        VkGraphGrowth growth;
+        if (!context || !context->blob_allocator()->get_growth(size, growth))
+            return Error{ErrorCode::InternalError, "cannot query GPU graph allocation on device " + std::to_string(device)};
+        if (!initial && size <= growth.reserved_bytes)
+            continue;
+        const uint64_t required = std::max(size, growth.required_bytes - growth.preparation_bytes);
+        const uint64_t extra = growth.required_bytes - std::min(growth.current_bytes, growth.required_bytes);
+        GpuExecutionBudget budget{};
+        const auto check_budget = [&]() {
+            return resource->get_budget(live_heap(context->device(), device), 0, pending_cache(model, *resource), budget)
+                   && required <= budget.total && extra <= budget.additional;
+        };
+        // Only real releases can create live headroom. A cache quota or a
+        // borrowed entry cannot be counted as free memory.
+        bool fits_budget = check_budget();
+        if (!fits_budget && required <= budget.total && extra > budget.additional && context->kv_allocator()
+            && context->kv_allocator()->reclaim(extra - budget.additional))
+            fits_budget = check_budget();
+        if (!fits_budget)
+            return Error{ErrorCode::InvalidArgument, "GPU graph budget exceeded on device " + std::to_string(device)
+                                                         + " (required=" + std::to_string(required) + ", available=" + std::to_string(budget.total)
+                                                         + ", additional=" + std::to_string(extra) + ", live_available=" + std::to_string(budget.additional) + ")"};
+        // An execution may borrow an empty block before reserve. Bound
+        // both the resulting total and the extra backing needed during growth.
+        const uint64_t limit = std::min(saturating_add_u64(budget.total, growth.preparation_bytes),
+                                        saturating_add_u64(growth.current_bytes, std::min(growth.new_block_bytes, budget.additional)));
+        reservations.push_back({std::move(context), static_cast<size_t>(resource - devices.begin()), size, limit, &request});
+    }
+    if (reservations.empty())
+        return {};
+    if (initial)
+        graph.contexts.reserve(reservations.size());
+    allocation_started = true;
+
+    // Update the plan only after all devices succeed. The next reservation
+    // accounts for any buffers allocated before a failure.
+    for (auto& item : reservations)
+    {
+        auto* pool = item.context->blob_allocator();
+        auto* kv = item.context->kv_allocator();
+        uint64_t* committed = initial ? &item.bytes : nullptr;
+        bool ok = pool->reserve(item.bytes, item.limit, committed);
+        if (!ok && kv && kv->reclaim(item.bytes))
+            ok = pool->reserve(item.bytes, item.limit, committed);
+        if (!ok)
+            return Error{ErrorCode::InternalError, "Vulkan graph reservation failed for device "
+                                                       + std::to_string(devices[item.index].initial.device_index) + " (" + std::to_string(item.bytes) + " bytes)"};
+    }
+    if (initial)
+    {
+        for (auto& item : reservations)
+        {
+            auto& resource = (*initial)[item.index];
+            resource.allocated_execution_size = item.bytes;
+            resource.reserved.session_state_size = item.request->session_state_size;
+            resource.reserved.workspace_size = item.request->workspace_size;
+            resource.num_sessions = sessions;
+            graph.contexts.push_back(std::move(item.context));
+        }
     }
     return {};
+}
+#endif
+
+Result<void> GraphResources::reserve(const CompiledModel& model, const ModelGraphMemoryPlan& next,
+                                     bool& allocation_started, std::vector<GpuResourcePlan>* initial)
+{
+    const uint32_t sessions = std::max({1u, model.opt.num_concurrent_sessions, next.sequence_count});
+    const auto requests = next.requests(sessions);
+    if (requests.empty())
+        return {};
+#if NCNN_MOE_WITH_VULKAN
+    // Lock devices in the same order even when the default GPU is named twice.
+    std::vector<uint32_t> devices;
+    devices.reserve(requests.size());
+    for (const auto& request : requests)
+        devices.push_back(request.first == automatic_vulkan_device_index ? get_default_gpu_index() : request.first);
+    std::sort(devices.begin(), devices.end());
+    devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+
+    graph_alloc_mutex.lock();
+    try
+    {
+        // Allocate all map entries before marking any device busy.
+        for (uint32_t device : devices)
+            graph_alloc_busy.emplace(device, false);
+    }
+    catch (...)
+    {
+        graph_alloc_mutex.unlock();
+        throw;
+    }
+    for (uint32_t device : devices)
+    {
+        bool& busy = graph_alloc_busy.at(device);
+        while (busy)
+            graph_alloc_ready.wait(graph_alloc_mutex);
+        busy = true;
+    }
+    graph_alloc_mutex.unlock();
+
+    Result<void> ret;
+    try
+    {
+        ret = reserve_buffers(*this, model, requests, sessions, allocation_started, initial);
+    }
+    catch (...)
+    {
+        release_graph_devices(devices);
+        throw;
+    }
+    release_graph_devices(devices);
+    return ret;
+#else
+    return Error{ErrorCode::UnsupportedModel, "Vulkan support is disabled in this build"};
+#endif
 }
 
 static Result<void> prepare_graph(CompiledModel& model,
@@ -84,22 +212,12 @@ static Result<void> prepare_graph(CompiledModel& model,
     if (prefill_rows == 0 || plan.prefill_rows != prefill_rows || plan.sequence_count != sessions)
         return Error{ErrorCode::InvalidArgument, "GPU graph memory plan does not match the requested shape"};
     auto resources = std::make_shared<GraphResources>();
-    const auto requests = graph_resource_requests(plan, sessions);
-    for (const auto& entry : requests)
-    {
-        const uint32_t device = entry.first;
-        const GpuResourceRequest& request = entry.second;
-        if (request.workspace_size == 0 && request.session_state_size == 0)
-            continue;
-        auto context = retain_vulkan_graph_context(model.vulkan_runtime, device, model.opt.optimization_flags);
-        if (!context)
-            return Error{ErrorCode::InternalError, "cannot create the planned GPU graph resource domain"};
-        resources->contexts.push_back(std::move(context));
-    }
-    auto allocated = allocate_graph_resources(model, requests, sessions, &model.memory_plan.gpu_devices);
-    if (!allocated)
-        return allocated.error();
+    bool allocation_started = false;
+    auto ret = resources->reserve(model, plan, allocation_started, &model.memory_plan.gpu_devices);
+    if (!ret)
+        return ret.error();
     resources->plan = std::move(plan);
+    resources->generation = 1;
     resources->resident_submission_rows.store(static_cast<int32_t>(model.resident_submission_rows));
     model.graph_resources = std::move(resources);
     return {};
@@ -238,20 +356,9 @@ static Result<ExpertBankWeights_vulkan> load_bank_expert(uint32_t id, void* user
     return weights;
 }
 
-static GpuResourceSnapshot bank_live_resources(const CompiledModel& model, uint32_t device)
-{
-    GpuResourceSnapshot result{device, 0, 0};
-    const auto context = VulkanContext::find(device, model.vulkan_runtime, model.opt.optimization_flags);
-    if (context)
-    {
-        result.heap_budget = static_cast<uint64_t>(context->device()->get_heap_budget()) * 1024 * 1024;
-        result.heap_usage = static_cast<uint64_t>(context->device()->get_heap_usage()) * 1024 * 1024;
-    }
-    return result;
-}
 #endif
 
-Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_rows, uint64_t expert_budget)
+Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, uint64_t expert_budget)
 {
     if (!model.gpu_expert_banks.empty())
         return Error{ErrorCode::InvalidArgument, "resident Expert banks have already been prepared"};
@@ -259,393 +366,383 @@ Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_r
     auto valid = model.net.validate_order();
     if (!valid) return valid.error();
     const bool residual = model.gated_residual_chain;
-    if (residual || bank_chain_supported(model))
-    {
-        if (model.net.layer_plans.empty() || has_flag(model.opt.flags, OptionDisableGpuExpertExecution))
-            return {};
-        const uint32_t device = model.net.layer_plans.front().vulkan_device_index;
-        const auto context = residual ? VulkanContext::acquire(device, model.vulkan_runtime, model.opt.optimization_flags)
-                                      : model.gpu_head->context();
-        if (!context)
-            return {};
-        uint64_t total = 0, lease_capacity = 0;
-        std::vector<ExpertBankPlan_vulkan> plans;
-        plans.reserve(model.net.layer_plans.size());
-        std::vector<ExpertBankWeights_vulkan> experts;
-        bool supported = true;
-        for (const CompiledLayerPlan& layer : model.net.layer_plans)
-        {
-            if (layer.vulkan_device_index != device)
-            {
-                supported = false;
-                break;
-            }
-            if (layer.dense_ffn.down_weight != invalid_tensor_handle || layer.moe.experts.empty())
-            {
-                plans.emplace_back();
-                continue;
-            }
-            experts.clear();
-            experts.reserve(layer.moe.experts.size());
-            for (const ExpertPlan& expert : layer.moe.experts)
-            {
-                experts.push_back(bank_expert_weights(model, expert));
-                const auto& weights = experts.back();
-                if (!deferred_bank_weight(weights.gate_up) && !deferred_bank_weight(weights.up)
-                    && !deferred_bank_weight(weights.down))
-                    continue;
-                if (!weights.gate_up || !weights.down || !weights.gate_up->mxfp4_file_storage
-                    || !weights.down->mxfp4_file_storage || (weights.up && !weights.up->mxfp4_file_storage))
-                {
-                    supported = false;
-                    break;
-                }
-                uint64_t elements = 0;
-                for (const TensorData* matrix : {weights.gate_up, weights.up, weights.down})
-                    if (matrix)
-                    {
-                        if (matrix->element_count() > (UINT64_MAX - elements))
-                            return Error{ErrorCode::InvalidModel, "resident Expert loading size overflows"};
-                        elements += matrix->element_count();
-                    }
-                if (elements > UINT64_MAX / (2 * sizeof(float)))
-                    return Error{ErrorCode::InvalidModel, "resident Expert loading size overflows"};
-                // Sequential loading holds the gate/down and up/down leases together.
-                lease_capacity = std::max(lease_capacity, elements * (2 * sizeof(float)));
-            }
-            if (!supported)
-                break;
-            auto plan = ExpertBank_vulkan::plan(experts, context);
-            if (!plan)
-            {
-                if (plan.error().code != ErrorCode::UnsupportedModel) return plan.error();
-                supported = false;
-                break;
-            }
-            if (plan.value().input_columns != model.descriptor.hidden_size || plan.value().output_columns != model.descriptor.hidden_size)
-            {
-                supported = false;
-                break;
-            }
-            if (plan.value().physical_size > UINT64_MAX - total)
-                return Error{ErrorCode::InvalidModel, "resident Expert bank physical size overflows"};
-            total += plan.value().physical_size;
-            plans.emplace_back(std::move(plan).value());
-        }
-        const bool fits_budget = supported && (expert_budget == 0 || total <= expert_budget);
-        if (residual)
-        {
-            // The streaming cache is already configured for unsupported prefill shapes.
-            const uint64_t headroom = UINT64_C(512) * 1024 * 1024;
-            const GpuResourceSnapshot live = bank_live_resources(model, device);
-            if (!fits_budget || !total || live.heap_usage >= live.heap_budget
-                || live.heap_budget - live.heap_usage <= headroom
-                || total > live.heap_budget - live.heap_usage - headroom)
-                return {};
-        }
-        else if (fits_budget)
-        {
-            // Keep the full plan metadata visible to the resident memory plan;
-            // the selected prefix is truncated below.
-            model.gpu_expert_bank_plans = plans;
-            // Layers per resident command buffer = resident_submission_rows / rows.
-            // Plan against base_rows directly: append_graph_region_memory already
-            // derives each chunk's layer grouping from resident_submission_rows,
-            // so passing resident_submission_rows as prefill_rows would reserve
-            // a fictitious (base_rows * layers)-row LM-head and scratch arena.
-            uint32_t layers = static_cast<uint32_t>(std::min<size_t>(32u, std::max<size_t>(1u, plans.size())));
-            const uint32_t base_rows = std::max(1u, prefill_rows);
-            const auto live_before = bank_live_resources(model, device);
-            const auto fit_devices = model.memory_plan.gpu_devices;
-            const auto fit_device = std::find_if(fit_devices.begin(), fit_devices.end(),
-                                                 [&](const GpuResourcePlan& item) { return item.initial.device_index == device; });
-            const uint64_t initial_free = fit_device != fit_devices.end()
-                                                  && fit_device->initial.heap_budget > fit_device->initial.heap_usage
-                                              ? fit_device->initial.heap_budget - fit_device->initial.heap_usage
-                                              : 0;
-            const uint64_t live_free = live_before.heap_budget != 0
-                                           ? (live_before.heap_budget > live_before.heap_usage
-                                                  ? live_before.heap_budget - live_before.heap_usage
-                                                  : 0)
-                                           : initial_free;
-            // Weights-First: reserve full Expert Banks + headroom before
-            // granting extra compute arena budget for multi-layer coalescing.
-            const uint64_t bank_headroom = UINT64_C(256) * 1024 * 1024;
-            const uint64_t max_coalesce_arena = UINT64_C(512) * 1024 * 1024;
-            const uint64_t bank_need = total <= std::numeric_limits<uint64_t>::max() - bank_headroom
-                                           ? total + bank_headroom
-                                           : std::numeric_limits<uint64_t>::max();
-            const uint64_t after_banks = live_free > bank_need ? live_free - bank_need : 0;
-            const uint64_t compute_budget = std::min(after_banks, max_coalesce_arena);
-            const uint32_t sessions = std::max(1u, model.opt.num_concurrent_sessions);
-            for (;;)
-            {
-                model.resident_submission_rows = base_rows <= std::numeric_limits<uint32_t>::max() / layers
-                                                     ? base_rows * layers
-                                                     : base_rows;
-                // The plan grows with the grouping, so verify it fits within the
-                // weights-first compute budget and step back instead of starving banks.
-                const auto planned = plan_model_graph_memory(model, base_rows, sessions);
-                if (planned)
-                {
-                    const auto fit_requests = graph_resource_requests(planned.value(), sessions);
-                    const auto fit_request = fit_requests.find(device);
-                    const uint64_t plan_bytes = fit_request == fit_requests.end()
-                                                    ? 0
-                                                    : (fit_request->second.session_state_size
-                                                       + fit_request->second.workspace_size)
-                                                          * sessions;
-                    if (fit_request == fit_requests.end() || (live_free == 0 && fit_device == fit_devices.end())
-                        || plan_bytes <= compute_budget)
-                        break;
-                }
-                if (layers <= 1)
-                    break;
-                layers /= 2;
-            }
-            auto graph = plan_model_graph_memory(model, base_rows, std::max(1u, model.opt.num_concurrent_sessions));
-            if (!graph) return graph.error();
-            auto candidate = model.memory_plan.gpu_devices;
-            auto resource = std::find_if(candidate.begin(), candidate.end(), [&](const GpuResourcePlan& item) { return item.initial.device_index == device; });
-            const auto requests = graph_resource_requests(graph.value(), std::max(1u, model.opt.num_concurrent_sessions));
-            const auto request = requests.find(device);
-            bool fits = resource != candidate.end() && request != requests.end();
-            uint64_t bank_total = total;
-            size_t bank_layers = plans.size();
-            if (fits)
-            {
-                resource->expert_cache_reserve = 0;
-                resource->admitted.session_state_size = request->second.session_state_size;
-                resource->admitted.workspace_size = request->second.workspace_size;
-                // Baseline estimates and actual free heap are independent.
-                // The former also supports direct compiler byte allowances;
-                // actual usage is never compared with an artificial budget.
-                const GpuResourceSnapshot baseline{device, resource->initial.heap_budget, resource->initial.heap_usage};
-                const auto live = bank_live_resources(model, device);
-                const uint64_t execution = std::max(gpu_exec_reserve(*resource), resource->allocated_execution_size);
-                const uint64_t pending = execution - resource->allocated_execution_size;
-                // Bank admission leaves headroom for the attention/FFN groups
-                // that are committed after the bank. A partial chain also keeps
-                // room for the streaming cache used by its tail layers.
-                const uint64_t bank_headroom = UINT64_C(256) * 1024 * 1024;
-                const uint64_t streaming_reserve = UINT64_C(1024) * 1024 * 1024;
-                const bool free_heap = live.heap_usage <= live.heap_budget
-                                       && pending <= live.heap_budget - live.heap_usage;
-                const uint64_t available = free_heap ? live.heap_budget - live.heap_usage - pending : 0;
-                uint64_t maximum = free_heap && available > bank_headroom ? available - bank_headroom : 0;
-                if (expert_budget != 0)
-                    maximum = std::min(maximum, expert_budget);
-                const auto fit_prefix = [&](uint64_t budget, uint64_t& bytes, size_t& count) {
-                    bytes = 0;
-                    count = 0;
-                    for (size_t index = 0; index < plans.size(); ++index)
-                    {
-                        const uint64_t size = plans[index].physical_size;
-                        if (size != 0 && (size > budget || bytes > budget - size))
-                            break;
-                        bytes += size;
-                        count = index + 1;
-                    }
-                };
-                uint64_t prefix = 0;
-                size_t prefix_layers = 0;
-                fit_prefix(maximum, prefix, prefix_layers);
-                if (prefix_layers != plans.size())
-                {
-                    maximum = maximum > streaming_reserve ? maximum - streaming_reserve : 0;
-                    fit_prefix(maximum, prefix, prefix_layers);
-                    // The ordinary tail path owns dense FFNs. A bank can only
-                    // cover a prefix, so keep partial banks dense-free after it.
-                    for (size_t index = prefix_layers; index < plans.size(); ++index)
-                        if (model.net.layer_plans[index].dense_ffn.down_weight != invalid_tensor_handle)
-                        {
-                            prefix = 0;
-                            prefix_layers = 0;
-                            break;
-                        }
-                }
-                if (prefix_layers != plans.size())
-                {
-                    for (size_t index = prefix_layers; index < plans.size(); ++index)
-                        plans[index] = ExpertBankPlan_vulkan{};
-                    bank_total = prefix;
-                    bank_layers = prefix_layers;
-                }
-                fits = prefix_layers != 0 && free_heap && available > bank_headroom
-                       && bank_total <= maximum
-                       && can_admit_gpu_resources(*resource, baseline, {bank_total, 0, 0});
-                if (fits)
-                    model.resident_bank_layers = static_cast<uint32_t>(bank_layers);
-            }
-            if (fits)
-            {
-                // Selection ends here. All subsequent failures are terminal;
-                // no partially prepared bank is changed to streaming/CPU.
-                model.memory_plan.gpu_devices = std::move(candidate);
-                model.gpu_expert_bank_plans = plans;
-                auto prepared = prepare_graph(model, base_rows, std::move(graph).value());
-                if (!prepared) return prepared.error();
-                const auto live = bank_live_resources(model, device);
-                if (live.heap_usage > live.heap_budget || bank_total > live.heap_budget - live.heap_usage)
-                    return Error{ErrorCode::InvalidArgument, "selected resident Expert banks exceed the live GPU budget after graph reservation"};
-                total = bank_total;
-            }
-            else
-            {
-                model.gpu_expert_bank_plans.clear();
-                model.resident_bank_layers = 0;
-                model.resident_submission_rows = 0;
-                return prepare_graph(model, prefill_rows);
-            }
-        }
-        else
-        {
-            return prepare_graph(model, prefill_rows);
-        }
+    if (!residual && !bank_chain_supported(model))
+        return prepare_graph(model, prefill_rows);
 
-        std::unique_ptr<ExpertCache> cache;
-        if (lease_capacity)
-            cache.reset(new ExpertCache(lease_capacity, 1, {}, model.opt.expert_io_mode));
-        std::vector<std::shared_ptr<ExpertBank_vulkan>> banks(plans.size());
-        uint64_t physical = 0;
-        for (size_t i = 0; i < plans.size(); ++i)
-        {
-            if (!plans[i].physical_size)
-                continue;
-            BankLoader load = {model, model.net.layer_plans[i], cache.get(), {}, {}};
-            auto bank = ExpertBank_vulkan::create(plans[i], context, load_bank_expert, &load);
-            if (!bank)
-                return Error{bank.error().code, "resident Expert bank layer " + std::to_string(i) + ": " + bank.error().message};
-            if (bank.value()->physical_size() > UINT64_MAX - physical)
-                return Error{ErrorCode::InvalidModel, "resident Expert bank physical size overflows"};
-            physical += bank.value()->physical_size();
-            banks[i] = std::move(bank).value();
-        }
-        if (physical != total)
-            return Error{ErrorCode::InternalError, "selected resident Expert bank allocation does not match its admitted size"};
-        for (auto& item : model.memory_plan.gpu_devices)
-            if (item.initial.device_index == device) commit_gpu_resources(item, {physical, 0, 0});
-        model.gpu_expert_bank_plans = std::move(plans);
-        model.gpu_expert_banks = std::move(banks);
-        model.gpu_expert_bank_size = physical;
-        if (!residual)
-        {
-            model.expert_backend.reset();
-            model.expert_cache.reset();
-            model.opt.expert_gpu_cache_size = model.opt.expert_gpu_victim_cache_size = 0;
-        }
+    if (model.net.layer_plans.empty() || has_flag(model.opt.flags, OptionDisableGpuExpertExecution))
         return {};
-    }
-#else
-    (void)expert_budget;
-#endif
-    return prepare_graph(model, prefill_rows);
-}
-
-static Result<uint64_t> ensure_graph_locked(const CompiledModel& model,
-                                            GraphResources& resources,
-                                            uint64_t rows,
-                                            uint64_t context_tokens,
-                                            uint32_t sequence_count)
-{
-    if (model.memory_plan.gpu_devices.empty())
-        return resources.plan.host_output_slot_size;
-    // The row count may decrease when context grows. Read the shape under one
-    // lock so concurrent Sessions cannot combine dimensions from two plans.
-    if (rows <= resources.plan.prefill_rows && context_tokens <= resources.plan.context_tokens
-        && sequence_count <= resources.plan.sequence_count)
-        return resources.plan.host_output_slot_size;
-    // Replan the requested shape, not the Cartesian product of all historic
-    // maxima. A long-context decode can reuse a larger short-context prefill
-    // arena without reserving a fictitious long-context 512-row prefill.
-    const uint32_t next_rows = std::max(1u, static_cast<uint32_t>(rows));
-    uint32_t next_context = std::max(1u, next_rows);
-    while (next_context < context_tokens)
+    const uint32_t device = model.net.layer_plans.front().vulkan_device_index;
+    const auto context = residual ? VulkanContext::acquire(device, model.vulkan_runtime, model.opt.optimization_flags)
+                                  : model.gpu_head->context();
+    if (!context)
+        return {};
+    uint64_t total = 0, lease_capacity = 0;
+    std::vector<ExpertBankPlan_vulkan> candidates;
+    candidates.reserve(model.net.layer_plans.size());
+    std::vector<ExpertBankWeights_vulkan> experts;
+    bool supported = true;
+    for (const CompiledLayerPlan& layer : model.net.layer_plans)
     {
-        if (next_context > std::numeric_limits<uint32_t>::max() / 2)
+        if (layer.vulkan_device_index != device)
         {
-            next_context = static_cast<uint32_t>(context_tokens);
+            supported = false;
             break;
         }
-        next_context *= 2;
-    }
-    const uint32_t next_sessions = std::max(sequence_count, resources.plan.sequence_count);
-    uint32_t candidate_sub_rows = static_cast<uint32_t>(resources.resident_submission_rows.load());
-    if (candidate_sub_rows == 0)
-        candidate_sub_rows = model.resident_submission_rows;
-    for (;;)
-    {
-        auto plan = plan_model_graph_memory(model, next_rows, next_sessions, next_context, candidate_sub_rows);
-        if (!plan)
-            return plan.error();
-        // Published host outputs may outlive a smaller-row context replan. Keep
-        // each workspace's already-admitted slot capacity until model teardown.
-        plan.value().host_output_slot_size = std::max(plan.value().host_output_slot_size, resources.plan.host_output_slot_size);
-        plan.value().host_output_workspace_size = std::max(plan.value().host_output_workspace_size, resources.plan.host_output_workspace_size);
-        const uint32_t sessions = std::max({1u, model.opt.num_concurrent_sessions, plan.value().sequence_count});
-        const auto requests = graph_resource_requests(plan.value(), sessions);
-        auto allocated = allocate_graph_resources(model, requests, sessions, nullptr);
-        if (allocated)
+        if (layer.dense_ffn.down_weight != invalid_tensor_handle || layer.moe.experts.empty())
         {
-            if (candidate_sub_rows != 0)
-                resources.resident_submission_rows.store(static_cast<int32_t>(candidate_sub_rows));
-            resources.plan = std::move(plan).value();
-            return resources.plan.host_output_slot_size;
-        }
-        if (candidate_sub_rows > next_rows)
-        {
-            candidate_sub_rows = std::max(next_rows, candidate_sub_rows / 2);
+            candidates.emplace_back();
             continue;
         }
-        // Replanning may have released obsolete free arena backing. Keep the
-        // host-output capacity, but force the next request to reserve again.
-        resources.plan.prefill_rows = 0;
-        return Error{allocated.error().code,
-                     allocated.error().message
-                         + " (rows=" + std::to_string(next_rows)
-                         + ", context=" + std::to_string(next_context)
-                         + ", submission_rows=" + std::to_string(candidate_sub_rows) + ")"};
+        experts.clear();
+        experts.reserve(layer.moe.experts.size());
+        for (const ExpertPlan& expert : layer.moe.experts)
+        {
+            experts.push_back(bank_expert_weights(model, expert));
+            const auto& weights = experts.back();
+            if (!deferred_bank_weight(weights.gate_up) && !deferred_bank_weight(weights.up)
+                && !deferred_bank_weight(weights.down))
+                continue;
+            if (!weights.gate_up || !weights.down || !weights.gate_up->mxfp4_file_storage
+                || !weights.down->mxfp4_file_storage || (weights.up && !weights.up->mxfp4_file_storage))
+            {
+                supported = false;
+                break;
+            }
+            uint64_t elements = 0;
+            for (const TensorData* matrix : {weights.gate_up, weights.up, weights.down})
+                if (matrix)
+                {
+                    if (matrix->element_count() > (UINT64_MAX - elements))
+                        return Error{ErrorCode::InvalidModel, "resident Expert loading size overflows"};
+                    elements += matrix->element_count();
+                }
+            if (elements > UINT64_MAX / (2 * sizeof(float)))
+                return Error{ErrorCode::InvalidModel, "resident Expert loading size overflows"};
+            // Sequential loading holds the gate/down and up/down leases together.
+            lease_capacity = std::max(lease_capacity, elements * (2 * sizeof(float)));
+        }
+        if (!supported)
+            break;
+        auto plan = ExpertBank_vulkan::plan(experts, context);
+        if (!plan)
+        {
+            if (plan.error().code != ErrorCode::UnsupportedModel) return plan.error();
+            supported = false;
+            break;
+        }
+        if (plan.value().input_columns != model.descriptor.hidden_size || plan.value().output_columns != model.descriptor.hidden_size)
+        {
+            supported = false;
+            break;
+        }
+        if (plan.value().physical_size > UINT64_MAX - total)
+            return Error{ErrorCode::InvalidModel, "resident Expert bank physical size overflows"};
+        total += plan.value().physical_size;
+        candidates.emplace_back(std::move(plan).value());
+    }
+    if (!supported)
+        return residual ? Result<void>() : prepare_graph(model, prefill_rows);
+
+    auto& devices = model.memory_plan.gpu_devices;
+    const auto resource = std::find_if(devices.begin(), devices.end(), [device](const GpuResourcePlan& plan) {
+        return plan.initial.device_index == device;
+    });
+    if (resource == devices.end())
+        return residual ? Result<void>() : prepare_graph(model, prefill_rows);
+
+    GpuResourcePlan trial = *resource;
+    if (residual)
+    {
+        // A gated residual chain runs on one GPU and keeps its fallback cache.
+        const uint64_t cache = model.opt.expert_gpu_cache_size;
+        const uint64_t victim = model.opt.expert_gpu_victim_cache_size;
+        const uint64_t quota = saturating_add_u64(cache, victim);
+        if (!total || (expert_budget && (quota >= expert_budget || total > expert_budget - quota)))
+            return {};
+
+        trial.expert_cache_reserve = std::max(trial.expert_cache_reserve, saturating_add_u64(gpu_cache_limit(cache), victim));
+        const auto live = live_heap(context->device(), device);
+        const uint64_t available = trial.remaining_capacity(live, pending_cache(model, trial));
+        if (total > (expert_budget ? available : gpu_cache_target(available)))
+            return {};
+    }
+
+    auto& plans = model.gpu_expert_bank_plans;
+    plans.swap(candidates);
+    if (!residual)
+    {
+        const uint32_t rows = std::max(1u, prefill_rows);
+        const uint32_t sessions = std::max(1u, model.opt.num_concurrent_sessions);
+        const uint64_t max_workspace = UINT64_C(512) * 1024 * 1024;
+        model.resident_bank_layers = static_cast<uint32_t>(plans.size());
+        uint32_t group = std::min(32u, model.resident_bank_layers);
+        trial.num_sessions = sessions;
+        trial.expert_cache_reserve = 0;
+
+        // Reduce the submission group before moving layers to the streaming cache.
+        uint64_t tail = 0;
+        bool selected = false;
+        while (model.resident_bank_layers)
+        {
+            model.resident_submission_rows = rows <= UINT32_MAX / group ? rows * group : rows;
+            auto graph = plan_model_graph_memory(model, rows, sessions);
+            if (!graph)
+            {
+                if (group == 1)
+                    return graph.error();
+                group /= 2;
+                continue;
+            }
+
+            const auto requests = graph.value().requests(sessions);
+            const auto request = requests.find(device);
+            uint64_t execution = 0;
+            if (request == requests.end() || !request->second.get_execution_size(sessions, execution))
+                break;
+
+            trial.reserved.session_state_size = request->second.session_state_size;
+            trial.reserved.workspace_size = request->second.workspace_size;
+            const auto live = live_heap(context->device(), device);
+            const uint64_t available = trial.remaining_capacity(live, 0);
+            const uint64_t capacity = expert_budget ? std::min(available, expert_budget) : gpu_cache_target(available);
+            const auto& packed = graph.value().packed;
+            const bool fits_packed = !packed.fixed_bytes || saturating_add_u64(packed.fixed_bytes, packed.dynamic_bytes) <= packed.fallback_bytes;
+            // A dense chain can have zero bank bytes even when its workspace exceeds the heap.
+            const bool fits_bank = total ? total <= capacity : trial.check_budget(live, {});
+            if (group > 1 && (!fits_packed || execution > max_workspace || !fits_bank))
+            {
+                group /= 2;
+                continue;
+            }
+
+            if (total <= capacity && tail <= capacity - total)
+            {
+                trial.expert_cache_reserve = tail && expert_budget ? expert_budget - total : tail;
+                if (!trial.check_budget(live, {total, 0, 0}))
+                    break;
+
+                // Allocation failures after selection are terminal.
+                *resource = trial;
+                auto prepared = prepare_graph(model, rows, std::move(graph).value());
+                if (!prepared)
+                    return prepared.error();
+                if (!resource->check_budget(live_heap(context->device(), device), {total, 0, 0}))
+                    return Error{ErrorCode::InvalidArgument, "selected resident Expert banks exceed the live GPU budget after graph reservation"};
+                selected = true;
+                break;
+            }
+
+            // Tail layers share a cache. Replan the graph once the shorter
+            // prefix fits, since its workspace and packing may change.
+            do
+            {
+                const uint32_t i = model.resident_bank_layers - 1;
+                const uint64_t size = plans[i].physical_size;
+                const uint64_t reserve = size ? gpu_expert_layer_reserve(model, model.net.layer_plans[i]) : 0;
+                if (!reserve)
+                {
+                    model.resident_bank_layers = 0;
+                    break;
+                }
+                tail = std::max(tail, reserve);
+                total -= size;
+                plans[i] = ExpertBankPlan_vulkan{};
+                --model.resident_bank_layers;
+            } while (model.resident_bank_layers && (total > capacity || tail > capacity - total));
+        }
+        if (!selected)
+        {
+            plans.clear();
+            model.resident_bank_layers = 0;
+            model.resident_submission_rows = 0;
+            return prepare_graph(model, prefill_rows);
+        }
+    }
+
+    std::unique_ptr<ExpertCache> cache;
+    if (lease_capacity)
+        cache.reset(new ExpertCache(lease_capacity, 1, {}, model.opt.expert_io_mode));
+    std::vector<std::shared_ptr<ExpertBank_vulkan>> banks(plans.size());
+    uint64_t physical = 0;
+    for (size_t i = 0; i < plans.size(); ++i)
+    {
+        if (!plans[i].physical_size)
+            continue;
+        BankLoader load = {model, model.net.layer_plans[i], cache.get(), {}, {}};
+        auto bank = ExpertBank_vulkan::create(plans[i], context, load_bank_expert, &load);
+        if (!bank)
+            return Error{bank.error().code, "resident Expert bank layer " + std::to_string(i) + ": " + bank.error().message};
+        if (bank.value()->physical_size() > UINT64_MAX - physical)
+            return Error{ErrorCode::InvalidModel, "resident Expert bank physical size overflows"};
+        physical += bank.value()->physical_size();
+        banks[i] = std::move(bank).value();
+    }
+    if (physical != total)
+        return Error{ErrorCode::InternalError, "selected resident Expert bank allocation does not match its admitted size"};
+    resource->commit({physical, 0, 0});
+    model.gpu_expert_banks = std::move(banks);
+    model.gpu_expert_bank_size = physical;
+    if (!residual)
+    {
+        model.expert_backend.reset();
+        model.expert_cache.reset();
+        model.opt.expert_gpu_cache_size = model.opt.expert_gpu_victim_cache_size = 0;
+    }
+    return {};
+#else
+    (void)expert_budget;
+    return prepare_graph(model, prefill_rows);
+#endif
+}
+
+uint32_t CompiledModel::submission_rows() const noexcept
+{
+    // A copied model can narrow the limit of the shared arena.
+    const uint32_t live = graph_resources ? static_cast<uint32_t>(graph_resources->resident_submission_rows.load()) : 0;
+    if (!live)
+        return resident_submission_rows;
+    return resident_submission_rows ? std::min(live, resident_submission_rows) : live;
+}
+
+static Result<ModelGraphMemoryPlan> grow_graph(const CompiledModel& model, GraphResources& resources,
+                                               uint32_t rows, uint32_t context_tokens, uint32_t sequence_count,
+                                               uint32_t& submission_rows, bool& allocation_started, PrefillMode prefill)
+{
+    // Grow context capacity from the current row count. Using a previous
+    // prefill peak here would overestimate long-context decode memory.
+    uint32_t capacity = rows;
+    while (capacity < context_tokens)
+    {
+        if (capacity > std::numeric_limits<uint32_t>::max() / 2)
+        {
+            capacity = context_tokens;
+            break;
+        }
+        capacity *= 2;
+    }
+    const uint32_t sessions = std::max(sequence_count, resources.plan.sequence_count);
+    submission_rows = model.submission_rows();
+    for (;;)
+    {
+        auto plan = plan_model_graph_memory(model, rows, sessions, capacity, submission_rows, prefill);
+        if (!plan)
+            return plan.error();
+
+        // Published outputs can outlive a replan with fewer rows.
+        ModelGraphMemoryPlan& next = plan.value();
+        next.host_output_slot_size = std::max(next.host_output_slot_size, resources.plan.host_output_slot_size);
+        next.host_output_workspace_size = std::max(next.host_output_workspace_size, resources.plan.host_output_workspace_size);
+        auto ret = resources.reserve(model, next, allocation_started);
+        if (ret)
+            return plan;
+        if (submission_rows > rows)
+        {
+            submission_rows = std::max(rows, submission_rows / 2);
+            continue;
+        }
+        return Error{ret.error().code,
+                     ret.error().message
+                         + " (rows=" + std::to_string(rows)
+                         + ", context=" + std::to_string(capacity)
+                         + ", submission_rows=" + std::to_string(submission_rows) + ")"};
     }
 }
 
-Result<uint64_t> ensure_graph(const CompiledModel& model, uint64_t rows, uint64_t context_tokens, uint32_t sequence_count)
+Result<uint64_t> reserve_graph(const CompiledModel& model, uint64_t rows, uint64_t context_tokens, uint32_t sequence_count, PrefillMode prefill)
 {
-    // Direct compiler clients may manage allocation themselves. Runtime loads
-    // always initialize the shared graph resource domain before publishing.
+    // Direct compiler clients may manage their own allocations.
     if (!model.graph_resources)
         return uint64_t{0};
+    if (rows > UINT32_MAX || context_tokens > UINT32_MAX)
+        return Error{ErrorCode::InvalidArgument, "GPU graph shape exceeds 32-bit dimensions"};
+
+    // Host-only plans never grow after publication.
     GraphResources& resources = *model.graph_resources;
+    if (model.memory_plan.gpu_devices.empty())
+        return resources.plan.host_output_slot_size;
+
     resources.mutex.lock();
-    Result<uint64_t> result = Error{ErrorCode::InternalError, "ensure_graph failed"};
+    while (resources.growing)
+        resources.ready.wait(resources.mutex);
+
+    const auto& current = resources.plan;
+    const bool logits_fit = !current.packed.logits_rows || prefill == PrefillMode::LastLogits
+                            || ((model.gated_residual_chain || prefill == PrefillMode::AllLogits) && rows <= current.packed.logits_rows);
+    if (logits_fit && current.prefill_rows && rows <= current.prefill_rows && context_tokens <= current.context_tokens
+        && sequence_count <= current.sequence_count)
+    {
+        const uint64_t slot_size = current.host_output_slot_size;
+        resources.mutex.unlock();
+        return slot_size;
+    }
+
+    // Keep the old plan readable while one thread grows the device buffers.
+    resources.growing = true;
+    resources.mutex.unlock();
+    bool allocation_started = false;
+    uint32_t submission_rows = 0;
+    Result<ModelGraphMemoryPlan> plan = ModelGraphMemoryPlan{};
+    std::string reason;
     try
     {
-        result = ensure_graph_locked(model, resources, rows, context_tokens, sequence_count);
+        plan = grow_graph(model, resources, std::max(1u, static_cast<uint32_t>(rows)),
+                          static_cast<uint32_t>(context_tokens), sequence_count, submission_rows, allocation_started, prefill);
+        if (!plan)
+            reason = plan.error().message;
     }
     catch (...)
     {
+        resources.mutex.lock();
+        if (allocation_started)
+            resources.plan.prefill_rows = 0;
+        resources.growing = false;
+        resources.ready.broadcast();
         resources.mutex.unlock();
         throw;
     }
+    resources.mutex.lock();
+    if (plan)
+    {
+        resources.plan = std::move(plan).value();
+        resources.resident_submission_rows.store(static_cast<int32_t>(submission_rows));
+        ++resources.generation;
+    }
+    else
+    {
+        ++resources.rejections;
+        resources.last_rejection.swap(reason);
+        // Preflight rejection leaves the current shape usable. A failed
+        // allocation may already have trimmed or replaced its backing.
+        if (allocation_started)
+            resources.plan.prefill_rows = 0;
+    }
+    const uint64_t slot_size = resources.plan.host_output_slot_size;
+    resources.growing = false;
+    resources.ready.broadcast();
     resources.mutex.unlock();
-    return result;
+    if (plan)
+        return slot_size;
+    return plan.error();
 }
 
-Result<size_t> admit_prefill_chunk(const CompiledModel& model,
-                                   size_t requested_rows,
-                                   uint64_t required_context)
+Result<size_t> reserve_prefill(const CompiledModel& model, size_t rows, uint64_t context_tokens, PrefillMode prefill)
 {
-    const size_t initial_rows = std::max<size_t>(1, requested_rows);
+    rows = std::max<size_t>(1, rows);
     if (!model.graph_resources || model.memory_plan.gpu_devices.empty())
-        return initial_rows;
-    size_t rows = initial_rows;
+        return rows;
+    if (context_tokens > UINT32_MAX)
+        return Error{ErrorCode::InvalidArgument, "GPU graph context exceeds 32-bit dimensions"};
+
+    // The KV cache must cover the full prompt even when the chunk shrinks.
     for (;;)
     {
-        auto admitted = ensure_graph(model, rows, required_context);
-        if (admitted)
+        auto ret = reserve_graph(model, rows, context_tokens, 1, prefill);
+        if (ret)
             return rows;
-        if (rows <= 1)
-            return admitted.error();
-        rows = std::max<size_t>(1, rows / 2);
+        if (rows == 1)
+            return ret.error();
+
+        rows /= 2;
     }
 }
 

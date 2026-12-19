@@ -1,6 +1,7 @@
 #include "backends/vulkan/expert/shared_ffn.h"
 
 #include "backends/vulkan/core/context.h"
+#include "backends/vulkan/core/tensor.h"
 #include "backends/vulkan/linear/dense_projection.h"
 #include "backends/vulkan/linear/internal.h"
 #include "backends/vulkan/linear/linear.h"
@@ -363,7 +364,7 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
                               FfnRecordStatistics_vulkan& statistics,
                               const ncnn::VkMat* res,
                               bool* res_fused,
-                              const ncnn::VkMat* router_logits) const
+                              const ncnn::VkMat* router_logits, VkFfnWorkspace* packed) const
 {
     if (res_fused)
         *res_fused = false;
@@ -372,6 +373,8 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
     {
         workspace.reserve(workspace.size() + 7);
         ncnn::VkMat result;
+        if (packed && packed->submission)
+            result = packed->submission->view(VkWorkspace::Result);
         result.create(static_cast<int>(d->output_columns), normalized.h, sizeof(float), d->context->blob_allocator());
         if (result.empty())
             return false;
@@ -382,7 +385,7 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
         bindings.clear();
         constants.clear();
         const bool ok = d->qnk->record(normalized, result, command, workspace, bindings, constants,
-                                       res, res_fused, router_logits);
+                                       res, res_fused, router_logits, packed);
         bindings.clear();
         if (!ok)
             return false;

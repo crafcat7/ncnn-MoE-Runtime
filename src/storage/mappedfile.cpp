@@ -20,6 +20,20 @@
 namespace ncnn {
 namespace moe {
 
+bool FileReadRange::init(uint64_t offset, uint64_t size, uint64_t offset_alignment, uint64_t length_alignment) noexcept
+{
+    if (!size || !offset_alignment || !length_alignment || size > UINT64_MAX - offset)
+        return false;
+    const uint64_t prefix = offset % offset_alignment;
+    const uint64_t required = prefix + size;
+    const uint64_t remainder = required % length_alignment;
+    const uint64_t padding = remainder ? length_alignment - remainder : 0;
+    if (padding > UINT64_MAX - (offset + size))
+        return false;
+    *this = {offset - prefix, prefix, size, required + padding};
+    return true;
+}
+
 #if defined(_WIN32)
 // Specifies a virtual memory address range for PrefetchVirtualMemory.
 struct Win32MemoryRange
@@ -147,17 +161,16 @@ Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& p
     }
     if (granularity == 0)
         return Error{ErrorCode::IoError, "invalid model mapping granularity"};
-    const uint64_t aligned_offset = offset - offset % granularity;
-    const uint64_t prefix = offset - aligned_offset;
-    if (byte_count > std::numeric_limits<uint64_t>::max() - prefix)
+    FileReadRange read_range;
+    if (!read_range.init(offset, byte_count, granularity, 1))
         return Error{ErrorCode::InvalidModel, "model shard mapping range overflows"};
-    const uint64_t view_size = prefix + byte_count;
-    if (view_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+    if (read_range.request_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
     {
         return Error{ErrorCode::InvalidModel, "model shard mapping is too large"};
     }
 
-    range->view_size = static_cast<size_t>(view_size);
+    const uint64_t aligned_offset = read_range.aligned_offset;
+    range->view_size = static_cast<size_t>(read_range.request_size);
     range->data_size = static_cast<size_t>(byte_count);
 #if defined(_WIN32)
     range->view = MapViewOfFile(range->mapping_handle,
@@ -195,7 +208,7 @@ Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& p
     range->file_handle = -1;
     close(file_handle);
 #endif
-    range->data_ptr = static_cast<uint8_t*>(range->view) + static_cast<size_t>(prefix);
+    range->data_ptr = static_cast<uint8_t*>(range->view) + static_cast<size_t>(read_range.prefix_size);
     return range;
 }
 

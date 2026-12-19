@@ -11,6 +11,7 @@
 #include "backends/vulkan/layer/rmsnorm_vulkan.h"
 #include "backends/vulkan/layer/router_vulkan.h"
 #include "backends/vulkan/linear/dense_projection.h"
+#include "backends/vulkan/net/workspaceplan.h"
 #include "graph/compiledmodel.h"
 #include "kernels/bfloat16.h"
 #include "kernels/float8.h"
@@ -276,9 +277,13 @@ public:
     std::vector<int32_t> history;
     ncnn::VkMat residual;
     ncnn::VkMat injection;
+    std::vector<VkWorkspacePlan> plans[2];
+    Span<VkWorkspacePlan> layer_plans;
+    VkWorkspaceUsage usage;
 
     struct WorkSlot
     {
+        VkWorkspace fixed;
         RecurrentWork_vulkan delta;
         QsaAttentionWork_vulkan qsa;
         RouterWorkspace_vulkan router;
@@ -290,6 +295,7 @@ public:
             qsa.reset();
             router.clear();
             buffers.clear();
+            fixed.clear();
         }
     };
 
@@ -378,9 +384,31 @@ void GatedResidualWorkspace_vulkan::reset()
         command_mutex.unlock();
     }
     d->active_slot = 0;
+    d->layer_plans = {};
     d->post.reset();
     d->combiner.reset();
     d->context.reset();
+}
+
+constexpr uint32_t GatedResidualWorkspace_vulkan::direct_bank_rows;
+
+void GatedResidualWorkspace_vulkan::prepare(const CompiledModel& model, uint32_t rows)
+{
+    d->usage = {};
+    d->layer_plans = {};
+    if (model.gpu_expert_banks.empty() || !has_flag(model.opt.optimization_flags, OptimizationVulkanPackedSubmission))
+        return;
+    // Each session owns its descriptor headers. reset() has drained both
+    // slots before a shape change can replace the cached plans.
+    auto& plans = d->plans[rows > 1];
+    if (plans.empty() || plans.front().rows != rows)
+        VkWorkspacePlan::create_moe(model, rows, plans);
+    d->layer_plans = plans;
+}
+
+VkWorkspaceUsage GatedResidualWorkspace_vulkan::submission_usage() const noexcept
+{
+    return d->usage;
 }
 
 bool GatedResidualWorkspace_vulkan::active() const noexcept
@@ -414,6 +442,7 @@ public:
     std::shared_ptr<VulkanContext> context;
     ncnn::Option opt;
     const WeightStore* weights = nullptr;
+    uint32_t layer_id = 0;
     PleBlockPlan ple;
     uint32_t hidden = 0;
     uint32_t copies = 0;
@@ -426,6 +455,7 @@ public:
     std::shared_ptr<Router_vulkan> router;
     std::shared_ptr<SharedFfn_vulkan> shared_ffn;
     bool async_decode = false;
+    bool packed = false;
     std::shared_ptr<MoeCombine_vulkan> combiner;
     // PLE key/value projections select the FP8 or Qn_K operator per weight, so a
     // shard may serve FP8 tables next to a Qn_K/BF16 projection.
@@ -468,6 +498,7 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
     auto result = std::shared_ptr<GatedResidualLayer_vulkan>(new GatedResidualLayer_vulkan);
     auto& impl = *result->d;
     impl.weights = &model.weights;
+    impl.layer_id = layer.layer_id;
     impl.ple = layer.ple;
     impl.hidden = model.descriptor.hidden_size;
     impl.copies = model.descriptor.hyper_connection_multiplier;
@@ -484,6 +515,7 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
 
     impl.context = impl.attention_hyper->context();
     impl.opt = impl.attention_hyper->option();
+    impl.packed = has_flag(model.opt.optimization_flags, OptimizationVulkanPackedSubmission);
     // Overlap recording only when both transfer slots belong to one session
     // and successive submissions use the same compute queue.
     impl.async_decode = model.opt.num_concurrent_sessions <= 1 && !impl.ple.enabled()
@@ -952,6 +984,21 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             buffers.reserve(32);
             // Keep the owner available for workspace.reset() if recording fails before publication.
             previous.context = impl.context;
+            VkWorkspace* scratch = nullptr;
+            if (bank && !attn_only && impl.layer_id < previous.layer_plans.size())
+            {
+                auto& plan = previous.layer_plans[impl.layer_id];
+                if (plan.bind(cur.fixed, impl.context->blob_allocator()))
+                    scratch = &cur.fixed;
+                const auto& usage = cur.fixed.usage;
+                auto& total = previous.usage;
+                total.planned_bytes = std::max(total.planned_bytes, usage.planned_bytes);
+                total.bound_bytes = std::max(total.bound_bytes, usage.bound_bytes);
+                total.segments = std::max(total.segments, usage.segments);
+                total.moe_peak_bytes = std::max(total.moe_peak_bytes, usage.bound_bytes + previous.slots[slot_index ^ 1u].fixed.usage.bound_bytes);
+                ++total.moe_layers;
+                if (!scratch) ++total.moe_fallbacks;
+            }
 
             uint64_t uploads = 0;
             ncnn::VkMat input;
@@ -1035,25 +1082,39 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                                     0, 0, {packed_gpu, packed_gpu, packed_gpu, packed_gpu, packed_gpu, ple_norm}, cmd,
                                     encoding, impl.ple.embedding_dimension / heads, stride, row_group_size);
                 }
-                std::vector<ncnn::VkMat> projection_workspace;
-                if (!impl.ple_key.record(ple_norm, ple_key, cmd, projection_workspace)
-                    || !impl.ple_value.record(ple_norm, ple_value, cmd, projection_workspace))
+                if (!impl.ple_key.record(ple_norm, ple_key, cmd, buffers)
+                    || !impl.ple_value.record(ple_norm, ple_value, cmd, buffers))
                 {
                     return fail("PLE key/value projection");
                 }
-                buffers.insert(buffers.end(), projection_workspace.begin(), projection_workspace.end());
 
                 ncnn::VkMat key_normalized;
                 ncnn::VkMat query_normalized;
+                const bool reuse = impl.packed && impl.delta && GatedResidualWorkspace_vulkan::pack_ple(input.h);
+                if (reuse && scratch)
+                {
+                    key_normalized = scratch->view(VkWorkspace::PleKeyNorm);
+                    gated = scratch->view(VkWorkspace::PleGated);
+                }
                 if (!residual_allocate(key_normalized, expanded, input.h, impl.context)
                     || !residual_allocate(query_normalized, expanded, input.h, impl.context)
-                    || !residual_allocate(gated, expanded, input.h, impl.context)
-                    || !residual_allocate(conv_input, expanded, input.h, impl.context)
-                    || !residual_allocate(ple_query, expanded, input.h, impl.context))
+                    || !residual_allocate(gated, expanded, input.h, impl.context))
                 {
                     return fail("PLE workspace allocation");
                 }
 
+                // Mode 5 consumes both norms before convolution. Share the
+                // headers so subsequent writes see the original access flags.
+                if (reuse)
+                {
+                    conv_input = key_normalized;
+                    ple_query = query_normalized;
+                }
+                else if (!residual_allocate(conv_input, expanded, input.h, impl.context)
+                         || !residual_allocate(ple_query, expanded, input.h, impl.context))
+                {
+                    return fail("PLE convolution workspace allocation");
+                }
                 rearm_read(impl.key_norm);
                 rearm_read(impl.query_norm);
                 rearm_read(impl.conv_norm);
@@ -1126,10 +1187,10 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             if (impl.delta)
             {
                 if (!impl.delta->record_forward(attention_input, cache, tokens.size(), attention_output, cmd, cur.delta,
-                                                false, cache.transaction.active && cache.transaction.window))
+                                                false, cache.transaction.active && cache.transaction.window, scratch))
                     return fail("Gated DeltaNet recording");
             }
-            else if (!impl.qsa->record_forward(attention_input, cache, position, attention_output, cmd, cur.qsa, mrope_positions))
+            else if (!impl.qsa->record_forward(attention_input, cache, position, attention_output, cmd, cur.qsa, mrope_positions, scratch))
             {
                 return fail("QSA recording");
             }
@@ -1168,7 +1229,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 || !impl.ffn_hyper->record_pre(residual, normalized, ffn_inject, cmd, buffers, ffn_normalized))
                 return fail("attention post or FFN pre");
 
-            if (!impl.router->record(normalized, options, cur.router, cmd))
+            if (!impl.router->record(normalized, options, cur.router, cmd, scratch))
                 return fail("GPU router");
             ncnn::VkMat shared_output;
             FfnRecordStatistics_vulkan shared_stats;
@@ -1184,10 +1245,10 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 if (!fill_staging_values(&zero, 1, sizeof(zero), previous.validation, impl.context->staging_allocator()))
                     return fail("Expert bank validation");
             }
-            const bool decode = bank && tokens.size() <= 64;
+            const bool decode = bank && tokens.size() <= GatedResidualWorkspace_vulkan::direct_bank_rows;
             const ncnn::VkMat* shared = impl.shared_ffn ? &shared_output : nullptr;
             ncnn::VkMat combined;
-            if (decode && !bank->record(normalized, cur.router.selected, options.top_k, combined, previous.validation, cmd, buffers, shared))
+            if (decode && !bank->record(normalized, cur.router.selected, options.top_k, combined, previous.validation, cmd, buffers, shared, nullptr, nullptr, scratch))
                 return fail("Expert bank recording");
 
             ncnn::VkMat normalized_staging;
@@ -1265,17 +1326,34 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                     if (!decoded)
                         return fail_publication("invalid GPU route selection");
 
-                    // Large batches already have expert runs in the router plan.
-                    // Reuse this command and its buffers for the grouped GEMM.
+                    // The route download already waited for this slot. Retire
+                    // its private scratch before grouped GEMM, but keep the
+                    // state tickets and the selection's backing until commit.
                     if (bank)
                     {
                         if (cmd.reset() != 0)
                             return fail_publication("prefill command reset");
+                        auto selected = std::move(cur.router.selected);
+                        if (!scratch && impl.packed)
+                        {
+                            if (impl.delta)
+                                cur.delta.release_scratch();
+                            else
+                                cur.qsa.release_scratch();
+                            cur.router.clear();
+                            buffers.clear();
+                            // Drop the local references too. The expert inputs,
+                            // residual and FFN injection have separate owners.
+                            for (auto* mat : {&input, &cross_normalized, &attention_input, &attention_inject, &attention_output,
+                                              &ffn_normalized, &packed_gpu, &packed_staging, &ple_norm, &ple_key, &ple_query,
+                                              &ple_value, &gated, &conv_input})
+                                mat->release();
+                        }
                         rearm_read(normalized);
-                        rearm_read(cur.router.selected);
+                        rearm_read(selected);
                         rearm_read(shared_output);
-                        if (bank->record(normalized, cur.router.selected, options.top_k, combined,
-                                         previous.validation, cmd, buffers, shared, nullptr, &routes))
+                        if (bank->record(normalized, selected, options.top_k, combined,
+                                         previous.validation, cmd, buffers, shared, nullptr, &routes, scratch))
                         {
                             if (submit_wait(cmd, impl.context->device()) != 0)
                                 return fail_publication("Expert bank prefill");

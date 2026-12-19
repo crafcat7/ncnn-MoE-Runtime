@@ -20,6 +20,7 @@ class VkCompute;
 namespace moe {
 class VulkanContext;
 struct ExpertDispatchPlan;
+struct VkWorkspace;
 
 struct ExpertBankWeights_vulkan
 {
@@ -68,7 +69,7 @@ public:
                                    uint32_t top_k, ncnn::VkMat& combined, ncnn::VkMat& validation,
                                    ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
                                    const ncnn::VkMat* shared = nullptr, const ncnn::VkMat* residual = nullptr,
-                                   const ExpertDispatchPlan* routes = nullptr) const;
+                                   const ExpertDispatchPlan* routes = nullptr, VkWorkspace* scratch = nullptr) const;
 #endif
 
 private:

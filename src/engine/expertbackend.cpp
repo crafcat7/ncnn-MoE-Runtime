@@ -219,6 +219,11 @@ public:
     void wait_for_background_work() override;
 
     ExpertBackendStatistics statistics() const override;
+    uint64_t cache_physical_bytes(uint32_t device) const override
+    {
+        const auto it = device_to_backend.find(device);
+        return it == device_to_backend.end() ? 0 : backends[it->second]->cache_physical_bytes(device);
+    }
 
 private:
     class Submission final : public ExpertSubmission

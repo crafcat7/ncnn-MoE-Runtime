@@ -51,6 +51,8 @@
 #define NCNN_MOE_OPT_VULKAN_SHARED_EXPERT_OVERLAP_BIT 45
 #define NCNN_MOE_OPT_CPU_FLASH_ATTENTION_F16_BIT      46
 #define NCNN_MOE_OPT_CPU_INT8_ACTIVATION_BIT          47
+#define NCNN_MOE_OPT_VULKAN_PACKED_FFN_BIT            48
+#define NCNN_MOE_OPT_VULKAN_PACKED_SUBMISSION_BIT     49
 
 namespace ncnn {
 namespace moe {
@@ -109,6 +111,10 @@ enum OptimizationFlag : uint64_t
     // NCNN_MOE_Q8_ACTIVATION=1 or by setting this bit. Under the default flags
     // every QnK projection keeps the exact FP32 activation path.
     OptimizationCpuInt8Activation = UINT64_C(1) << NCNN_MOE_OPT_CPU_INT8_ACTIVATION_BIT,
+    // Bind single-row resident dense FFN intermediates in one graph allocation.
+    OptimizationVulkanPackedFfn = UINT64_C(1) << NCNN_MOE_OPT_VULKAN_PACKED_FFN_BIT,
+    // Reuse fixed intermediates across a resident dense chain on one queue.
+    OptimizationVulkanPackedSubmission = UINT64_C(1) << NCNN_MOE_OPT_VULKAN_PACKED_SUBMISSION_BIT,
 };
 
 static const uint64_t OptimizationDefaultFlags = OptimizationCpuFastSilu
@@ -140,7 +146,8 @@ static const uint64_t OptimizationDefaultFlags = OptimizationCpuFastSilu
                                                  | OptimizationVulkanSharedExpertOverlap
                                                  | OptimizationVulkanDenseDecodeF16;
 
-static const uint64_t OptimizationOptionalFlags = OptimizationCpuPackedWeights;
+static const uint64_t OptimizationOptionalFlags = OptimizationCpuPackedWeights | OptimizationVulkanPackedFfn
+                                                  | OptimizationVulkanPackedSubmission;
 static const uint64_t OptimizationAllFlags = OptimizationDefaultFlags | OptimizationOptionalFlags;
 static_assert((OptimizationDefaultFlags & OptimizationOptionalFlags) == 0,
               "default and optional flags must not overlap");

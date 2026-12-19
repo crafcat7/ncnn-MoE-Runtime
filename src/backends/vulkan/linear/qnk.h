@@ -7,6 +7,10 @@
 namespace ncnn {
 namespace moe {
 
+struct VkWorkspace;
+struct VkFfnWorkspace;
+struct VkFfnPlan;
+
 // Rebuilds a block-quantized view aliasing the retained payload on an expanded dense tensor.
 // Valid only while matrix remains alive.
 NCNN_MOE_NODISCARD TensorData qnk_view(const TensorData& matrix);
@@ -146,9 +150,13 @@ public:
                                    std::vector<ncnn::vk_constant_type>& constants,
                                    const ncnn::VkMat* res = nullptr,
                                    bool* res_fused = nullptr,
-                                   const ncnn::VkMat* router_logits = nullptr) const;
+                                   const ncnn::VkMat* router_logits = nullptr,
+                                   VkFfnWorkspace* packed = nullptr) const;
 
 #if NCNN_MOE_WITH_VULKAN
+    void create_workspace_plan();
+    NCNN_MOE_NODISCARD const VkFfnPlan* workspace_plan(uint32_t rows) const noexcept;
+
     struct PhaseScratch
     {
         ncnn::VkMat gate_gpu;
@@ -162,7 +170,8 @@ public:
     NCNN_MOE_NODISCARD bool record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps,
                                            ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
                                            std::vector<ncnn::VkMat>& bindings,
-                                           std::vector<ncnn::vk_constant_type>& constants) const;
+                                           std::vector<ncnn::vk_constant_type>& constants,
+                                           VkFfnWorkspace* packed = nullptr) const;
     void record_swiglu(const PhaseScratch& ps, ncnn::VkCompute& command,
                        std::vector<ncnn::VkMat>& bindings,
                        std::vector<ncnn::vk_constant_type>& constants) const;
@@ -204,6 +213,41 @@ private:
     QnkExpert_vulkan();
     std::unique_ptr<Implementation> d;
 };
+
+#if NCNN_MOE_WITH_VULKAN
+// Each recorded layer owns independent ncnn barrier state until its fence.
+struct VkFfnWorkspace
+{
+    VkWorkspace* submission = nullptr;
+    ncnn::VkBufferMemory bindings[3];
+};
+
+// Offsets are relative to one exclusive graph range. Gate, optional up
+// and activation are live together. The residual/output may escape it.
+struct VkFfnPlan
+{
+    NCNN_MOE_NODISCARD bool create(uint64_t alignment, uint32_t width, bool separate_up, bool up_down);
+    NCNN_MOE_NODISCARD bool bind(ncnn::VkAllocator* allocator, VkFfnWorkspace& packed,
+                                 QnkExpert_vulkan::PhaseScratch& scratch, std::vector<ncnn::VkMat>& retained) const;
+    NCNN_MOE_NODISCARD uint32_t elements() const noexcept
+    { return total_elems; }
+    NCNN_MOE_NODISCARD int gate_columns() const noexcept
+    { return slices[0].columns; }
+    NCNN_MOE_NODISCARD int up_columns() const noexcept
+    { return num_slices == 3 ? slices[1].columns : 0; }
+    NCNN_MOE_NODISCARD int activation_columns() const noexcept
+    { return slices[num_slices - 1].columns; }
+
+private:
+    uint32_t total_elems = 0;
+    uint32_t num_slices = 0;
+    struct Slice
+    {
+        size_t offset;
+        int columns;
+    } slices[3];
+};
+#endif
 
 } // namespace moe
 } // namespace ncnn

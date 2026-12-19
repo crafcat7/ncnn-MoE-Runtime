@@ -526,32 +526,33 @@ Result<void> SessionPrivate::prefill_unlocked(const int32_t* input_ids,
     const CompiledModel& model = *compiled;
     state->planned_context = std::max<uint64_t>(state->planned_context, token_count + count);
     state->execution_failed = true;
-    size_t processed_tokens = 0;
-    size_t chunk_cap = prefill_chunk_size;
-    if (chunk_cap == 0 && !model.memory_plan.gpu_devices.empty())
-        chunk_cap = SessionOptions().prefill_chunk_size;
 
-    while (processed_tokens < count)
+    const bool use_gpu = !model.memory_plan.gpu_devices.empty();
+    const PrefillMode prefill = multimodal ? PrefillMode::Unpacked : PrefillMode::LastLogits;
+    size_t chunk_size = prefill_chunk_size;
+    if (chunk_size == 0 && use_gpu)
+        chunk_size = SessionOptions().prefill_chunk_size;
+    if (chunk_size == 0)
+        chunk_size = count;
+
+    size_t offset = 0;
+    while (offset < count)
     {
-        const size_t remaining_tokens = count - processed_tokens;
-        size_t chunk_size = chunk_cap == 0 ? remaining_tokens : std::min<size_t>(remaining_tokens, chunk_cap);
-        if (model.graph_resources && !model.memory_plan.gpu_devices.empty())
+        chunk_size = std::min(chunk_size, count - offset);
+        if (use_gpu)
         {
-            Result<size_t> admitted = admit_prefill_chunk(model, chunk_size, state->planned_context);
-            if (!admitted)
-                return admitted.error();
-            if (admitted.value() < chunk_size)
-            {
-                chunk_size = admitted.value();
-                chunk_cap = chunk_size;
-            }
+            // Keep the smaller chunk for the rest of this prompt.
+            Result<size_t> rows = reserve_prefill(model, chunk_size, state->planned_context, prefill);
+            if (!rows)
+                return rows.error();
+            chunk_size = rows.value();
         }
-        const Span<const int32_t> chunk(input_ids + processed_tokens, chunk_size);
+
+        const size_t end_offset = offset + chunk_size;
+        const Span<const int32_t> chunk(input_ids + offset, chunk_size);
         std::vector<EmbeddingOverride> overrides;
         if (multimodal != 0)
         {
-            const size_t chunk_begin = processed_tokens;
-            const size_t chunk_end = processed_tokens + chunk_size;
             for (size_t i = 0; i < multimodal->embedding_span_count; ++i)
             {
                 const MultimodalEmbeddingSpan& span = multimodal->embedding_spans[i];
@@ -560,12 +561,12 @@ Result<void> SessionPrivate::prefill_unlocked(const int32_t* input_ids,
                     continue;
                 const size_t span_begin = span.row_begin;
                 const size_t span_end = span_begin + span_rows;
-                if (span_begin >= chunk_end || span_end <= chunk_begin)
+                if (span_begin >= end_offset || span_end <= offset)
                     continue;
-                const size_t begin = std::max(span_begin, chunk_begin);
-                const size_t end = std::min(span_end, chunk_end);
+                const size_t begin = std::max(span_begin, offset);
+                const size_t end = std::min(span_end, end_offset);
                 EmbeddingOverride override;
-                override.row_begin = begin - chunk_begin;
+                override.row_begin = begin - offset;
                 override.modality = span.modality;
                 override.values = Span<const float>(span.values + (begin - span_begin) * hidden_size,
                                                     (end - begin) * hidden_size);
@@ -575,25 +576,21 @@ Result<void> SessionPrivate::prefill_unlocked(const int32_t* input_ids,
         Span<const int64_t> chunk_positions;
         if (multimodal != 0 && multimodal->mrope_position_count != 0)
         {
-            chunk_positions = Span<const int64_t>(multimodal->mrope_positions + processed_tokens * 3,
+            chunk_positions = Span<const int64_t>(multimodal->mrope_positions + offset * 3,
                                                   chunk_size * 3);
         }
-        const LogitsOutput logits_output = (compute_logits && processed_tokens + chunk_size == count)
+        const LogitsOutput logits_output = (compute_logits && end_offset == count)
                                                ? LogitsOutput::Last
                                                : LogitsOutput::None;
-        Result<void> executed = forward_model(model,
-                                              chunk,
-                                              stats,
-                                              *state,
-                                              token_count + processed_tokens,
-                                              logits_output,
-                                              overrides,
-                                              chunk_positions);
-        if (!executed)
-            return executed.error();
-        Result<void> speculative_context = update_speculative_context(model, stats, *state);
-        if (!speculative_context)
-            return speculative_context.error();
+        Result<void> ret = forward_model(model, chunk, stats, *state, token_count + offset,
+                                         logits_output, overrides, chunk_positions);
+        if (!ret)
+            return ret.error();
+
+        ret = update_speculative_context(model, stats, *state);
+        if (!ret)
+            return ret.error();
+
         if (logits_output == LogitsOutput::Last)
         {
             if (state->logits.rows() != 1 || state->logits.columns() != model.descriptor.vocabulary_size)
@@ -603,7 +600,7 @@ Result<void> SessionPrivate::prefill_unlocked(const int32_t* input_ids,
         {
             return Error{ErrorCode::InternalError, "intermediate prefill chunk produced unexpected logits"};
         }
-        processed_tokens += chunk_size;
+        offset = end_offset;
     }
 
     if (multimodal != 0 && multimodal->mrope_position_count != 0)

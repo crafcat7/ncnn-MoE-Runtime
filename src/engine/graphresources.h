@@ -12,6 +12,17 @@ namespace ncnn {
 namespace moe {
 
 struct CompiledModel;
+class VulkanContext;
+
+#if NCNN_MOE_WITH_VULKAN
+// Kept separately so pending writes never retain a model, session or GPU.
+struct SnapshotBudget
+{
+    Mutex mutex;
+    uint64_t live_bytes = 0;
+    uint64_t peak_bytes = 0;
+};
+#endif
 
 // Shape growth retains the selected backends and existing device allocations.
 // The shared state belongs to the model, including all of its Sessions.
@@ -24,27 +35,38 @@ public:
     }
 
     Mutex mutex;
+    ConditionVariable ready;
+    bool growing = false;
+    uint64_t generation = 0;
+    uint64_t rejections = 0;
+    std::string last_rejection;
+#if NCNN_MOE_WITH_VULKAN
+    std::shared_ptr<SnapshotBudget> snapshot_budget = std::make_shared<SnapshotBudget>();
+    // The runtime holds weak references. Keep the selected devices alive.
+    std::vector<std::shared_ptr<VulkanContext>> contexts;
+#endif
     ModelGraphMemoryPlan plan;
     AtomicInt32 resident_submission_rows;
-    std::vector<std::shared_ptr<void>> contexts;
+
+    NCNN_MOE_NODISCARD Result<void> reserve(const CompiledModel& model, const ModelGraphMemoryPlan& next,
+                                            bool& allocation_started, std::vector<GpuResourcePlan>* initial = nullptr);
 };
 
 NCNN_MOE_NODISCARD Result<void> prepare_graph(CompiledModel& model, uint32_t prefill_rows);
 
 // Static capability/capacity rejection retains the existing GPU streaming
 // plan. Once full banks are selected, allocation/upload failures are errors.
-NCNN_MOE_NODISCARD Result<void> prepare_model_expert_banks(CompiledModel& model, uint32_t prefill_rows,
-                                                           uint64_t expert_budget);
+NCNN_MOE_NODISCARD Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows,
+                                                     uint64_t expert_budget);
 
-// Returns the admitted host output slot size.
-NCNN_MOE_NODISCARD Result<uint64_t> ensure_graph(const CompiledModel& model,
-                                                 uint64_t rows, uint64_t context_tokens, uint32_t sequence_count = 1);
+// Reserves the requested shape and returns the host output slot size in bytes.
+NCNN_MOE_NODISCARD Result<uint64_t> reserve_graph(const CompiledModel& model, uint64_t rows,
+                                                  uint64_t context_tokens, uint32_t sequence_count = 1,
+                                                  PrefillMode prefill = PrefillMode::LastLogits);
 
-// Steps down prefill chunk rows if the requested row count cannot fit in the
-// remaining device memory budget. Returns the admitted chunk row count (>= 1).
-NCNN_MOE_NODISCARD Result<size_t> admit_prefill_chunk(const CompiledModel& model,
-                                                      size_t requested_rows,
-                                                      uint64_t required_context);
+// Returns the number of rows reserved for a single prefill chunk.
+NCNN_MOE_NODISCARD Result<size_t> reserve_prefill(const CompiledModel& model, size_t rows,
+                                                  uint64_t context_tokens, PrefillMode prefill = PrefillMode::LastLogits);
 
 } // namespace moe
 } // namespace ncnn
