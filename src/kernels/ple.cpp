@@ -222,20 +222,22 @@ Result<void> forward_ple(const WeightStore& weights,
     const uint32_t ngram_size = plan.ngram_size;
     const uint32_t state_length = (kernel_size - 1) * ngram_size;
     const size_t state_elements = static_cast<size_t>(state_length) * expanded_size;
-    if (cache.ple_convolution_state.empty())
+    if (!cache.ple)
+        cache.ple.reset(new PleCache);
+    if (cache.ple->convolution.empty())
     {
-        cache.ple_convolution_state.assign(state_elements, 0.0f);
-        cache.ple_first_slot = 0;
+        cache.ple->convolution.assign(state_elements, 0.0f);
+        cache.ple->first_slot = 0;
     }
-    else if (cache.ple_convolution_state.size() != state_elements)
+    else if (cache.ple->convolution.size() != state_elements)
         return Error{ErrorCode::InternalError, "invalid PLE convolution state"};
     if (state_length == 0)
-        cache.ple_first_slot = 0;
-    else if (cache.ple_first_slot >= state_length)
+        cache.ple->first_slot = 0;
+    else if (cache.ple->first_slot >= state_length)
         return Error{ErrorCode::InternalError, "invalid PLE convolution cursor"};
 
-    uint32_t first_slot = cache.ple_first_slot;
-    float* state = cache.ple_convolution_state.data();
+    uint32_t first_slot = cache.ple->first_slot;
+    float* state = cache.ple->convolution.data();
     const Span<const uint16_t> convolution_weight = weights.at(plan.convolution_weight).bfloat16_values();
     const bool fast_silu = has_flag(flags, OptimizationCpuFastSilu);
     for (size_t row_index = 0; row_index < input_ids.size(); ++row_index)
@@ -271,7 +273,7 @@ Result<void> forward_ple(const WeightStore& weights,
             if (first_slot == state_length)
                 first_slot = 0;
         }
-        cache.ple_first_slot = first_slot;
+        cache.ple->first_slot = first_slot;
         if (step_history_per_row)
         {
             history.insert(history.begin(), context_length - history.size(), static_cast<int32_t>(plan.eos_token_id));

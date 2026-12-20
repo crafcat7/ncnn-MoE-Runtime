@@ -1231,14 +1231,14 @@ Tokenizer& Tokenizer::operator=(Tokenizer&& other) noexcept
     return *this;
 }
 
-bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size)
+bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size, const GgufArchive* gguf)
 {
     Tokenizer loaded;
     try
     {
         const FilePath path(model_directory);
         bool ok = false;
-        bool gguf_source = fs_is_regular_file(path);
+        bool gguf_source = gguf || fs_is_regular_file(path);
         if (!gguf_source && fs_is_directory(path))
         {
             // A multi-shard GGUF package is addressed by its directory; the
@@ -1256,8 +1256,13 @@ bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size)
                 }
             }
         }
-        if (gguf_source)
-            ok = loaded.load_gguf_impl(model_directory, vocabulary_size);
+        if (gguf)
+            ok = loaded.load_gguf_impl(*gguf, vocabulary_size);
+        else if (gguf_source)
+        {
+            auto opened = GgufArchive::open(path);
+            ok = opened && loaded.load_gguf_impl(opened.value(), vocabulary_size);
+        }
         else if (fs_is_regular_file(path / "tokenizer.json"))
             ok = loaded.load_impl(model_directory, model_directory, vocabulary_size);
         else if (fs_is_regular_file(path / "tiktoken.model")
@@ -1276,12 +1281,8 @@ bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size)
     return true;
 }
 
-bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_size)
+bool Tokenizer::load_gguf_impl(const GgufArchive& archive, size_t vocabulary_size)
 {
-    auto opened = GgufArchive::open(model_path);
-    if (!opened)
-        return false;
-    const GgufArchive& archive = opened.value();
     const auto string_value = [&](const char* key) -> const std::string* {
         const auto* item = archive.find_metadata(key);
         return item ? item->string() : nullptr;

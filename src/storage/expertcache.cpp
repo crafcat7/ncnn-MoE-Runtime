@@ -49,9 +49,9 @@ struct ExpertLoadedRange
 // Identifies one target TensorData destination for pipelined Direct row loading.
 struct ExpertRowTarget
 {
-    const TensorData* source = nullptr;
-    TensorData* destination = nullptr;
-    size_t range = 0;
+    const TensorData* source;
+    TensorData* destination;
+    size_t range;
 };
 
 typedef Result<void> (*ExpertRowConverter)(const TensorData&, TensorData&, size_t, Span<const uint8_t>);
@@ -109,7 +109,7 @@ struct CoalescedCluster
     ExpertLoadedRange loaded;
 };
 
-// Describes one physical file extent inspected for adjacency coalescing.
+// Describes one physical file extent for coalescing or direct reads.
 struct ExpertPhysicalRange
 {
     const std::string* path;
@@ -161,13 +161,6 @@ struct ExpertCache::Entry
         Failed
     };
 
-    enum class ArcList
-    {
-        None,
-        Recent,
-        Frequent
-    };
-
     enum Flag : uint32_t
     {
         Speculative = UINT32_C(1) << NCNN_MOE_CACHE_ENTRY_SPECULATIVE_BIT,
@@ -176,13 +169,11 @@ struct ExpertCache::Entry
     };
 
     State state = State::Queued;
-    std::string key;
-    uint64_t resident_size = 0;
     uint64_t stored_size = 0;
     bool has_exact_access = false;
     uint32_t residency_group = ExpertCache::invalid_residency_group;
-    ArcList arc_list = ArcList::None;
-    std::list<Entry*>::iterator arc_position;
+    bool detached = false;
+    ArcList::iterator arc_position;
     uint32_t flags = 0;
     Error error;
     TensorData gate_up_source;
@@ -190,7 +181,7 @@ struct ExpertCache::Entry
     ExpertVictimExecutionMetadata victim_execution;
     std::shared_ptr<TensorData> gate_up;
     std::shared_ptr<TensorData> down;
-    std::shared_ptr<const void> host_residency;
+    ResidencyRegistration host_residency{false};
     CompiledOperator gate_up_operator;
     CompiledOperator down_operator;
 };
@@ -269,7 +260,7 @@ struct ExpertCache::FileRangeReader
         }
         if (io_mode == ExpertIoMode::Mmap)
         {
-            auto mapping = MappedFileRange::open(path, offset, size);
+            auto mapping = MappedFileRange::map(path, offset, size);
             if (mapping)
             {
                 mapping.value()->prefault();
@@ -484,17 +475,10 @@ struct ExpertCache::FileRangeReader
         return MxFp4ByteBuffer(std::move(view), static_cast<size_t>(size));
     }
 
-    struct DirectRange
-    {
-        const std::string* path = nullptr;
-        uint64_t offset = 0;
-        uint64_t size = 0;
-    };
-
     struct DirectSlot
     {
         FileReadRange plan{};
-        const DirectRange* range = nullptr;
+        const ExpertPhysicalRange* range = nullptr;
         HANDLE handle = INVALID_HANDLE_VALUE;
         OVERLAPPED operation{};
         uint8_t* base = nullptr;
@@ -534,7 +518,7 @@ struct ExpertCache::FileRangeReader
 
     typedef Result<void> (*DirectConverter)(const void*, size_t, Span<const uint8_t>);
 
-    Result<void> load_direct_batch_impl(Span<const DirectRange> ranges,
+    Result<void> load_direct_batch_impl(Span<const ExpertPhysicalRange> ranges,
                                         size_t cursor,
                                         size_t count,
                                         const std::array<FileReadRange, 3>& plans,
@@ -650,7 +634,7 @@ struct ExpertCache::FileRangeReader
         return {};
     }
 
-    Result<void> load_direct_ranges(Span<const DirectRange> ranges, ExpertIoMode io_mode,
+    Result<void> load_direct_ranges(Span<const ExpertPhysicalRange> ranges, ExpertIoMode io_mode,
                                     MxFp4ByteBuffer& scratch, uint64_t scratch_limit,
                                     const void* conversion_context, DirectConverter convert)
     {
@@ -667,7 +651,7 @@ struct ExpertCache::FileRangeReader
             {
                 while (count < plans.size() && cursor + count < ranges.size())
                 {
-                    const DirectRange& range = ranges[cursor + count];
+                    const ExpertPhysicalRange& range = ranges[cursor + count];
                     auto plan = plan_direct_read(*range.path, range.offset, range.size);
                     if (!plan || plan.value().request_size > scratch_limit - arena_size)
                         break;
@@ -680,7 +664,7 @@ struct ExpertCache::FileRangeReader
             // allocation, adaptive sampling, and fallback) for one large bank.
             if (count < 2)
             {
-                const DirectRange& range = ranges[cursor];
+                const ExpertPhysicalRange& range = ranges[cursor];
                 auto raw = load(*range.path, range.offset, range.size, io_mode, &scratch, scratch_limit);
                 if (!raw)
                     return raw.error();
@@ -698,7 +682,7 @@ struct ExpertCache::FileRangeReader
             {
                 // Allocation pressure preserves the existing scalar fallback
                 // instead of making pipelining a new model-admission limit.
-                const DirectRange& range = ranges[cursor];
+                const ExpertPhysicalRange& range = ranges[cursor];
                 auto raw = load(*range.path, range.offset, range.size, io_mode, &scratch, scratch_limit);
                 if (!raw)
                     return raw.error();
@@ -1123,10 +1107,11 @@ void ExpertCache::set_residency_coordinator(std::shared_ptr<ExpertResidencyCoord
         residency_coordinator = std::move(coordinator);
         for (const auto& item : entries)
         {
-            Entry& entry = *item.second;
-            entry.host_residency.reset();
+            Entry& entry = *item.second->entry;
             if (residency_coordinator && entry.state == Entry::State::Ready)
-                entry.host_residency = residency_coordinator->register_host(entry.key);
+                entry.host_residency.bind(*residency_coordinator, item.first);
+            else
+                entry.host_residency.reset();
         }
     }
     catch (...)
@@ -1158,13 +1143,13 @@ void ExpertCache::resolve_predictions(uint32_t residency_group, Span<const Strin
     {
         for (auto iterator = entries.begin(); iterator != entries.end();)
         {
-            const std::shared_ptr<Entry>& entry = iterator->second;
+            const std::shared_ptr<Entry>& entry = iterator->second->entry;
             if (!entry || entry->residency_group != residency_group || !has_flag(entry->flags, Entry::Speculative))
             {
                 ++iterator;
                 continue;
             }
-            const bool demanded = std::find(demanded_keys.begin(), demanded_keys.end(), StringView(entry->key)) != demanded_keys.end();
+            const bool demanded = std::find(demanded_keys.begin(), demanded_keys.end(), iterator->first) != demanded_keys.end();
             if (demanded)
             {
                 ++iterator;
@@ -1186,8 +1171,7 @@ void ExpertCache::resolve_predictions(uint32_t residency_group, Span<const Strin
             {
                 ++unused_speculative_reads;
             }
-            remove_resident_locked(*entry, false);
-            iterator = entries.erase(iterator);
+            iterator = remove_resident_locked(iterator, false);
         }
         if (high_priority.empty() && active_jobs == 0)
             idle.broadcast();
@@ -1211,61 +1195,12 @@ void ExpertCache::wait_for_background_work()
         victim_cache->wait_for_background_work();
 }
 
-static bool is_file_bf16(const TensorData& tensor) noexcept
-{
-    if (tensor.dtype != DType::BFloat16
-        || tensor.shape.size() != 2
-        || !tensor.mapped_data)
-    {
-        return false;
-    }
-    const uint64_t elements = static_cast<uint64_t>(tensor.shape[0])
-                              * tensor.shape[1];
-    if (elements == 0
-        || elements > std::numeric_limits<uint64_t>::max() / sizeof(uint16_t)
-        || elements > std::numeric_limits<size_t>::max())
-    {
-        return false;
-    }
-    return tensor.mapped_size == elements * sizeof(uint16_t)
-           && tensor.bfloat16_values().size() == static_cast<size_t>(elements);
-}
-
-bool is_deferred_f32_bf16(const TensorData& tensor) noexcept
-{
-    if (tensor.dtype != DType::BFloat16 || tensor.shape.size() != 2
-        || !tensor.mxfp4_file_storage || tensor.mapped_data || tensor.mapped_size != 0
-        || !tensor.float32_data.empty() || !tensor.bfloat16_data.empty()
-        || !tensor.quantized_data.empty() || !tensor.mxfp4_blocks.empty()
-        || is_qnk_dtype(tensor.qnk_dtype))
-        return false;
-    const uint64_t elems = tensor.element_count();
-    if (elems == 0 || elems > std::numeric_limits<uint64_t>::max() / sizeof(float)
-        || elems > std::numeric_limits<size_t>::max())
-        return false;
-    const MxFp4FileStorage& file = *tensor.mxfp4_file_storage;
-    return file.layout == MxFp4FileLayout::Separate
-           && !file.interleave_rows
-           && !file.blocks_path.empty()
-           && file.blocks_size == elems * sizeof(float)
-           && file.blocks_offset <= std::numeric_limits<uint64_t>::max() - file.blocks_size
-           && file.scales_path.empty()
-           && file.secondary_blocks_path.empty();
-}
-
-bool has_bf16_payload(const TensorData& tensor) noexcept
-{
-    return tensor.bfloat16_values().size() == tensor.element_count()
-           || is_deferred_f32_bf16(tensor);
-}
-
 static bool is_bf16_file_source(const TensorData& tensor) noexcept
 {
-    return is_file_bf16(tensor) || is_deferred_f32_bf16(tensor);
+    return is_mapped_bf16(tensor) || is_deferred_f32_bf16(tensor);
 }
 
-static bool is_supported_file_backed_pair(const TensorData& gate_up,
-                                          const TensorData& down) noexcept
+bool ExpertCache::is_file_backed_pair(const TensorData& gate_up, const TensorData& down) noexcept
 {
     const bool mxfp4_pair = gate_up.dtype == DType::MxFp4
                             && down.dtype == DType::MxFp4
@@ -1277,139 +1212,6 @@ static bool is_supported_file_backed_pair(const TensorData& gate_up,
                           && down.mxfp4_file_storage;
     const bool bf16_pair = is_bf16_file_source(gate_up) && is_bf16_file_source(down);
     return mxfp4_pair || qnk_pair || bf16_pair;
-}
-
-bool ExpertCache::is_file_backed_pair(const TensorData& gate_up, const TensorData& down) noexcept
-{
-    return is_supported_file_backed_pair(gate_up, down);
-}
-
-static Result<uint64_t> gguf_mxfp4_stored_size(const TensorData& tensor)
-{
-    const MxFp4FileStorage& file = *tensor.mxfp4_file_storage;
-    if (tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[1] == 0
-        || tensor.shape[1] % 32 != 0 || (file.interleave_rows && tensor.shape[0] % 2 != 0))
-        return Error{ErrorCode::InvalidModel, "invalid file-backed GGUF MXFP4 matrix shape"};
-    const uint64_t rows = tensor.shape[0] / (file.interleave_rows ? 2 : 1);
-    const uint64_t blocks = rows * (tensor.shape[1] / 32);
-    if (blocks > std::numeric_limits<uint64_t>::max() / 17)
-        return Error{ErrorCode::InvalidModel, "GGUF MXFP4 range byte count overflows"};
-    const uint64_t size = blocks * 17;
-    if (file.blocks_path.empty() || file.blocks_size != size
-        || file.blocks_offset > std::numeric_limits<uint64_t>::max() - size
-        || !file.scales_path.empty() || file.scales_size != 0 || file.scales_offset != 0
-        || !file.secondary_scales_path.empty() || file.secondary_scales_size != 0 || file.secondary_scales_offset != 0)
-        return Error{ErrorCode::InvalidModel, "invalid file-backed GGUF MXFP4 range"};
-    if (file.interleave_rows)
-    {
-        if (file.secondary_blocks_path.empty() || file.secondary_blocks_size != size
-            || file.secondary_blocks_offset > std::numeric_limits<uint64_t>::max() - size
-            || size > std::numeric_limits<uint64_t>::max() / 2)
-            return Error{ErrorCode::InvalidModel, "invalid GGUF MXFP4 Gate/Up range"};
-    }
-    else if (!file.secondary_blocks_path.empty() || file.secondary_blocks_size != 0 || file.secondary_blocks_offset != 0)
-        return Error{ErrorCode::InvalidModel, "non-interleaved GGUF MXFP4 matrix has secondary ranges"};
-    const uint64_t total = size * (file.interleave_rows ? 2 : 1);
-    if (total > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
-        return Error{ErrorCode::InvalidModel, "file-backed GGUF MXFP4 matrix is too large"};
-    return total;
-}
-
-Result<uint64_t> ExpertCache::stored_size(const TensorData& tensor)
-{
-    if (is_file_bf16(tensor))
-        return tensor.mapped_size;
-    if (is_deferred_f32_bf16(tensor))
-        return tensor.element_count() * sizeof(uint16_t);
-    if (is_qnk_dtype(tensor.dtype))
-    {
-        if (!tensor.mxfp4_file_storage)
-            return Error{ErrorCode::InvalidArgument, "expert cache requires a file-backed Qn_K tensor"};
-        const MxFp4FileStorage& source = *tensor.mxfp4_file_storage;
-        if (source.layout != MxFp4FileLayout::Separate || source.interleave_rows
-            || tensor.shape.size() != 2
-            || !qnk_shape_supported(tensor.dtype, tensor.shape[0], tensor.shape[1])
-            || !tensor.float32_data.empty() || !tensor.bfloat16_data.empty()
-            || !tensor.int64_data.empty() || !tensor.int8_data.empty()
-            || !tensor.quantized_data.empty() || !tensor.mxfp4_blocks.empty()
-            || !tensor.quantization_scales.empty() || tensor.quantization_group_size != 0
-            || !tensor.quantization_zero_points.empty() || !tensor.quantization_group_indices.empty()
-            || !tensor.mxfp4_scales.empty() || tensor.mapped_data || tensor.mapped_size != 0
-            || !source.scales_path.empty() || source.scales_offset != 0 || source.scales_size != 0
-            || !source.secondary_scales_path.empty() || source.secondary_scales_offset != 0 || source.secondary_scales_size != 0)
-        {
-            return Error{ErrorCode::InvalidModel, "invalid file-backed Qn_K tensor metadata"};
-        }
-        const uint64_t expected_size = qnk_storage_bytes(tensor.dtype, tensor.shape[0], tensor.shape[1]);
-        if (expected_size == 0 || expected_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())
-            || source.blocks_path.empty() || source.blocks_size == 0
-            || source.blocks_offset > std::numeric_limits<uint64_t>::max() - source.blocks_size)
-        {
-            return Error{ErrorCode::InvalidModel, "invalid file-backed Qn_K primary range"};
-        }
-        auto columns = check_input_columns(tensor);
-        if (!columns)
-            return columns.error();
-        uint64_t size = source.blocks_size;
-        if (source.secondary_blocks_path.empty())
-        {
-            if (source.secondary_blocks_offset != 0 || source.secondary_blocks_size != 0
-                || source.blocks_size != expected_size)
-            {
-                return Error{ErrorCode::InvalidModel, "invalid file-backed Qn_K range size"};
-            }
-        }
-        else
-        {
-            if (tensor.shape[0] % 2 != 0
-                || source.secondary_blocks_size == 0
-                || source.secondary_blocks_offset > std::numeric_limits<uint64_t>::max() - source.secondary_blocks_size
-                || source.blocks_size != qnk_storage_bytes(tensor.dtype, tensor.shape[0] / 2, tensor.shape[1])
-                || source.secondary_blocks_size != source.blocks_size
-                || source.blocks_size > std::numeric_limits<uint64_t>::max() - source.secondary_blocks_size)
-            {
-                return Error{ErrorCode::InvalidModel, "invalid file-backed Qn_K secondary range"};
-            }
-            size += source.secondary_blocks_size;
-            if (size != expected_size)
-                return Error{ErrorCode::InvalidModel, "file-backed Qn_K ranges do not match the tensor shape"};
-        }
-        return size;
-    }
-    if (tensor.dtype != DType::MxFp4 || !tensor.mxfp4_file_storage)
-        return Error{ErrorCode::InvalidArgument, "expert cache requires file-backed MXFP4, Qn_K, or BF16 tensors"};
-    const MxFp4FileStorage& source = *tensor.mxfp4_file_storage;
-    if (source.layout == MxFp4FileLayout::GgufBlockInterleaved)
-        return gguf_mxfp4_stored_size(tensor);
-    if (source.layout != MxFp4FileLayout::Separate)
-        return Error{ErrorCode::InvalidModel, "unknown file-backed MXFP4 layout"};
-    if (source.scales_size > std::numeric_limits<uint64_t>::max() - source.blocks_size)
-        return Error{ErrorCode::InvalidModel, "file-backed MXFP4 tensor byte count overflows"};
-    uint64_t size = source.blocks_size + source.scales_size;
-    if (!source.interleave_rows)
-    {
-        if (source.secondary_blocks_size != 0
-            || source.secondary_scales_size != 0
-            || !source.secondary_blocks_path.empty()
-            || !source.secondary_scales_path.empty())
-        {
-            return Error{ErrorCode::InvalidModel, "non-interleaved file-backed MXFP4 tensor has secondary ranges"};
-        }
-        return size;
-    }
-    if (source.secondary_blocks_size == 0
-        || source.secondary_scales_size == 0
-        || source.secondary_blocks_path.empty()
-        || source.secondary_scales_path.empty())
-    {
-        return Error{ErrorCode::InvalidModel, "interleaved file-backed MXFP4 tensor is missing secondary ranges"};
-    }
-    if (source.secondary_blocks_size > std::numeric_limits<uint64_t>::max() - size)
-        return Error{ErrorCode::InvalidModel, "file-backed MXFP4 tensor byte count overflows"};
-    size += source.secondary_blocks_size;
-    if (source.secondary_scales_size > std::numeric_limits<uint64_t>::max() - size)
-        return Error{ErrorCode::InvalidModel, "file-backed MXFP4 tensor byte count overflows"};
-    return size + source.secondary_scales_size;
 }
 
 Result<uint64_t> ExpertCache::packed_weight_size(const TensorData& tensor)
@@ -1447,8 +1249,8 @@ Result<uint64_t> ExpertCache::packed_weight_size(const TensorData& tensor)
 
 std::string ExpertCache::make_pair_key(const TensorData& gate_up, const TensorData& down)
 {
-    if (is_file_bf16(gate_up)
-        && is_file_bf16(down))
+    if (is_mapped_bf16(gate_up)
+        && is_mapped_bf16(down))
     {
         return "bf16:"
                + std::to_string(reinterpret_cast<uintptr_t>(gate_up.mapped_data.get()))
@@ -1467,7 +1269,7 @@ std::string ExpertCache::make_pair_key(const TensorData& gate_up, const TensorDa
                 key += std::to_string(file.blocks_path.size()) + ":" + file.blocks_path + ":"
                        + std::to_string(file.blocks_offset) + ":" + std::to_string(file.blocks_size) + "|";
             }
-            else if (is_file_bf16(tensor))
+            else if (is_mapped_bf16(tensor))
             {
                 key += std::to_string(reinterpret_cast<uintptr_t>(tensor.mapped_data.get()))
                        + ":" + std::to_string(tensor.mapped_size) + "|";
@@ -1606,8 +1408,8 @@ static bool copy_gguf_mxfp4_rows(const TensorData& source,
 Result<ExpertVictimPair> ExpertCache::load_gguf_pair(const TensorData& gate_up, const TensorData& down,
                                                      uint64_t& mapped_range_count, uint64_t& mapped_size)
 {
-    auto gate_size = gguf_mxfp4_stored_size(gate_up);
-    auto down_size = gguf_mxfp4_stored_size(down);
+    auto gate_size = file_tensor_size(gate_up);
+    auto down_size = file_tensor_size(down);
     if (!gate_size)
         return gate_size.error();
     if (!down_size)
@@ -1652,7 +1454,7 @@ Result<ExpertVictimPair> ExpertCache::load_gguf_pair(const TensorData& gate_up, 
     if (io_mode == ExpertIoMode::Direct
         || (io_mode == ExpertIoMode::Auto && reader->selected_read_policy() == FileRangeReader::ReadPolicyDirect))
     {
-        std::array<FileRangeReader::DirectRange, 4> ranges{};
+        std::array<ExpertPhysicalRange, 4> ranges{};
         std::array<ExpertRowTarget, 4> targets{};
         size_t count = 0;
         const auto append = [&](const TensorData& source, TensorData& destination) {
@@ -1714,7 +1516,7 @@ Result<ExpertVictimPair> ExpertCache::load_gguf_pair(const TensorData& gate_up, 
 Result<std::shared_ptr<TensorData>> ExpertCache::load_gguf_tensor(const TensorData& source,
                                                                   uint64_t& mapped_range_count, uint64_t& mapped_size)
 {
-    auto size = gguf_mxfp4_stored_size(source);
+    auto size = file_tensor_size(source);
     if (!size)
         return size.error();
     const MxFp4FileStorage& file = *source.mxfp4_file_storage;
@@ -1784,7 +1586,7 @@ Result<std::shared_ptr<TensorData>> ExpertCache::load_tensor(const TensorData& s
             return Error{ErrorCode::InvalidModel, "floating-point expert tensor overflows BF16"};
         return loaded;
     }
-    if (is_file_bf16(source))
+    if (is_mapped_bf16(source))
     {
         auto loaded = std::make_shared<TensorData>();
         loaded->dtype = DType::BFloat16;
@@ -1868,31 +1670,22 @@ Result<std::shared_ptr<TensorData>> ExpertCache::load_tensor(const TensorData& s
     auto loaded = std::make_shared<TensorData>();
     loaded->dtype = DType::MxFp4;
     loaded->shape = source.shape;
-    // A pair loader may overlap Gate/Up with Down, while each tensor overlaps
-    // its independent blocks and scales.  That keeps the physical read fanout
-    // fixed at four per cache worker instead of tying storage latency to four
-    // serial ranges.
-    Result<FileRangeReader::LoadedRange> blocks = Error{ErrorCode::IoError, "parallel block read failed"};
-    Result<FileRangeReader::LoadedRange> scales = Error{ErrorCode::IoError, "scales read failed"};
-    std::thread blocks_thread(&FileRangeReader::run_load_task,
-                              reader.get(),
-                              &file.blocks_path,
-                              file.blocks_offset,
-                              file.blocks_size,
-                              io_mode,
-                              &blocks);
-    try
+    // Gate/Up and Down already load in parallel. Read each mapped scale
+    // range on the same thread as its blocks.
+    Result<FileRangeReader::LoadedRange> blocks = Error{};
+    Result<FileRangeReader::LoadedRange> scales = Error{};
+    if (io_mode == ExpertIoMode::Mmap)
     {
+        blocks = reader->load(file.blocks_path, file.blocks_offset, file.blocks_size, io_mode);
         scales = reader->load(file.scales_path, file.scales_offset, file.scales_size, io_mode);
     }
-    catch (...)
+    else
     {
-        if (blocks_thread.joinable())
-            blocks_thread.join();
-        throw;
-    }
-    if (blocks_thread.joinable())
+        std::thread blocks_thread(&FileRangeReader::run_load_task, reader.get(), &file.blocks_path,
+                                  file.blocks_offset, file.blocks_size, io_mode, &blocks);
+        FileRangeReader::run_load_task(reader.get(), &file.scales_path, file.scales_offset, file.scales_size, io_mode, &scales);
         blocks_thread.join();
+    }
     if (!blocks)
         return blocks.error();
     if (!scales)
@@ -1959,26 +1752,11 @@ Result<ExpertVictimPair> ExpertCache::load_independent_pair(const TensorData& ga
 {
     uint64_t down_mapped_range_count = 0;
     uint64_t down_mapped_size = 0;
-    Result<std::shared_ptr<TensorData>> loaded_gate = Error{ErrorCode::IoError, "parallel gate tensor read failed"};
-    Result<std::shared_ptr<TensorData>> loaded_down = Error{ErrorCode::IoError, "down tensor read failed"};
-    std::thread gate_thread(&ExpertCache::load_tensor_task,
-                            this,
-                            &gate_up,
-                            &mapped_range_count,
-                            &mapped_size,
-                            &loaded_gate);
-    try
-    {
-        loaded_down = load_tensor(down, down_mapped_range_count, down_mapped_size);
-    }
-    catch (...)
-    {
-        if (gate_thread.joinable())
-            gate_thread.join();
-        throw;
-    }
-    if (gate_thread.joinable())
-        gate_thread.join();
+    Result<std::shared_ptr<TensorData>> loaded_gate = Error{};
+    Result<std::shared_ptr<TensorData>> loaded_down = Error{};
+    std::thread gate_thread(&ExpertCache::load_tensor_task, this, &gate_up, &mapped_range_count, &mapped_size, &loaded_gate);
+    load_tensor_task(&down, &down_mapped_range_count, &down_mapped_size, &loaded_down);
+    gate_thread.join();
     if (!loaded_gate)
         return loaded_gate.error();
     if (!loaded_down)
@@ -2075,10 +1853,10 @@ Result<ExpertVictimPair> ExpertCache::load_interleaved_pair(const TensorData& ga
         sources[range.destination] = MxFp4ByteBuffer(std::move(view), static_cast<size_t>(range.size));
     }
 
-    auto gate_size = stored_size(gate_up);
+    auto gate_size = file_tensor_size(gate_up);
     if (!gate_size)
         return gate_size.error();
-    auto down_size = stored_size(down);
+    auto down_size = file_tensor_size(down);
     if (!down_size)
         return down_size.error();
     if (gate_size.value() > std::numeric_limits<uint64_t>::max() - down_size.value())
@@ -2377,10 +2155,10 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(Span<con
         const TensorData& gate_source = batch[entry_index]->gate_up_source;
         const TensorData& down_source = batch[entry_index]->down_source;
         const MxFp4FileStorage& gate = *gate_source.mxfp4_file_storage;
-        auto gate_size = stored_size(gate_source);
+        auto gate_size = file_tensor_size(gate_source);
         if (!gate_size)
             return gate_size.error();
-        auto down_size = stored_size(down_source);
+        auto down_size = file_tensor_size(down_source);
         if (!down_size)
             return down_size.error();
         if (gate_size.value() > std::numeric_limits<uint64_t>::max() - down_size.value())
@@ -2532,131 +2310,88 @@ Result<std::vector<ExpertVictimPair>> ExpertCache::load_coalesced_pairs(Span<con
     return loaded_pairs;
 }
 
-void ExpertCache::insert_resident_locked(Entry& entry, bool frequent)
+void ExpertCache::insert_resident_locked(const std::shared_ptr<Entry>& entry, StringView key, uint64_t size, bool frequent)
 {
-    if (frequent)
+    ArcList& list = frequent ? arc_frequent : arc_recent;
+    list.push_back({std::string(key.data(), key.size()), entry, size, frequent});
+    entry->arc_position = std::prev(list.end());
+    try
     {
-        arc_frequent.push_back(&entry);
-        entry.arc_position = std::prev(arc_frequent.end());
-        entry.arc_list = Entry::ArcList::Frequent;
-        arc_frequent_size += entry.resident_size;
+        entries.emplace(entry->arc_position->key, entry->arc_position);
     }
-    else
+    catch (...)
     {
-        arc_recent.push_back(&entry);
-        entry.arc_position = std::prev(arc_recent.end());
-        entry.arc_list = Entry::ArcList::Recent;
-        arc_recent_size += entry.resident_size;
+        list.pop_back();
+        throw;
     }
-    resident_size += entry.resident_size;
-    if (entry.residency_group < residency_group_sizes.size())
-    {
-        residency_group_sizes[entry.residency_group] += entry.resident_size;
-    }
+    (frequent ? arc_frequent_size : arc_recent_size) += size;
+    resident_size += size;
+    if (entry->residency_group < residency_group_sizes.size())
+        residency_group_sizes[entry->residency_group] += size;
 }
 
 void ExpertCache::touch_resident_locked(Entry& entry, bool repeated)
 {
-    if (entry.arc_list == Entry::ArcList::Recent && repeated)
-    {
-        arc_frequent.splice(arc_frequent.end(), arc_recent, entry.arc_position);
-        arc_recent_size -= entry.resident_size;
-        entry.arc_list = Entry::ArcList::Frequent;
-        arc_frequent_size += entry.resident_size;
+    // A cancelled prefetch can still have a pending caller.
+    if (entry.detached)
         return;
-    }
-    if (entry.arc_list == Entry::ArcList::Recent)
+    const auto pos = entry.arc_position;
+    ArcList& list = pos->frequent ? arc_frequent : arc_recent;
+    if (!pos->frequent && repeated)
     {
-        arc_recent.splice(arc_recent.end(), arc_recent, entry.arc_position);
-        entry.arc_position = std::prev(arc_recent.end());
+        arc_recent_size -= pos->size;
+        arc_frequent_size += pos->size;
+        pos->frequent = true;
     }
-    else if (entry.arc_list == Entry::ArcList::Frequent)
-    {
-        arc_frequent.splice(arc_frequent.end(), arc_frequent, entry.arc_position);
-        entry.arc_position = std::prev(arc_frequent.end());
-    }
+    ArcList& target = pos->frequent ? arc_frequent : arc_recent;
+    target.splice(target.end(), list, pos);
 }
 
-void ExpertCache::erase_ghost_locked(GhostIndex& index, GhostList& list, uint64_t& size, StringView key)
+void ExpertCache::erase_ghost_locked(ArcIndex::iterator it)
 {
-    const auto existing = index.find(std::string(key));
-    if (existing == index.end())
-        return;
-    size -= existing->second->size;
-    list.erase(existing->second);
-    index.erase(existing);
+    const auto pos = it->second;
+    ghosts.erase(it);
+    (pos->frequent ? arc_frequent_ghost_size : arc_recent_ghost_size) -= pos->size;
+    (pos->frequent ? arc_frequent_ghost : arc_recent_ghost).erase(pos);
 }
 
-void ExpertCache::add_ghost_locked(const Entry& entry)
+ExpertCache::ArcIndex::iterator ExpertCache::remove_resident_locked(ArcIndex::iterator it, bool add_ghost)
 {
-    erase_ghost_locked(arc_recent_ghost_index, arc_recent_ghost, arc_recent_ghost_size, entry.key);
-    erase_ghost_locked(arc_frequent_ghost_index, arc_frequent_ghost, arc_frequent_ghost_size, entry.key);
-
-    ExpertKeySize record{entry.key, entry.resident_size};
-    if (entry.arc_list == Entry::ArcList::Recent)
+    const auto pos = it->second;
+    Entry& entry = *pos->entry;
+    ArcList& list = pos->frequent ? arc_frequent : arc_recent;
+    if (add_ghost)
     {
-        arc_recent_ghost.push_back(std::move(record));
-        const auto position = std::prev(arc_recent_ghost.end());
-        arc_recent_ghost_index[position->key] = position;
-        arc_recent_ghost_size += entry.resident_size;
+        // Speculative admission leaves the old history intact until demand.
+        const auto old = ghosts.find(pos->key);
+        if (old != ghosts.end())
+            erase_ghost_locked(old);
+        ghosts.emplace(pos->key, pos);
     }
-    else if (entry.arc_list == Entry::ArcList::Frequent)
+
+    entry.host_residency.reset();
+    entry.detached = true;
+    (pos->frequent ? arc_frequent_size : arc_recent_size) -= pos->size;
+    resident_size -= pos->size;
+    if (entry.residency_group < residency_group_sizes.size())
+        residency_group_sizes[entry.residency_group] -= pos->size;
+    const auto next = entries.erase(it);
+    if (!add_ghost)
     {
-        arc_frequent_ghost.push_back(std::move(record));
-        const auto position = std::prev(arc_frequent_ghost.end());
-        arc_frequent_ghost_index[position->key] = position;
-        arc_frequent_ghost_size += entry.resident_size;
+        list.erase(pos);
+        return next;
     }
-    trim_ghosts_locked();
-}
 
-void ExpertCache::trim_ghost_front_locked(GhostIndex& index, GhostList& list, uint64_t& size)
-{
-    if (list.empty())
-        return;
-    size -= list.front().size;
-    index.erase(list.front().key);
-    list.pop_front();
-}
-
-void ExpertCache::trim_ghosts_locked()
-{
+    pos->entry.reset();
+    ArcList& history = pos->frequent ? arc_frequent_ghost : arc_recent_ghost;
+    history.splice(history.end(), list, pos);
+    (pos->frequent ? arc_frequent_ghost_size : arc_recent_ghost_size) += pos->size;
     while (arc_recent_ghost_size + arc_frequent_ghost_size > cache_size)
     {
-        if (arc_recent_ghost_size >= arc_frequent_ghost_size && !arc_recent_ghost.empty())
-        {
-            trim_ghost_front_locked(arc_recent_ghost_index, arc_recent_ghost, arc_recent_ghost_size);
-        }
-        else
-        {
-            trim_ghost_front_locked(arc_frequent_ghost_index, arc_frequent_ghost, arc_frequent_ghost_size);
-        }
+        ArcList& trim = arc_recent_ghost_size >= arc_frequent_ghost_size ? arc_recent_ghost : arc_frequent_ghost;
+        erase_ghost_locked(ghosts.find(trim.front().key));
     }
-}
-
-void ExpertCache::remove_resident_locked(Entry& entry, bool add_ghost)
-{
-    if (entry.arc_list == Entry::ArcList::None)
-        return;
-    entry.host_residency.reset();
-    if (add_ghost)
-        add_ghost_locked(entry);
-    if (entry.arc_list == Entry::ArcList::Recent)
-    {
-        arc_recent.erase(entry.arc_position);
-        arc_recent_size -= entry.resident_size;
-    }
-    else
-    {
-        arc_frequent.erase(entry.arc_position);
-        arc_frequent_size -= entry.resident_size;
-    }
-    resident_size -= entry.resident_size;
-    if (entry.residency_group < residency_group_sizes.size())
-    {
-        residency_group_sizes[entry.residency_group] -= entry.resident_size;
-    }
-    entry.arc_list = Entry::ArcList::None;
+    return next;
 }
 
 uint64_t ExpertCache::arc_delta(uint64_t required_size, uint64_t numerator, uint64_t denominator) const
@@ -2669,94 +2404,72 @@ uint64_t ExpertCache::arc_delta(uint64_t required_size, uint64_t numerator, uint
     return std::min(cache_size, std::max(required_size, required_size * ratio));
 }
 
-bool ExpertCache::consume_ghost_locked(StringView key, uint64_t required_size, bool& frequent, bool& from_frequent_ghost)
+bool ExpertCache::consume_ghost_locked(StringView key, uint64_t required_size, bool& from_frequent_ghost)
 {
-    frequent = false;
-    from_frequent_ghost = false;
-    const auto recent = arc_recent_ghost_index.find(std::string(key));
-    if (recent != arc_recent_ghost_index.end())
+    const auto it = ghosts.find(key);
+    if (it == ghosts.end())
+        return false;
+
+    from_frequent_ghost = it->second->frequent;
+    if (from_frequent_ghost)
+    {
+        const uint64_t delta = arc_delta(required_size, arc_recent_ghost_size, arc_frequent_ghost_size);
+        arc_recent_target_size -= std::min(delta, arc_recent_target_size);
+        ++arc_frequent_ghost_hits;
+    }
+    else
     {
         const uint64_t delta = arc_delta(required_size, arc_frequent_ghost_size, arc_recent_ghost_size);
-        arc_recent_ghost_size -= recent->second->size;
-        arc_recent_ghost.erase(recent->second);
-        arc_recent_ghost_index.erase(recent);
-        arc_recent_target_size = std::min(cache_size, arc_recent_target_size + std::min(delta, cache_size - arc_recent_target_size));
+        arc_recent_target_size += std::min(delta, cache_size - arc_recent_target_size);
         ++arc_recent_ghost_hits;
-        frequent = true;
-        return true;
     }
-
-    const auto frequent_ghost = arc_frequent_ghost_index.find(std::string(key));
-    if (frequent_ghost == arc_frequent_ghost_index.end())
-    {
-        return false;
-    }
-    const uint64_t delta = arc_delta(required_size, arc_recent_ghost_size, arc_frequent_ghost_size);
-    arc_frequent_ghost_size -= frequent_ghost->second->size;
-    arc_frequent_ghost.erase(frequent_ghost->second);
-    arc_frequent_ghost_index.erase(frequent_ghost);
-    arc_recent_target_size -= std::min(delta, arc_recent_target_size);
-    ++arc_frequent_ghost_hits;
-    frequent = true;
-    from_frequent_ghost = true;
+    erase_ghost_locked(it);
     return true;
 }
 
-ExpertCache::Entry* ExpertCache::find_victim_locked(const std::list<Entry*>& list,
+ExpertCache::Entry* ExpertCache::find_victim_locked(const ArcList& list,
                                                     bool speculative,
                                                     uint32_t residency_group,
                                                     uint32_t forward_anchor,
                                                     bool allow_predicted_victim)
 {
+    const bool forward = has_flag(flags, ExpertCacheForwardAwareEviction);
+    const bool only_predicted = speculative && !forward && !has_flag(flags, ExpertCacheAllowSpeculativeEviction);
+    const bool skip_predicted = forward && !speculative && !allow_predicted_victim;
+    const uint32_t group_count = static_cast<uint32_t>(residency_group_sizes.size());
     Entry* selected = nullptr;
     uint32_t selected_distance = 0;
     bool selected_gpu_duplicate = false;
-    for (Entry* entry : list)
+    for (const ArcNode& node : list)
     {
-        const bool speculative_requires_speculative_victim = speculative
-                                                             && !has_flag(flags, ExpertCacheForwardAwareEviction)
-                                                             && !has_flag(flags, ExpertCacheAllowSpeculativeEviction);
-        if (!entry
-            || entry->state != Entry::State::Ready
-            || (speculative_requires_speculative_victim
-                && !has_flag(entry->flags, Entry::Speculative))
-            || (has_flag(flags, ExpertCacheForwardAwareEviction)
-                && !speculative
-                && !allow_predicted_victim
-                && has_flag(entry->flags, Entry::Speculative))
-            || (residency_group != invalid_residency_group
-                && entry->residency_group != residency_group))
+        Entry* entry = node.entry.get();
+        if (entry->state != Entry::State::Ready
+            || (only_predicted && !has_flag(entry->flags, Entry::Speculative))
+            || (skip_predicted && has_flag(entry->flags, Entry::Speculative))
+            || (residency_group != invalid_residency_group && entry->residency_group != residency_group)
+            || node.entry.use_count() != 1)
+            continue;
+
+        const bool gpu_duplicate = residency_coordinator && residency_coordinator->device_resident(node.key);
+        if (forward_anchor >= group_count || entry->residency_group >= group_count)
         {
+            // Prefer a host copy that is also resident on the GPU.
+            if (!residency_coordinator || gpu_duplicate)
+                return entry;
+            if (!selected)
+                selected = entry;
             continue;
         }
-        const auto existing = entries.find(entry->key);
-        if (existing != entries.end() && existing->second.get() == entry && existing->second.use_count() == 1)
+
+        const uint32_t distance = entry->residency_group > forward_anchor
+                                      ? entry->residency_group - forward_anchor
+                                      : group_count - forward_anchor + entry->residency_group;
+        if (!selected || distance > selected_distance
+            || (distance == selected_distance && gpu_duplicate && !selected_gpu_duplicate))
         {
-            const bool gpu_duplicate = residency_coordinator && residency_coordinator->device_resident(entry->key);
-            if (forward_anchor == invalid_residency_group
-                || forward_anchor >= residency_group_sizes.size()
-                || entry->residency_group >= residency_group_sizes.size())
-            {
-                // Keep ARC's recent/frequent class and all pin/prediction
-                // eligibility unchanged. Within that class, reclaim a device
-                // duplicate before dropping the only cached copy of a key.
-                if (!residency_coordinator || gpu_duplicate)
-                    return entry;
-                if (!selected)
-                    selected = entry;
-                continue;
-            }
-            const uint32_t group_count = static_cast<uint32_t>(residency_group_sizes.size());
-            const uint32_t distance = entry->residency_group > forward_anchor
-                                          ? entry->residency_group - forward_anchor
-                                          : group_count - forward_anchor + entry->residency_group;
-            if (!selected || distance > selected_distance
-                || (distance == selected_distance && gpu_duplicate && !selected_gpu_duplicate))
-            {
-                selected = entry;
-                selected_distance = distance;
-                selected_gpu_duplicate = gpu_duplicate;
-            }
+            selected = entry;
+            selected_distance = distance;
+            selected_gpu_duplicate = gpu_duplicate;
         }
     }
     return selected;
@@ -2766,8 +2479,9 @@ bool ExpertCache::evict_one_locked(bool incoming_from_frequent_ghost, bool specu
 {
     const bool prefer_recent = arc_recent_size > arc_recent_target_size
                                || (incoming_from_frequent_ghost && arc_recent_size == arc_recent_target_size);
+    const uint32_t anchor = has_flag(flags, ExpertCacheForwardAwareEviction) ? incoming_group : invalid_residency_group;
     uint32_t preferred_group = invalid_residency_group;
-    if (!residency_group_sizes.empty())
+    if (anchor == invalid_residency_group && !residency_group_sizes.empty())
     {
         const uint64_t fair_share = cache_size / residency_group_sizes.size();
         if (incoming_group < residency_group_sizes.size() && residency_group_sizes[incoming_group] + required_size > fair_share)
@@ -2790,78 +2504,37 @@ bool ExpertCache::evict_one_locked(bool incoming_from_frequent_ghost, bool specu
         }
     }
 
-    const uint32_t forward_anchor = has_flag(flags, ExpertCacheForwardAwareEviction)
-                                        ? incoming_group
-                                        : invalid_residency_group;
-    if (forward_anchor != invalid_residency_group)
-        preferred_group = invalid_residency_group;
-    Entry* victim = prefer_recent
-                        ? find_victim_locked(arc_recent, speculative_admission, preferred_group, forward_anchor)
-                        : find_victim_locked(arc_frequent, speculative_admission, preferred_group, forward_anchor);
-    // ARC reuse takes priority over the layer fair-share tie-break. Keep a
-    // frequent entry when another layer still has an eligible recent entry.
+    // Try both group choices within the preferred ARC class before falling
+    // back to the other class. Protect predictions until both searches fail.
+    const ArcList& first = prefer_recent ? arc_recent : arc_frequent;
+    const ArcList& second = prefer_recent ? arc_frequent : arc_recent;
+    Entry* victim = find_victim_locked(first, speculative_admission, preferred_group, anchor);
     if (!victim && preferred_group != invalid_residency_group)
-    {
-        victim = prefer_recent
-                     ? find_victim_locked(arc_recent, speculative_admission, invalid_residency_group)
-                     : find_victim_locked(arc_frequent, speculative_admission, invalid_residency_group);
-    }
+        victim = find_victim_locked(first, speculative_admission, invalid_residency_group);
     if (!victim)
-    {
-        victim = prefer_recent
-                     ? find_victim_locked(arc_frequent, speculative_admission, preferred_group, forward_anchor)
-                     : find_victim_locked(arc_recent, speculative_admission, preferred_group, forward_anchor);
-    }
+        victim = find_victim_locked(second, speculative_admission, preferred_group, anchor);
     if (!victim && preferred_group != invalid_residency_group)
+        victim = find_victim_locked(second, speculative_admission, invalid_residency_group);
+    if (!victim && !speculative_admission && anchor != invalid_residency_group)
     {
-        victim = prefer_recent
-                     ? find_victim_locked(arc_frequent, speculative_admission, invalid_residency_group)
-                     : find_victim_locked(arc_recent, speculative_admission, invalid_residency_group);
-    }
-    if (!victim
-        && !speculative_admission
-        && forward_anchor != invalid_residency_group)
-    {
-        victim = prefer_recent
-                     ? find_victim_locked(arc_recent,
-                                          false,
-                                          invalid_residency_group,
-                                          forward_anchor,
-                                          true)
-                     : find_victim_locked(arc_frequent,
-                                          false,
-                                          invalid_residency_group,
-                                          forward_anchor,
-                                          true);
+        victim = find_victim_locked(first, false, invalid_residency_group, anchor, true);
         if (!victim)
-        {
-            victim = prefer_recent
-                         ? find_victim_locked(arc_frequent,
-                                              false,
-                                              invalid_residency_group,
-                                              forward_anchor,
-                                              true)
-                         : find_victim_locked(arc_recent,
-                                              false,
-                                              invalid_residency_group,
-                                              forward_anchor,
-                                              true);
-        }
+            victim = find_victim_locked(second, false, invalid_residency_group, anchor, true);
     }
     if (!victim)
         return false;
 
-    const auto existing = entries.find(victim->key);
+    const auto existing = entries.find(victim->arc_position->key);
     if (existing == entries.end())
         return false;
     if (victim_cache)
     {
-        victim_cache->admit(victim->key, victim->gate_up, victim->down, victim->victim_execution);
+        victim_cache->admit(victim->arc_position->key, victim->gate_up, victim->down, victim->victim_execution);
     }
-    if (has_flag(victim->flags, Entry::Speculative))
+    const bool speculative = has_flag(victim->flags, Entry::Speculative);
+    if (speculative)
         ++unused_speculative_reads;
-    remove_resident_locked(*victim, !has_flag(victim->flags, Entry::Speculative));
-    entries.erase(existing);
+    remove_resident_locked(existing, !speculative);
     ++evictions;
     return true;
 }
@@ -2879,12 +2552,12 @@ Result<std::shared_ptr<ExpertCache::Entry>> ExpertCache::enqueue_pair(const Tens
         *already_ready = false;
     if (temporarily_exhausted)
         *temporarily_exhausted = false;
-    if (!is_supported_file_backed_pair(gate_up, down))
+    if (!is_file_backed_pair(gate_up, down))
         return Error{ErrorCode::InvalidArgument, "expert cache requires a supported file-backed pair"};
-    auto gate_size = stored_size(gate_up);
+    auto gate_size = file_tensor_size(gate_up);
     if (!gate_size)
         return gate_size.error();
-    auto down_size = stored_size(down);
+    auto down_size = file_tensor_size(down);
     if (!down_size)
         return down_size.error();
     if (down_size.value() > std::numeric_limits<uint64_t>::max() - gate_size.value())
@@ -2939,20 +2612,19 @@ Result<std::shared_ptr<ExpertCache::Entry>> ExpertCache::enqueue_pair(const Tens
         const auto existing = entries.find(key);
         if (existing != entries.end())
         {
-            const std::shared_ptr<Entry>& entry = existing->second;
+            // Pin the entry before unlocking so eviction cannot race the return.
+            std::shared_ptr<Entry> entry = existing->second->entry;
             if (already_ready)
             {
                 *already_ready = entry->state == Entry::State::Ready;
             }
             if (victim_execution.enabled)
                 entry->victim_execution = victim_execution;
-            bool frequent = false;
             bool from_frequent_ghost = false;
             if (!speculative
                 && !entry->has_exact_access
-                && consume_ghost_locked(key, required_size, frequent, from_frequent_ghost)
-                && frequent
-                && entry->arc_list == Entry::ArcList::Recent)
+                && consume_ghost_locked(key, required_size, from_frequent_ghost)
+                && !entry->arc_position->frequent)
             {
                 touch_resident_locked(*entry, true);
             }
@@ -2975,13 +2647,10 @@ Result<std::shared_ptr<ExpertCache::Entry>> ExpertCache::enqueue_pair(const Tens
             return entry;
         }
 
-        bool insert_frequent = false;
         bool incoming_from_frequent_ghost = false;
-        if (!speculative)
-        {
-            if (consume_ghost_locked(key, required_size, insert_frequent, incoming_from_frequent_ghost))
-                ++short_term_reloads;
-        }
+        const bool insert_frequent = !speculative && consume_ghost_locked(key, required_size, incoming_from_frequent_ghost);
+        if (insert_frequent)
+            ++short_term_reloads;
         while (resident_size > cache_size - required_size)
         {
             if (!evict_one_locked(incoming_from_frequent_ghost, speculative, residency_group, required_size))
@@ -3002,8 +2671,6 @@ Result<std::shared_ptr<ExpertCache::Entry>> ExpertCache::enqueue_pair(const Tens
         }
 
         auto entry = std::make_shared<Entry>();
-        entry->key.assign(key.data(), key.size());
-        entry->resident_size = required_size;
         entry->stored_size = stored_size;
         entry->residency_group = residency_group;
         if (speculative)
@@ -3013,8 +2680,7 @@ Result<std::shared_ptr<ExpertCache::Entry>> ExpertCache::enqueue_pair(const Tens
         entry->gate_up_source = gate_up;
         entry->down_source = down;
         entry->victim_execution = victim_execution;
-        insert_resident_locked(*entry, insert_frequent);
-        entries.emplace(entry->key, entry);
+        insert_resident_locked(entry, key, required_size, insert_frequent);
         ++queued_reads;
         if (speculative)
         {
@@ -3056,7 +2722,7 @@ Result<size_t> ExpertCache::request_pairs(Span<const ExpertCachePairRequest> req
     {
         if (!request.gate_up
             || !request.down
-            || !is_supported_file_backed_pair(*request.gate_up, *request.down)
+            || !is_file_backed_pair(*request.gate_up, *request.down)
             || request.prepared_key.empty())
         {
             return Error{ErrorCode::InvalidArgument, "Expert cache read requests require prepared file-backed pairs"};
@@ -3264,7 +2930,7 @@ void ExpertCache::worker_loop()
         {
             if (victim_cache)
             {
-                Optional<ExpertVictimPair> victim = victim_cache->restore(batch[index]->key,
+                Optional<ExpertVictimPair> victim = victim_cache->restore(batch[index]->arc_position->key,
                                                                           batch[index]->gate_up_source,
                                                                           batch[index]->down_source);
                 if (victim)
@@ -3361,12 +3027,9 @@ void ExpertCache::worker_loop()
                 {
                     entry->state = Entry::State::Failed;
                     entry->error = std::move(*error);
-                    const auto existing = entries.find(entry->key);
-                    if (existing != entries.end() && existing->second == entry)
-                    {
-                        remove_resident_locked(*entry, false);
-                        entries.erase(existing);
-                    }
+                    const auto existing = entries.find(entry->arc_position->key);
+                    if (existing != entries.end() && existing->second->entry == entry)
+                        remove_resident_locked(existing, false);
                     if (discarded_speculative)
                         ++unused_speculative_reads;
                     continue;
@@ -3376,7 +3039,7 @@ void ExpertCache::worker_loop()
                 entry->down = std::move(pair.down);
                 entry->state = Entry::State::Ready;
                 if (residency_coordinator)
-                    entry->host_residency = residency_coordinator->register_host(entry->key);
+                    entry->host_residency.bind(*residency_coordinator, entry->arc_position->key);
                 if (!restored[index])
                 {
                     bytes_read += entry->stored_size;
@@ -3496,7 +3159,7 @@ Result<bool> ExpertCache::try_acquire_ready_pairs(Span<const ExpertCachePairRequ
     {
         if (!request.gate_up
             || !request.down
-            || !is_supported_file_backed_pair(*request.gate_up, *request.down)
+            || !is_file_backed_pair(*request.gate_up, *request.down)
             || request.prepared_key.empty())
         {
             return Error{
@@ -3522,12 +3185,12 @@ Result<bool> ExpertCache::try_acquire_ready_pairs(Span<const ExpertCachePairRequ
         {
             const ExpertCachePairRequest& request = requests[index];
             const auto existing = entries.find(request.prepared_key);
-            if (existing == entries.end() || existing->second->state != Entry::State::Ready)
+            if (existing == entries.end() || existing->second->entry->state != Entry::State::Ready)
             {
                 mutex.unlock();
                 return false;
             }
-            ready_entries[index] = &existing->second;
+            ready_entries[index] = &existing->second->entry;
         }
 
         for (size_t index = 0; index < requests.size(); ++index)
@@ -3591,7 +3254,7 @@ Result<size_t> ExpertCache::wait_acquire_ready_pairs(Span<const ExpertCachePairR
     {
         if (!request.gate_up
             || !request.down
-            || !is_supported_file_backed_pair(*request.gate_up, *request.down)
+            || !is_file_backed_pair(*request.gate_up, *request.down)
             || request.prepared_key.empty())
         {
             return Error{
@@ -3752,7 +3415,7 @@ Result<size_t> ExpertCache::wait_acquire_ready_pairs(Span<const ExpertCachePairR
 
 bool ExpertCache::is_ready(const TensorData& gate_up, const TensorData& down, StringView prepared_key) const
 {
-    if (!is_supported_file_backed_pair(gate_up, down))
+    if (!is_file_backed_pair(gate_up, down))
         return false;
     std::string generated_key;
     if (prepared_key.empty())
@@ -3760,7 +3423,7 @@ bool ExpertCache::is_ready(const TensorData& gate_up, const TensorData& down, St
     const StringView key = prepared_key.empty() ? StringView(generated_key) : prepared_key;
     mutex.lock();
     const auto existing = entries.find(key);
-    const bool ready_now = existing != entries.end() && existing->second->state == Entry::State::Ready;
+    const bool ready_now = existing != entries.end() && existing->second->entry->state == Entry::State::Ready;
     mutex.unlock();
     return ready_now;
 }

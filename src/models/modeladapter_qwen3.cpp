@@ -122,10 +122,10 @@ Result<MoeModelDescriptor> Qwen3Adapter::parse_model(const ModelPackage& package
     descriptor.activation_dtype = weight_dtype;
     descriptor.kv_cache_dtype = weight_dtype;
 
-    Optional<SafetensorsArchive> archive;
+    std::shared_ptr<const SafetensorsArchive> archive;
     if (!package.root.empty() || !package.weights_path.empty())
     {
-        auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, json);
+        auto opened = open_weights(package);
         if (!opened)
             return opened.error();
         archive = std::move(opened).value();
@@ -171,10 +171,10 @@ Result<WeightMapping> Qwen3Adapter::map_weights(const ModelPackage& package, con
 {
     if (!can_load(package.manifest) || descriptor.model_type != "qwen3")
         return Error{ErrorCode::UnsupportedModel, "unsupported Qwen3 model_type: " + descriptor.model_type};
-    auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
+    auto opened = open_weights(package);
     if (!opened)
         return opened.error();
-    SafetensorsArchive archive = std::move(opened).value();
+    const SafetensorsArchive& archive = *opened.value();
     auto tied = find_manifest_member(package.manifest.raw_json, "tie_word_embeddings")
                     ? read_manifest_bool(package.manifest.raw_json, "tie_word_embeddings", "Qwen3 ")
                     : Result<bool>(false);

@@ -11,7 +11,6 @@ namespace ncnn {
 class VkMat;
 class VkCompute;
 class Option;
-union vk_constant_type;
 } // namespace ncnn
 
 namespace ncnn {
@@ -44,25 +43,6 @@ public:
         (void)command;
         (void)opt;
         (void)float8_workspace;
-        return false;
-    }
-    NCNN_MOE_NODISCARD virtual bool record_slice(const ncnn::VkMat& input,
-                                                 ncnn::VkMat& output,
-                                                 ncnn::VkCompute& command,
-                                                 uint32_t output_column_offset,
-                                                 uint32_t output_stride,
-                                                 std::vector<ncnn::VkMat>& float8_workspace,
-                                                 std::vector<ncnn::VkMat>& bindings,
-                                                 std::vector<ncnn::vk_constant_type>& constants) const
-    {
-        (void)input;
-        (void)output;
-        (void)command;
-        (void)output_column_offset;
-        (void)output_stride;
-        (void)float8_workspace;
-        (void)bindings;
-        (void)constants;
         return false;
     }
     NCNN_MOE_NODISCARD virtual uint32_t input_columns() const noexcept = 0;

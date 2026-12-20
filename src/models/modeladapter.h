@@ -1,11 +1,10 @@
 #ifndef NCNN_MOE_MODELS_MODELADAPTER_H
 #define NCNN_MOE_MODELS_MODELADAPTER_H
 
-#include "ncnn/moe/compat.h"
-#include "ncnn/moe/result.h"
-#include "ncnn/moe/types.h"
+#include "ncnn/moe/modeladapter.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -13,13 +12,40 @@ namespace ncnn {
 namespace moe {
 
 class SafetensorsArchive;
-struct ModelPackage;
-struct MoeModelDescriptor;
-struct AttentionDescriptor;
+class GgufArchive;
+class Tokenizer;
 
-// Recompute managed Expert storage capability from canonical tensors. Model
-// adapters describe layout and math; resource policy uses the mapped storage.
-void normalize_expert_storage(MoeModelDescriptor& descriptor, const WeightMapping& weights);
+// One input per load. The tensor index is shared only until mapping finishes.
+struct ModelInput
+{
+    ModelInput() = default;
+    ModelInput(const ModelInput&) = delete;
+    ModelInput& operator=(const ModelInput&) = delete;
+
+    ModelPackage package;
+    std::unique_ptr<ModelAdapter> builtin;
+    const ModelAdapter* adapter = nullptr;
+    std::shared_ptr<GgufArchive> gguf;
+    std::shared_ptr<const SafetensorsArchive> index;
+
+    NCNN_MOE_NODISCARD Result<MoeModelDescriptor> open(const FilePath& path, const std::vector<ModelAdapter*>& adapters, bool use_builtin);
+    NCNN_MOE_NODISCARD Result<bool> native_weights(const MoeModelDescriptor& descriptor, bool packed, bool check_experts);
+    NCNN_MOE_NODISCARD Result<WeightMapping> map(MoeModelDescriptor& descriptor);
+    NCNN_MOE_NODISCARD Result<void> materialize(WeightMapping& weights, const MoeModelDescriptor& descriptor);
+    NCNN_MOE_NODISCARD std::shared_ptr<Tokenizer> tokenizer(uint32_t vocabulary_size);
+};
+
+// Standalone adapters open their own archive. Runtime adapters borrow one load's index.
+class BuiltinAdapter : public ModelAdapter
+{
+    friend struct ModelInput;
+    ModelInput* input = nullptr;
+
+protected:
+    NCNN_MOE_NODISCARD Result<std::shared_ptr<const SafetensorsArchive>> open_weights(const ModelPackage& package) const;
+};
+
+NCNN_MOE_NODISCARD bool has_int4_or_qnk_experts(const WeightMapping& weights) noexcept;
 
 // Manifest readers inspect only direct members of the supplied JSON object.
 NCNN_MOE_NODISCARD Result<std::string> read_manifest_object(const std::string& json, const std::string& key, const char* prefix = "");
@@ -65,11 +91,6 @@ NCNN_MOE_NODISCARD Result<void> add_tensor(WeightMapping& mapping,
 NCNN_MOE_NODISCARD Result<TensorData> select_tensor_rows(const TensorData& source,
                                                          const std::vector<uint32_t>& rows);
 
-// Concatenate two gated projections into one packed gate/up matrix without
-// dequantizing blockwise FP8 or Qn_K (Q2_K/Q4_K/Q8_0/...) weights.
-NCNN_MOE_NODISCARD Result<TensorData> fuse_expert_gate_up_rows(const TensorData& gate,
-                                                               const TensorData& up);
-
 NCNN_MOE_NODISCARD Result<void> add_bfloat16_slice(WeightMapping& mapping,
                                                    const SafetensorsArchive& archive,
                                                    const std::string& target_name,
@@ -92,8 +113,13 @@ NCNN_MOE_NODISCARD Result<void> add_qwen_attention(WeightMapping& mapping, const
 NCNN_MOE_NODISCARD Result<void> add_qwen_gated_delta_net(WeightMapping& mapping, const SafetensorsArchive& archive,
                                                          const std::string& source_prefix, const std::string& target_prefix);
 
-NCNN_MOE_NODISCARD Result<void> add_qwen_shared_expert(WeightMapping& mapping, const SafetensorsArchive& archive,
-                                                       const std::string& source_prefix, const std::string& target_prefix);
+NCNN_MOE_NODISCARD Result<void> read_qwen_moe(const SafetensorsArchive& archive, uint32_t layer_id,
+                                              uint32_t hidden, MoeDescriptor& moe);
+
+NCNN_MOE_NODISCARD Result<void> add_qwen_moe(WeightMapping& mapping, const SafetensorsArchive& archive,
+                                             const std::string& source, const std::string& target,
+                                             const MoeDescriptor& moe, uint32_t hidden,
+                                             const std::string& bank, uint32_t flags, bool mtp = false);
 
 NCNN_MOE_NODISCARD Result<void> add_mxfp4_expert(WeightMapping& mapping,
                                                  const SafetensorsArchive& archive,

@@ -419,27 +419,17 @@ static void record_swiglu_down(const ncnn::Pipeline* pipeline,
                                uint32_t fused_columns,
                                uint32_t rows,
                                float activation_limit,
-                               ncnn::VkCompute& command,
-                               std::vector<ncnn::VkMat>& bindings,
-                               std::vector<ncnn::vk_constant_type>& constants)
+                               ncnn::VkCompute& command)
 {
-    bindings.resize(4);
-    bindings[0] = fused;
-    bindings[1] = down.packed;
-    bindings[2] = down.bias;
-    bindings[3] = output;
-    constants.resize(5);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(5);
     constants[0].u32 = intermediate_columns;
     constants[1].u32 = fused_columns;
     constants[2].u32 = down.output_columns;
     constants[3].u32 = rows;
     constants[4].f = activation_limit;
 
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(down.output_columns * 32);
-    dispatcher.h = static_cast<int>(rows);
-    dispatcher.c = 1;
-    command.record_pipeline(pipeline, bindings, constants, dispatcher);
+    record_pipeline(command, pipeline, {fused, down.packed, down.bias, output}, {1, 1, 1, 0}, constants,
+                    static_cast<int>(down.output_columns * 32), static_cast<int>(rows));
 }
 
 // --- Shared CM2, cooperative matrix & tile GEMM ------------------------------
@@ -529,8 +519,6 @@ bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
                      const TileShape& shape,
                      VulkanContext* context,
                      ncnn::VkCompute& command,
-                     std::vector<ncnn::VkMat>& bindings,
-                     std::vector<ncnn::vk_constant_type>& constants,
                      const ncnn::VkMat* res,
                      bool* res_fused,
                      bool out_bf16)
@@ -589,7 +577,8 @@ bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
         return false;
     }
 
-    ncnn::VkMat mat_a_bf16 = in;
+    // The selected pipeline pair fixes both the cast and GEMM precision.
+    ncnn::VkMat converted;
     if (input_f32)
     {
         if (!selected->cast_pipeline || !context)
@@ -597,24 +586,14 @@ bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
         const uint64_t pair_count = (static_cast<uint64_t>(shape.rows) * shape.k) >> 1;
         if (pair_count == 0 || pair_count > static_cast<uint64_t>(std::numeric_limits<int>::max()))
             return false;
-        ncnn::VkMat converted = context->cm2_scratch(static_cast<int>(shape.k),
-                                                     static_cast<int>(shape.rows),
-                                                     sizeof(uint16_t));
+        converted = context->cm2_scratch(static_cast<int>(shape.k), static_cast<int>(shape.rows), sizeof(uint16_t));
         if (converted.empty())
             return false;
 
-        bindings.resize(2);
-        bindings[0] = in;
-        bindings[1] = converted;
-        constants.resize(1);
-        constants[0].u32 = static_cast<uint32_t>(pair_count);
-        ncnn::VkMat cast_dispatcher;
-        cast_dispatcher.w = static_cast<int>(pair_count);
-        cast_dispatcher.h = 1;
-        cast_dispatcher.c = 1;
-        command.record_pipeline_readonly(selected->cast_pipeline.get(), bindings, {1, 0},
-                                         constants, cast_dispatcher);
-        mat_a_bf16 = std::move(converted);
+        ncnn::vk_constant_type cast[1];
+        cast[0].u32 = static_cast<uint32_t>(pair_count);
+        record_pipeline(command, selected->cast_pipeline.get(), {in, converted}, {1, 0}, cast,
+                        static_cast<int>(pair_count));
     }
 
     const bool has_res = !out_bf16 && res != nullptr && !res->empty()
@@ -622,13 +601,7 @@ bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
                          && res->elemsize == sizeof(float)
                          && res->w == static_cast<int>(stride)
                          && res->h == static_cast<int>(shape.rows);
-    bindings.resize(5);
-    bindings[0] = mat_a_bf16;
-    bindings[1] = w;
-    bindings[2] = bias;
-    bindings[3] = out;
-    bindings[4] = has_res ? *res : bias;
-    constants.resize(6);
+    ncnn::vk_constant_type constants[6];
     constants[0].u32 = shape.rows;
     constants[1].u32 = shape.n;
     constants[2].u32 = shape.k;
@@ -636,13 +609,8 @@ bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
     constants[4].u32 = shape.offset;
     constants[5].u32 = (has_bias ? 1u : 0u) | (has_res ? 2u : 0u);
 
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(blocks_m * selected->wg);
-    dispatcher.h = static_cast<int>(blocks_n);
-    dispatcher.c = 1;
-    command.record_pipeline_readonly(selected->pipeline.get(), bindings,
-                                     {1, 0, 0, 0, has_res ? static_cast<unsigned char>(1) : static_cast<unsigned char>(0)},
-                                     constants, dispatcher);
+    record_pipeline(command, selected->pipeline.get(), {input_f32 ? converted : in, w, bias, out, has_res ? *res : bias},
+                    {1, 0, 0, 0, has_res}, constants, static_cast<int>(blocks_m * selected->wg), static_cast<int>(blocks_n));
     if (res_fused && has_res)
         *res_fused = true;
     return true;
@@ -714,128 +682,6 @@ bool create_f16_cm2_gemm(const std::shared_ptr<VulkanContext>& context,
         any = true;
     }
     return any;
-}
-
-bool record_f16_cm2_gemm(const Cm2Gemm (&pipes)[4],
-                         const ncnn::VkMat& in,
-                         const ncnn::VkMat& w,
-                         const ncnn::VkMat& bias,
-                         bool has_bias,
-                         ncnn::VkMat& out,
-                         const TileShape& shape,
-                         VulkanContext* context,
-                         ncnn::VkCompute& command,
-                         std::vector<ncnn::VkMat>& bindings,
-                         std::vector<ncnn::vk_constant_type>& constants,
-                         const ncnn::VkMat* res,
-                         bool* res_fused)
-{
-    const uint32_t stride = shape.stride != 0 ? shape.stride : shape.n;
-    if (shape.rows < 8 || shape.k == 0 || shape.n == 0
-        || (shape.k & 1u) != 0 || shape.groups != 1
-        || stride < static_cast<uint64_t>(shape.offset) + shape.n
-        || in.empty() || in.elemsize != sizeof(float) || in.elempack != 1
-        || w.empty() || w.elempack != 1
-        || out.empty() || out.elempack != 1
-        || out.buffer_capacity() < static_cast<uint64_t>(stride) * shape.rows * out.elemsize)
-    {
-        return false;
-    }
-
-    const Cm2Gemm* selected = nullptr;
-    if (shape.rows < 48 && pipes[3].pipeline)
-    {
-        selected = &pipes[3];
-    }
-    else
-    {
-        if (shape.rows >= 128 && pipes[0].pipeline)
-        {
-            const uint64_t bm0 = (shape.rows + pipes[0].bm - 1) / pipes[0].bm;
-            const uint64_t bn0 = (shape.n + pipes[0].bn - 1) / pipes[0].bn;
-            if (bm0 * bn0 >= 210)
-                selected = &pipes[0];
-        }
-        if (!selected && pipes[1].pipeline)
-        {
-            const uint64_t bm1 = (shape.rows + pipes[1].bm - 1) / pipes[1].bm;
-            const uint64_t bn1 = (shape.n + pipes[1].bn - 1) / pipes[1].bn;
-            if (bm1 * bn1 >= 140)
-                selected = &pipes[1];
-        }
-        if (!selected && pipes[2].pipeline)
-            selected = &pipes[2];
-        if (!selected && pipes[1].pipeline)
-            selected = &pipes[1];
-        if (!selected && pipes[0].pipeline)
-            selected = &pipes[0];
-        if (!selected && pipes[3].pipeline)
-            selected = &pipes[3];
-    }
-    if (!selected || !selected->pipeline)
-        return false;
-
-    const uint64_t blocks_m = (shape.rows + selected->bm - 1) / selected->bm;
-    const uint64_t blocks_n = (shape.n + selected->bn - 1) / selected->bn;
-    if (blocks_m * selected->wg > static_cast<uint64_t>(std::numeric_limits<int>::max())
-        || blocks_n > 65535u)
-    {
-        return false;
-    }
-
-    // Cast the FP32 activation rows to F16 once for the whole tile grid.
-    if (!selected->cast_pipeline || !context)
-        return false;
-    const uint64_t pair_count = (static_cast<uint64_t>(shape.rows) * shape.k) >> 1;
-    if (pair_count == 0 || pair_count > static_cast<uint64_t>(std::numeric_limits<int>::max()))
-        return false;
-    ncnn::VkMat converted = context->cm2_scratch(static_cast<int>(shape.k),
-                                                 static_cast<int>(shape.rows),
-                                                 sizeof(uint16_t));
-    if (converted.empty())
-        return false;
-
-    bindings.resize(2);
-    bindings[0] = in;
-    bindings[1] = converted;
-    constants.resize(1);
-    constants[0].u32 = static_cast<uint32_t>(pair_count);
-    ncnn::VkMat cast_dispatcher;
-    cast_dispatcher.w = static_cast<int>(pair_count);
-    cast_dispatcher.h = 1;
-    cast_dispatcher.c = 1;
-    command.record_pipeline_readonly(selected->cast_pipeline.get(), bindings, {1, 0},
-                                     constants, cast_dispatcher);
-
-    const bool has_res = res != nullptr && !res->empty()
-                         && res->dims == 2 && res->elempack == 1
-                         && res->elemsize == sizeof(float)
-                         && res->w == static_cast<int>(stride)
-                         && res->h == static_cast<int>(shape.rows);
-    bindings.resize(5);
-    bindings[0] = converted;
-    bindings[1] = w;
-    bindings[2] = bias;
-    bindings[3] = out;
-    bindings[4] = has_res ? *res : bias;
-    constants.resize(6);
-    constants[0].u32 = shape.rows;
-    constants[1].u32 = shape.n;
-    constants[2].u32 = shape.k;
-    constants[3].u32 = stride;
-    constants[4].u32 = shape.offset;
-    constants[5].u32 = (has_bias ? 1u : 0u) | (has_res ? 2u : 0u);
-
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(blocks_m * selected->wg);
-    dispatcher.h = static_cast<int>(blocks_n);
-    dispatcher.c = 1;
-    command.record_pipeline_readonly(selected->pipeline.get(), bindings,
-                                     {1, 0, 0, 0, has_res ? static_cast<unsigned char>(1) : static_cast<unsigned char>(0)},
-                                     constants, dispatcher);
-    if (res_fused && has_res)
-        *res_fused = true;
-    return true;
 }
 
 bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
@@ -926,7 +772,7 @@ bool record_tile_gemm(const TileGemm (&pipes)[2],
 
     const uint64_t cols = (shape.n + selected->bn - 1) / selected->bn;
     const uint64_t rows = (shape.rows + selected->bm - 1) / selected->bm;
-    static thread_local std::vector<ncnn::vk_constant_type> constants(9);
+    ncnn::vk_constant_type constants[9];
     constants[0].u32 = shape.k;
     constants[1].u32 = shape.n;
     constants[2].u32 = shape.rows;
@@ -1754,7 +1600,7 @@ bool Bfloat16Linear_vulkan::Implementation::record_projection(const ncnn::VkMat&
     if (cm2_ok && activation_variant(option) == 0
         && record_cm2_gemm(gemm_cm2, input, packed, bias, has_nonzero_bias, output,
                            {token_count, input_columns, output_columns, output_columns, 0, 1},
-                           vulkan_context.get(), command, bindings, constants))
+                           vulkan_context.get(), command))
     {
         return true;
     }
@@ -1876,13 +1722,11 @@ void Bfloat16Linear_vulkan::record_scalar_projection(const ncnn::VkMat& input,
     }
     if (implementation.cm2_ok && activation_variant(implementation.option) == 0)
     {
-        std::vector<ncnn::VkMat> cm2_bindings;
-        std::vector<ncnn::vk_constant_type> cm2_constants;
         if (record_cm2_gemm(implementation.gemm_cm2, input, implementation.packed,
                             implementation.bias, implementation.has_nonzero_bias, output,
                             {static_cast<uint32_t>(input.h), implementation.input_columns,
                              implementation.output_columns, implementation.output_columns, 0, 1},
-                            implementation.vulkan_context.get(), cmd, cm2_bindings, cm2_constants))
+                            implementation.vulkan_context.get(), cmd))
         {
             return;
         }
@@ -1925,13 +1769,11 @@ void Bfloat16Linear_vulkan::record_norm_projection(const ncnn::VkMat& input,
         if (norm_ok)
         {
             *row_scale_workspace = normalized;
-            std::vector<ncnn::VkMat> cm2_bindings;
-            std::vector<ncnn::vk_constant_type> cm2_constants;
             if (record_cm2_gemm(implementation.gemm_cm2, normalized, implementation.packed,
                                 implementation.bias, implementation.has_nonzero_bias, output,
                                 {static_cast<uint32_t>(input.h), implementation.input_columns,
                                  implementation.output_columns, implementation.output_columns, 0, 1},
-                                implementation.vulkan_context.get(), cmd, cm2_bindings, cm2_constants))
+                                implementation.vulkan_context.get(), cmd))
                 return;
             // Normalization is already recorded. Keep its destination
             // alive and fall back without overwriting the retained handle.
@@ -2413,7 +2255,7 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
         record_swiglu_down(first.swiglu_down_pipeline.get(), fused_gpu, down, output_gpu,
                            intermediate_columns, first.output_columns,
                            static_cast<uint32_t>(input.rows()),
-                           clamped_limit, command, bindings, constants);
+                           clamped_limit, command);
 
         if ((!direct_host_output
              && !record_staging_download(output_gpu, input.rows(), down.output_columns,
@@ -2519,8 +2361,7 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
                              down.has_nonzero_bias, result,
                              {static_cast<uint32_t>(input.h), down.input_columns,
                               down.output_columns, down.output_columns, 0, 1},
-                             first.vulkan_context.get(), command, bindings, constants,
-                             res, res_fused))
+                             first.vulkan_context.get(), command, res, res_fused))
         {
             return false;
         }
@@ -2550,7 +2391,7 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
     record_swiglu_down(first.swiglu_down_pipeline.get(), fused, down, result,
                        intermediate_columns, first.output_columns,
                        static_cast<uint32_t>(input.h),
-                       clamped_limit, command, bindings, constants);
+                       clamped_limit, command);
 
     output = std::move(result);
     statistics.dispatches += 2;
@@ -2776,7 +2617,7 @@ bool Bfloat16Expert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output
     record_swiglu_down(gate.swiglu_down_pipeline.get(), fused, down, output,
                        expert.intermediate_columns, gate.output_columns,
                        static_cast<uint32_t>(input.h),
-                       clamped_limit, command, bindings, constants);
+                       clamped_limit, command);
     return true;
 }
 
@@ -2901,7 +2742,7 @@ bool Bfloat16Expert_vulkan::forward_batch(Span<const Bfloat16Expert_vulkan*> exp
             record_swiglu_down(gate.swiglu_down_pipeline.get(), fused_gpu, down, output_view,
                                expert.intermediate_columns, gate.output_columns,
                                static_cast<uint32_t>(rows),
-                               clamped_limit, command, bindings, constants);
+                               clamped_limit, command);
             if (align_output_rows)
             {
                 ncnn::VkMat destination = row_view(output_gpu, row_offset, rows);

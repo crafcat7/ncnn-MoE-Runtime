@@ -4,7 +4,7 @@
 #include "models/json.h"
 #include "models/safetensors.h"
 #include "models/tensornames.h"
-#include "multimodal/mm.h"
+#include "mmconfig.h"
 #include "ncnn/moe/compat.h"
 
 #include <cmath>
@@ -304,8 +304,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
         return cfg_result.error();
     const NemotronHConfig& cfg = cfg_result.value();
 
-    auto archive = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path,
-                                            package.manifest.raw_json);
+    auto archive = open_weights(package);
     if (!archive)
         return archive.error();
     auto sidecar = open_mxfp4_sidecar(package);
@@ -353,7 +352,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             layer.attention.convolution_kernel_size = cfg.conv_kernel;
             layer.attention.dt_min = cfg.dt_min;
             layer.attention.dt_max = cfg.dt_max;
-            auto proj_dtype = resolved_tensor_dtype(archive.value(),
+            auto proj_dtype = resolved_tensor_dtype(*archive.value(),
                                                     src + "mixer.in_proj.weight",
                                                     float_flags,
                                                     cfg.activation_dtype);
@@ -373,7 +372,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             layer.attention.rope_active = 0;
             layer.attention.flags = AttentionDescriptorNoRope
                                     | (cfg.attention_bias ? AttentionDescriptorBias : 0u);
-            auto proj_dtype = resolved_tensor_dtype(archive.value(),
+            auto proj_dtype = resolved_tensor_dtype(*archive.value(),
                                                     src + "mixer.q_proj.weight",
                                                     float_flags,
                                                     cfg.activation_dtype);
@@ -400,7 +399,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             moe.activation = cfg.activation;
             moe.layout = ExpertLayout::UpDown;
             moe.shared_expert_layout = ExpertLayout::UpDown;
-            if (archive.value().contains_tensor(src + "mixer.gate.e_score_correction_bias"))
+            if (archive.value()->contains_tensor(src + "mixer.gate.e_score_correction_bias"))
                 moe.flags |= MoeDescriptorRouterBias;
 
             const std::string sidecar_prefix = "ncnn_moe_nemotron_h.layers." + std::to_string(layer_id) + ".experts.";
@@ -414,7 +413,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             }
             else
             {
-                auto exp_dtype = resolved_tensor_dtype(archive.value(),
+                auto exp_dtype = resolved_tensor_dtype(*archive.value(),
                                                        src + "mixer.experts.0.up_proj.weight",
                                                        float_flags,
                                                        cfg.activation_dtype);
@@ -425,7 +424,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
 
             if (cfg.n_shared_experts > 0)
             {
-                auto shared_dtype = resolved_tensor_dtype(archive.value(),
+                auto shared_dtype = resolved_tensor_dtype(*archive.value(),
                                                           src + "mixer.shared_experts.up_proj.weight",
                                                           float_flags,
                                                           cfg.activation_dtype);
@@ -440,13 +439,13 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             layer.dense.intermediate_size = cfg.intermediate_size;
             layer.dense.activation = cfg.activation;
             layer.dense.layout = ExpertLayout::UpDown;
-            auto up_dt = resolved_tensor_dtype(archive.value(),
+            auto up_dt = resolved_tensor_dtype(*archive.value(),
                                                src + "mixer.up_proj.weight",
                                                float_flags,
                                                cfg.activation_dtype);
             if (!up_dt)
                 return up_dt.error();
-            auto down_dt = resolved_tensor_dtype(archive.value(),
+            auto down_dt = resolved_tensor_dtype(*archive.value(),
                                                  src + "mixer.down_proj.weight",
                                                  float_flags,
                                                  cfg.activation_dtype);
@@ -561,11 +560,10 @@ Result<WeightMapping> NemotronHModelAdapter::map_weights(const ModelPackage& pac
         return cfg_result.error();
     const NemotronHConfig& cfg = cfg_result.value();
 
-    auto archive_res = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path,
-                                                package.manifest.raw_json);
+    auto archive_res = open_weights(package);
     if (!archive_res)
         return archive_res.error();
-    const SafetensorsArchive& archive = archive_res.value();
+    const SafetensorsArchive& archive = *archive_res.value();
 
     auto sidecar_res = open_mxfp4_sidecar(package);
     if (!sidecar_res)

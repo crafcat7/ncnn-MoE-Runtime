@@ -2,6 +2,7 @@
 #define NCNN_MOE_EXPERTCACHE_H
 
 #include "expertcache_victim.h"
+#include "weightstore.h"
 
 #include "ncnn/moe/option.h"
 #include "ncnn/moe/platform.h"
@@ -27,9 +28,6 @@ namespace moe {
 
 struct CompiledOperator;
 class ExpertResidencyCoordinator;
-
-NCNN_MOE_NODISCARD bool is_deferred_f32_bf16(const TensorData& tensor) noexcept;
-NCNN_MOE_NODISCARD bool has_bf16_payload(const TensorData& tensor) noexcept;
 
 struct ExpertCacheLease
 {
@@ -174,17 +172,18 @@ private:
 
     struct Entry;
     struct FileRangeReader;
-    typedef std::list<ExpertKeySize> GhostList;
-    struct EntryKeyHash
+    // Both indices borrow the key from its list node. Eviction moves the
+    // node into history without keeping any tensor data alive.
+    struct ArcNode
     {
-        size_t operator()(StringView value) const noexcept
-        {
-            return hash_string_view(value);
-        }
+        std::string key;
+        std::shared_ptr<Entry> entry;
+        uint64_t size;
+        bool frequent;
     };
-    // Entry keys are immutable after insertion; mapped shared_ptrs own each view's view backing.
-    typedef std::unordered_map<StringView, std::shared_ptr<Entry>, EntryKeyHash> EntryMap;
-    typedef std::unordered_map<std::string, GhostList::iterator> GhostIndex;
+
+    typedef std::list<ArcNode> ArcList;
+    typedef std::unordered_map<StringView, ArcList::iterator, StringViewHash> ArcIndex;
 
     NCNN_MOE_NODISCARD Result<std::shared_ptr<TensorData>> load_tensor(const TensorData& source, uint64_t& mapped_range_count, uint64_t& mapped_size);
     NCNN_MOE_NODISCARD Result<std::shared_ptr<TensorData>> load_gguf_tensor(const TensorData& source, uint64_t& mapped_range_count, uint64_t& mapped_size);
@@ -198,7 +197,6 @@ private:
                                                                                   uint64_t& mapped_size,
                                                                                   uint64_t& saved_range_count,
                                                                                   bool& coalesced);
-    NCNN_MOE_NODISCARD static Result<uint64_t> stored_size(const TensorData& tensor);
     NCNN_MOE_NODISCARD static Result<uint64_t> packed_weight_size(const TensorData& tensor);
     NCNN_MOE_NODISCARD Result<std::shared_ptr<Entry>> enqueue_pair(const TensorData& gate_up,
                                                                    const TensorData& down,
@@ -209,16 +207,13 @@ private:
                                                                    bool* already_ready = nullptr,
                                                                    bool* temporarily_exhausted = nullptr);
     NCNN_MOE_NODISCARD bool evict_one_locked(bool incoming_from_frequent_ghost, bool speculative_admission, uint32_t incoming_group, uint64_t required_size);
-    void insert_resident_locked(Entry& entry, bool frequent);
+    void insert_resident_locked(const std::shared_ptr<Entry>& entry, StringView key, uint64_t size, bool frequent);
     void touch_resident_locked(Entry& entry, bool repeated);
-    void remove_resident_locked(Entry& entry, bool add_ghost);
-    void add_ghost_locked(const Entry& entry);
-    void erase_ghost_locked(GhostIndex& index, GhostList& list, uint64_t& size, StringView key);
-    void trim_ghost_front_locked(GhostIndex& index, GhostList& list, uint64_t& size);
-    void trim_ghosts_locked();
+    ArcIndex::iterator remove_resident_locked(ArcIndex::iterator it, bool add_ghost);
+    void erase_ghost_locked(ArcIndex::iterator it);
     NCNN_MOE_NODISCARD uint64_t arc_delta(uint64_t required_size, uint64_t numerator, uint64_t denominator) const;
-    NCNN_MOE_NODISCARD bool consume_ghost_locked(StringView key, uint64_t required_size, bool& frequent, bool& from_frequent_ghost);
-    NCNN_MOE_NODISCARD Entry* find_victim_locked(const std::list<Entry*>& list,
+    NCNN_MOE_NODISCARD bool consume_ghost_locked(StringView key, uint64_t required_size, bool& from_frequent_ghost);
+    NCNN_MOE_NODISCARD Entry* find_victim_locked(const ArcList& list,
                                                  bool speculative,
                                                  uint32_t residency_group,
                                                  uint32_t forward_anchor = invalid_residency_group,
@@ -260,14 +255,13 @@ private:
     ConditionVariable work_available;
     ConditionVariable idle;
     uint32_t active_jobs = 0;
-    EntryMap entries;
-    std::list<Entry*> arc_recent;
-    std::list<Entry*> arc_frequent;
+    ArcList arc_recent;
+    ArcList arc_frequent;
+    ArcList arc_recent_ghost;
+    ArcList arc_frequent_ghost;
+    ArcIndex entries;
+    ArcIndex ghosts;
     std::vector<uint64_t> residency_group_sizes;
-    GhostList arc_recent_ghost;
-    GhostList arc_frequent_ghost;
-    GhostIndex arc_recent_ghost_index;
-    GhostIndex arc_frequent_ghost_index;
     std::deque<std::shared_ptr<Entry>> high_priority;
     std::deque<std::shared_ptr<Entry>> low_priority;
     std::vector<std::thread> workers;

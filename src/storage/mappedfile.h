@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace ncnn {
 namespace moe {
@@ -30,9 +31,20 @@ struct FileReadRange
 
 class MappedFileRange final : public std::enable_shared_from_this<MappedFileRange>
 {
-public:
-    NCNN_MOE_NODISCARD static Result<std::shared_ptr<MappedFileRange>> open(const FilePath& path, uint64_t offset, uint64_t byte_count);
+    // Only the factory can construct a range through make_shared.
+    struct Init
+    {
+    };
 
+public:
+    NCNN_MOE_NODISCARD static Result<std::shared_ptr<MappedFileRange>> open(const FilePath& path, uint64_t offset, uint64_t byte_count)
+    {
+        return map(path.string(), offset, byte_count);
+    }
+
+    NCNN_MOE_NODISCARD static Result<std::shared_ptr<MappedFileRange>> map(const std::string& path, uint64_t offset, uint64_t byte_count);
+
+    explicit MappedFileRange(Init);
     ~MappedFileRange();
 
     NCNN_MOE_NODISCARD const uint8_t* data() const noexcept
@@ -52,7 +64,6 @@ public:
 private:
     MappedFileRange(const MappedFileRange&);
     MappedFileRange& operator=(const MappedFileRange&);
-    MappedFileRange();
 
     void* view = nullptr;
     size_t view_size = 0;

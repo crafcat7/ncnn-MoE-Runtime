@@ -43,6 +43,10 @@ static bool create_mxfp4_pipeline(const std::shared_ptr<VulkanContext>& context,
                                   const char* src, int len,
                                   std::shared_ptr<ncnn::Pipeline>& dst)
 {
+    // Recycled projections stay on the same backend and pipeline variant.
+    if (dst)
+        return true;
+
     const auto spirv = context->shader_binary(src, len, option, 0);
     if (!spirv || spirv->empty())
         return false;
@@ -126,7 +130,8 @@ std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create_with_allocator(co
                                                                               ncnn::VkAllocator* weight_allocator,
                                                                               const VulkanRuntimePtr& vulkan_runtime,
                                                                               uint64_t optimization_flags,
-                                                                              VkWeightBatch* upload_batch)
+                                                                              VkWeightBatch* upload_batch,
+                                                                              std::shared_ptr<Mxfp4Linear_vulkan> result)
 {
     const uint32_t output_columns = matrix.shape[0];
     const uint32_t input_columns = matrix.shape[1];
@@ -136,7 +141,8 @@ std::shared_ptr<Mxfp4Linear_vulkan> Mxfp4Linear_vulkan::create_with_allocator(co
     if (matrix.mxfp4_blocks.size() != expected_blocks || matrix.mxfp4_scales.size() != expected_scales)
         return {};
 
-    std::shared_ptr<Mxfp4Linear_vulkan> result(new Mxfp4Linear_vulkan);
+    if (!result)
+        result.reset(new Mxfp4Linear_vulkan);
     if (upload_batch)
         upload_batch->retain_owner(result);
 
@@ -365,6 +371,8 @@ bool Mxfp4Expert_vulkan::init_pipelines(Implementation& impl, uint64_t optimizat
     // UpDown experts are ungated, so the row-tiled gated shader does not apply.
     const bool row_tile = impl.activation != ExpertActivation::Relu2
                           && has_flag(optimization_flags, OptimizationVulkanMxfp4RowTile);
+    if (!row_tile)
+        impl.row_tile_pipeline.reset();
     const int gate_len = static_cast<int>(sizeof(mxfp4_gate_up_shader) - 1);
     const int tile_len = static_cast<int>(sizeof(mxfp4_row_tile_shader) - 1);
 
@@ -427,7 +435,8 @@ std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create_with_allocator(co
                                                                               ExpertActivation activation,
                                                                               const VulkanRuntimePtr& vulkan_runtime,
                                                                               uint64_t optimization_flags,
-                                                                              VkWeightBatch* upload_batch)
+                                                                              VkWeightBatch* upload_batch,
+                                                                              std::shared_ptr<Mxfp4Expert_vulkan> result)
 {
     const bool up_down = activation == ExpertActivation::Relu2;
     if (gate_up.shape.size() != 2 || down.shape.size() != 2
@@ -438,36 +447,41 @@ std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create_with_allocator(co
         || !gate_up.input_column_indices.empty() || !down.input_column_indices.empty())
         return {};
 
-    auto gate_proj = Mxfp4Linear_vulkan::create_with_allocator(gate_up,
-                                                               gate_up_bias,
-                                                               vulkan_device_index,
-                                                               weight_allocator,
-                                                               vulkan_runtime,
-                                                               optimization_flags,
-                                                               upload_batch);
-    auto down_proj = Mxfp4Linear_vulkan::create_with_allocator(down,
-                                                               down_bias,
-                                                               vulkan_device_index,
-                                                               weight_allocator,
-                                                               vulkan_runtime,
-                                                               optimization_flags,
-                                                               upload_batch);
-    if (!gate_proj || !down_proj || gate_proj->d->vulkan_context != down_proj->d->vulkan_context)
-        return {};
-
-    std::shared_ptr<Mxfp4Expert_vulkan> result(new Mxfp4Expert_vulkan);
+    if (!result)
+        result.reset(new Mxfp4Expert_vulkan);
     if (upload_batch)
         upload_batch->retain_owner(result);
 
     Implementation& impl = *result->d;
-    impl.gate_up = std::move(gate_proj);
-    impl.down = std::move(down_proj);
+    impl.gate_up = Mxfp4Linear_vulkan::create_with_allocator(gate_up, gate_up_bias, vulkan_device_index,
+                                                             weight_allocator, vulkan_runtime, optimization_flags,
+                                                             upload_batch, std::move(impl.gate_up));
+    if (!impl.gate_up)
+        return {};
+    impl.down = Mxfp4Linear_vulkan::create_with_allocator(down, down_bias, vulkan_device_index,
+                                                          weight_allocator, vulkan_runtime, optimization_flags,
+                                                          upload_batch, std::move(impl.down));
+    if (!impl.down || impl.gate_up->d->vulkan_context != impl.down->d->vulkan_context)
+        return {};
+
     impl.activation_limit = activation_limit;
     impl.activation = activation;
 
     if (!init_pipelines(impl, optimization_flags, !upload_batch))
         return {};
     return result;
+}
+
+void Mxfp4Expert_vulkan::release_weights()
+{
+    // Match destruction order. The allocator keeps the first empty block warm.
+    for (auto* proj : {d->down->d.get(), d->gate_up->d.get()})
+    {
+        proj->packed.release();
+        proj->scales.release();
+        proj->bias.release();
+        proj->storage.release();
+    }
 }
 
 std::shared_ptr<Mxfp4Expert_vulkan> Mxfp4Expert_vulkan::create_from_device_storage(const Mxfp4DeviceMatrixView_vulkan& gate_up,

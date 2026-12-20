@@ -380,14 +380,7 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
             return false;
         workspace.push_back(result);
 
-        static thread_local std::vector<ncnn::VkMat> bindings;
-        static thread_local std::vector<ncnn::vk_constant_type> constants;
-        bindings.clear();
-        constants.clear();
-        const bool ok = d->qnk->record(normalized, result, command, workspace, bindings, constants,
-                                       res, res_fused, router_logits, packed);
-        bindings.clear();
-        if (!ok)
+        if (!d->qnk->record(normalized, result, command, workspace, res, res_fused, router_logits, packed))
             return false;
 
         output = result;

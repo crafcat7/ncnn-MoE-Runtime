@@ -72,10 +72,7 @@ public:
 private:
     NCNN_MOE_NODISCARD bool use_cm2() const noexcept;
     void record(const ncnn::VkMat& input, ncnn::VkMat& output, ncnn::VkCompute& command,
-                uint32_t output_column_offset = 0) const;
-    void record(const ncnn::VkMat& input, ncnn::VkMat& output, ncnn::VkCompute& command,
-                uint32_t output_column_offset, std::vector<ncnn::VkMat>& bindings,
-                std::vector<ncnn::vk_constant_type>& constants, const ncnn::VkMat* res = nullptr,
+                uint32_t offset = 0, const ncnn::VkMat* res = nullptr,
                 bool* res_fused = nullptr, bool bf16_out = false) const;
 
     NCNN_MOE_NODISCARD static std::shared_ptr<QnkLinear_vulkan> create_with_allocator(const TensorData& matrix,
@@ -146,8 +143,6 @@ public:
     // Caller holds context lock and retains operands until completion.
     NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input, ncnn::VkMat& output,
                                    ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
-                                   std::vector<ncnn::VkMat>& bindings,
-                                   std::vector<ncnn::vk_constant_type>& constants,
                                    const ncnn::VkMat* res = nullptr,
                                    bool* res_fused = nullptr,
                                    const ncnn::VkMat* router_logits = nullptr,
@@ -169,17 +164,11 @@ public:
 
     NCNN_MOE_NODISCARD bool record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps,
                                            ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
-                                           std::vector<ncnn::VkMat>& bindings,
-                                           std::vector<ncnn::vk_constant_type>& constants,
                                            VkFfnWorkspace* packed = nullptr) const;
-    void record_swiglu(const PhaseScratch& ps, ncnn::VkCompute& command,
-                       std::vector<ncnn::VkMat>& bindings,
-                       std::vector<ncnn::vk_constant_type>& constants) const;
+    void record_swiglu(const PhaseScratch& ps, ncnn::VkCompute& command) const;
     NCNN_MOE_NODISCARD bool record_down(const ncnn::VkMat& input, const PhaseScratch& ps,
                                         ncnn::VkMat& output, ncnn::VkCompute& command,
                                         std::vector<ncnn::VkMat>& workspace,
-                                        std::vector<ncnn::VkMat>& bindings,
-                                        std::vector<ncnn::vk_constant_type>& constants,
                                         const ncnn::VkMat* res = nullptr,
                                         bool* res_fused = nullptr,
                                         const ncnn::VkMat* router_logits = nullptr) const;

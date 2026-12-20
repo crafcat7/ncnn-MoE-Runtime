@@ -1102,15 +1102,12 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
             s0.in_flight = false;
             (void)s0.cmd->reset();
 
-            scratch.backend_aggregated_output.reset(token_rows, hidden_cols, false);
-            if (!copy_staging_to_cpu_batch(download_staging, scratch.backend_aggregated_output))
+            scratch.aggregate.reset(token_rows, hidden_cols, false);
+            if (!copy_staging_to_cpu_batch(download_staging, scratch.aggregate))
             {
                 vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), queue);
                 return false;
             }
-            scratch.backend_aggregated.assign(active_count, 1);
-            scratch.backend_aggregated_output_valid = true;
-            layer_state.combined_device.reset();
         }
         else
         {
@@ -1121,8 +1118,6 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
                 return false;
             }
             layer_state.combined_device = std::move(combined);
-            scratch.backend_aggregated_output_valid = false;
-            scratch.backend_aggregated.clear();
         }
 
         vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), queue);

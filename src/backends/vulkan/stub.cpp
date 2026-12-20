@@ -59,36 +59,17 @@ std::vector<GpuInfo> get_gpu_infos()
     return {};
 }
 
+uint64_t get_vulkan_dispatches(const VulkanRuntimePtr&) noexcept
+{
+    return 0;
+}
+
 VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr&) noexcept
 {
     return {};
 }
 
 // --- Core --------------------------------------------------------------------
-
-class DeviceTensor_vulkan::Impl
-{
-};
-
-DeviceTensor_vulkan::DeviceTensor_vulkan()
-{
-}
-
-DeviceTensor_vulkan::~DeviceTensor_vulkan()
-{
-}
-
-DeviceTensor_vulkan::DeviceTensor_vulkan(DeviceTensor_vulkan&& other) noexcept
-    : d(std::move(other.d))
-{
-}
-
-DeviceTensor_vulkan& DeviceTensor_vulkan::operator=(DeviceTensor_vulkan&& other) noexcept
-{
-    if (this != &other)
-        d = std::move(other.d);
-    return *this;
-}
 
 bool DeviceTensor_vulkan::empty() const noexcept
 {
@@ -819,29 +800,6 @@ std::shared_ptr<Router_vulkan> Router_vulkan::create(const TensorData&, const Te
     return {};
 }
 
-class MoeCombinePending_vulkan::Implementation
-{
-};
-
-MoeCombinePending_vulkan::MoeCombinePending_vulkan()
-    : d(new Implementation)
-{
-}
-
-MoeCombinePending_vulkan::~MoeCombinePending_vulkan()
-{
-}
-
-size_t MoeCombinePending_vulkan::rows() const noexcept
-{
-    return 0;
-}
-
-uint32_t MoeCombinePending_vulkan::columns() const noexcept
-{
-    return 0;
-}
-
 class MoeCombine_vulkan::Implementation
 {
 };
@@ -865,13 +823,6 @@ bool MoeCombine_vulkan::combine(Span<const MoeCombineInput_vulkan>, size_t, uint
                                 std::shared_ptr<DeviceTensor_vulkan>&) const
 {
     return false;
-}
-
-std::shared_ptr<MoeCombinePending_vulkan> MoeCombine_vulkan::prepare(Span<const MoeCombineInput_vulkan>,
-                                                                     size_t, uint32_t, const ActivationBuffer*,
-                                                                     std::shared_ptr<const DeviceTensor_vulkan>) const
-{
-    return {};
 }
 
 bool MoeCombine_vulkan::forward(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
@@ -911,6 +862,8 @@ AttentionWork_vulkan::AttentionWork_vulkan()
 {
 }
 
+AttentionWork_vulkan::AttentionWork_vulkan(AttentionWork_vulkan&&) noexcept = default;
+
 AttentionWork_vulkan::~AttentionWork_vulkan()
 {
 }
@@ -924,7 +877,7 @@ void AttentionWork_vulkan::mark_submit_failed() noexcept
 {
 }
 
-void AttentionWork_vulkan::retire() noexcept
+void AttentionWork_vulkan::reset() noexcept
 {
 }
 
@@ -1013,25 +966,12 @@ uint64_t LatentCache_vulkan::allocated_bytes() const noexcept
     return 0;
 }
 
-class LatentValueWork_vulkan::Implementation
-{
-};
-
-LatentValueWork_vulkan::LatentValueWork_vulkan()
-    : d(new Implementation)
-{
-}
-
-LatentValueWork_vulkan::~LatentValueWork_vulkan()
-{
-}
-
 bool LatentValueWork_vulkan::commit() noexcept
 {
     return false;
 }
 
-void LatentValueWork_vulkan::abort() noexcept
+void LatentValueWork_vulkan::reset() noexcept
 {
 }
 
@@ -1125,19 +1065,6 @@ void QsaCache_vulkan::rollback(uint32_t) noexcept
 {
 }
 
-class QsaAttentionWork_vulkan::Implementation
-{
-};
-
-QsaAttentionWork_vulkan::QsaAttentionWork_vulkan()
-    : d(new Implementation)
-{
-}
-
-QsaAttentionWork_vulkan::~QsaAttentionWork_vulkan()
-{
-}
-
 bool QsaAttentionWork_vulkan::commit()
 {
     return false;
@@ -1210,7 +1137,7 @@ bool RecurrentState_vulkan::has_active_transaction() const noexcept
     return false;
 }
 
-bool RecurrentState_vulkan::prepare_cpu_state(const std::vector<float>&, const std::vector<float>&)
+bool RecurrentState_vulkan::prepare_cpu_state(const RecurrentSnapshot&)
 {
     return false;
 }
@@ -1238,6 +1165,8 @@ RecurrentWork_vulkan::RecurrentWork_vulkan()
     : d(new Implementation)
 {
 }
+
+RecurrentWork_vulkan::RecurrentWork_vulkan(RecurrentWork_vulkan&&) noexcept = default;
 
 RecurrentWork_vulkan::~RecurrentWork_vulkan()
 {
@@ -1427,29 +1356,13 @@ ResidentFfnRegion_vulkan::~ResidentFfnRegion_vulkan()
 {
 }
 
-std::shared_ptr<ResidentFfnRegion_vulkan> ResidentFfnRegion_vulkan::create(const ActivationBuffer&, size_t, uint32_t)
-{
-    return {};
-}
-
-std::shared_ptr<ResidentFfnRegion_vulkan> ResidentFfnRegion_vulkan::create(std::shared_ptr<const DeviceTensor_vulkan>,
-                                                                           size_t, uint32_t,
-                                                                           ResidentFfnOutput_vulkan)
-{
-    return {};
-}
-
-bool ResidentFfnRegion_vulkan::take_output(ActivationBuffer&)
+bool ResidentFfnRegion_vulkan::begin(const ActivationBuffer&, const std::shared_ptr<const DeviceTensor_vulkan>&,
+                                     size_t, uint32_t)
 {
     return false;
 }
 
-bool ResidentFfnRegion_vulkan::take_device_output(std::shared_ptr<const DeviceTensor_vulkan>&)
-{
-    return false;
-}
-
-bool ResidentFfnRegion_vulkan::complete() const noexcept
+bool ResidentFfnRegion_vulkan::finish(ActivationBuffer&, std::shared_ptr<const DeviceTensor_vulkan>&)
 {
     return false;
 }
@@ -1464,23 +1377,9 @@ uint32_t ResidentFfnRegion_vulkan::columns() const noexcept
     return 0;
 }
 
-uint64_t ResidentFfnRegion_vulkan::pending_combine_dispatches() const noexcept
-{
-    return 0;
-}
-
-uint64_t ResidentFfnRegion_vulkan::completed_combine_dispatches() const noexcept
-{
-    return 0;
-}
-
-bool ResidentFfnRegion_vulkan::set_continuation(std::shared_ptr<ResidentFfnContinuation_vulkan>)
+bool ResidentFfnRegion_vulkan::set_continuation(std::shared_ptr<GpuSegmentContinuation_vulkan>)
 {
     return false;
-}
-
-void ResidentFfnRegion_vulkan::mark_submit_attempted() noexcept
-{
 }
 
 bool support_vulkan_shared_experts(const CompiledOperatorTable&, const MoeBlockPlan&) noexcept
@@ -1766,27 +1665,19 @@ bool GatedResidualWorkspace_vulkan::active() const noexcept
     return false;
 }
 
-const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan::device_input() const noexcept
+std::shared_ptr<const DeviceTensor_vulkan> GatedResidualWorkspace_vulkan::device_input() const noexcept
 {
-    static const std::shared_ptr<const DeviceTensor_vulkan> empty_tensor;
-    return empty_tensor;
+    return {};
 }
 
-const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan::device_shared() const noexcept
+std::shared_ptr<const DeviceTensor_vulkan> GatedResidualWorkspace_vulkan::device_shared() const noexcept
 {
-    static const std::shared_ptr<const DeviceTensor_vulkan> empty_tensor;
-    return empty_tensor;
+    return {};
 }
 
 bool GatedResidualWorkspace_vulkan::combined() const noexcept
 {
     return false;
-}
-
-const ActivationBuffer& GatedResidualWorkspace_vulkan::host_input() const noexcept
-{
-    static const ActivationBuffer empty_buffer;
-    return empty_buffer;
 }
 
 class GatedResidualLayer_vulkan::Implementation
@@ -1817,7 +1708,7 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_hea
 bool GatedResidualLayer_vulkan::forward(const ActivationBuffer&, Span<const int32_t>, uint64_t, LayerCache&,
                                         const ExpertDispatchOptions&, ExpertDispatchPlan&,
                                         GatedResidualWorkspace_vulkan&, std::string&,
-                                        Span<const int64_t>, bool, bool, const ExpertBank_vulkan*) const
+                                        Span<const int64_t>, ActivationBuffer*, bool, const ExpertBank_vulkan*) const
 {
     return false;
 }
@@ -1862,15 +1753,9 @@ bool GpuSegmentWorkspace_vulkan::active() const noexcept
     return false;
 }
 
-uint64_t GpuSegmentWorkspace_vulkan::allocated_bytes() const noexcept
+std::shared_ptr<const DeviceTensor_vulkan> GpuSegmentWorkspace_vulkan::device_input() const noexcept
 {
-    return 0;
-}
-
-const std::shared_ptr<const DeviceTensor_vulkan>& GpuSegmentWorkspace_vulkan::device_input() const noexcept
-{
-    static const std::shared_ptr<const DeviceTensor_vulkan> empty_tensor;
-    return empty_tensor;
+    return {};
 }
 
 class GpuSegment_vulkan::Implementation
@@ -1912,17 +1797,11 @@ const std::shared_ptr<VulkanContext>& GpuSegment_vulkan::context() const noexcep
     return empty_context;
 }
 
-Result<uint32_t> GpuSegment_vulkan::continuation_target(const CompiledModel&, uint32_t, uint32_t& fence_id)
-{
-    fence_id = invalid_layer_id;
-    return invalid_layer_id;
-}
-
 bool GpuSegment_vulkan::forward_resident(const CompiledModel&, const ActivationBuffer&,
                                          Span<const uint64_t>, Span<LayerCache* const>,
                                          Span<const ExpertDispatchOptions>, bool, bool,
                                          ActivationBuffer&, std::string&, GpuSegmentWorkspace_vulkan*,
-                                         uint32_t)
+                                         uint32_t, uint64_t)
 {
     return false;
 }
@@ -1930,14 +1809,14 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel&, const ActivationB
 std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_continuation(Span<const uint64_t>,
                                                                                        Span<LayerCache* const>,
                                                                                        const ExpertDispatchOptions&,
-                                                                                       const GpuSegmentWorkspace_vulkan&,
+                                                                                       GpuSegmentWorkspace_vulkan&,
                                                                                        std::string&) const
 {
     return {};
 }
 
 std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_head_continuation(bool, bool,
-                                                                                            const GpuSegmentWorkspace_vulkan&,
+                                                                                            GpuSegmentWorkspace_vulkan&,
                                                                                             std::string&) const
 {
     return {};
@@ -1960,7 +1839,7 @@ bool GpuSegment_vulkan::materialize_hidden(GpuSegmentWorkspace_vulkan&, Activati
     return false;
 }
 
-bool GpuSegment_vulkan::finish(bool, bool, ActivationBuffer&, ActivationBuffer&, GpuSegmentWorkspace_vulkan&,
+bool GpuSegment_vulkan::finish(bool, bool, ActivationBuffer&, GpuSegmentWorkspace_vulkan&,
                                std::string&) const
 {
     return false;
@@ -1970,8 +1849,8 @@ class GpuSegmentContinuation_vulkan::Implementation
 {
 };
 
-GpuSegmentContinuation_vulkan::GpuSegmentContinuation_vulkan()
-    : d(new Implementation)
+GpuSegmentContinuation_vulkan::GpuSegmentContinuation_vulkan(const std::shared_ptr<VulkanContext>& context)
+    : owner(context), d(new Implementation)
 {
 }
 
@@ -1981,16 +1860,16 @@ GpuSegmentContinuation_vulkan::~GpuSegmentContinuation_vulkan()
 
 const std::shared_ptr<VulkanContext>& GpuSegmentContinuation_vulkan::context() const noexcept
 {
-    static const std::shared_ptr<VulkanContext> empty_context;
-    return empty_context;
+    return owner;
 }
 
 void GpuSegmentContinuation_vulkan::mark_submit_attempted() noexcept
 {
 }
 
-void GpuSegmentContinuation_vulkan::mark_completed() noexcept
+bool GpuSegmentContinuation_vulkan::mark_completed() noexcept
 {
+    return false;
 }
 
 void GpuSegmentContinuation_vulkan::abort() noexcept
@@ -2026,7 +1905,7 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel&,
                                                      uint32_t prefill_rows,
                                                      uint32_t sequence_count,
                                                      uint32_t context_tokens,
-                                                     uint32_t, PrefillMode)
+                                                     uint32_t, PrefillMode, VkWorkspacePlan*)
 {
     if (prefill_rows == 0 || sequence_count == 0)
         return Error{ErrorCode::InvalidArgument, "graph memory planning requires nonzero prefill rows and sequence count"};

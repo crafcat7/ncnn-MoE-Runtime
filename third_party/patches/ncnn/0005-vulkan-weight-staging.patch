@@ -1,0 +1,28 @@
+diff --git a/src/allocator.cpp b/src/allocator.cpp
+--- a/src/allocator.cpp
++++ b/src/allocator.cpp
+@@ -2202,13 +2202,10 @@
+     delete ptr;
+ }
+ 
+-class VkWeightStagingAllocatorPrivate
+-{
+-public:
+-};
+-
++// Keep the reserved private pointer for ABI compatibility. This allocator
++// holds no private state.
+ VkWeightStagingAllocator::VkWeightStagingAllocator(const VulkanDevice* _vkdev)
+-    : VkAllocator(_vkdev), d(new VkWeightStagingAllocatorPrivate)
++    : VkAllocator(_vkdev), d(0)
+ {
+     mappable = true;
+     coherent = true;
+@@ -2216,7 +2213,6 @@
+ 
+ VkWeightStagingAllocator::~VkWeightStagingAllocator()
+ {
+-    delete d;
+ }
+ 
+ VkWeightStagingAllocator::VkWeightStagingAllocator(const VkWeightStagingAllocator&)

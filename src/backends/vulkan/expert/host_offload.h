@@ -24,7 +24,7 @@ NCNN_MOE_NODISCARD bool host_expert_gpu_offload_eligible(const CompiledModel& mo
 // Executes all active experts of a host-placed MoE layer on Vulkan using a
 // bounded ping-pong weight slab and grouped-wave dispatch.
 // Returns true on completion (publishing layer_state.combined_device or
-// scratch.backend_aggregated_output); returns false cleanly on ineligible or
+// scratch.aggregate); returns false cleanly on ineligible or
 // transient allocation failure so the caller can fall back to CPU.
 NCNN_MOE_NODISCARD bool forward_moe_host_layer_vulkan(const CompiledModel& model,
                                                       const MoeBlockPlan& moe,

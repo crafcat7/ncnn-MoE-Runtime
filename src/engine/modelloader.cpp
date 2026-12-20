@@ -12,60 +12,44 @@
 #include "graphresources.h"
 #include "kernels/mxfp4.h"
 #include "kernels/qnk.h"
-#include "models/ggufmodel.h"
 #include "models/modeladapter.h"
-#include "models/safetensors.h"
-#include "models/tokenizer.h"
-#include "multimodal/mm.h"
 #include "ncnn/moe/compat.h"
 #include "storage/expertcache.h"
 #include "storage/expertcache_victim.h"
 #include "storage/expertresidency.h"
-#include "storage/mappedfile.h"
 
 #include <algorithm>
-#include <fstream>
-#include <initializer_list>
 #include <limits>
 #include <set>
-#include <sstream>
 #include <utility>
 
 namespace ncnn {
 namespace moe {
 
-static bool support_cpu_packed_weights(const MoeModelDescriptor& descriptor,
-                                       const Option& opt) noexcept
+static Result<void> check_cpu_packing(const MoeModelDescriptor& descriptor, const Option& opt, bool native)
 {
+    bool supported = false;
     for (const LayerDescriptor& layer : descriptor.layers)
     {
-        if (layer.moe.expert_count == 0)
+        if (layer.dense.enabled()
+            && (is_qnk_dtype(layer.dense.gate_weight_dtype)
+                || is_qnk_dtype(layer.dense.up_weight_dtype)
+                || is_qnk_dtype(layer.dense.down_weight_dtype)))
+        {
+            return Error{ErrorCode::UnsupportedModel,
+                         "dense Qn_K FFNs require OptimizationCpuPackedWeights to be clear; CPU packed weights are supported for routed Experts only"};
+        }
+        if (supported || !layer.moe.expert_count)
             continue;
         const DType dtype = layer.moe.expert_weight_dtype;
-        if (is_qnk_dtype(dtype))
-            return true;
-        if (dtype == DType::MxFp4
-            && has_flag(opt.optimization_flags,
-                        OptimizationCpuMxfp4Q8)
-            && mxfp4_q8_ready())
-        {
-            return true;
-        }
+        supported = is_qnk_dtype(dtype)
+                    || (dtype == DType::MxFp4 && has_flag(opt.optimization_flags, OptimizationCpuMxfp4Q8) && mxfp4_q8_ready());
     }
-    return false;
-}
-
-static Result<std::string> read_text_file(const FilePath& path)
-{
-    std::ifstream stream = fs_open_ifstream(path, std::ios::binary);
-    if (!stream)
-        return Error{ErrorCode::IoError, "cannot open manifest: " + path.string()};
-
-    std::ostringstream contents;
-    contents << stream.rdbuf();
-    if (!stream.good() && !stream.eof())
-        return Error{ErrorCode::IoError, "cannot read manifest: " + path.string()};
-    return contents.str();
+    if (!supported)
+        return Error{ErrorCode::UnsupportedModel, "CPU packed weights are unavailable for this model or CPU"};
+    if (native)
+        return Error{ErrorCode::UnsupportedModel, "native imported weights require OptimizationCpuPackedWeights to be clear"};
+    return {};
 }
 
 static Result<std::vector<uint64_t>> distribute_gpu_cache_size(uint64_t total_size,
@@ -113,9 +97,11 @@ static Result<std::vector<uint64_t>> distribute_gpu_cache_size(uint64_t total_si
 ModelLoader::ModelLoader(const RuntimeInfo& _info,
                          const std::vector<ModelAdapter*>& _adapters,
                          const Option& _opt,
-                         CompiledModel& _model)
+                         CompiledModel& _model,
+                         bool _use_builtin)
     : info(_info),
       adapters(_adapters),
+      use_builtin(_use_builtin),
       opt(_opt),
       model(_model)
 {
@@ -221,138 +207,36 @@ Result<void> ModelLoader::resolve_gpu_devices()
     return {};
 }
 
-Result<void> ModelLoader::load_package(const FilePath& model_path)
+Result<WeightMapping> ModelLoader::load_weights(const FilePath& model_path)
 {
-    if (model_path.empty())
-        return Error{ErrorCode::InvalidArgument, "model path cannot be empty"};
-
-    FilePath resolved_model_path;
-    if (!fs_absolute(model_path, &resolved_model_path) || resolved_model_path.empty())
-        return Error{ErrorCode::IoError, "cannot resolve model path: " + model_path.string()};
-
-    FilePath root = resolved_model_path;
-    FilePath manifest_path;
-    const bool model_directory = fs_is_directory(resolved_model_path);
-    if (model_directory)
-        manifest_path = resolved_model_path / "config.json";
-    else
-    {
-        manifest_path = resolved_model_path;
-        root = resolved_model_path.parent_path();
-    }
-
-    const bool gguf = has_gguf_source(resolved_model_path);
-    if (model_directory && !gguf && !fs_is_regular_file(manifest_path))
-    {
-        return Error{ErrorCode::InvalidArgument,
-                     "no config.json or GGUF model files found directly in model directory: " + resolved_model_path.string()
-                         + "; subdirectories are not searched; select the directory containing model files or a GGUF file"};
-    }
-    auto manifest_json = [&]() -> Result<std::string> {
-        if (!gguf)
-            return read_text_file(manifest_path);
-        auto archive = GgufArchive::open(resolved_model_path);
-        if (!archive)
-            return archive.error();
-        return gguf_model_manifest(archive.value());
-    }();
-    if (!manifest_json)
-        return manifest_json.error();
-
-    auto model_type = read_manifest_string(manifest_json.value(), "model_type");
-    if (!model_type)
-        return model_type.error();
-
-    package = ModelPackage();
-    package.root = root;
-    package.manifest.model_type = std::move(model_type).value();
-    package.manifest.raw_json = std::move(manifest_json).value();
-    package.flags = 0;
-    if (gguf)
-        package.weights_path = resolved_model_path;
-
-    for (size_t i = 0; i < adapters.size(); ++i)
-    {
-        ModelAdapter* candidate = adapters[i];
-        if (candidate && candidate->can_load(package.manifest))
-        {
-            adapter = candidate;
-            break;
-        }
-    }
-    if (!adapter)
-        return Error{ErrorCode::UnsupportedModel, "no adapter registered for model_type: " + package.manifest.model_type};
-
-    auto parsed = adapter->parse_model(package);
+    ModelInput input;
+    auto parsed = input.open(model_path, adapters, use_builtin);
     if (!parsed)
         return parsed.error();
     descriptor = std::move(parsed).value();
-
     auto valid = validate_model_descriptor(descriptor);
     if (!valid)
         return valid.error();
 
-    return {};
-}
-
-Result<WeightMapping> ModelLoader::load_weights()
-{
     if (opt.expert_host_layers > descriptor.layers.size())
         return Error{ErrorCode::InvalidArgument, "expert_host_layers exceeds the model layer count"};
-    const bool reserve_cpu_packed_weights = has_flag(opt.optimization_flags, OptimizationCpuPackedWeights);
-    // ModelLoader sets weights_path only for GGUF, which always takes the native-weight path.
-    bool use_native_weights = !package.weights_path.empty();
-    if (!use_native_weights)
+    const bool packed = has_flag(opt.optimization_flags, OptimizationCpuPackedWeights);
+    const bool check_experts = descriptor.expert_count != 0
+                               && (opt.expert_memory_mode == ExpertMemoryMode::OnDemand || opt.expert_cache_size != 0);
+    auto native = input.native_weights(descriptor, packed, check_experts);
+    if (!native)
+        return native.error();
+    if (packed)
     {
-        auto archive = SafetensorsArchive::open(package.root, package.manifest.raw_json);
-        if (archive)
-        {
-            const bool needs_cache = opt.expert_memory_mode == ExpertMemoryMode::OnDemand || opt.expert_cache_size != 0;
-            if (needs_cache && descriptor.expert_count != 0
-                && (std::any_of(descriptor.layers.begin(), descriptor.layers.end(), [](const LayerDescriptor& layer) {
-                        return layer.moe.expert_count != 0 && layer.moe.expert_weight_dtype == DType::Int4;
-                    })
-                    || archive.value().has_int4_experts()))
-            {
-                return Error{ErrorCode::UnsupportedModel,
-                             "on-demand expert storage requires an explicitly file-backed Expert encoding"};
-            }
-            use_native_weights = archive.value().has_native_quantized_tensors()
-                                 || (!reserve_cpu_packed_weights && archive.value().has_float8_tensors());
-        }
+        auto packing = check_cpu_packing(descriptor, opt, native.value());
+        if (!packing)
+            return packing.error();
     }
 
-    if (reserve_cpu_packed_weights
-        && std::any_of(descriptor.layers.begin(), descriptor.layers.end(), [](const LayerDescriptor& layer) {
-               return layer.dense.enabled()
-                      && (is_qnk_dtype(layer.dense.gate_weight_dtype)
-                          || is_qnk_dtype(layer.dense.up_weight_dtype)
-                          || is_qnk_dtype(layer.dense.down_weight_dtype));
-           }))
-    {
-        return Error{
-            ErrorCode::UnsupportedModel,
-            "dense Qn_K FFNs require OptimizationCpuPackedWeights to be clear; CPU packed weights are supported for routed Experts only"};
-    }
-    if (reserve_cpu_packed_weights && !support_cpu_packed_weights(descriptor, opt))
-    {
-        return Error{
-            ErrorCode::UnsupportedModel,
-            "CPU packed weights are unavailable for this model or CPU"};
-    }
-    if (use_native_weights && reserve_cpu_packed_weights)
-        return Error{ErrorCode::UnsupportedModel, "native imported weights require OptimizationCpuPackedWeights to be clear"};
-
-    // Every adapter supplies the same canonical storage inventory before any
-    // resource decision. Deferred ranges avoid loading the Expert working set.
-    const uint32_t old_flags = package.flags;
-    package.flags |= ModelPackageDeferMxfp4Experts;
-    auto mapped = adapter->map_weights(package, descriptor);
-    package.flags = old_flags;
+    auto mapped = input.map(descriptor);
     if (!mapped)
         return mapped.error();
     WeightMapping& weights = mapped.value();
-    normalize_expert_storage(descriptor, weights);
 
     const bool use_vulkan_compute = uses_vulkan(opt.hybrid_mode);
     const bool vulkan = use_vulkan_compute && has_flag(info.flags, RuntimeVulkan);
@@ -361,7 +245,7 @@ Result<WeightMapping> ModelLoader::load_weights()
                                      info.physical_memory_size,
                                      vulkan,
                                      available_memory_size(),
-                                     reserve_cpu_packed_weights ? nullptr : &weights,
+                                     packed ? nullptr : &weights,
                                      use_vulkan_compute && has_flag(info.flags, RuntimeVulkanAttention));
     if (!planned)
         return planned.error();
@@ -392,10 +276,7 @@ Result<WeightMapping> ModelLoader::load_weights()
         return Error{ErrorCode::UnsupportedModel, "the Expert GPU cache requires Vulkan mixed execution"};
     if (requested && (on_demand || opt.expert_gpu_victim_cache_size))
     {
-        const bool quantized = std::any_of(weights.begin(), weights.end(), [](const WeightMapping::value_type& item) {
-            return (item.second.dtype == DType::Int4 || is_qnk_dtype(item.second.dtype))
-                   && item.first.find(".experts.") != std::string::npos;
-        });
+        const bool quantized = has_int4_or_qnk_experts(weights);
         const bool dense = std::any_of(descriptor.layers.begin(), descriptor.layers.end(), [](const LayerDescriptor& layer) {
             return layer.dense.enabled();
         });
@@ -414,59 +295,16 @@ Result<WeightMapping> ModelLoader::load_weights()
         }
     }
 
-    if (on_demand)
-        return mapped;
-
-    // Eager Qn_K weights can use the mapped checkpoint blocks directly.
-    // Other deferred formats need the adapter's eager mapping.
-    bool remap = false;
-    for (auto& entry : weights)
+    if (!on_demand)
     {
-        TensorData& tensor = entry.second;
-        const auto& storage = tensor.mxfp4_file_storage;
-        if (!storage)
-            continue;
-        if (!is_qnk_dtype(tensor.dtype))
-        {
-            remap = true;
-            break;
-        }
-        auto primary = MappedFileRange::open(storage->blocks_path, storage->blocks_offset, storage->blocks_size);
-        if (!primary)
-        {
-            remap = true;
-            break;
-        }
-        if (storage->secondary_blocks_path.empty())
-        {
-            if (package.weights_path.empty())
-                primary.value()->prefault();
-            tensor.mapped_data = primary.value()->share_data();
-            tensor.mapped_size = storage->blocks_size;
-        }
-        else
-        {
-            auto secondary = MappedFileRange::open(storage->secondary_blocks_path, storage->secondary_blocks_offset,
-                                                   storage->secondary_blocks_size);
-            if (!secondary
-                || storage->secondary_blocks_size > std::numeric_limits<size_t>::max()
-                || storage->blocks_size > std::numeric_limits<size_t>::max() - storage->secondary_blocks_size)
-            {
-                remap = true;
-                break;
-            }
-            tensor.quantized_data.resize(static_cast<size_t>(storage->blocks_size + storage->secondary_blocks_size));
-            std::copy_n(primary.value()->data(), static_cast<size_t>(storage->blocks_size), tensor.quantized_data.data());
-            std::copy_n(secondary.value()->data(), static_cast<size_t>(storage->secondary_blocks_size),
-                        tensor.quantized_data.data() + static_cast<size_t>(storage->blocks_size));
-        }
-        tensor.mxfp4_file_storage.reset();
+        auto ready = input.materialize(weights, descriptor);
+        if (!ready)
+            return ready.error();
     }
-    if (!remap)
-        return mapped;
-
-    weights.clear();
-    return adapter->map_weights(package, descriptor);
+    model.tokenizer = input.tokenizer(descriptor.vocabulary_size);
+    if (descriptor.mm_cfg)
+        model.mm_root = input.package.root;
+    return mapped;
 }
 
 Result<void> ModelLoader::compile_model(WeightMapping&& weights)
@@ -792,14 +630,10 @@ Result<void> ModelLoader::load(const FilePath& model_path)
     if (!ret)
         return ret.error();
 
-    ret = load_package(model_path);
-    if (!ret)
-        return ret.error();
-
     // File payload estimates can be smaller than the aligned Vulkan banks.
     // Keep the user's quota for admission against the actual allocation sizes.
     const uint64_t bank_budget = opt.expert_gpu_cache_size;
-    auto weights = load_weights();
+    auto weights = load_weights(model_path);
     if (!weights)
         return weights.error();
 
@@ -852,8 +686,8 @@ Result<void> ModelLoader::load(const FilePath& model_path)
     if (!experts_ready)
     {
         const bool host_only = opt.expert_host_layers && !model.memory_plan.expert_gpu_layers;
-        if (!host_only && std::any_of(model.net.layers.begin(), model.net.layers.end(), [](const Layer& node) {
-                return node.kind == LayerKind::ExpertGroup && node.backend == ExecutionBackend::Vulkan;
+        if (!host_only && std::any_of(model.net.layer_plans.begin(), model.net.layer_plans.end(), [](const CompiledLayerPlan& layer) {
+                return layer.expert_backend == ExecutionBackend::Vulkan;
             }))
             return Error{ErrorCode::UnsupportedModel, "GPU Expert placement requires an executable device cache; CPU retry is disabled"};
 
@@ -880,80 +714,29 @@ Result<void> ModelLoader::load(const FilePath& model_path)
     if (auto_hybrid_mode)
         finalize_auto_hybrid_mode(experts_ready);
 
-    auto tokenizer = std::make_shared<Tokenizer>();
-    if (tokenizer->load((package.weights_path.empty() ? package.root : package.weights_path).string(), model.descriptor.vocabulary_size))
-        model.tokenizer = std::move(tokenizer);
-
-    if (model.tokenizer && model.descriptor.mm_cfg && model.descriptor.mm_cfg->enabled())
-    {
-        auto resolve_special = [&](const char* piece) -> int32_t {
-            const std::vector<int32_t> ids = model.tokenizer->encode(piece);
-            return ids.size() == 1 ? ids[0] : -1;
-        };
-        auto resolve_if_unset = [&](int32_t& dst, std::initializer_list<const char*> candidates) {
-            if (dst >= 0)
-                return;
-            for (const char* c : candidates)
-            {
-                const int32_t id = resolve_special(c);
-                if (id >= 0)
-                {
-                    dst = id;
-                    return;
-                }
-            }
-        };
-        MmCfg mm = *model.descriptor.mm_cfg;
-        if (mm.disc_count == 0 && model.tokenizer->vision_token_count() != 0)
-        {
-            mm.disc_start = static_cast<uint32_t>(std::max<int32_t>(0, model.tokenizer->vision_start_token()));
-            mm.disc_count = model.tokenizer->vision_token_count();
-        }
-        if (mm.vis_mode != VisMode::None)
-        {
-            resolve_if_unset(mm.vis_start, {"<|vision_start|>", "<|image>", "<|vis_start|>"});
-            resolve_if_unset(mm.vis_end, {"<|vision_end|>", "<image|>", "<|vis_end|>"});
-            resolve_if_unset(mm.img_tok, {"<|image_pad|>", "<|image|>", "<image>"});
-            resolve_if_unset(mm.vid_tok, {"<|video_pad|>"});
-            resolve_if_unset(mm.vis_row, {"<|vis_sep|>"});
-        }
-        if ((mm.in_mods & MmModAudio) != 0)
-        {
-            resolve_if_unset(mm.aud_start, {"<|audio>"});
-            resolve_if_unset(mm.aud_end, {"<audio|>"});
-            resolve_if_unset(mm.aud_tok, {"<|audio|>"});
-        }
-        model.descriptor.mm_info = mm.to_info();
-        model.descriptor.mm_cfg = std::make_shared<MmCfg>(std::move(mm));
-    }
-
-    if (model.descriptor.mm_cfg && model.descriptor.mm_cfg->enabled())
-    {
-        const FilePath mm_root = package.root.empty() ? package.weights_path.parent_path() : package.root;
-        model.mm = std::make_shared<MmEngine>(*model.descriptor.mm_cfg, mm_root, model.opt.optimization_flags);
-    }
-
     return {};
-}
-
-static bool is_gpu_compute_node(LayerKind kind) noexcept
-{
-    return kind == LayerKind::Attention || kind == LayerKind::DenseFfn || kind == LayerKind::ExpertGroup || kind == LayerKind::SharedExpertGroup || kind == LayerKind::LmHead;
 }
 
 void ModelLoader::finalize_auto_hybrid_mode(bool experts_ready) noexcept
 {
-    bool has_vulkan = false;
-    bool all_compute_vulkan = true;
-    Net* graphs[2] = {&model.net, &model.speculative.net};
-    for (const Net* graph : graphs)
+    bool has_vulkan = model.net.head_backend == ExecutionBackend::Vulkan;
+    bool all_compute_vulkan = has_vulkan;
+    const auto check = [&](ExecutionBackend backend) {
+        has_vulkan |= backend == ExecutionBackend::Vulkan;
+        all_compute_vulkan &= backend == ExecutionBackend::Vulkan;
+    };
+    for (const Net* net : {&model.net, &model.speculative.net})
     {
-        for (const Layer& node : graph->layers)
+        for (const CompiledLayerPlan& layer : net->layer_plans)
         {
-            if (node.backend == ExecutionBackend::Vulkan)
-                has_vulkan = true;
-            if (is_gpu_compute_node(node.kind) && node.backend != ExecutionBackend::Vulkan)
-                all_compute_vulkan = false;
+            if (layer.attention.kind != AttentionKind::None)
+                check(layer.attention_backend);
+            if (layer.dense_ffn.down_weight != invalid_tensor_handle)
+                check(layer.dense_backend);
+            if (!layer.moe.experts.empty())
+                check(layer.expert_backend);
+            if (layer.moe.has_shared_expert)
+                check(layer.shared_backend);
         }
     }
 
@@ -997,16 +780,6 @@ void ModelLoader::finalize_auto_hybrid_mode(bool experts_ready) noexcept
     }
 
     model.opt.hybrid_mode = HybridMode::GpuOnly;
-    for (Net* graph : graphs)
-    {
-        for (Layer& node : graph->layers)
-        {
-            if (is_gpu_compute_node(node.kind))
-                node.backend_mask = ExecutionBackendVulkan;
-            if (node.kind == LayerKind::ExpertGroup)
-                node.flags &= ~LayerCpuPrefetch;
-        }
-    }
 }
 
 } // namespace moe

@@ -3,7 +3,6 @@
 
 #include "layerplan.h"
 #include "compiledoperator.h"
-#include "graph.h"
 #include "memoryplan.h"
 #include "ncnn/moe/modeldescriptor.h"
 #include "ncnn/moe/result.h"
@@ -24,7 +23,6 @@ class Model;
 class ExpertCache;
 class ExpertBackend;
 class Tokenizer;
-class MmEngine;
 class GatedResidualLayer_vulkan;
 class GpuSegment_vulkan;
 class ExpertBank_vulkan;
@@ -49,27 +47,15 @@ struct EffectiveOption
     uint32_t num_concurrent_sessions = 1;
 };
 
+struct Net
+{
+    std::vector<CompiledLayerPlan> layer_plans;
+    ExecutionBackend head_backend = ExecutionBackend::Cpu;
+};
+
 struct SpeculativeModelPlan
 {
-    struct LayerNodes
-    {
-        // Populated with IDs when the speculative graph is built; backend
-        // placement and prefetch flags remain owned by the graph nodes.
-        LayerId attention = invalid_layer_id;
-        LayerId router = invalid_layer_id;
-        LayerId expert_dispatch = invalid_layer_id;
-        LayerId expert_group = invalid_layer_id;
-        LayerId shared_expert_group = invalid_layer_id;
-        LayerId combine = invalid_layer_id;
-    };
-
-    // Speculative execution is a separate graph region because its layer
-    // payloads are not part of the target model's main layer vector.  The
-    // graph is still the sole owner of order, backend placement, and
-    // prefetch policy for this region.
     Net net;
-    std::vector<LayerNodes> layer_nodes;
-    std::vector<uint32_t> target_layer_ids;
     TensorHandle mtp_embedding_norm_weight = invalid_tensor_handle;
     TensorHandle mtp_hidden_norm_weight = invalid_tensor_handle;
     TensorHandle mtp_input_projection_weight = invalid_tensor_handle;
@@ -110,8 +96,9 @@ static const uint32_t default_prefill_rows = 512;
 struct CompiledModel
 {
     MoeModelDescriptor descriptor;
-    // Maximum attention window across layers.
+    // Maximum declared sequence length across mixers. Zero means unspecified.
     uint32_t max_context = 0;
+    bool vision_routing = false;
     Net net;
     ModelMemoryPlan memory_plan;
     std::shared_ptr<GraphResources> graph_resources;
@@ -149,7 +136,7 @@ struct CompiledModel
     std::shared_ptr<ExpertCache> expert_cache;
     std::shared_ptr<ExpertBackend> expert_backend;
     std::shared_ptr<const Tokenizer> tokenizer;
-    std::shared_ptr<MmEngine> mm;
+    FilePath mm_root;
     VulkanRuntimePtr vulkan_runtime;
     EffectiveOption opt;
 };

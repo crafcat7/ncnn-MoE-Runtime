@@ -2,13 +2,17 @@
 
 #include "backends/vulkan/linear/linear.h"
 #include "graph/compiledoperator.h"
-#include "graph/graph.h"
 #include "kernels/activationbuffer.h"
 
 #include <stdexcept>
 
 namespace ncnn {
 namespace moe {
+
+const CpuOperatorArtifacts* cpu_artifacts(const CompiledOperator* op) noexcept
+{
+    return op != nullptr ? &op->cpu : nullptr;
+}
 
 bool has_vulkan_linear_operator(const CompiledOperator* op) noexcept
 {

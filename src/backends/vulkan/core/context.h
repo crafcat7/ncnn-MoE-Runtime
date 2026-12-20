@@ -158,6 +158,7 @@ public:
 
 private:
     friend class VulkanContext;
+    friend uint64_t get_vulkan_dispatches(const VulkanRuntimePtr& runtime) noexcept;
     friend VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr& runtime) noexcept;
 
     mutable Mutex init_mutex;
@@ -187,9 +188,7 @@ struct VkTransferSlot
     ncnn::VkMat route_offsets;
     ncnn::VkMat route_rows;
     ncnn::VkMat route_weights;
-    ncnn::VkMat rope_cosine;
-    ncnn::VkMat rope_sine;
-    ncnn::VkMat attention_mask;
+    ncnn::VkMat zero_mask;
     ncnn::VkMat attention_cache_key;
     ncnn::VkMat attention_cache_value;
 };
@@ -285,6 +284,10 @@ public:
 
     NCNN_MOE_NODISCARD VkTransferLease acquire_transfer_slot();
 
+    // Shared only while recording under command_mutex().
+    NCNN_MOE_NODISCARD ncnn::VkMat& zero_mask() noexcept
+    { return mask_staging; }
+
     // IQ1/IQ2/IQ3 grid codebooks shared by IQ quantized decoders. Uploaded eagerly at context init.
     NCNN_MOE_NODISCARD const ncnn::VkMat& iq_grids() const noexcept
     {
@@ -351,6 +354,7 @@ private:
     uint64_t flags = OptimizationDefaultFlags;
     std::unique_ptr<VkGraphAllocator> graph_allocator;
     ncnn::VkAllocator* staging_alloc = nullptr;
+    ncnn::VkMat mask_staging;
     // Growable device-local pool for long-lived KV rings and CM2 scratch.
     std::unique_ptr<VkKvAllocator> kv_alloc;
     ncnn::VkMat cm2_scratch_buffer;
@@ -441,7 +445,18 @@ NCNN_MOE_NODISCARD inline ncnn::VkMat row_view(const ncnn::VkMat& src, size_t fi
     return view;
 }
 
-inline ncnn::VkMat bind_host_in(ncnn::VkMat& staging)
+NCNN_MOE_NODISCARD ncnn::VkMat aligned_row_view(const ncnn::VkMat& source,
+                                                size_t first_row, size_t rows,
+                                                ncnn::VkCompute& command,
+                                                const ncnn::Option& option,
+                                                const std::shared_ptr<VulkanContext>& context,
+                                                std::vector<ncnn::VkMat>& retained,
+                                                size_t reserve_size = 0);
+
+NCNN_MOE_NODISCARD bool record_row_copy(const ncnn::VkMat& source, ncnn::VkMat& destination,
+                                        ncnn::VkCompute& command, const ncnn::Option& option);
+
+inline const ncnn::VkMat& bind_host_in(ncnn::VkMat& staging)
 {
     staging.allocator->flush(staging.data);
     staging.data->access_flags = VK_ACCESS_HOST_WRITE_BIT;
@@ -459,9 +474,9 @@ inline ncnn::VkMat bind_host_out(ncnn::VkMat& staging)
 // Records one dispatch; groups is in workgroup units, with the row count in y.
 inline void record_dispatch(ncnn::VkCompute& cmd,
                             const std::shared_ptr<ncnn::Pipeline>& pipeline,
-                            const std::vector<ncnn::VkMat>& bindings,
-                            const std::vector<unsigned char>& readonly,
-                            const std::vector<ncnn::vk_constant_type>& constants,
+                            Span<const ncnn::VkMat> bindings,
+                            Span<const unsigned char> readonly,
+                            Span<const ncnn::vk_constant_type> constants,
                             uint32_t groups,
                             uint32_t rows = 1, uint32_t depth = 1)
 {
@@ -469,7 +484,9 @@ inline void record_dispatch(ncnn::VkCompute& cmd,
     dispatcher.w = static_cast<int>(static_cast<uint32_t>(pipeline->local_size_x()) * groups);
     dispatcher.h = static_cast<int>(rows);
     dispatcher.c = static_cast<int>(depth);
-    cmd.record_pipeline_readonly(pipeline.get(), bindings, readonly, constants, dispatcher);
+    cmd.record_pipeline_readonly(pipeline.get(), bindings.data(), static_cast<int>(bindings.size()),
+                                 readonly.data(), static_cast<int>(readonly.size()),
+                                 constants.data(), static_cast<int>(constants.size()), dispatcher);
 }
 
 // The dispatcher takes invocation counts. Callers with workgroup counts
@@ -478,14 +495,14 @@ void record_pipeline(ncnn::VkCompute& cmd,
                      const ncnn::Pipeline* pipeline,
                      std::initializer_list<ncnn::VkMat> values,
                      std::initializer_list<unsigned char> flags,
-                     const std::vector<ncnn::vk_constant_type>& constants,
+                     Span<const ncnn::vk_constant_type> constants,
                      int w, int h = 1, int c = 1);
 
 inline void record_dispatch(ncnn::VkCompute& cmd,
                             const std::shared_ptr<ncnn::Pipeline>& pipeline,
                             std::initializer_list<ncnn::VkMat> values,
                             std::initializer_list<unsigned char> flags,
-                            const std::vector<ncnn::vk_constant_type>& constants,
+                            Span<const ncnn::vk_constant_type> constants,
                             uint32_t groups, uint32_t rows = 1, uint32_t depth = 1)
 {
     record_pipeline(cmd, pipeline.get(), values, flags, constants,

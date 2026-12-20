@@ -18,39 +18,38 @@ namespace moe {
 class MoeCombinePending_vulkan::Implementation
 {
 public:
-    struct Input
-    {
-        ActivationBuffer host;
-        std::shared_ptr<const DeviceTensor_vulkan> device;
-        ExpertRoute single_route{};
-        std::vector<ExpertRoute> routes;
-    };
-
-    std::shared_ptr<VulkanContext> context;
-    std::vector<Input> inputs;
+    std::vector<MoeCombineInput_vulkan> inputs;
+    std::vector<ExpertRoute> routes;
+    std::vector<ActivationBuffer> host;
     ActivationBuffer shared_host;
     std::shared_ptr<const DeviceTensor_vulkan> shared_device;
     size_t rows = 0;
     uint32_t columns = 0;
 };
 
-MoeCombinePending_vulkan::MoeCombinePending_vulkan()
-    : d(new Implementation)
+MoeCombinePending_vulkan::MoeCombinePending_vulkan() = default;
+MoeCombinePending_vulkan::~MoeCombinePending_vulkan() = default;
+
+bool MoeCombinePending_vulkan::empty() const noexcept
 {
+    return !d || !d->rows;
 }
 
-MoeCombinePending_vulkan::~MoeCombinePending_vulkan()
+void MoeCombinePending_vulkan::reset()
 {
-}
-
-size_t MoeCombinePending_vulkan::rows() const noexcept
-{
-    return d->rows;
-}
-
-uint32_t MoeCombinePending_vulkan::columns() const noexcept
-{
-    return d->columns;
+    if (!d) return;
+    d->inputs.clear();
+    d->shared_device.reset();
+    // Retain single-token slots without pinning an entire prefill.
+    if (d->rows > 1)
+    {
+        d->host.clear();
+        d->shared_host = {};
+        d->routes.clear();
+    }
+    else
+        d->shared_host.clear();
+    d->rows = 0;
 }
 
 class MoeCombine_vulkan::Implementation
@@ -61,6 +60,7 @@ public:
     std::shared_ptr<ncnn::Pipeline> pipeline;
     std::shared_ptr<ncnn::Pipeline> single_row_pipeline;
     std::vector<ncnn::vk_constant_type> constants;
+    std::vector<MoeCombineDeviceInput_vulkan> views;
 };
 
 MoeCombine_vulkan::MoeCombine_vulkan()
@@ -160,7 +160,8 @@ bool MoeCombine_vulkan::record_inputs(Span<const MoeCombineInput_vulkan> inputs,
 
     // Keep host uploads stable until all device views have been recorded.
     temporaries.reserve(temporaries.size() + inputs.size() * 2 + 2);
-    std::vector<MoeCombineDeviceInput_vulkan> views;
+    auto& views = d->views;
+    views.clear();
     views.reserve(inputs.size());
     for (const auto& input : inputs)
     {
@@ -208,18 +209,10 @@ bool MoeCombine_vulkan::record(const MoeCombinePending_vulkan& pending, ncnn::Vk
                                ncnn::VkCompute& command, std::vector<ncnn::VkMat>& storage,
                                uint64_t& uploads) const
 {
-    std::vector<MoeCombineInput_vulkan> views;
-    views.reserve(pending.d->inputs.size());
-    for (const auto& input : pending.d->inputs)
-    {
-        const Span<const ExpertRoute> routes = input.routes.empty()
-                                                   ? Span<const ExpertRoute>(&input.single_route, 1)
-                                                   : Span<const ExpertRoute>(input.routes);
-        views.push_back({&input.host, input.device, routes});
-    }
-
-    return record_inputs(views, pending.rows(), pending.columns(), &pending.d->shared_host,
-                         pending.d->shared_device, output, command, storage, uploads);
+    if (pending.empty()) return false;
+    const auto& batch = *pending.d;
+    return record_inputs(batch.inputs, batch.rows, batch.columns, &batch.shared_host,
+                         batch.shared_device, output, command, storage, uploads);
 }
 
 bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vulkan> inputs,
@@ -417,43 +410,62 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
     return true;
 }
 
-std::shared_ptr<MoeCombinePending_vulkan> MoeCombine_vulkan::prepare(Span<const MoeCombineInput_vulkan> inputs,
-                                                                     size_t rows, uint32_t columns,
-                                                                     const ActivationBuffer* shared_host,
-                                                                     std::shared_ptr<const DeviceTensor_vulkan> shared_device) const
+bool MoeCombinePending_vulkan::prepare(Span<const MoeCombineInput_vulkan> inputs,
+                                       size_t rows, uint32_t columns, const ActivationBuffer* shared_host,
+                                       std::shared_ptr<const DeviceTensor_vulkan> shared_device)
 {
+    if (!empty() || !rows || !columns) return false;
+
+    size_t count = 0;
+    size_t hosts = 0;
+    for (const auto& input : inputs)
+    {
+        if (input.routes.empty() || input.routes.size() > SIZE_MAX - count)
+            return false;
+        count += input.routes.size();
+        if (!input.device || input.device->empty())
+        {
+            if (!input.host || !input.host->rows()) return false;
+            ++hosts;
+        }
+    }
+
     try
     {
-        auto pending = std::shared_ptr<MoeCombinePending_vulkan>(new MoeCombinePending_vulkan);
-        pending->d->context = d->context;
-        pending->d->rows = rows;
-        pending->d->columns = columns;
-        pending->d->inputs.reserve(inputs.size());
+        if (!d) d.reset(new Implementation);
+        d->rows = rows;
+        d->columns = columns;
+        d->inputs.reserve(inputs.size());
+        if (d->host.size() < hosts) d->host.resize(hosts);
+        d->routes.resize(count);
+
+        // Fix both backing arrays before storing spans into them.
+        size_t offset = 0;
+        size_t host = 0;
         for (const auto& input : inputs)
         {
-            pending->d->inputs.emplace_back();
-            auto& owned = pending->d->inputs.back();
-            if (input.routes.size() == 1)
-                owned.single_route = input.routes.front();
-            else
-                owned.routes.assign(input.routes.begin(), input.routes.end());
-
+            const size_t n = input.routes.size();
+            std::copy_n(input.routes.data(), n, d->routes.data() + offset);
+            const Span<const ExpertRoute> routes(d->routes.data() + offset, n);
             if (input.device && !input.device->empty())
-                owned.device = input.device;
+                d->inputs.push_back({nullptr, input.device, routes});
             else
-                owned.host = *input.host;
+            {
+                d->host[host] = *input.host;
+                d->inputs.push_back({&d->host[host++], nullptr, routes});
+            }
+            offset += n;
         }
-
         if (shared_device && !shared_device->empty())
-            pending->d->shared_device = std::move(shared_device);
-        else if (shared_host && shared_host->rows() != 0)
-            pending->d->shared_host = *shared_host;
-
-        return pending;
+            d->shared_device = std::move(shared_device);
+        else if (shared_host && shared_host->rows())
+            d->shared_host = *shared_host;
+        return true;
     }
     catch (const std::bad_alloc&)
     {
-        return {};
+        reset();
+        return false;
     }
 }
 

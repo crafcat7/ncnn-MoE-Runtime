@@ -489,14 +489,8 @@ void release_host_copies(CompiledModel& compiled)
     // device head owns the weights. A tied embedding keeps the shared mapping
     if (compiled.lm_head_weight != invalid_tensor_handle
         && compiled.lm_head_weight != compiled.token_embedding
-        && std::any_of(compiled.net.layers.begin(), compiled.net.layers.end(), [](const Layer& node) {
-               return node.kind == LayerKind::LmHead && node.backend == ExecutionBackend::Vulkan;
-           }))
-    {
-        const CompiledOperator& head = compiled.operators.at_weight(compiled.lm_head_weight);
-        if (head.has_dense())
-            release_dense(compiled, compiled.lm_head_weight);
-    }
+        && compiled.net.head_backend == ExecutionBackend::Vulkan)
+        release_dense(compiled, compiled.lm_head_weight);
 
     const MappedOwners retained_owners = mapped_owners();
     for (const auto& owner : previous_owners)
@@ -2428,7 +2422,9 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             const auto& layer = compiled.net.layer_plans[index];
             if (layer.dense_ffn.down_weight != invalid_tensor_handle)
                 continue;
-            if (!GpuSegment_vulkan::supports(compiled, layer)
+            // A host-placed group must receive the normalized rows on the CPU.
+            if (is_host_expert_layer(compiled, layer.moe, layer.layer_id)
+                || !GpuSegment_vulkan::supports(compiled, layer)
                 || !support_vulkan_experts(compiled.weights, layer.moe, compiled.opt.optimization_flags))
                 continue;
             const uint32_t segment_device = layer.vulkan_device_index;

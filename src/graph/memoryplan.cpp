@@ -6,8 +6,7 @@
 #include "kernels/cpu/cpu_macro_ops.h"
 #include "kernels/mxfp4.h"
 #include "kernels/qnk.h"
-#include "kernels/int4.h"
-#include "storage/expertcache.h"
+#include "storage/weightstore.h"
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>
@@ -1159,50 +1158,17 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
     {
         const std::string& name = entry.first;
         const TensorData& tensor = entry.second;
-        uint64_t bytes = tensor.dtype == DType::Int4
-                             ? int4_storage_bytes(tensor)
-                             : tensor.mapped_size
-                                   + tensor.float32_data.size() * sizeof(float)
-                                   + tensor.bfloat16_data.size() * sizeof(uint16_t)
-                                   + tensor.int64_data.size() * sizeof(int64_t)
-                                   + tensor.int8_data.size()
-                                   + tensor.quantized_data.size()
-                                   + tensor.quantization_scales.size() * sizeof(float)
-                                   + tensor.input_column_indices.size() * sizeof(uint32_t)
-                                   + tensor.mxfp4_blocks.size() + tensor.mxfp4_scales.size();
+        uint64_t file_size = 0;
+        auto stored = tensor_storage_size(tensor, &file_size);
+        if (!stored)
+            return stored.error();
+        uint64_t bytes = stored.value();
         // PLE accesses mapped table rows on demand. Its immutable file pages
         // are reclaimable rather than fixed resident storage. Keep every owned
         // allocation and metadata byte, including when a mapped view coexists.
         const bool paged_ple = mapped_ple_embedding_shard(name, tensor, descriptor) && tensor.mapped_size <= bytes;
         if (paged_ple)
             bytes -= tensor.mapped_size;
-        uint64_t file_size = 0;
-        if (is_deferred_f32_bf16(tensor))
-        {
-            file_size = tensor.element_count() * sizeof(uint16_t);
-            auto total = checked_add(bytes, file_size, "mapped Expert storage");
-            if (!total)
-                return total.error();
-            bytes = total.value();
-        }
-        else if (tensor.mxfp4_file_storage)
-        {
-            const auto& storage = *tensor.mxfp4_file_storage;
-            auto stored = checked_add(storage.blocks_size, storage.secondary_blocks_size, "mapped Expert blocks");
-            if (!stored)
-                return stored.error();
-            stored = checked_add(stored.value(), storage.scales_size, "mapped Expert scales");
-            if (!stored)
-                return stored.error();
-            stored = checked_add(stored.value(), storage.secondary_scales_size, "mapped Expert scales");
-            if (!stored)
-                return stored.error();
-            file_size = stored.value();
-            auto total = checked_add(bytes, file_size, "mapped Expert storage");
-            if (!total)
-                return total.error();
-            bytes = total.value();
-        }
         const size_t marker = name.find(".experts.");
         if (marker != std::string::npos)
         {
@@ -1230,9 +1196,9 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
                     return gpu_total.error();
                 plan.estimated_gpu_expert_size = gpu_total.value();
             }
-            const bool deferred_bf16 = is_deferred_f32_bf16(tensor);
+            const bool deferred_bf16 = tensor.dtype == DType::BFloat16 && file_size != 0;
             const bool mapped_bfloat16 = str_ends_with(name, ".weight")
-                                         && tensor.dtype == DType::BFloat16 && tensor.mapped_data;
+                                         && is_mapped_bf16(tensor);
             if (tensor.dtype == DType::MxFp4 || is_qnk_dtype(tensor.dtype) || mapped_bfloat16 || deferred_bf16)
             {
                 if (tensor.input_column_indices.size()
@@ -1257,7 +1223,7 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
                     return Error{ErrorCode::InvalidModel, "Expert metadata exceeds its storage"};
                 const uint64_t raw_size = mapped_bfloat16
                                               ? tensor.mapped_size
-                                              : (deferred_bf16 || tensor.mxfp4_file_storage ? file_size : bytes - metadata);
+                                              : (file_size ? file_size : bytes - metadata);
                 if (raw_size > bytes - metadata)
                     return Error{ErrorCode::InvalidModel, "Expert pageable storage exceeds its byte count"};
                 auto owned = checked_add(expert_fixed_size, bytes - metadata - raw_size,

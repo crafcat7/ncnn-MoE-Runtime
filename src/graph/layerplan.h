@@ -1,6 +1,7 @@
 #ifndef NCNN_MOE_LAYERPLAN_H
 #define NCNN_MOE_LAYERPLAN_H
 
+#include "executionbackend.h"
 #include "ncnn/moe/modeldescriptor.h"
 #include "ncnn/moe/types.h"
 #include "storage/weightstore.h"
@@ -323,7 +324,15 @@ struct MoeBlockPlan
 struct CompiledLayerPlan
 {
     uint32_t layer_id = 0;
+    // Column group in the DSpark input projection, in checkpoint order.
+    uint32_t capture_index = UINT32_MAX;
     uint32_t vulkan_device_index = automatic_vulkan_device_index;
+    ExecutionBackend attention_backend = ExecutionBackend::Cpu;
+    ExecutionBackend dense_backend = ExecutionBackend::Cpu;
+    ExecutionBackend expert_backend = ExecutionBackend::Cpu;
+    ExecutionBackend shared_backend = ExecutionBackend::Cpu;
+    // Record the next attention and router or the output head in this submission.
+    bool continue_gpu = false;
     AttentionBlockPlan attention;
     HyperConnectionPlan hyper_connection;
     GatedResidualPlan attention_gated_residual;

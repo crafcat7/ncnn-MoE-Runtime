@@ -4,13 +4,11 @@
 #include "backends/vulkan/core/kv_alloc.h"
 #include "backends/vulkan/core/memory.h"
 #include "backends/vulkan/core/transfer.h"
-#include "backends/vulkan/expert/ffn_region.h"
 #include "backends/vulkan/linear/linear.h"
 #include "graph/resourceplan.h"
 #include "kernels/int4.h"
 #include "kernels/qnk.h"
 #include "storage/expertcache.h"
-#include "storage/expertresidency.h"
 #include "ncnn/moe/compat.h"
 
 #include <allocator.h>
@@ -739,9 +737,10 @@ void VulkanExpertVictimCache::set_residency_coordinator(std::shared_ptr<ExpertRe
     residency_coordinator = std::move(coordinator);
     for (auto& kv : entries)
     {
-        kv.second->residency_token.reset();
         if (residency_coordinator)
-            kv.second->residency_token = residency_coordinator->register_device(kv.first);
+            kv.second->residency_token.bind(*residency_coordinator, kv.first);
+        else
+            kv.second->residency_token.reset();
     }
     mutex.unlock();
 }
@@ -1168,7 +1167,7 @@ void VulkanExpertVictimCache::worker_loop()
                     if (installed)
                     {
                         if (residency_coordinator)
-                            entry->residency_token = residency_coordinator->register_device(admission.key);
+                            entry->residency_token.bind(*residency_coordinator, admission.key);
                         entry->used_at = ++clock;
                         resident_size += entry->size;
                         bytes_uploaded += entry->size;
@@ -1241,6 +1240,9 @@ VulkanExpertBackend::VulkanExpertBackend(uint64_t _cache_size,
                                                                       static_cast<size_t>(allocator_block_size),
                                                                       physical_limit);
         admission_staging_allocator = std::unique_ptr<VkStagingAllocator>(new VkStagingAllocator(vulkan_context->device(), allocator_block_size));
+        upload.reset(new VkWeightBatch(vulkan_context, admission_staging_allocator.get()));
+        spare_entries.reserve(default_demand_window_requests);
+        active_keys.reserve(default_demand_window_requests);
         if (VkKvAllocator* kv = vulkan_context->kv_allocator())
             reclaim_id = kv->add_reclaimer(&VulkanExpertBackend::reclaim_vram_callback, this);
     }
@@ -1278,8 +1280,8 @@ void VulkanExpertBackend::stop_workers()
         dropped_admissions += pending.size();
         for (const PendingAdmission& admission : pending)
             pending_size -= admission.size;
-        pending.clear();
         pending_keys.clear();
+        pending.clear();
         mutex.unlock();
         // Active uploads retain their own reservation until they finish;
         // remove only queued references from pending_size.
@@ -1320,7 +1322,7 @@ void VulkanExpertBackend::set_foreground_active(bool active) noexcept
 bool VulkanExpertBackend::make_admission(const ExpertDemandRequest& request,
                                          PendingAdmission& admission) const
 {
-    if (!vulkan_context
+    if (!expert_weight_allocator
         || (request.gate_up && request.gate_up->mxfp4_file_storage)
         || (request.down && request.down->mxfp4_file_storage)
         || (request.up && request.up->mxfp4_file_storage))
@@ -1335,16 +1337,23 @@ bool VulkanExpertBackend::make_admission(const ExpertDemandRequest& request,
     if (size == 0 || size > cache_size)
         return false;
 
-    admission.key = request.key.to_string();
+    admission.key.assign(request.key.data(), request.key.size());
     admission.gate_up = request.gate_up;
     admission.down = request.down;
     admission.up = request.up;
-    if (request.gate_up_bias)
-        admission.gate_up_bias = std::make_shared<TensorData>(*request.gate_up_bias);
-    if (request.down_bias)
-        admission.down_bias = std::make_shared<TensorData>(*request.down_bias);
-    if (up_bias)
-        admission.up_bias = std::make_shared<TensorData>(*up_bias);
+    const auto copy_bias = [](std::unique_ptr<TensorData>& dst, const TensorData* src) {
+        if (!src)
+        {
+            dst.reset();
+            return;
+        }
+        if (!dst)
+            dst.reset(new TensorData);
+        *dst = *src;
+    };
+    copy_bias(admission.gate_up_bias, request.gate_up_bias);
+    copy_bias(admission.down_bias, request.down_bias);
+    copy_bias(admission.up_bias, up_bias);
     admission.activation_limit = request.activation_limit;
     admission.activation = request.activation;
     admission.interleaved_gate_up_rows = request.interleaved_gate_up_rows;
@@ -1353,13 +1362,17 @@ bool VulkanExpertBackend::make_admission(const ExpertDemandRequest& request,
     return true;
 }
 
+bool VulkanExpertBackend::pending_locked(StringView key) const
+{
+    return pending_keys.find(key) != pending_keys.end()
+           || std::find(active_keys.begin(), active_keys.end(), key) != active_keys.end();
+}
+
 void VulkanExpertBackend::admit(const ExpertDemandRequest& request)
 {
     {
         mutex.lock();
-        const std::string lookup_key(request.key);
-        const bool skip = stopping || entries.find(lookup_key) != entries.end()
-                          || pending_keys.find(lookup_key) != pending_keys.end();
+        const bool skip = stopping || find_entry_locked(request.key) || pending_locked(request.key);
         mutex.unlock();
         if (skip)
             return;
@@ -1374,7 +1387,7 @@ void VulkanExpertBackend::enqueue_admission(PendingAdmission admission)
 {
     const uint64_t size = admission.size;
     mutex.lock();
-    if (stopping || entries.find(admission.key) != entries.end() || pending_keys.find(admission.key) != pending_keys.end())
+    if (stopping || find_entry_locked(admission.key) || pending_locked(admission.key))
     {
         mutex.unlock();
         return;
@@ -1393,9 +1406,20 @@ void VulkanExpertBackend::enqueue_admission(PendingAdmission admission)
         mutex.unlock();
         return;
     }
+    auto pos = pending.end();
+    try
+    {
+        pos = pending.insert(pos, std::move(admission));
+        pending_keys.emplace(pos->key, pos);
+    }
+    catch (...)
+    {
+        if (pos != pending.end())
+            pending.erase(pos);
+        mutex.unlock();
+        throw;
+    }
     pending_size += size;
-    pending_keys.insert(admission.key);
-    pending.push_back(std::move(admission));
     ++admissions;
     mutex.unlock();
     work_available.signal();
@@ -1408,201 +1432,19 @@ bool VulkanExpertBackend::prepare_demand(const ExpertDemandRequest& request,
     PendingAdmission admission;
     try
     {
-        if (!vulkan_context || !expert_weight_allocator || !make_admission(request, admission))
+        if (!make_admission(request, admission))
             return false;
     }
     catch (...)
     {
         return false;
     }
-    return prepare_admission(std::move(admission), pin);
-}
-
-bool VulkanExpertBackend::prepare_admission(PendingAdmission admission,
-                                            std::shared_ptr<const void>& pin)
-{
-    {
-        mutex.lock();
-        const auto existing = entries.find(admission.key);
-        if (!stopping && existing != entries.end())
-            pin = existing->second;
-        mutex.unlock();
-    }
-    if (pin)
-        return true;
-
-    // Never wait for the background queue: foreground execution may suspend
-    // that queue. Lock order: admission_mutex must always precede mutex.
-    admission_mutex.lock();
-    bool success = false;
-    try
-    {
-        std::vector<std::shared_ptr<Entry>> retired;
-        bool reserved = false;
-        size_t maximum_physical_evictions = 0;
-        {
-            mutex.lock();
-            try
-            {
-                const auto existing = entries.find(admission.key);
-                if (!stopping && existing != entries.end())
-                {
-                    pin = existing->second;
-                }
-                else if (!stopping)
-                {
-                    bool already_queued = false;
-                    for (auto queued = pending.begin(); queued != pending.end(); ++queued)
-                    {
-                        if (queued->key != admission.key)
-                            continue;
-                        pending_size -= queued->size;
-                        pending_keys.erase(queued->key);
-                        pending.erase(queued);
-                        already_queued = true;
-                        break;
-                    }
-                    // The demand's host references share the same bound as queued
-                    // uploads. Discard older background work before exceeding it.
-                    while (!pending.empty() && pending_size > cache_size - admission.size)
-                    {
-                        pending_size -= pending.front().size;
-                        pending_keys.erase(pending.front().key);
-                        pending.pop_front();
-                        ++dropped_admissions;
-                    }
-                    bool capacity_available = pending_size <= cache_size - admission.size;
-                    const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
-                    while (capacity_available && resident_size > cache_size - admission.size)
-                        capacity_available = evict_one_locked(from_frequent, admission.residency_group, admission.size);
-                    if (capacity_available)
-                    {
-                        // Swap retired Vulkan resources out under mutex and free them outside it;
-                        // an upload cannot transiently double a full cache.
-                        retired.swap(retired_entries);
-                        pending_size += admission.size;
-                        pending_keys.insert(admission.key);
-                        ++active_admissions;
-                        if (!already_queued)
-                            ++admissions;
-                        reserved = true;
-                        maximum_physical_evictions = entries.size();
-                    }
-                    else if (already_queued)
-                    {
-                        ++dropped_admissions;
-                    }
-                }
-            }
-            catch (...)
-            {
-                mutex.unlock();
-                throw;
-            }
-            mutex.unlock();
-        }
-        if (pin)
-        {
-            admission_mutex.unlock();
-            return true;
-        }
-        if (!reserved)
-        {
-            admission_mutex.unlock();
-            return false;
-        }
-        retired.clear();
-
-        std::shared_ptr<Entry> loaded;
-        auto* allocator = static_cast<VkWeightAllocator*>(expert_weight_allocator.get());
-        for (size_t attempt = 0;; ++attempt)
-        {
-            const uint64_t rejections_before = allocator->physical_limit_rejections();
-            bool upload_succeeded = true;
-            try
-            {
-                VkWeightBatch upload_batch(vulkan_context, admission_staging_allocator.get(), &admission_upload_scratch);
-                loaded = create_entry(admission, &upload_batch);
-                if (loaded)
-                    upload_succeeded = upload_batch.submit();
-            }
-            catch (...)
-            {
-                upload_succeeded = false;
-            }
-            if (loaded && upload_succeeded)
-                break;
-
-            // Drop every temporary owner after the upload command is destroyed.
-            // Clear staging cache before retrying so transient staging buffers do
-            // not starve device memory or staging allocations.
-            loaded.reset();
-            if (admission_staging_allocator)
-                admission_staging_allocator->clear();
-            if (attempt >= maximum_physical_evictions || allocator->physical_limit_rejections() == rejections_before)
-                break;
-            try
-            {
-                mutex.lock();
-                bool evicted = false;
-                try
-                {
-                    const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
-                    if (!stopping && evict_one_locked(from_frequent, admission.residency_group, admission.size))
-                    {
-                        retired.swap(retired_entries);
-                        evicted = true;
-                    }
-                }
-                catch (...)
-                {
-                    mutex.unlock();
-                    throw;
-                }
-                mutex.unlock();
-                if (!evicted)
-                    break;
-            }
-            catch (...)
-            {
-                break;
-            }
-            retired.clear();
-        }
-
-        {
-            mutex.lock();
-            try
-            {
-                pending_size -= admission.size;
-                pending_keys.erase(admission.key);
-                if (!stopping && install_entry_locked(loaded))
-                {
-                    pin = entries.find(admission.key)->second;
-                    success = true;
-                }
-                else
-                {
-                    ++dropped_admissions;
-                }
-                finish_admission_locked();
-            }
-            catch (...)
-            {
-                mutex.unlock();
-                throw;
-            }
-            mutex.unlock();
-        }
-    }
-    catch (...)
-    {
-        admission_mutex.unlock();
-        throw;
-    }
-    admission_mutex.unlock();
-    work_available.broadcast();
-    return success;
+    // A cache hit need not wait for an unrelated upload.
+    mutex.lock();
+    if (!stopping)
+        pin = find_entry_locked(admission.key);
+    mutex.unlock();
+    return pin || prepare_batch({&admission, 1}, {&pin, 1}, false) == 1;
 }
 
 size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest> requests,
@@ -1613,44 +1455,52 @@ size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest>
     if (requests.empty() || requests.size() != pins.size())
         return 0;
 
-    const size_t maximum_requests = default_demand_window_requests;
-    // Staging never needs to exceed what the device cache can keep resident: a
-    // larger transfer would evict its own prefix before the caller submits it.
-    // An unpinned backend (cache_size == 0) keeps the fixed ceiling.
-    const uint64_t maximum_upload_bytes = cache_size != 0
-                                              ? std::min(maximum_demand_window_bytes, cache_size)
-                                              : maximum_demand_window_bytes;
-    const size_t limit = std::min(requests.size(), maximum_requests);
     std::vector<PendingAdmission> candidates;
-    candidates.reserve(limit);
-    for (size_t index = 0; index < limit; ++index)
-    {
-        PendingAdmission admission;
-        try
-        {
-            if (!vulkan_context || !expert_weight_allocator || !make_admission(requests[index], admission))
-                break;
-        }
-        catch (...)
-        {
-            break;
-        }
-        candidates.push_back(std::move(admission));
-    }
+    make_candidates(requests, candidates);
+    return prepare_batch(candidates, pins);
+}
 
-    std::vector<std::shared_ptr<Entry>> loaded(candidates.size());
+size_t VulkanExpertBackend::make_candidates(Span<const ExpertDemandRequest> requests,
+                                            std::vector<PendingAdmission>& candidates) const
+{
+    const size_t limit = std::min(requests.size(), default_demand_window_requests);
+    if (candidates.size() < limit)
+        candidates.resize(limit);
+    size_t count = 0;
+    try
+    {
+        while (count < limit && make_admission(requests[count], candidates[count]))
+            ++count;
+    }
+    catch (...)
+    {
+        // Keep the valid prefix if a later snapshot could not be allocated.
+    }
+    if (count != limit)
+        candidates.resize(count);
+    return count;
+}
+
+size_t VulkanExpertBackend::prepare_batch(Span<const PendingAdmission> candidates,
+                                          Span<std::shared_ptr<const void>> pins, bool retry_single)
+{
+    if (candidates.empty())
+        return 0;
+
+    // A larger upload would evict its own prefix before the caller submits it.
+    const uint64_t limit = std::min(maximum_demand_window_bytes, cache_size);
+    // Every entry point limits the window before reserving cache space.
+    std::shared_ptr<Entry> loaded[default_demand_window_requests];
+    size_t indices[default_demand_window_requests];
+    size_t duplicate[default_demand_window_requests];
+    size_t count = 0;
     admission_mutex.lock();
     size_t completed = 0;
     try
     {
-        std::vector<std::shared_ptr<Entry>> retired;
-        std::vector<size_t> new_indices;
-        std::vector<size_t> duplicate_of(candidates.size(), candidates.size());
-        new_indices.reserve(candidates.size());
         size_t maximum_physical_evictions = 0;
 
         uint64_t reserved_bytes = 0;
-        uint64_t transfer_bytes = 0;
         size_t prefix = 0;
         {
             mutex.lock();
@@ -1661,58 +1511,45 @@ size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest>
                 if (!stopping)
                 {
                     for (size_t index = 0; index < candidates.size(); ++index)
-                    {
-                        const auto existing = entries.find(candidates[index].key);
-                        if (existing != entries.end())
-                            pins[index] = existing->second;
-                    }
+                        pins[index] = find_entry_locked(candidates[index].key);
                 }
                 for (; prefix < candidates.size(); ++prefix)
                 {
-                    auto& admission = candidates[prefix];
+                    const auto& admission = candidates[prefix];
+                    duplicate[prefix] = prefix;
                     if (stopping)
                         break;
 
                     // A previous reservation may have released later hit pins to
                     // reclaim capacity. Some of those entries can still be resident.
                     if (!pins[prefix])
-                    {
-                        const auto existing = entries.find(admission.key);
-                        if (existing != entries.end())
-                            pins[prefix] = existing->second;
-                    }
+                        pins[prefix] = find_entry_locked(admission.key);
                     if (pins[prefix])
                         continue;
 
-                    for (size_t index : new_indices)
+                    for (size_t index : Span<const size_t>(indices, count))
                     {
                         if (candidates[index].key == admission.key)
                         {
-                            duplicate_of[prefix] = index;
+                            duplicate[prefix] = index;
                             break;
                         }
                     }
-                    if (duplicate_of[prefix] != candidates.size())
+                    if (duplicate[prefix] != prefix)
                         continue;
 
-                    const uint64_t current_transfer_bytes = admission.size;
-                    // A legal pair larger than the batching cap retains the original
-                    // single-demand path; it is never joined by a second upload.
-                    if (!new_indices.empty()
-                        && (transfer_bytes > maximum_upload_bytes
-                            || current_transfer_bytes > maximum_upload_bytes - transfer_bytes))
+                    // An expert larger than the batching cap uploads alone.
+                    if (count != 0 && (reserved_bytes >= limit || admission.size > limit - reserved_bytes))
                         break;
 
-                    bool already_queued = false;
-                    for (auto queued = pending.begin(); queued != pending.end(); ++queued)
+                    const auto queued = pending_keys.find(admission.key);
+                    const bool already_queued = queued != pending_keys.end();
+                    if (already_queued)
                     {
-                        if (queued->key != admission.key)
-                            continue;
-                        pending_size -= queued->size;
-                        pending_keys.erase(queued->key);
-                        pending.erase(queued);
-                        already_queued = true;
-                        break;
+                        const auto pos = queued->second;
+                        pending_size -= pos->size;
+                        pending_keys.erase(queued);
+                        pending.erase(pos);
                     }
                     while (!pending.empty() && pending_size > cache_size - admission.size)
                     {
@@ -1724,7 +1561,8 @@ size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest>
 
                     bool capacity_available = pending_size <= cache_size - admission.size
                                               && reserved_bytes <= cache_size - admission.size;
-                    const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
+                    const auto ghost = entries.find(admission.key);
+                    const bool from_frequent = ghost != entries.end() && ghost->second->frequent;
                     if (capacity_available)
                     {
                         const uint64_t available_resident = cache_size - reserved_bytes - admission.size;
@@ -1748,55 +1586,44 @@ size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest>
                         break;
                     }
 
-                    // A failure in a later key allocation still completes the
-                    // earlier reservations through the normal prefix upload path.
-                    try
-                    {
-                        pending_keys.insert(admission.key);
-                    }
-                    catch (...)
-                    {
-                        if (already_queued)
-                            ++dropped_admissions;
-                        break;
-                    }
+                    active_keys.push_back(admission.key);
                     pending_size += admission.size;
-                    ++active_admissions;
                     if (!already_queued)
                         ++admissions;
                     reserved_bytes += admission.size;
-                    transfer_bytes += current_transfer_bytes;
-                    new_indices.push_back(prefix);
+                    indices[count++] = prefix;
                 }
                 for (size_t index = prefix; index < pins.size(); ++index)
                     pins[index].reset();
                 retired.swap(retired_entries);
-                maximum_physical_evictions = entries.size();
+                maximum_physical_evictions = recent.size() + frequent.size();
             }
             catch (...)
             {
+                pending_size -= reserved_bytes;
+                dropped_admissions += count;
+                active_keys.clear();
+                admission_idle.broadcast();
                 mutex.unlock();
                 throw;
             }
             mutex.unlock();
         }
-        retired.clear();
+        recycle_entries();
 
         bool upload_succeeded = true;
-        if (!new_indices.empty())
+        if (count != 0)
         {
             auto* allocator = static_cast<VkWeightAllocator*>(expert_weight_allocator.get());
-            bool shrunk = false;
             for (size_t attempt = 0;;)
             {
                 const uint64_t rejections_before = allocator->physical_limit_rejections();
                 upload_succeeded = true;
                 try
                 {
-                    VkWeightBatch upload_batch(vulkan_context, admission_staging_allocator.get(), &admission_upload_scratch);
-                    for (size_t index = 0; index < new_indices.size(); ++index)
+                    for (size_t index = 0; index < count; ++index)
                     {
-                        loaded[index] = create_entry(candidates[new_indices[index]], &upload_batch);
+                        loaded[index] = create_entry(candidates[indices[index]]);
                         if (!loaded[index])
                         {
                             upload_succeeded = false;
@@ -1804,44 +1631,43 @@ size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest>
                         }
                     }
                     if (upload_succeeded)
-                        upload_succeeded = upload_batch.submit();
+                        upload_succeeded = upload->submit();
                 }
                 catch (...)
                 {
                     upload_succeeded = false;
                 }
+                upload->reset();
                 if (upload_succeeded)
                     break;
 
                 // Drop failed command/staging buffers before evicting or shrinking.
-                std::fill(loaded.begin(), loaded.end(), std::shared_ptr<Entry>());
+                std::fill_n(loaded, count, std::shared_ptr<Entry>());
                 if (admission_staging_allocator)
                     admission_staging_allocator->clear();
 
                 const bool limit_hit = allocator->physical_limit_rejections() != rejections_before;
-                if ((!limit_hit || attempt >= maximum_physical_evictions) && !shrunk)
+                if ((!limit_hit || attempt >= maximum_physical_evictions) && retry_single)
                 {
-                    shrunk = true;
-                    if (new_indices.size() > 1)
+                    retry_single = false;
+                    if (count > 1)
                     {
                         mutex.lock();
-                        for (size_t index = 1; index < new_indices.size(); ++index)
+                        for (size_t index = 1; index < count; ++index)
                         {
-                            const auto& dropped = candidates[new_indices[index]];
+                            const auto& dropped = candidates[indices[index]];
                             pending_size -= dropped.size;
-                            pending_keys.erase(dropped.key);
                             ++dropped_admissions;
-                            finish_admission_locked();
                         }
+                        active_keys.resize(1);
                         retired.swap(retired_entries);
-                        maximum_physical_evictions = entries.size();
-                        prefix = new_indices.front() + 1;
-                        new_indices.resize(1);
-                        loaded.resize(1);
+                        maximum_physical_evictions = recent.size() + frequent.size();
+                        prefix = indices[0] + 1;
+                        count = 1;
                         mutex.unlock();
                     }
-                    retired.clear();
-                    for (size_t index = new_indices.front() + 1; index < pins.size(); ++index)
+                    recycle_entries();
+                    for (size_t index = indices[0] + 1; index < pins.size(); ++index)
                         pins[index].reset();
                     attempt = 0;
                     continue;
@@ -1855,8 +1681,9 @@ size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest>
                     mutex.lock();
                     try
                     {
-                        const auto& admission = candidates[new_indices.front()];
-                        const bool from_frequent = frequent_ghost_index.find(admission.key) != frequent_ghost_index.end();
+                        const auto& admission = candidates[indices[0]];
+                        const auto ghost = entries.find(admission.key);
+                        const bool from_frequent = ghost != entries.end() && ghost->second->frequent;
                         if (!stopping)
                             evicted = evict_one_locked(from_frequent, admission.residency_group, admission.size);
                         retired.swap(retired_entries);
@@ -1872,7 +1699,7 @@ size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest>
                 {
                     evicted = false;
                 }
-                retired.clear();
+                recycle_entries();
                 if (!evicted)
                     break;
                 ++attempt;
@@ -1884,14 +1711,14 @@ size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest>
             mutex.lock();
             try
             {
-                for (size_t index = 0; index < new_indices.size(); ++index)
+                for (size_t index = 0; index < count; ++index)
                 {
-                    const size_t request_index = new_indices[index];
-                    auto& admission = candidates[request_index];
+                    const size_t request_index = indices[index];
+                    const auto& admission = candidates[request_index];
                     bool installed = false;
                     try
                     {
-                        installed = upload_succeeded && !stopping && install_entry_locked(loaded[index]);
+                        installed = upload_succeeded && !stopping && install_entry_locked(admission, loaded[index]);
                     }
                     catch (...)
                     {
@@ -1899,23 +1726,25 @@ size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest>
                         // when its allocation fails. Release this reservation below.
                     }
                     pending_size -= admission.size;
-                    pending_keys.erase(admission.key);
                     if (installed)
                     {
-                        pins[request_index] = entries.find(admission.key)->second;
+                        pins[request_index] = std::move(loaded[index]);
                     }
                     else
                     {
                         ++dropped_admissions;
                         completed = std::min(completed, request_index);
                     }
-                    admission = {};
-                    finish_admission_locked();
+                }
+                if (count)
+                {
+                    active_keys.clear();
+                    admission_idle.broadcast();
                 }
                 for (size_t index = 0; index < completed; ++index)
                 {
-                    if (duplicate_of[index] != candidates.size())
-                        pins[index] = pins[duplicate_of[index]];
+                    if (duplicate[index] != index)
+                        pins[index] = pins[duplicate[index]];
                 }
                 for (size_t index = completed; index < pins.size(); ++index)
                     pins[index].reset();
@@ -1938,116 +1767,96 @@ size_t VulkanExpertBackend::prepare_demand_batch(Span<const ExpertDemandRequest>
     return completed;
 }
 
-VulkanExpertBackend::DemandSubmission::DemandSubmission(std::shared_ptr<DemandWork> _work)
-    : work(std::move(_work))
-{
-}
-
 VulkanExpertBackend::DemandSubmission::~DemandSubmission()
 {
-    if (!work)
-        return;
-    work->mutex.lock();
-    while (!work->done)
-        work->completed.wait(work->mutex);
-    work->aborted = true;
-    work->pins.clear();
-    work->mutex.unlock();
+    if (!idle)
+        recycle();
 }
 
-size_t VulkanExpertBackend::DemandSubmission::wait(Span<std::shared_ptr<const void>> pins)
+bool VulkanExpertBackend::DemandSubmission::recycle() noexcept
 {
-    for (auto& pin : pins)
+    mutex.lock();
+    while (!done)
+        completed.wait(mutex);
+    pins.clear();
+    prefix = 0;
+    idle = true;
+    mutex.unlock();
+    return true;
+}
+
+size_t VulkanExpertBackend::DemandSubmission::wait(Span<std::shared_ptr<const void>> outputs)
+{
+    for (auto& pin : outputs)
         pin.reset();
-    if (!work)
-        return 0;
-    work->mutex.lock();
-    if (pins.size() != work->pins.size())
+    mutex.lock();
+    if (outputs.size() != pins.size())
     {
-        work->mutex.unlock();
+        mutex.unlock();
         return 0;
     }
-    while (!work->done)
-        work->completed.wait(work->mutex);
-    if (work->aborted)
-    {
-        work->mutex.unlock();
-        return 0;
-    }
-    std::copy(work->pins.begin(), work->pins.end(), pins.begin());
-    const size_t prefix = work->prefix;
-    work->mutex.unlock();
-    return prefix;
+    while (!done)
+        completed.wait(mutex);
+    const size_t count = aborted ? 0 : prefix;
+    std::copy_n(pins.begin(), count, outputs.begin());
+    mutex.unlock();
+    return count;
 }
 
 void VulkanExpertBackend::DemandSubmission::abort() noexcept
 {
-    if (!work)
-        return;
-    work->mutex.lock();
-    work->aborted = true;
-    if (work->done)
-        work->pins.clear();
-    work->mutex.unlock();
+    mutex.lock();
+    aborted = true;
+    if (done)
+        pins.clear();
+    mutex.unlock();
 }
 
-std::unique_ptr<ExpertDemandSubmission> VulkanExpertBackend::begin_demand_batch(Span<const ExpertDemandRequest> requests)
+std::unique_ptr<ExpertDemandSubmission> VulkanExpertBackend::begin_demand_batch(Span<const ExpertDemandRequest> requests,
+                                                                                std::unique_ptr<ExpertDemandSubmission> submission)
 {
-    auto work = std::make_shared<DemandWork>();
-    work->keys.reserve(requests.size());
-    work->requests.assign(requests.begin(), requests.end());
+    auto* work = dynamic_cast<DemandSubmission*>(submission.get());
+    if (!work || !work->idle)
+    {
+        work = new DemandSubmission;
+        submission.reset(work);
+    }
+
+    work->prefix = make_candidates(requests, work->candidates);
     work->pins.resize(requests.size());
-    size_t bias_count = 0;
-    for (auto& request : work->requests)
+    work->aborted = false;
+    work->idle = false;
+
+    mutex.lock();
+    while (!stopping && demand_pending.size() >= maximum_inflight_demand_windows)
+        demand_slot.wait(mutex);
+    if (stopping)
     {
-        work->keys.emplace_back(request.key);
-        request.key = work->keys.back();
-        bias_count += (request.gate_up_bias != nullptr) + (request.down_bias != nullptr) + (request.up_bias != nullptr);
-    }
-    if (bias_count)
-    {
-        // Reserve once so the async requests keep stable pointers until completion.
-        work->biases.reserve(bias_count);
-        for (auto& request : work->requests)
-            for (auto bias : {&request.gate_up_bias, &request.down_bias, &request.up_bias})
-                if (*bias)
-                {
-                    work->biases.push_back(**bias);
-                    *bias = &work->biases.back();
-                }
-    }
-    {
-        mutex.lock();
-        // Foreground waves are strictly serialized by the caller; the bounded
-        // queue only absorbs a pipelined caller. Never fail the wave outright:
-        // an over-capacity caller blocks for a free slot instead of forcing a
-        // CPU fallback, and shutdown wakes every waiter.
-        while (!stopping && demand_pending.size() >= maximum_inflight_demand_windows)
-            demand_slot.wait(mutex);
-        if (stopping)
-        {
-            work->requests.clear();
-            work->keys.clear();
-            work->biases.clear();
-            work->done = true;
-        }
-        else
-        {
-            demand_pending.push_back(work);
-        }
         mutex.unlock();
+        work->candidates.clear();
+        work->prefix = 0;
+        return submission;
     }
+    try
+    {
+        demand_pending.push_back(work);
+        work->done = false;
+    }
+    catch (...)
+    {
+        mutex.unlock();
+        throw;
+    }
+    mutex.unlock();
     demand_available.signal();
-    // Construct the draining handle only after enqueue succeeds. If handle
-    // allocation fails, the queued work still owns and settles its resources.
-    return std::unique_ptr<DemandSubmission>(new DemandSubmission(std::move(work)));
+    return submission;
 }
 
 void VulkanExpertBackend::demand_loop()
 {
     for (;;)
     {
-        std::shared_ptr<DemandWork> work;
+        DemandSubmission* work;
         bool stopped = false;
         {
             mutex.lock();
@@ -2058,7 +1867,7 @@ void VulkanExpertBackend::demand_loop()
                 mutex.unlock();
                 return;
             }
-            work = std::move(demand_pending.front());
+            work = demand_pending.front();
             demand_pending.pop_front();
             ++demand_active;
             stopped = stopping;
@@ -2076,7 +1885,7 @@ void VulkanExpertBackend::demand_loop()
         {
             try
             {
-                prefix = prepare_demand_batch(work->requests, work->pins);
+                prefix = prepare_batch({work->candidates.data(), work->prefix}, work->pins);
             }
             catch (...)
             {
@@ -2084,18 +1893,31 @@ void VulkanExpertBackend::demand_loop()
                     pin.reset();
             }
         }
+        // Reuse host metadata only. Never pin a mapped file or cached weight.
+        for (auto& item : Span<PendingAdmission>(work->candidates.data(), work->prefix))
+        {
+            item.gate_up.reset();
+            item.down.reset();
+            item.up.reset();
+            for (auto* bias : {item.gate_up_bias.get(), item.down_bias.get(), item.up_bias.get()})
+            {
+                if (!bias)
+                    continue;
+                TensorData empty;
+                empty.shape.swap(bias->shape);
+                *bias = std::move(empty);
+            }
+        }
         {
             work->mutex.lock();
             work->prefix = prefix;
             if (work->aborted)
                 work->pins.clear();
-            work->requests.clear();
-            work->keys.clear();
-            work->biases.clear();
             work->done = true;
+            // The caller may destroy or reuse the handle after this unlock.
+            work->completed.broadcast();
             work->mutex.unlock();
         }
-        work->completed.broadcast();
         {
             mutex.lock();
             --demand_active;
@@ -2113,18 +1935,49 @@ void VulkanExpertBackend::set_residency_coordinator(std::shared_ptr<ExpertReside
     residency_coordinator = std::move(coordinator);
     for (auto& kv : entries)
     {
-        kv.second->residency_token.reset();
-        if (residency_coordinator)
-            kv.second->residency_token = residency_coordinator->register_device(kv.first);
+        const auto& entry = kv.second->entry;
+        if (entry)
+        {
+            if (residency_coordinator)
+                entry->residency_token.bind(*residency_coordinator, kv.first);
+            else
+                entry->residency_token.reset();
+        }
     }
     mutex.unlock();
 }
 
-std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::create_entry(const PendingAdmission& admission,
-                                                                              VkWeightBatch* upload_batch)
+void VulkanExpertBackend::recycle_entries()
 {
-    std::shared_ptr<Entry> entry = std::make_shared<Entry>();
-    if (is_packed_mxfp4_expert(admission.gate_up.get(), admission.up.get(), admission.down.get()))
+    // ARC only retires unpinned entries. Keep at most one window of host objects.
+    for (auto& entry : retired)
+    {
+        if (spare_entries.size() == default_demand_window_requests)
+            break;
+        if (!entry->operation || entry.use_count() != 1 || entry->operation.use_count() != 1)
+            continue;
+        entry->operation->release_weights();
+        spare_entries.push_back(std::move(entry));
+    }
+    retired.clear();
+}
+
+std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::create_entry(const PendingAdmission& admission)
+{
+    VkWeightBatch* upload_batch = upload.get();
+    const bool mxfp4 = is_packed_mxfp4_expert(admission.gate_up.get(), admission.up.get(), admission.down.get());
+    std::shared_ptr<Entry> entry;
+    if (mxfp4 && !spare_entries.empty())
+    {
+        entry = std::move(spare_entries.back());
+        spare_entries.pop_back();
+    }
+    else
+    {
+        entry = std::make_shared<Entry>();
+    }
+
+    if (mxfp4)
     {
         entry->operation = Mxfp4Expert_vulkan::create_with_allocator(*admission.gate_up,
                                                                      admission.gate_up_bias.get(),
@@ -2136,7 +1989,8 @@ std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::create_entry(co
                                                                      admission.activation,
                                                                      vulkan_runtime,
                                                                      optimization_flags,
-                                                                     upload_batch);
+                                                                     upload_batch,
+                                                                     std::move(entry->operation));
     }
     else if (admission.up && admission.gate_up->dtype == DType::Float8E4M3
              && admission.up->dtype == DType::Float8E4M3 && admission.down->dtype == DType::Float8E4M3)
@@ -2236,63 +2090,92 @@ std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::create_entry(co
     if (entry->qnk_operation && entry->qnk_operation->device_bytes() != admission.size)
         return {};
 
-    entry->key = admission.key;
     entry->weight_allocator = expert_weight_allocator;
-    entry->size = admission.size;
     entry->residency_group = admission.residency_group;
     return entry;
 }
 
-bool VulkanExpertBackend::install_entry_locked(std::shared_ptr<Entry>& entry)
+std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::find_entry_locked(StringView key) const
 {
-    if (!entry || entries.find(entry->key) != entries.end())
+    const auto it = entries.find(key);
+    return it == entries.end() ? nullptr : it->second->entry;
+}
+
+bool VulkanExpertBackend::install_entry_locked(const PendingAdmission& admission, const std::shared_ptr<Entry>& entry)
+{
+    if (!entry)
         return false;
 
-    // Complete potentially allocating metadata changes before publishing
-    // resident size or upload accounting for the incoming entry.
-    if (entry->residency_group >= residency_group_sizes.size())
-        residency_group_sizes.resize(static_cast<size_t>(entry->residency_group) + 1, 0);
+    const auto it = entries.find(admission.key);
+    const bool promote = it != entries.end();
+    if (promote && it->second->entry)
+        return false;
 
-    bool promote = false;
-    bool from_frequent = false;
-    (void)consume_ghost_locked(entry->key, entry->size, promote, from_frequent);
-    while (resident_size > cache_size - entry->size)
+    const uint64_t size = admission.size;
+    const uint32_t group = admission.residency_group;
+    if (group >= residency_group_sizes.size())
+        residency_group_sizes.resize(static_cast<size_t>(group) + 1, 0);
+
+    // Move a hit before replacement can trim its ghost. Empty nodes are
+    // skipped during eviction until the upload is published.
+    const bool from_frequent = promote && it->second->frequent;
+    if (promote)
     {
-        if (!evict_one_locked(from_frequent, entry->residency_group, entry->size))
+        auto pos = it->second;
+        if (from_frequent)
         {
-            entry.reset();
-            return false;
+            const uint64_t delta = arc_delta(size, recent_ghost_size, frequent_ghost_size);
+            recent_target_size -= std::min(delta, recent_target_size);
+            frequent_ghost_size -= pos->size;
+            frequent.splice(frequent.end(), frequent_ghost, pos);
+        }
+        else
+        {
+            const uint64_t delta = arc_delta(size, frequent_ghost_size, recent_ghost_size);
+            recent_target_size += std::min(delta, cache_size - recent_target_size);
+            recent_ghost_size -= pos->size;
+            frequent.splice(frequent.end(), recent_ghost, pos);
+        }
+    }
+    else
+    {
+        recent.emplace_back(admission.key);
+        try
+        {
+            entries.emplace(recent.back().key, std::prev(recent.end()));
+        }
+        catch (...)
+        {
+            recent.pop_back();
+            throw;
         }
     }
 
-    auto& destination = promote ? frequent : recent;
-    const auto position = destination.insert(destination.end(), entry->key);
-    try
+    ArcList& list = promote ? frequent : recent;
+    while (resident_size > cache_size - size)
     {
-        if (!entries.emplace(entry->key, entry).second)
+        if (!evict_one_locked(from_frequent, group, size))
         {
-            destination.erase(position);
+            entries.erase(admission.key);
+            list.pop_back();
             return false;
         }
-    }
-    catch (...)
-    {
-        destination.erase(position);
-        throw;
     }
 
     if (residency_coordinator)
-        entry->residency_token = residency_coordinator->register_device(entry->key);
-    entry->position = position;
-    entry->list = promote ? ArcList::Frequent : ArcList::Recent;
+        entry->residency_token.bind(*residency_coordinator, admission.key);
+    entry->position = std::prev(list.end());
+    ArcNode& node = list.back();
+    node.entry = entry;
+    node.size = size;
+    node.frequent = promote;
     if (promote)
-        frequent_size += entry->size;
+        frequent_size += size;
     else
-        recent_size += entry->size;
-    resident_size += entry->size;
-    residency_group_sizes[entry->residency_group] += entry->size;
-    bytes_uploaded += entry->size;
-    entry.reset();
+        recent_size += size;
+    resident_size += size;
+    residency_group_sizes[group] += size;
+    bytes_uploaded += size;
     ++stores;
     return true;
 }
@@ -2307,19 +2190,10 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
     inputs.clear();
     outputs.clear();
     private_aggregation.clear();
-    for (auto& output : private_outputs)
-        output.clear();
     requests.clear();
-    client_requests.clear();
-    for (auto& output : private_device_outputs)
-        output.reset();
-
     uint64_t size = private_aggregation.allocated_bytes()
-                    + client_requests.capacity() * sizeof(ExpertRequest)
                     + requests.capacity() * sizeof(ExpertRequest)
-                    + private_outputs.capacity() * sizeof(ActivationBuffer)
-                    + private_device_outputs.capacity() * sizeof(std::shared_ptr<DeviceTensor_vulkan>)
-                    + private_route_completed.capacity() * sizeof(uint8_t)
+                    + targets.capacity() * sizeof(Target)
                     + selected.capacity() * sizeof(Selection)
                     + dispatch.capacity() * sizeof(Selection)
                     + bfloat16_experts.capacity() * sizeof(const Bfloat16Expert_vulkan*)
@@ -2327,21 +2201,30 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
                     + qnk_experts.capacity() * sizeof(const QnkExpert_vulkan*)
                     + inputs.capacity() * sizeof(const ActivationBuffer*)
                     + outputs.capacity() * sizeof(ActivationBuffer*)
+                    + input_rows.capacity() * sizeof(uint32_t)
+                    + (storage.capacity() + views.capacity() + bindings.capacity()) * sizeof(ncnn::VkMat)
+                    + phases.capacity() * sizeof(QnkExpert_vulkan::PhaseScratch)
+                    + results.capacity() * sizeof(ResidentFfnRegion_vulkan::Output)
+                    + constants.capacity() * sizeof(ncnn::vk_constant_type)
                     + planned.capacity() * sizeof(ExpertStatus)
                     + final.capacity() * sizeof(ExpertStatus);
-    for (const auto& output : private_outputs)
-        size += output.allocated_bytes();
+    for (auto& target : targets)
+    {
+        target.host.clear();
+        target.device.reset();
+        target.output = target.aggregate = nullptr;
+        target.device_output = nullptr;
+        target.completed = nullptr;
+        size += target.host.allocated_bytes();
+    }
 
     // Large prefill storage is reclaimed once its submission is released.
     static const uint64_t maximum_retained_host_size = 64 * 1024 * 1024;
     if (size > maximum_retained_host_size)
     {
-        decltype(private_outputs)().swap(private_outputs);
         private_aggregation = {};
-        decltype(client_requests)().swap(client_requests);
         decltype(requests)().swap(requests);
-        decltype(private_device_outputs)().swap(private_device_outputs);
-        decltype(private_route_completed)().swap(private_route_completed);
+        decltype(targets)().swap(targets);
         decltype(selected)().swap(selected);
         decltype(dispatch)().swap(dispatch);
         decltype(bfloat16_experts)().swap(bfloat16_experts);
@@ -2349,182 +2232,157 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
         decltype(qnk_experts)().swap(qnk_experts);
         decltype(inputs)().swap(inputs);
         decltype(outputs)().swap(outputs);
+        decltype(input_rows)().swap(input_rows);
+        decltype(storage)().swap(storage);
+        decltype(views)().swap(views);
+        decltype(phases)().swap(phases);
+        decltype(bindings)().swap(bindings);
+        decltype(results)().swap(results);
+        decltype(constants)().swap(constants);
         decltype(planned)().swap(planned);
         decltype(final)().swap(final);
     }
 }
 
-std::shared_ptr<VulkanExpertBackend::WorkItem> VulkanExpertBackend::acquire_work_item()
+std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(Span<const ExpertRequest> requests,
+                                                                    std::unique_ptr<ExpertSubmission> submission)
 {
-    mutex.lock();
-    for (const auto& work : execution_scratch)
+    auto* handle = dynamic_cast<Submission*>(submission.get());
+    if (!handle || handle->work)
     {
-        if (work.use_count() == 1)
-        {
-            std::shared_ptr<WorkItem> reused = work;
-            mutex.unlock();
-            return reused;
-        }
+        handle = new Submission;
+        submission.reset(handle);
     }
-    auto work = std::make_shared<WorkItem>();
-    static const size_t maximum_scratch_count = 4;
-    if (execution_scratch.size() < maximum_scratch_count)
-        execution_scratch.push_back(work);
-    mutex.unlock();
-    return work;
-}
-
-std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(Span<const ExpertRequest> requests)
-{
-    auto work = acquire_work_item();
-    std::unique_ptr<ExpertSubmission> submission;
-    bool queued = false;
+    std::shared_ptr<WorkItem> work;
+    bool locked = false;
     try
     {
-        work->client_requests.assign(requests.begin(), requests.end());
-        work->requests = work->client_requests;
-        if (work->private_outputs.size() < requests.size())
-            work->private_outputs.resize(requests.size());
-        if (work->private_device_outputs.size() < requests.size())
-            work->private_device_outputs.resize(requests.size());
+        mutex.lock();
+        locked = true;
+        for (auto& slot : execution_scratch)
+        {
+            if (!slot) slot = std::make_shared<WorkItem>();
+            if (slot.use_count() != 1) continue;
+            work = slot;
+            break;
+        }
+        mutex.unlock();
+        locked = false;
+        if (!work) work = std::make_shared<WorkItem>();
+
+        work->requests.assign(requests.begin(), requests.end());
+        if (work->targets.size() < requests.size())
+            work->targets.resize(requests.size());
         work->private_aggregation.clear();
         work->done = false;
-        work->private_route_completed.assign(requests.size(), 0);
-        for (size_t request_index = 0; request_index < requests.size(); ++request_index)
+        for (size_t i = 0; i < requests.size(); ++i)
         {
-            ExpertRequest& private_request = work->requests[request_index];
-            private_request.output = &work->private_outputs[request_index];
-            if (private_request.device_output)
-                private_request.device_output = &work->private_device_outputs[request_index];
-            if (private_request.route_aggregation.output)
+            ExpertRequest& request = work->requests[i];
+            auto& target = work->targets[i];
+            target.output = request.output;
+            target.device_output = request.device_output;
+            target.aggregate = request.route_aggregation.output;
+            target.completed = request.route_aggregation.completed;
+            target.routed = 0;
+            request.output = &target.host;
+            if (target.device_output)
+                request.device_output = &target.device;
+            if (target.aggregate)
             {
-                const ActivationBuffer* client_aggregation = work->client_requests[request_index].route_aggregation.output;
-                if (work->private_aggregation.rows() == 0)
-                {
-                    work->private_aggregation.reset(client_aggregation->rows(),
-                                                    client_aggregation->columns(),
-                                                    true);
-                }
-                private_request.route_aggregation.output = &work->private_aggregation;
-                private_request.route_aggregation.completed = &work->private_route_completed[request_index];
+                if (!work->private_aggregation.rows())
+                    work->private_aggregation.reset(target.aggregate->rows(), target.aggregate->columns(), true);
+                request.route_aggregation.output = &work->private_aggregation;
+                request.route_aggregation.completed = &target.routed;
             }
         }
         work->planned.assign(requests.size(), ExpertStatus::NotResident);
         work->selected.reserve(requests.size());
-        bool lock_held = false;
-        try
+        mutex.lock();
+        locked = true;
+        // Select and pin resident experts before publishing the work.
+        std::vector<Selection>& candidates = work->selected;
+        for (size_t request_index = 0; request_index < requests.size(); ++request_index)
         {
-            mutex.lock();
-            lock_held = true;
-            // Admission is asynchronous; resident selection is fixed.
-            std::vector<Selection>& candidates = work->selected;
-            for (size_t request_index = 0; request_index < requests.size(); ++request_index)
+            const ExpertRequest& request = requests[request_index];
+            if (!request.output || request.rows() == 0 || request.columns() == 0
+                || (!request.has_host_input() && !request.device_input && !request.region))
             {
-                const ExpertRequest& request = requests[request_index];
-                if (!request.output || request.rows() == 0 || request.columns() == 0
-                    || (!request.has_host_input() && !request.device_input && !request.region))
+                work->planned[request_index] = ExpertStatus::Failed;
+                continue;
+            }
+            auto existing = find_entry_locked(request.key);
+            if (!existing)
+            {
+                Optional<VulkanExpertVictimCache::DeviceOperationLease> device_lease;
+                const std::shared_ptr<VulkanExpertVictimCache> victim_cache = device_weight_source;
+                if (victim_cache)
                 {
-                    work->planned[request_index] = ExpertStatus::Failed;
+                    // Vulkan allocation must stay outside the scheduler lock.
+                    mutex.unlock();
+                    locked = false;
+                    device_lease = victim_cache->find_device_operation(request.key);
+                    mutex.lock();
+                    locked = true;
+                    existing = find_entry_locked(request.key);
+                }
+                if (existing)
+                {
+                    // Prefer an admission completed during victim lookup.
+                    device_lease.reset();
+                }
+                else if (!device_lease)
+                {
+                    ++misses;
+                    if (device_weight_source)
+                        ++device_source_misses;
                     continue;
                 }
-                const std::string lookup_key(request.key);
-                auto existing = entries.find(lookup_key);
-                if (existing == entries.end())
+                else
                 {
-                    Optional<VulkanExpertVictimCache::DeviceOperationLease> device_lease;
-                    const std::shared_ptr<VulkanExpertVictimCache> victim_cache = device_weight_source;
-                    if (victim_cache)
-                    {
-                        // Vulkan allocation must stay outside the scheduler lock.
-                        mutex.unlock();
-                        lock_held = false;
-                        device_lease = victim_cache->find_device_operation(request.key);
-                        mutex.lock();
-                        lock_held = true;
-                        existing = entries.find(lookup_key);
-                    }
-                    if (existing != entries.end())
-                    {
-                        // Prefer an admission completed during victim lookup.
-                        device_lease.reset();
-                    }
-                    else if (!device_lease)
-                    {
-                        ++misses;
-                        if (device_weight_source)
-                            ++device_source_misses;
-                        continue;
-                    }
-                    else
-                    {
-                        std::shared_ptr<Entry> entry = std::make_shared<Entry>();
-                        entry->key.assign(request.key.data(), request.key.size());
-                        entry->operation = std::move(device_lease->operation);
-                        entry->device_source_pin = std::move(device_lease->pin);
-                        entry->size = request.weight_size;
-                        ++hits;
-                        ++device_source_hits;
-                        candidates.push_back({
-                            request_index,
-                            std::move(entry),
-                        });
-                        continue;
-                    }
+                    std::shared_ptr<Entry> entry = std::make_shared<Entry>();
+                    entry->source_key.assign(request.key.data(), request.key.size());
+                    entry->operation = std::move(device_lease->operation);
+                    entry->device_source_pin = std::move(device_lease->pin);
+                    ++hits;
+                    ++device_source_hits;
+                    candidates.push_back({request_index, std::move(entry)});
+                    work->planned[request_index] = ExpertStatus::Executed;
+                    continue;
                 }
-                std::shared_ptr<Entry> entry = existing->second;
-                touch_locked(*entry, true);
-                ++hits;
-                candidates.push_back({
-                    request_index,
-                    std::move(entry),
-                });
             }
-
-            // This backend is created only for mixed Vulkan execution. Once
-            // a resident Expert is available, execute it on the device even
-            // for a single-token wave; the caller keeps CPU fallback for
-            // non-resident or failed requests.
-            for (const Selection& selection : candidates)
-                work->planned[selection.request_index] = ExpertStatus::Executed;
-
-            // Prepare the public handle before borrowed inputs become visible
-            // to the worker. A failed queue allocation completes the private item
-            // before its handle unwinds, so destruction never waits on unqueued work.
-            submission = std::unique_ptr<Submission>(new Submission(work));
-            if (work->selected.empty())
+            auto pos = existing->position;
+            frequent.splice(frequent.end(), pos->frequent ? frequent : recent, pos);
+            if (!pos->frequent)
             {
-                work->final = work->planned;
-                work->done = true;
+                recent_size -= pos->size;
+                frequent_size += pos->size;
+                pos->frequent = true;
             }
-            else
-            {
-                execution_pending.push_back(work);
-                queued = true;
-                execution_available.signal();
-            }
-            mutex.unlock();
-            lock_held = false;
+            ++hits;
+            candidates.push_back({request_index, std::move(existing)});
+            work->planned[request_index] = ExpertStatus::Executed;
         }
-        catch (...)
+
+        // Attach the handle only after the last possible allocation. If
+        // queue insertion fails, nobody can wait on the unqueued work.
+        if (candidates.empty())
         {
-            if (lock_held)
-                mutex.unlock();
-            throw;
+            work->final = work->planned;
+            work->done = true;
         }
+        else
+        {
+            execution_pending.push_back(work);
+            execution_available.signal();
+        }
+        handle->work = std::move(work);
+        mutex.unlock();
         return submission;
     }
     catch (...)
     {
-        if (!queued)
-        {
-            work->clear_references();
-            {
-                work->mutex.lock();
-                work->done = true;
-                work->mutex.unlock();
-            }
-            work->completed.broadcast();
-        }
+        if (locked) mutex.unlock();
+        if (work) work->clear_references();
         throw;
     }
 }
@@ -2537,7 +2395,7 @@ void VulkanExpertBackend::wait_for_background_work()
     // the worker; ordinary demand uploads remain independent of the queue.
     ++admission_drain_waiters;
     work_available.broadcast();
-    while (!pending.empty() || active_admissions != 0 || !demand_pending.empty() || demand_active != 0)
+    while (!pending.empty() || !active_keys.empty() || !demand_pending.empty() || demand_active != 0)
         admission_idle.wait(mutex);
     --admission_drain_waiters;
     mutex.unlock();
@@ -2603,7 +2461,7 @@ uint64_t VulkanExpertBackend::reclaim_vram(uint64_t target)
                             bool evicted_any = false;
                             {
                                 self->mutex.lock();
-                                if (self->stopping || self->entries.empty())
+                                if (self->stopping || self->resident_size == 0)
                                 {
                                     self->mutex.unlock();
                                     return false;
@@ -2621,19 +2479,20 @@ uint64_t VulkanExpertBackend::reclaim_vram(uint64_t target)
                             return evicted_any; }, this);
 }
 
-VulkanExpertBackend::Submission::Submission(std::shared_ptr<WorkItem> _work)
-    : work(std::move(_work))
-{
-}
-
 VulkanExpertBackend::Submission::~Submission()
 {
-    if (work && !waited)
-        wait_completion();
-    if (work && !committed && !aborted)
-        abort();
-    if (work)
-        work->clear_references();
+    if (!work) return;
+    if (!waited) wait_completion();
+    work->clear_references();
+}
+
+bool VulkanExpertBackend::Submission::recycle() noexcept
+{
+    if (!work || !waited || (!committed && !aborted)) return false;
+    work->clear_references();
+    work.reset();
+    waited = committed = aborted = false;
+    return true;
 }
 
 Span<const ExpertStatus> VulkanExpertBackend::Submission::reservations() const noexcept
@@ -2680,23 +2539,23 @@ bool VulkanExpertBackend::Submission::commit()
     bool require_all_route_requests = false;
     for (size_t index = 0; index < work->final.size(); ++index)
     {
-        ExpertRequest& client = work->client_requests[index];
+        auto& target = work->targets[index];
         const bool executed = work->final[index] == ExpertStatus::Executed;
-        if (executed && !client.output)
+        if (executed && !target.output)
         {
             aborted = true;
             return false;
         }
-        if (executed && work->private_device_outputs[index]
-            && (!client.device_output || work->private_device_outputs[index]->empty()
-                || work->private_device_outputs[index]->rows() != client.rows()))
+        if (executed && target.device
+            && (!target.device_output || target.device->empty()
+                || target.device->rows() != work->requests[index].rows()))
         {
             aborted = true;
             return false;
         }
-        if (!client.route_aggregation.output)
+        if (!target.aggregate)
         {
-            if (work->private_route_completed[index] != 0)
+            if (target.routed != 0)
             {
                 aborted = true;
                 return false;
@@ -2705,17 +2564,17 @@ bool VulkanExpertBackend::Submission::commit()
         }
         ++route_requests;
         require_all_route_requests = require_all_route_requests
-                                     || client.route_aggregation.require_all_requests;
+                                     || work->requests[index].route_aggregation.require_all_requests;
         if (executed)
             ++executed_route_requests;
-        if (work->private_route_completed[index] != 0)
+        if (target.routed != 0)
         {
-            if (!executed || (route_output && route_output != client.route_aggregation.output))
+            if (!executed || (route_output && route_output != target.aggregate))
             {
                 aborted = true;
                 return false;
             }
-            route_output = client.route_aggregation.output;
+            route_output = target.aggregate;
             ++completed_route_requests;
         }
     }
@@ -2736,19 +2595,19 @@ bool VulkanExpertBackend::Submission::commit()
     {
         if (work->final[index] != ExpertStatus::Executed)
             continue;
-        ExpertRequest& client = work->client_requests[index];
-        client.output->swap(work->private_outputs[index]);
-        if (client.device_output)
-            client.device_output->swap(work->private_device_outputs[index]);
-        if (work->private_route_completed[index] != 0)
+        auto& target = work->targets[index];
+        target.output->swap(target.host);
+        if (target.device_output)
+            target.device_output->swap(target.device);
+        if (target.routed != 0)
         {
             if (!route_published)
             {
-                client.route_aggregation.output->swap(work->private_aggregation);
+                target.aggregate->swap(work->private_aggregation);
                 route_published = true;
             }
-            if (client.route_aggregation.completed)
-                *client.route_aggregation.completed = 1;
+            if (target.completed)
+                *target.completed = 1;
         }
     }
     committed = true;
@@ -2820,134 +2679,6 @@ bool VulkanExpertBackend::route_aggregation_enabled(Span<const ExpertRequest> re
     return token_count != 1 && route_count > token_count;
 }
 
-bool VulkanExpertBackend::build_ra_meta(Span<const ExpertRequest> requests,
-                                        Span<const Selection> selected,
-                                        std::vector<uint32_t>& offsets,
-                                        std::vector<uint32_t>& rows,
-                                        std::vector<float>& weights)
-{
-    if (selected.empty())
-        return false;
-
-    const ExpertRequest::RouteAggregation& first = requests[selected.front().request_index].route_aggregation;
-    const uint32_t token_count = first.token_count;
-    offsets.assign(static_cast<size_t>(token_count) + 1, 0);
-    size_t total_rows = 0;
-    for (const Selection& selection : selected)
-    {
-        const ExpertRequest& request = requests[selection.request_index];
-        const auto& aggregation = request.route_aggregation;
-        if (aggregation.token_count != token_count || aggregation.routes.size() != request.rows())
-            return false;
-        total_rows += aggregation.routes.size();
-        for (const ExpertRoute& route : aggregation.routes)
-        {
-            if (offsets[route.token_index + 1] == std::numeric_limits<uint32_t>::max())
-                return false;
-            ++offsets[route.token_index + 1];
-        }
-    }
-    for (uint32_t token = 0; token < token_count; ++token)
-    {
-        if (offsets[token] > std::numeric_limits<uint32_t>::max() - offsets[token + 1])
-            return false;
-        offsets[token + 1] += offsets[token];
-    }
-    rows.resize(total_rows);
-    weights.resize(total_rows);
-    size_t row_offset = 0;
-    for (const Selection& selection : selected)
-    {
-        const ExpertRequest& request = requests[selection.request_index];
-        for (size_t batch_index = 0; batch_index < request.route_aggregation.routes.size(); ++batch_index)
-        {
-            const ExpertRoute& route = request.route_aggregation.routes[batch_index];
-            const uint32_t destination = offsets[route.token_index]++;
-            if (row_offset + batch_index > std::numeric_limits<uint32_t>::max())
-                return false;
-            rows[destination] = static_cast<uint32_t>(row_offset + batch_index);
-            weights[destination] = route.weight;
-        }
-        row_offset += request.rows();
-    }
-    for (uint32_t token = token_count; token > 0; --token)
-        offsets[token] = offsets[token - 1];
-    offsets[0] = 0;
-    return true;
-}
-
-void VulkanExpertBackend::touch_locked(Entry& entry, bool repeated)
-{
-    if (entry.list == ArcList::Recent && repeated)
-    {
-        frequent.splice(frequent.end(), recent, entry.position);
-        recent_size -= entry.size;
-        entry.list = ArcList::Frequent;
-        frequent_size += entry.size;
-        return;
-    }
-    std::list<std::string>& list = entry.list == ArcList::Recent ? recent : frequent;
-    list.splice(list.end(), list, entry.position);
-    entry.position = std::prev(list.end());
-}
-
-void VulkanExpertBackend::erase_ghost_entry(GhostIndex& index, GhostList& list, uint64_t& size, const std::string& key)
-{
-    const auto existing = index.find(key);
-    if (existing == index.end())
-        return;
-    size -= existing->second->size;
-    list.erase(existing->second);
-    index.erase(existing);
-}
-
-void VulkanExpertBackend::erase_ghost_locked(const std::string& key)
-{
-    erase_ghost_entry(recent_ghost_index, recent_ghost, recent_ghost_size, key);
-    erase_ghost_entry(frequent_ghost_index, frequent_ghost, frequent_ghost_size, key);
-}
-
-void VulkanExpertBackend::add_ghost_locked(const Entry& entry)
-{
-    erase_ghost_locked(entry.key);
-    ExpertKeySize ghost{entry.key, entry.size};
-    if (entry.list == ArcList::Recent)
-    {
-        recent_ghost.push_back(std::move(ghost));
-        const auto position = std::prev(recent_ghost.end());
-        recent_ghost_index[position->key] = position;
-        recent_ghost_size += entry.size;
-    }
-    else
-    {
-        frequent_ghost.push_back(std::move(ghost));
-        const auto position = std::prev(frequent_ghost.end());
-        frequent_ghost_index[position->key] = position;
-        frequent_ghost_size += entry.size;
-    }
-    trim_ghosts_locked();
-}
-
-void VulkanExpertBackend::trim_ghost_front(GhostIndex& index, GhostList& list, uint64_t& size)
-{
-    if (list.empty())
-        return;
-    size -= list.front().size;
-    index.erase(list.front().key);
-    list.pop_front();
-}
-
-void VulkanExpertBackend::trim_ghosts_locked()
-{
-    while (recent_ghost_size + frequent_ghost_size > cache_size)
-    {
-        if (recent_ghost_size >= frequent_ghost_size && !recent_ghost.empty())
-            trim_ghost_front(recent_ghost_index, recent_ghost, recent_ghost_size);
-        else
-            trim_ghost_front(frequent_ghost_index, frequent_ghost, frequent_ghost_size);
-    }
-}
-
 uint64_t VulkanExpertBackend::arc_delta(uint64_t required, uint64_t numerator, uint64_t denominator) const
 {
     if (denominator == 0 || numerator <= denominator)
@@ -2958,37 +2689,7 @@ uint64_t VulkanExpertBackend::arc_delta(uint64_t required, uint64_t numerator, u
     return std::min(cache_size, std::max(required, required * ratio));
 }
 
-bool VulkanExpertBackend::consume_ghost_locked(const std::string& key, uint64_t required, bool& promote, bool& from_frequent)
-{
-    promote = false;
-    from_frequent = false;
-    const auto recent_entry = recent_ghost_index.find(key);
-    if (recent_entry != recent_ghost_index.end())
-    {
-        const uint64_t adjustment = arc_delta(required, frequent_ghost_size, recent_ghost_size);
-        recent_ghost_size -= recent_entry->second->size;
-        recent_ghost.erase(recent_entry->second);
-        recent_ghost_index.erase(recent_entry);
-        recent_target_size = std::min(cache_size, recent_target_size + std::min(adjustment, cache_size - recent_target_size));
-        promote = true;
-        return true;
-    }
-    const auto frequent_entry = frequent_ghost_index.find(key);
-    if (frequent_entry == frequent_ghost_index.end())
-        return false;
-
-    const uint64_t adjustment = arc_delta(required, recent_ghost_size, frequent_ghost_size);
-    frequent_ghost_size -= frequent_entry->second->size;
-    frequent_ghost.erase(frequent_entry->second);
-    frequent_ghost_index.erase(frequent_entry);
-    recent_target_size -= std::min(adjustment, recent_target_size);
-    promote = true;
-    from_frequent = true;
-    return true;
-}
-
-std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::find_victim_locked(const std::list<std::string>& list,
-                                                                                    uint32_t residency_group)
+VulkanExpertBackend::Entry* VulkanExpertBackend::find_victim_locked(const ArcList& list, uint32_t residency_group)
 {
     // Keep duplicate recovery cheap only among the oldest eligible entries.
     // Scanning the full ARC list would sacrifice newer GPU weights whenever
@@ -2996,17 +2697,16 @@ std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::find_victim_loc
     static const size_t joint_eviction_candidate_limit = 4;
     const bool use_joint_eviction = residency_coordinator != nullptr;
     size_t candidate_count = 0;
-    std::shared_ptr<Entry> oldest;
-    for (const std::string& key : list)
+    Entry* oldest = nullptr;
+    for (const ArcNode& node : list)
     {
-        const auto existing = entries.find(key);
-        if (existing == entries.end() || existing->second.use_count() != 1
-            || (residency_group != std::numeric_limits<uint32_t>::max() && existing->second->residency_group != residency_group))
+        if (node.entry.use_count() != 1
+            || (residency_group != std::numeric_limits<uint32_t>::max() && node.entry->residency_group != residency_group))
             continue;
         if (!oldest)
-            oldest = existing->second;
-        if (!use_joint_eviction || residency_coordinator->host_resident(key))
-            return existing->second;
+            oldest = node.entry.get();
+        if (!use_joint_eviction || residency_coordinator->host_resident(node.key))
+            return node.entry.get();
         if (++candidate_count == joint_eviction_candidate_limit)
             break;
     }
@@ -3040,8 +2740,8 @@ bool VulkanExpertBackend::evict_one_locked(bool incoming_from_frequent, uint32_t
         }
     }
 
-    std::shared_ptr<Entry> victim = prefer_recent ? find_victim_locked(recent, preferred_group)
-                                                  : find_victim_locked(frequent, preferred_group);
+    Entry* victim = prefer_recent ? find_victim_locked(recent, preferred_group)
+                                  : find_victim_locked(frequent, preferred_group);
     // Keep ARC's reuse preference ahead of the layer fair-share tie-break.
     // A cold admission must not evict a hot entry while a recent entry in
     // another layer remains available.
@@ -3063,24 +2763,41 @@ bool VulkanExpertBackend::evict_one_locked(bool incoming_from_frequent, uint32_t
     if (!victim)
         return false;
 
-    add_ghost_locked(*victim);
-    if (victim->list == ArcList::Recent)
+    // Only metadata enters history. Release device storage outside the lock.
+    auto pos = victim->position;
+    try
     {
-        recent.erase(victim->position);
-        recent_size -= victim->size;
+        retired_entries.push_back(std::move(pos->entry));
+    }
+    catch (const std::bad_alloc&)
+    {
+        return false;
+    }
+    victim->residency_token.reset();
+    if (pos->frequent)
+    {
+        frequent_ghost.splice(frequent_ghost.end(), frequent, pos);
+        frequent_size -= pos->size;
+        frequent_ghost_size += pos->size;
     }
     else
     {
-        frequent.erase(victim->position);
-        frequent_size -= victim->size;
+        recent_ghost.splice(recent_ghost.end(), recent, pos);
+        recent_size -= pos->size;
+        recent_ghost_size += pos->size;
     }
-    resident_size -= victim->size;
-    if (victim->residency_group < residency_group_sizes.size())
-        residency_group_sizes[victim->residency_group] -= victim->size;
-    victim->residency_token.reset();
-    entries.erase(victim->key);
-    // Defer destruction until mutex is released.
-    retired_entries.push_back(std::move(victim));
+    resident_size -= pos->size;
+    residency_group_sizes[victim->residency_group] -= pos->size;
+
+    while (recent_ghost_size + frequent_ghost_size > cache_size)
+    {
+        const bool trim_recent = recent_ghost_size >= frequent_ghost_size;
+        ArcList& ghosts = trim_recent ? recent_ghost : frequent_ghost;
+        uint64_t& bytes = trim_recent ? recent_ghost_size : frequent_ghost_size;
+        bytes -= ghosts.front().size;
+        entries.erase(ghosts.front().key);
+        ghosts.pop_front();
+    }
     ++evictions;
     return true;
 }
@@ -3103,12 +2820,14 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
         });
         const auto forward = [&](int selected_kind, Span<const Selection> selected) {
             if (selected_kind == 1)
-                return forward_batch(work->requests, selected);
-            if (selected_kind == 2)
-                return forward_bfloat16_batch(*work, work->requests, selected);
-            if (selected_kind == 4)
-                return forward_float8_batch(*work, work->requests, selected);
-            return selected_kind == 3 && forward_qnk_batch(*work, work->requests, selected);
+                return forward_batch(*work, selected);
+            if (selected_kind == 0)
+                return false;
+            const bool device = std::any_of(selected.begin(), selected.end(), [&](const Selection& selection) {
+                const auto& request = work->requests[selection.request_index];
+                return request.device_output || request.region;
+            });
+            return device ? forward_device_batch(*work, selected) : forward_host_batch(*work, selected);
         };
         if (homogeneous)
         {
@@ -3218,7 +2937,7 @@ void VulkanExpertBackend::execute_work_item(const std::shared_ptr<WorkItem>& wor
         {
             if (!selection.entry->device_source_pin)
                 continue;
-            keys[key_count++] = selection.entry->key;
+            keys[key_count++] = selection.entry->source_key;
             if (key_count == keys.size())
             {
                 device_weight_source->touch_device_operations(Span<const StringView>(keys.data(), key_count));
@@ -3271,28 +2990,22 @@ void VulkanExpertBackend::execution_loop()
     }
 }
 
-void VulkanExpertBackend::finish_admission_locked()
-{
-    --active_admissions;
-    if (active_admissions == 0)
-        admission_idle.broadcast();
-}
-
 void VulkanExpertBackend::worker_loop()
 {
     static const size_t maximum_upload_batch = maximum_background_admission_batch;
     static const uint64_t maximum_upload_bytes = maximum_background_admission_bytes;
+    PendingAdmission batch[maximum_upload_batch];
+    std::shared_ptr<Entry> loaded[maximum_upload_batch];
     while (true)
     {
         {
             admission_mutex.lock();
-            std::vector<std::shared_ptr<Entry>> retired;
             {
                 mutex.lock();
                 retired.swap(retired_entries);
                 mutex.unlock();
             }
-            retired.clear();
+            recycle_entries();
             admission_mutex.unlock();
         }
         {
@@ -3310,7 +3023,7 @@ void VulkanExpertBackend::worker_loop()
         // Acquire admission_mutex before mutex. A foreground demand can remove
         // a queued pair while the worker waits, so recheck the queue.
         admission_mutex.lock();
-        std::vector<PendingAdmission> batch;
+        size_t count = 0;
         bool exit_worker = false;
         bool retry_wait = false;
         {
@@ -3325,17 +3038,18 @@ void VulkanExpertBackend::worker_loop()
             }
             else
             {
-                batch.push_back(std::move(pending.front()));
-                pending.pop_front();
-                ++active_admissions;
-                uint64_t upload_bytes = batch.front().size;
-                while (batch.size() < maximum_upload_batch && !pending.empty()
-                       && upload_bytes <= maximum_upload_bytes && pending.front().size <= maximum_upload_bytes - upload_bytes)
+                uint64_t bytes = 0;
+                while (count < maximum_upload_batch && !pending.empty())
                 {
-                    upload_bytes += pending.front().size;
-                    batch.push_back(std::move(pending.front()));
+                    const auto& next = pending.front();
+                    if (count && (bytes >= maximum_upload_bytes || next.size > maximum_upload_bytes - bytes))
+                        break;
+                    bytes += next.size;
+                    pending_keys.erase(next.key);
+                    batch[count] = std::move(pending.front());
                     pending.pop_front();
-                    ++active_admissions;
+                    active_keys.push_back(batch[count].key);
+                    ++count;
                 }
             }
             mutex.unlock();
@@ -3351,188 +3065,104 @@ void VulkanExpertBackend::worker_loop()
             continue;
         }
 
-        std::vector<std::shared_ptr<Entry>> loaded(batch.size());
         bool upload_succeeded = true;
         try
         {
-            VkWeightBatch upload_batch(vulkan_context, admission_staging_allocator.get(), &admission_upload_scratch);
-            for (size_t index = 0; index < batch.size(); ++index)
-                loaded[index] = create_entry(batch[index], &upload_batch);
-            upload_succeeded = upload_batch.submit();
+            for (size_t index = 0; index < count; ++index)
+                loaded[index] = create_entry(batch[index]);
+            upload_succeeded = upload->submit();
         }
         catch (...)
         {
             upload_succeeded = false;
         }
+        upload->reset();
         if (!upload_succeeded)
-            std::fill(loaded.begin(), loaded.end(), std::shared_ptr<Entry>());
+            std::fill_n(loaded, count, std::shared_ptr<Entry>());
 
         mutex.lock();
-        for (size_t index = 0; index < batch.size(); ++index)
+        for (size_t index = 0; index < count; ++index)
         {
             pending_size -= batch[index].size;
-            pending_keys.erase(batch[index].key);
-            if (!stopping && !install_entry_locked(loaded[index]))
+            try
+            {
+                if (!stopping && !install_entry_locked(batch[index], loaded[index]))
+                    ++dropped_admissions;
+            }
+            catch (...)
+            {
                 ++dropped_admissions;
-            batch[index] = {};
-            finish_admission_locked();
+            }
+            loaded[index].reset();
         }
+        active_keys.clear();
+        admission_idle.broadcast();
         mutex.unlock();
+        for (size_t index = 0; index < count; ++index)
+            batch[index] = {};
         admission_mutex.unlock();
     }
 }
 
-bool VulkanExpertBackend::forward_bfloat16_batch(WorkItem& work,
-                                                 Span<const ExpertRequest> requests,
-                                                 Span<const Selection> selected)
+bool VulkanExpertBackend::forward_host_batch(WorkItem& work, Span<const Selection> selected)
 {
-    if (selected.empty())
-        return true;
-    if (std::any_of(selected.begin(), selected.end(), [&](const Selection& selection) {
-            return selection.request_index < requests.size()
-                   && (requests[selection.request_index].device_output || requests[selection.request_index].region);
-        }))
-        return forward_device_batch(requests, selected);
-
-    std::vector<const Bfloat16Expert_vulkan*>& experts = work.bfloat16_experts;
-    std::vector<const ActivationBuffer*>& inputs = work.inputs;
-    std::vector<ActivationBuffer*>& outputs = work.outputs;
-    experts.resize(selected.size());
-    inputs.resize(selected.size());
-    outputs.resize(selected.size());
-    for (size_t index = 0; index < selected.size(); ++index)
+    const auto& requests = work.requests;
+    const auto& first = *selected.front().entry;
+    work.inputs.resize(selected.size());
+    work.outputs.resize(selected.size());
+    for (size_t i = 0; i < selected.size(); ++i)
     {
-        const Selection& selection = selected[index];
-        const ExpertRequest& request = requests[selection.request_index];
+        const auto& request = requests[selected[i].request_index];
         if (!request.has_host_input() || !request.output)
             return false;
-        experts[index] = selection.entry->bfloat16_operation.get();
-        inputs[index] = request.input;
-        outputs[index] = request.output;
+        work.inputs[i] = request.input;
+        work.outputs[i] = request.output;
     }
 
-    const uint32_t output_columns = selected.front().entry->bfloat16_operation->output_columns();
-    ActivationBuffer* aggregated_output = nullptr;
-    uint32_t aggregated_token_count = 0;
-    const bool use_route_aggregation = route_aggregation_enabled(requests,
-                                                                 selected,
-                                                                 output_columns,
-                                                                 aggregated_output,
-                                                                 aggregated_token_count,
-                                                                 optimization_flags);
-    if (!Bfloat16Expert_vulkan::forward_batch(experts, inputs, outputs))
-        return false;
-
-    if (use_route_aggregation)
-        return aggregate_host_routes(requests, selected, output_columns, aggregated_output, aggregated_token_count);
-    return true;
-}
-
-bool VulkanExpertBackend::forward_float8_batch(WorkItem& work,
-                                               Span<const ExpertRequest> requests,
-                                               Span<const Selection> selected)
-{
-    (void)work;
-    if (selected.empty())
-        return true;
-    if (std::any_of(selected.begin(), selected.end(), [&](const Selection& selection) {
-            return selection.request_index < requests.size()
-                   && (requests[selection.request_index].device_output || requests[selection.request_index].region);
-        }))
-        return forward_device_batch(requests, selected);
-
-    std::vector<const Float8Expert_vulkan*>& experts = work.float8_experts;
-    std::vector<const ActivationBuffer*>& inputs = work.inputs;
-    std::vector<ActivationBuffer*>& outputs = work.outputs;
-    experts.resize(selected.size());
-    inputs.resize(selected.size());
-    outputs.resize(selected.size());
-    for (size_t index = 0; index < selected.size(); ++index)
+    uint32_t columns;
+    if (first.bfloat16_operation)
     {
-        const Selection& selection = selected[index];
-        const ExpertRequest& request = requests[selection.request_index];
-        if (!request.has_host_input() || !request.output)
-            return false;
-        experts[index] = selection.entry->float8_operation.get();
-        inputs[index] = request.input;
-        outputs[index] = request.output;
-    }
-
-    const uint32_t output_columns = selected.front().entry->float8_operation->output_columns();
-    ActivationBuffer* aggregated_output = nullptr;
-    uint32_t aggregated_token_count = 0;
-    const bool use_route_aggregation = route_aggregation_enabled(requests,
-                                                                 selected,
-                                                                 output_columns,
-                                                                 aggregated_output,
-                                                                 aggregated_token_count,
-                                                                 optimization_flags);
-    if (!Float8Expert_vulkan::forward_batch(experts, inputs, outputs))
-        return false;
-
-    if (use_route_aggregation)
-        return aggregate_host_routes(requests, selected, output_columns, aggregated_output, aggregated_token_count);
-    return true;
-}
-
-bool VulkanExpertBackend::forward_qnk_batch(WorkItem& work,
-                                            Span<const ExpertRequest> requests,
-                                            Span<const Selection> selected)
-{
-    if (selected.empty())
-        return true;
-    if (std::any_of(selected.begin(), selected.end(), [&](const Selection& selection) {
-            return selection.request_index < requests.size()
-                   && (requests[selection.request_index].device_output || requests[selection.request_index].region);
-        }))
-        return forward_device_batch(requests, selected);
-
-    for (const Selection& selection : selected)
-    {
-        const ExpertRequest& request = requests[selection.request_index];
-        if (!request.has_host_input() || !request.output)
+        auto& experts = work.bfloat16_experts;
+        experts.resize(selected.size());
+        for (size_t i = 0; i < selected.size(); ++i)
+            experts[i] = selected[i].entry->bfloat16_operation.get();
+        columns = first.bfloat16_operation->output_columns();
+        if (!Bfloat16Expert_vulkan::forward_batch(experts, work.inputs, work.outputs))
             return false;
     }
-
-    const uint32_t output_columns = selected.front().entry->qnk_operation->output_columns();
-
-    ActivationBuffer* aggregated_output = nullptr;
-    uint32_t aggregated_token_count = 0;
-    const bool use_route_aggregation = route_aggregation_enabled(requests,
-                                                                 selected,
-                                                                 output_columns,
-                                                                 aggregated_output,
-                                                                 aggregated_token_count,
-                                                                 optimization_flags);
-    if (selected.size() == 1)
+    else if (first.float8_operation)
     {
-        const Selection& selection = selected.front();
-        const ExpertRequest& request = requests[selection.request_index];
-        if (!selection.entry->qnk_operation->forward(*request.input, *request.output))
+        auto& experts = work.float8_experts;
+        experts.resize(selected.size());
+        for (size_t i = 0; i < selected.size(); ++i)
+            experts[i] = selected[i].entry->float8_operation.get();
+        columns = first.float8_operation->output_columns();
+        if (!Float8Expert_vulkan::forward_batch(experts, work.inputs, work.outputs))
             return false;
     }
     else
     {
-        std::vector<const QnkExpert_vulkan*>& experts = work.qnk_experts;
-        std::vector<const ActivationBuffer*>& inputs = work.inputs;
-        std::vector<ActivationBuffer*>& outputs = work.outputs;
-        experts.resize(selected.size());
-        inputs.resize(selected.size());
-        outputs.resize(selected.size());
-        for (size_t index = 0; index < selected.size(); ++index)
+        columns = first.qnk_operation->output_columns();
+        if (selected.size() == 1)
         {
-            const Selection& selection = selected[index];
-            const ExpertRequest& request = requests[selection.request_index];
-            experts[index] = selection.entry->qnk_operation.get();
-            inputs[index] = request.input;
-            outputs[index] = request.output;
+            if (!first.qnk_operation->forward(*work.inputs.front(), *work.outputs.front()))
+                return false;
         }
-        if (!QnkExpert_vulkan::forward_batch(experts, inputs, outputs))
-            return false;
+        else
+        {
+            auto& experts = work.qnk_experts;
+            experts.resize(selected.size());
+            for (size_t i = 0; i < selected.size(); ++i)
+                experts[i] = selected[i].entry->qnk_operation.get();
+            if (!QnkExpert_vulkan::forward_batch(experts, work.inputs, work.outputs))
+                return false;
+        }
     }
 
-    if (use_route_aggregation)
-        return aggregate_host_routes(requests, selected, output_columns, aggregated_output, aggregated_token_count);
+    ActivationBuffer* output = nullptr;
+    uint32_t tokens = 0;
+    if (route_aggregation_enabled(requests, selected, columns, output, tokens, optimization_flags))
+        return aggregate_host_routes(requests, selected, columns, output, tokens);
     return true;
 }
 

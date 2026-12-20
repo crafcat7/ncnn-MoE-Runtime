@@ -1,12 +1,12 @@
 #ifndef NCNN_MOE_MODELS_MODELADAPTER_GEMMA4_H
 #define NCNN_MOE_MODELS_MODELADAPTER_GEMMA4_H
 
-#include "ncnn/moe/modeladapter.h"
+#include "modeladapter.h"
 
 namespace ncnn {
 namespace moe {
 
-class Gemma4ModelAdapter final : public ModelAdapter
+class Gemma4ModelAdapter final : public BuiltinAdapter
 {
 public:
     NCNN_MOE_NODISCARD bool can_load(const ModelManifest& manifest) const override;

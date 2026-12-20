@@ -58,7 +58,8 @@ private:
                                                                                         ncnn::VkAllocator* weight_allocator,
                                                                                         const VulkanRuntimePtr& vulkan_runtime,
                                                                                         uint64_t optimization_flags,
-                                                                                        VkWeightBatch* upload_batch = nullptr);
+                                                                                        VkWeightBatch* upload_batch = nullptr,
+                                                                                        std::shared_ptr<Mxfp4Linear_vulkan> result = {});
     class Implementation;
 
     Mxfp4Linear_vulkan();
@@ -104,6 +105,8 @@ public:
 private:
     friend class VulkanExpertBackend;
 
+    void release_weights();
+
     // Caller owns scratch vectors and retains bound VkMats until submit.
     void record(const ncnn::VkMat& input, ncnn::VkMat& intermediate, ncnn::VkMat& output,
                 ncnn::VkCompute& cmd, std::vector<ncnn::VkMat>& bindings,
@@ -119,7 +122,8 @@ private:
                                                                                         ExpertActivation activation,
                                                                                         const VulkanRuntimePtr& vulkan_runtime,
                                                                                         uint64_t optimization_flags,
-                                                                                        VkWeightBatch* upload_batch = nullptr);
+                                                                                        VkWeightBatch* upload_batch = nullptr,
+                                                                                        std::shared_ptr<Mxfp4Expert_vulkan> result = {});
 
     class Implementation;
 

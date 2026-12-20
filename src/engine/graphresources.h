@@ -64,9 +64,10 @@ NCNN_MOE_NODISCARD Result<uint64_t> reserve_graph(const CompiledModel& model, ui
                                                   uint64_t context_tokens, uint32_t sequence_count = 1,
                                                   PrefillMode prefill = PrefillMode::LastLogits);
 
-// Returns the number of rows reserved for a single prefill chunk.
+// Return the accepted chunk size and its host output capacity together.
 NCNN_MOE_NODISCARD Result<size_t> reserve_prefill(const CompiledModel& model, size_t rows,
-                                                  uint64_t context_tokens, PrefillMode prefill = PrefillMode::LastLogits);
+                                                  uint64_t context_tokens, PrefillMode prefill = PrefillMode::LastLogits,
+                                                  uint64_t* host_slot = nullptr);
 
 } // namespace moe
 } // namespace ncnn

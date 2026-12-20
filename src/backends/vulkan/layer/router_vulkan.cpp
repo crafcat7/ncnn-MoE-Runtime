@@ -174,6 +174,23 @@ Result<void> Router_vulkan::decode_selected(const ncnn::VkMat& staging,
     staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
     staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
     const float* values = static_cast<const float*>(staging.mapped_ptr());
+    if (staging.h == 1 && options.top_k <= ExpertDispatchPlan::single_top_k)
+    {
+        if (values[2 * options.top_k] != 0.f)
+            return Error{ErrorCode::InvalidModel, "GPU router rejected a token"};
+        RouteCandidate row[ExpertDispatchPlan::single_top_k];
+        for (uint32_t rank = 0; rank < options.top_k; ++rank)
+        {
+            const float id = values[rank];
+            const float weight = values[options.top_k + rank];
+            if (!(id >= 0 && id < options.expert_count) || id != static_cast<uint32_t>(id) || !std::isfinite(weight))
+                return Error{ErrorCode::InvalidModel, "invalid GPU expert id or weight"};
+            row[rank] = {static_cast<uint32_t>(id), weight, rank};
+        }
+        result.publish({row, options.top_k});
+        return {};
+    }
+
     if (result.route_scratch.size() < options.expert_count)
         result.route_scratch.resize(options.expert_count);
     for (uint32_t expert = 0; expert < options.expert_count; ++expert)

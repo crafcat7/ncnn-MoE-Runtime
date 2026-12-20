@@ -54,23 +54,30 @@ public:
 class QsaAttentionWork_vulkan
 {
 public:
-    QsaAttentionWork_vulkan();
-    ~QsaAttentionWork_vulkan();
-    // The caller must successfully wait for the recorded command first.
+    QsaAttentionWork_vulkan() = default;
+    QsaAttentionWork_vulkan(QsaAttentionWork_vulkan&&) = default;
     NCNN_MOE_NODISCARD bool commit();
 #if NCNN_MOE_WITH_VULKAN
-    // After the attention fence, retain both cache owners until commit.
-    void release_scratch() noexcept;
+    // A split prefill can release scratch after the attention fence.
+    void release_scratch() noexcept
+    { storage.clear(); }
 #endif
-    // Release work state and retained buffers for slot reuse.
     void reset() noexcept;
 
 private:
-    QsaAttentionWork_vulkan(const QsaAttentionWork_vulkan&);
-    QsaAttentionWork_vulkan& operator=(const QsaAttentionWork_vulkan&);
     friend class QsaAttention_vulkan;
-    class Implementation;
-    std::unique_ptr<Implementation> d;
+#if NCNN_MOE_WITH_VULKAN
+    // Deferred Decode can publish before its wait. Keep both owners until reset.
+    LayerCache* target = nullptr;
+    std::shared_ptr<QsaCache_vulkan> original;
+    std::shared_ptr<QsaCache_vulkan> grown;
+    std::vector<ncnn::VkMat> storage;
+    uint64_t start_position = 0;
+    uint64_t dispatches = 0;
+    uint32_t previous_tokens = 0;
+    uint32_t rows = 0;
+    uint32_t pooled_blocks = 0;
+#endif
 };
 
 class QsaAttention_vulkan

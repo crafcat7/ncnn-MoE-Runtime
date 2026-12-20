@@ -18,15 +18,15 @@ public:
     ModelLoader(const RuntimeInfo& _info,
                 const std::vector<ModelAdapter*>& _adapters,
                 const Option& _opt,
-                CompiledModel& _model);
+                CompiledModel& _model,
+                bool _use_builtin = false);
 
     NCNN_MOE_NODISCARD Result<void> load(const FilePath& model_path);
 
 private:
     NCNN_MOE_NODISCARD Result<void> validate_option();
     NCNN_MOE_NODISCARD Result<void> resolve_gpu_devices();
-    NCNN_MOE_NODISCARD Result<void> load_package(const FilePath& model_path);
-    NCNN_MOE_NODISCARD Result<WeightMapping> load_weights();
+    NCNN_MOE_NODISCARD Result<WeightMapping> load_weights(const FilePath& model_path);
     NCNN_MOE_NODISCARD Result<void> compile_model(WeightMapping&& weights);
     NCNN_MOE_NODISCARD Result<void> configure_expert_cache();
 #if NCNN_MOE_WITH_VULKAN
@@ -38,9 +38,8 @@ private:
 
     const RuntimeInfo& info;
     const std::vector<ModelAdapter*>& adapters;
+    bool use_builtin;
     Option opt;
-    ModelPackage package;
-    const ModelAdapter* adapter = nullptr;
     MoeModelDescriptor descriptor;
     CompiledModel& model;
 

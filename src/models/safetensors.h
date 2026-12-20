@@ -17,6 +17,7 @@
 namespace ncnn {
 namespace moe {
 
+class GgufArchive;
 struct GgufTensorTransform;
 
 struct SafetensorInfo
@@ -70,9 +71,10 @@ class SafetensorsArchive
 {
 public:
     NCNN_MOE_NODISCARD static Result<SafetensorsArchive> open(const FilePath& root, StringView manifest_json = {});
+    NCNN_MOE_NODISCARD static Result<SafetensorsArchive> from_gguf(const GgufArchive& source);
     NCNN_MOE_NODISCARD static Result<SafetensorsArchive> open_file(const FilePath& path);
     NCNN_MOE_NODISCARD const SafetensorInfo* find(const std::string& name) const noexcept;
-    NCNN_MOE_NODISCARD bool contains_tensor(const std::string& name) const noexcept;
+    NCNN_MOE_NODISCARD bool contains_tensor(const std::string& name, bool include_metadata = false) const noexcept;
     NCNN_MOE_NODISCARD bool has_native_quantized_tensors() const noexcept;
     NCNN_MOE_NODISCARD bool has_int4_experts() const noexcept;
     NCNN_MOE_NODISCARD bool has_float8_tensors() const noexcept;

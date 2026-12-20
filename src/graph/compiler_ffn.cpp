@@ -2,9 +2,7 @@
 
 #include "backends/vulkan/expert/backend.h"
 #include "engine/expert.h"
-#include "kernels/int4.h"
 #include "kernels/qnk.h"
-#include "models/tensornames.h"
 #include "storage/expertcache.h"
 #include "ncnn/moe/compat.h"
 
@@ -17,35 +15,7 @@
 namespace ncnn {
 namespace moe {
 
-static uint64_t tensor_storage_size(const TensorData& tensor)
-{
-    if (tensor.dtype == DType::Int4)
-        return int4_storage_bytes(tensor);
-    uint64_t size = tensor.mapped_size;
-    size += static_cast<uint64_t>(tensor.float32_data.size()) * sizeof(float);
-    size += static_cast<uint64_t>(tensor.bfloat16_data.size()) * sizeof(uint16_t);
-    size += static_cast<uint64_t>(tensor.int64_data.size()) * sizeof(int64_t);
-    size += tensor.int8_data.size();
-    size += tensor.quantized_data.size();
-    size += static_cast<uint64_t>(tensor.quantization_scales.size()) * sizeof(float);
-    size += static_cast<uint64_t>(tensor.input_column_indices.size()) * sizeof(uint32_t);
-    size += tensor.mxfp4_blocks.size();
-    size += tensor.mxfp4_scales.size();
-    if (is_deferred_f32_bf16(tensor))
-    {
-        size += tensor.element_count() * sizeof(uint16_t);
-    }
-    else if (tensor.mxfp4_file_storage)
-    {
-        size += tensor.mxfp4_file_storage->blocks_size;
-        size += tensor.mxfp4_file_storage->scales_size;
-        size += tensor.mxfp4_file_storage->secondary_blocks_size;
-        size += tensor.mxfp4_file_storage->secondary_scales_size;
-    }
-    return size;
-}
-
-static uint64_t expert_weight_size(const WeightStore& weights, const ExpertPlan& expert)
+static Result<void> set_expert_size(const WeightStore& weights, ExpertPlan& expert)
 {
     const uint32_t handles[] = {
         expert.gate_weight,
@@ -60,15 +30,22 @@ static uint64_t expert_weight_size(const WeightStore& weights, const ExpertPlan&
     uint64_t size = 0;
     for (uint32_t handle : handles)
     {
-        if (handle != invalid_tensor_handle)
-            size += tensor_storage_size(weights.at(handle));
+        if (handle == invalid_tensor_handle)
+            continue;
+        auto stored = tensor_storage_size(weights.at(handle));
+        if (!stored)
+            return stored.error();
+        if (stored.value() > std::numeric_limits<uint64_t>::max() - size)
+            return Error{ErrorCode::InvalidModel, "Expert weight size overflows"};
+        size += stored.value();
     }
-    return size;
+    expert.weight_size = size;
+    return {};
 }
 
-Result<void> compile_shared_expert(const WeightStore& weights, const std::string& layer_name,
-                                   const MoeModelDescriptor& descriptor, const MoeDescriptor& moe,
-                                   ExpertPlan& shared)
+static Result<void> compile_shared_expert(const WeightStore& weights, const std::string& layer_name,
+                                          const MoeModelDescriptor& descriptor, const MoeDescriptor& moe,
+                                          ExpertPlan& shared)
 {
     const uint32_t intermediate = moe.shared_intermediate_size != 0
                                       ? moe.shared_intermediate_size
@@ -79,41 +56,24 @@ Result<void> compile_shared_expert(const WeightStore& weights, const std::string
     Result<void> ret;
     if (shared.layout != ExpertLayout::UpDown)
     {
-        ret = bind_linear_tensor(weights, layer_name + "shared_expert.gate.weight", {intermediate, descriptor.hidden_size}, moe.shared_expert_weight_dtype, shared.gate_weight);
+        ret = bind_linear(weights, layer_name + "shared_expert.gate.weight", {intermediate, descriptor.hidden_size}, shared.gate_weight);
         if (!ret)
             return ret.error();
     }
-    ret = bind_linear_tensor(weights, layer_name + "shared_expert.up.weight", {intermediate, descriptor.hidden_size}, moe.shared_expert_weight_dtype, shared.up_weight);
+    ret = bind_linear(weights, layer_name + "shared_expert.up.weight", {intermediate, descriptor.hidden_size}, shared.up_weight);
     if (!ret)
         return ret.error();
-    ret = bind_linear_tensor(weights, layer_name + "shared_expert.down.weight", {descriptor.hidden_size, intermediate}, moe.shared_expert_weight_dtype, shared.down_weight);
+    ret = bind_linear(weights, layer_name + "shared_expert.down.weight", {descriptor.hidden_size, intermediate}, shared.down_weight);
     if (!ret)
         return ret.error();
-    shared.weight_size = expert_weight_size(weights, shared);
-    return {};
-}
-
-static bool is_mapped_expert(const TensorData& tensor) noexcept
-{
-    if (tensor.dtype != DType::BFloat16
-        || tensor.shape.size() != 2
-        || !tensor.mapped_data)
-    {
-        return false;
-    }
-    const uint64_t elements = tensor.element_count();
-    return elements != 0
-           && elements <= std::numeric_limits<uint64_t>::max() / sizeof(uint16_t)
-           && tensor.mapped_size == elements * sizeof(uint16_t)
-           && tensor.bfloat16_values().size() == elements;
+    return set_expert_size(weights, shared);
 }
 
 static bool is_file_expert(const TensorData& tensor,
                            bool allow_bfloat16) noexcept
 {
     return static_cast<bool>(tensor.mxfp4_file_storage)
-           || (allow_bfloat16
-               && is_mapped_expert(tensor));
+           || (allow_bfloat16 && is_mapped_bf16(tensor));
 }
 
 static bool is_cache_file_backed_expert_pair(const TensorData& gate_up,
@@ -124,11 +84,11 @@ static bool is_cache_file_backed_expert_pair(const TensorData& gate_up,
            && is_file_expert(down, allow_bfloat16);
 }
 
-Result<void> finalize_expert(WeightStore& weights,
-                             ExpertPlan& expert,
-                             const std::string& prefix,
-                             const MoeDescriptor& moe,
-                             bool use_file_backed_experts)
+static Result<void> finalize_expert(WeightStore& weights,
+                                    ExpertPlan& expert,
+                                    const std::string& prefix,
+                                    const MoeDescriptor& moe,
+                                    bool use_file_backed_experts)
 {
     const bool allow_file_backed_bfloat16 = has_flag(moe.flags, MoeDescriptorFileBackedExperts);
     const bool separate_gate_up = expert.gate_up_weight == invalid_tensor_handle
@@ -271,10 +231,9 @@ Result<void> finalize_expert(WeightStore& weights,
                                         ? &weights.at(expert.down_weight)
                                         : nullptr;
     if (expert.gate_up_weight != invalid_tensor_handle && gate_up_weight && down_weight
-        && (gate_up_weight->dtype == DType::Float32 || down_weight->dtype == DType::Float32))
+        && (is_qnk_dtype(gate_up_weight->dtype) || gate_up_weight->dtype == DType::Float32 || down_weight->dtype == DType::Float32))
     {
-        // Native floating Experts use the same packed-layout metadata as
-        // quantized projections; the source rows are never rearranged.
+        // Record the row order without moving the projection data.
         weights.at_mutable(expert.gate_up_weight).qnk_interleave_rows = expert.layout == ExpertLayout::InterleavedGateUpDown;
     }
     const bool has_qnk_weight = (gate_up_weight && is_qnk_dtype(gate_up_weight->dtype))
@@ -318,7 +277,9 @@ Result<void> finalize_expert(WeightStore& weights,
                      "deferred F32-to-BF16 Expert weights require on-demand file-backed execution"};
     }
 
-    expert.weight_size = expert_weight_size(weights, expert);
+    auto sized = set_expert_size(weights, expert);
+    if (!sized)
+        return sized.error();
     // Only fused and UpDown Experts keep one primary pre-down projection, so
     // only their two matrices can form a cacheable pair.
     if (ffn_cache_primary_weight(expert) != invalid_tensor_handle
@@ -360,170 +321,215 @@ Result<void> compile_moe_layer(CompiledModel& compiled, const std::string& layer
                                bool use_file_backed_experts)
 {
     const MoeDescriptor& moe = layer.moe;
-    if (layer.pre_ffn_norm == NormType::RmsNorm)
+    MoeBlockPlan& plan = layer_plan.moe;
+    plan.top_k = moe.top_k;
+    plan.router_group_count = moe.router_group_count;
+    plan.router_top_k_groups = moe.router_top_k_groups;
+    plan.score_function = moe.score_function;
+    plan.normalization = moe.normalization;
+    plan.routed_scaling_factor = moe.routed_scaling_factor;
+    plan.jitter = moe.jitter;
+    plan.has_shared_expert = moe.shared_expert_count != 0;
+
+    if (layer.pre_ffn_norm != NormType::None)
     {
-        auto ret = assign_required_tensor(compiled.weights, layer_name + "pre_ffn_norm.weight", {compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype, layer_plan.moe.pre_ffn_norm_weight);
+        auto ret = bind_tensor(compiled.weights, layer_name + "pre_ffn_norm.weight", {compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype, plan.pre_ffn_norm_weight);
         if (!ret)
-            return ret.error();
-    }
-    else if (layer.pre_ffn_norm == NormType::LayerNorm)
-    {
-        auto ret = assign_required_tensor(compiled.weights, layer_name + "pre_ffn_norm.weight", {compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype, layer_plan.moe.pre_ffn_norm_weight);
-        if (!ret)
-            return ret.error();
-        ret = assign_required_tensor(compiled.weights, layer_name + "pre_ffn_norm.bias", {compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype, layer_plan.moe.pre_ffn_norm_bias);
-        if (!ret)
-            return ret.error();
+            return ret;
+        if (layer.pre_ffn_norm == NormType::LayerNorm)
+        {
+            ret = bind_tensor(compiled.weights, layer_name + "pre_ffn_norm.bias", {compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype, plan.pre_ffn_norm_bias);
+            if (!ret)
+                return ret;
+        }
     }
 
-    auto ret = bind_linear_tensor(compiled.weights, layer_name + "router.weight", {moe.expert_count, compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype, layer_plan.moe.router_weight);
+    auto ret = bind_linear(compiled.weights, layer_name + "router.weight", {moe.expert_count, compiled.descriptor.hidden_size}, plan.router_weight);
     if (!ret)
         return ret.error();
     if (has_flag(moe.flags, MoeDescriptorRouterNorm))
     {
         // Scale-free RMSNorm followed by the checkpoint's router scale and
         // hidden_size^-0.5. The adapter folds both scales into this weight.
-        ret = assign_required_tensor(compiled.weights,
-                                     layer_name + "router.norm.weight",
-                                     {compiled.descriptor.hidden_size},
-                                     DType::Float32,
-                                     layer_plan.moe.router_norm);
+        ret = bind_tensor(compiled.weights,
+                          layer_name + "router.norm.weight",
+                          {compiled.descriptor.hidden_size},
+                          DType::Float32,
+                          plan.router_norm);
         if (!ret)
             return ret.error();
     }
     if (has_flag(moe.flags, MoeDescriptorPerExpertScale))
     {
-        ret = assign_required_tensor(compiled.weights,
-                                     layer_name + "router.expert_scale",
-                                     {moe.expert_count},
-                                     DType::Float32,
-                                     layer_plan.moe.expert_scale);
+        ret = bind_tensor(compiled.weights, layer_name + "router.expert_scale", {moe.expert_count}, DType::Float32, plan.expert_scale);
         if (!ret)
             return ret.error();
     }
 
+    const bool draft = layer_plan.layer_id >= compiled.descriptor.layers.size();
+    const bool dspark = draft && compiled.speculative.kind == SpeculativeModelKind::DSpark;
     if (has_flag(moe.flags, MoeDescriptorRouterBias))
     {
-        if (moe.score_function == RouterScoreFunction::Softmax)
+        if (!dspark && moe.score_function == RouterScoreFunction::Softmax)
         {
-            ret = assign_required_tensor(compiled.weights, layer_name + "router.bias", {moe.expert_count}, compiled.descriptor.activation_dtype, layer_plan.moe.router_bias);
+            ret = bind_tensor(compiled.weights, layer_name + "router.bias", {moe.expert_count}, compiled.descriptor.activation_dtype, plan.router_bias);
         }
         else
         {
-            ret = assign_required_tensor(compiled.weights, layer_name + "router.selection_bias", {moe.expert_count}, DType::Float32, layer_plan.moe.router_selection_bias);
+            ret = bind_tensor(compiled.weights, layer_name + "router.selection_bias", {moe.expert_count}, DType::Float32, plan.router_selection_bias);
         }
         if (!ret)
             return ret.error();
     }
-    if (layer_plan.layer_id < compiled.descriptor.hash_routing_layer_count)
+    if (!draft && layer_plan.layer_id < compiled.descriptor.hash_routing_layer_count)
     {
-        ret = assign_required_tensor(compiled.weights, layer_name + "router.token_experts", {compiled.descriptor.vocabulary_size, moe.top_k}, DType::Int64, layer_plan.moe.token_experts);
+        ret = bind_tensor(compiled.weights, layer_name + "router.token_experts", {compiled.descriptor.vocabulary_size, moe.top_k}, DType::Int64, plan.token_experts);
         if (!ret)
             return ret.error();
     }
-    if (compiled.weights.find_handle(layer_name + "router.selection_bias_vl") != invalid_tensor_handle)
+    if (!draft && compiled.weights.find_handle(layer_name + "router.selection_bias_vl") != invalid_tensor_handle)
     {
-        ret = assign_required_tensor(compiled.weights, layer_name + "router.selection_bias_vl", {moe.expert_count}, DType::Float32, layer_plan.moe.router_selection_bias_vl);
+        compiled.vision_routing = true;
+        ret = bind_tensor(compiled.weights, layer_name + "router.selection_bias_vl", {moe.expert_count}, DType::Float32, plan.router_selection_bias_vl);
         if (!ret)
             return ret.error();
     }
-    if (layer_plan.moe.has_shared_expert)
+    if (plan.has_shared_expert)
     {
         if (moe.shared_expert_count != 1)
             return Error{ErrorCode::UnsupportedModel, "the CPU runtime supports one shared Expert per MoE block"};
         ret = compile_shared_expert(compiled.weights, layer_name, compiled.descriptor, moe,
-                                    layer_plan.moe.shared_expert);
+                                    plan.shared_expert);
         if (!ret)
             return ret.error();
-        layer_plan.moe.shared_expert.residency_group = layer_plan.layer_id;
+        plan.shared_expert.residency_group = layer_plan.layer_id;
         if (has_flag(moe.flags, MoeDescriptorSharedExpertGate))
         {
-            ret = bind_linear_tensor(compiled.weights, layer_name + "shared_expert.router_gate.weight", {1, compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype, layer_plan.moe.shared_expert_gate_weight);
+            ret = bind_linear(compiled.weights, layer_name + "shared_expert.router_gate.weight", {1, compiled.descriptor.hidden_size}, plan.shared_expert_gate_weight);
             if (!ret)
                 return ret.error();
         }
     }
 
-    layer_plan.moe.experts.reserve(moe.expert_count);
+    std::string prefix = layer_name + "experts.";
+    const size_t base = prefix.size();
+    std::string name;
+    const auto key = [&](const char* suffix) -> const std::string& {
+        return name.assign(prefix).append(suffix);
+    };
+    plan.experts.reserve(moe.expert_count);
     for (uint32_t expert_id = 0; expert_id < moe.expert_count; ++expert_id)
     {
-        ExpertPlan expert;
+        prefix.resize(base);
+        prefix += std::to_string(expert_id);
+        prefix += '.';
+
+        plan.experts.emplace_back();
+        ExpertPlan& expert = plan.experts.back();
         expert.activation = moe.activation;
-        expert.layout = moe.layout;
         expert.activation_limit = moe.activation_limit;
+        expert.layout = moe.layout;
+        // A draft can mix split and interleaved experts within one layer.
+        if (dspark)
+            expert.layout = compiled.weights.find_handle(key("gate_up.weight")) != invalid_tensor_handle
+                                ? ExpertLayout::InterleavedGateUpDown
+                                : ExpertLayout::GateUpDown;
         const bool packed = expert.layout == ExpertLayout::InterleavedGateUpDown
                             || expert.layout == ExpertLayout::PackedGateUpDown;
-        const std::string prefix = expert_prefix(layer_plan.layer_id, expert_id);
-
         if (packed)
         {
-            ret = bind_linear_tensor(compiled.weights, prefix + "gate_up.weight", {moe.intermediate_size * 2, compiled.descriptor.hidden_size}, moe.expert_weight_dtype, expert.gate_up_weight);
+            ret = bind_linear(compiled.weights, key("gate_up.weight"), {moe.intermediate_size * 2, compiled.descriptor.hidden_size}, expert.gate_up_weight);
             if (!ret)
                 return ret.error();
-            if (is_qnk_dtype(compiled.weights.at(expert.gate_up_weight).dtype))
-            {
-                compiled.weights.at_mutable(expert.gate_up_weight).qnk_interleave_rows = expert.layout == ExpertLayout::InterleavedGateUpDown;
-            }
         }
         else if (expert.layout == ExpertLayout::GateUpDown)
         {
-            ret = bind_linear_tensor(compiled.weights, prefix + "gate.weight", {moe.intermediate_size, compiled.descriptor.hidden_size}, moe.expert_weight_dtype, expert.gate_weight);
+            ret = bind_linear(compiled.weights, key("gate.weight"), {moe.intermediate_size, compiled.descriptor.hidden_size}, expert.gate_weight);
             if (!ret)
                 return ret.error();
         }
 
         if (!packed)
         {
-            ret = bind_linear_tensor(compiled.weights, prefix + "up.weight", {moe.intermediate_size, compiled.descriptor.hidden_size}, moe.expert_weight_dtype, expert.up_weight);
+            ret = bind_linear(compiled.weights, key("up.weight"), {moe.intermediate_size, compiled.descriptor.hidden_size}, expert.up_weight);
             if (!ret)
                 return ret.error();
         }
 
-        ret = bind_linear_tensor(compiled.weights, prefix + "down.weight", {compiled.descriptor.hidden_size, moe.intermediate_size}, moe.expert_weight_dtype, expert.down_weight);
+        ret = bind_linear(compiled.weights, key("down.weight"), {compiled.descriptor.hidden_size, moe.intermediate_size}, expert.down_weight);
         if (!ret)
             return ret.error();
 
         if (has_flag(moe.flags, MoeDescriptorProjectionBias))
         {
             if (expert.gate_up_weight != invalid_tensor_handle)
-                ret = assign_required_tensor(compiled.weights, prefix + "gate_up.bias", {moe.intermediate_size * 2}, compiled.descriptor.activation_dtype, expert.gate_up_bias);
+                ret = bind_tensor(compiled.weights, key("gate_up.bias"), {moe.intermediate_size * 2}, compiled.descriptor.activation_dtype, expert.gate_up_bias);
             else
             {
-                ret = assign_required_tensor(compiled.weights, prefix + "gate.bias", {moe.intermediate_size}, compiled.descriptor.activation_dtype, expert.gate_bias);
+                ret = bind_tensor(compiled.weights, key("gate.bias"), {moe.intermediate_size}, compiled.descriptor.activation_dtype, expert.gate_bias);
                 if (!ret)
                     return ret.error();
-                ret = assign_required_tensor(compiled.weights, prefix + "up.bias", {moe.intermediate_size}, compiled.descriptor.activation_dtype, expert.up_bias);
+                ret = bind_tensor(compiled.weights, key("up.bias"), {moe.intermediate_size}, compiled.descriptor.activation_dtype, expert.up_bias);
             }
             if (!ret)
                 return ret.error();
-            ret = assign_required_tensor(compiled.weights, prefix + "down.bias", {compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype, expert.down_bias);
+            ret = bind_tensor(compiled.weights, key("down.bias"), {compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype, expert.down_bias);
             if (!ret)
                 return ret.error();
         }
         ret = finalize_expert(compiled.weights, expert, prefix, moe, use_file_backed_experts);
         if (!ret)
             return ret.error();
-        layer_plan.moe.experts.push_back(expert);
+    }
+
+    if (layer.dense.enabled())
+    {
+        plan.parallel_ffn = true;
+        ret = bind_tensor(compiled.weights,
+                          layer_name + "dense_post_ffn_norm.weight",
+                          {compiled.descriptor.hidden_size},
+                          compiled.descriptor.activation_dtype,
+                          plan.dense_post_norm);
+        if (!ret)
+            return ret;
+        ret = bind_tensor(compiled.weights,
+                          layer_name + "moe_post_ffn_norm.weight",
+                          {compiled.descriptor.hidden_size},
+                          compiled.descriptor.activation_dtype,
+                          plan.route_post_norm);
+        if (!ret)
+            return ret;
+        ret = bind_tensor(compiled.weights,
+                          layer_name + "post_ffn_norm.weight",
+                          {compiled.descriptor.hidden_size},
+                          compiled.descriptor.activation_dtype,
+                          plan.post_norm);
+        if (!ret)
+            return ret;
+        ret = bind_tensor(compiled.weights, layer_name + "output_scale", {1}, compiled.descriptor.activation_dtype, plan.output_scale);
+        if (!ret)
+            return ret;
     }
     return {};
 }
 
 Result<void> compile_dense_layer(CompiledModel& compiled, const std::string& layer_name,
                                  const LayerDescriptor& layer, CompiledLayerPlan& layer_plan,
-                                 bool use_vulkan_experts, bool parallel_ffn)
+                                 bool use_vulkan_experts)
 {
+    const bool parallel_ffn = layer.moe.expert_count != 0;
     const uint32_t hidden_size = compiled.descriptor.hidden_size;
     const std::string norm_prefix = parallel_ffn ? "dense_pre_ffn_norm." : "pre_ffn_norm.";
-    auto status = assign_required_tensor(compiled.weights, layer_name + norm_prefix + "weight",
-                                         {hidden_size}, compiled.descriptor.activation_dtype,
-                                         layer_plan.dense_pre_ffn_norm_weight);
+    auto status = bind_tensor(compiled.weights, layer_name + norm_prefix + "weight",
+                              {hidden_size}, compiled.descriptor.activation_dtype,
+                              layer_plan.dense_pre_ffn_norm_weight);
     if (!status)
         return status.error();
     if (layer.pre_ffn_norm == NormType::LayerNorm)
     {
-        status = assign_required_tensor(compiled.weights, layer_name + norm_prefix + "bias",
-                                        {hidden_size}, compiled.descriptor.activation_dtype,
-                                        layer_plan.dense_pre_ffn_norm_bias);
+        status = bind_tensor(compiled.weights, layer_name + norm_prefix + "bias",
+                             {hidden_size}, compiled.descriptor.activation_dtype,
+                             layer_plan.dense_pre_ffn_norm_bias);
         if (!status)
             return status.error();
     }
@@ -532,23 +538,21 @@ Result<void> compile_dense_layer(CompiledModel& compiled, const std::string& lay
     ffn.layout = layer.dense.layout;
     if (ffn.layout != ExpertLayout::UpDown)
     {
-        status = bind_linear_tensor(compiled.weights, layer_name + "ffn.gate.weight",
-                                    {layer.dense.intermediate_size, hidden_size}, layer.dense.gate_weight_dtype,
-                                    ffn.gate_weight);
+        status = bind_linear(compiled.weights, layer_name + "ffn.gate.weight",
+                             {layer.dense.intermediate_size, hidden_size},
+                             ffn.gate_weight);
         if (!status)
             return status.error();
     }
-    status = bind_linear_tensor(compiled.weights, layer_name + "ffn.up.weight",
-                                {layer.dense.intermediate_size, hidden_size}, layer.dense.up_weight_dtype,
-                                ffn.up_weight);
+    status = bind_linear(compiled.weights, layer_name + "ffn.up.weight", {layer.dense.intermediate_size, hidden_size}, ffn.up_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(compiled.weights, layer_name + "ffn.down.weight",
-                                {hidden_size, layer.dense.intermediate_size}, layer.dense.down_weight_dtype,
-                                ffn.down_weight);
+    status = bind_linear(compiled.weights, layer_name + "ffn.down.weight", {hidden_size, layer.dense.intermediate_size}, ffn.down_weight);
     if (!status)
         return status.error();
-    ffn.weight_size = expert_weight_size(compiled.weights, ffn);
+    status = set_expert_size(compiled.weights, ffn);
+    if (!status)
+        return status.error();
     if (use_vulkan_experts && uses_vulkan(compiled.opt.hybrid_mode)
         && ffn.gate_weight != invalid_tensor_handle
         && ffn.activation != ExpertActivation::Relu2

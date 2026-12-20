@@ -4,7 +4,6 @@
 #include "activationbuffer.h"
 
 #include "graph/layerplan.h"
-#include "graph/graph.h"
 #include "kernels/qnk.h"
 #include "ncnn/moe/result.h"
 #include "storage/weightstore.h"
@@ -12,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -27,8 +27,37 @@ struct LatentAttentionRowContext
     uint32_t window_count = 0;
     uint32_t compressed_count = 0;
     bool selected_compressed_indices = false;
-    Span<const uint32_t> compressed_indices;
-    Span<float> logits;
+    std::vector<uint32_t> compressed_indices;
+    std::vector<float> logits;
+    std::vector<float> rope_cosines;
+    std::vector<float> rope_sines;
+};
+
+struct QsaScratch
+{
+    ActivationBuffer query_key;
+    std::vector<size_t> offsets;
+    std::vector<uint32_t> indices;
+    std::vector<std::pair<float, uint32_t>> scores;
+};
+
+struct LatentScratch
+{
+    std::vector<std::pair<float, uint32_t>> scores;
+    ActivationBuffer compressor_values;
+    ActivationBuffer compressor_scores;
+    ActivationBuffer index_compressor_values;
+    ActivationBuffer index_compressor_scores;
+    ActivationBuffer token_input;
+    ActivationBuffer token_rank;
+    ActivationBuffer index_query;
+    ActivationBuffer index_projected_weights;
+    std::vector<float> compressor_pooled;
+    std::vector<float> compressor_exponentials;
+    std::vector<LatentAttentionRowContext> row_contexts;
+    std::vector<std::pair<const LayerCache*, uint32_t>> projected_compressed_counts;
+    std::vector<uint64_t> positions;
+    std::vector<LayerCache*> caches;
 };
 
 // Scratch storage is exclusive to one in-flight attention call.
@@ -43,25 +72,10 @@ struct AttentionScratch
     ActivationBuffer gate;
     ActivationBuffer projected;
     ActivationBuffer output;
-    ActivationBuffer qsa_query_key;
-    ActivationBuffer qsa_query;
     ActivationBuffer quantized_input;
-    ActivationBuffer latent_compressor_values;
-    ActivationBuffer latent_compressor_scores;
-    ActivationBuffer latent_index_compressor_values;
-    ActivationBuffer latent_index_compressor_scores;
-    ActivationBuffer latent_token_input;
-    ActivationBuffer latent_token_rank;
-    ActivationBuffer latent_index_query;
-    ActivationBuffer latent_index_projected_weights;
     std::vector<float> key_cache;
     std::vector<float> value_cache;
     std::vector<float> logits;
-    std::vector<std::pair<float, uint32_t>> index_scores;
-    std::vector<float> latent_compressor_pooled;
-    std::vector<float> latent_compressor_exponentials;
-    std::vector<size_t> qsa_selected_offsets;
-    std::vector<uint32_t> qsa_selected_indices;
     std::vector<float> flash_partial_max;
     std::vector<float> flash_partial_sum;
     std::vector<float> flash_partial_output;
@@ -84,27 +98,21 @@ struct AttentionScratch
     float rope_cache_factor = 0.0f;
     float rope_cache_ntk_alpha = 0.0f;
     float rope_cache_ntk_beta = 0.0f;
-    std::vector<LatentAttentionRowContext> latent_row_contexts;
-    std::vector<std::pair<const LayerCache*, uint32_t>> latent_projected_compressed_counts;
-    std::vector<uint64_t> latent_positions;
-    std::vector<LayerCache*> latent_caches;
     QnkQ8Input q8;
-};
 
-struct AttentionBatchEntry
-{
-    uint64_t position_offset;
-    LayerCache* cache;
-    AttentionScratch* scratch;
-    const ActivationBuffer* hidden;
-    ActivationBuffer* output;
-};
+    std::unique_ptr<QsaScratch> qsa;
+    std::unique_ptr<LatentScratch> mla;
 
-NCNN_MOE_NODISCARD Result<bool> forward_attention_batch(const CompiledOperatorTable& operators,
-                                                        const AttentionBlockPlan& plan,
-                                                        ExecutionBackend backend,
-                                                        Span<AttentionBatchEntry> entries,
-                                                        uint64_t optimization_flags);
+    // Drop references to layer caches before another session uses this scratch.
+    void clear_latent_rows()
+    {
+        if (mla)
+        {
+            mla->projected_compressed_counts.clear();
+            mla->caches.clear();
+        }
+    }
+};
 
 NCNN_MOE_NODISCARD Result<void> forward_attention(const WeightStore& weights,
                                                   const CompiledOperatorTable& operators,

@@ -231,15 +231,11 @@ static void record_float8_quantize(const ncnn::Pipeline* pipeline,
                                    uint32_t rows,
                                    ncnn::VkCompute& command)
 {
-    std::vector<ncnn::vk_constant_type> constants(2);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(2);
     constants[0].u32 = columns;
     constants[1].u32 = rows;
-    ncnn::VkMat dispatch;
-    dispatch.w = static_cast<int>((static_cast<uint64_t>(columns) / 128)
-                                  * pipeline->local_size_x());
-    dispatch.h = static_cast<int>(rows);
-    dispatch.c = 1;
-    command.record_pipeline(pipeline, {data}, constants, dispatch);
+    record_pipeline(command, pipeline, {data}, {0}, constants,
+                    static_cast<int>(columns / 128 * pipeline->local_size_x()), static_cast<int>(rows));
 }
 
 static void record_float8_rms_norm_quantize(const ncnn::Pipeline* pipeline,
@@ -250,15 +246,12 @@ static void record_float8_rms_norm_quantize(const ncnn::Pipeline* pipeline,
                                             float epsilon,
                                             ncnn::VkCompute& command)
 {
-    std::vector<ncnn::vk_constant_type> constants(3);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(3);
     constants[0].u32 = columns;
     constants[1].u32 = rows;
     constants[2].f = epsilon;
-    ncnn::VkMat dispatch;
-    dispatch.w = static_cast<int>(pipeline->local_size_x());
-    dispatch.h = static_cast<int>(rows);
-    dispatch.c = 1;
-    command.record_pipeline_readonly(pipeline, {data, weight}, {0, 1}, constants, dispatch);
+    record_pipeline(command, pipeline, {data, weight}, {0, 1}, constants,
+                    static_cast<int>(pipeline->local_size_x()), static_cast<int>(rows));
 }
 
 static void record_float8_swiglu_quantize(const ncnn::Pipeline* pipeline,
@@ -269,16 +262,12 @@ static void record_float8_swiglu_quantize(const ncnn::Pipeline* pipeline,
                                           float activation_limit,
                                           ncnn::VkCompute& command)
 {
-    std::vector<ncnn::vk_constant_type> constants(3);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(3);
     constants[0].u32 = columns;
     constants[1].u32 = rows;
     constants[2].f = activation_limit;
-    ncnn::VkMat dispatch;
-    dispatch.w = static_cast<int>((static_cast<uint64_t>(columns) / 128)
-                                  * pipeline->local_size_x());
-    dispatch.h = static_cast<int>(rows);
-    dispatch.c = 1;
-    command.record_pipeline(pipeline, {gate, up}, constants, dispatch);
+    record_pipeline(command, pipeline, {gate, up}, {0, 0}, constants,
+                    static_cast<int>(columns / 128 * pipeline->local_size_x()), static_cast<int>(rows));
 }
 
 struct Float8ProjectionParams
@@ -305,13 +294,7 @@ static void record_float8_projection(const Float8ProjectionParams& params,
 {
     if (output_stride == 0)
         output_stride = params.output_columns;
-    std::vector<ncnn::VkMat> bindings = {
-        input,
-        *params.packed,
-        *params.scales,
-        *params.bias,
-        output};
-    std::vector<ncnn::vk_constant_type> constants(9);
+    static thread_local std::vector<ncnn::vk_constant_type> constants(9);
     constants[0].u32 = params.matrix_input_columns;
     constants[1].u32 = params.logical_input_columns;
     constants[2].u32 = params.output_columns;
@@ -321,16 +304,9 @@ static void record_float8_projection(const Float8ProjectionParams& params,
     constants[6].u32 = params.scale_row_size;
     constants[7].u32 = output_stride;
     constants[8].u32 = output_offset;
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(static_cast<uint64_t>(params.output_columns)
-                                    * params.pipeline->local_size_x());
-    dispatcher.h = static_cast<int>(token_count);
-    dispatcher.c = 1;
-    command.record_pipeline_readonly(params.pipeline,
-                                     bindings,
-                                     {1, 0, 0, 0, 0},
-                                     constants,
-                                     dispatcher);
+    record_pipeline(command, params.pipeline, {input, *params.packed, *params.scales, *params.bias, output},
+                    {1, 0, 0, 0, 0}, constants,
+                    static_cast<int>(params.output_columns * params.pipeline->local_size_x()), static_cast<int>(token_count));
 }
 
 static bool forward_float8_chain(const VulkanContext& context,

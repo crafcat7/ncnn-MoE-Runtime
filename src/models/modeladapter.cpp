@@ -1,14 +1,24 @@
 #include "modeladapter.h"
 
+#include "ggufmodel.h"
 #include "json.h"
 #include "kernels/int4.h"
 #include "kernels/qnk.h"
-#include "multimodal/mm.h"
-#include "ncnn/moe/modeladapter.h"
+#include "mmconfig.h"
+#include "modeladapter_deepseekv4.h"
+#include "modeladapter_gemma4.h"
+#include "modeladapter_gptoss.h"
+#include "modeladapter_ling.h"
+#include "modeladapter_nemotronh.h"
+#include "modeladapter_phimoe.h"
+#include "modeladapter_qwen3.h"
+#include "modeladapter_qwen3_5.h"
+#include "modeladapter_qwen4exp.h"
 #include "safetensors.h"
-#include "storage/expertcache.h"
 #include "storage/mappedfile.h"
+#include "storage/weightstore.h"
 #include "tensornames.h"
+#include "tokenizer.h"
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>
@@ -26,15 +36,142 @@
 namespace ncnn {
 namespace moe {
 
-static bool mapped_bfloat16_expert(const TensorData& tensor) noexcept
+static Result<std::string> read_text_file(const FilePath& path)
 {
-    if (tensor.dtype != DType::BFloat16 || tensor.shape.size() != 2
-        || !tensor.mapped_data || tensor.shape[0] == 0 || tensor.shape[1] == 0)
+    std::ifstream stream = fs_open_ifstream(path, std::ios::binary);
+    if (!stream)
+        return Error{ErrorCode::IoError, "cannot open manifest: " + path.string()};
+
+    std::ostringstream contents;
+    contents << stream.rdbuf();
+    if (!stream.good() && !stream.eof())
+        return Error{ErrorCode::IoError, "cannot read manifest: " + path.string()};
+    return contents.str();
+}
+
+static Result<std::shared_ptr<const SafetensorsArchive>> open_index(const ModelPackage& package, ModelInput* input)
+{
+    if (input && input->index)
+        return input->index;
+
+    auto opened = input && input->gguf
+                      ? SafetensorsArchive::from_gguf(*input->gguf)
+                      : SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path,
+                                                 package.manifest.raw_json);
+    if (!opened)
+        return opened.error();
+    std::shared_ptr<const SafetensorsArchive> index = std::make_shared<SafetensorsArchive>(std::move(opened).value());
+    if (input)
+        input->index = index;
+    return index;
+}
+
+Result<std::shared_ptr<const SafetensorsArchive>> BuiltinAdapter::open_weights(const ModelPackage& package) const
+{
+    return open_index(package, input);
+}
+
+Result<MoeModelDescriptor> ModelInput::open(const FilePath& model_path, const std::vector<ModelAdapter*>& adapters, bool use_builtin)
+{
+    if (model_path.empty())
+        return Error{ErrorCode::InvalidArgument, "model path cannot be empty"};
+
+    FilePath path;
+    if (!fs_absolute(model_path, &path) || path.empty())
+        return Error{ErrorCode::IoError, "cannot resolve model path: " + model_path.string()};
+
+    const bool directory = fs_is_directory(path);
+    package.root = directory ? path : path.parent_path();
+    if (has_gguf_source(path))
+    {
+        auto source = GgufArchive::open(path);
+        if (!source)
+            return source.error();
+        gguf = std::make_shared<GgufArchive>(std::move(source).value());
+        auto manifest = gguf_model_manifest(*gguf);
+        if (!manifest)
+            return manifest.error();
+        package.manifest.raw_json = std::move(manifest).value();
+        package.weights_path = path;
+    }
+    else
+    {
+        const FilePath config = directory ? path / "config.json" : path;
+        if (directory && !fs_is_regular_file(config))
+        {
+            return Error{ErrorCode::InvalidArgument,
+                         "no config.json or GGUF model files found directly in model directory: " + path.string()
+                             + "; subdirectories are not searched; select the directory containing model files or a GGUF file"};
+        }
+        auto manifest = read_text_file(config);
+        if (!manifest)
+            return manifest.error();
+        package.manifest.raw_json = std::move(manifest).value();
+    }
+    auto type = read_manifest_string(package.manifest.raw_json, "model_type");
+    if (!type)
+        return type.error();
+    package.manifest.model_type = std::move(type).value();
+
+    if (use_builtin)
+    {
+        BuiltinAdapter* selected = nullptr;
+        if (GptOssModelAdapter().can_load(package.manifest))
+            selected = new GptOssModelAdapter();
+        else if (DeepSeekV4ModelAdapter().can_load(package.manifest))
+            selected = new DeepSeekV4ModelAdapter();
+        else if (Gemma4ModelAdapter().can_load(package.manifest))
+            selected = new Gemma4ModelAdapter();
+        else if (Qwen3Adapter().can_load(package.manifest))
+            selected = new Qwen3Adapter();
+        else if (Qwen3_5MoeModelAdapter().can_load(package.manifest))
+            selected = new Qwen3_5MoeModelAdapter();
+        else if (Qwen4ExpModelAdapter().can_load(package.manifest))
+            selected = new Qwen4ExpModelAdapter();
+        else if (PhiMoeModelAdapter().can_load(package.manifest))
+            selected = new PhiMoeModelAdapter();
+        else if (LingModelAdapter().can_load(package.manifest))
+            selected = new LingModelAdapter();
+        else if (NemotronHModelAdapter().can_load(package.manifest))
+            selected = new NemotronHModelAdapter();
+        if (selected)
+        {
+            builtin.reset(selected);
+            selected->input = this;
+            adapter = selected;
+            return adapter->parse_model(package);
+        }
+    }
+    for (const auto* candidate : adapters)
+    {
+        if (candidate && candidate->can_load(package.manifest))
+        {
+            adapter = candidate;
+            return adapter->parse_model(package);
+        }
+    }
+    return Error{ErrorCode::UnsupportedModel, "no adapter registered for model_type: " + package.manifest.model_type};
+}
+
+Result<bool> ModelInput::native_weights(const MoeModelDescriptor& descriptor, bool packed, bool check_experts)
+{
+    if (gguf || (!packed && !check_experts))
+        return gguf != nullptr;
+
+    // A custom adapter can supply weights without a checkpoint archive.
+    auto archive = open_index(package, this);
+    if (!archive)
         return false;
-    const uint64_t elements = static_cast<uint64_t>(tensor.shape[0]) * tensor.shape[1];
-    return elements <= std::numeric_limits<uint64_t>::max() / sizeof(uint16_t)
-           && tensor.mapped_size == elements * sizeof(uint16_t)
-           && tensor.bfloat16_values().size() == elements;
+    if (check_experts
+        && (std::any_of(descriptor.layers.begin(), descriptor.layers.end(), [](const LayerDescriptor& layer) {
+                return layer.moe.expert_count != 0 && layer.moe.expert_weight_dtype == DType::Int4;
+            })
+            || archive.value()->has_int4_experts()))
+    {
+        return Error{ErrorCode::UnsupportedModel,
+                     "on-demand expert storage requires an explicitly file-backed Expert encoding"};
+    }
+    return packed && archive.value()->has_native_quantized_tensors();
 }
 
 static bool deferred_quantized_expert(const TensorData& tensor) noexcept
@@ -44,10 +181,13 @@ static bool deferred_quantized_expert(const TensorData& tensor) noexcept
            && tensor.mxfp4_file_storage && !tensor.mxfp4_file_storage->blocks_path.empty();
 }
 
-static bool managed_expert_storage(const WeightMapping& weights, const std::string& prefix)
+static bool managed_expert_storage(const WeightMapping& weights, std::string& name)
 {
+    const size_t base = name.size();
     const auto find = [&](const char* role) -> const TensorData* {
-        const auto found = weights.find(prefix + role + ".weight");
+        name.resize(base);
+        name.append(role).append(".weight");
+        const auto found = weights.find(name);
         return found == weights.end() ? nullptr : &found->second;
     };
     const TensorData* down = find("down");
@@ -59,8 +199,8 @@ static bool managed_expert_storage(const WeightMapping& weights, const std::stri
         if (gate_up->shape.size() != 2 || gate_up->shape[0] % 2 != 0
             || gate_up->shape[1] != down->shape[0] || gate_up->shape[0] / 2 != down->shape[1])
             return false;
-        if ((mapped_bfloat16_expert(*gate_up) || is_deferred_f32_bf16(*gate_up))
-            && (mapped_bfloat16_expert(*down) || is_deferred_f32_bf16(*down)))
+        if ((is_mapped_bf16(*gate_up) || is_deferred_f32_bf16(*gate_up))
+            && (is_mapped_bf16(*down) || is_deferred_f32_bf16(*down)))
             return true;
         const bool matching_encoding = (gate_up->dtype == DType::MxFp4 && down->dtype == DType::MxFp4)
                                        || (is_qnk_dtype(gate_up->dtype) && is_qnk_dtype(down->dtype));
@@ -76,8 +216,8 @@ static bool managed_expert_storage(const WeightMapping& weights, const std::stri
     {
         if (up->shape.size() != 2 || up->shape[1] != down->shape[0] || up->shape[0] != down->shape[1])
             return false;
-        if ((mapped_bfloat16_expert(*up) || is_deferred_f32_bf16(*up))
-            && (mapped_bfloat16_expert(*down) || is_deferred_f32_bf16(*down)))
+        if ((is_mapped_bf16(*up) || is_deferred_f32_bf16(*up))
+            && (is_mapped_bf16(*down) || is_deferred_f32_bf16(*down)))
             return true;
         return up->dtype == DType::MxFp4 && down->dtype == DType::MxFp4
                && deferred_quantized_expert(*up) && deferred_quantized_expert(*down);
@@ -98,15 +238,22 @@ static bool managed_expert_storage(const WeightMapping& weights, const std::stri
            && gate_storage.blocks_size * 2 == packed_size;
 }
 
-void normalize_expert_storage(MoeModelDescriptor& descriptor, const WeightMapping& weights)
+static void normalize_expert_storage(MoeModelDescriptor& descriptor, const WeightMapping& weights)
 {
-    const auto normalize = [&](MoeDescriptor& moe, const std::string& prefix) {
+    const auto normalize = [&](MoeDescriptor& moe, std::string name) {
         moe.flags &= ~MoeDescriptorFileBackedExperts;
         if (moe.expert_count == 0)
             return;
+        name += "experts.";
+        const size_t base = name.size();
         for (uint32_t expert = 0; expert < moe.expert_count; ++expert)
-            if (!managed_expert_storage(weights, prefix + "experts." + std::to_string(expert) + "."))
+        {
+            name.resize(base);
+            name += std::to_string(expert);
+            name += '.';
+            if (!managed_expert_storage(weights, name))
                 return;
+        }
         moe.flags |= MoeDescriptorFileBackedExperts;
     };
     for (uint32_t index = 0; index < descriptor.layers.size(); ++index)
@@ -137,6 +284,68 @@ void normalize_expert_storage(MoeModelDescriptor& descriptor, const WeightMappin
                 descriptor.layers.back().moe.flags &= ~MoeDescriptorFileBackedExperts;
         }
     }
+}
+
+Result<WeightMapping> ModelInput::map(MoeModelDescriptor& descriptor)
+{
+    package.flags = ModelPackageDeferMxfp4Experts;
+    auto mapped = adapter->map_weights(package, descriptor);
+    package.flags = 0;
+    if (!mapped)
+        return mapped.error();
+    normalize_expert_storage(descriptor, mapped.value());
+    return mapped;
+}
+
+Result<void> ModelInput::materialize(WeightMapping& weights, const MoeModelDescriptor& descriptor)
+{
+    // Avoid prefaulting a partial model when any matrix needs an adapter transform.
+    const bool direct = std::all_of(weights.begin(), weights.end(), [&](const WeightMapping::value_type& entry) {
+        const TensorData& tensor = entry.second;
+        const auto& file = tensor.mxfp4_file_storage;
+        return !file || is_qnk_dtype(tensor.dtype)
+               || (builtin && tensor.dtype == DType::MxFp4 && !file->interleave_rows && file->layout == MxFp4FileLayout::Separate);
+    });
+    if (direct)
+    {
+        auto it = weights.begin();
+        for (; it != weights.end(); ++it)
+        {
+            TensorData& tensor = it->second;
+            if (!tensor.mxfp4_file_storage)
+                continue;
+            if (!map_weight(tensor, *tensor.mxfp4_file_storage, !gguf))
+                break;
+            tensor.mxfp4_file_storage.reset();
+        }
+        if (it == weights.end())
+            return {};
+    }
+
+    weights.clear();
+    auto mapped = adapter->map_weights(package, descriptor);
+    if (!mapped)
+        return mapped.error();
+    weights = std::move(mapped).value();
+    return {};
+}
+
+std::shared_ptr<Tokenizer> ModelInput::tokenizer(uint32_t vocabulary_size)
+{
+    index.reset();
+    auto result = std::make_shared<Tokenizer>();
+    const FilePath& path = gguf ? package.weights_path : package.root;
+    if (!result->load(path.string(), vocabulary_size, gguf.get()))
+        return {};
+    return result;
+}
+
+bool has_int4_or_qnk_experts(const WeightMapping& weights) noexcept
+{
+    return std::any_of(weights.begin(), weights.end(), [](const WeightMapping::value_type& item) {
+        return (item.second.dtype == DType::Int4 || is_qnk_dtype(item.second.dtype))
+               && item.first.find(".experts.") != std::string::npos;
+    });
 }
 
 static bool is_json_digit(char value) noexcept
@@ -1259,18 +1468,249 @@ Result<void> add_qwen_gated_delta_net(WeightMapping& mapping, const SafetensorsA
     return {};
 }
 
-Result<void> add_qwen_shared_expert(WeightMapping& mapping, const SafetensorsArchive& archive,
-                                    const std::string& source_prefix, const std::string& target_prefix)
+Result<void> read_qwen_moe(const SafetensorsArchive& archive, uint32_t layer_id,
+                           uint32_t hidden, MoeDescriptor& moe)
 {
-    const std::pair<const char*, const char*> shared_expert_tensors[] = {
+    const std::string mlp = "model.language_model.layers." + std::to_string(layer_id) + ".mlp.";
+    const char* projections[] = {"gate_proj.weight", "up_proj.weight", "down_proj.weight"};
+    for (const char* proj : projections)
+    {
+        const std::string name = mlp + "shared_expert." + proj;
+        if (!archive.contains_tensor(name))
+            continue;
+        auto dtype = archive.tensor_dtype(name);
+        if (!dtype)
+            return dtype.error();
+        if (StringView(proj) == "gate_proj.weight")
+            moe.shared_expert_weight_dtype = dtype.value();
+    }
+
+    const std::string src = mlp + "experts.";
+    if (!archive.contains_tensor(src + "0.gate_proj.weight"))
+    {
+        const SafetensorInfo* gate = archive.find(src + "gate_up_proj");
+        const SafetensorInfo* down = archive.find(src + "down_proj");
+        if ((gate && gate->dtype == "U8") || (down && down->dtype == "U8"))
+        {
+            if (moe.intermediate_size > UINT32_MAX / 2)
+                return Error{ErrorCode::InvalidModel, "Qwen expert dimensions overflow"};
+            auto a = archive.find_qnk_expert_dtype(src + "gate_up_proj", moe.expert_count, moe.intermediate_size * 2, hidden);
+            auto b = archive.find_qnk_expert_dtype(src + "down_proj", moe.expert_count, hidden, moe.intermediate_size);
+            if (!a || !b || a != b)
+                return Error{ErrorCode::InvalidModel, "invalid Qwen Qn_K expert banks: " + src};
+            moe.expert_weight_dtype = *a;
+            return {};
+        }
+        if (gate && down)
+            return {};
+
+        // A manifest can be parsed before weights are present. Reject partial
+        // split projections even when only the quantization metadata exists.
+        for (uint32_t i = 0; i < moe.expert_count; ++i)
+        {
+            const std::string prefix = src + std::to_string(i) + ".";
+            for (const char* proj : projections)
+            {
+                const std::string name = prefix + proj;
+                if (archive.contains_tensor(name, /*include_metadata=*/true))
+                    return Error{ErrorCode::InvalidModel, "missing Qwen expert gate: " + src};
+            }
+        }
+        return {};
+    }
+
+    for (uint32_t i = 0; i < moe.expert_count; ++i)
+    {
+        const std::string prefix = src + std::to_string(i) + ".";
+        for (const char* proj : projections)
+        {
+            const std::string name = prefix + proj;
+            auto dtype = archive.tensor_dtype(name);
+            if (!dtype)
+                return dtype.error();
+            const DType type = dtype.value();
+            if (type != DType::Float32 && type != DType::BFloat16 && type != DType::Float8E4M3
+                && type != DType::MxFp4 && type != DType::Int8 && type != DType::Int4 && !is_qnk_dtype(type))
+                return Error{ErrorCode::UnsupportedModel, "unsupported Qwen expert dtype: " + name};
+            if (i == 0 && StringView(proj) == "gate_proj.weight")
+                moe.expert_weight_dtype = type;
+            if ((type == DType::MxFp4) != (moe.expert_weight_dtype == DType::MxFp4))
+                return Error{ErrorCode::UnsupportedModel, "inconsistent Qwen native MXFP4 expert encodings: " + name};
+            if (type == DType::Int4)
+                moe.expert_weight_dtype = type;
+        }
+    }
+    moe.layout = moe.expert_weight_dtype == DType::MxFp4 ? ExpertLayout::InterleavedGateUpDown : ExpertLayout::GateUpDown;
+    return {};
+}
+
+// MTP consumes packed gate/up rows. Preserve the order of FP8 scale blocks
+// and Qn_K blocks when joining the two projections.
+static Result<TensorData> fuse_gate_up(const TensorData& gate, const TensorData& up)
+{
+    if (gate.dtype != up.dtype || gate.shape.size() != 2 || up.shape.size() != 2
+        || gate.shape[0] == 0 || up.shape[0] == 0 || gate.shape[1] == 0
+        || gate.shape[1] != up.shape[1] || !gate.input_column_indices.empty()
+        || !up.input_column_indices.empty())
+    {
+        return Error{ErrorCode::UnsupportedModel, "unsupported Qwen MTP gate/up fusion"};
+    }
+    const uint64_t rows = static_cast<uint64_t>(gate.shape[0]) + up.shape[0];
+    if (rows > UINT32_MAX)
+        return Error{ErrorCode::InvalidModel, "MTP gate/up dimensions overflow"};
+    TensorData fused;
+    fused.dtype = gate.dtype;
+    fused.shape = {static_cast<uint32_t>(rows), gate.shape[1]};
+    if (gate.dtype == DType::Float8E4M3)
+    {
+        if (gate.float8_scale_row_size != 128 || up.float8_scale_row_size != 128
+            || gate.shape[0] % 128 != 0 || up.shape[0] % 128 != 0)
+        {
+            return Error{ErrorCode::UnsupportedModel, "unsupported Qwen MTP FP8 gate/up fusion"};
+        }
+        const Span<const uint8_t> gate_values = gate.float8_values();
+        const Span<const uint8_t> up_values = up.float8_values();
+        const uint64_t input_blocks = (static_cast<uint64_t>(gate.shape[1]) + 127) / 128;
+        if (gate_values.size() != static_cast<uint64_t>(gate.shape[0]) * gate.shape[1]
+            || up_values.size() != static_cast<uint64_t>(up.shape[0]) * up.shape[1]
+            || gate.quantization_scales.size() != static_cast<uint64_t>(gate.shape[0]) / 128 * input_blocks
+            || up.quantization_scales.size() != static_cast<uint64_t>(up.shape[0]) / 128 * input_blocks)
+        {
+            return Error{ErrorCode::InvalidModel, "invalid Qwen MTP FP8 gate/up source"};
+        }
+        fused.float8_scale_row_size = 128;
+        fused.quantized_data.reserve(static_cast<size_t>(gate_values.size() + up_values.size()));
+        fused.quantized_data.insert(fused.quantized_data.end(), gate_values.begin(), gate_values.end());
+        fused.quantized_data.insert(fused.quantized_data.end(), up_values.begin(), up_values.end());
+        fused.quantization_scales = gate.quantization_scales;
+        fused.quantization_scales.insert(fused.quantization_scales.end(),
+                                         up.quantization_scales.begin(), up.quantization_scales.end());
+        return fused;
+    }
+    if (!is_qnk_dtype(gate.dtype))
+        return Error{ErrorCode::UnsupportedModel, "unsupported Qwen MTP gate/up fusion"};
+    const uint64_t expected = qnk_storage_bytes(gate.dtype, fused.shape[0], fused.shape[1]);
+    const uint64_t gate_expected = qnk_storage_bytes(gate.dtype, gate.shape[0], gate.shape[1]);
+    const uint64_t up_expected = qnk_storage_bytes(gate.dtype, up.shape[0], up.shape[1]);
+    const Span<const uint8_t> gate_values = gate.qnk_values();
+    const Span<const uint8_t> up_values = up.qnk_values();
+    if (expected == 0 || gate_expected != gate_values.size() || up_expected != up_values.size()
+        || gate_values.size() > expected || up_values.size() != expected - gate_values.size())
+    {
+        return Error{ErrorCode::InvalidModel, "invalid Qwen MTP gate/up source"};
+    }
+    fused.quantized_data.reserve(static_cast<size_t>(expected));
+    fused.quantized_data.insert(fused.quantized_data.end(), gate_values.begin(), gate_values.end());
+    fused.quantized_data.insert(fused.quantized_data.end(), up_values.begin(), up_values.end());
+    return fused;
+}
+
+Result<void> add_qwen_moe(WeightMapping& mapping, const SafetensorsArchive& archive,
+                          const std::string& source, const std::string& target,
+                          const MoeDescriptor& moe, uint32_t hidden,
+                          const std::string& bank, uint32_t flags, bool mtp)
+{
+    const std::pair<const char*, const char*> tensors[] = {
+        {"router.weight", "mlp.gate.weight"},
         {"shared_expert.gate.weight", "mlp.shared_expert.gate_proj.weight"},
         {"shared_expert.up.weight", "mlp.shared_expert.up_proj.weight"},
         {"shared_expert.down.weight", "mlp.shared_expert.down_proj.weight"},
         {"shared_expert.router_gate.weight", "mlp.shared_expert_gate.weight"},
     };
-    for (const auto& item : shared_expert_tensors)
+    for (const auto& item : tensors)
     {
-        auto ret = add_tensor(mapping, archive, target_prefix + item.first, source_prefix + item.second);
+        auto ret = add_tensor(mapping, archive, target + item.first, source + item.second);
+        if (!ret)
+            return ret.error();
+    }
+
+    const std::string src = source + "mlp.experts.";
+    const uint32_t count = moe.expert_count;
+    const uint32_t inter = moe.intermediate_size;
+    const DType type = moe.expert_weight_dtype;
+    const bool split = !mtp && moe.layout == ExpertLayout::GateUpDown;
+    if (!split && inter > UINT32_MAX / 2)
+        return Error{ErrorCode::InvalidModel, "Qwen expert dimensions overflow"};
+    // A quantized target may ship a separate BF16 draft bank.
+    const SafetensorInfo* draft = mtp ? archive.find(src + "gate_up_proj") : nullptr;
+    if (!split && (type == DType::BFloat16 || (draft && draft->dtype == "BF16" && type != DType::MxFp4)))
+    {
+        auto ret = add_bfloat16_expert_bank(mapping, archive, target, "gate_up.weight", src + "gate_up_proj",
+                                            count, {inter * 2, hidden});
+        if (!ret)
+            return ret.error();
+        return add_bfloat16_expert_bank(mapping, archive, target, "down.weight", src + "down_proj",
+                                        count, {hidden, inter});
+    }
+
+    const bool native = !mtp && type == DType::MxFp4 && archive.contains_tensor(src + "0.gate_proj.weight");
+    const uint32_t load_flags = has_flag(flags, ModelPackageDeferMxfp4Experts) ? SafetensorLoadDeferMxfp4Data : 0;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const std::string id = std::to_string(i) + ".";
+        const std::string dst = target + "experts." + id;
+        if (split)
+        {
+            for (const char* proj : {"gate", "up", "down"})
+            {
+                auto ret = add_tensor(mapping, archive, dst + proj + ".weight", src + id + proj + "_proj.weight", load_flags);
+                if (!ret)
+                    return ret.error();
+            }
+            continue;
+        }
+        if (native)
+        {
+            auto gate_up = archive.load_mxfp4(src + id + "gate_proj.weight", {}, src + id + "up_proj.weight", {},
+                                              inter, hidden, load_flags);
+            if (!gate_up)
+                return gate_up.error();
+            auto down = archive.load_mxfp4_tensor(src + id + "down_proj.weight", {}, hidden, inter, load_flags);
+            if (!down)
+                return down.error();
+            mapping.emplace(dst + "gate_up.weight", std::move(gate_up).value());
+            mapping.emplace(dst + "down.weight", std::move(down).value());
+            continue;
+        }
+        if (type == DType::MxFp4 && !bank.empty())
+        {
+            auto ret = add_mxfp4_expert(mapping, archive, dst + "gate_up.weight", bank + "gate_up.blocks",
+                                        bank + "gate_up.scales", i, inter * 2, hidden, load_flags);
+            if (!ret)
+                return ret.error();
+            ret = add_mxfp4_expert(mapping, archive, dst + "down.weight", bank + "down.blocks",
+                                   bank + "down.scales", i, hidden, inter, load_flags);
+            if (!ret)
+                return ret.error();
+            continue;
+        }
+        if (!mtp && is_qnk_dtype(type))
+        {
+            auto gate_up = archive.load_qnk_expert(src + "gate_up_proj", type, i, count, inter * 2, hidden, load_flags);
+            if (!gate_up)
+                return gate_up.error();
+            auto down = archive.load_qnk_expert(src + "down_proj", type, i, count, hidden, inter, load_flags);
+            if (!down)
+                return down.error();
+            mapping.emplace(dst + "gate_up.weight", std::move(gate_up).value());
+            mapping.emplace(dst + "down.weight", std::move(down).value());
+            continue;
+        }
+
+        // The draft projection needs both sets of rows resident for fusion.
+        if (!mtp || !archive.contains_tensor(src + id + "gate_proj.weight"))
+            return Error{ErrorCode::UnsupportedModel, "unsupported Qwen expert weight encoding: " + src};
+        auto gate = archive.load_tensor(src + id + "gate_proj.weight");
+        if (!gate)
+            return gate.error();
+        auto up = archive.load_tensor(src + id + "up_proj.weight");
+        if (!up)
+            return up.error();
+        auto gate_up = fuse_gate_up(gate.value(), up.value());
+        if (!gate_up)
+            return gate_up.error();
+        mapping.emplace(dst + "gate_up.weight", std::move(gate_up).value());
+        auto ret = add_tensor(mapping, archive, dst + "down.weight", src + id + "down_proj.weight");
         if (!ret)
             return ret.error();
     }

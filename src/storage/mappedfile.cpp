@@ -83,23 +83,26 @@ void prefetch_mapped_memory(const void* data, size_t byte_count) noexcept
 #endif
 }
 
-MappedFileRange::MappedFileRange()
+MappedFileRange::MappedFileRange(Init)
 #if defined(_WIN32)
     : file_handle(INVALID_HANDLE_VALUE)
 #endif
 {
 }
 
-Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& path, uint64_t offset, uint64_t byte_count)
+Result<std::shared_ptr<MappedFileRange>> MappedFileRange::map(const std::string& path, uint64_t offset, uint64_t byte_count)
 {
     if (byte_count == 0)
         return Error{ErrorCode::InvalidArgument, "cannot map an empty model shard range"};
     // Each range owns its handles; shared data keeps this range alive.
-    auto range = std::shared_ptr<MappedFileRange>(new MappedFileRange());
+    auto range = std::make_shared<MappedFileRange>(Init{});
     uint64_t file_size = 0;
     uint64_t granularity = 0;
 #if defined(_WIN32)
-    range->file_handle = CreateFileW(path.wstring().c_str(),
+    // Keep long paths and legacy code pages on the normal FilePath fallback.
+    wchar_t native[MAX_PATH];
+    const bool converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, native, MAX_PATH) != 0;
+    range->file_handle = CreateFileW(converted ? native : FilePath(path).wstring().c_str(),
                                      GENERIC_READ,
                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                      nullptr,
@@ -113,14 +116,14 @@ Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& p
     {
         return Error{
             ErrorCode::IoError,
-            "cannot open memory-mapped model shard: " + path.string()};
+            "cannot open memory-mapped model shard: " + path};
     }
     LARGE_INTEGER length{};
     if (!GetFileSizeEx(range->file_handle, &length) || length.QuadPart < 0)
     {
         return Error{
             ErrorCode::IoError,
-            "cannot query memory-mapped model shard: " + path.string()};
+            "cannot query memory-mapped model shard: " + path};
     }
     file_size = static_cast<uint64_t>(length.QuadPart);
     // Model weights are immutable.  PAGE_WRITECOPY charges commit for the
@@ -132,7 +135,7 @@ Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& p
     {
         return Error{
             ErrorCode::IoError,
-            "cannot create model shard mapping: " + path.string()};
+            "cannot create model shard mapping: " + path};
     }
     SYSTEM_INFO information{};
     GetSystemInfo(&information);
@@ -141,12 +144,12 @@ Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& p
     range->file_handle = ::open(path.c_str(), O_RDONLY);
     if (range->file_handle < 0)
     {
-        return Error{ErrorCode::IoError, "cannot open memory-mapped model shard: " + path.string() + ": " + std::strerror(errno)};
+        return Error{ErrorCode::IoError, "cannot open memory-mapped model shard: " + path + ": " + std::strerror(errno)};
     }
     struct stat information{};
     if (fstat(range->file_handle, &information) != 0 || information.st_size < 0)
     {
-        return Error{ErrorCode::IoError, "cannot query memory-mapped model shard: " + path.string() + ": " + std::strerror(errno)};
+        return Error{ErrorCode::IoError, "cannot query memory-mapped model shard: " + path + ": " + std::strerror(errno)};
     }
     file_size = static_cast<uint64_t>(information.st_size);
     const long page_size = sysconf(_SC_PAGESIZE);
@@ -157,7 +160,7 @@ Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& p
     {
         return Error{
             ErrorCode::InvalidModel,
-            "memory-mapped model shard range is truncated: " + path.string()};
+            "memory-mapped model shard range is truncated: " + path};
     }
     if (granularity == 0)
         return Error{ErrorCode::IoError, "invalid model mapping granularity"};
@@ -182,7 +185,7 @@ Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& p
     {
         return Error{
             ErrorCode::IoError,
-            "cannot map model shard range: " + path.string()};
+            "cannot map model shard range: " + path};
     }
     CloseHandle(range->mapping_handle);
     range->mapping_handle = nullptr;
@@ -202,7 +205,7 @@ Result<std::shared_ptr<MappedFileRange>> MappedFileRange::open(const FilePath& p
     if (range->view == MAP_FAILED)
     {
         range->view = nullptr;
-        return Error{ErrorCode::IoError, "cannot map model shard range: " + path.string() + ": " + std::strerror(errno)};
+        return Error{ErrorCode::IoError, "cannot map model shard range: " + path + ": " + std::strerror(errno)};
     }
     const int file_handle = range->file_handle;
     range->file_handle = -1;

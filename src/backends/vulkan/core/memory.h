@@ -208,13 +208,14 @@ private:
 
 // Bounded host-visible staging cache for serialized weight admissions.
 // Throws std::bad_alloc on OOM so callers never dereference a null mapped_ptr.
-class VkStagingAllocator final : public ncnn::VkStagingAllocator
+class VkStagingAllocator final : public ncnn::VkWeightStagingAllocator
 {
 public:
     VkStagingAllocator(const ncnn::VulkanDevice* device, uint64_t cache_limit);
+    ~VkStagingAllocator() override;
 
-    using ncnn::VkStagingAllocator::fastFree;
-    using ncnn::VkStagingAllocator::fastMalloc;
+    using ncnn::VkWeightStagingAllocator::fastFree;
+    using ncnn::VkWeightStagingAllocator::fastMalloc;
 
     ncnn::VkBufferMemory* fastMalloc(size_t size) override;
     void fastFree(ncnn::VkBufferMemory* buffer) override;

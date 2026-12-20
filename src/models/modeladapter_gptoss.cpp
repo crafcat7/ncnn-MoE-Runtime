@@ -249,10 +249,10 @@ Result<MoeModelDescriptor> GptOssModelAdapter::parse_model(const ModelPackage& p
     if (use_attention_bias)
         attention.flags |= AttentionDescriptorBias;
 
-    Optional<SafetensorsArchive> archive;
+    std::shared_ptr<const SafetensorsArchive> archive;
     if (!package.root.empty())
     {
-        auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
+        auto opened = open_weights(package);
         if (opened)
             archive = std::move(opened).value();
     }
@@ -280,10 +280,10 @@ Result<WeightMapping> GptOssModelAdapter::map_weights(const ModelPackage& packag
 {
     if (descriptor.model_type != "gpt_oss")
         return Error{ErrorCode::UnsupportedModel, "unsupported built-in model_type: " + descriptor.model_type};
-    auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
+    auto opened = open_weights(package);
     if (!opened)
         return opened.error();
-    SafetensorsArchive archive = std::move(opened).value();
+    const SafetensorsArchive& archive = *opened.value();
     uint32_t expert_load_flags = 0;
     if (has_flag(package.flags, ModelPackageDeferMxfp4Experts))
         expert_load_flags |= SafetensorLoadDeferMxfp4Data;

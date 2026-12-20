@@ -4,7 +4,7 @@
 #include "tensornames.h"
 #include "modeladapter.h"
 #include "ncnn/moe/platform.h"
-#include "multimodal/mm.h"
+#include "mmconfig.h"
 #include "safetensors.h"
 #include "ncnn/moe/compat.h"
 
@@ -13,52 +13,40 @@
 namespace ncnn {
 namespace moe {
 
-static Result<void> add_deepseek_projection(WeightMapping& mapping, const SafetensorsArchive& archive,
-                                            const std::string& target, const std::string& source,
-                                            uint32_t flags = 0);
+static const std::pair<const char*, const char*> fused_projections[] = {
+    {"gate_up.weight", "gate_up_proj.weight"},
+    {"down.weight", "w2.weight"}};
 
-static bool is_deepseek_fp4_expert(const SafetensorsArchive& archive, const std::string& source)
-{
-    const SafetensorInfo* weight = archive.find(source + "w1.weight");
-    if (weight && weight->dtype == "MXFP4")
-        return true;
-    return weight && weight->dtype == "I8" && archive.find(source + "w1.scale")
-           && !archive.find(source + "w1.weight.__int4_shape")
-           && !archive.find(source + "w1.weight.__qnk_shape");
-}
+static const std::pair<const char*, const char*> separate_projections[] = {
+    {"gate.weight", "w1.weight"},
+    {"up.weight", "w3.weight"},
+    {"down.weight", "w2.weight"}};
 
 static Result<void> inspect_deepseek_experts(const SafetensorsArchive& archive,
                                              const std::string& source, MoeDescriptor& moe)
 {
     const std::string experts = source + "ffn.experts.";
-    const bool fp4 = is_deepseek_fp4_expert(archive, experts + "0.");
     const bool fused = archive.contains_tensor(experts + "0.gate_up_proj.weight");
-    if (fp4 && fused)
-        return Error{ErrorCode::InvalidModel, "duplicate DeepSeek Expert projection encodings: " + experts};
-    moe.layout = fp4 || fused ? ExpertLayout::InterleavedGateUpDown : ExpertLayout::GateUpDown;
-    moe.expert_weight_dtype = fp4 ? DType::MxFp4 : DType::BFloat16;
-    static const char* const fused_projections[] = {"gate_up_proj", "w2"};
-    static const char* const separate_projections[] = {"w1", "w3", "w2"};
-    const char* const* projections = fused ? fused_projections : separate_projections;
+    const auto* projections = fused ? fused_projections : separate_projections;
     const size_t projection_count = fused ? 2 : 3;
     for (uint32_t expert_id = 0; expert_id < moe.expert_count; ++expert_id)
     {
         const std::string expert = experts + std::to_string(expert_id) + ".";
-        if (is_deepseek_fp4_expert(archive, expert) != fp4
-            || archive.contains_tensor(expert + "gate_up_proj.weight") != fused
+        if (archive.contains_tensor(expert + "gate_up_proj.weight") != fused
             || (fused && (archive.contains_tensor(expert + "w1.weight") || archive.contains_tensor(expert + "w3.weight"))))
             return Error{ErrorCode::InvalidModel, "inconsistent DeepSeek Expert projection layout: " + expert};
-        if (fp4)
-            continue;
         for (size_t projection_index = 0; projection_index < projection_count; ++projection_index)
         {
-            auto dtype = archive.tensor_dtype(expert + projections[projection_index] + ".weight");
+            auto dtype = archive.tensor_dtype(expert + projections[projection_index].second);
             if (!dtype)
                 return dtype.error();
             if (expert_id == 0 && projection_index == 0)
                 moe.expert_weight_dtype = dtype.value();
+            if (!fused && (dtype.value() == DType::MxFp4) != (moe.expert_weight_dtype == DType::MxFp4))
+                return Error{ErrorCode::InvalidModel, "inconsistent DeepSeek Expert projection layout: " + expert};
         }
     }
+    moe.layout = fused || moe.expert_weight_dtype == DType::MxFp4 ? ExpertLayout::InterleavedGateUpDown : ExpertLayout::GateUpDown;
     return {};
 }
 
@@ -66,27 +54,25 @@ static Result<void> add_experts(WeightMapping& mapping, const SafetensorsArchive
                                 const std::string& source, const std::string& target,
                                 uint32_t expert_count, uint32_t hidden_size, uint32_t intermediate_size, uint32_t flags)
 {
-    static const std::pair<const char*, const char*> fused_projections[] = {
-        {"gate_up", "gate_up_proj"},
-        {"down", "w2"}};
-    static const std::pair<const char*, const char*> separate_projections[] = {
-        {"gate", "w1"},
-        {"up", "w3"},
-        {"down", "w2"}};
+    const std::string experts = source + "ffn.experts.";
+    const bool fused = archive.contains_tensor(experts + "0.gate_up_proj.weight");
+    const auto* projections = fused ? fused_projections : separate_projections;
+    const size_t projection_count = fused ? 2 : 3;
+    auto type = archive.tensor_dtype(experts + "0." + projections[0].second);
+    if (!type)
+        return type.error();
+    const bool fp4 = !fused && type.value() == DType::MxFp4;
     for (uint32_t expert_id = 0; expert_id < expert_count; ++expert_id)
     {
-        const std::string expert_source = source + "ffn.experts." + std::to_string(expert_id) + ".";
+        const std::string expert_source = experts + std::to_string(expert_id) + ".";
         const std::string expert_target = target + "experts." + std::to_string(expert_id) + ".";
-        if (!is_deepseek_fp4_expert(archive, expert_source))
+        if (!fp4)
         {
-            const bool fused = archive.contains_tensor(expert_source + "gate_up_proj.weight");
-            const auto* projections = fused ? fused_projections : separate_projections;
-            const size_t projection_count = fused ? 2 : 3;
             for (size_t projection_index = 0; projection_index < projection_count; ++projection_index)
             {
                 const auto& projection = projections[projection_index];
-                auto status = add_deepseek_projection(mapping, archive, expert_target + projection.first + ".weight",
-                                                      expert_source + projection.second, flags);
+                auto status = add_tensor(mapping, archive, expert_target + projection.first,
+                                         expert_source + projection.second, flags);
                 if (!status)
                     return status.error();
             }
@@ -367,10 +353,10 @@ Result<MoeModelDescriptor> DeepSeekV4ModelAdapter::parse_model(const ModelPackag
     moe.activation_limit = optional_manifest_float(json, "swiglu_limit", 10.0f);
     moe.routed_scaling_factor = optional_manifest_float(json, "routed_scaling_factor", 1.5f);
 
-    Optional<SafetensorsArchive> archive;
+    std::shared_ptr<const SafetensorsArchive> archive;
     if (!package.root.empty())
     {
-        auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
+        auto opened = open_weights(package);
         if (opened)
             archive = std::move(opened).value();
     }
@@ -397,12 +383,6 @@ Result<MoeModelDescriptor> DeepSeekV4ModelAdapter::parse_model(const ModelPackag
             if (!shared_dtype)
                 return shared_dtype.error();
             layer.moe.shared_expert_weight_dtype = shared_dtype.value();
-            if (archive->contains_tensor(source + "ffn.gate.bias_vl"))
-            {
-                MmCfg mm = descriptor.mm_cfg ? *descriptor.mm_cfg : MmCfg{};
-                mm.uses_vl_bias = true;
-                descriptor.mm_cfg = std::make_shared<MmCfg>(std::move(mm));
-            }
         }
         if (layer_id >= descriptor.hash_routing_layer_count)
             layer.moe.flags |= MoeDescriptorRouterBias;
@@ -438,7 +418,6 @@ Result<MoeModelDescriptor> DeepSeekV4ModelAdapter::parse_model(const ModelPackag
             mm.in_mods |= MmModImage;
             mm.vis_mode = VisMode::Continuous;
             mm.vit = v;
-            mm.uses_vl_bias = true;
             for (int i = 0; i < 3; ++i)
             {
                 mm.mean[i] = 0.5f;
@@ -489,6 +468,14 @@ static Result<void> add_common_layer_tensors(WeightMapping& mapping, const Safet
         {"attention.sinks", "attn.attn_sink"},
         {"pre_ffn_norm.weight", "ffn_norm.weight"},
         {"router.weight", "ffn.gate.weight"},
+        {"attention.query_a.weight", "attn.wq_a.weight"},
+        {"attention.query_b.weight", "attn.wq_b.weight"},
+        {"attention.key_value.weight", "attn.wkv.weight"},
+        {"attention.output_a.weight", "attn.wo_a.weight"},
+        {"attention.output_b.weight", "attn.wo_b.weight"},
+        {"shared_expert.gate.weight", "ffn.shared_experts.w1.weight"},
+        {"shared_expert.up.weight", "ffn.shared_experts.w3.weight"},
+        {"shared_expert.down.weight", "ffn.shared_experts.w2.weight"},
     };
     for (const auto& item : tensors)
     {
@@ -502,43 +489,6 @@ static Result<void> add_common_layer_tensors(WeightMapping& mapping, const Safet
             status = add_tensor(mapping, archive, target + item.first, source + item.second);
         if (!status)
             return status.error();
-    }
-    return {};
-}
-
-static Result<void> add_deepseek_projection(WeightMapping& mapping, const SafetensorsArchive& archive,
-                                            const std::string& target, const std::string& source, uint32_t flags)
-{
-    auto dtype = archive.tensor_dtype(source + ".weight");
-    if (!dtype)
-        return dtype.error();
-    auto tensor = dtype.value() == DType::Float8E4M3
-                      ? archive.load_float8_tensor(source + ".weight", source + ".scale")
-                      : archive.load_tensor(source + ".weight", flags);
-    if (!tensor)
-        return tensor.error();
-    mapping.emplace(target, std::move(tensor).value());
-    return {};
-}
-
-static Result<void> add_float8_layer_tensors(WeightMapping& mapping, const SafetensorsArchive& archive,
-                                             const std::string& source, const std::string& target)
-{
-    const std::pair<const char*, const char*> tensors[] = {
-        {"attention.query_a.weight", "attn.wq_a"},
-        {"attention.query_b.weight", "attn.wq_b"},
-        {"attention.key_value.weight", "attn.wkv"},
-        {"attention.output_a.weight", "attn.wo_a"},
-        {"attention.output_b.weight", "attn.wo_b"},
-        {"shared_expert.gate.weight", "ffn.shared_experts.w1"},
-        {"shared_expert.up.weight", "ffn.shared_experts.w3"},
-        {"shared_expert.down.weight", "ffn.shared_experts.w2"},
-    };
-    for (const auto& item : tensors)
-    {
-        auto ret = add_deepseek_projection(mapping, archive, target + item.first, source + item.second);
-        if (!ret)
-            return ret.error();
     }
     return {};
 }
@@ -573,10 +523,10 @@ Result<WeightMapping> DeepSeekV4ModelAdapter::map_weights(const ModelPackage& pa
     if (descriptor.model_type != "deepseek_v4")
         return Error{ErrorCode::UnsupportedModel, "unsupported DeepSeek model_type: " + descriptor.model_type};
 
-    auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
+    auto opened = open_weights(package);
     if (!opened)
         return opened.error();
-    SafetensorsArchive archive = std::move(opened).value();
+    const SafetensorsArchive& archive = *opened.value();
     auto dspark_status = validate_dspark(archive, descriptor);
     if (!dspark_status)
         return dspark_status.error();
@@ -610,9 +560,6 @@ Result<WeightMapping> DeepSeekV4ModelAdapter::map_weights(const ModelPackage& pa
         const std::string source = "layers." + std::to_string(layer_id) + ".";
         const std::string target = layer_prefix(layer_id);
         status = add_common_layer_tensors(mapping, archive, source, target);
-        if (!status)
-            return status.error();
-        status = add_float8_layer_tensors(mapping, archive, source, target);
         if (!status)
             return status.error();
 
@@ -669,7 +616,7 @@ Result<WeightMapping> DeepSeekV4ModelAdapter::map_weights(const ModelPackage& pa
                     if (!status)
                         return status.error();
                 }
-                status = add_deepseek_projection(mapping, archive, target + "attention.indexer.query.weight", source + "attn.indexer.wq_b");
+                status = add_tensor(mapping, archive, target + "attention.indexer.query.weight", source + "attn.indexer.wq_b.weight");
                 if (!status)
                     return status.error();
             }
@@ -696,9 +643,6 @@ Result<WeightMapping> DeepSeekV4ModelAdapter::map_weights(const ModelPackage& pa
         status = add_deepseek_float32(mapping, archive, target + "router.selection_bias", source + "ffn.gate.bias");
         if (!status)
             return status.error();
-        status = add_float8_layer_tensors(mapping, archive, source, target);
-        if (!status)
-            return status.error();
         status = add_experts(mapping, archive, source, target,
                              descriptor.expert_count, descriptor.hidden_size,
                              descriptor.intermediate_size, expert_flags);
@@ -706,7 +650,7 @@ Result<WeightMapping> DeepSeekV4ModelAdapter::map_weights(const ModelPackage& pa
             return status.error();
     }
 
-    status = add_deepseek_projection(mapping, archive, "speculative.main_projection.weight", "mtp.0.main_proj");
+    status = add_tensor(mapping, archive, "speculative.main_projection.weight", "mtp.0.main_proj.weight");
     if (!status)
         return status.error();
     status = add_tensor(mapping, archive, "speculative.main_norm.weight", "mtp.0.main_norm.weight");

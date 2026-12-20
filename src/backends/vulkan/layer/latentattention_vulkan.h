@@ -52,18 +52,23 @@ public:
 class LatentValueWork_vulkan
 {
 public:
-    LatentValueWork_vulkan();
-    ~LatentValueWork_vulkan();
+    LatentValueWork_vulkan() = default;
+    LatentValueWork_vulkan(LatentValueWork_vulkan&&) = default;
     // Publish the appended latent rows only after the segment fence.
     NCNN_MOE_NODISCARD bool commit() noexcept;
-    void abort() noexcept;
+    void reset() noexcept;
 
 private:
-    LatentValueWork_vulkan(const LatentValueWork_vulkan&);
-    LatentValueWork_vulkan& operator=(const LatentValueWork_vulkan&);
     friend class LatentAttention_vulkan;
-    class Implementation;
-    std::unique_ptr<Implementation> d;
+#if NCNN_MOE_WITH_VULKAN
+    // The live prefix stays readable until the segment publishes this append.
+    LayerCache* cache = nullptr;
+    uint32_t previous_tokens = 0;
+    uint32_t rows = 0;
+    std::shared_ptr<LatentCache_vulkan> state;
+    ncnn::VkMat grown;
+    ncnn::VkMat rope_staging;
+#endif
 };
 
 class LatentAttentionWork_vulkan

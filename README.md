@@ -137,6 +137,24 @@ int main(int argc, char** argv)
 }
 ```
 
+### Optional encoders
+
+Link `ncnn::moe_core` for text or externally computed embeddings. Pass valid
+token IDs to `Prefill::run` and supply [MultimodalPrefill](include/ncnn/moe/session.h)
+to replace selected rows. Each span contains contiguous float rows of width
+`model.descriptor().hidden_size`. Row indices are relative to the full input
+of this call, including when the runtime splits it into chunks. The caller
+owns the arrays until the call returns.
+
+Link `ncnn::moe_embeddings` for the built-in BMP, video frame and WAV methods.
+It includes the core dependency. The default `ncnn::moe` target includes both.
+When linking archives manually, put `ncnn_moe_embeddings` before `ncnn_moe`.
+
+Configure with `-DNCNN_MOE_BUILD_VISION=OFF` or `-DNCNN_MOE_BUILD_AUDIO=OFF`
+to omit either encoder. Both default to `ON`. The embeddings target exports
+`NCNN_MOE_WITH_VISION` and `NCNN_MOE_WITH_AUDIO` as 0 or 1. Disabled methods
+return `NCNN_MOE_ERR_UNSUPPORTED`. External embeddings work with both disabled.
+
 ## Tests
 
 ```bash

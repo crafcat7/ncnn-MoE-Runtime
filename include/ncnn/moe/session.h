@@ -82,7 +82,8 @@ struct SessionOptions
     bool use_speculative_context;
 };
 
-// contiguous prompt rows replaced by caller embeddings
+// Replaces contiguous rows starting at row_begin in this prefill call.
+// value_count counts floats. Each row must have hidden_size values.
 struct MultimodalEmbeddingSpan
 {
     MultimodalEmbeddingSpan()
@@ -96,7 +97,8 @@ struct MultimodalEmbeddingSpan
     uint32_t modality;
 };
 
-// multimodal prefill payload
+// The caller owns all arrays until run() returns. Later spans overwrite earlier
+// rows. Optional M-RoPE positions are (time, height, width) per input token.
 struct MultimodalPrefill
 {
     MultimodalPrefill()

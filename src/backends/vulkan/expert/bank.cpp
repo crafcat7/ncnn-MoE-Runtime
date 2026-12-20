@@ -852,6 +852,7 @@ bool ExpertBank_vulkan::record(const ncnn::VkMat& normalized, const ncnn::VkMat&
         if (intermediate.empty() || outputs.empty() || destination.empty())
             return false;
 
+        workspace.reserve(workspace.size() + 3);
         workspace.push_back(intermediate);
         workspace.push_back(outputs);
         workspace.push_back(destination);

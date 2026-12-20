@@ -262,16 +262,15 @@ void PleState_vulkan::complete_transaction() noexcept
 class GatedResidualWorkspace_vulkan::Implementation
 {
 public:
-    std::shared_ptr<const DeviceTensor_vulkan> normalized;
-    std::shared_ptr<const DeviceTensor_vulkan> shared;
+    std::shared_ptr<DeviceTensor_vulkan> normalized;
+    std::shared_ptr<DeviceTensor_vulkan> shared;
     ncnn::VkMat combined;
     ncnn::VkMat validation;
-    ActivationBuffer normalized_host;
 
     std::shared_ptr<VulkanContext> context;
     std::shared_ptr<GatedResidual_vulkan> post;
     std::shared_ptr<MoeCombine_vulkan> combiner;
-    std::shared_ptr<MoeCombinePending_vulkan> pending;
+    MoeCombinePending_vulkan pending;
     uint64_t pending_dispatches = 0;
     ActivationBuffer packed;
     std::vector<int32_t> history;
@@ -326,7 +325,7 @@ public:
         ncnn::VkMat branch = combined;
         if (branch.empty())
         {
-            if (!pending || !combiner || !combiner->record(*pending, branch, cmd, storage, uploads))
+            if (!combiner || !combiner->record(pending, branch, cmd, storage, uploads))
                 return false;
         }
         else
@@ -348,7 +347,6 @@ public:
         normalized.reset();
         shared.reset();
         combined.release();
-        normalized_host.clear();
         pending.reset();
         residual.release();
         injection.release();
@@ -416,7 +414,7 @@ bool GatedResidualWorkspace_vulkan::active() const noexcept
     return d->context && d->post && !d->residual.empty();
 }
 
-const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan::device_input() const noexcept
+std::shared_ptr<const DeviceTensor_vulkan> GatedResidualWorkspace_vulkan::device_input() const noexcept
 {
     return d->normalized;
 }
@@ -426,14 +424,9 @@ bool GatedResidualWorkspace_vulkan::combined() const noexcept
     return !d->combined.empty();
 }
 
-const std::shared_ptr<const DeviceTensor_vulkan>& GatedResidualWorkspace_vulkan::device_shared() const noexcept
+std::shared_ptr<const DeviceTensor_vulkan> GatedResidualWorkspace_vulkan::device_shared() const noexcept
 {
     return d->shared;
-}
-
-const ActivationBuffer& GatedResidualWorkspace_vulkan::host_input() const noexcept
-{
-    return d->normalized_host;
 }
 
 class GatedResidualLayer_vulkan::Implementation
@@ -940,7 +933,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                                         GatedResidualWorkspace_vulkan& workspace,
                                         std::string& error,
                                         Span<const int64_t> mrope_positions,
-                                        bool download_normalized,
+                                        ActivationBuffer* host_input,
                                         bool attn_only,
                                         const ExpertBank_vulkan* bank) const
 {
@@ -954,11 +947,13 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     uint32_t stride = 0;
     auto& packed = previous.packed;
     auto& history = previous.history;
-    if (impl.ple.enabled()
-        && ((!cache.ple_device_state && !cache.ple_convolution_state.empty())
-            || !ple_rows(*impl.weights, impl.ple, impl.ple.shard_ends, tokens, cache, packed, encoding, stride, history)))
+    if (impl.ple.enabled())
     {
-        return fail("PLE row selection or incompatible prefix");
+        if (!cache.ple)
+            cache.ple.reset(new PleCache);
+        if ((!cache.ple_device_state && !cache.ple->convolution.empty())
+            || !ple_rows(*impl.weights, impl.ple, impl.ple.shard_ends, tokens, cache, packed, encoding, stride, history))
+            return fail("PLE row selection or incompatible prefix");
     }
 
     auto transfer = impl.context->acquire_transfer_slot();
@@ -1252,7 +1247,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 return fail("Expert bank recording");
 
             ncnn::VkMat normalized_staging;
-            if (download_normalized)
+            if (host_input)
             {
                 if (!prepare_staging_batch(normalized_staging, tokens.size(), impl.hidden, slot.staging_allocator)
                     || !record_staging_download(normalized, tokens.size(), impl.hidden,
@@ -1271,7 +1266,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 return fail("route metadata staging");
             }
 
-            const bool defer_wait = decode && impl.async_decode && !download_normalized && !previous.pending
+            const bool defer_wait = decode && impl.async_decode && !host_input && previous.pending.empty()
                                     && !cache.transaction.active && !cache.transaction.window;
             if (defer_wait)
             {
@@ -1366,21 +1361,25 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 std::shared_ptr<DeviceTensor_vulkan> device_input, device_shared;
                 if (combined.empty())
                 {
-                    device_input = std::make_shared<DeviceTensor_vulkan>();
+                    // Both commands have retired. Reuse only unshared wrappers
+                    // and leave outstanding consumer views untouched.
+                    previous.pending.reset();
+                    device_input = previous.normalized.use_count() == 1 ? std::move(previous.normalized)
+                                                                        : std::make_shared<DeviceTensor_vulkan>();
                     if (!device_input->assign_completed(normalized, impl.context))
                         return fail_publication("normalized device publication");
                     if (impl.shared_ffn)
                     {
-                        device_shared = std::make_shared<DeviceTensor_vulkan>();
+                        device_shared = previous.shared.use_count() == 1 ? std::move(previous.shared)
+                                                                         : std::make_shared<DeviceTensor_vulkan>();
                         if (!device_shared->assign_completed(shared_output, impl.context))
                             return fail_publication("shared FFN device publication");
                     }
                 }
-                ActivationBuffer downloaded_normalized;
-                if (download_normalized)
+                if (host_input)
                 {
-                    downloaded_normalized.reset(tokens.size(), impl.hidden, false);
-                    if (!copy_staging_to_cpu_batch(normalized_staging, downloaded_normalized))
+                    host_input->reset(tokens.size(), impl.hidden, false);
+                    if (!copy_staging_to_cpu_batch(normalized_staging, *host_input))
                         return fail_publication("normalized activation download");
                 }
                 if (impl.delta ? !cur.delta.commit() : !cur.qsa.commit())
@@ -1391,7 +1390,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                     ple_state->d->slot = next_slot;
                     cache.ple_device_state = ple_state;
                     cache.ple_token_history.swap(history);
-                    cache.ple_first_slot = next_slot;
+                    cache.ple->first_slot = next_slot;
                     cache.device_allocated_size += ple_state->allocated_bytes() - old_ple_bytes;
                     if (cache.transaction.active && !cache.transaction.window)
                     {
@@ -1416,7 +1415,6 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 previous.normalized = std::move(device_input);
                 previous.shared = std::move(device_shared);
                 previous.combined = std::move(combined);
-                previous.normalized_host = std::move(downloaded_normalized);
                 previous.residual = std::move(residual);
                 previous.injection = std::move(ffn_inject);
             }
@@ -1436,7 +1434,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             auto& counters = impl.context->runtime_state();
             ++counters.compute_submissions;
             counters.batch_uploads += uploads;
-            counters.batch_downloads += !decode + download_normalized;
+            counters.batch_downloads += !decode + (host_input != nullptr);
             if (!previous.combined.empty())
                 counters.dispatches += 3;
             counters.dispatches += previous_dispatches + (impl.ple.enabled() ? 25 : 17) + shared_stats.dispatches;
@@ -1466,24 +1464,11 @@ bool GatedResidualLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan>
     if (!workspace.active())
         return false;
 
-    for (const auto& input : inputs)
-    {
-        const bool has_device = input.device && !input.device->empty();
-        const bool has_host = input.host && input.host->rows() != 0;
-        if (!has_device && !has_host)
-            return false;
-    }
-
     const bool has_shared = static_cast<bool>(shared);
-    auto pending = workspace.d->combiner->prepare(inputs, rows, columns, nullptr, std::move(shared));
-    if (!pending)
+    if (!workspace.d->pending.prepare(inputs, rows, columns, nullptr, std::move(shared)))
         return false;
 
-    Mutex& command_mutex = workspace.d->context->command_mutex();
-    command_mutex.lock();
-    workspace.d->pending = std::move(pending);
     workspace.d->pending_dispatches = inputs.size() + (has_shared ? 1 : 0);
-    command_mutex.unlock();
     return true;
 }
 

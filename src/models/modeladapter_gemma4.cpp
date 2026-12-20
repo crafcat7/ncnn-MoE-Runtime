@@ -3,7 +3,7 @@
 #include "json.h"
 #include "kernels/bfloat16.h"
 #include "modeladapter.h"
-#include "multimodal/mm.h"
+#include "mmconfig.h"
 #include "safetensors.h"
 #include "tensornames.h"
 #include "ncnn/moe/compat.h"
@@ -564,11 +564,10 @@ Result<WeightMapping> Gemma4ModelAdapter::map_weights(const ModelPackage& packag
 {
     if (descriptor.model_type != "gemma4")
         return Error{ErrorCode::UnsupportedModel, "unsupported Gemma4 model_type: " + descriptor.model_type};
-    auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path,
-                                           package.manifest.raw_json);
+    auto opened = open_weights(package);
     if (!opened)
         return opened.error();
-    SafetensorsArchive archive = std::move(opened).value();
+    const SafetensorsArchive& archive = *opened.value();
     WeightMapping mapping;
 
     Optional<SafetensorsArchive> mxfp4_archive;

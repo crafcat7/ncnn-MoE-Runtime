@@ -59,21 +59,20 @@ class AttentionWork_vulkan
 {
 public:
     AttentionWork_vulkan();
+    AttentionWork_vulkan(AttentionWork_vulkan&& other) noexcept;
     ~AttentionWork_vulkan();
     NCNN_MOE_NODISCARD bool commit() noexcept;
     void mark_submit_failed() noexcept;
     // The owner has drained/reset every referencing command and handled cache
     // publication or failure. Release all operands now, retain empty CPU slots.
     // As with recording, the caller holds the Context command mutex.
-    void retire() noexcept;
+    void reset() noexcept;
 #if NCNN_MOE_WITH_VULKAN
     // After the attention fence, keep the cache ticket for commit or abort.
     void release_scratch() noexcept;
 #endif
 
 private:
-    AttentionWork_vulkan(const AttentionWork_vulkan&);
-    AttentionWork_vulkan& operator=(const AttentionWork_vulkan&);
     friend class Attention_vulkan;
     class Implementation;
     std::unique_ptr<Implementation> d;
@@ -256,7 +255,7 @@ private:
     NCNN_MOE_NODISCARD bool record_decode(const ncnn::VkMat& query, const ncnn::VkMat& key,
                                           const ncnn::VkMat& value, uint64_t destination_count,
                                           ncnn::VkMat& output, ncnn::VkCompute& command,
-                                          std::vector<ncnn::VkMat>& workspace) const;
+                                          ncnn::VkMat& partial) const;
     NCNN_MOE_NODISCARD bool support_qkv_rope(size_t token_count) const noexcept;
 
     NCNN_MOE_NODISCARD bool record_native_qkv(const ncnn::VkMat& input,

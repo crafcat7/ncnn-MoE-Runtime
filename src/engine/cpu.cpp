@@ -64,73 +64,78 @@
 namespace ncnn {
 namespace moe {
 
-CpuTaskWorker::CpuTaskWorker(size_t maximum_outstanding_tasks)
-    : task_limit(std::max<size_t>(1, maximum_outstanding_tasks))
-{
-    worker = std::thread(&CpuTaskWorker::worker_loop, this);
-}
-
 CpuTaskWorker::~CpuTaskWorker()
 {
+    if (!worker.joinable()) return;
     mutex.lock();
     stop = true;
     mutex.unlock();
-    task_ready.broadcast();
-    if (worker.joinable())
-        worker.join();
+    ready.signal();
+    worker.join();
 }
 
-bool CpuTaskWorker::try_submit(CpuTaskFunc fn, void* userdata)
+bool CpuTaskWorker::try_submit(CpuTaskFunc fn, void* userdata) noexcept
 {
-    if (!fn)
-        return false;
+    if (!fn) return false;
+
     mutex.lock();
-    if (stop || outstanding_tasks >= task_limit)
+    if (task || stop)
     {
         mutex.unlock();
         return false;
     }
-    CpuTaskItem item;
-    item.fn = fn;
-    item.userdata = userdata;
-    tasks.push_back(item);
-    ++outstanding_tasks;
+    if (!worker.joinable())
+    {
+        try
+        {
+            worker = std::thread(&CpuTaskWorker::worker_loop, this);
+        }
+        catch (...)
+        {
+            mutex.unlock();
+            return false;
+        }
+    }
+    data = userdata;
+    task = fn;
     mutex.unlock();
-    task_ready.signal();
+    ready.signal();
     return true;
+}
+
+void CpuTaskWorker::wait() noexcept
+{
+    mutex.lock();
+    while (task)
+        finished.wait(mutex);
+    mutex.unlock();
 }
 
 void CpuTaskWorker::worker_loop()
 {
+    mutex.lock();
     for (;;)
     {
-        CpuTaskItem task;
-        task.fn = 0;
-        task.userdata = 0;
-        {
-            mutex.lock();
-            while (!stop && tasks.empty())
-                task_ready.wait(mutex);
-            if (stop && tasks.empty())
-            {
-                mutex.unlock();
-                return;
-            }
-            task = tasks.front();
-            tasks.pop_front();
-            mutex.unlock();
-        }
+        while (!task && !stop)
+            ready.wait(mutex);
+        if (!task) break;
+
+        // Keep the slot occupied until the callback publishes its result.
+        mutex.unlock();
         try
         {
-            task.fn(task.userdata);
+            task(data);
         }
         catch (...)
         {
+            // Callbacks report errors through their caller-owned result.
         }
         mutex.lock();
-        --outstanding_tasks;
-        mutex.unlock();
+        data = nullptr;
+        task = nullptr;
+        finished.signal();
     }
+    mutex.unlock();
 }
 
 static void append_name(std::string& names, const char* name)

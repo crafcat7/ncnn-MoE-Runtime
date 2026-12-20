@@ -743,28 +743,35 @@ bool VkGraphAllocator::sealed() const
 // --- VkStagingAllocator ------------------------------------------------------
 
 VkStagingAllocator::VkStagingAllocator(const ncnn::VulkanDevice* device, uint64_t _cache_limit)
-    : ncnn::VkStagingAllocator(device),
+    : ncnn::VkWeightStagingAllocator(device),
       cache_limit(_cache_limit)
 {
 }
 
+VkStagingAllocator::~VkStagingAllocator()
+{
+    clear();
+}
+
 ncnn::VkBufferMemory* VkStagingAllocator::fastMalloc(size_t size)
 {
-    ncnn::VkBufferMemory* buffer = ncnn::VkStagingAllocator::fastMalloc(size);
-    if (!buffer)
-        throw std::bad_alloc();
-
+    // Match ncnn's default 0.75 size ratio without a second free list.
     for (size_t i = 0; i < cached_count; ++i)
     {
-        if (cached_buffers[i].buffer != buffer)
+        const CachedBuffer& slot = cached_buffers[i];
+        ncnn::VkBufferMemory* buffer = slot.buffer;
+        const size_t capacity = buffer->capacity;
+        if (capacity < size || (static_cast<uint64_t>(capacity) * 3 >> 2) > size)
             continue;
 
-        cached_size -= cached_buffers[i].allocation_size;
+        cached_size -= slot.allocation_size;
         cached_buffers[i] = cached_buffers[--cached_count];
-        cached_buffers[cached_count] = CachedBuffer{};
         return buffer;
     }
 
+    ncnn::VkBufferMemory* buffer = ncnn::VkWeightStagingAllocator::fastMalloc(size);
+    if (!buffer)
+        throw std::bad_alloc();
     return buffer;
 }
 
@@ -775,41 +782,23 @@ void VkStagingAllocator::fastFree(ncnn::VkBufferMemory* buffer)
 
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(vkdev->vkdevice(), buffer->buffer, &req);
-    const uint64_t alloc_size = req.size;
-
-    if (cached_count == cached_buffers.size() || alloc_size > cache_limit - cached_size)
+    if (cached_count == cached_buffers.size() || req.size > cache_limit - cached_size)
         clear();
 
-    try
+    if (req.size > cache_limit)
     {
-        ncnn::VkStagingAllocator::fastFree(buffer);
-    }
-    catch (...)
-    {
-        // Safe fallback when ncnn's std::list insertion throws during noexcept teardown.
-        if (buffer->mapped_ptr)
-            vkUnmapMemory(vkdev->vkdevice(), buffer->memory);
-        vkDestroyBuffer(vkdev->vkdevice(), buffer->buffer, nullptr);
-        vkFreeMemory(vkdev->vkdevice(), buffer->memory, nullptr);
-        delete buffer;
+        ncnn::VkWeightStagingAllocator::fastFree(buffer);
         return;
     }
 
-    if (alloc_size > cache_limit)
-    {
-        clear();
-        return;
-    }
-
-    cached_buffers[cached_count++] = {buffer, alloc_size};
-    cached_size += alloc_size;
+    cached_buffers[cached_count++] = {buffer, req.size};
+    cached_size += req.size;
 }
 
 void VkStagingAllocator::clear()
 {
-    ncnn::VkStagingAllocator::clear();
-    cached_buffers.fill(CachedBuffer{});
-    cached_count = 0;
+    while (cached_count)
+        ncnn::VkWeightStagingAllocator::fastFree(cached_buffers[--cached_count].buffer);
     cached_size = 0;
 }
 

@@ -69,17 +69,60 @@ bool prepare_staging_batch(ncnn::VkMat& buf, size_t rows, uint32_t cols,
                            ncnn::VkAllocator* alloc, size_t elem_size)
 {
     buf.create(static_cast<int>(cols), static_cast<int>(rows), elem_size, alloc);
-    return !buf.empty() && buf.mapped_ptr() != nullptr;
+    if (!buf.empty())
+        return buf.mapped_ptr() != nullptr;
+
+    // VkMat::create() keeps the requested shape on allocation failure.
+    buf.release();
+    return false;
+}
+
+ncnn::VkMat aligned_row_view(const ncnn::VkMat& source,
+                             size_t first_row, size_t rows,
+                             ncnn::VkCompute& command,
+                             const ncnn::Option& option,
+                             const std::shared_ptr<VulkanContext>& context,
+                             std::vector<ncnn::VkMat>& retained,
+                             size_t reserve_size)
+{
+    // Storage descriptors may require stricter offset alignment than row byte stride.
+    ncnn::VkMat view = row_view(source, first_row, rows);
+    const size_t alignment = std::max<size_t>(4, context->device()->info.buffer_offset_alignment());
+    if (view.empty() || view.buffer_offset() % alignment == 0)
+        return view;
+    if (view.buffer_offset() % 4 != 0 || view.buffer_capacity() % 4 != 0)
+        return {};
+    if (retained.capacity() == 0 && reserve_size != 0)
+        retained.reserve(reserve_size);
+
+    ncnn::VkMat aligned;
+    command.record_clone(view, aligned, option);
+    if (aligned.empty())
+        return {};
+    retained.push_back(aligned);
+    return aligned;
+}
+
+bool record_row_copy(const ncnn::VkMat& source, ncnn::VkMat& destination,
+                     ncnn::VkCompute& command, const ncnn::Option& option)
+{
+    if (source.empty() || destination.empty() || source.buffer_offset() % 4 != 0
+        || destination.buffer_offset() % 4 != 0 || destination.buffer_capacity() % 4 != 0)
+        return false;
+
+    // Bind blob_vkallocator to destination.allocator so record_clone writes in place.
+    ncnn::Option copy_opt = option;
+    copy_opt.blob_vkallocator = destination.allocator;
+    const VkBuffer buffer = destination.buffer();
+    const size_t offset = destination.buffer_offset();
+    command.record_clone(source, destination, copy_opt);
+    return !destination.empty() && destination.buffer() == buffer && destination.buffer_offset() == offset;
 }
 
 bool record_mapped_upload(ncnn::VkMat& staging, ncnn::VkMat& dst,
                           ncnn::VkCompute& cmd, const ncnn::Option& opt)
 {
-    staging.allocator->flush(staging.data);
-    staging.data->access_flags = VK_ACCESS_HOST_WRITE_BIT;
-    staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
-
-    cmd.record_clone(staging, dst, opt);
+    cmd.record_clone(bind_host_in(staging), dst, opt);
     return !dst.empty();
 }
 
@@ -87,9 +130,7 @@ bool record_mapped_act_upload(ncnn::VkMat& staging, ncnn::VkMat& dst,
                               ncnn::VkCompute& cmd, ncnn::VulkanDevice* device,
                               const ncnn::Option& opt, DType src_dtype)
 {
-    staging.allocator->flush(staging.data);
-    staging.data->access_flags = VK_ACCESS_HOST_WRITE_BIT;
-    staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+    bind_host_in(staging);
 
     if (activation_variant(opt) == 0)
     {
@@ -118,12 +159,10 @@ bool fill_staging_upload(const ActivationBuffer& input, ncnn::VkMat& staging,
     if (!prepare_staging_batch(staging, input.rows(), input.columns(), alloc, elem_size))
         return false;
 
-    ncnn::Mat mapped = staging.mapped();
-    std::memcpy(mapped.data, input.bytes().data(), input.bytes().size());
+    const auto bytes = input.bytes();
+    std::memcpy(staging.mapped_ptr(), bytes.data(), bytes.size());
 
-    staging.allocator->flush(staging.data);
-    staging.data->access_flags = VK_ACCESS_HOST_WRITE_BIT;
-    staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+    bind_host_in(staging);
     return true;
 }
 
@@ -133,12 +172,9 @@ bool fill_staging_values(const void* src, size_t count, size_t elem_size,
     if (!prepare_staging_batch(staging, 1, static_cast<uint32_t>(count), alloc, elem_size))
         return false;
 
-    ncnn::Mat mapped = staging.mapped();
-    std::memcpy(mapped.data, src, count * elem_size);
+    std::memcpy(staging.mapped_ptr(), src, count * elem_size);
 
-    staging.allocator->flush(staging.data);
-    staging.data->access_flags = VK_ACCESS_HOST_WRITE_BIT;
-    staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+    bind_host_in(staging);
     return true;
 }
 
@@ -331,28 +367,16 @@ void record_pipeline(ncnn::VkCompute& cmd,
                      const ncnn::Pipeline* pipeline,
                      std::initializer_list<ncnn::VkMat> values,
                      std::initializer_list<unsigned char> flags,
-                     const std::vector<ncnn::vk_constant_type>& constants,
+                     Span<const ncnn::vk_constant_type> constants,
                      int w, int h, int c)
 {
-    // Keep the vector capacity across dispatches, but release all buffer references.
-    static thread_local std::vector<ncnn::VkMat> bindings;
-    static thread_local std::vector<unsigned char> readonly;
-    try
-    {
-        bindings.assign(values);
-        readonly.assign(flags);
-        ncnn::VkMat dispatcher;
-        dispatcher.w = w;
-        dispatcher.h = h;
-        dispatcher.c = c;
-        cmd.record_pipeline_readonly(pipeline, bindings, readonly, constants, dispatcher);
-    }
-    catch (...)
-    {
-        bindings.clear();
-        throw;
-    }
-    bindings.clear();
+    ncnn::VkMat dispatcher;
+    dispatcher.w = w;
+    dispatcher.h = h;
+    dispatcher.c = c;
+    cmd.record_pipeline_readonly(pipeline, values.begin(), static_cast<int>(values.size()),
+                                 flags.begin(), static_cast<int>(flags.size()),
+                                 constants.data(), static_cast<int>(constants.size()), dispatcher);
 }
 
 int wait_cmd(ncnn::VkCompute& cmd, const ncnn::VulkanDevice* probe_device,
@@ -705,9 +729,7 @@ void VulkanContext::release_resources() noexcept
         slot.route_offsets.release();
         slot.route_rows.release();
         slot.route_weights.release();
-        slot.rope_cosine.release();
-        slot.rope_sine.release();
-        slot.attention_mask.release();
+        slot.zero_mask.release();
         slot.attention_cache_key.release();
         slot.attention_cache_value.release();
     }
@@ -721,6 +743,7 @@ void VulkanContext::release_resources() noexcept
         }
     }
 
+    mask_staging.release();
     if (staging_alloc)
     {
         vkdev->reclaim_staging_allocator(staging_alloc);
@@ -1197,6 +1220,11 @@ std::vector<GpuInfo> get_gpu_infos()
     }
 
     return infos;
+}
+
+uint64_t get_vulkan_dispatches(const VulkanRuntimePtr& runtime) noexcept
+{
+    return runtime ? runtime->state.dispatches.load() : 0;
 }
 
 VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr& runtime) noexcept

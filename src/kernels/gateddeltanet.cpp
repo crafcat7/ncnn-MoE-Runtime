@@ -39,7 +39,7 @@ void prepare_conv_taps(const TensorData& weight,
     // The weights are immutable, so the [tap][channel] FP32 filter is cached
     // with the session state and rebuilt only when the geometry changes.
     assert(weight.element_count() >= static_cast<uint64_t>(kernel_size) * columns);
-    std::vector<float>& taps = cache.recurrent_conv_taps;
+    std::vector<float>& taps = cache.recurrent->taps;
     if (taps.size() == static_cast<size_t>(kernel_size) * columns)
         return;
     taps.resize(static_cast<size_t>(kernel_size) * columns);
@@ -57,9 +57,9 @@ void conv_rows(uint32_t kernel_size,
                size_t row_count,
                uint32_t columns)
 {
-    std::vector<float>& taps = cache.recurrent_conv_taps;
+    std::vector<float>& taps = cache.recurrent->taps;
     assert(taps.size() == static_cast<size_t>(kernel_size) * columns);
-    std::vector<float>& state = cache.recurrent_convolution;
+    float* state = cache.recurrent->state.data.data();
 
     // Batch prefill parallelizes over channels; one decode row stays serial.
     const uint32_t team_size = row_count > 1
@@ -69,7 +69,7 @@ void conv_rows(uint32_t kernel_size,
     const auto process_range = [&](uint32_t begin, uint32_t end) {
         if (kernel_size == 4)
         {
-            gdn_conv4(state.data(), values, value_stride, first, row_count,
+            gdn_conv4(state, values, value_stride, first, row_count,
                       begin, end, columns, taps.data());
             return;
         }
@@ -198,7 +198,7 @@ static void gdn_recurrence(const WeightStore& weights,
         {
             const uint32_t value_head = static_cast<uint32_t>(value_head_index);
             const uint32_t key_head = value_head / head_ratio;
-            float* recurrent = cache.recurrent_state.data()
+            float* recurrent = cache.recurrent->state.data.data() + cache.recurrent->state.convolution_size
                                + static_cast<size_t>(value_head) * plan.head_dimension
                                      * plan.value_head_dimension;
             float* memory_values = memory.data() + static_cast<size_t>(parallelize_value_heads ? value_head : 0) * plan.value_head_dimension;
@@ -620,8 +620,7 @@ bool forward_gated_delta_batch(const WeightStore& weights,
                 add_batch_inplace(entry.scratch->projected, *entry.hidden);
                 entry.output->swap(entry.scratch->projected);
             }
-            entry.cache->recurrent_convolution.clear();
-            entry.cache->recurrent_state.clear();
+            entry.cache->recurrent.reset();
             record_recurrent_cache_row(*entry.cache);
         }
         return true;

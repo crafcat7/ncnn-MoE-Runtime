@@ -4,7 +4,7 @@
 #include "internal/gputelemetry.h"
 #include "kernels/bfloat16.h"
 #include "models/json.h"
-#include "multimodal/mm.h"
+#include "models/mmconfig.h"
 #include "ncnn/moe/compat.h"
 #include "ncnn/moe/runtime.h"
 
@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <exception>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -1048,6 +1049,7 @@ private:
     bool native_text_supported;
     uint32_t model_context_limit;
     WorkerVisionInfo vision;
+    MmCfg media;
     std::unordered_map<std::string, WorkerSession> sessions;
     Mutex output_mutex;
     std::thread generation_thread;
@@ -1099,18 +1101,6 @@ private:
         vision_cache.clear();
     }
 
-    static uint32_t descriptor_context_limit(const MoeModelDescriptor& descriptor) noexcept
-    {
-        uint32_t maximum = 0;
-        for (size_t i = 0; i < descriptor.layers.size(); ++i)
-        {
-            const LayerDescriptor& layer = descriptor.layers[i];
-            if (layer.attention.kind != AttentionKind::None)
-                maximum = std::max(maximum, layer.attention.max_context_length);
-        }
-        return maximum;
-    }
-
     std::vector<int32_t> encode_text_ids(StringView text) const
     {
         std::vector<int32_t> tokens;
@@ -1131,8 +1121,42 @@ private:
         return (rc == NCNN_MOE_OK && tokens.size() == 1) ? tokens.front() : -1;
     }
 
-    void init_vision_metadata()
+    void init_media()
     {
+        if (model.descriptor().mm_cfg)
+            media = *model.descriptor().mm_cfg;
+#if NCNN_MOE_WITH_AUDIO || NCNN_MOE_WITH_VISION
+        const auto resolve = [&](int32_t& id, std::initializer_list<const char*> names) {
+            if (id >= 0)
+                return;
+            for (const char* name : names)
+            {
+                id = resolve_single_token(name);
+                if (id >= 0)
+                    return;
+            }
+        };
+#endif
+#if NCNN_MOE_WITH_AUDIO
+        if (media.in_mods & MmModAudio)
+        {
+            resolve(media.aud_start, {"<|audio>"});
+            resolve(media.aud_end, {"<audio|>"});
+            resolve(media.aud_tok, {"<|audio|>"});
+        }
+#else
+        media.in_mods &= ~MmModAudio;
+        media.out_mods &= ~MmModAudio;
+#endif
+#if NCNN_MOE_WITH_VISION
+        if (media.vis_mode != VisMode::None)
+        {
+            resolve(media.vis_start, {"<|vision_start|>", "<|image>", "<|vis_start|>"});
+            resolve(media.vis_end, {"<|vision_end|>", "<image|>", "<|vis_end|>"});
+            resolve(media.img_tok, {"<|image_pad|>", "<|image|>", "<image>"});
+            resolve(media.vid_tok, {"<|video_pad|>"});
+            resolve(media.vis_row, {"<|vis_sep|>"});
+        }
         const VisionTokens range = model.vision_tokens();
         if (!range.enabled())
             return;
@@ -1146,6 +1170,11 @@ private:
         vision.img_start_id = img_start;
         vision.img_end_id = img_end;
         vision.vis_row_id = vis_row;
+#else
+        media.in_mods &= ~(MmModImage | MmModVideo);
+        media.out_mods &= ~(MmModImage | MmModVideo);
+        media.vis_mode = VisMode::None;
+#endif
     }
 
     std::string pick_special_token(int32_t expected_id, const char* const* candidates, size_t count) const
@@ -1167,7 +1196,7 @@ private:
         const CompiledModel& compiled = model_compiled(model);
         const EffectiveOption& effective = compiled.opt;
         const ModelMemoryPlan& memory_plan = compiled.memory_plan;
-        const MmInfo& mm = model.mm_info();
+        const MmInfo mm = media.to_info();
 
         JsonObject model_json;
         model_json.add_string("model_type", descriptor.model_type);
@@ -1267,7 +1296,7 @@ private:
         if (message_views.empty())
             throw std::invalid_argument("messages must not be empty");
 
-        const MmCfg mm = model.descriptor().mm_cfg ? *model.descriptor().mm_cfg : MmCfg();
+        const MmCfg& mm = media;
         std::vector<WorkerImageSlot> slots;
         std::vector<WorkerMediaSlot> media_slots;
         std::string normalized = "[";
@@ -2254,16 +2283,14 @@ public:
     Worker(Runtime& _runtime, Model& _model)
         : runtime(_runtime),
           model(_model),
-          native_text_supported(false),
-          model_context_limit(0),
+          native_text_supported(!_model.stop_tokens().empty()),
+          model_context_limit(model_compiled(_model).max_context),
           gpu_telemetry_sampler(runtime.info(), model_compiled(_model).opt)
     {
         generation_running.init(0);
         cancel_requested.init(0);
-        model_context_limit = descriptor_context_limit(model.descriptor());
-        native_text_supported = !model.stop_tokens().empty();
         if (native_text_supported)
-            init_vision_metadata();
+            init_media();
         (void)telemetry_sampler.sample();
         emit_ready();
     }

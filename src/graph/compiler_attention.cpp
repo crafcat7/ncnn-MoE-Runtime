@@ -17,25 +17,18 @@ Result<void> compile_gated_residual_plan(const WeightStore& weights,
                                          GatedResidualPlan& plan)
 {
     const uint32_t expanded_size = descriptor.hyper_connection_multiplier * descriptor.hidden_size;
-    Result<void> status = assign_required_tensor(weights, prefix + "norm.weight", {expanded_size},
-                                                 descriptor.activation_dtype, plan.norm_weight);
+    Result<void> status = bind_tensor(weights, prefix + "norm.weight", {expanded_size}, descriptor.activation_dtype, plan.norm_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, prefix + "mix_down.weight",
-                                {descriptor.hyper_connection_low_rank, expanded_size},
-                                descriptor.activation_dtype, plan.mix_down_weight);
+    status = bind_linear(weights, prefix + "mix_down.weight", {descriptor.hyper_connection_low_rank, expanded_size}, plan.mix_down_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, prefix + "mix_up.weight",
-                                {expanded_size, descriptor.hyper_connection_low_rank},
-                                descriptor.activation_dtype, plan.mix_up_weight);
+    status = bind_linear(weights, prefix + "mix_up.weight", {expanded_size, descriptor.hyper_connection_low_rank}, plan.mix_up_weight);
     if (!status)
         return status.error();
     if (!with_injection)
         return {};
-    return bind_linear_tensor(weights, prefix + "inject.weight",
-                              {descriptor.hyper_connection_multiplier, expanded_size},
-                              descriptor.activation_dtype, plan.inject_weight);
+    return bind_linear(weights, prefix + "inject.weight", {descriptor.hyper_connection_multiplier, expanded_size}, plan.inject_weight);
 }
 
 Result<void> compile_ple_plan(CompiledModel& compiled,
@@ -60,44 +53,41 @@ Result<void> compile_ple_plan(CompiledModel& compiled,
     const uint32_t expanded_size = compiled.descriptor.hyper_connection_multiplier
                                    * compiled.descriptor.hidden_size;
     const uint32_t head_dimension = descriptor.embedding_dimension / head_count;
-    Result<void> status = bind_linear_tensor(compiled.weights, layer_name + "ple.key.weight",
-                                             {expanded_size, compiled.descriptor.hidden_size},
-                                             compiled.descriptor.activation_dtype, plan.key_weight);
+    Result<void> status = bind_linear(compiled.weights, layer_name + "ple.key.weight",
+                                      {expanded_size, compiled.descriptor.hidden_size}, plan.key_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(compiled.weights, layer_name + "ple.value.weight",
-                                {compiled.descriptor.hidden_size, compiled.descriptor.hidden_size},
-                                compiled.descriptor.activation_dtype, plan.value_weight);
+    status = bind_linear(compiled.weights, layer_name + "ple.value.weight",
+                         {compiled.descriptor.hidden_size, compiled.descriptor.hidden_size}, plan.value_weight);
     if (!status)
         return status.error();
-    status = assign_required_tensor(compiled.weights, layer_name + "ple.key_norm.weight", {expanded_size},
-                                    compiled.descriptor.activation_dtype, plan.key_norm_weight);
+    status = bind_tensor(compiled.weights, layer_name + "ple.key_norm.weight", {expanded_size},
+                         compiled.descriptor.activation_dtype, plan.key_norm_weight);
     if (!status)
         return status.error();
-    status = assign_required_tensor(compiled.weights, layer_name + "ple.query_norm.weight", {expanded_size},
-                                    compiled.descriptor.activation_dtype, plan.query_norm_weight);
+    status = bind_tensor(compiled.weights, layer_name + "ple.query_norm.weight", {expanded_size},
+                         compiled.descriptor.activation_dtype, plan.query_norm_weight);
     if (!status)
         return status.error();
-    status = assign_required_tensor(compiled.weights, layer_name + "ple.convolution_norm.weight",
-                                    {expanded_size}, compiled.descriptor.activation_dtype,
-                                    plan.convolution_norm_weight);
+    status = bind_tensor(compiled.weights, layer_name + "ple.convolution_norm.weight",
+                         {expanded_size}, compiled.descriptor.activation_dtype,
+                         plan.convolution_norm_weight);
     if (!status)
         return status.error();
-    status = assign_required_tensor(compiled.weights, layer_name + "ple.convolution.weight",
-                                    {expanded_size, 1, descriptor.convolution_kernel_size},
-                                    compiled.descriptor.activation_dtype, plan.convolution_weight);
+    status = bind_tensor(compiled.weights, layer_name + "ple.convolution.weight",
+                         {expanded_size, 1, descriptor.convolution_kernel_size},
+                         compiled.descriptor.activation_dtype, plan.convolution_weight);
     if (!status)
         return status.error();
-    status = assign_required_tensor(compiled.weights, layer_name + "ple.hash_multipliers",
-                                    {descriptor.ngram_size}, DType::Int64, plan.hash_multipliers);
+    status = bind_tensor(compiled.weights, layer_name + "ple.hash_multipliers",
+                         {descriptor.ngram_size}, DType::Int64, plan.hash_multipliers);
     if (!status)
         return status.error();
-    status = assign_required_tensor(compiled.weights, layer_name + "ple.head_vocabulary_sizes",
-                                    {head_count}, DType::Int64, plan.head_vocabulary_sizes);
+    status = bind_tensor(compiled.weights, layer_name + "ple.head_vocabulary_sizes",
+                         {head_count}, DType::Int64, plan.head_vocabulary_sizes);
     if (!status)
         return status.error();
-    status = assign_required_tensor(compiled.weights, layer_name + "ple.head_offsets",
-                                    {head_count}, DType::Int64, plan.head_offsets);
+    status = bind_tensor(compiled.weights, layer_name + "ple.head_offsets", {head_count}, DType::Int64, plan.head_offsets);
     if (!status)
         return status.error();
 
@@ -115,14 +105,14 @@ Result<void> compile_ple_plan(CompiledModel& compiled,
         {
             return Error{ErrorCode::InvalidModel, "invalid PLE embedding shard: " + name};
         }
-        auto valid_shard = require_linear_tensor(compiled.weights, name,
-                                                 {tensor.shape[0], head_dimension}, compiled.descriptor.activation_dtype);
-        if (!valid_shard)
-            return valid_shard.error();
+        TensorHandle shard_weight;
+        status = bind_linear(compiled.weights, name, {tensor.shape[0], head_dimension}, shard_weight);
+        if (!status)
+            return status;
         if (tensor.shape[0] > std::numeric_limits<uint64_t>::max() - embedding_rows)
             return Error{ErrorCode::InvalidModel, "PLE embedding row count overflows"};
         embedding_rows += tensor.shape[0];
-        plan.embedding_shards.push_back(handle);
+        plan.embedding_shards.push_back(shard_weight);
         plan.shard_ends.push_back(embedding_rows);
     }
     if (embedding_rows != descriptor.embedding_row_count)
@@ -154,11 +144,11 @@ Result<void> compile_ple_plan(CompiledModel& compiled,
     return {};
 }
 
-Result<void> compile_latent_attention(const WeightStore& weights,
-                                      const std::string& layer_name,
-                                      const MoeModelDescriptor& descriptor,
-                                      const AttentionDescriptor& attention,
-                                      AttentionBlockPlan& plan)
+static Result<void> compile_latent_attention(const WeightStore& weights,
+                                             const std::string& layer_name,
+                                             const MoeModelDescriptor& descriptor,
+                                             const AttentionDescriptor& attention,
+                                             AttentionBlockPlan& plan)
 {
     const bool latent_value = has_flag(attention.flags, AttentionDescriptorLatentValue);
     const uint32_t kv_width = latent_value
@@ -226,50 +216,50 @@ Result<void> compile_latent_attention(const WeightStore& weights,
     plan.rope_ntk_alpha = attention.rope_ntk_alpha;
     plan.rope_ntk_beta = attention.rope_ntk_beta;
 
-    Result<void> status = assign_required_tensor(weights, layer_name + "pre_attention_norm.weight", {descriptor.hidden_size}, descriptor.activation_dtype, plan.pre_attention_norm_weight);
+    Result<void> status = bind_tensor(weights, layer_name + "pre_attention_norm.weight", {descriptor.hidden_size}, descriptor.activation_dtype, plan.pre_attention_norm_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, layer_name + "attention.query_a.weight", {attention.query_lora_rank, descriptor.hidden_size}, attention.projection_weight_dtype, plan.query_a_weight);
+    status = bind_linear(weights, layer_name + "attention.query_a.weight", {attention.query_lora_rank, descriptor.hidden_size}, plan.query_a_weight);
     if (!status)
         return status.error();
-    status = assign_required_tensor(weights, layer_name + "attention.query_norm.weight", {attention.query_lora_rank}, descriptor.activation_dtype, plan.query_norm_weight);
+    status = bind_tensor(weights, layer_name + "attention.query_norm.weight", {attention.query_lora_rank}, descriptor.activation_dtype, plan.query_norm_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, layer_name + "attention.query_b.weight", {attention.head_count * attention.head_dimension, attention.query_lora_rank}, attention.projection_weight_dtype, plan.query_b_weight);
+    status = bind_linear(weights, layer_name + "attention.query_b.weight", {attention.head_count * attention.head_dimension, attention.query_lora_rank}, plan.query_b_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, layer_name + "attention.key_value.weight", {kv_width, descriptor.hidden_size}, attention.projection_weight_dtype, plan.key_value_weight);
+    status = bind_linear(weights, layer_name + "attention.key_value.weight", {kv_width, descriptor.hidden_size}, plan.key_value_weight);
     if (!status)
         return status.error();
-    status = assign_required_tensor(weights, layer_name + "attention.key_value_norm.weight", {latent_value ? attention.kv_lora_rank : attention.head_dimension}, descriptor.activation_dtype, plan.key_value_norm_weight);
+    status = bind_tensor(weights, layer_name + "attention.key_value_norm.weight", {latent_value ? attention.kv_lora_rank : attention.head_dimension}, descriptor.activation_dtype, plan.key_value_norm_weight);
     if (!status)
         return status.error();
     if (latent_value)
     {
-        status = bind_linear_tensor(weights, layer_name + "attention.query_b_absorbed.weight", {attention.head_count * plan.head_dimension, attention.query_lora_rank}, attention.projection_weight_dtype, plan.query_b_absorbed_weight);
+        status = bind_linear(weights, layer_name + "attention.query_b_absorbed.weight", {attention.head_count * plan.head_dimension, attention.query_lora_rank}, plan.query_b_absorbed_weight);
         if (!status)
             return status.error();
-        status = bind_linear_tensor(weights, layer_name + "attention.key_value_b.weight", {attention.head_count * (attention.qk_nope_head_dimension + attention.value_head_dimension), attention.kv_lora_rank}, attention.projection_weight_dtype, plan.key_value_b_weight);
+        status = bind_linear(weights, layer_name + "attention.key_value_b.weight", {attention.head_count * (attention.qk_nope_head_dimension + attention.value_head_dimension), attention.kv_lora_rank}, plan.key_value_b_weight);
         if (!status)
             return status.error();
-        status = bind_linear_tensor(weights, layer_name + "attention.output_a.weight", {attention.output_group_count * attention.output_lora_rank, plan.head_dimension}, attention.projection_weight_dtype, plan.output_a_weight);
+        status = bind_linear(weights, layer_name + "attention.output_a.weight", {attention.output_group_count * attention.output_lora_rank, plan.head_dimension}, plan.output_a_weight);
         if (!status)
             return status.error();
-        status = bind_linear_tensor(weights, layer_name + "attention.output.weight", {descriptor.hidden_size, attention.head_count * attention.value_head_dimension}, attention.projection_weight_dtype, plan.output_b_weight);
+        status = bind_linear(weights, layer_name + "attention.output.weight", {descriptor.hidden_size, attention.head_count * attention.value_head_dimension}, plan.output_b_weight);
         if (!status)
             return status.error();
         if (!has_flag(attention.flags, AttentionDescriptorOutputGate))
             return {};
-        return bind_linear_tensor(weights, layer_name + "attention.output_gate.weight", {attention.head_count, descriptor.hidden_size}, descriptor.activation_dtype, plan.output_gate_weight);
+        return bind_linear(weights, layer_name + "attention.output_gate.weight", {attention.head_count, descriptor.hidden_size}, plan.output_gate_weight);
     }
-    status = assign_required_tensor(weights, layer_name + "attention.sinks", {attention.head_count}, DType::Float32, plan.sinks);
+    status = bind_tensor(weights, layer_name + "attention.sinks", {attention.head_count}, DType::Float32, plan.sinks);
     if (!status)
         return status.error();
     const uint32_t group_input = attention.head_count * attention.head_dimension / attention.output_group_count;
-    status = bind_linear_tensor(weights, layer_name + "attention.output_a.weight", {attention.output_group_count * attention.output_lora_rank, group_input}, attention.projection_weight_dtype, plan.output_a_weight);
+    status = bind_linear(weights, layer_name + "attention.output_a.weight", {attention.output_group_count * attention.output_lora_rank, group_input}, plan.output_a_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, layer_name + "attention.output_b.weight", {descriptor.hidden_size, attention.output_group_count * attention.output_lora_rank}, attention.projection_weight_dtype, plan.output_b_weight);
+    status = bind_linear(weights, layer_name + "attention.output_b.weight", {descriptor.hidden_size, attention.output_group_count * attention.output_lora_rank}, plan.output_b_weight);
     if (!status)
         return status.error();
 
@@ -277,16 +267,16 @@ Result<void> compile_latent_attention(const WeightStore& weights,
         return {};
 
     const uint32_t compressor_multiplier = attention.compression_ratio == 4 ? 2 : 1;
-    status = assign_required_tensor(weights, layer_name + "attention.compressor.position", {attention.compression_ratio, compressor_multiplier * attention.head_dimension}, DType::Float32, plan.compressor_position);
+    status = bind_tensor(weights, layer_name + "attention.compressor.position", {attention.compression_ratio, compressor_multiplier * attention.head_dimension}, DType::Float32, plan.compressor_position);
     if (!status)
         return status.error();
-    status = assign_required_tensor(weights, layer_name + "attention.compressor.norm.weight", {attention.head_dimension}, descriptor.activation_dtype, plan.compressor_norm_weight);
+    status = bind_tensor(weights, layer_name + "attention.compressor.norm.weight", {attention.head_dimension}, descriptor.activation_dtype, plan.compressor_norm_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, layer_name + "attention.compressor.key_value.weight", {compressor_multiplier * attention.head_dimension, descriptor.hidden_size}, descriptor.activation_dtype, plan.compressor_key_value_weight);
+    status = bind_linear(weights, layer_name + "attention.compressor.key_value.weight", {compressor_multiplier * attention.head_dimension, descriptor.hidden_size}, plan.compressor_key_value_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, layer_name + "attention.compressor.gate.weight", {compressor_multiplier * attention.head_dimension, descriptor.hidden_size}, descriptor.activation_dtype, plan.compressor_gate_weight);
+    status = bind_linear(weights, layer_name + "attention.compressor.gate.weight", {compressor_multiplier * attention.head_dimension, descriptor.hidden_size}, plan.compressor_gate_weight);
     if (!status)
         return status.error();
 
@@ -294,29 +284,29 @@ Result<void> compile_latent_attention(const WeightStore& weights,
         return {};
     if (attention.index_head_count == 0 || attention.index_head_dimension == 0 || attention.index_top_k == 0)
         return Error{ErrorCode::InvalidModel, "ratio-4 compressed attention requires an indexer"};
-    status = assign_required_tensor(weights, layer_name + "attention.indexer.compressor.position", {attention.compression_ratio, 2 * attention.index_head_dimension}, DType::Float32, plan.indexer_compressor_position);
+    status = bind_tensor(weights, layer_name + "attention.indexer.compressor.position", {attention.compression_ratio, 2 * attention.index_head_dimension}, DType::Float32, plan.indexer_compressor_position);
     if (!status)
         return status.error();
-    status = assign_required_tensor(weights, layer_name + "attention.indexer.compressor.norm.weight", {attention.index_head_dimension}, descriptor.activation_dtype, plan.indexer_compressor_norm_weight);
+    status = bind_tensor(weights, layer_name + "attention.indexer.compressor.norm.weight", {attention.index_head_dimension}, descriptor.activation_dtype, plan.indexer_compressor_norm_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, layer_name + "attention.indexer.compressor.key_value.weight", {2 * attention.index_head_dimension, descriptor.hidden_size}, descriptor.activation_dtype, plan.indexer_compressor_key_value_weight);
+    status = bind_linear(weights, layer_name + "attention.indexer.compressor.key_value.weight", {2 * attention.index_head_dimension, descriptor.hidden_size}, plan.indexer_compressor_key_value_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, layer_name + "attention.indexer.compressor.gate.weight", {2 * attention.index_head_dimension, descriptor.hidden_size}, descriptor.activation_dtype, plan.indexer_compressor_gate_weight);
+    status = bind_linear(weights, layer_name + "attention.indexer.compressor.gate.weight", {2 * attention.index_head_dimension, descriptor.hidden_size}, plan.indexer_compressor_gate_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights, layer_name + "attention.indexer.query.weight", {attention.index_head_count * attention.index_head_dimension, attention.query_lora_rank}, attention.projection_weight_dtype, plan.indexer_query_weight);
+    status = bind_linear(weights, layer_name + "attention.indexer.query.weight", {attention.index_head_count * attention.index_head_dimension, attention.query_lora_rank}, plan.indexer_query_weight);
     if (!status)
         return status.error();
-    return bind_linear_tensor(weights, layer_name + "attention.indexer.weights.weight", {attention.index_head_count, descriptor.hidden_size}, descriptor.activation_dtype, plan.indexer_weights_weight);
+    return bind_linear(weights, layer_name + "attention.indexer.weights.weight", {attention.index_head_count, descriptor.hidden_size}, plan.indexer_weights_weight);
 }
 
-Result<void> compile_gated_delta_attention(const WeightStore& weights,
-                                           const std::string& layer_name,
-                                           const MoeModelDescriptor& descriptor,
-                                           const AttentionDescriptor& attention,
-                                           AttentionBlockPlan& plan)
+static Result<void> compile_gated_delta_attention(const WeightStore& weights,
+                                                  const std::string& layer_name,
+                                                  const MoeModelDescriptor& descriptor,
+                                                  const AttentionDescriptor& attention,
+                                                  AttentionBlockPlan& plan)
 {
     if (attention.head_count == 0
         || attention.kv_head_count == 0
@@ -354,76 +344,53 @@ Result<void> compile_gated_delta_attention(const WeightStore& weights,
     Result<void> status;
     if (descriptor.hyper_connection_kind != HyperConnectionKind::GatedResidual)
     {
-        status = assign_required_tensor(weights,
-                                        layer_name + "pre_attention_norm.weight",
-                                        {descriptor.hidden_size},
-                                        descriptor.activation_dtype,
-                                        plan.pre_attention_norm_weight);
+        status = bind_tensor(weights,
+                             layer_name + "pre_attention_norm.weight",
+                             {descriptor.hidden_size},
+                             descriptor.activation_dtype,
+                             plan.pre_attention_norm_weight);
         if (!status)
             return status.error();
     }
-    status = bind_linear_tensor(weights,
-                                layer_name + "attention.delta.qkv.weight",
-                                {convolution_size, descriptor.hidden_size},
-                                descriptor.activation_dtype,
-                                plan.delta_qkv_weight);
+    status = bind_linear(weights,
+                         layer_name + "attention.delta.qkv.weight",
+                         {convolution_size, descriptor.hidden_size},
+                         plan.delta_qkv_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights,
-                                layer_name + "attention.delta.z.weight",
-                                {value_size, descriptor.hidden_size},
-                                descriptor.activation_dtype,
-                                plan.delta_z_weight);
+    status = bind_linear(weights, layer_name + "attention.delta.z.weight", {value_size, descriptor.hidden_size}, plan.delta_z_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights,
-                                layer_name + "attention.delta.beta.weight",
-                                {attention.head_count, descriptor.hidden_size},
-                                descriptor.activation_dtype,
-                                plan.delta_beta_weight);
+    status = bind_linear(weights,
+                         layer_name + "attention.delta.beta.weight",
+                         {attention.head_count, descriptor.hidden_size},
+                         plan.delta_beta_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights,
-                                layer_name + "attention.delta.alpha.weight",
-                                {gate_size, descriptor.hidden_size},
-                                descriptor.activation_dtype,
-                                plan.delta_alpha_weight);
+    status = bind_linear(weights,
+                         layer_name + "attention.delta.alpha.weight",
+                         {gate_size, descriptor.hidden_size},
+                         plan.delta_alpha_weight);
     if (!status)
         return status.error();
-    status = assign_required_tensor(weights,
-                                    layer_name + "attention.delta.convolution.weight",
-                                    {convolution_size, 1, attention.convolution_kernel_size},
-                                    descriptor.activation_dtype,
-                                    plan.delta_convolution_weight);
+    status = bind_tensor(weights,
+                         layer_name + "attention.delta.convolution.weight",
+                         {convolution_size, 1, attention.convolution_kernel_size},
+                         descriptor.activation_dtype,
+                         plan.delta_convolution_weight);
     if (!status)
         return status.error();
     // Gate scalars and the head norm stay FP32 in some checkpoints.
-    status = bind_linear_tensor(weights,
-                                layer_name + "attention.delta.time_bias",
-                                {gate_size},
-                                descriptor.activation_dtype,
-                                plan.delta_time_bias);
+    status = bind_linear(weights, layer_name + "attention.delta.time_bias", {gate_size}, plan.delta_time_bias);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights,
-                                layer_name + "attention.delta.decay_log",
-                                {attention.head_count},
-                                descriptor.activation_dtype,
-                                plan.delta_decay_log);
+    status = bind_linear(weights, layer_name + "attention.delta.decay_log", {attention.head_count}, plan.delta_decay_log);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights,
-                                layer_name + "attention.delta.norm.weight",
-                                {attention.value_head_dimension},
-                                descriptor.activation_dtype,
-                                plan.delta_norm_weight);
+    status = bind_linear(weights, layer_name + "attention.delta.norm.weight", {attention.value_head_dimension}, plan.delta_norm_weight);
     if (!status)
         return status.error();
-    return bind_linear_tensor(weights,
-                              layer_name + "attention.output.weight",
-                              {descriptor.hidden_size, value_size},
-                              descriptor.activation_dtype,
-                              plan.output_weight);
+    return bind_linear(weights, layer_name + "attention.output.weight", {descriptor.hidden_size, value_size}, plan.output_weight);
 }
 
 static Result<void> assign_float_parameter(const WeightStore& weights,
@@ -439,14 +406,14 @@ static Result<void> assign_float_parameter(const WeightStore& weights,
         if (stored_dtype == DType::Float32 || stored_dtype == DType::BFloat16)
             preferred_dtype = stored_dtype;
     }
-    return assign_required_tensor(weights, name, shape, preferred_dtype, destination);
+    return bind_tensor(weights, name, shape, preferred_dtype, destination);
 }
 
-Result<void> compile_mamba2(const WeightStore& weights,
-                            const std::string& layer_name,
-                            const MoeModelDescriptor& descriptor,
-                            const AttentionDescriptor& attention,
-                            AttentionBlockPlan& plan)
+static Result<void> compile_mamba2(const WeightStore& weights,
+                                   const std::string& layer_name,
+                                   const MoeModelDescriptor& descriptor,
+                                   const AttentionDescriptor& attention,
+                                   AttentionBlockPlan& plan)
 {
     const Mamba2PlanSize mamba_size = mamba2_plan_size(attention.head_count,
                                                        attention.kv_head_count,
@@ -461,18 +428,17 @@ Result<void> compile_mamba2(const WeightStore& weights,
     plan.mamba_dt_min = attention.dt_min;
     plan.mamba_dt_max = attention.dt_max;
 
-    Result<void> status = assign_required_tensor(weights,
-                                                 layer_name + "pre_attention_norm.weight",
-                                                 {descriptor.hidden_size},
-                                                 descriptor.activation_dtype,
-                                                 plan.pre_attention_norm_weight);
+    Result<void> status = bind_tensor(weights,
+                                      layer_name + "pre_attention_norm.weight",
+                                      {descriptor.hidden_size},
+                                      descriptor.activation_dtype,
+                                      plan.pre_attention_norm_weight);
     if (!status)
         return status.error();
-    status = bind_linear_tensor(weights,
-                                layer_name + "attention.mamba.in_proj.weight",
-                                {mamba_size.in_proj_rows, descriptor.hidden_size},
-                                attention.projection_weight_dtype,
-                                plan.mamba_in_proj_weight);
+    status = bind_linear(weights,
+                         layer_name + "attention.mamba.in_proj.weight",
+                         {mamba_size.in_proj_rows, descriptor.hidden_size},
+                         plan.mamba_in_proj_weight);
     if (!status)
         return status.error();
     status = assign_float_parameter(weights,
@@ -520,18 +486,29 @@ Result<void> compile_mamba2(const WeightStore& weights,
                                     plan.mamba_norm_weight);
     if (!status)
         return status.error();
-    return bind_linear_tensor(weights,
-                              layer_name + "attention.output.weight",
-                              {descriptor.hidden_size, mamba_size.inner},
-                              attention.projection_weight_dtype,
-                              plan.output_weight);
+    return bind_linear(weights, layer_name + "attention.output.weight", {descriptor.hidden_size, mamba_size.inner}, plan.output_weight);
 }
 
-Result<void> compile_standard_attention(const WeightStore& weights, const std::string& layer_name,
-                                        const MoeModelDescriptor& descriptor, const LayerDescriptor& layer,
-                                        AttentionBlockPlan& plan)
+Result<void> compile_attention(const WeightStore& weights, const std::string& layer_name,
+                               const MoeModelDescriptor& descriptor, const LayerDescriptor& layer,
+                               AttentionBlockPlan& plan)
 {
     const AttentionDescriptor& attention = layer.attention;
+    if (layer.pre_attention_norm != NormType::RmsNorm
+        && layer.pre_attention_norm != NormType::LayerNorm
+        && !(descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual
+             && layer.pre_attention_norm == NormType::None))
+        return Error{ErrorCode::UnsupportedModel, "attention requires a pre-attention RMSNorm or LayerNorm"};
+    plan.norm_epsilon = descriptor.norm_epsilon;
+    plan.kv_cache_dtype = descriptor.kv_cache_dtype;
+
+    if (attention.kind == AttentionKind::MultiHeadLatent)
+        return compile_latent_attention(weights, layer_name, descriptor, attention, plan);
+    if (attention.kind == AttentionKind::GatedDeltaNet)
+        return compile_gated_delta_attention(weights, layer_name, descriptor, attention, plan);
+    if (attention.kind == AttentionKind::Mamba2)
+        return compile_mamba2(weights, layer_name, descriptor, attention, plan);
+
     plan.kind = AttentionKind::Standard;
     plan.head_count = attention.head_count;
     plan.kv_head_count = attention.kv_head_count;
@@ -608,108 +585,105 @@ Result<void> compile_standard_attention(const WeightStore& weights, const std::s
     const uint32_t query_size = attention.head_count * attention.head_dimension;
     const uint32_t key_value_size = attention.kv_head_count * attention.head_dimension;
     Result<void> ret;
-    if (layer.pre_attention_norm == NormType::RmsNorm)
+    if (layer.pre_attention_norm != NormType::None)
     {
-        ret = assign_required_tensor(weights, layer_name + "pre_attention_norm.weight", {descriptor.hidden_size}, descriptor.activation_dtype, plan.pre_attention_norm_weight);
+        ret = bind_tensor(weights, layer_name + "pre_attention_norm.weight", {descriptor.hidden_size}, descriptor.activation_dtype, plan.pre_attention_norm_weight);
+        if (!ret)
+            return ret;
+    }
+    if (layer.pre_attention_norm == NormType::LayerNorm)
+    {
+        ret = bind_tensor(weights, layer_name + "pre_attention_norm.bias", {descriptor.hidden_size}, descriptor.activation_dtype, plan.pre_attention_norm_bias);
         if (!ret)
             return ret.error();
     }
-    else if (layer.pre_attention_norm == NormType::LayerNorm)
-    {
-        ret = assign_required_tensor(weights, layer_name + "pre_attention_norm.weight", {descriptor.hidden_size}, descriptor.activation_dtype, plan.pre_attention_norm_weight);
-        if (!ret)
-            return ret.error();
-        ret = assign_required_tensor(weights, layer_name + "pre_attention_norm.bias", {descriptor.hidden_size}, descriptor.activation_dtype, plan.pre_attention_norm_bias);
-        if (!ret)
-            return ret.error();
-    }
-    ret = bind_linear_tensor(weights, layer_name + "attention.query.weight", {query_size, descriptor.hidden_size}, descriptor.activation_dtype, plan.query_weight);
+    ret = bind_linear(weights, layer_name + "attention.query.weight", {query_size, descriptor.hidden_size}, plan.query_weight);
     if (!ret)
         return ret.error();
     if (has_flag(attention.flags, AttentionDescriptorBias))
     {
-        ret = assign_required_tensor(weights, layer_name + "attention.query.bias", {query_size}, descriptor.activation_dtype, plan.query_bias);
+        ret = bind_tensor(weights, layer_name + "attention.query.bias", {query_size}, descriptor.activation_dtype, plan.query_bias);
         if (!ret)
             return ret.error();
     }
     if (has_flag(plan.flags, AttentionBlockQueryKeyNorm))
     {
-        ret = assign_required_tensor(weights, layer_name + "attention.query_norm.weight", {attention.head_dimension}, descriptor.activation_dtype, plan.query_norm_weight);
+        ret = bind_tensor(weights, layer_name + "attention.query_norm.weight", {attention.head_dimension}, descriptor.activation_dtype, plan.query_norm_weight);
         if (!ret)
             return ret.error();
     }
-    ret = bind_linear_tensor(weights, layer_name + "attention.key.weight", {key_value_size, descriptor.hidden_size}, descriptor.activation_dtype, plan.key_weight);
+    ret = bind_linear(weights, layer_name + "attention.key.weight", {key_value_size, descriptor.hidden_size}, plan.key_weight);
     if (!ret)
         return ret.error();
     if (has_flag(attention.flags, AttentionDescriptorBias))
     {
-        ret = assign_required_tensor(weights, layer_name + "attention.key.bias", {key_value_size}, descriptor.activation_dtype, plan.key_bias);
+        ret = bind_tensor(weights, layer_name + "attention.key.bias", {key_value_size}, descriptor.activation_dtype, plan.key_bias);
         if (!ret)
             return ret.error();
     }
     if (has_flag(plan.flags, AttentionBlockQueryKeyNorm))
     {
-        ret = assign_required_tensor(weights, layer_name + "attention.key_norm.weight", {attention.head_dimension}, descriptor.activation_dtype, plan.key_norm_weight);
+        ret = bind_tensor(weights, layer_name + "attention.key_norm.weight", {attention.head_dimension}, descriptor.activation_dtype, plan.key_norm_weight);
         if (!ret)
             return ret.error();
     }
-    ret = bind_linear_tensor(weights, layer_name + "attention.value.weight", {key_value_size, descriptor.hidden_size}, descriptor.activation_dtype, plan.value_weight);
+    ret = bind_linear(weights, layer_name + "attention.value.weight", {key_value_size, descriptor.hidden_size}, plan.value_weight);
     if (!ret)
         return ret.error();
     if (has_flag(attention.flags, AttentionDescriptorValueNorm))
     {
         plan.flags |= AttentionBlockValueNorm;
-        ret = assign_required_tensor(weights, layer_name + "attention.value_norm.weight", {attention.head_dimension}, descriptor.activation_dtype, plan.v_norm);
+        ret = bind_tensor(weights, layer_name + "attention.value_norm.weight", {attention.head_dimension}, descriptor.activation_dtype, plan.v_norm);
         if (!ret)
             return ret.error();
     }
     if (has_flag(attention.flags, AttentionDescriptorPostNorm))
     {
         plan.flags |= AttentionBlockPostNorm;
-        ret = assign_required_tensor(weights, layer_name + "post_attention_norm.weight", {descriptor.hidden_size}, descriptor.activation_dtype, plan.attn_post_norm);
+        ret = bind_tensor(weights, layer_name + "post_attention_norm.weight", {descriptor.hidden_size}, descriptor.activation_dtype, plan.attn_post_norm);
         if (!ret)
             return ret.error();
     }
     if (has_flag(attention.flags, AttentionDescriptorBias))
     {
-        ret = assign_required_tensor(weights, layer_name + "attention.value.bias", {key_value_size}, descriptor.activation_dtype, plan.value_bias);
+        ret = bind_tensor(weights, layer_name + "attention.value.bias", {key_value_size}, descriptor.activation_dtype, plan.value_bias);
         if (!ret)
             return ret.error();
     }
-    ret = bind_linear_tensor(weights, layer_name + "attention.output.weight", {descriptor.hidden_size, query_size}, descriptor.activation_dtype, plan.output_weight);
+    ret = bind_linear(weights, layer_name + "attention.output.weight", {descriptor.hidden_size, query_size}, plan.output_weight);
     if (!ret)
         return ret.error();
     if (has_flag(attention.flags, AttentionDescriptorBias))
     {
-        ret = assign_required_tensor(weights, layer_name + "attention.output.bias", {descriptor.hidden_size}, descriptor.activation_dtype, plan.output_bias);
+        ret = bind_tensor(weights, layer_name + "attention.output.bias", {descriptor.hidden_size}, descriptor.activation_dtype, plan.output_bias);
         if (!ret)
             return ret.error();
     }
     if (has_flag(plan.flags, AttentionBlockOutputGate))
     {
-        ret = bind_linear_tensor(weights, layer_name + "attention.output_gate.weight", {query_size, descriptor.hidden_size}, descriptor.activation_dtype, plan.output_gate_weight);
+        ret = bind_linear(weights, layer_name + "attention.output_gate.weight", {query_size, descriptor.hidden_size}, plan.output_gate_weight);
         if (!ret)
             return ret.error();
     }
     if (has_flag(plan.flags, AttentionBlockQsa))
     {
-        ret = bind_linear_tensor(weights,
-                                 layer_name + "attention.qsa.query_key.weight",
-                                 {(attention.index_head_count + 1) * attention.index_head_dimension,
-                                  descriptor.hidden_size},
-                                 descriptor.activation_dtype, plan.qsa_query_key_weight);
+        ret = bind_linear(weights,
+                          layer_name + "attention.qsa.query_key.weight",
+                          {(attention.index_head_count + 1) * attention.index_head_dimension,
+                           descriptor.hidden_size},
+                          plan.qsa_query_key_weight);
         if (!ret)
             return ret.error();
-        ret = assign_required_tensor(weights, layer_name + "attention.qsa.query_norm.weight", {attention.index_head_dimension}, descriptor.activation_dtype, plan.qsa_query_norm_weight);
+        ret = bind_tensor(weights, layer_name + "attention.qsa.query_norm.weight", {attention.index_head_dimension}, descriptor.activation_dtype, plan.qsa_query_norm_weight);
         if (!ret)
             return ret.error();
-        ret = assign_required_tensor(weights, layer_name + "attention.qsa.key_norm.weight", {attention.index_head_dimension}, descriptor.activation_dtype, plan.qsa_key_norm_weight);
+        ret = bind_tensor(weights, layer_name + "attention.qsa.key_norm.weight", {attention.index_head_dimension}, descriptor.activation_dtype, plan.qsa_key_norm_weight);
         if (!ret)
             return ret.error();
     }
     if (has_flag(plan.flags, AttentionBlockSink))
     {
-        ret = assign_required_tensor(weights, layer_name + "attention.sinks", {attention.head_count}, descriptor.activation_dtype, plan.sinks);
+        ret = bind_tensor(weights, layer_name + "attention.sinks", {attention.head_count}, descriptor.activation_dtype, plan.sinks);
         if (!ret)
             return ret.error();
     }

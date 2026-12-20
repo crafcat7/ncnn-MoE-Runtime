@@ -17,6 +17,8 @@
 namespace ncnn {
 namespace moe {
 
+static const char* const execution_failure_error_message = "session is unavailable after an execution failure; reset is required";
+
 inline void copy_session_error(char* dst, size_t capacity, const char* src)
 {
     if (!dst || capacity == 0)
@@ -51,6 +53,9 @@ inline int error_to_status_code(ErrorCode code)
     }
 }
 
+struct PromptRows;
+enum class LogitsOutput;
+
 // Execution state and scratch owned by Session.
 class SessionPrivate
 {
@@ -60,6 +65,7 @@ public:
 
     void init(std::shared_ptr<const CompiledModel> _compiled, const SessionOptions& opt);
     void clear();
+    void clear_progress();
 
     bool try_acquire_busy();
     int acquire(char* error = 0);
@@ -70,16 +76,19 @@ public:
     Span<const float> logits();
     int extract_logits(float* out, size_t capacity);
 
-    static uint32_t context_limit(const MoeModelDescriptor& descriptor) noexcept;
+    Result<void> check_input(const int32_t* ids, size_t count) const;
 
     Result<void> prefill_unlocked(const int32_t* input_ids,
                                   size_t count,
                                   const MultimodalPrefill* multimodal = 0,
                                   int compute_logits = 1);
 
-    Result<void> decode_unlocked(int32_t input_id, int compute_logits = 1);
+    // Execute a validated prompt or its remaining rows. The caller commits
+    // token counts only after every session in the request has succeeded.
+    Result<void> prefill_rows(Span<const int32_t> ids, uint64_t position, LogitsOutput output,
+                              const PromptRows* prompt = nullptr);
 
-    Result<SampledToken> sample_unlocked(const float* logits, size_t vocab_size, const SamplingOptions& opt);
+    Result<void> decode_unlocked(int32_t input_id, int compute_logits = 1);
 
     Result<void> generate_unlocked(const int32_t* input_ids,
                                    size_t count,
@@ -90,19 +99,6 @@ public:
                                    TokenTextDecodeFunc decode_text,
                                    void* decode_text_userdata,
                                    const MultimodalPrefill* multimodal = 0);
-
-    Result<void> generate_speculative(const GenerationOptions& opt,
-                                      GenerationResult* out_result,
-                                      TokenStreamFunc on_token,
-                                      void* on_token_userdata,
-                                      TokenTextDecodeFunc decode_text,
-                                      void* decode_text_userdata);
-
-    Result<bool> emit_token(StreamToken& token,
-                            TokenStreamFunc on_token,
-                            void* on_token_userdata,
-                            TokenTextDecodeFunc decode_text,
-                            void* decode_text_userdata);
 
     int reset_unlocked();
 
@@ -124,8 +120,8 @@ public:
     Sampler sampler;
     uint32_t prefill_chunk_size;
     bool use_speculative_context;
-    bool mrope_active;
-    int64_t mrope_next_position;
+    Optional<int64_t> mrope_next;
+    std::vector<int64_t> mrope;
     RuntimeMetricCounters metrics_base;
     bool metrics_valid;
     AtomicInt32 generation_active;
@@ -134,8 +130,6 @@ public:
     AtomicUint64 generation_start_us;
     AtomicUint64 generation_first_token_us;
     AtomicUint64 generation_elapsed_us;
-    std::vector<SampledToken> speculative_target_candidates;
-    std::vector<SampledToken> speculative_draft_candidates;
     char error_message[NCNN_MOE_SESSION_ERROR_CAPACITY];
 };
 

@@ -7,6 +7,7 @@
 #include "kernels/mxfp4.h"
 #include "ncnn/moe/platform.h"
 #include "storage/mappedfile.h"
+#include "storage/weightstore.h"
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>
@@ -459,21 +460,28 @@ static Result<Int4Info> int4_info(const SafetensorsArchive& archive,
     return info;
 }
 
+Result<SafetensorsArchive> SafetensorsArchive::from_gguf(const GgufArchive& source)
+{
+    auto tensors = gguf_model_tensors(source);
+    if (!tensors)
+        return tensors.error();
+    SafetensorsArchive archive;
+    archive.tensors = std::move(tensors).value();
+    archive.gguf_source = true;
+    return archive;
+}
+
 Result<SafetensorsArchive> SafetensorsArchive::open(const FilePath& root, StringView manifest_json)
 {
-    SafetensorsArchive archive;
     if (has_gguf_source(root))
     {
         auto source = GgufArchive::open(root);
         if (!source)
             return source.error();
-        auto tensors = gguf_model_tensors(source.value());
-        if (!tensors)
-            return tensors.error();
-        archive.tensors = std::move(tensors).value();
-        archive.gguf_source = true;
-        return archive;
+        return from_gguf(source.value());
     }
+
+    SafetensorsArchive archive;
     std::vector<FilePath> entries;
     if (!fs_list_directory(root, &entries))
         return Error{ErrorCode::IoError, "cannot enumerate model directory: " + root.string()};
@@ -540,12 +548,14 @@ const SafetensorInfo* SafetensorsArchive::find(const std::string& name) const no
     return nullptr;
 }
 
-bool SafetensorsArchive::contains_tensor(const std::string& name) const noexcept
+bool SafetensorsArchive::contains_tensor(const std::string& name, bool include_metadata) const noexcept
 {
     if (find(name))
         return true;
     const std::string prefix = source_quantized_prefix(name);
-    return !prefix.empty() && find(prefix + "qweight");
+    if (!prefix.empty() && find(prefix + "qweight"))
+        return true;
+    return include_metadata && (find(name + ".__int4_shape") || find(name + ".__int4_scales") || find(name + ".__int4_zeros") || find(name + ".__int4_g_idx") || find(name + ".__qnk_shape") || find(name + ".__qnk_columns") || find(name + ".__mxfp4_columns"));
 }
 
 bool SafetensorsArchive::has_native_quantized_tensors() const noexcept
@@ -1975,6 +1985,39 @@ Result<TensorData> SafetensorsArchive::load_float8_tensor(const std::string& wei
     return tensor;
 }
 
+static Result<TensorData> load_mxfp4_matrix(const SafetensorInfo& blocks, const SafetensorInfo& scales,
+                                            uint64_t block_offset, uint64_t scale_offset,
+                                            uint32_t rows, uint32_t columns, uint32_t flags)
+{
+    TensorData tensor;
+    tensor.dtype = DType::MxFp4;
+    tensor.shape = {rows, columns};
+    MxFp4FileStorage file;
+    file.blocks_path = blocks.path.string();
+    file.blocks_offset = block_offset;
+    file.blocks_size = static_cast<uint64_t>(rows) * columns / 2;
+    file.scales_path = scales.path.string();
+    file.scales_offset = scale_offset;
+    file.scales_size = static_cast<uint64_t>(rows) * columns / 32;
+    if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
+    {
+        tensor.mxfp4_file_storage = std::make_shared<MxFp4FileStorage>(std::move(file));
+        return tensor;
+    }
+    if (map_weight(tensor, file, true))
+        return tensor;
+
+    auto block_data = read_range(blocks.path, block_offset, file.blocks_size);
+    if (!block_data)
+        return block_data.error();
+    auto scale_data = read_range(scales.path, scale_offset, file.scales_size);
+    if (!scale_data)
+        return scale_data.error();
+    tensor.mxfp4_blocks.assign(block_data.value().data(), block_data.value().size());
+    tensor.mxfp4_scales.assign(scale_data.value().data(), scale_data.value().size());
+    return tensor;
+}
+
 Result<TensorData> SafetensorsArchive::load_mxfp4_tensor(const std::string& blocks_name, const std::string& scales_name, uint32_t rows, uint32_t columns, uint32_t flags) const
 {
     const SafetensorInfo* blocks = find(blocks_name);
@@ -2008,11 +2051,12 @@ Result<TensorData> SafetensorsArchive::load_mxfp4_tensor(const std::string& bloc
             return Error{ErrorCode::InvalidModel, "invalid GGUF MXFP4 blocks: " + blocks_name};
         return tensor;
     }
-    const SafetensorInfo* scales = scales_name.empty() && str_ends_with(blocks_name, ".weight")
-                                       ? find(blocks_name.substr(0, blocks_name.size() - 6) + "scale")
-                                       : find(scales_name);
+    const std::string scale = scales_name.empty() && str_ends_with(blocks_name, ".weight")
+                                  ? blocks_name.substr(0, blocks_name.size() - 6) + "scale"
+                                  : scales_name;
+    const SafetensorInfo* scales = find(scale);
     const SafetensorInfo* packed_blocks = find(packed_tensor_name(blocks_name));
-    const SafetensorInfo* packed_scales = find(packed_tensor_name(scales_name));
+    const SafetensorInfo* packed_scales = find(packed_tensor_name(scale));
     if ((packed_blocks == nullptr) != (packed_scales == nullptr))
     {
         return Error{ErrorCode::InvalidModel, "incomplete packed MXFP4 tensor pair: " + blocks_name};
@@ -2032,41 +2076,7 @@ Result<TensorData> SafetensorsArchive::load_mxfp4_tensor(const std::string& bloc
         return Error{ErrorCode::InvalidModel, "invalid packed MXFP4 tensor: " + blocks_name};
     }
 
-    TensorData tensor;
-    tensor.dtype = DType::MxFp4;
-    tensor.shape = {rows, columns};
-    if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
-    {
-        auto storage = std::make_shared<MxFp4FileStorage>();
-        storage->blocks_path = blocks->path.string();
-        storage->blocks_offset = blocks->offset;
-        storage->blocks_size = blocks->size;
-        storage->scales_path = scales->path.string();
-        storage->scales_offset = scales->offset;
-        storage->scales_size = scales->size;
-        tensor.mxfp4_file_storage = std::move(storage);
-        return tensor;
-    }
-
-    auto block_mapping = MappedFileRange::open(blocks->path, blocks->offset, blocks->size);
-    auto scale_mapping = MappedFileRange::open(scales->path, scales->offset, scales->size);
-    if (block_mapping && scale_mapping)
-    {
-        block_mapping.value()->prefault();
-        scale_mapping.value()->prefault();
-        tensor.mxfp4_blocks = block_mapping.value()->share_bytes();
-        tensor.mxfp4_scales = scale_mapping.value()->share_bytes();
-        return tensor;
-    }
-    auto block_data = read_range(blocks->path, blocks->offset, blocks->size);
-    auto scale_data = read_range(scales->path, scales->offset, scales->size);
-    if (!block_data)
-        return block_data.error();
-    if (!scale_data)
-        return scale_data.error();
-    tensor.mxfp4_blocks.assign(block_data.value().data(), block_data.value().size());
-    tensor.mxfp4_scales.assign(scale_data.value().data(), scale_data.value().size());
-    return tensor;
+    return load_mxfp4_matrix(*blocks, *scales, blocks->offset, scales->offset, rows, columns, flags);
 }
 
 Result<TensorData> SafetensorsArchive::load_mxfp4(const std::string& gate_blocks_name, const std::string& gate_scales_name,
@@ -2290,42 +2300,7 @@ Result<TensorData> SafetensorsArchive::load_mxfp4_expert(const std::string& bloc
     const SafetensorInfo* selected_scales = packed_scales ? packed_scales : scales;
     const uint64_t block_offset = selected_blocks->offset + (packed_blocks ? 0 : expert_id * block_size);
     const uint64_t scale_offset = selected_scales->offset + (packed_scales ? 0 : expert_id * scale_size);
-    TensorData tensor;
-    tensor.dtype = DType::MxFp4;
-    tensor.shape = {rows, columns};
-    if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
-    {
-        auto storage = std::make_shared<MxFp4FileStorage>();
-        storage->blocks_path = selected_blocks->path.string();
-        storage->blocks_offset = block_offset;
-        storage->blocks_size = block_size;
-        storage->scales_path = selected_scales->path.string();
-        storage->scales_offset = scale_offset;
-        storage->scales_size = scale_size;
-        tensor.mxfp4_file_storage = std::move(storage);
-        return tensor;
-    }
-
-    auto block_mapping = MappedFileRange::open(selected_blocks->path, block_offset, block_size);
-    auto scale_mapping = MappedFileRange::open(selected_scales->path, scale_offset, scale_size);
-    if (block_mapping && scale_mapping)
-    {
-        block_mapping.value()->prefault();
-        scale_mapping.value()->prefault();
-        tensor.mxfp4_blocks = block_mapping.value()->share_bytes();
-        tensor.mxfp4_scales = scale_mapping.value()->share_bytes();
-        return tensor;
-    }
-
-    auto block_data = read_range(selected_blocks->path, block_offset, block_size);
-    if (!block_data)
-        return block_data.error();
-    auto scale_data = read_range(selected_scales->path, scale_offset, scale_size);
-    if (!scale_data)
-        return scale_data.error();
-    tensor.mxfp4_blocks.assign(block_data.value().data(), block_data.value().size());
-    tensor.mxfp4_scales.assign(scale_data.value().data(), scale_data.value().size());
-    return tensor;
+    return load_mxfp4_matrix(*selected_blocks, *selected_scales, block_offset, scale_offset, rows, columns, flags);
 }
 
 } // namespace moe

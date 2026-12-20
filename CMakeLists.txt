@@ -9,6 +9,8 @@ project(ncnn_moe_runtime VERSION 0.1.0 LANGUAGES CXX)
 option(NCNN_BUILD_MOE_RUNTIME "Build the ncnn MoE transformer runtime" ON)
 option(NCNN_MOE_BUILD_TESTS "Build ncnn_moe tests" ON)
 option(NCNN_MOE_BUILD_EXAMPLES "Build ncnn_moe examples" ON)
+option(NCNN_MOE_BUILD_VISION "Build image and video encoders and the visual decoder" ON)
+option(NCNN_MOE_BUILD_AUDIO "Build the audio encoder" ON)
 option(NCNN_MOE_ENABLE_MSVC_MP "Enable MSVC multiprocessor compilation" ON)
 option(NCNN_MOE_ENABLE_LTO "Enable Release LTO (smaller worker, much larger static .lib)" OFF)
 option(NCNN_MOE_SIZE_OPTIMIZE_COLD_PATHS "Compile loading, planning and worker code for size in Release" ON)
@@ -130,6 +132,7 @@ set(NCNN_MOE_SOURCES
     src/engine/executor_speculative.cpp
     src/engine/expert.cpp
     src/engine/expertbackend.cpp
+    src/engine/generator.cpp
     src/engine/memorysnapshot.cpp
     src/engine/modelloader.cpp
     src/engine/platform.cpp
@@ -142,7 +145,6 @@ set(NCNN_MOE_SOURCES
     src/graph/compiler_attention.cpp
     src/graph/compiler_ffn.cpp
     src/graph/compiler_speculative.cpp
-    src/graph/graph.cpp
     src/graph/graphmemory.cpp
     src/graph/memoryplan.cpp
     src/graph/resourceplan.cpp
@@ -200,10 +202,6 @@ set(NCNN_MOE_SOURCES
     src/models/ggufmodel_qwen.cpp
     src/models/ggufmodel_qwen3.cpp
     src/models/tokenizer.cpp
-    # Multimodal
-    src/multimodal/vit.cpp
-    src/multimodal/audio.cpp
-    src/multimodal/mm.cpp
     # Storage
     src/storage/expertcache.cpp
     src/storage/expertresidency.cpp
@@ -460,9 +458,8 @@ endif()
 # ==============================================================================
 # Public target interface
 # ==============================================================================
-# Expose only public headers through ncnn::moe.
-add_library(ncnn::moe ALIAS ncnn_moe)
-set_target_properties(ncnn_moe PROPERTIES EXPORT_NAME moe)
+add_library(ncnn::moe_core ALIAS ncnn_moe)
+set_target_properties(ncnn_moe PROPERTIES EXPORT_NAME moe_core)
 
 target_compile_features(ncnn_moe PUBLIC cxx_std_11)
 target_include_directories(ncnn_moe
@@ -667,6 +664,34 @@ if(NOT NCNN_MOE_WITH_VULKAN)
     source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES src/backends/vulkan/stub.cpp)
 endif()
 
+# Encoders use the runtime's existing tensor readers and CPU operators. Core
+# clients can supply embeddings directly without linking any media code.
+add_library(ncnn_moe_embeddings STATIC src/multimodal/embeddings.cpp)
+if(NCNN_MOE_BUILD_VISION)
+    target_sources(ncnn_moe_embeddings PRIVATE src/multimodal/mm.cpp src/multimodal/vit.cpp)
+endif()
+if(NCNN_MOE_BUILD_AUDIO)
+    target_sources(ncnn_moe_embeddings PRIVATE src/multimodal/audio.cpp)
+endif()
+target_include_directories(ncnn_moe_embeddings PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(ncnn_moe_embeddings
+    PRIVATE
+        NCNN_MOE_WITH_NCNN=$<BOOL:${NCNN_MOE_WITH_NCNN}>
+        NCNN_MOE_WITH_VULKAN=$<BOOL:${NCNN_MOE_WITH_VULKAN}>
+    PUBLIC
+        NCNN_MOE_WITH_VISION=$<BOOL:${NCNN_MOE_BUILD_VISION}>
+        NCNN_MOE_WITH_AUDIO=$<BOOL:${NCNN_MOE_BUILD_AUDIO}>)
+target_link_libraries(ncnn_moe_embeddings PUBLIC ncnn::moe_core)
+ncnn_moe_optimize_target(ncnn_moe_embeddings)
+add_library(ncnn::moe_embeddings ALIAS ncnn_moe_embeddings)
+set_target_properties(ncnn_moe_embeddings PROPERTIES EXPORT_NAME moe_embeddings)
+
+# Preserve the original SDK target for consumers of Model::encode_*.
+add_library(ncnn_moe_sdk INTERFACE)
+target_link_libraries(ncnn_moe_sdk INTERFACE ncnn::moe_embeddings)
+add_library(ncnn::moe ALIAS ncnn_moe_sdk)
+set_target_properties(ncnn_moe_sdk PROPERTIES EXPORT_NAME moe)
+
 # ==============================================================================
 # Runtime Vulkan shaders
 # ==============================================================================
@@ -726,7 +751,6 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/qsa_attention.comp
         src/kernels/vulkan/qsa_attention_prefill.comp
         src/kernels/vulkan/qsa_attention_merge.comp
-        src/kernels/vulkan/qsa_copy.comp
         src/kernels/vulkan/activation_rms_norm.comp
         src/kernels/vulkan/hyper_connection_project.comp
         src/kernels/vulkan/hyper_connection_mix.comp
@@ -765,7 +789,6 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/fp32_to_f16.comp
         src/kernels/vulkan/qnk_matrix_decode_f16.comp
         src/kernels/vulkan/qnk_swiglu.comp
-        src/kernels/vulkan/qnk_swiglu_grouped.comp
         src/kernels/vulkan/host_offload.comp
         src/kernels/vulkan/host_offload_accum.comp
     )
@@ -835,7 +858,7 @@ if(NCNN_MOE_BUILD_TESTS)
         tests/testutil.cpp
         tests/modeladapter_fixture.cpp
     )
-    target_link_libraries(ncnn_moe_testutil PUBLIC ncnn::moe)
+    target_link_libraries(ncnn_moe_testutil PUBLIC ncnn::moe_core)
     target_include_directories(ncnn_moe_testutil PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
@@ -863,11 +886,14 @@ if(NCNN_MOE_BUILD_TESTS)
     ncnn_moe_add_test(session_alloc)
     set_tests_properties(ncnn_moe_session_alloc PROPERTIES TIMEOUT 60)
     ncnn_moe_add_test(models)
-    ncnn_moe_add_test(multimodal)
+    if(NCNN_MOE_BUILD_VISION AND NCNN_MOE_BUILD_AUDIO)
+        ncnn_moe_add_test(multimodal)
+        target_link_libraries(ncnn_moe_multimodal_test PRIVATE ncnn::moe_embeddings)
+    endif()
 
     foreach(NCNN_MOE_MODEL_TEST IN ITEMS qwen3 qwen_dense gguf_tokenizer)
         add_executable(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test tests/test_${NCNN_MOE_MODEL_TEST}.cpp)
-        target_link_libraries(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE ncnn::moe)
+        target_link_libraries(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE ncnn::moe_core)
         target_compile_features(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE cxx_std_11)
         target_compile_definitions(ncnn_moe_${NCNN_MOE_MODEL_TEST}_test PRIVATE
             NCNN_MOE_WITH_NCNN=$<BOOL:${NCNN_MOE_WITH_NCNN}>
@@ -900,7 +926,7 @@ if(NCNN_MOE_BUILD_TESTS)
 
     # Model-driven JSONL harness; run manually against a tokenizer package.
     add_executable(ncnn_moe_tokenizer_test tests/test_tokenizer.cpp)
-    target_link_libraries(ncnn_moe_tokenizer_test PRIVATE ncnn::moe)
+    target_link_libraries(ncnn_moe_tokenizer_test PRIVATE ncnn::moe_core)
     target_include_directories(ncnn_moe_tokenizer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
     add_test(
@@ -972,7 +998,7 @@ write_basic_package_version_file(
     VERSION ${PROJECT_VERSION}
     COMPATIBILITY SameMajorVersion
 )
-install(TARGETS ncnn_moe
+install(TARGETS ncnn_moe ncnn_moe_embeddings ncnn_moe_sdk
     EXPORT ncnn_moeTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}

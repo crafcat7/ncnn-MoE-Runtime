@@ -71,6 +71,7 @@ public:
 
     VisionTokens vision_tokens() const;
 
+    // Reports the checkpoint's modalities independently of the linked encoders.
     const MmInfo& mm_info() const;
 
     // encode plain UTF-8 text without chat framing
@@ -90,20 +91,17 @@ public:
     // return 0 if success
     int decode_token(int32_t token_id, std::string* pending, std::string* out_text, bool final = false) const;
 
-    // encode uncompressed 24/32-bit BMP image
-    // return 0 if success
+    // The media methods below require ncnn::moe_embeddings or ncnn::moe.
+    // Encodes an uncompressed 24-bit or 32-bit BMP image.
     int encode_bmp(const uint8_t* bmp_data, size_t bmp_size, VisOut* out) const;
 
-    // encode sequence of uncompressed 24/32-bit BMP frames
-    // return 0 if success
+    // Encodes a sequence of uncompressed 24-bit or 32-bit BMP frames.
     int encode_bmp_frames(const uint8_t* const* frames, const size_t* frame_sizes, size_t frame_count, VisOut* out) const;
 
-    // decode discrete visual codes into 24-bit BMP buffer
-    // return 0 if success
+    // Decodes discrete visual codes into a 24-bit BMP buffer.
     int decode_bmp(const int32_t* codes, size_t code_count, uint32_t h, uint32_t w, std::vector<uint8_t>* out_bmp) const;
 
-    // encode uncompressed 16-bit PCM WAV audio
-    // return 0 if success
+    // Encodes uncompressed 16-bit PCM WAV audio.
     int encode_wav(const uint8_t* wav_data, size_t wav_size, AudOut* out) const;
 
 private:

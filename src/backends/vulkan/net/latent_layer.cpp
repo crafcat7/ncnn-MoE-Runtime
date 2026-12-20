@@ -35,7 +35,7 @@ public:
     HyperConnectionMix_vulkan mix;
     ActivationBuffer pending;
     std::shared_ptr<const DeviceTensor_vulkan> pending_device;
-    std::shared_ptr<MoeCombinePending_vulkan> pending_combine;
+    MoeCombinePending_vulkan pending_combine;
 
     static void prepare_host(ActivationBuffer& buffer, size_t rows, uint32_t columns)
     {
@@ -53,7 +53,8 @@ public:
         bytes += static_cast<uint64_t>(routes.batches.capacity()) * sizeof(ExpertBatch)
                  + static_cast<uint64_t>(routes.route_scratch.capacity()) * sizeof(std::vector<ExpertRoute>)
                  + static_cast<uint64_t>(routes.scores.capacity()) * sizeof(float)
-                 + static_cast<uint64_t>(routes.selected.capacity()) * sizeof(RouteCandidate);
+                 + static_cast<uint64_t>(routes.selected.capacity()) * sizeof(RouteCandidate)
+                 + static_cast<uint64_t>(routes.group_scores.capacity()) * sizeof(std::pair<float, uint32_t>);
         for (const auto& batch : routes.batches)
             bytes += static_cast<uint64_t>(batch.routes.capacity()) * sizeof(ExpertRoute);
         for (const auto& scratch : routes.route_scratch)
@@ -77,9 +78,9 @@ public:
                        std::vector<ncnn::VkMat>& combine_storage,
                        uint64_t& combine_uploads)
     {
-        if (pending_combine)
+        if (!pending_combine.empty())
         {
-            if (!combiner || !combiner->record(*pending_combine, uploaded, cmd, combine_storage, combine_uploads))
+            if (!combiner || !combiner->record(pending_combine, uploaded, cmd, combine_storage, combine_uploads))
                 return false;
         }
         else if (pending_device)
@@ -296,7 +297,7 @@ bool LatentLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             return false;
         }
 
-        if (previous.pending_combine)
+        if (!previous.pending_combine.empty())
             state.batch_uploads += combine_uploads;
         previous.context = context;
         previous.ffn_post = ffn_hyper;
@@ -341,15 +342,13 @@ bool LatentLayer_vulkan::defer_combine(Span<const MoeCombineInput_vulkan> inputs
         return false;
     }
 
-    auto pending = workspace.d->combiner->prepare(inputs, rows, columns, shared_host, std::move(shared_device));
-    if (!pending)
+    if (!workspace.d->pending_combine.prepare(inputs, rows, columns, shared_host, std::move(shared_device)))
         return false;
 
     Mutex& command_mutex = workspace.d->context->command_mutex();
     command_mutex.lock();
     workspace.d->pending.clear();
     workspace.d->pending_device.reset();
-    workspace.d->pending_combine = std::move(pending);
     command_mutex.unlock();
     return true;
 }
@@ -429,7 +428,7 @@ bool LatentLayer_vulkan::materialize_hidden(LatentLayerWorkspace_vulkan& workspa
         if (!copy_staging_to_cpu_batch(slot.download, impl.hidden_host))
             return false;
         hidden.swap(impl.hidden_host);
-        if (impl.pending_combine)
+        if (!impl.pending_combine.empty())
             state.batch_uploads += combine_uploads;
 
         // Release buffers under the allocator's command mutex; operator owners
@@ -539,7 +538,7 @@ bool LatentLayer_vulkan::finish(LatentLayerWorkspace_vulkan& workspace,
         }
 
         hidden.swap(impl.hidden_host);
-        if (impl.pending_combine)
+        if (!impl.pending_combine.empty())
             state.batch_uploads += combine_uploads;
 
         // Release buffers under the allocator's command mutex; operator owners

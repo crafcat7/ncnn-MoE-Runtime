@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <limits>
+#include <new>
 #include <utility>
 
 namespace ncnn {
@@ -10,50 +11,39 @@ namespace moe {
 
 // --- DeviceTensor_vulkan -----------------------------------------------------
 
-class DeviceTensor_vulkan::Impl
-{
-public:
-    std::shared_ptr<VulkanContext> context;
-    // Null marks a completed unpacked FP32 tensor; non-null tracks a pending graph.
-    std::shared_ptr<CommandGraphState_vulkan> graph;
-    ncnn::VkMat value;
-    size_t rows = 0;
-    uint32_t columns = 0;
-};
-
-DeviceTensor_vulkan::DeviceTensor_vulkan()
-{
-}
-
-DeviceTensor_vulkan::~DeviceTensor_vulkan()
-{
-}
-
 DeviceTensor_vulkan::DeviceTensor_vulkan(DeviceTensor_vulkan&& other) noexcept
-    : d(std::move(other.d))
 {
+    *this = std::move(other);
 }
 
 DeviceTensor_vulkan& DeviceTensor_vulkan::operator=(DeviceTensor_vulkan&& other) noexcept
 {
     if (this != &other)
-        d = std::move(other.d);
+    {
+        mat = other.mat;
+        other.mat.release();
+        owner = std::move(other.owner);
+        graph = std::move(other.graph);
+        h = other.h;
+        w = other.w;
+        other.h = other.w = 0;
+    }
     return *this;
 }
 
 bool DeviceTensor_vulkan::empty() const noexcept
 {
-    return !d || d->value.empty();
+    return mat.empty();
 }
 
 size_t DeviceTensor_vulkan::rows() const noexcept
 {
-    return d ? d->rows : 0;
+    return h;
 }
 
 uint32_t DeviceTensor_vulkan::columns() const noexcept
 {
-    return d ? d->columns : 0;
+    return w;
 }
 
 bool DeviceTensor_vulkan::assign_completed(const ncnn::VkMat& val, std::shared_ptr<VulkanContext> ctx)
@@ -61,69 +51,58 @@ bool DeviceTensor_vulkan::assign_completed(const ncnn::VkMat& val, std::shared_p
     if (!ctx || val.empty() || (val.dims != 1 && val.dims != 2)
         || val.elempack != 1 || val.elemsize != sizeof(float))
     {
-        d.reset();
+        *this = DeviceTensor_vulkan();
         return false;
     }
 
-    auto impl = std::unique_ptr<Impl>(new Impl());
-    impl->context = std::move(ctx);
-    impl->value = val;
-    impl->rows = val.dims == 1 ? 1 : static_cast<size_t>(val.h);
-    impl->columns = static_cast<uint32_t>(val.w);
-    d = std::move(impl);
+    mat = val;
+    owner = std::move(ctx);
+    graph.reset();
+    h = val.dims == 1 ? 1 : static_cast<size_t>(val.h);
+    w = static_cast<uint32_t>(val.w);
     return true;
 }
 
 void DeviceTensor_vulkan::assign_pending(const ncnn::VkMat& val, size_t rows, uint32_t cols,
                                          std::shared_ptr<VulkanContext> ctx,
-                                         std::shared_ptr<CommandGraphState_vulkan> graph)
+                                         std::shared_ptr<CommandGraphState_vulkan> state)
 {
-    auto impl = std::unique_ptr<Impl>(new Impl());
-    impl->context = std::move(ctx);
-    impl->graph = std::move(graph);
-    impl->value = val;
-    impl->rows = rows;
-    impl->columns = cols;
-    d = std::move(impl);
+    mat = val;
+    owner = std::move(ctx);
+    graph = std::move(state);
+    h = rows;
+    w = cols;
 }
 
 const ncnn::VkMat* DeviceTensor_vulkan::value() const noexcept
 {
-    return d && (!d->graph || (d->graph->completed && !d->graph->failed)) && !d->value.empty()
-               ? &d->value
-               : nullptr;
+    return (!graph || (graph->completed && !graph->failed)) && !mat.empty() ? &mat : nullptr;
 }
 
 const ncnn::VkMat& DeviceTensor_vulkan::raw_value() const noexcept
 {
-    return d->value;
+    return mat;
 }
 
 const std::shared_ptr<VulkanContext>& DeviceTensor_vulkan::context() const noexcept
 {
-    if (d)
-        return d->context;
-    static const std::shared_ptr<VulkanContext> none;
-    return none;
+    return owner;
 }
 
 const std::shared_ptr<CommandGraphState_vulkan>& DeviceTensor_vulkan::graph_state() const noexcept
 {
-    if (d)
-        return d->graph;
-    static const std::shared_ptr<CommandGraphState_vulkan> none;
-    return none;
+    return graph;
 }
 
 bool DeviceTensor_vulkan::readable_from(const std::shared_ptr<CommandGraphState_vulkan>& target,
                                         size_t storage_variant) const noexcept
 {
-    if (!d)
+    if (mat.empty())
         return false;
-    if (!d->graph)
+    if (!graph)
         return storage_variant == 0;
-    return !d->graph->failed && d->graph->storage_variant == storage_variant
-           && (d->graph == target || (d->graph->submitted && d->graph->completed));
+    return !graph->failed && graph->storage_variant == storage_variant
+           && (graph == target || (graph->submitted && graph->completed));
 }
 
 void DeviceTensor_vulkan::prepare_read() const noexcept
@@ -136,16 +115,16 @@ void DeviceTensor_vulkan::prepare_read() const noexcept
 bool DeviceTensor_vulkan::materialize(ActivationBuffer& output) const
 {
     const ncnn::VkMat* src = value();
-    if (!src || !d->context)
+    if (!src || !owner)
         return false;
 
-    const auto& ctx = d->context;
+    const auto& ctx = owner;
     VkTransferLease lease = ctx->acquire_transfer_slot();
     VkTransferSlot& slot = lease.slot();
 
     const DType dst_dtype = output.dtype();
     const size_t elem_size = output.element_size();
-    if (!prepare_staging_batch(slot.download, d->rows, d->columns, slot.staging_allocator, elem_size))
+    if (!prepare_staging_batch(slot.download, h, w, slot.staging_allocator, elem_size))
         return false;
 
     const ncnn::Option opt = make_vk_opt(*ctx);
@@ -161,7 +140,7 @@ bool DeviceTensor_vulkan::materialize(ActivationBuffer& output) const
         slot.command_used = true;
 
         prepare_read();
-        if (!record_staging_download(*src, d->rows, d->columns, slot.download,
+        if (!record_staging_download(*src, h, w, slot.download,
                                      *slot.command, ctx->device(), opt, dst_dtype))
         {
             (void)slot.command->reset();
@@ -182,7 +161,7 @@ bool DeviceTensor_vulkan::materialize(ActivationBuffer& output) const
     }
     cmd_mutex.unlock();
 
-    output.reset(d->rows, d->columns, false);
+    output.reset(h, w, false);
     if (!copy_staging_to_cpu_batch(slot.download, output))
         return false;
 
@@ -259,98 +238,84 @@ int VkComputeBatch::reset() noexcept
 
 struct VkHostOutput::Storage
 {
-    explicit Storage(std::shared_ptr<VulkanContext> owner)
-        : context(std::move(owner)),
-          allocator(std::unique_ptr<ncnn::VkStagingAllocator>(new ncnn::VkStagingAllocator(context->device())))
+    explicit Storage(const std::shared_ptr<VulkanContext>& ctx)
+        : context(ctx), allocator(ctx->device())
     {
     }
 
-    // Destruction order: buffer -> allocator -> context.
+    // The slot owns a single transfer buffer. Destroy it before its allocator.
     std::shared_ptr<VulkanContext> context;
-    std::unique_ptr<ncnn::VkStagingAllocator> allocator;
+    ncnn::VkWeightStagingAllocator allocator;
     ncnn::VkMat buffer;
 };
-
-VkHostOutput::VkHostOutput()
-{
-}
-
-VkHostOutput::~VkHostOutput()
-{
-}
 
 bool VkHostOutput::prepare(const std::shared_ptr<VulkanContext>& ctx,
                            size_t rows, uint32_t cols, uint64_t slot_limit,
                            ncnn::VkMat& dst, ActivationBuffer& pending)
 {
-    if (cols == 0 || rows > static_cast<size_t>(INT_MAX)
+    if (!ctx || rows == 0 || cols == 0 || rows > static_cast<size_t>(INT_MAX)
         || cols > static_cast<uint32_t>(INT_MAX)
-        || rows > std::numeric_limits<size_t>::max() / sizeof(float) / cols)
+        || rows > (std::numeric_limits<size_t>::max() - 63) / sizeof(float) / cols)
     {
         return false;
     }
 
     const size_t bytes = rows * static_cast<size_t>(cols) * sizeof(float);
-    const uint64_t planned = align_up(bytes, 64);
-    if (planned > slot_limit)
+    if (align_up(bytes, 64) > slot_limit)
         return false;
 
-    std::shared_ptr<Storage>* chosen = nullptr;
+    std::shared_ptr<Storage>* available = nullptr;
     for (auto& slot : slots)
     {
-        if (slot && slot.use_count() != 1)
+        if (slot.use_count() > 1)
             continue;
-        if (slot && slot->context == ctx && slot->buffer.total() * slot->buffer.elemsize >= bytes)
+        if (slot && slot->context == ctx && slot->buffer.data->capacity >= bytes)
         {
-            chosen = &slot;
+            available = &slot;
             break;
         }
-        if (!chosen)
-            chosen = &slot;
+        if (!available)
+            available = &slot;
     }
-
-    if (!chosen)
+    if (!available)
         return false;
 
-    if (!*chosen || (*chosen)->context != ctx
-        || (*chosen)->buffer.total() * (*chosen)->buffer.elemsize < bytes)
+    auto& slot = *available;
+    if (!slot || slot->context != ctx || slot->buffer.data->capacity < bytes)
     {
-        auto replacement = std::make_shared<Storage>(ctx);
-        if (!prepare_staging_batch(replacement->buffer, rows, cols, replacement->allocator.get())
-            || replacement->buffer.data->capacity > slot_limit)
-        {
+        auto next = slot && slot->context == ctx ? slot : std::make_shared<Storage>(ctx);
+        ncnn::VkMat buffer;
+        if (!prepare_staging_batch(buffer, rows, cols, &next->allocator) || buffer.data->capacity > slot_limit)
             return false;
+        next->buffer = buffer;
+        slot = std::move(next);
+
+        // Keep a one-row destination beside the published logits. A larger
+        // all-token request grows only the free slot.
+        if (!slots[1])
+        {
+            try
+            {
+                auto spare = std::make_shared<Storage>(ctx);
+                if (prepare_staging_batch(spare->buffer, 1, cols, &spare->allocator))
+                    slots[1] = std::move(spare);
+            }
+            catch (const std::bad_alloc&)
+            {
+                // The current request fits. Retry the spare when it is needed.
+            }
         }
-        *chosen = std::move(replacement);
     }
 
-    const auto& slot = *chosen;
-    ncnn::VkMat view = slot->buffer;
-    view.w = static_cast<int>(cols);
-    view.h = static_cast<int>(rows);
-    view.cstep = rows * static_cast<size_t>(cols);
+    dst = slot->buffer;
+    dst.w = static_cast<int>(cols);
+    dst.h = static_cast<int>(rows);
+    dst.cstep = rows * static_cast<size_t>(cols);
 #if NCNN_BATCH
-    view.nstep = view.cstep;
+    dst.nstep = dst.cstep;
 #endif
-
-    ActivationBuffer prepared;
-    prepared.assign_external(rows, cols, DType::Float32,
-                             {static_cast<uint8_t*>(view.mapped_ptr()),
-                              slot->buffer.total() * slot->buffer.elemsize},
-                             slot);
-
-    dst = std::move(view);
-    pending.swap(prepared);
-    slot_capacity = std::max(slot_capacity, slot_limit);
-    return true;
-}
-
-bool VkHostOutput::complete(ncnn::VkMat& dst, const ActivationBuffer& pending)
-{
-    (void)pending;
-    dst.allocator->invalidate(dst.data);
-    dst.data->access_flags = VK_ACCESS_HOST_READ_BIT;
-    dst.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+    pending.assign_external(rows, cols, DType::Float32,
+                            {static_cast<uint8_t*>(dst.mapped_ptr()), dst.data->capacity}, slot);
     return true;
 }
 
@@ -358,7 +323,7 @@ uint64_t VkHostOutput::allocated_bytes() const noexcept
 {
     uint64_t total = 0;
     for (const auto& slot : slots)
-        if (slot && slot->buffer.data)
+        if (slot)
             total += slot->buffer.data->capacity;
     return total;
 }

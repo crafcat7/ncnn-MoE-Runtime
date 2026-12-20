@@ -1,12 +1,12 @@
 #ifndef NCNN_MOE_MODELS_MODELADAPTER_QWEN3_5_H
 #define NCNN_MOE_MODELS_MODELADAPTER_QWEN3_5_H
 
-#include "ncnn/moe/modeladapter.h"
+#include "modeladapter.h"
 
 namespace ncnn {
 namespace moe {
 
-class Qwen3_5MoeModelAdapter final : public ModelAdapter
+class Qwen3_5MoeModelAdapter final : public BuiltinAdapter
 {
 public:
     NCNN_MOE_NODISCARD bool can_load(const ModelManifest& manifest) const override;

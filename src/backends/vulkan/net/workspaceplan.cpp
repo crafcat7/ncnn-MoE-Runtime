@@ -36,7 +36,8 @@ static bool set_slice_shape(VkWorkspace::Slice& slice, uint64_t max_range, uint6
     return true;
 }
 
-void VkWorkspacePlan::create(const CompiledModel& model, uint32_t input_rows, uint32_t output_rows)
+void VkWorkspacePlan::create(const CompiledModel& model, uint32_t input_rows, uint32_t output_rows,
+                             std::vector<GraphMemoryBuffer>* scratch)
 {
     rows = input_rows;
     logits_rows = output_rows;
@@ -75,8 +76,10 @@ void VkWorkspacePlan::create(const CompiledModel& model, uint32_t input_rows, ui
         Normalize = Permute
     };
     const uint32_t head_step = static_cast<uint32_t>(layers.size()) * StepCount;
-    slices.resize((layers.size() + 1) * VkWorkspace::DenseSlotCount);
-    std::vector<GraphMemoryBuffer> buffers;
+    slices.resize((layers.size() + (logits_rows != 0)) * VkWorkspace::DenseSlotCount);
+    std::vector<GraphMemoryBuffer> local;
+    auto& buffers = scratch ? *scratch : local;
+    buffers.clear();
     buffers.reserve(slices.size());
     uint32_t slot_offset = 0;
     const auto add = [&](VkWorkspace::Slot slot, uint64_t w, uint32_t h, uint32_t c,
@@ -419,7 +422,7 @@ void VkWorkspacePlan::split()
     if (sizes.size() > 1) segment_sizes = std::move(sizes);
 }
 
-bool VkWorkspacePlan::bind(VkWorkspace& workspace, ncnn::VkAllocator* allocator)
+bool VkWorkspacePlan::bind(VkWorkspace& workspace, VkGraphAllocator* allocator, size_t upload_bytes)
 {
     auto& usage = workspace.usage;
     auto& range = workspace.range;
@@ -436,21 +439,29 @@ bool VkWorkspacePlan::bind(VkWorkspace& workspace, ncnn::VkAllocator* allocator)
     {
         if (!split_checked) split();
         if (segment_sizes.empty()) return false;
-        // Acquire largest first. Keep all ownership local until every range
-        // fits, so fallback sees the original holes even on a partial miss.
-        std::vector<ncnn::VkMat> acquired;
-        acquired.swap(workspace.segments);
-        acquired.resize(segment_sizes.size());
+        // Keep the headers across misses, but release every range before fallback.
+        auto& parts = workspace.segments;
+        parts.resize(segment_sizes.size());
+        const uint64_t limit = align_page_size(bytes, alignment);
         uint64_t total = 0;
-        for (size_t i = 0; i < acquired.size(); ++i)
+        for (size_t i = 0; i < parts.size(); ++i)
         {
-            auto& part = acquired[i];
+            auto& part = parts[i];
             part.create(static_cast<int>(segment_sizes[i] / sizeof(float)), sizeof(float), allocator);
-            if (part.empty()) return false;
-            total += align_graph_size(part.data->capacity, alignment);
+            const uint64_t size = part.empty() ? 0 : align_graph_size(part.data->capacity, alignment);
+            if (!size || size > limit - total)
+            {
+                parts.clear();
+                return false;
+            }
+            total += size;
         }
-        if (total > align_page_size(bytes, alignment)) return false;
-        workspace.segments = std::move(acquired);
+        // Keep room for the initial hidden upload before publishing a split binding.
+        if (upload_bytes && !allocator->can_fit(upload_bytes))
+        {
+            parts.clear();
+            return false;
+        }
         usage.bound_bytes = total;
         usage.segments = static_cast<uint32_t>(workspace.segments.size());
     }

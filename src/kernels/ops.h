@@ -69,10 +69,6 @@ NCNN_MOE_NODISCARD uint32_t cpu_linear_num_threads() noexcept;
 NCNN_MOE_NODISCARD int cpu_linear_team_size(uint64_t operation_count, DType dtype) noexcept;
 void forward_embedding_row(const TensorData& embedding, uint32_t row, float* output);
 void forward_embedding(const TensorData& embedding, Span<const int32_t> input_ids, ActivationBuffer& output, float scale = 1.0f);
-// Replaces contiguous rows of a float32 embedding result with caller-supplied
-// vectors (row-major, columns == output.columns()). Used by multimodal prefill
-// to inject image/video features in place of token-table lookups.
-void overwrite_embedding_rows(ActivationBuffer& output, size_t row_begin, Span<const float> values);
 NCNN_MOE_NODISCARD ActivationBuffer forward_linear(const TensorData& matrix, const ActivationBuffer& input, uint64_t optimization_flags, const CompiledOperator* op = nullptr, ExecutionBackend backend = ExecutionBackend::Cpu);
 // A quantized input scratch, when supplied, must not alias input or output.
 // Float32 scratch also holds gathered inputs for quantized column permutations.

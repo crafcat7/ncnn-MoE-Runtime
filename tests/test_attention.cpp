@@ -1006,21 +1006,10 @@ static int test_qsa_cache_growth()
     model.descriptor.vocabulary_size = 32768;
     layer_plan.attention_gated_residual.mix_down_weight = weight(4, 512);
     layer_plan.ffn_gated_residual.mix_down_weight = weight(4, 512);
-    for (LayerKind kind : {LayerKind::Attention, LayerKind::Router, LayerKind::ExpertGroup, LayerKind::Combine, LayerKind::LmHead})
-    {
-        Layer node;
-        node.id = static_cast<LayerId>(model.net.layers.size());
-        node.kind = kind;
-        node.plan_index = 0;
-        node.backend = ExecutionBackend::Vulkan;
-        node.backend_mask = ExecutionBackendVulkan;
-        model.net.layers.push_back(node);
-        model.net.order.push_back(node.id);
-    }
-    Blob logits;
-    logits.producer = model.net.order.back();
-    logits.shape = {0, model.descriptor.vocabulary_size};
-    model.net.blobs.push_back(logits);
+    layer_plan.attention_backend = ExecutionBackend::Vulkan;
+    layer_plan.expert_backend = ExecutionBackend::Vulkan;
+    model.net.head_backend = ExecutionBackend::Vulkan;
+    model.opt.vulkan_device_index = device;
     const auto last = plan_model_graph_memory(model, 65, 1, 512);
     const auto all = plan_model_graph_memory(model, 65, 1, 512, 0, PrefillMode::AllLogits);
     TEST_CHECK(last && all && last.value().packed.logits_rows == 1 && all.value().packed.logits_rows == 65);

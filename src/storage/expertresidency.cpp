@@ -4,9 +4,9 @@
 #include "ncnn/moe/compat.h"
 
 #include <cstdint>
-#include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #define NCNN_MOE_RESIDENCY_SHARD_COUNT 64
 #define NCNN_MOE_RESIDENCY_SHARD_MASK  63
@@ -17,23 +17,10 @@ namespace moe {
 // Stores host and device registration reference counts for one expert key.
 struct ResidencyCopyCounts
 {
-    ResidencyCopyCounts()
-        : host(0),
-          device(0)
-    {
-    }
-
-    uint64_t host;
-    uint64_t device;
-};
-
-// Hash functor computing shard index for expert residency keys.
-struct ResidencyStringHash
-{
-    size_t operator()(StringView value) const noexcept
-    {
-        return hash_string_view(value);
-    }
+    // Registrations borrow the same bytes until the last copy is released.
+    std::vector<char> key;
+    uint64_t host = 0;
+    uint64_t device = 0;
 };
 
 // Protects one shard of the expert residency registry with a TTAS spinlock.
@@ -49,7 +36,9 @@ struct ResidencyShard
     AtomicInt32 lock_flag;
     AtomicUint64 host_copies;
     AtomicUint64 device_copies;
-    std::unordered_map<std::string, ResidencyCopyCounts> copies;
+    // Keep at most one released key buffer per shard.
+    std::vector<char> spare;
+    std::unordered_map<StringView, ResidencyCopyCounts, StringViewHash> copies;
 };
 
 // Holds all sharded residency tables for one coordinator instance.
@@ -60,7 +49,7 @@ struct ExpertResidencyCoordinator::State
 
 static size_t residency_shard_index(StringView key) noexcept
 {
-    return ResidencyStringHash()(key) & NCNN_MOE_RESIDENCY_SHARD_MASK;
+    return hash_string_view(key) & NCNN_MOE_RESIDENCY_SHARD_MASK;
 }
 
 static void residency_shard_lock(ResidencyShard* shard) noexcept
@@ -77,52 +66,85 @@ static void residency_shard_unlock(ResidencyShard* shard) noexcept
     shard->lock_flag.store(0);
 }
 
-// Tracks one active residency token and releases its shard reference on destruction.
-struct ResidencyRegistration
+ResidencyRegistration::ResidencyRegistration(bool device)
+    : device(device)
 {
-    ResidencyRegistration(std::shared_ptr<ExpertResidencyCoordinator::State> _owner,
-                          StringView _key,
-                          size_t _shard_index,
-                          bool _device)
-        : owner(std::move(_owner)),
-          key(_key),
-          shard_index(_shard_index),
-          device(_device),
-          active(false)
-    {
-    }
+}
 
-    ~ResidencyRegistration()
+ResidencyRegistration::~ResidencyRegistration()
+{
+    reset();
+}
+
+void ResidencyRegistration::reset() noexcept
+{
+    if (!owner)
+        return;
+
+    ResidencyShard& shard = owner->shards[shard_index];
+    residency_shard_lock(&shard);
+    const auto it = shard.copies.find(key);
+    if (device)
     {
-        if (!active)
-            return;
-        ResidencyShard& shard = owner->shards[shard_index];
-        residency_shard_lock(&shard);
-        const auto existing = shard.copies.find(std::string(key));
-        if (existing != shard.copies.end())
+        --it->second.device;
+        shard.device_copies.fetch_sub(1);
+    }
+    else
+    {
+        --it->second.host;
+        shard.host_copies.fetch_sub(1);
+    }
+    if (!it->second.host && !it->second.device)
+    {
+        shard.spare.swap(it->second.key);
+        shard.copies.erase(it);
+    }
+    residency_shard_unlock(&shard);
+    key = {};
+    owner.reset();
+}
+
+bool ResidencyRegistration::bind(const ExpertResidencyCoordinator& coordinator, StringView name) noexcept
+{
+    reset();
+    if (name.empty())
+        return false;
+
+    shard_index = static_cast<uint32_t>(residency_shard_index(name));
+    ResidencyShard& shard = coordinator.state->shards[shard_index];
+    residency_shard_lock(&shard);
+    try
+    {
+        auto it = shard.copies.find(name);
+        if (it == shard.copies.end())
         {
-            if (device)
-            {
-                --existing->second.device;
-                shard.device_copies.fetch_sub(1);
-            }
-            else
-            {
-                --existing->second.host;
-                shard.host_copies.fetch_sub(1);
-            }
-            if (existing->second.host == 0 && existing->second.device == 0)
-                shard.copies.erase(existing);
+            ResidencyCopyCounts copy;
+            copy.key.swap(shard.spare);
+            copy.key.assign(name.data(), name.data() + name.size());
+            const StringView stored(copy.key.data(), copy.key.size());
+            it = shard.copies.emplace(stored, std::move(copy)).first;
         }
-        residency_shard_unlock(&shard);
+        if (device)
+        {
+            ++it->second.device;
+            shard.device_copies.fetch_add(1);
+        }
+        else
+        {
+            ++it->second.host;
+            shard.host_copies.fetch_add(1);
+        }
+        key = it->first;
+        owner = coordinator.state;
     }
-
-    std::shared_ptr<ExpertResidencyCoordinator::State> owner;
-    std::string key;
-    size_t shard_index;
-    bool device;
-    bool active;
-};
+    catch (...)
+    {
+        residency_shard_unlock(&shard);
+        return false;
+    }
+    residency_shard_unlock(&shard);
+    return true;
+}
 
 ExpertResidencyCoordinator::ExpertResidencyCoordinator()
     : state(std::make_shared<State>())
@@ -137,33 +159,11 @@ std::shared_ptr<const void> ExpertResidencyCoordinator::register_copy(StringView
 {
     if (key.empty())
         return {};
-    const size_t shard_index = residency_shard_index(key);
-    ResidencyShard& shard = state->shards[shard_index];
     try
     {
-        auto registration = std::make_shared<ResidencyRegistration>(state, key, shard_index, device);
-        residency_shard_lock(&shard);
-        try
-        {
-            auto existing = shard.copies.emplace(registration->key, ResidencyCopyCounts());
-            if (device)
-            {
-                ++existing.first->second.device;
-                shard.device_copies.fetch_add(1);
-            }
-            else
-            {
-                ++existing.first->second.host;
-                shard.host_copies.fetch_add(1);
-            }
-            registration->active = true;
-        }
-        catch (...)
-        {
-            residency_shard_unlock(&shard);
-            throw;
-        }
-        residency_shard_unlock(&shard);
+        auto registration = std::make_shared<ResidencyRegistration>(device);
+        if (!registration->bind(*this, key))
+            return {};
         return registration;
     }
     catch (...)
@@ -190,7 +190,7 @@ bool ExpertResidencyCoordinator::host_resident(StringView key) const
     if (shard.host_copies.load() == 0)
         return false;
     residency_shard_lock(&shard);
-    const auto existing = shard.copies.find(std::string(key));
+    const auto existing = shard.copies.find(key);
     const bool resident = existing != shard.copies.end() && existing->second.host != 0;
     residency_shard_unlock(&shard);
     return resident;
@@ -204,7 +204,7 @@ bool ExpertResidencyCoordinator::device_resident(StringView key) const
     if (shard.device_copies.load() == 0)
         return false;
     residency_shard_lock(&shard);
-    const auto existing = shard.copies.find(std::string(key));
+    const auto existing = shard.copies.find(key);
     const bool resident = existing != shard.copies.end() && existing->second.device != 0;
     residency_shard_unlock(&shard);
     return resident;

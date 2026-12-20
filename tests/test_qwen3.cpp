@@ -363,12 +363,11 @@ static void test_fixture(const FilePath& root, bool tied)
     auto status = compile_model(desc, mapping.value(), compiled, HybridMode::CpuOnly, opt);
     check(static_cast<bool>(status), status ? "" : status.error().message);
     size_t dense_count = 0;
-    for (const auto& node : compiled.net.layers)
+    for (const auto& layer : compiled.net.layer_plans)
     {
-        dense_count += node.kind == LayerKind::DenseFfn;
-        check(node.kind != LayerKind::Router && node.kind != LayerKind::ExpertDispatch
-                  && node.kind != LayerKind::ExpertGroup && node.kind != LayerKind::Combine,
-              "Qwen3 compiled a MoE graph node");
+        dense_count += layer.dense_ffn.down_weight != invalid_tensor_handle;
+        check(layer.moe.experts.empty() && layer.moe.router_weight == invalid_tensor_handle,
+              "Qwen3 compiled a routed MoE layer");
     }
     check(dense_count == 2, "Qwen3 did not compile one dense FFN per layer");
     check_execution(compiled, tensors, tied);
@@ -490,16 +489,14 @@ static void test_gpu_fixture(const FilePath& root, uint32_t device_index)
         check(runtime.load_model(root.c_str(), &mode_loaded, mode_opt) == NCNN_MOE_OK, runtime.last_error());
         check(mode_loaded.hybrid_mode() == HybridMode::GpuOnly,
               std::string(label) + " load did not converge to HybridMode::GpuOnly");
-        for (const auto& node : model_compiled(mode_loaded).net.layers)
+        const Net& net = model_compiled(mode_loaded).net;
+        check(net.head_backend == ExecutionBackend::Vulkan, std::string(label) + " head was not locked to Vulkan");
+        for (const auto& layer : net.layer_plans)
         {
-            if (node.kind == LayerKind::Attention || node.kind == LayerKind::DenseFfn
-                || node.kind == LayerKind::ExpertGroup || node.kind == LayerKind::SharedExpertGroup
-                || node.kind == LayerKind::LmHead)
-            {
-                check(node.backend == ExecutionBackend::Vulkan
-                          && node.backend_mask == ExecutionBackendVulkan,
-                      std::string(label) + " node was not locked to Vulkan");
-            }
+            check(layer.attention_backend == ExecutionBackend::Vulkan && layer.dense_backend == ExecutionBackend::Vulkan
+                      && (layer.moe.experts.empty() || layer.expert_backend == ExecutionBackend::Vulkan)
+                      && (!layer.moe.has_shared_expert || layer.shared_backend == ExecutionBackend::Vulkan),
+                  std::string(label) + " layer was not locked to Vulkan");
         }
         Session mode_session;
         check(runtime.create_session(&mode_loaded, &mode_session) == NCNN_MOE_OK, runtime.last_error());

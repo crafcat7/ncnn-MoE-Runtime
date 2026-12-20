@@ -1,12 +1,10 @@
 #include "compiler.h"
 
 #include "compiler_internal.h"
-#include "graph.h"
 #include "kernels/qnk.h"
-#include "kernels/int4.h"
 #include "models/tensornames.h"
-#include "storage/expertcache.h"
 #include "backends/vulkan/net/model.h"
+#include "backends/vulkan/net/segment.h"
 
 #include <algorithm>
 #include <cassert>
@@ -96,8 +94,7 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                 return Error{ErrorCode::InvalidModel, "dense FFN has an invalid layout"};
             for (DType dtype : {layer.dense.gate_weight_dtype, layer.dense.up_weight_dtype, layer.dense.down_weight_dtype})
             {
-                if (dtype != DType::Float32 && dtype != DType::BFloat16 && dtype != DType::Int4
-                    && dtype != DType::Float8E4M3 && dtype != DType::MxFp4 && !is_qnk_dtype(dtype))
+                if (dtype == DType::Int8 || !is_linear_weight(dtype))
                     return Error{ErrorCode::UnsupportedModel, "dense FFN weights must use float32, bfloat16, INT4, FP8, MXFP4, or native GGML blocks"};
             }
         }
@@ -274,253 +271,6 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
     return {};
 }
 
-static Result<TensorHandle> require_tensor(const WeightStore& weights, const std::string& name, std::initializer_list<uint32_t> shape, DType dtype)
-{
-    const TensorHandle handle = weights.find_handle(name);
-    if (handle == invalid_tensor_handle)
-        return Error{ErrorCode::InvalidModel, "missing tensor: " + name};
-
-    const TensorData& tensor = weights.at(handle);
-    if (tensor.dtype != dtype)
-        return Error{ErrorCode::InvalidModel, "unexpected dtype for tensor: " + name};
-    if (tensor.shape.size() != shape.size()
-        || !std::equal(tensor.shape.begin(), tensor.shape.end(), shape.begin()))
-        return Error{ErrorCode::InvalidModel, "unexpected shape for tensor: " + name};
-
-    if (dtype == DType::Float32)
-    {
-        if (tensor.float32_values().size() != tensor.element_count())
-            return Error{ErrorCode::InvalidModel, "invalid float32 data length for tensor: " + name};
-        if (!tensor.float32_data.empty() && tensor.mapped_data)
-            return Error{ErrorCode::InvalidModel, "float32 tensor has duplicate storage: " + name};
-        if (!tensor.bfloat16_data.empty()
-            || !tensor.int8_data.empty()
-            || !tensor.quantization_scales.empty()
-            || !tensor.mxfp4_blocks.empty()
-            || !tensor.mxfp4_scales.empty())
-            return Error{ErrorCode::InvalidModel, "float32 tensor contains quantized storage: " + name};
-    }
-    else if (dtype == DType::BFloat16)
-    {
-        if (!has_bf16_payload(tensor))
-            return Error{ErrorCode::InvalidModel, "invalid bfloat16 data length for tensor: " + name};
-        // A Hybrid model keeps the block-quantized payload behind the BF16
-        // expansion so one-row CPU decode can read it without a second upload.
-        if (!tensor.bfloat16_data.empty() && tensor.mapped_data && !is_qnk_dtype(tensor.qnk_dtype))
-            return Error{ErrorCode::InvalidModel, "bfloat16 tensor has duplicate storage: " + name};
-        if (!tensor.float32_data.empty()
-            || !tensor.int8_data.empty()
-            || !tensor.quantization_scales.empty()
-            || !tensor.mxfp4_blocks.empty()
-            || !tensor.mxfp4_scales.empty())
-            return Error{ErrorCode::InvalidModel, "bfloat16 tensor contains unrelated storage: " + name};
-    }
-    else if (dtype == DType::Int4)
-    {
-        auto valid = validate_int4_tensor(tensor);
-        if (!valid)
-            return valid.error();
-    }
-    else if (dtype == DType::Int8)
-    {
-        if (tensor.shape.size() != 2)
-            return Error{ErrorCode::InvalidModel, "int8 tensor must be a matrix: " + name};
-        if (tensor.int8_values().size() != tensor.element_count())
-            return Error{ErrorCode::InvalidModel, "invalid int8 data length for tensor: " + name};
-        if (!tensor.int8_data.empty() && tensor.mapped_data)
-            return Error{ErrorCode::InvalidModel, "int8 tensor has duplicate storage: " + name};
-        if (tensor.quantization_scales.size() != tensor.shape[0])
-            return Error{ErrorCode::InvalidModel, "invalid per-row scale count for tensor: " + name};
-        if (!tensor.float32_data.empty())
-            return Error{ErrorCode::InvalidModel, "int8 tensor contains float32 storage: " + name};
-        for (float scale : tensor.quantization_scales)
-        {
-            if (!std::isfinite(scale) || scale <= 0.0f)
-                return Error{ErrorCode::InvalidModel, "invalid int8 scale for tensor: " + name};
-        }
-    }
-    else if (dtype == DType::Float8E4M3)
-    {
-        if ((!tensor.quantized_data.empty() && tensor.mapped_data)
-            || !tensor.float32_data.empty() || !tensor.bfloat16_data.empty()
-            || !tensor.int8_data.empty() || !tensor.int64_data.empty()
-            || !tensor.mxfp4_blocks.empty() || !tensor.mxfp4_scales.empty()
-            || tensor.mxfp4_file_storage)
-            return Error{ErrorCode::InvalidModel, "FP8 tensor contains duplicate or unrelated storage: " + name};
-        if (tensor.shape.size() != 2 || tensor.float8_values().size() != tensor.element_count())
-            return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 data length for tensor: " + name};
-        if (tensor.float8_scale_row_size != 1 && tensor.float8_scale_row_size != 128)
-            return Error{ErrorCode::InvalidModel, "unsupported FP8 output scale grouping: " + name};
-        const uint64_t output_blocks = (tensor.shape[0] + tensor.float8_scale_row_size - 1) / tensor.float8_scale_row_size;
-        const uint64_t input_blocks = (tensor.shape[1] + 127) / 128;
-        if (tensor.quantization_scales.size() != output_blocks * input_blocks)
-            return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 scale count for tensor: " + name};
-        for (float scale : tensor.quantization_scales)
-        {
-            if (!std::isfinite(scale) || scale <= 0.0f)
-                return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 scale for tensor: " + name};
-        }
-    }
-    else if (dtype == DType::Int64)
-    {
-        if (tensor.int64_values().size() != tensor.element_count())
-            return Error{ErrorCode::InvalidModel, "invalid int64 data length for tensor: " + name};
-    }
-    else if (dtype == DType::MxFp4)
-    {
-        if (tensor.shape.size() != 2 || tensor.shape[1] % 32 != 0)
-            return Error{ErrorCode::InvalidModel, "MXFP4 tensor must be a matrix with 32-aligned columns: " + name};
-        if (tensor.mxfp4_file_storage)
-        {
-            const auto& storage = *tensor.mxfp4_file_storage;
-            const uint64_t stored_blocks = storage.blocks_size + storage.secondary_blocks_size;
-            const uint64_t stored_scales = storage.scales_size + storage.secondary_scales_size;
-            const bool gguf = storage.layout == MxFp4FileLayout::GgufBlockInterleaved;
-            if (!tensor.mxfp4_blocks.empty()
-                || !tensor.mxfp4_scales.empty()
-                || storage.blocks_path.empty()
-                || (gguf ? !storage.scales_path.empty() || !storage.secondary_scales_path.empty()
-                               || stored_blocks != tensor.element_count() / 32 * 17 || stored_scales != 0
-                         : storage.scales_path.empty() || stored_blocks != tensor.element_count() / 2
-                               || stored_scales != tensor.element_count() / 32))
-            {
-                return Error{ErrorCode::InvalidModel, "invalid file-backed MXFP4 storage: " + name};
-            }
-        }
-        else
-        {
-            if (tensor.mxfp4_blocks.size() != tensor.element_count() / 2)
-                return Error{ErrorCode::InvalidModel, "invalid MXFP4 block data length for tensor: " + name};
-            if (tensor.mxfp4_scales.size() != tensor.element_count() / 32)
-                return Error{ErrorCode::InvalidModel, "invalid MXFP4 scale data length for tensor: " + name};
-        }
-        if (!tensor.float32_data.empty()
-            || !tensor.bfloat16_data.empty()
-            || !tensor.int8_data.empty()
-            || !tensor.int64_data.empty()
-            || !tensor.quantized_data.empty()
-            || !tensor.quantization_scales.empty()
-            || tensor.quantization_group_size != 0
-            || !tensor.quantization_zero_points.empty()
-            || !tensor.quantization_group_indices.empty()
-            || tensor.mapped_data)
-            return Error{ErrorCode::InvalidModel, "MXFP4 tensor contains unrelated storage: " + name};
-    }
-    else if (is_qnk_dtype(dtype))
-    {
-        if (tensor.shape.size() != 2 || !qnk_shape_supported(dtype, tensor.shape[0], tensor.shape[1]))
-        {
-            return Error{ErrorCode::InvalidModel, "invalid Qn_K tensor storage: " + name};
-        }
-        const uint64_t expected_size = qnk_storage_bytes(dtype, tensor.shape[0], tensor.shape[1]);
-        if (tensor.mxfp4_file_storage)
-        {
-            const MxFp4FileStorage& storage = *tensor.mxfp4_file_storage;
-            const auto valid_range = [](const std::string& path, uint64_t offset, uint64_t size, bool optional) {
-                return optional && path.empty() ? offset == 0 && size == 0
-                                                : !path.empty() && size != 0
-                                                      && offset <= std::numeric_limits<uint64_t>::max() - size;
-            };
-            const bool scales_empty = storage.scales_path.empty()
-                                      && storage.scales_offset == 0
-                                      && storage.scales_size == 0
-                                      && storage.secondary_scales_path.empty()
-                                      && storage.secondary_scales_offset == 0
-                                      && storage.secondary_scales_size == 0;
-            const bool has_secondary = !storage.secondary_blocks_path.empty();
-            const bool size_overflow = storage.secondary_blocks_size
-                                       > std::numeric_limits<uint64_t>::max() - storage.blocks_size;
-            const uint64_t stored_size = size_overflow ? 0 : storage.blocks_size + storage.secondary_blocks_size;
-            if (storage.layout != MxFp4FileLayout::Separate
-                || storage.interleave_rows
-                || !scales_empty
-                || !valid_range(storage.blocks_path, storage.blocks_offset, storage.blocks_size, false)
-                || !valid_range(storage.secondary_blocks_path, storage.secondary_blocks_offset,
-                                storage.secondary_blocks_size, true)
-                || size_overflow
-                || (has_secondary
-                    && (tensor.shape[0] % 2 != 0
-                        || storage.blocks_size != storage.secondary_blocks_size
-                        || expected_size % 2 != 0
-                        || storage.blocks_size != expected_size / 2))
-                || stored_size != expected_size
-                || !tensor.quantized_data.empty()
-                || tensor.mapped_data || tensor.mapped_size != 0)
-            {
-                return Error{ErrorCode::InvalidModel, "invalid file-backed Qn_K storage: " + name};
-            }
-        }
-        else if (tensor.qnk_values().size() != expected_size
-                 || (!tensor.quantized_data.empty() && tensor.mapped_data))
-        {
-            return Error{ErrorCode::InvalidModel, "invalid Qn_K tensor storage: " + name};
-        }
-        if (!tensor.float32_data.empty()
-            || !tensor.bfloat16_data.empty()
-            || !tensor.int8_data.empty()
-            || !tensor.int64_data.empty()
-            || !tensor.quantization_scales.empty()
-            || tensor.quantization_group_size != 0
-            || !tensor.quantization_zero_points.empty()
-            || !tensor.quantization_group_indices.empty()
-            || !tensor.mxfp4_blocks.empty()
-            || !tensor.mxfp4_scales.empty())
-        {
-            return Error{ErrorCode::InvalidModel, "Qn_K tensor contains unrelated storage: " + name};
-        }
-    }
-    else
-    {
-        return Error{ErrorCode::UnsupportedModel, "unsupported tensor dtype: " + name};
-    }
-    if (dtype != DType::Int4)
-    {
-        auto valid = check_input_columns(tensor);
-        if (!valid)
-            return valid.error();
-    }
-    return handle;
-}
-
-Result<void> assign_required_tensor(const WeightStore& weights,
-                                    const std::string& name,
-                                    std::initializer_list<uint32_t> shape,
-                                    DType dtype,
-                                    TensorHandle& destination)
-{
-    auto tensor = require_tensor(weights, name, shape, dtype);
-    if (!tensor)
-        return tensor.error();
-    destination = tensor.value();
-    return {};
-}
-
-Result<TensorHandle> require_linear_tensor(const WeightStore& weights, const std::string& name,
-                                           std::initializer_list<uint32_t> shape, DType dtype)
-{
-    const TensorHandle handle = weights.find_handle(name);
-    if (handle != invalid_tensor_handle)
-    {
-        const DType stored_dtype = weights.at(handle).dtype;
-        if (stored_dtype == DType::Float32 || stored_dtype == DType::BFloat16
-            || stored_dtype == DType::Int4 || stored_dtype == DType::Int8
-            || stored_dtype == DType::Float8E4M3 || stored_dtype == DType::MxFp4 || is_qnk_dtype(stored_dtype))
-            dtype = stored_dtype;
-    }
-    return require_tensor(weights, name, shape, dtype);
-}
-
-Result<void> bind_linear_tensor(const WeightStore& weights, const std::string& name,
-                                std::initializer_list<uint32_t> shape, DType dtype,
-                                TensorHandle& destination)
-{
-    auto tensor = require_linear_tensor(weights, name, shape, dtype);
-    if (!tensor)
-        return tensor.error();
-    destination = tensor.value();
-    return {};
-}
-
 static double placement_cost(const std::vector<uint32_t>& counts, const std::vector<uint32_t>& scores, uint32_t concurrency, size_t added_device)
 {
     double latency = 0.0;
@@ -548,6 +298,152 @@ static uint32_t choose_layer_device(bool use_vulkan, const std::vector<uint32_t>
     }
     smooth_scores[selected] -= total_score;
     return devices[selected];
+}
+
+static Result<void> bind_backends(CompiledModel& model, bool gpu_experts)
+{
+    if (model.token_embedding == invalid_tensor_handle || model.lm_head_weight == invalid_tensor_handle
+        || (model.descriptor.final_norm != NormType::None && model.final_norm_weight == invalid_tensor_handle))
+        return Error{ErrorCode::InvalidModel, "missing model input or output weights"};
+
+    const bool gpu = uses_vulkan(model.opt.hybrid_mode);
+    const bool gpu_only = model.opt.hybrid_mode == HybridMode::GpuOnly;
+    const bool gpu_attn = gpu && has_flag(model.opt.optimization_flags, OptimizationVulkanAttention);
+    for (Net* net : {&model.net, &model.speculative.net})
+    {
+        const bool draft = net == &model.speculative.net;
+        for (size_t i = 0; i < net->layer_plans.size(); ++i)
+        {
+            CompiledLayerPlan& layer = net->layer_plans[i];
+            if (!draft && layer.layer_id != i)
+                return Error{ErrorCode::InvalidModel, "target layers must be in model order"};
+            if (draft && (layer.attention.kind == AttentionKind::None || layer.moe.experts.empty()))
+                return Error{ErrorCode::InvalidModel, "speculative layer requires attention and routed experts"};
+
+            if (layer.attention.kind != AttentionKind::None)
+            {
+                const bool vk = gpu_attn && (model.gated_residual_chain || support_vulkan_attention(model.operators, layer.attention));
+                if (gpu_only && !vk)
+                    return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for Attention"};
+                layer.attention_backend = vk ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;
+            }
+            if (layer.dense_ffn.down_weight != invalid_tensor_handle)
+            {
+                const bool vk = gpu && ((gpu_experts && layer.dense_ffn.use_gpu_cache) || support_vulkan_ffn(model.operators, layer.dense_ffn));
+                if (gpu_only && !vk)
+                    return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for DenseFfn"};
+                layer.dense_backend = vk ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;
+            }
+            if (layer.moe.experts.empty())
+                continue;
+            const bool vk = gpu && gpu_experts && support_vulkan_experts(model.weights, layer.moe, model.opt.optimization_flags);
+            if (gpu_only && !vk)
+                return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for ExpertGroup"};
+            layer.expert_backend = vk ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;
+            if (layer.moe.has_shared_expert)
+            {
+                const bool shared = gpu && support_vulkan_shared_experts(model.operators, layer.moe);
+                if (gpu_only && !shared)
+                    return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for SharedExpertGroup"};
+                layer.shared_backend = shared ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;
+            }
+        }
+    }
+
+    const bool head = gpu && model.operators.at_weight(model.lm_head_weight).has_dense();
+    if (gpu_only && !head)
+        return Error{ErrorCode::UnsupportedModel, "GPU-only mode requires Vulkan execution for LmHead"};
+    model.net.head_backend = head ? ExecutionBackend::Vulkan : ExecutionBackend::Cpu;
+
+    // Only routed segments can hand off their output without a host boundary.
+    auto& layers = model.net.layer_plans;
+    const auto& segments = model.gpu_segments;
+    for (size_t i = 0; i < layers.size() && i < segments.size(); ++i)
+    {
+        CompiledLayerPlan& layer = layers[i];
+        layer.continue_gpu = false;
+        if (!segments[i])
+            continue;
+        if (layer.attention_backend != ExecutionBackend::Vulkan)
+            return Error{ErrorCode::InvalidModel, "resident segment requires Vulkan attention"};
+        if (layer.expert_backend != ExecutionBackend::Vulkan
+            || (layer.moe.has_shared_expert && layer.shared_backend != ExecutionBackend::Vulkan))
+            continue;
+        const auto& context = segments[i]->context();
+        if (i + 1 == layers.size())
+        {
+            layer.continue_gpu = head && context && model.gpu_head && model.gpu_head->context() == context
+                                 && layer.vulkan_device_index == model.opt.vulkan_device_index;
+            continue;
+        }
+        const CompiledLayerPlan& next = layers[i + 1];
+        layer.continue_gpu = context && i + 1 < segments.size() && segments[i + 1]
+                             && next.attention_backend == ExecutionBackend::Vulkan
+                             && next.dense_ffn.down_weight == invalid_tensor_handle && !next.moe.experts.empty()
+                             && next.vulkan_device_index == layer.vulkan_device_index && segments[i + 1]->context() == context;
+    }
+    return {};
+}
+
+Result<void> compile_layer(CompiledModel& compiled, const std::string& layer_name,
+                           const LayerDescriptor& layer, CompiledLayerPlan& layer_plan, uint32_t flags)
+{
+    if (compiled.descriptor.hyper_connection_kind == HyperConnectionKind::Sinkhorn)
+    {
+        const uint32_t multiplier = compiled.descriptor.hyper_connection_multiplier;
+        const uint32_t mix_count = (2 + multiplier) * multiplier;
+        const uint32_t hyper_columns = multiplier * compiled.descriptor.hidden_size;
+        auto status = bind_linear(compiled.weights, layer_name + "hyper.attention.function", {mix_count, hyper_columns}, layer_plan.hyper_connection.attention_function);
+        if (!status)
+            return status;
+        status = bind_tensor(compiled.weights, layer_name + "hyper.attention.base", {mix_count}, DType::Float32, layer_plan.hyper_connection.attention_base);
+        if (!status)
+            return status;
+        status = bind_tensor(compiled.weights, layer_name + "hyper.attention.scale", {3}, DType::Float32, layer_plan.hyper_connection.attention_scale);
+        if (!status)
+            return status;
+        status = bind_linear(compiled.weights, layer_name + "hyper.ffn.function", {mix_count, hyper_columns}, layer_plan.hyper_connection.ffn_function);
+        if (!status)
+            return status;
+        status = bind_tensor(compiled.weights, layer_name + "hyper.ffn.base", {mix_count}, DType::Float32, layer_plan.hyper_connection.ffn_base);
+        if (!status)
+            return status;
+        status = bind_tensor(compiled.weights, layer_name + "hyper.ffn.scale", {3}, DType::Float32, layer_plan.hyper_connection.ffn_scale);
+        if (!status)
+            return status;
+    }
+    else if (compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
+    {
+        auto status = compile_gated_residual_plan(compiled.weights, layer_name + "gated_residual.attention.",
+                                                  compiled.descriptor, true,
+                                                  layer_plan.attention_gated_residual);
+        if (!status)
+            return status;
+        status = compile_gated_residual_plan(compiled.weights, layer_name + "gated_residual.ffn.",
+                                             compiled.descriptor, true,
+                                             layer_plan.ffn_gated_residual);
+        if (!status)
+            return status;
+    }
+
+    if (layer.attention.kind != AttentionKind::None)
+    {
+        auto ret = compile_attention(compiled.weights, layer_name, compiled.descriptor, layer, layer_plan.attention);
+        if (!ret)
+            return ret;
+    }
+    auto ret = compile_ple_plan(compiled, layer_name, layer.ple, layer_plan.ple);
+    if (!ret)
+        return ret;
+    if (layer.dense.enabled())
+    {
+        ret = compile_dense_layer(compiled, layer_name, layer, layer_plan, has_flag(flags, BackendVulkanExperts));
+        if (!ret)
+            return ret;
+    }
+    if (layer.moe.expert_count)
+        return compile_moe_layer(compiled, layer_name, layer, layer_plan, has_flag(flags, BackendFileBackedExperts));
+    return {};
 }
 
 Result<void> compile_model(MoeModelDescriptor descriptor, WeightMapping mapping, CompiledModel& compiled, HybridMode hybrid_mode)
@@ -588,14 +484,13 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
     }
 
     compiled.descriptor = std::move(descriptor);
-    for (const LayerDescriptor& layer : compiled.descriptor.layers)
-        compiled.max_context = std::max(compiled.max_context, layer.attention.max_context_length);
+    compiled.max_context = 0;
+    compiled.vision_routing = compiled.descriptor.hash_routing_layer_count != 0;
     compiled.opt.optimization_flags = opt.optimization_flags;
     compiled.opt.num_concurrent_sessions = std::max(1u, opt.num_concurrent_sessions);
     compiled.vulkan_runtime = opt.vulkan_runtime;
     const bool hybrid_requests_vulkan = uses_vulkan(hybrid_mode);
     const bool use_vulkan_dense = hybrid_requests_vulkan && has_flag(opt.flags, BackendVulkanDense);
-    const bool use_file_backed_experts = has_flag(opt.flags, BackendFileBackedExperts);
     std::vector<uint32_t> dense_device_indices = opt.device_indices;
     if (dense_device_indices.empty() && opt.device_index != automatic_vulkan_device_index)
     {
@@ -659,13 +554,12 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
             }
         }
     }
-    for (auto& entry : mapping)
-    {
-        auto added = compiled.weights.add(entry.first, std::move(entry.second));
-        if (!added)
-            return added.error();
-    }
-    DType embedding_dtype = compiled.descriptor.activation_dtype;
+    auto ret = compiled.weights.load(std::move(mapping));
+    if (!ret)
+        return ret;
+
+    const auto& desc = compiled.descriptor;
+    DType embedding_dtype = desc.activation_dtype;
     const TensorHandle embedding_handle = compiled.weights.find_handle("token_embedding.weight");
     if (embedding_handle != invalid_tensor_handle)
     {
@@ -673,68 +567,60 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
         if (stored_dtype == DType::Int4 || stored_dtype == DType::MxFp4 || is_qnk_dtype(stored_dtype))
             embedding_dtype = stored_dtype;
     }
-    auto embedding = require_tensor(compiled.weights, "token_embedding.weight", {compiled.descriptor.vocabulary_size, compiled.descriptor.hidden_size}, embedding_dtype);
-    if (!embedding)
-        return embedding.error();
-    compiled.token_embedding = embedding.value();
+    ret = bind_tensor(compiled.weights, "token_embedding.weight", {desc.vocabulary_size, desc.hidden_size},
+                      embedding_dtype, compiled.token_embedding);
+    if (!ret)
+        return ret;
 
-    if (compiled.descriptor.final_norm == NormType::RmsNorm)
+    if (desc.final_norm == NormType::RmsNorm || desc.final_norm == NormType::LayerNorm)
     {
-        auto final_norm = require_tensor(compiled.weights, "final_norm.weight", {compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype);
-        if (!final_norm)
-            return final_norm.error();
-        compiled.final_norm_weight = final_norm.value();
+        ret = bind_tensor(compiled.weights, "final_norm.weight", {desc.hidden_size}, desc.activation_dtype, compiled.final_norm_weight);
+        if (!ret)
+            return ret;
+        if (desc.final_norm == NormType::LayerNorm)
+        {
+            ret = bind_tensor(compiled.weights, "final_norm.bias", {desc.hidden_size}, desc.activation_dtype, compiled.final_norm_bias);
+            if (!ret)
+                return ret;
+        }
     }
-    else if (compiled.descriptor.final_norm == NormType::LayerNorm)
-    {
-        auto final_norm = require_tensor(compiled.weights, "final_norm.weight", {compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype);
-        if (!final_norm)
-            return final_norm.error();
-        compiled.final_norm_weight = final_norm.value();
-        auto final_norm_bias = require_tensor(compiled.weights, "final_norm.bias", {compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype);
-        if (!final_norm_bias)
-            return final_norm_bias.error();
-        compiled.final_norm_bias = final_norm_bias.value();
-    }
-    else if (compiled.descriptor.final_norm != NormType::None)
+    else if (desc.final_norm != NormType::None)
     {
         return Error{ErrorCode::UnsupportedModel, "unsupported final normalization"};
     }
 
-    auto lm_head = require_linear_tensor(compiled.weights, "lm_head.weight", {compiled.descriptor.vocabulary_size, compiled.descriptor.hidden_size}, compiled.descriptor.activation_dtype);
-    if (!lm_head)
-        return lm_head.error();
-    compiled.lm_head_weight = lm_head.value();
+    ret = bind_linear(compiled.weights, "lm_head.weight", {desc.vocabulary_size, desc.hidden_size}, compiled.lm_head_weight);
+    if (!ret)
+        return ret;
     if (compiled.weights.find_handle("lm_head.bias") != invalid_tensor_handle)
     {
-        auto lm_head_bias = require_tensor(compiled.weights, "lm_head.bias", {compiled.descriptor.vocabulary_size}, compiled.descriptor.activation_dtype);
-        if (!lm_head_bias)
-            return lm_head_bias.error();
-        compiled.lm_head_bias = lm_head_bias.value();
+        ret = bind_tensor(compiled.weights, "lm_head.bias", {desc.vocabulary_size}, desc.activation_dtype, compiled.lm_head_bias);
+        if (!ret)
+            return ret;
     }
-    if (compiled.descriptor.hyper_connection_kind == HyperConnectionKind::Sinkhorn)
+    if (desc.hyper_connection_kind == HyperConnectionKind::Sinkhorn)
     {
-        const uint32_t hyper_columns = compiled.descriptor.hyper_connection_multiplier * compiled.descriptor.hidden_size;
-        auto status = bind_linear_tensor(compiled.weights, "hyper.head.function", {compiled.descriptor.hyper_connection_multiplier, hyper_columns}, DType::Float32, compiled.hyper_head_function);
+        const uint32_t hyper_columns = desc.hyper_connection_multiplier * desc.hidden_size;
+        auto status = bind_linear(compiled.weights, "hyper.head.function", {desc.hyper_connection_multiplier, hyper_columns}, compiled.hyper_head_function);
         if (!status)
             return status.error();
-        status = assign_required_tensor(compiled.weights, "hyper.head.base", {compiled.descriptor.hyper_connection_multiplier}, DType::Float32, compiled.hyper_head_base);
+        status = bind_tensor(compiled.weights, "hyper.head.base", {desc.hyper_connection_multiplier}, DType::Float32, compiled.hyper_head_base);
         if (!status)
             return status.error();
-        status = assign_required_tensor(compiled.weights, "hyper.head.scale", {1}, DType::Float32, compiled.hyper_head_scale);
+        status = bind_tensor(compiled.weights, "hyper.head.scale", {1}, DType::Float32, compiled.hyper_head_scale);
         if (!status)
             return status.error();
-        if (compiled.descriptor.hyper_connection_iterations == 0 || compiled.descriptor.hyper_connection_epsilon <= 0.0f)
+        if (desc.hyper_connection_iterations == 0 || desc.hyper_connection_epsilon <= 0.0f)
             return Error{ErrorCode::InvalidModel, "invalid hyper-connection configuration"};
     }
-    else if (compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
+    else if (desc.hyper_connection_kind == HyperConnectionKind::GatedResidual)
     {
-        if (compiled.descriptor.hyper_connection_multiplier <= 1
-            || compiled.descriptor.hyper_connection_low_rank == 0)
+        if (desc.hyper_connection_multiplier <= 1
+            || desc.hyper_connection_low_rank == 0)
         {
             return Error{ErrorCode::InvalidModel, "invalid gated-residual configuration"};
         }
-        auto status = compile_gated_residual_plan(compiled.weights, "gated_residual.head.", compiled.descriptor,
+        auto status = compile_gated_residual_plan(compiled.weights, "gated_residual.head.", desc,
                                                   false, compiled.gated_residual_head);
         if (!status)
             return status.error();
@@ -743,12 +629,12 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
     compiled.net.layer_plans.reserve(layer_count);
     for (uint32_t layer_id = 0; layer_id < layer_count; ++layer_id)
     {
-        const LayerDescriptor& layer = compiled.descriptor.layers[layer_id];
+        const LayerDescriptor& layer = desc.layers[layer_id];
         const MoeDescriptor& moe = layer.moe;
         if ((layer.dense.enabled() || moe.expert_count != 0)
             && layer.pre_ffn_norm != NormType::RmsNorm
             && layer.pre_ffn_norm != NormType::LayerNorm
-            && !(compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual
+            && !(desc.hyper_connection_kind == HyperConnectionKind::GatedResidual
                  && layer.pre_ffn_norm == NormType::None))
             return Error{ErrorCode::UnsupportedModel, "the reference runtime requires RMSNorm or LayerNorm before each MoE block"};
         if (has_flag(moe.flags, MoeDescriptorSharedExpertGate)
@@ -756,13 +642,7 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
         {
             return Error{ErrorCode::InvalidModel, "shared Expert gate requires a shared Expert"};
         }
-        if (moe.expert_weight_dtype != DType::Float32
-            && moe.expert_weight_dtype != DType::BFloat16
-            && moe.expert_weight_dtype != DType::Int4
-            && moe.expert_weight_dtype != DType::Int8
-            && moe.expert_weight_dtype != DType::Float8E4M3
-            && moe.expert_weight_dtype != DType::MxFp4
-            && !is_qnk_dtype(moe.expert_weight_dtype))
+        if (!is_linear_weight(moe.expert_weight_dtype))
             return Error{ErrorCode::UnsupportedModel, "expert weights must use float32, bfloat16, INT4, int8, FP8, MXFP4, or Qn_K"};
         if (moe.expert_weight_dtype == DType::MxFp4 && !has_flag(opt.flags, BackendMxfp4CpuKernel))
         {
@@ -772,171 +652,27 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
         compiled.net.layer_plans.emplace_back();
         CompiledLayerPlan& layer_plan = compiled.net.layer_plans.back();
         layer_plan.layer_id = layer_id;
-        layer_plan.vulkan_device_index = choose_layer_device(use_vulkan_dense, dense_device_indices, device_layer_counts, smooth_device_scores, total_device_score);
-        layer_plan.moe.top_k = moe.top_k;
-        layer_plan.moe.router_group_count = moe.router_group_count;
-        layer_plan.moe.router_top_k_groups = moe.router_top_k_groups;
-        layer_plan.moe.score_function = moe.score_function;
-        layer_plan.moe.normalization = moe.normalization;
-        layer_plan.moe.routed_scaling_factor = moe.routed_scaling_factor;
-        layer_plan.moe.jitter = moe.jitter;
-        layer_plan.moe.has_shared_expert = moe.shared_expert_count != 0;
-
-        const std::string layer_name = layer_prefix(layer_id);
-        if (compiled.descriptor.hyper_connection_kind == HyperConnectionKind::Sinkhorn)
-        {
-            const uint32_t multiplier = compiled.descriptor.hyper_connection_multiplier;
-            const uint32_t mix_count = (2 + multiplier) * multiplier;
-            const uint32_t hyper_columns = multiplier * compiled.descriptor.hidden_size;
-            auto status = bind_linear_tensor(compiled.weights, layer_name + "hyper.attention.function", {mix_count, hyper_columns}, DType::Float32, layer_plan.hyper_connection.attention_function);
-            if (!status)
-                return status.error();
-            status = assign_required_tensor(compiled.weights, layer_name + "hyper.attention.base", {mix_count}, DType::Float32, layer_plan.hyper_connection.attention_base);
-            if (!status)
-                return status.error();
-            status = assign_required_tensor(compiled.weights, layer_name + "hyper.attention.scale", {3}, DType::Float32, layer_plan.hyper_connection.attention_scale);
-            if (!status)
-                return status.error();
-            status = bind_linear_tensor(compiled.weights, layer_name + "hyper.ffn.function", {mix_count, hyper_columns}, DType::Float32, layer_plan.hyper_connection.ffn_function);
-            if (!status)
-                return status.error();
-            status = assign_required_tensor(compiled.weights, layer_name + "hyper.ffn.base", {mix_count}, DType::Float32, layer_plan.hyper_connection.ffn_base);
-            if (!status)
-                return status.error();
-            status = assign_required_tensor(compiled.weights, layer_name + "hyper.ffn.scale", {3}, DType::Float32, layer_plan.hyper_connection.ffn_scale);
-            if (!status)
-                return status.error();
-        }
-        else if (compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
-        {
-            auto status = compile_gated_residual_plan(compiled.weights, layer_name + "gated_residual.attention.",
-                                                      compiled.descriptor, true,
-                                                      layer_plan.attention_gated_residual);
-            if (!status)
-                return status.error();
-            status = compile_gated_residual_plan(compiled.weights, layer_name + "gated_residual.ffn.",
-                                                 compiled.descriptor, true,
-                                                 layer_plan.ffn_gated_residual);
-            if (!status)
-                return status.error();
-        }
         if (layer.attention.kind != AttentionKind::None)
-        {
-            const AttentionDescriptor& attention = layer.attention;
-            if (layer.pre_attention_norm != NormType::RmsNorm
-                && layer.pre_attention_norm != NormType::LayerNorm
-                && !(compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual
-                     && layer.pre_attention_norm == NormType::None))
-                return Error{ErrorCode::UnsupportedModel, "attention requires a pre-attention RMSNorm or LayerNorm"};
-            AttentionBlockPlan& plan = layer_plan.attention;
-            plan.norm_epsilon = compiled.descriptor.norm_epsilon;
-            plan.kv_cache_dtype = compiled.descriptor.kv_cache_dtype;
-            if (attention.kind == AttentionKind::MultiHeadLatent)
-            {
-                auto status = compile_latent_attention(compiled.weights, layer_name, compiled.descriptor, attention, plan);
-                if (!status)
-                    return status.error();
-            }
-            else if (attention.kind == AttentionKind::GatedDeltaNet)
-            {
-                auto status = compile_gated_delta_attention(compiled.weights,
-                                                            layer_name,
-                                                            compiled.descriptor,
-                                                            attention,
-                                                            plan);
-                if (!status)
-                    return status.error();
-            }
-            else if (attention.kind == AttentionKind::Mamba2)
-            {
-                auto status = compile_mamba2(compiled.weights,
-                                             layer_name,
-                                             compiled.descriptor,
-                                             attention,
-                                             plan);
-                if (!status)
-                    return status.error();
-            }
-            else
-            {
-                auto status = compile_standard_attention(compiled.weights, layer_name, compiled.descriptor, layer, plan);
-                if (!status)
-                    return status.error();
-            }
-        }
-
-        auto ple_status = compile_ple_plan(compiled, layer_name, layer.ple, layer_plan.ple);
-        if (!ple_status)
-            return ple_status.error();
-
-        Result<void> ret;
-        const bool parallel_ffn = layer.dense.enabled() && layer.moe.expert_count != 0;
-        if (parallel_ffn)
-        {
-            ret = compile_dense_layer(compiled, layer_name, layer, layer_plan,
-                                      has_flag(opt.flags, BackendVulkanExperts), true);
-            if (!ret)
-                return ret.error();
-            ret = compile_moe_layer(compiled, layer_name, layer, layer_plan, use_file_backed_experts);
-            if (!ret)
-                return ret.error();
-            layer_plan.moe.parallel_ffn = true;
-            ret = assign_required_tensor(compiled.weights,
-                                         layer_name + "dense_post_ffn_norm.weight",
-                                         {compiled.descriptor.hidden_size},
-                                         compiled.descriptor.activation_dtype,
-                                         layer_plan.moe.dense_post_norm);
-            if (!ret)
-                return ret.error();
-            ret = assign_required_tensor(compiled.weights,
-                                         layer_name + "moe_post_ffn_norm.weight",
-                                         {compiled.descriptor.hidden_size},
-                                         compiled.descriptor.activation_dtype,
-                                         layer_plan.moe.route_post_norm);
-            if (!ret)
-                return ret.error();
-            ret = assign_required_tensor(compiled.weights,
-                                         layer_name + "post_ffn_norm.weight",
-                                         {compiled.descriptor.hidden_size},
-                                         compiled.descriptor.activation_dtype,
-                                         layer_plan.moe.post_norm);
-            if (!ret)
-                return ret.error();
-            ret = assign_required_tensor(compiled.weights,
-                                         layer_name + "output_scale",
-                                         {1},
-                                         compiled.descriptor.activation_dtype,
-                                         layer_plan.moe.output_scale);
-            if (!ret)
-                return ret.error();
-        }
-        else if (layer.dense.enabled())
-        {
-            ret = compile_dense_layer(compiled, layer_name, layer, layer_plan,
-                                      has_flag(opt.flags, BackendVulkanExperts));
-            if (!ret)
-                return ret.error();
-        }
-        else if (moe.expert_count != 0)
-        {
-            ret = compile_moe_layer(compiled, layer_name, layer, layer_plan, use_file_backed_experts);
-            if (!ret)
-                return ret.error();
-        }
+            compiled.max_context = std::max(compiled.max_context, layer.attention.max_context_length);
+        layer_plan.vulkan_device_index = choose_layer_device(use_vulkan_dense, dense_device_indices, device_layer_counts, smooth_device_scores, total_device_score);
+        ret = compile_layer(compiled, layer_prefix(layer_id), layer, layer_plan, opt.flags);
+        if (!ret)
+            return ret;
     }
 
-    auto speculative = compile_speculative_model(compiled, use_file_backed_experts);
-    if (!speculative)
-        return speculative.error();
-    auto prepared = prepare_model_pipeline(compiled, opt);
-    if (!prepared)
-        return prepared.error();
-    auto graph = build_graph(compiled, has_flag(opt.flags, BackendVulkanExperts));
-    if (!graph)
-        return graph.error();
+    ret = compile_speculative_model(compiled, opt.flags);
+    if (!ret)
+        return ret;
+    // Both networks now reference weights by handle.
+    compiled.weights.finalize();
+    ret = prepare_model_pipeline(compiled, opt);
+    if (!ret)
+        return ret;
+    ret = bind_backends(compiled, has_flag(opt.flags, BackendVulkanExperts));
+    if (!ret)
+        return ret;
     if (use_vulkan_dense)
         release_host_copies(compiled);
-    compiled.weights.finalize();
     return {};
 }
 

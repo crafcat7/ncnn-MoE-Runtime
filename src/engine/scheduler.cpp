@@ -3,6 +3,7 @@
 #include "cpu.h"
 #include "executor.h"
 #include "graph/compiledmodel.h"
+#include "kernels/ops.h"
 #include "ncnn/moe/compat.h"
 #include "session_private.h"
 #include "sessionstate.h"
@@ -56,12 +57,6 @@ public:
     static void run_single(const Batch& batch, size_t i);
     void run_staged(const Batch& batch, BatchWorkspace& workspace, std::vector<DecodeBatchEntry>& entries);
 
-#if defined(_OPENMP)
-    uint32_t prepare_staging_team(uint64_t work_units,
-                                  uint32_t independent_work_items,
-                                  CpuThreadBudgetController::Lease& extra_compute);
-#endif
-
     CpuThreadBudgetController cpu_budget;
     AtomicInt32 num_workers;
     bool use_staged_decode;
@@ -77,9 +72,6 @@ public:
     AtomicUint64 staged_prefill_batches;
     AtomicUint64 staged_decode_batches;
 };
-
-static const char* const token_id_error_message = "token id is outside the model vocabulary";
-static const char* const execution_failure_error_message = "session is unavailable after an execution failure; reset is required";
 
 void Batch::finish(size_t i, uint64_t length) const
 {
@@ -99,7 +91,7 @@ void Batch::finish(size_t i, uint64_t length) const
 
 int Batch::fail(int status, const char* message, size_t index) const
 {
-    // Independent decode jobs own one output each. Staged failures affect all rows.
+    // Independent jobs own one output each. Staged failures affect all rows.
     const size_t first = index == SIZE_MAX ? 0 : index;
     const size_t end = index == SIZE_MAX ? count : index + 1;
     for (size_t i = first; i < end; ++i)
@@ -145,38 +137,41 @@ void BatchSchedulerPrivate::run_single(const Batch& batch, size_t i)
 void BatchSchedulerPrivate::run_staged(const Batch& batch, BatchWorkspace& workspace, std::vector<DecodeBatchEntry>& entries)
 {
     const CompiledModel& model = *batch.session(0)->d->compiled;
-    const uint32_t limit = SessionPrivate::context_limit(model.descriptor);
     const PrefillBatchRequest* prefill = batch.prefill;
-    size_t steps = 1;
+    size_t shared_steps = 1;
+    size_t longest = 1;
+    size_t tail = 0;
 #if defined(_OPENMP)
     uint64_t work_units = 0;
 #endif
 
-    // Validate the entire batch before changing any session.
+    // Validate the entire batch before changing any session. The first
+    // column is also the whole input for decode.
+    entries.clear();
+    entries.reserve(batch.count);
     for (size_t i = 0; i < batch.count; ++i)
     {
-        const SessionPrivate& session = *batch.session(i)->d;
+        SessionPrivate& session = *batch.session(i)->d;
         const size_t count = prefill ? prefill[i].input_count : 1;
         const int32_t* ids = prefill ? prefill[i].input_ids : &batch.decode[i].input_id;
-        if (session.state->execution_failed)
+        auto valid = session.check_input(ids, count);
+        if (!valid)
         {
-            batch.fail(NCNN_MOE_ERR_INTERNAL, execution_failure_error_message);
+            batch.fail(error_to_status_code(valid.error().code), valid.error().message.c_str());
             return;
         }
-        if (count > UINT32_MAX || (limit && count > limit - std::min<uint64_t>(session.token_count, limit)))
+        std::vector<float>* output = prefill ? (count == 1 ? &batch.prefill_out[i].logits : nullptr)
+                                             : &batch.decode_out[i].logits;
+        entries.push_back({ids[0], &session.stats, session.state, session.token_count, output});
+        // The second longest prompt determines the last shared column.
+        if (count > longest)
         {
-            batch.fail(NCNN_MOE_ERR_INVALID_ARG, "batch exceeds the model context length");
-            return;
+            shared_steps = longest;
+            longest = count;
+            tail = i;
         }
-        for (size_t j = 0; j < count; ++j)
-        {
-            if (ids[j] < 0 || static_cast<uint32_t>(ids[j]) >= model.descriptor.vocabulary_size)
-            {
-                batch.fail(NCNN_MOE_ERR_INVALID_ARG, token_id_error_message);
-                return;
-            }
-        }
-        steps = std::max(steps, count);
+        else
+            shared_steps = std::max(shared_steps, count);
 #if defined(_OPENMP)
         work_units += prefill ? count : team_size;
 #endif
@@ -184,47 +179,63 @@ void BatchSchedulerPrivate::run_staged(const Batch& batch, BatchWorkspace& works
 
 #if defined(_OPENMP)
     CpuOpenMpThreadLimitScope thread_limit;
-    CpuThreadBudgetController::Lease extra_compute;
-    thread_limit.set(prepare_staging_team(work_units, static_cast<uint32_t>(batch.count), extra_compute));
-#endif
-    entries.reserve(batch.count);
-    for (size_t i = 0; i < batch.count; ++i)
-        batch.session(i)->d->state->execution_failed = true;
+    const uint32_t current = cpu_openmp_thread_limit();
+    const uint32_t available = std::min(cpu_budget.budget().max_threads, current + cpu_budget.available());
+    thread_limit.set(choose_cpu_team_size(work_units, static_cast<uint32_t>(batch.count), team_size, available));
 
-    // Decode is one step. Prefill drops completed rows and only needs final logits.
-    for (size_t pos = 0; pos < steps; ++pos)
+    // Many short rows can still cost less than starting an OpenMP team.
+    // Use the same workload limits as the linear kernels for the whole batch.
+    const auto& desc = model.descriptor;
+    const uint64_t width = std::max(desc.vocabulary_size, std::max(desc.hidden_size, desc.intermediate_size));
+    const uint64_t work = saturating_multiply_u64(width * desc.hidden_size, prefill ? work_units : batch.count);
+    const uint32_t threads = cpu_linear_team_size(work, desc.activation_dtype);
+    CpuThreadBudgetController::Lease extra_compute;
+    if (threads > current)
+        extra_compute = cpu_budget.try_acquire_compute(threads - current, true);
+    thread_limit.set(std::min(threads, current + extra_compute.size()));
+#endif
+    for (const auto& entry : entries)
+        entry.state->execution_failed = true;
+
+    for (size_t pos = 1;; ++pos)
     {
+        auto ret = forward_decode_batch(model, entries, workspace);
+        if (!ret)
+        {
+            batch.fail(error_to_status_code(ret.error().code), ret.error().message.c_str());
+            return;
+        }
+        if (pos == shared_steps)
+            break;
+
+        // Only prefill has another column. Drop finished prompts and project
+        // just the rows that reach their last token in the next step.
         entries.clear();
         for (size_t i = 0; i < batch.count; ++i)
         {
-            if (prefill && pos >= prefill[i].input_count)
+            const auto& request = prefill[i];
+            if (pos >= request.input_count)
                 continue;
-            SessionPrivate& session = *batch.session(i)->d;
-            DecodeBatchEntry entry;
-            entry.input_id = prefill ? prefill[i].input_ids[pos] : batch.decode[i].input_id;
-            entry.statistics = &session.stats;
-            entry.state = session.state;
-            entry.position_offset = session.token_count + pos;
-            entry.logits = prefill ? (pos + 1 == prefill[i].input_count ? &batch.prefill_out[i].logits : 0)
-                                   : &batch.decode_out[i].logits;
-            entries.push_back(entry);
+            SessionPrivate& session = *request.session->d;
+            entries.push_back({request.input_ids[pos], &session.stats, session.state, session.token_count + pos,
+                               pos + 1 == request.input_count ? &batch.prefill_out[i].logits : nullptr});
         }
+    }
 
-        Result<void> result = forward_decode_batch(model, entries, workspace);
-        if (!result)
+    // A single remaining prompt can use the session's normal chunk size.
+    if (shared_steps < longest)
+    {
+        const auto& request = prefill[tail];
+        SessionPrivate& session = *request.session->d;
+        const Span<const int32_t> remaining(request.input_ids + shared_steps, longest - shared_steps);
+        auto ret = session.prefill_rows(remaining, session.token_count + shared_steps, LogitsOutput::Last);
+        if (!ret)
         {
-            batch.fail(error_to_status_code(result.error().code), result.error().message.c_str());
+            batch.fail(error_to_status_code(ret.error().code), ret.error().message.c_str());
             return;
         }
-        for (const DecodeBatchEntry& entry : entries)
-        {
-            result = update_speculative_context(model, *entry.statistics, *entry.state);
-            if (!result)
-            {
-                batch.fail(error_to_status_code(result.error().code), result.error().message.c_str());
-                return;
-            }
-        }
+        const auto values = session.state->logits.values();
+        batch.prefill_out[tail].logits.assign(values.begin(), values.end());
     }
 
     for (size_t i = 0; i < batch.count; ++i)
@@ -321,6 +332,7 @@ int BatchSchedulerPrivate::run(Batch& batch)
     // Acquisition never waits. Only a conflict needs a duplicate check.
     size_t held = 0;
     int status = NCNN_MOE_OK;
+    bool has_mrope = false;
     bool staged = batch.count > 1 && (batch.prefill || use_staged_decode);
     for (size_t i = 0; i < batch.count; ++i)
     {
@@ -347,6 +359,7 @@ int BatchSchedulerPrivate::run(Batch& batch)
             break;
         }
         ++held;
+        has_mrope |= session->d->mrope_next.has_value();
         if (staged && i && session->d->compiled != batch.session(0)->d->compiled)
         {
             if (batch.prefill)
@@ -360,7 +373,9 @@ int BatchSchedulerPrivate::run(Batch& batch)
 
     if (status == NCNN_MOE_OK)
     {
-        batch.jobs = staged ? 1 : batch.count;
+        // Staged rows only carry a cache offset. Preserve each session's
+        // independent rotary position when continuing a media prompt.
+        batch.jobs = staged && !has_mrope ? 1 : batch.count;
         batch.remaining = batch.jobs;
         if (tail)
             tail->next = &batch;
@@ -380,12 +395,11 @@ int BatchSchedulerPrivate::run(Batch& batch)
         batch.session(--held)->d->release_busy();
     if (status != NCNN_MOE_OK)
         return status;
-    if (batch.prefill)
-        return batch.prefill_out[0].status;
-    for (size_t i = 0; i < batch.count; ++i)
+    for (size_t i = 0; i < batch.jobs; ++i)
     {
-        if (batch.decode_out[i].status != NCNN_MOE_OK)
-            return batch.decode_out[i].status;
+        const int result = batch.prefill ? batch.prefill_out[i].status : batch.decode_out[i].status;
+        if (result != NCNN_MOE_OK)
+            return result;
     }
     return status;
 }
@@ -400,25 +414,6 @@ SchedulerStatistics BatchSchedulerPrivate::statistics() const
     result.num_threads = static_cast<uint32_t>(num_workers.load());
     return result;
 }
-
-#if defined(_OPENMP)
-uint32_t BatchSchedulerPrivate::prepare_staging_team(uint64_t work_units,
-                                                     uint32_t independent_work_items,
-                                                     CpuThreadBudgetController::Lease& extra_compute)
-{
-    const uint32_t current_team_size = cpu_openmp_thread_limit();
-    const uint32_t available_for_team = std::max(1u,
-                                                 std::min(cpu_budget.budget().max_threads,
-                                                          current_team_size + cpu_budget.available()));
-    const uint32_t desired_team_size = choose_cpu_team_size(work_units,
-                                                            independent_work_items,
-                                                            team_size,
-                                                            available_for_team);
-    if (desired_team_size > current_team_size)
-        extra_compute = cpu_budget.try_acquire_compute(desired_team_size - current_team_size, true);
-    return std::max(1u, std::min(desired_team_size, current_team_size + extra_compute.size()));
-}
-#endif
 
 void BatchSchedulerPrivate::worker_loop()
 {

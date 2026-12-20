@@ -439,10 +439,10 @@ Result<WeightMapping> LingModelAdapter::map_weights(const ModelPackage& package,
 {
     if (descriptor.model_type != "bailing_hybrid")
         return Error{ErrorCode::UnsupportedModel, "unsupported Ling model_type: " + descriptor.model_type};
-    auto opened = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path, package.manifest.raw_json);
+    auto opened = open_weights(package);
     if (!opened)
         return opened.error();
-    SafetensorsArchive archive = std::move(opened).value();
+    const SafetensorsArchive& archive = *opened.value();
     WeightMapping mapping;
     auto status = add_tensor(mapping, archive, "token_embedding.weight", "model.word_embeddings.weight");
     if (!status)

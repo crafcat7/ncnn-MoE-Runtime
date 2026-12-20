@@ -13,13 +13,16 @@ namespace ncnn {
 namespace moe {
 
 struct SessionStatistics;
+struct MultimodalEmbeddingSpan;
 struct VulkanStatistics;
 struct CompiledModel;
 struct BatchWorkspace;
 struct LayerState;
+struct ExpertScratch;
+struct ForwardWorkspace;
+struct CompiledLayerPlan;
 struct MoeBlockPlan;
 struct ExpertDispatchOptions;
-struct MoeCombineInput_vulkan;
 class SessionState;
 
 // Select LM Head outputs without skipping state updates for any input token.
@@ -28,6 +31,15 @@ enum class LogitsOutput
     None,
     Last,
     All
+};
+
+// Embeddings use prompt offsets. Positions contain three coordinates per
+// row of the current chunk. Both views are borrowed for one forward call.
+struct PromptRows
+{
+    Span<const MultimodalEmbeddingSpan> embeddings;
+    Span<const int64_t> positions;
+    size_t offset = 0;
 };
 
 struct DecodeBatchEntry
@@ -42,6 +54,7 @@ struct DecodeBatchEntry
 
 struct SpeculativeProposal
 {
+    // The anchor precedes the sampled draft tokens in verification order.
     std::vector<int32_t> token_ids;
     std::vector<ActivationBuffer> logits;
     std::vector<float> confidence_logits;
@@ -58,39 +71,40 @@ void record_vulkan_delta(SessionStatistics& stats,
 // Fills the router options shared by graph, prediction, and speculative dispatch.
 void init_route_options(const CompiledModel& model, const MoeBlockPlan& moe, ExpertDispatchOptions& options);
 
-// Collects committed routed-Expert outputs for the Vulkan combine stage.
-// Returns false when a routed Expert published neither host nor device output.
-NCNN_MOE_NODISCARD bool collect_combine_inputs(LayerState& layer_state, std::vector<MoeCombineInput_vulkan>& inputs);
+// Publish either a complete device aggregate or the individual routed outputs.
+NCNN_MOE_NODISCARD bool defer_gated_experts(SessionState& state, const MoeBlockPlan& moe, size_t rows, uint32_t columns);
 
-// Replaces the token-table embeddings of a contiguous input row range. Values
-// are row-major with hidden_size columns; the range is relative to input_ids.
-struct EmbeddingOverride
-{
-    size_t row_begin = 0;
-    uint32_t modality = 0;
-    Span<const float> values;
-};
+NCNN_MOE_NODISCARD Result<void> router_fwd(const CompiledModel& model, const CompiledLayerPlan& layer,
+                                           const ActivationBuffer& input, ForwardWorkspace& work);
 
+NCNN_MOE_NODISCARD Result<void> combine_experts(const CompiledModel& model, const MoeBlockPlan& moe,
+                                                LayerState& layer, ExpertScratch& scratch, size_t rows);
+
+// Verification captures target rows but defers draft updates until acceptance.
 // Execute the model into the session's reusable logits buffer.  Callers must
 // consume state.logits before another execution on the same session.
-// mrope_positions, when non-empty, holds three int64 positions (temporal,
-// height, width) per input row for multimodal RoPE; it requires CPU attention.
+// Only a chunk accepted by reserve_prefill may supply its host output slot.
 NCNN_MOE_NODISCARD Result<void> forward_model(const CompiledModel& model,
                                               Span<const int32_t> input_ids,
                                               SessionStatistics& statistics,
                                               SessionState& state,
                                               uint64_t position_offset,
                                               LogitsOutput logits_output,
-                                              Span<const EmbeddingOverride> embedding_overrides = {},
-                                              Span<const int64_t> mrope_positions = {});
+                                              bool verify = false,
+                                              const PromptRows* prompt = nullptr,
+                                              const uint64_t* host_slot = nullptr);
 
 NCNN_MOE_NODISCARD Result<void> forward_decode_batch(const CompiledModel& model,
                                                      Span<const DecodeBatchEntry> entries,
                                                      BatchWorkspace& workspace);
 
+void capture_draft(const CompiledModel& model, Span<const DecodeBatchEntry> entries,
+                   const ActivationBuffer& src, uint32_t target);
+
 NCNN_MOE_NODISCARD Result<void> update_speculative_context(const CompiledModel& model,
                                                            SessionStatistics& statistics,
-                                                           SessionState& state);
+                                                           SessionState& state,
+                                                           Span<const int32_t> input_ids);
 
 // Batch MTP verification commit: advances the target recurrent mixer by replaying
 // the first `rows` retained verification-window rows.  The window transaction is

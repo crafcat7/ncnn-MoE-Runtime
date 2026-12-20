@@ -92,6 +92,7 @@ struct VulkanStatistics
 NCNN_MOE_NODISCARD uint32_t get_gpu_count() noexcept;
 NCNN_MOE_NODISCARD uint32_t get_default_gpu_index() noexcept;
 NCNN_MOE_NODISCARD std::vector<GpuInfo> get_gpu_infos();
+NCNN_MOE_NODISCARD uint64_t get_vulkan_dispatches(const VulkanRuntimePtr& runtime) noexcept;
 NCNN_MOE_NODISCARD VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr& runtime) noexcept;
 NCNN_MOE_NODISCARD VulkanRuntimePtr create_vulkan_runtime();
 
