@@ -11,6 +11,7 @@
 namespace ncnn {
 namespace moe {
 
+class WeightStore;
 struct CompiledLayerPlan;
 struct CompiledModel;
 struct ExpertScratch;
@@ -36,6 +37,10 @@ bool support_vulkan_expert(const ExpertPlan& expert,
                            const TensorData& down,
                            uint64_t optimization_flags,
                            const TensorData* up = nullptr);
+
+NCNN_MOE_NODISCARD bool support_vulkan_experts(const WeightStore& weights,
+                                               const MoeBlockPlan& moe,
+                                               uint64_t optimization_flags) noexcept;
 
 ExpertVictimExecutionMetadata victim_metadata(const CompiledModel& model,
                                               const ExpertPlan& expert,

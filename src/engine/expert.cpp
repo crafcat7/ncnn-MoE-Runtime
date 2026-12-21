@@ -16,9 +16,9 @@
 #include "backends/capabilities.h"
 #include "backends/vulkan/linear/linear.h"
 #include "backends/vulkan/vulkan.h"
-#include "backends/vulkan/net/model.h"
 #include "backends/vulkan/expert/ffn_region.h"
 #include "backends/vulkan/expert/host_offload.h"
+#include "backends/vulkan/expert/shared_ffn.h"
 #include "backends/vulkan/layer/moecombine_vulkan.h"
 #include "ncnn/moe/platform.h"
 #include "ncnn/moe/session.h"
@@ -910,50 +910,44 @@ private:
 
 static void forward_experts(const CompiledModel& model,
                             const MoeBlockPlan& moe,
-                            LayerState& layer_state,
-                            Span<const size_t> active_indices,
+                            const ActivationBuffer& normalized,
+                            Span<ExpertState> slots,
+                            Span<const size_t> indices,
                             ExpertScratch& scratch,
                             bool prefetch)
 {
-    if (active_indices.empty())
-        return;
     const uint64_t optimization_flags = model.opt.optimization_flags;
 
-    const bool direct_input = layer_state.normalized.rows() == 1
-                              && layer_state.normalized.dtype() == DType::Float32
-                              && (!layer_state.normalized_device || !layer_state.require_device_execution)
-                              && std::all_of(active_indices.begin(), active_indices.end(), [&](size_t active_index) {
-                                     const auto& routes = layer_state.active_experts()[active_index].batch.routes;
+    const bool single = normalized.rows() == 1 && normalized.dtype() == DType::Float32;
+    const bool direct_input = single
+                              && std::all_of(indices.begin(), indices.end(), [&](size_t i) {
+                                     const auto& routes = slots[i].batch.routes;
                                      return routes.size() == 1 && routes.front().token_index == 0;
                                  });
-    // Device routes defer Host gathering, while M1 CPU routes read normalized directly.
-    for (size_t active_index : active_indices)
+    if (!direct_input)
     {
-        ExpertState& active = layer_state.active_experts()[active_index];
-        if (direct_input)
+        for (size_t i : indices)
         {
-            active.input.clear();
-            continue;
+            auto& slot = slots[i];
+            if (!slot.input.rows())
+                gather_tokens(normalized, slot.batch.routes, slot.input);
         }
-        if (active.input.rows() == active.batch.routes.size()
-            && active.input.columns() == layer_state.normalized.columns()) continue;
-        gather_tokens(layer_state.normalized, active.batch.routes, active.input);
     }
     std::vector<Mxfp4Task>& decode_tasks = scratch.decode_tasks;
     decode_tasks.clear();
     bool prefetched_batch_weights = false;
-    const ExpertState& first_active = layer_state.active_experts()[active_indices.front()];
+    const ExpertState& first_active = slots[indices.front()];
     const ExpertPlan& first_expert = moe.experts[first_active.batch.expert_id];
     const TensorData* first_gate_up = first_active.lease.gate_up.get();
     if (!first_gate_up && first_expert.gate_up_weight != invalid_tensor_handle)
         first_gate_up = &model.weights.at(first_expert.gate_up_weight);
     if (first_expert.gate_up_weight != invalid_tensor_handle && first_gate_up && first_gate_up->dtype == DType::MxFp4)
     {
-        decode_tasks.reserve(active_indices.size());
-        for (size_t active_index : active_indices)
+        decode_tasks.reserve(indices.size());
+        for (size_t i : indices)
         {
-            ExpertState& active = layer_state.active_experts()[active_index];
-            const ActivationBuffer& input = direct_input ? layer_state.normalized : active.input;
+            ExpertState& active = slots[i];
+            const ActivationBuffer& input = direct_input ? normalized : active.input;
             const ExpertPlan& expert = moe.experts[active.batch.expert_id];
             Mxfp4Task task;
             if (active.lease.gate_up)
@@ -1013,7 +1007,7 @@ static void forward_experts(const CompiledModel& model,
     int expert_team_size = 1;
 #if defined(_OPENMP)
     bool parallelize_matrices = false;
-    expert_team_size = std::min(static_cast<int>(active_indices.size()), static_cast<int>(cpu_linear_num_threads()));
+    expert_team_size = std::min(static_cast<int>(indices.size()), static_cast<int>(cpu_linear_num_threads()));
     parallelize_experts = expert_team_size > 1;
     if (parallelize_experts
         && expert_team_size <= static_cast<int>(cpu_linear_num_threads() / 2))
@@ -1021,10 +1015,10 @@ static void forward_experts(const CompiledModel& model,
         // BF16 Experts may underfill the outer team. Prefer matrix teams
         // only when every projection can use at least twice as many threads.
         parallelize_matrices = true;
-        for (size_t active_index : active_indices)
+        for (size_t i : indices)
         {
-            const ExpertState& active = layer_state.active_experts()[active_index];
-            const ActivationBuffer& input = direct_input ? layer_state.normalized : active.input;
+            const ExpertState& active = slots[i];
+            const ActivationBuffer& input = direct_input ? normalized : active.input;
             const ExpertPlan& expert = moe.experts[active.batch.expert_id];
             const TensorData* gate_up = active.lease.gate_up.get();
             if (!gate_up && expert.gate_up_weight != invalid_tensor_handle)
@@ -1054,22 +1048,20 @@ static void forward_experts(const CompiledModel& model,
     }
 #endif
 #if defined(_OPENMP) && (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64))
-    if (parallelize_matrices && active_indices.size() >= 2 && !prefetch
-        && layer_state.normalized.rows() == 1
-        && layer_state.normalized.dtype() == DType::Float32)
+    if (parallelize_matrices && indices.size() >= 2 && !prefetch && single)
     {
-        const size_t active_count = active_indices.size();
-        const uint32_t input_columns = layer_state.normalized.columns();
+        const size_t active_count = indices.size();
+        const uint32_t input_columns = normalized.columns();
         const auto executable = [](const CompiledOperator* op) {
             return op && (op->command_graph_linear || op->bfloat16 || op->float8 || op->qnk || op->attention || op->latent_attention || op->latent_layer || op->layer_head || op->gated_delta);
         };
         const TensorData* first_gate_up = nullptr;
         const TensorData* first_down = nullptr;
         bool grouped_bfloat16 = input_columns != 0;
-        for (size_t active_index : active_indices)
+        for (size_t i : indices)
         {
-            const ExpertState& active = layer_state.active_experts()[active_index];
-            const ActivationBuffer& input = direct_input ? layer_state.normalized : active.input;
+            const ExpertState& active = slots[i];
+            const ActivationBuffer& input = direct_input ? normalized : active.input;
             const ExpertPlan& expert = moe.experts[active.batch.expert_id];
             if (expert.layout != ExpertLayout::PackedGateUpDown
                 || expert.gate_up_weight == invalid_tensor_handle
@@ -1144,7 +1136,7 @@ static void forward_experts(const CompiledModel& model,
                 scratch.expert_workspaces.resize(active_count);
             for (size_t slot = 0; slot < active_count; ++slot)
             {
-                ExpertState& active = layer_state.active_experts()[active_indices[slot]];
+                ExpertState& active = slots[indices[slot]];
                 // Retain the gate/up stride across decode calls; down reads its first half.
                 scratch.expert_workspaces[slot].projection.reset(1, gate_rows, false);
                 active.output.reset(1, input_columns, false);
@@ -1155,7 +1147,7 @@ static void forward_experts(const CompiledModel& model,
 #else
             const auto forward = [&](size_t slot, uint32_t group, bool gate) {
 #endif
-                ExpertState& active = layer_state.active_experts()[active_indices[slot]];
+                ExpertState& active = slots[indices[slot]];
                 const ExpertPlan& expert = moe.experts[active.batch.expert_id];
                 const TensorData& matrix = gate
                                                ? (active.lease.gate_up
@@ -1169,7 +1161,7 @@ static void forward_experts(const CompiledModel& model,
                 const uint32_t first_row = group * 8;
                 const uint32_t rows = std::min(8u, output_columns - first_row);
                 const bool use_gemm = gate ? gate_gemm : down_gemm;
-                const ActivationBuffer& source = direct_input ? layer_state.normalized : active.input;
+                const ActivationBuffer& source = direct_input ? normalized : active.input;
                 const float* input = gate
                                          ? source.row(0)
                                          : scratch.expert_workspaces[slot].projection.row(0);
@@ -1198,7 +1190,7 @@ static void forward_experts(const CompiledModel& model,
                 for (int64_t task = 0; task < static_cast<int64_t>(active_count); ++task)
                 {
                     const size_t slot = static_cast<size_t>(task);
-                    ExpertState& active = layer_state.active_experts()[active_indices[slot]];
+                    ExpertState& active = slots[indices[slot]];
                     const ExpertPlan& expert = moe.experts[active.batch.expert_id];
                     float* values = scratch.expert_workspaces[slot].projection.row(0);
                     const bool vector_silu = intermediate_size >= 4
@@ -1227,16 +1219,16 @@ static void forward_experts(const CompiledModel& model,
         }
     }
 #endif
-    const int64_t count = static_cast<int64_t>(active_indices.size());
+    const int64_t count = static_cast<int64_t>(indices.size());
     const size_t workspace_count = parallelize_experts
                                        ? static_cast<size_t>(expert_team_size)
                                        : 1;
     if (scratch.expert_workspaces.size() < workspace_count)
         scratch.expert_workspaces.resize(workspace_count);
     const auto forward = [&](int64_t task_index, size_t workspace_index) {
-        ExpertState& active = layer_state.active_experts()[active_indices[static_cast<size_t>(task_index)]];
+        ExpertState& active = slots[indices[static_cast<size_t>(task_index)]];
         const uint32_t expert_id = active.batch.expert_id;
-        const ActivationBuffer& input = direct_input ? layer_state.normalized : active.input;
+        const ActivationBuffer& input = direct_input ? normalized : active.input;
         forward_expert(model,
                        moe.experts[expert_id],
                        active.lease.gate_up ? &active.lease : nullptr,
@@ -1264,16 +1256,14 @@ static void forward_experts(const CompiledModel& model,
     return;
 }
 
-// Hand ready leases to their expert slots. Keep the outstanding requests
-// and any unexamined tail in the original route order.
+// Append leased slots after any model-owned rows. Compact outstanding
+// requests in route order, including the unexamined tail.
 static void take_ready(ExpertScratch& scratch, Span<ExpertState> slots)
 {
     auto& pending = scratch.pending_indices;
     auto& ready = scratch.ready_indices;
     auto& requests = scratch.cache_requests;
     auto& leases = scratch.cache_leases;
-    ready.clear();
-    ready.reserve(leases.size());
     size_t left = 0;
     for (size_t i = 0; i < pending.size(); ++i)
     {
@@ -1290,132 +1280,9 @@ static void take_ready(ExpertScratch& scratch, Span<ExpertState> slots)
         }
         ++left;
     }
+    assert(left < pending.size());
     pending.resize(left);
     requests.resize(left);
-}
-
-// Host layers compute model-owned experts while file-backed pairs arrive.
-static Result<void> forward_moe_host_layer(const CompiledModel& model,
-                                           const MoeBlockPlan& moe,
-                                           LayerState& layer_state,
-                                           ExpertScratch& scratch,
-                                           uint32_t residency_group,
-                                           bool prefetch,
-                                           SharedOverlap* overlap)
-{
-    const auto slots = layer_state.active_experts();
-    const size_t active_count = slots.size();
-    const bool have_dev_in = layer_state.normalized_device && !layer_state.normalized_device->empty();
-    const size_t token_rows = have_dev_in ? layer_state.normalized_device->rows()
-                                          : layer_state.normalized.rows();
-    if (token_rows == 0 || active_count == 0)
-    {
-        return {};
-    }
-
-    if (host_expert_gpu_offload_eligible(model, moe, token_rows, residency_group))
-    {
-        HostOverlapLane overlap_lane(overlap);
-        if (forward_moe_host_layer_vulkan(model, moe, layer_state, scratch, residency_group))
-            return {};
-        scratch.aggregate.clear();
-        overlap = nullptr;
-    }
-
-    if (have_dev_in && layer_state.normalized.rows() == 0)
-    {
-        if (!MoeCombine_vulkan::materialize(*layer_state.normalized_device, layer_state.normalized))
-        {
-            return Error{ErrorCode::InternalError,
-                         "failed to materialize normalized activations for CPU fallback at host layer "
-                             + std::to_string(residency_group)};
-        }
-    }
-
-    auto& resident = scratch.uncached_indices;
-    auto& pending = scratch.pending_indices;
-    auto& requests = scratch.cache_requests;
-    resident.clear();
-    pending.clear();
-    requests.clear();
-    resident.reserve(active_count);
-    pending.reserve(active_count);
-    if (model.expert_cache) requests.reserve(active_count);
-    for (size_t i = 0; i < active_count; ++i)
-    {
-        // Host waves gather fresh rows on demand, even for identical shapes.
-        slots[i].input.clear();
-        const auto& expert = moe.experts[slots[i].batch.expert_id];
-        const TensorHandle primary = ffn_cache_primary_weight(expert);
-        if (primary == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
-        {
-            resident.push_back(i);
-            continue;
-        }
-
-        const auto& gate = model.weights.at(primary);
-        const auto& down = model.weights.at(expert.down_weight);
-        // Resident BF16 maps are directly readable without a paging cache.
-        if ((!expert.cache_size.resident && !ExpertCache::is_file_backed_pair(gate, down))
-            || (!model.expert_cache && is_mapped_bf16(gate) && is_mapped_bf16(down)))
-        {
-            resident.push_back(i);
-            continue;
-        }
-        if (!model.expert_cache || expert.cache_key.empty())
-            return Error{ErrorCode::InternalError, "host-placed Expert layer " + std::to_string(residency_group)
-                                                       + " requires the host Expert cache for its file-backed payloads"};
-        requests.emplace_back(&gate, &down, residency_group, expert.cache_key, ExpertVictimExecutionMetadata{}, expert.cache_size);
-        pending.push_back(i);
-    }
-    if (!requests.empty())
-    {
-        auto requested = model.expert_cache->request_pairs(requests);
-        if (!requested)
-            return requested.error();
-    }
-    // Host reads can overlap both the shared FFN and the resident experts.
-    HostOverlapLane overlap_lane(overlap);
-
-    // Model-owned payloads need no cache round trip.
-    forward_experts(model, moe, layer_state, resident, scratch, prefetch);
-
-    // Cacheable payloads execute in first-ready waves. Reads for the admitted
-    // tail keep running in the cache workers while the ready prefix computes, so
-    // the next wave usually returns without waiting on storage.
-    std::vector<size_t>& ready = scratch.ready_indices;
-    std::vector<ExpertCacheLease>& leases = scratch.cache_leases;
-    uint32_t stalled_waves = 0;
-    while (!pending.empty())
-    {
-        leases.clear();
-        leases.resize(pending.size());
-        auto acquired = model.expert_cache->wait_acquire_host_pairs(requests, leases, 1);
-        if (!acquired)
-            return acquired.error();
-        if (acquired.value() == 0)
-        {
-            // Another owner pinned the whole host budget. Wait for its reads or
-            // leases to drain once, then fail instead of spinning on a stall.
-            if (++stalled_waves > 2)
-            {
-                return Error{ErrorCode::InternalError,
-                             "host Expert payload admission made no progress at layer "
-                                 + std::to_string(residency_group)};
-            }
-            model.expert_cache->wait_for_background_work();
-            continue;
-        }
-        stalled_waves = 0;
-        take_ready(scratch, slots);
-        if (ready.empty())
-            return Error{ErrorCode::InternalError, "Expert cache ready wait acquired no pairs"};
-        forward_experts(model, moe, layer_state, ready, scratch, prefetch);
-        for (size_t active_index : ready)
-            slots[active_index].lease = {};
-    }
-
-    return {};
 }
 
 bool support_vulkan_expert(const ExpertPlan& expert,
@@ -1454,26 +1321,17 @@ bool support_vulkan_expert(const ExpertPlan& expert,
                && has_bf16_payload(gate_up)
                && has_bf16_payload(down);
     }
-    // Separate blockwise FP8 projections execute as one gate/up/SwiGLU/down
-    // Float8 macro chain. The two gated projections must be independent.
-    if (up && (expert.activation == ExpertActivation::Silu || expert.activation == ExpertActivation::DeepSeekSwiGlu)
-        && gate_up.dtype == DType::Float8E4M3 && up->dtype == DType::Float8E4M3
-        && down.dtype == DType::Float8E4M3
-        && gate_up.shape[0] % 128 == 0 && gate_up.shape[1] % 128 == 0)
+    if (gate_up.dtype == DType::Float8E4M3)
     {
-        return true;
-    }
-    // A fused blockwise FP8 gate/up matrix (packed MTP draft Experts) splits into
-    // the same two independent projections the Float8 macro chain consumes.
-    if (!up && gate_up.dtype == DType::Float8E4M3 && down.dtype == DType::Float8E4M3
-        && (expert.activation == ExpertActivation::Silu || expert.activation == ExpertActivation::DeepSeekSwiGlu)
-        && gate_up.shape[0] == 2 * intermediate_columns
-        && intermediate_columns % 128 == 0 && gate_up.shape[1] % 128 == 0
-        && gate_up.float8_scale_row_size == 128
-        && gate_up.float8_values().size() == static_cast<uint64_t>(gate_up.shape[0]) * gate_up.shape[1]
-        && gate_up.quantization_scales.size() == static_cast<uint64_t>(intermediate_columns) / 128 * 2 * (static_cast<uint64_t>(gate_up.shape[1]) / 128))
-    {
-        return true;
+        if (down.dtype != DType::Float8E4M3 || (expert.activation != ExpertActivation::Silu && expert.activation != ExpertActivation::DeepSeekSwiGlu)
+            || intermediate_columns % 128 != 0 || gate_up.shape[1] % 128 != 0)
+            return false;
+        if (up) return up->dtype == DType::Float8E4M3;
+
+        // A packed draft expert must split into two complete FP8 projections.
+        const uint64_t elements = static_cast<uint64_t>(gate_up.shape[0]) * gate_up.shape[1];
+        return gate_up.float8_scale_row_size == 128 && gate_up.float8_values().size() == elements
+               && gate_up.quantization_scales.size() == elements / (128 * 128);
     }
     const auto supported = [optimization_flags](const TensorData& weight) {
         if (weight.dtype == DType::BFloat16 || weight.dtype == DType::Float32 || weight.dtype == DType::MxFp4)
@@ -1487,6 +1345,22 @@ bool support_vulkan_expert(const ExpertPlan& expert,
     return supported(gate_up) && supported(down) && (!up || supported(*up));
 }
 
+bool support_vulkan_experts(const WeightStore& weights,
+                            const MoeBlockPlan& moe,
+                            uint64_t optimization_flags) noexcept
+{
+    for (const auto& expert : moe.experts)
+    {
+        const TensorHandle gate = ffn_gate_weight(expert);
+        const TensorHandle up = ffn_up_weight(expert);
+        if (gate == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle
+            || !support_vulkan_expert(expert, weights.at(gate), weights.at(expert.down_weight), optimization_flags,
+                                      up == invalid_tensor_handle ? nullptr : &weights.at(up)))
+            return false;
+    }
+    return !moe.experts.empty();
+}
+
 ExpertVictimExecutionMetadata victim_metadata(const CompiledModel& model,
                                               const ExpertPlan& expert,
                                               size_t token_count)
@@ -1495,17 +1369,13 @@ ExpertVictimExecutionMetadata victim_metadata(const CompiledModel& model,
     if (token_count < vulkan_expert_gpu_victim_min_rows
         && !uses_vulkan(model.opt.hybrid_mode))
         return metadata;
-    if (expert.gate_up_weight == invalid_tensor_handle
-        || expert.down_weight == invalid_tensor_handle
-        || model.weights.at(expert.gate_up_weight).dtype != DType::MxFp4
-        || model.weights.at(expert.down_weight).dtype != DType::MxFp4
-        || !support_vulkan_expert(expert,
-                                  model.weights.at(expert.gate_up_weight),
-                                  model.weights.at(expert.down_weight),
-                                  model.opt.optimization_flags))
-    {
+    if (expert.gate_up_weight == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
         return metadata;
-    }
+    const auto& gate = model.weights.at(expert.gate_up_weight);
+    const auto& down = model.weights.at(expert.down_weight);
+    if (gate.dtype != DType::MxFp4 || down.dtype != DType::MxFp4
+        || !support_vulkan_expert(expert, gate, down, model.opt.optimization_flags))
+        return metadata;
     metadata.gate_up_bias = expert.gate_up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.gate_up_bias);
     metadata.down_bias = expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias);
     metadata.activation_limit = expert.activation_limit;
@@ -1536,37 +1406,30 @@ void prepare_experts(const MoeBlockPlan& moe,
     }
 }
 
-static Result<void> request_experts(const CompiledModel& model,
-                                    const MoeBlockPlan& moe,
-                                    const LayerState& layer_state,
+// CPU fallback can pin a full hit under one lock. Otherwise start exact
+// reads for the requested prefix and take any pairs already available.
+static Result<void> request_experts(ExpertCache& cache,
                                     ExpertScratch& scratch,
-                                    uint32_t residency_group)
+                                    Span<ExpertState> slots,
+                                    size_t count,
+                                    bool enqueue)
 {
-    if (!model.expert_cache)
-        return {};
-    std::vector<ExpertCachePairRequest>& requests = scratch.cache_requests;
-    requests.clear();
-    requests.reserve(layer_state.active_experts().size());
-    for (const ExpertState& active : layer_state.active_experts())
+    const auto& requests = scratch.cache_requests;
+    auto& leases = scratch.cache_leases;
+    leases.resize(count);
+    if (enqueue)
     {
-        const ExpertPlan& expert = moe.experts[active.batch.expert_id];
-        const TensorHandle primary_weight = ffn_cache_primary_weight(expert);
-        if (primary_weight == invalid_tensor_handle || expert.cache_key.empty())
-            continue;
-        requests.push_back({
-            &model.weights.at(primary_weight),
-            &model.weights.at(expert.down_weight),
-            residency_group,
-            expert.cache_key,
-            {},
-            expert.cache_size,
-        });
+        auto ready = cache.wait_acquire_ready_pairs({requests.data(), count}, leases, true, 1, false, false);
+        if (!ready) return ready.error();
+        if (!ready.value()) return {};
     }
-    if (requests.empty())
-        return {};
-    auto requested = model.expert_cache->request_pairs(requests);
-    if (!requested)
-        return requested.error();
+    else
+    {
+        auto hit = cache.try_acquire_ready_pairs(requests, leases);
+        if (!hit) return hit.error();
+        if (!hit.value()) return {};
+    }
+    take_ready(scratch, slots);
     return {};
 }
 
@@ -1576,6 +1439,7 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
                                      ExpertScratch& scratch,
                                      uint32_t residency_group,
                                      ExecutionBackend backend,
+                                     bool host,
                                      bool prefetch,
                                      bool time_wait,
                                      SharedOverlap* overlap)
@@ -1590,23 +1454,37 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
     auto& input = layer_state.normalized;
     const auto& src = layer_state.normalized_device;
     const bool on_device = src && !src->empty();
-    const size_t rows = on_device && !input.rows() ? src->rows() : input.rows();
+    const size_t rows = on_device && (host || !input.rows()) ? src->rows() : input.rows();
     const uint32_t columns = on_device && !input.columns() ? src->columns() : input.columns();
+    if (host)
+    {
+        if (!rows) return {};
+        if (host_expert_gpu_offload_eligible(model, moe, rows, residency_group))
+        {
+            HostOverlapLane lane(overlap);
+            if (forward_moe_host_layer_vulkan(model, moe, layer_state, scratch, residency_group))
+                return {};
+            scratch.aggregate.clear();
+            overlap = nullptr;
+        }
+    }
+
     const auto gpu_error = [&](const char* reason) {
         return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", reason)};
     };
 
     // Only short gated BF16 batches can run device misses on the CPU.
-    const bool vulkan = backend == ExecutionBackend::Vulkan;
     const bool hybrid = uses_vulkan(opt.hybrid_mode);
-    const bool probe = vulkan && device && !has_flag(opt.flags, OptionDisableGpuExpertExecution)
+    const bool vulkan = !host && backend == ExecutionBackend::Vulkan;
+    const bool available = vulkan && device;
+    const bool probe = available && !has_flag(opt.flags, OptionDisableGpuExpertExecution)
                        && (hybrid || rows >= resolve_vulkan_expert_min_rows(query_backend_capabilities(opt.vulkan_device_index), opt.hybrid_mode));
     const auto bf16_pair = [](const TensorData& gate, const TensorData& down) {
         return gate.dtype == DType::BFloat16 && down.dtype == DType::BFloat16
                && has_bf16_payload(gate) && has_bf16_payload(down);
     };
     bool cpu_miss = false;
-    if (vulkan && device && opt.hybrid_mode == HybridMode::HybridExperts && model.gated_residual_chain
+    if (available && opt.hybrid_mode == HybridMode::HybridExperts && model.gated_residual_chain
         && !layer_state.require_device_execution && rows && rows <= 4 && !moe.experts.empty())
     {
         const auto& first = moe.experts.front();
@@ -1614,7 +1492,7 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
         if (gate != invalid_tensor_handle && first.down_weight != invalid_tensor_handle)
             cpu_miss = bf16_pair(weights.at(gate), weights.at(first.down_weight));
     }
-    const bool gpu = (vulkan && hybrid && !cpu_miss) || opt.hybrid_mode == HybridMode::GpuOnly;
+    const bool gpu = opt.hybrid_mode == HybridMode::GpuOnly || (vulkan && hybrid && !cpu_miss);
     if (gpu && !probe)
         return gpu_error("Selected Vulkan Expert backend is unavailable");
     if (layer_state.require_device_execution && (!gpu || !on_device))
@@ -1624,14 +1502,19 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
         return input.rows() || !on_device || MoeCombine_vulkan::materialize(*src, input);
     };
     const bool device_input = probe && (layer_state.region || on_device);
-    const bool direct = rows == 1 && !src && input.dtype() == DType::Float32
+    const bool direct = !host && rows == 1 && !src && input.dtype() == DType::Float32
                         && std::all_of(slots.begin(), slots.end(), [](const ExpertState& slot) {
                                return slot.batch.routes.size() == 1 && slot.batch.routes.front().token_index == 0;
                            });
-    if (!device_input && !direct)
+    if (!device_input && !materialize())
     {
-        if (!materialize())
-            return gpu_error("failed to materialize normalized activations for CPU Expert input");
+        if (host)
+            return Error{ErrorCode::InternalError, "failed to materialize normalized activations for CPU fallback at host layer "
+                                                       + std::to_string(residency_group)};
+        return gpu_error("failed to materialize normalized activations for CPU Expert input");
+    }
+    if (!host && !device_input && !direct)
+    {
 #if defined(_OPENMP)
         const int threads = std::min(static_cast<int>(slots.size()), static_cast<int>(cpu_linear_num_threads()));
         uint64_t elements = 0;
@@ -1652,9 +1535,9 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
     const auto append = [&](size_t index) {
         auto& slot = slots[index];
         const auto& expert = moe.experts[slot.batch.expert_id];
-        const auto* host = direct ? &input : slot.input.rows() ? &slot.input
+        const auto* data = direct ? &input : slot.input.rows() ? &slot.input
                                                                : nullptr;
-        batch.emplace_back(expert.cache_key, host, &slot.output, expert.weight_size);
+        batch.emplace_back(expert.cache_key, data, &slot.output, expert.weight_size);
         auto& request = batch.back();
         request.input_rows = slot.batch.routes.size();
         request.input_columns = columns;
@@ -1664,7 +1547,7 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
         if (!request.region)
         {
             request.device_input = src;
-            if (on_device && !host)
+            if (on_device && !data)
                 request.device_output = &slot.device_output;
         }
     };
@@ -1699,31 +1582,25 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
                 if (gpu) return gpu_error("Vulkan Expert weights, shape or placement is unsupported");
                 continue;
             }
-            if (device_input)
+
+            // Packed FP8 and mixed BF16/MXFP4 need gathered host rows.
+            const DType a = gate.dtype;
+            const DType b = down.dtype;
+            const bool mixed = (a == DType::BFloat16 && b == DType::MxFp4) || (a == DType::MxFp4 && b == DType::BFloat16);
+            if (device_input && (mixed || (!up && a == DType::Float8E4M3)))
             {
-                const bool native = (gate.dtype == DType::MxFp4 && down.dtype == DType::MxFp4)
-                                    || (gate.dtype == DType::BFloat16 && down.dtype == DType::BFloat16)
-                                    || (up && gate.dtype == DType::Float8E4M3 && up->dtype == DType::Float8E4M3
-                                        && down.dtype == DType::Float8E4M3)
-                                    || gate.dtype == DType::Float32 || down.dtype == DType::Float32
-                                    || gate.dtype == DType::Int4 || down.dtype == DType::Int4
-                                    || is_qnk_dtype(gate.dtype) || is_qnk_dtype(down.dtype);
-                if (!native)
-                {
-                    if (layer_state.require_device_execution)
-                        return gpu_error("Vulkan routed Expert does not support device input for its native weight format or shape");
-                    if (!materialize())
-                        return gpu_error("failed to materialize normalized activations for CPU Expert input");
-                    gather_tokens(input, slot.batch.routes, slot.input);
-                }
+                if (layer_state.require_device_execution)
+                    return gpu_error("Vulkan routed Expert does not support device input for its native weight format or shape");
+                if (!materialize())
+                    return gpu_error("failed to materialize normalized activations for CPU Expert input");
+                gather_tokens(input, slot.batch.routes, slot.input);
             }
 
             // GPU-required misses upload on demand. Only CPU fallback benefits
             // from asynchronous admission before the resident probe.
             if (!gpu && !gate.mxfp4_file_storage && !down.mxfp4_file_storage && (!up || !up->mxfp4_file_storage)
-                && (up || !cache || gate.dtype == DType::Int4 || is_qnk_dtype(gate.dtype)
-                    || down.dtype == DType::Int4 || is_qnk_dtype(down.dtype)
-                    || (gate.dtype == DType::BFloat16 && down.dtype == DType::BFloat16)))
+                && (up || !cache || (a == DType::BFloat16 && b == DType::BFloat16)
+                    || a == DType::Int4 || b == DType::Int4 || is_qnk_dtype(a) || is_qnk_dtype(b)))
                 device->admit(expert_demand(model, expert, residency_group));
             append(i);
         }
@@ -1763,104 +1640,78 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
         }
     }
 
-    // A resident probe can miss. A demand batch must publish every reservation.
+    static const char resident_error[] = "Vulkan resident Expert execution or publication failed";
+    static const char demand_error[] = "Vulkan demand Expert execution or publication failed";
+
+    // A probe may miss. An uploaded batch must execute in full.
     const auto finish = [&](bool demand) {
-        if (batch.empty()) return true;
+        const size_t count = batch.size();
+        if (!count) return true;
+
+        const auto complete = [count](Span<const ExpertStatus> states) {
+            return states.size() == count
+                   && std::all_of(states.begin(), states.end(), [](ExpertStatus s) { return s == ExpertStatus::Executed; });
+        };
         auto& results = scratch.backend_results;
-        bool valid = false;
-        bool committed = false;
+        bool ok = false;
+        bool publish = false;
         if (submission)
         {
-            const auto executed = [](ExpertStatus s) { return s == ExpertStatus::Executed; };
-            valid = true;
-            if (demand)
-            {
-                const auto planned = submission->reservations();
-                valid = planned.size() == batch.size() && std::all_of(planned.begin(), planned.end(), executed);
-            }
+            ok = !demand || complete(submission->reservations());
             submission->wait(results);
-            valid = valid && results.size() == batch.size();
-            bool publish = false;
-            for (size_t i = 0; valid && i < results.size(); ++i)
+            if (demand)
+                publish = ok && complete(results);
+            else if (results.size() != count)
+                ok = false;
+            else
             {
-                if (executed(results[i]))
+                for (size_t i = 0; i < count; ++i)
                 {
-                    valid = demand || executed(status[batch[i].region_index]);
-                    publish = true;
+                    auto& state = status[batch[i].region_index];
+                    if (results[i] == ExpertStatus::Executed)
+                    {
+                        publish = state == ExpertStatus::Executed;
+                        if (publish) continue;
+                        ok = false;
+                        break;
+                    }
+                    // CPU misses have already run while the probe was in flight.
+                    if (state == ExpertStatus::NotResident && (!gpu || results[i] == ExpertStatus::NotResident)) continue;
+                    state = ExpertStatus::Failed;
+                    ok = false;
                 }
-                else if (demand)
-                    valid = false;
             }
-            committed = valid && publish && submission->commit();
-            if (!committed) submission->abort();
+            if (publish && !submission->commit())
+                ok = publish = false;
+            if (!publish) submission->abort();
             if (!submission->recycle()) submission.reset();
         }
-        if (!demand && (!committed || !aggregated))
-            scratch.aggregate.clear();
 
-        bool ok = true;
-        for (size_t i = 0; i < batch.size(); ++i)
+        if (demand)
         {
-            const size_t index = batch[i].region_index;
-            auto& result = status[index];
-            if (demand)
-                slots[index].lease = {};
-            else if (result == ExpertStatus::NotResident)
+            if (!publish) return false;
+            for (const auto& request : batch)
             {
-                // CPU misses already ran in parallel with the probe.
-                if (!gpu || (valid && results[i] == ExpertStatus::NotResident)) continue;
+                status[request.region_index] = ExpertStatus::Executed;
+                slots[request.region_index].lease = {};
             }
-
-            if (committed && results[i] == ExpertStatus::Executed)
-            {
-                result = ExpertStatus::Executed;
-                continue;
-            }
-            slots[index].device_output.reset();
-            result = ExpertStatus::Failed;
-            ok = false;
+        }
+        else
+        {
+            if (!publish && resident)
+                std::replace(status.begin(), status.end(), ExpertStatus::Executed, ExpertStatus::Failed);
+            if (!publish || !aggregated) scratch.aggregate.clear();
         }
         batch.clear();
         return ok;
     };
 
-    auto& uncached = scratch.uncached_indices;
-    auto& pending = scratch.pending_indices;
-    auto& ready = scratch.ready_indices;
-    auto& requests = scratch.cache_requests;
-    auto& leases = scratch.cache_leases;
-    const auto acquire = [&](size_t count, bool wait) -> Result<size_t> {
-        leases.resize(count);
-        auto acquired = cache->wait_acquire_ready_pairs({requests.data(), count}, leases, true, 1, wait, wait && !device);
-        if (!acquired || !acquired.value()) return acquired;
-        take_ready(scratch, slots);
-        if (ready.empty())
-            return Error{ErrorCode::InternalError, "Expert cache ready wait acquired no pairs"};
-        return acquired;
-    };
-
+    static const size_t step = 8;
     static const size_t max_upload = 32;
-    std::unique_ptr<ExpertDemandSubmission> upload;
-    const auto start_upload = [&](Span<const size_t> indices, size_t count) {
-        auto& demands = scratch.wave_demands;
-        demands.reserve(std::min(indices.size(), max_upload));
-        for (size_t index : indices.first(count))
-        {
-            const auto& slot = slots[index];
-            demands.push_back(expert_demand(model, moe.experts[slot.batch.expert_id], residency_group, slot.lease));
-        }
-        upload = device->begin_demand_batch(demands, std::move(scratch.idle_upload));
-        demands.clear();
-        if (upload && overlap && overlap->layer)
-            run_shared_overlap(overlap);
-    };
-
-    const auto run = [&](Span<const size_t> indices) -> Result<void> {
+    const auto run = [&](Span<const size_t> indices, bool resident_batch) -> Result<void> {
         if (!gpu)
         {
-            if (!materialize())
-                return gpu_error("failed to materialize normalized activations for CPU Expert fallback");
-            if (vulkan && device)
+            if (available)
             {
                 for (size_t index : indices)
                 {
@@ -1876,7 +1727,7 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
                         device->admit(expert_demand(model, expert, residency_group, lease));
                 }
             }
-            forward_experts(model, moe, layer_state, indices, scratch, prefetch);
+            forward_experts(model, moe, input, slots, indices, scratch, prefetch);
             for (size_t index : indices)
             {
                 slots[index].device_output.reset();
@@ -1885,31 +1736,41 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
             return {};
         }
 
-        size_t limit = std::min(max_upload, std::max<size_t>(8, static_cast<size_t>(moe.top_k) * 2));
+        size_t limit = std::min(max_upload, std::max(step, static_cast<size_t>(moe.top_k) * 2));
+        auto& demands = scratch.wave_demands;
+        demands.reserve(std::min(indices.size(), max_upload));
         while (!indices.empty())
         {
-            const size_t count = std::min(indices.size(), limit);
-            const bool retry = upload || !batch.empty();
-            if (!upload)
-                start_upload(indices, count);
+            const auto window = indices.first(limit);
+            for (size_t index : window)
+            {
+                const auto& slot = slots[index];
+                demands.push_back(expert_demand(model, moe.experts[slot.batch.expert_id], residency_group, slot.lease));
+            }
+            auto upload = device->begin_demand_batch(demands, std::move(scratch.idle_upload));
+            demands.clear();
+            if (upload && overlap && overlap->layer)
+                run_shared_overlap(overlap);
+
+            // The first upload overlaps the resident probe. Later windows
+            // overlap the previous demand batch.
+            const bool retry = !batch.empty();
+            if (resident_batch && !finish(false)) return gpu_error(resident_error);
 
             // Pins protect the uploaded prefix until submit_batch takes over.
             std::shared_ptr<const void> pins[max_upload];
-            size_t prepared = upload ? upload->wait({pins, count}) : 0;
-            if (prepared > count || std::find(pins, pins + prepared, nullptr) != pins + prepared)
+            size_t prepared = upload ? upload->wait({pins, window.size()}) : 0;
+            if (prepared > window.size() || std::find(pins, pins + prepared, nullptr) != pins + prepared)
             {
                 upload->abort();
                 prepared = 0;
             }
-            if (upload && upload->recycle())
-                scratch.idle_upload = std::move(upload);
-            else
-                upload.reset();
+            if (upload && !upload->recycle()) upload.reset();
+            scratch.idle_upload = std::move(upload);
 
-            // Overlap the next upload with compute. A full cache permits one
-            // retry after the competing resident or demand batch has drained.
-            if (!finish(true))
-                return gpu_error("Vulkan demand Expert execution or publication failed");
+            // Retry a full cache only after draining the competing batch.
+            if (!resident_batch && !finish(true)) return gpu_error(demand_error);
+            resident_batch = false;
             if (!prepared)
             {
                 if (retry) continue;
@@ -1919,105 +1780,123 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
                 append(index);
             submission = device->submit_batch(batch, std::move(submission));
             indices = indices.subspan(prepared);
-            limit = prepared < count ? prepared : std::min(max_upload, limit + 8);
+            limit = prepared < window.size() ? prepared : std::min(max_upload, limit + step);
         }
         return {};
     };
 
     const auto run_pending = [&](ExpertStatus wanted) -> Result<void> {
-        uncached.clear();
-        pending.clear();
-        ready.clear();
-        requests.clear();
+        auto& ready = scratch.ready_indices;
+        auto& pending = scratch.pending_indices;
+        auto& requests = scratch.cache_requests;
+        auto& leases = scratch.cache_leases;
         const size_t count = wanted == ExpertStatus::Failed ? slots.size() : slots.size() - resident;
-        if (!gpu || !cache)
-            uncached.reserve(count);
-        if (cache && !cpu_miss)
-        {
-            pending.reserve(count);
-            requests.reserve(count);
-        }
+        const size_t early = gpu && resident ? step : 0;
+        scratch.prepare_queues(count, cache && !cpu_miss);
 
         for (size_t i = 0; i < slots.size(); ++i)
         {
             if (probe && status[i] != wanted) continue;
-            const auto& expert = moe.experts[slots[i].batch.expert_id];
+            auto& slot = slots[i];
+            // Host placement gathers after reads start, even for unchanged shapes.
+            if (host) slot.input.clear();
+            const auto& expert = moe.experts[slot.batch.expert_id];
             const TensorHandle primary = ffn_cache_primary_weight(expert);
-            if ((!cache && !(gpu && resident && ready.size() < 8)) || primary == invalid_tensor_handle
-                || expert.down_weight == invalid_tensor_handle || expert.cache_key.empty())
+            if (primary == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle
+                || (!host && (expert.cache_key.empty() || (!cache && pending.size() >= early))))
             {
-                uncached.push_back(i);
+                ready.push_back(i);
                 continue;
             }
             const auto& gate = weights.at(primary);
             const auto& down = weights.at(expert.down_weight);
             if ((!expert.cache_size.resident && !ExpertCache::is_file_backed_pair(gate, down))
-                || (cpu_miss && wanted == ExpertStatus::NotResident && bf16_pair(gate, down)))
-                uncached.push_back(i);
-            else if (!cache)
+                || (cpu_miss && wanted == ExpertStatus::NotResident && bf16_pair(gate, down))
+                || (host && !cache && is_mapped_bf16(gate) && is_mapped_bf16(down)))
+            {
                 ready.push_back(i);
-            else
-            {
-                pending.push_back(i);
-                requests.emplace_back(&gate, &down, residency_group, expert.cache_key, victim_metadata(model, expert, rows), expert.cache_size);
+                continue;
             }
+            if (host && (!cache || expert.cache_key.empty()))
+                return Error{ErrorCode::InternalError, "host-placed Expert layer " + std::to_string(residency_group)
+                                                           + " requires the host Expert cache for its file-backed payloads"};
+            pending.push_back(i);
+            if (cache)
+                requests.emplace_back(&gate, &down, residency_group, expert.cache_key,
+                                      host ? ExpertVictimExecutionMetadata{} : victim_metadata(model, expert, rows), expert.cache_size);
         }
 
-        // Start the first upload before waiting for resident results. CPU
-        // misses run alongside the probe and pin cache hits before computing.
-        bool hit = false;
-        if (gpu)
-        {
-            if (resident && !pending.empty())
-            {
-                auto acquired = acquire(std::min<size_t>(pending.size(), 8), false);
-                if (!acquired) return acquired.error();
-            }
-            if (!ready.empty()) start_upload(ready, ready.size());
-            if (!finish(false))
-                return gpu_error("Vulkan resident Expert execution or publication failed");
-        }
-        else if (!pending.empty())
-        {
-            leases.resize(pending.size());
-            auto cached = cache->try_acquire_ready_pairs(requests, leases);
-            if (!cached) return cached.error();
-            hit = cached.value();
-        }
+        if (!gpu && device_input && (!ready.empty() || !pending.empty()) && !materialize())
+            return gpu_error("failed to materialize normalized activations for CPU Expert fallback");
 
-        for (const auto* group : {&ready, &uncached})
+        // Start exact reads before the CPU shared FFN or the host overlap lane.
+        // GPU staging polls only the first window during the resident batch.
+        const bool cpu_shared = overlap && overlap->layer && opt.hybrid_mode == HybridMode::CpuOnly;
+        const size_t local = ready.size();
+        const size_t poll = gpu ? std::min(early, requests.size()) : requests.size();
+        if (poll)
         {
-            if (group->empty()) continue;
-            auto ret = run(*group);
+            auto ret = request_experts(*cache, scratch, slots, poll, gpu || host || cpu_shared);
             if (!ret) return ret;
         }
-        if (hit)
+        if (cpu_shared)
         {
-            for (size_t i = 0; i < pending.size(); ++i)
-                slots[pending[i]].lease = std::move(leases[i]);
-            return run(pending);
+            run_shared_overlap(overlap);
+            if (!overlap->result) return overlap->result.error();
+        }
+        HostOverlapLane lane(host ? overlap : nullptr);
+
+        // Start with staged rows on GPU and model-owned rows on CPU.
+        const Span<const size_t> all = ready;
+        auto first = all.first(local);
+        auto second = cache ? all.subspan(local) : Span<const size_t>(pending);
+        if (gpu) std::swap(first, second);
+        if (!first.empty())
+        {
+            auto ret = run(first, gpu);
+            if (!ret) return ret;
+        }
+        else if (gpu && !finish(false)) return gpu_error(resident_error);
+        if (!second.empty())
+        {
+            auto ret = run(second, false);
+            if (!ret) return ret;
         }
 
         unsigned stalled = 0;
         uint64_t start = 0;
-        while (!pending.empty())
+        while (!requests.empty())
         {
+            ready.clear();
             if (time_wait && !stalled) start = monotonic_time_us();
-            auto acquired = acquire(pending.size(), true);
+            leases.resize(requests.size());
+            auto acquired = cache->wait_acquire_ready_pairs(requests, leases, true, 1, true, !host && !device);
             if (!acquired) return acquired.error();
             if (!acquired.value())
             {
-                if (gpu && !finish(true))
-                    return gpu_error("Vulkan demand Expert execution or publication failed");
-                if (gpu && stalled == 2)
-                    return gpu_error("Vulkan Expert host staging made no progress after draining uploads");
-                if (stalled++) sleep_ms(1);
-                if (device) device->wait_for_background_work();
+                if (gpu && !finish(true)) return gpu_error(demand_error);
+                if (stalled == 2)
+                {
+                    if (host)
+                        return Error{ErrorCode::InternalError, "host Expert payload admission made no progress at layer "
+                                                                   + std::to_string(residency_group)};
+                    if (gpu)
+                        return gpu_error("Vulkan Expert host staging made no progress after draining uploads");
+                }
+                if (host)
+                    cache->wait_for_background_work();
+                else
+                {
+                    if (stalled) sleep_ms(1);
+                    if (device) device->wait_for_background_work();
+                }
+                ++stalled;
                 continue;
             }
+            take_ready(scratch, slots);
             slots[ready.front()].cache_wait_us += microseconds_since(start);
             stalled = 0;
-            auto ret = run(ready);
+            auto ret = run(ready, false);
             if (!ret) return ret;
         }
         return {};
@@ -2031,9 +1910,7 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
     }
     if (!finish(gpu && misses))
     {
-        if (gpu)
-            return gpu_error(misses ? "Vulkan demand Expert execution or publication failed"
-                                    : "Vulkan resident Expert execution or publication failed");
+        if (gpu) return gpu_error(misses ? demand_error : resident_error);
         auto ret = run_pending(ExpertStatus::Failed);
         if (!ret) return ret;
     }
@@ -2043,22 +1920,21 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
     {
         if (!layer_state.region->finish(scratch.aggregate, layer_state.combined_device))
             return gpu_error("Vulkan resident FFN region did not publish its complete aggregate");
+        return {};
     }
-    else if (gpu && !scratch.aggregate.rows())
-    {
-        for (const auto& slot : slots)
-        {
-            const size_t count = slot.batch.routes.size();
-            const auto& output = slot.device_output;
-            if (!output.empty() && output.rows() == count && output.columns() == model.descriptor.hidden_size)
-                continue;
-            if (layer_state.require_device_execution)
-                return gpu_error("Vulkan Expert completed without publishing its device output");
-            if (slot.output.rows() != count || slot.output.columns() != model.descriptor.hidden_size)
-                return gpu_error("Vulkan Expert backend did not publish a complete route output");
-        }
-    }
+    if (!gpu || scratch.aggregate.rows()) return {};
 
+    const uint32_t hidden = model.descriptor.hidden_size;
+    for (const auto& slot : slots)
+    {
+        const size_t count = slot.batch.routes.size();
+        const auto& output = slot.device_output;
+        if (!output.empty() && output.rows() == count && output.columns() == hidden) continue;
+        if (layer_state.require_device_execution)
+            return gpu_error("Vulkan Expert completed without publishing its device output");
+        if (slot.output.rows() != count || slot.output.columns() != hidden)
+            return gpu_error("Vulkan Expert backend did not publish a complete route output");
+    }
     return {};
 }
 
@@ -2083,19 +1959,12 @@ Result<void> forward_moe(const CompiledModel& model,
     scratch.aggregate.clear();
     scratch.backend_status.clear();
 
-    // CPU execution starts exact reads before the independent shared FFN.
-    if (shared && model.opt.hybrid_mode == HybridMode::CpuOnly)
-    {
-        auto ret = request_experts(model, moe, layer_state, scratch, residency_group);
-        if (!ret) return ret;
-        ret = forward_shared_expert(model, *shared, layer_state);
-        if (!ret) return ret;
-        shared = nullptr;
-    }
     SharedOverlap task{model, shared, layer_state, {}};
-    const bool overlap = shared && shared->shared_backend == ExecutionBackend::Vulkan
-                         && (host || backend == ExecutionBackend::Vulkan)
-                         && has_flag(model.opt.optimization_flags, OptimizationVulkanSharedExpertOverlap);
+    const bool overlap = shared
+                         && (model.opt.hybrid_mode == HybridMode::CpuOnly
+                             || (shared->shared_backend == ExecutionBackend::Vulkan
+                                 && (host || backend == ExecutionBackend::Vulkan)
+                                 && has_flag(model.opt.optimization_flags, OptimizationVulkanSharedExpertOverlap)));
 
     const bool track_ranks = !host && has_flag(model.opt.flags, OptionRouterPrediction)
                              && has_flag(model.opt.flags, OptionRankAdaptivePrefetch);
@@ -2108,7 +1977,10 @@ Result<void> forward_moe(const CompiledModel& model,
             scratch.backend_requests.clear();
             scratch.wave_demands.clear();
             for (ExpertState& active : layer_state.active_experts())
+            {
                 active.lease = {};
+                active.device_output.reset();
+            }
         }
         else if (layer_state.region)
             scratch.region = std::move(layer_state.region);
@@ -2123,11 +1995,8 @@ Result<void> forward_moe(const CompiledModel& model,
     Result<void> status;
     try
     {
-        SharedOverlap* work = overlap ? &task : nullptr;
-        if (host)
-            status = forward_moe_host_layer(model, moe, layer_state, scratch, residency_group, prefetch, work);
-        else
-            status = forward_moe_wave(model, moe, layer_state, scratch, residency_group, backend, prefetch, track_ranks, work);
+        status = forward_moe_wave(model, moe, layer_state, scratch, residency_group, backend,
+                                  host, prefetch, track_ranks, overlap ? &task : nullptr);
     }
     catch (const std::exception& error)
     {

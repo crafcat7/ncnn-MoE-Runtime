@@ -25,9 +25,7 @@
 #include "backends/vulkan/net/model.h"
 #include "backends/vulkan/net/residual_layer.h"
 #include "backends/vulkan/net/segment.h"
-#include "engine/expert.h"
 #include "graph/compiledmodel.h"
-#include "storage/weightstore.h"
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>
@@ -1877,27 +1875,6 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
 
 void release_host_copies(CompiledModel&)
 {
-}
-
-bool support_vulkan_experts(const WeightStore& weights,
-                            const MoeBlockPlan& moe,
-                            uint64_t optimization_flags) noexcept
-{
-    if (moe.experts.empty())
-        return false;
-    for (const ExpertPlan& expert : moe.experts)
-    {
-        const TensorHandle gate = expert.gate_up_weight != invalid_tensor_handle ? expert.gate_up_weight
-                                                                                 : expert.gate_weight;
-        if (gate == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
-            return false;
-        const TensorData* up = expert.gate_up_weight == invalid_tensor_handle && expert.up_weight != invalid_tensor_handle
-                                   ? &weights.at(expert.up_weight)
-                                   : nullptr;
-        if (!support_vulkan_expert(expert, weights.at(gate), weights.at(expert.down_weight), optimization_flags, up))
-            return false;
-    }
-    return true;
 }
 
 bool support_vulkan_attention(const CompiledOperatorTable&, const AttentionBlockPlan&) noexcept

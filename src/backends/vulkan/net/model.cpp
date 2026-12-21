@@ -246,27 +246,6 @@ static Result<void> prepare_lm_head_operator(CompiledModel& compiled, bool allow
     return {};
 }
 
-bool support_vulkan_experts(const WeightStore& weights,
-                            const MoeBlockPlan& moe,
-                            uint64_t optimization_flags) noexcept
-{
-    if (moe.experts.empty())
-        return false;
-    for (const ExpertPlan& expert : moe.experts)
-    {
-        const TensorHandle gate = ffn_gate_weight(expert);
-        const TensorHandle separate_up = ffn_up_weight(expert);
-        if (gate == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
-            return false;
-        const TensorData* up = separate_up == invalid_tensor_handle ? nullptr : &weights.at(separate_up);
-        if (!support_vulkan_expert(expert, weights.at(gate), weights.at(expert.down_weight), optimization_flags, up))
-            return false;
-    }
-    // A scheduled ExpertGroup promises device execution for every routable
-    // Expert; one supported bank cannot make a mixed unsupported group GPU.
-    return true;
-}
-
 bool support_vulkan_attention(const CompiledOperatorTable& operators,
                               const AttentionBlockPlan& attention) noexcept
 {

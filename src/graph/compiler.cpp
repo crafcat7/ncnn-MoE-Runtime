@@ -1,6 +1,7 @@
 #include "compiler.h"
 
 #include "compiler_internal.h"
+#include "engine/expert.h"
 #include "kernels/qnk.h"
 #include "models/tensornames.h"
 #include "backends/vulkan/net/model.h"

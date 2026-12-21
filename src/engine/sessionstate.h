@@ -118,7 +118,6 @@ struct ExpertScratch
     std::vector<ExpertWorkspace> expert_workspaces;
     std::unique_ptr<Mxfp4Scratch> kernels;
     std::vector<Mxfp4Task> decode_tasks;
-    std::vector<size_t> uncached_indices;
     std::vector<size_t> pending_indices;
     std::vector<size_t> ready_indices;
     std::vector<ExpertCachePairRequest> cache_requests;
@@ -138,6 +137,17 @@ struct ExpertScratch
     std::vector<ExpertRoute> identity_routes;
     // Nonempty only when the backend published all routed rows.
     ActivationBuffer aggregate;
+
+    void prepare_queues(size_t count, bool reserve_cache)
+    {
+        ready_indices.clear();
+        pending_indices.clear();
+        cache_requests.clear();
+        ready_indices.reserve(count);
+        if (!reserve_cache) return;
+        pending_indices.reserve(count);
+        cache_requests.reserve(count);
+    }
 };
 
 // A session and a staged batch each own their forward buffers. KV and
