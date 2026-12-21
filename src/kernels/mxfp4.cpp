@@ -7,6 +7,8 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 
 namespace ncnn {
 namespace moe {
@@ -122,29 +124,21 @@ void mxfp4_dequantize_block(const uint8_t* packed, uint8_t scale, float* output)
 
 void Mxfp4Q8Batch::reset(size_t row_count, uint32_t column_count)
 {
-    rows = row_count;
     columns = column_count;
     const size_t block_count = (static_cast<size_t>(column_count) + 31) / 32;
-    values.resize(row_count * column_count);
-    scales.resize(row_count * block_count);
-}
-
-void mxfp4_q8_quantize(const float* source, int8_t* values, float* scales, uint32_t columns) noexcept
-{
-    cpu_micro_ops().mxfp4_q8_quantize(source, values, scales, columns);
+    if (values.size() < row_count * column_count)
+        values.resize(row_count * column_count);
+    if (scales.size() < row_count * block_count)
+        scales.resize(row_count * block_count);
 }
 
 void mxfp4_q8_quantize_batch(const float* source, size_t input_stride, size_t rows, uint32_t columns, Mxfp4Q8Batch& output) noexcept
 {
     output.reset(rows, columns);
-    const size_t block_count = (static_cast<size_t>(columns) + 31) / 32;
-    for (size_t row = 0; row < rows; ++row)
-    {
-        mxfp4_q8_quantize(source + row * input_stride,
-                          output.row(row),
-                          output.scales.data() + row * block_count,
-                          columns);
-    }
+    const auto quantize = cpu_micro_ops().mxfp4_q8_quantize;
+    const size_t blocks = (static_cast<size_t>(columns) + 31) / 32;
+    for (size_t i = 0; i < rows; ++i)
+        quantize(source + i * input_stride, output.row(i), output.scales.data() + i * blocks, columns);
 }
 
 float mxfp4_q8_dot(const uint8_t* packed,
@@ -248,39 +242,13 @@ bool mxfp4_q8_ready() noexcept
     return cpu_backend_caps().mxfp4_q8_ready;
 }
 
-bool mxfp4_q8_kernel_available() noexcept
+static bool mxfp4_q8_pack_weights(const uint8_t* packed, const uint8_t* scales,
+                                  uint32_t block_count, size_t row_count, Mxfp4Q8PackedMatrix& output) noexcept
 {
-    return mxfp4_q8_ready();
-}
-
-bool mxfp4_q8_pack_weights(const uint8_t* packed,
-                           const uint8_t* scales,
-                           uint32_t block_count,
-                           size_t row_count,
-                           Mxfp4Q8PackedMatrix& output,
-                           uint32_t tile_rows)
-{
-    if (!packed || !scales || block_count == 0 || row_count == 0)
-    {
-        output.clear();
+    const uint32_t tile_rows = mxfp4_q8_packed_tile_rows(row_count);
+    const uint64_t storage_bytes = mxfp4_q8_packed_storage_bytes(row_count, block_count, tile_rows);
+    if (!packed || !scales || !storage_bytes || storage_bytes > output.storage.max_size())
         return false;
-    }
-    if (tile_rows == 0)
-        tile_rows = mxfp4_q8_packed_tile_rows(row_count);
-    if (tile_rows != 4 && tile_rows != 8)
-    {
-        output.clear();
-        return false;
-    }
-
-    const uint64_t storage_bytes = mxfp4_q8_packed_storage_bytes(row_count,
-                                                                 block_count,
-                                                                 tile_rows);
-    if (storage_bytes == 0 || storage_bytes > std::numeric_limits<size_t>::max())
-    {
-        output.clear();
-        return false;
-    }
 
     const size_t group_count = (row_count + tile_rows - 1) / tile_rows;
     const size_t block_bytes = static_cast<size_t>(tile_rows) * 17;
@@ -291,7 +259,6 @@ bool mxfp4_q8_pack_weights(const uint8_t* packed,
     }
     catch (...)
     {
-        output.clear();
         return false;
     }
     output.rows = row_count;
@@ -322,6 +289,37 @@ bool mxfp4_q8_pack_weights(const uint8_t* packed,
         }
     }
     return true;
+}
+
+const Mxfp4Q8PackedMatrix* mxfp4_pack(const TensorData& matrix, const CompiledOperator* op)
+{
+    const CpuOperatorArtifacts* art = cpu_artifacts(op);
+    if (!art || !art->allows_cpu_pack() || matrix.shape[0] < 4 || matrix.shape[1] % 32)
+        return nullptr;
+
+    const uint32_t rows = matrix.shape[0];
+    const uint32_t blocks = matrix.shape[1] / 32;
+    AtomicPtr& slot = art->mxfp4_q8_packed;
+    const Mxfp4Q8PackedMatrix* pack = static_cast<const Mxfp4Q8PackedMatrix*>(slot.load());
+    if (!pack)
+    {
+        static Mutex locks[64];
+        const uint8_t* src = matrix.mxfp4_blocks.data();
+        Mutex& lock = locks[(reinterpret_cast<uintptr_t>(src) >> 6) & 63u];
+        lock.lock();
+        pack = static_cast<const Mxfp4Q8PackedMatrix*>(slot.load());
+        if (!pack)
+        {
+            std::unique_ptr<Mxfp4Q8PackedMatrix> next(new (std::nothrow) Mxfp4Q8PackedMatrix);
+            if (next && mxfp4_q8_pack_weights(src, matrix.mxfp4_scales.data(), blocks, rows, *next))
+            {
+                pack = next.get();
+                slot.store(next.release());
+            }
+        }
+        lock.unlock();
+    }
+    return pack && pack->rows == rows && pack->block_count == blocks ? pack : nullptr;
 }
 
 void mxfp4_q8_packed_gemv(const Mxfp4Q8PackedMatrix& weights,
@@ -376,11 +374,6 @@ void mxfp4_q8_packed_gemm(const Mxfp4Q8PackedMatrix& weights,
 MxFp4KernelKind mxfp4_kernel_kind() noexcept
 {
     return cpu_backend_caps().mxfp4_kind;
-}
-
-const char* mxfp4_kernel_name() noexcept
-{
-    return cpu_backend_caps().mxfp4_name;
 }
 
 uint32_t mxfp4_decode_row_pair_group_size() noexcept

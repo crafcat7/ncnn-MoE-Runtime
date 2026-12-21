@@ -495,6 +495,175 @@ static inline float load_f16_vnni(const uint8_t* source) noexcept
     return _mm_cvtss_f32(_mm512_castps512_ps128(_mm512_cvtph_ps(half_vec)));
 }
 
+// Keep the same eight FP32 lanes per output as the AVX2 kernel.
+static inline float sum8(__m256 v) noexcept
+{
+    const __m128 h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    const __m128 pairs = _mm_hadd_ps(h, h);
+    return _mm_cvtss_f32(_mm_hadd_ps(pairs, pairs));
+}
+
+static inline __m512 dot8(__m512 sum, __m512i w, __m512i base, __m512 d, const int8_t* x, float scale) noexcept
+{
+    const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
+    const __m512i u = _mm512_xor_si512(_mm512_broadcast_i64x4(a), _mm512_set1_epi8(-128));
+    const __m512i dot = _mm512_dpbusd_epi32(base, u, w);
+    return _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), _mm512_mul_ps(d, _mm512_set1_ps(scale)), sum);
+}
+
+static inline void store2(float* dst, __m512 sum) noexcept
+{
+    dst[0] = sum8(_mm512_castps512_ps256(sum));
+    dst[1] = sum8(_mm512_extractf32x8_ps(sum, 1));
+}
+
+// Decode two adjacent GGUF blocks together. Apply the scales in block
+// order so the eight FP32 accumulators round exactly as in the AVX2 path.
+static inline __m256 dot2(__m256 sum, const uint8_t* p, const int8_t* x, const float* scales) noexcept
+{
+    const __m256i lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 2));
+    const __m256i hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 36));
+    const __m512i w = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+    const __m512i a = _mm512_loadu_si512(x);
+    const __m512i bias = _mm512_set1_epi8(-128);
+    const __m512i offset = _mm512_dpbusd_epi32(_mm512_setzero_si512(), bias, a);
+    const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_xor_si512(w, bias), a);
+    const __m512 v = _mm512_cvtepi32_ps(_mm512_sub_epi32(dot, offset));
+    sum = _mm256_fmadd_ps(_mm512_castps512_ps256(v), _mm256_set1_ps(load_f16_vnni(p) * scales[0]), sum);
+    return _mm256_fmadd_ps(_mm512_extractf32x8_ps(v, 1), _mm256_set1_ps(load_f16_vnni(p + 34) * scales[1]), sum);
+}
+
+void avx512_q8_0_gemm(const uint8_t* weights, size_t rows, uint32_t cols,
+                      const int8_t* codes, const float* scales, size_t tokens,
+                      float* output, size_t stride) noexcept
+{
+    const size_t blocks = cols / 32;
+    if (tokens == 1 && blocks % 4 == 0)
+    {
+        for (size_t r = 0; r < rows; ++r)
+        {
+            __m256 sum = _mm256_setzero_ps();
+            for (size_t b = 0; b < blocks; b += 4)
+            {
+                const uint8_t* p = weights + (r * blocks + b) * 34;
+                sum = dot2(sum, p, codes + b * 32, scales + b);
+                sum = dot2(sum, p + 68, codes + b * 32 + 64, scales + b + 2);
+            }
+            output[r] = sum8(sum);
+        }
+        return;
+    }
+
+    const size_t bulk = tokens / 8 * 8;
+    const size_t pairs = rows / 2 * 2;
+    for (size_t r = 0; r < pairs; r += 2)
+    {
+        for (size_t t = 0; t < bulk; t += 8)
+        {
+            __m512 s0 = _mm512_setzero_ps();
+            __m512 s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
+            for (size_t b = 0; b < blocks; ++b)
+            {
+                const uint8_t* p = weights + (r * blocks + b) * 34;
+                const uint8_t* q = p + blocks * 34;
+                const __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 2));
+                const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 2));
+                const __m512i w = _mm512_inserti64x4(_mm512_castsi256_si512(w0), w1, 1);
+                const __m512 d = _mm512_mask_blend_ps(0xff00, _mm512_set1_ps(load_f16_vnni(p)),
+                                                      _mm512_set1_ps(load_f16_vnni(q)));
+                // VPDPBUSD consumes unsigned activations. Subtract the bias once per weight pair.
+                const __m512i bias = _mm512_set1_epi8(-128);
+                const __m512i offset = _mm512_dpbusd_epi32(_mm512_setzero_si512(), bias, w);
+                const __m512i base = _mm512_sub_epi32(_mm512_setzero_si512(), offset);
+                const int8_t* x = codes + t * cols + b * 32;
+                const float* a = scales + t * blocks + b;
+                s0 = dot8(s0, w, base, d, x + 0 * cols, a[0 * blocks]);
+                s1 = dot8(s1, w, base, d, x + 1 * cols, a[1 * blocks]);
+                s2 = dot8(s2, w, base, d, x + 2 * cols, a[2 * blocks]);
+                s3 = dot8(s3, w, base, d, x + 3 * cols, a[3 * blocks]);
+                s4 = dot8(s4, w, base, d, x + 4 * cols, a[4 * blocks]);
+                s5 = dot8(s5, w, base, d, x + 5 * cols, a[5 * blocks]);
+                s6 = dot8(s6, w, base, d, x + 6 * cols, a[6 * blocks]);
+                s7 = dot8(s7, w, base, d, x + 7 * cols, a[7 * blocks]);
+            }
+            float* dst = output + t * stride + r;
+            store2(dst + 0 * stride, s0);
+            store2(dst + 1 * stride, s1);
+            store2(dst + 2 * stride, s2);
+            store2(dst + 3 * stride, s3);
+            store2(dst + 4 * stride, s4);
+            store2(dst + 5 * stride, s5);
+            store2(dst + 6 * stride, s6);
+            store2(dst + 7 * stride, s7);
+        }
+    }
+    if (rows != pairs && bulk)
+        avx2_q8_0_gemm(weights + pairs * blocks * 34, 1, cols, codes, scales, bulk, output + pairs, stride);
+    if (tokens != bulk)
+        avx2_q8_0_gemm(weights, rows, cols, codes + bulk * cols, scales + bulk * blocks,
+                       tokens - bulk, output + bulk * stride, stride);
+}
+
+// Unsigned Q4/Q5 codes pair directly with signed Q8 activations. Accumulate
+// the affine correction separately in the same block order as AVX2.
+void avx512_qnk_q8_row_multi(DType dtype, const uint8_t* weights, size_t block_stride,
+                             uint32_t block_count, const int8_t* const* input_rows,
+                             const float* input_scales, const int32_t* input_sums,
+                             size_t token_count, float* output, size_t output_stride) noexcept
+{
+    const bool q5 = dtype == DType::Q5_0 || dtype == DType::Q5_1;
+    if (token_count != 4 || (!q5 && dtype != DType::Q4_0 && dtype != DType::Q4_1)
+        || !weights || !input_rows || !input_scales || !input_sums || !output || !block_count)
+    {
+        avx2_qnk_q8_row_multi(dtype, weights, block_stride, block_count, input_rows,
+                              input_scales, input_sums, token_count, output, output_stride);
+        return;
+    }
+    const bool affine = dtype == DType::Q4_1 || dtype == DType::Q5_1;
+    const size_t start = affine ? 4 : 2;
+    const size_t offset = start + (q5 ? 4 : 0);
+    const float bias = affine ? 0.0f : (q5 ? 16.0f : 8.0f);
+    const uint32_t high_mask = q5 ? 0xffffffffu : 0u;
+    const __m128i mask = _mm_set1_epi8(15);
+    __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
+    __m128 fix = _mm_setzero_ps();
+    for (size_t b = 0; b < block_count; ++b)
+    {
+        const uint8_t* p = weights + b * block_stride;
+        const __m128i u = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + offset));
+        const __m128i lo = _mm_and_si128(u, mask);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(u, 4), mask);
+        const uint32_t high = qnk_x86_load_u32(p + start) & high_mask;
+        const __m256i w = _mm256_or_si256(_mm256_set_m128i(hi, lo), _mm256_maskz_set1_epi8(high, 16));
+        const float d = load_f16_vnni(p);
+        const float m = affine ? load_f16_vnni(p + 2) : 0.0f;
+        const float* x = input_scales + b;
+        const int32_t* z = input_sums + b;
+        const __m128 a = _mm_setr_ps(x[0], x[block_count], x[2 * block_count], x[3 * block_count]);
+        const __m128i sums = _mm_setr_epi32(z[0], z[block_count], z[2 * block_count], z[3 * block_count]);
+        const __m128 correction = _mm_mul_ps(_mm_set1_ps(m - d * bias), a);
+        fix = _mm_add_ps(fix, _mm_mul_ps(correction, _mm_cvtepi32_ps(sums)));
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input_rows[0] + b * 32));
+        const __m256i v0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), w, x0);
+        s0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v0), _mm256_set1_ps(d * x[0 * block_count]), s0);
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input_rows[1] + b * 32));
+        const __m256i v1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), w, x1);
+        s1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v1), _mm256_set1_ps(d * x[1 * block_count]), s1);
+        const __m256i x2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input_rows[2] + b * 32));
+        const __m256i v2 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), w, x2);
+        s2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v2), _mm256_set1_ps(d * x[2 * block_count]), s2);
+        const __m256i x3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input_rows[3] + b * 32));
+        const __m256i v3 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), w, x3);
+        s3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(v3), _mm256_set1_ps(d * x[3 * block_count]), s3);
+    }
+    float delta[4];
+    _mm_storeu_ps(delta, fix);
+    output[0] = sum8(s0) + delta[0];
+    output[output_stride] = sum8(s1) + delta[1];
+    output[2 * output_stride] = sum8(s2) + delta[2];
+    output[3 * output_stride] = sum8(s3) + delta[3];
+}
+
 static inline float hsum_ps_vnni(__m512 value) noexcept
 {
     const __m256 halves = _mm256_add_ps(_mm512_castps512_ps256(value), _mm512_extractf32x8_ps(value, 1));

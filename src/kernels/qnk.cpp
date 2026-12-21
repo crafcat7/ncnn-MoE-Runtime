@@ -13,13 +13,9 @@
 #include "ncnn/moe/platform.h"
 
 #include <algorithm>
-#include <array>
-#include <cassert>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
-#include <limits>
-#include <utility>
+#include <memory>
 #include <vector>
 
 #if defined(_OPENMP)
@@ -29,14 +25,17 @@
 namespace ncnn {
 namespace moe {
 
-// Scratch buffers reused across per-thread Q8 activation packing passes.
-struct Q8PackScratch
+// One projection group owns the quantized input until all its workers finish.
+struct Q8Input
 {
-    std::vector<int8_t> pack;
+    std::vector<int8_t> codes;
     std::vector<float> scales;
+    std::vector<int32_t> sums;
+    std::vector<uint8_t> blocks;
+    std::vector<uint8_t> pack4;
 };
 
-bool qnk_has_q8k(DType dtype) noexcept
+static bool qnk_has_q8k(DType dtype) noexcept
 {
     return dtype == DType::Q2K || dtype == DType::Q3K
            || dtype == DType::Q4K || dtype == DType::Q5K
@@ -46,63 +45,25 @@ bool qnk_has_q8k(DType dtype) noexcept
            || dtype == DType::IQ3XXS || dtype == DType::IQ3S;
 }
 
-bool qnk_q8_0_activation_dtype(DType dtype) noexcept
+static bool qnk_has_q8(DType dtype) noexcept
 {
     return dtype == DType::Q8_0 || dtype == DType::Q4_0 || dtype == DType::Q4_1
            || dtype == DType::Q5_0 || dtype == DType::Q5_1 || dtype == DType::IQ4NL
            || dtype == DType::NvFp4;
 }
 
-bool qnk_q8_enabled(uint64_t optimization_flags) noexcept
+// A packed matrix interleaves blocks from eight consecutive output rows.
+static inline const uint8_t* qnk_row(const uint8_t* raw, const uint8_t* pack, size_t row,
+                                     size_t blocks, size_t bytes) noexcept
 {
-    return has_flag(optimization_flags, OptimizationCpuInt8Activation);
+    if (pack)
+        return pack + ((row / 8) * blocks * 8 + row % 8) * bytes;
+    return raw + row * blocks * bytes;
 }
 
-bool qnk_q8_act(const DType* dtypes, size_t count, bool allow_kquant) noexcept
-{
-    if (dtypes == nullptr || count == 0)
-        return false;
-    const bool allow_k = allow_kquant && cpu_micro_ops().qnk_q8k_row != nullptr;
-    for (size_t index = 0; index < count; ++index)
-    {
-        const DType dtype = dtypes[index];
-        if (qnk_q8_0_activation_dtype(dtype))
-            continue;
-        if (allow_k && qnk_has_q8k(dtype))
-            continue;
-        return false;
-    }
-    return true;
-}
-
-static inline const uint8_t* qnk_row0(const uint8_t* raw,
-                                      const QnKPack* pack,
-                                      size_t row,
-                                      uint32_t block_count,
-                                      size_t block_bytes,
-                                      size_t& stride) noexcept
-{
-    stride = pack ? block_bytes * 8 : block_bytes;
-    return pack ? qnk_packed_block(*pack, row, 0)
-                : raw + row * static_cast<size_t>(block_count) * block_bytes;
-}
-
-// Non-owning view of a quantized activation row owned by QnkQ8Input (either the
-// caller's shared input or the thread-local scratch).
-struct QnkQ8Row
-{
-    const int8_t* codes;
-    const float* scales;
-    const int32_t* sums;
-};
-
-// Q8_K int8 GEMM for one native K-quant matrix. Each output row dot walks the
-// 292-byte activation blocks of one token; the activation quantization is
-// shared by every output row and by the paired projection, so it is performed
-// once per forward_linear call instead of once per row. `packed` selects the
-// 8-row-interleaved layout, whose row stride is eight blocks.
+// The caller shares one OpenMP team across independent projections.
 static void qnk_q8k_gemm(const uint8_t* raw,
-                         const QnKPack* packed,
+                         const uint8_t* packed,
                          DType dtype,
                          size_t rows,
                          uint32_t columns,
@@ -111,30 +72,20 @@ static void qnk_q8k_gemm(const uint8_t* raw,
                          float* output,
                          size_t output_stride) noexcept
 {
-    if (q8_blocks == nullptr || rows == 0 || token_count == 0)
-        return;
     const uint32_t block_count = columns / qnk_block_elements;
-    if (block_count == 0)
-        return;
     const size_t block_bytes = qnk_block_bytes(dtype);
-    const size_t q8_row_bytes = static_cast<size_t>(block_count) * qnk_block_bytes(DType::Q8K);
+    const size_t q8_bytes = qnk_block_bytes(DType::Q8K);
+    const size_t q8_row_bytes = block_count * q8_bytes;
     const CpuMicroOps& micro_ops = cpu_micro_ops();
-    // The batched kernel unpacks one weight block per row and feeds up to four
-    // token activation rows through it; Q8_K weight dots keep the per-token
-    // kernel because their integer dot has no shared weight unpack.
+    const size_t encoded_stride = packed ? 8 * block_bytes : block_bytes;
+    // Q8_K weights have no unpacking cost to share across tokens.
     const bool use_multi = token_count > 1 && dtype != DType::Q8K
                            && micro_ops.qnk_q8k_row_multi != nullptr;
-    int team_size = 1;
-#if defined(_OPENMP)
-    const uint64_t operations = static_cast<uint64_t>(rows) * columns * token_count;
-    team_size = static_cast<int>(std::min<size_t>(rows, static_cast<size_t>(cpu_linear_team_size(operations, dtype))));
-#endif
-#pragma omp parallel for schedule(static) num_threads(team_size) if (team_size > 1)
+#pragma omp for schedule(static) nowait
     for (int64_t row_index = 0; row_index < static_cast<int64_t>(rows); ++row_index)
     {
         const size_t row = static_cast<size_t>(row_index);
-        size_t encoded_stride = 0;
-        const uint8_t* first_block = qnk_row0(raw, packed, row, block_count, block_bytes, encoded_stride);
+        const uint8_t* first_block = qnk_row(raw, packed, row, block_count, block_bytes);
         if (use_multi)
         {
             for (size_t first_token = 0; first_token < token_count; first_token += 4)
@@ -144,7 +95,7 @@ static void qnk_q8k_gemm(const uint8_t* raw,
                 for (size_t index = 0; index < batch; ++index)
                     q8_rows[index] = q8_blocks + (first_token + index) * q8_row_bytes;
                 micro_ops.qnk_q8k_row_multi(dtype, first_block, encoded_stride, block_count,
-                                            q8_rows, qnk_block_bytes(DType::Q8K), batch,
+                                            q8_rows, q8_bytes, batch,
                                             output + first_token * output_stride + row,
                                             output_stride);
             }
@@ -158,12 +109,8 @@ static void qnk_q8k_gemm(const uint8_t* raw,
     }
 }
 
-// Q8_0 int8 GEMM for one native 32-value matrix (or NVFP4, whose 64-value
-// blocks consume two Q8_0 activation blocks). Mirrors qnk_q8k_gemm: one
-// quantized activation row feeds every output row, and the token-batched
-// kernels unpack one weight block for up to four activation rows.
 static void qnk_q8_gemm(const uint8_t* raw,
-                        const QnKPack* packed,
+                        const uint8_t* packed,
                         DType dtype,
                         size_t rows,
                         uint32_t columns,
@@ -174,28 +121,30 @@ static void qnk_q8_gemm(const uint8_t* raw,
                         float* output,
                         size_t output_stride) noexcept
 {
-    if (codes == nullptr || scales == nullptr || sums == nullptr || rows == 0 || token_count == 0)
-        return;
     const uint32_t block_size = qnk_block_size(dtype);
     const uint32_t block_count = columns / block_size;
-    if (block_count == 0)
-        return;
     const size_t block_bytes = qnk_block_bytes(dtype);
     const size_t code_row_bytes = static_cast<size_t>(columns);
     const size_t scale_row_entries = static_cast<size_t>(columns / 32);
     const CpuMicroOps& micro_ops = cpu_micro_ops();
+    if (!packed && dtype == DType::Q8_0 && micro_ops.q8_0_gemm)
+    {
+#pragma omp for schedule(static) nowait
+        for (int64_t i = 0; i < static_cast<int64_t>(rows); i += 8)
+        {
+            const size_t row = static_cast<size_t>(i);
+            micro_ops.q8_0_gemm(raw + row * block_count * block_bytes, std::min<size_t>(8, rows - row),
+                                columns, codes, scales, token_count, output + row, output_stride);
+        }
+        return;
+    }
+    const size_t encoded_stride = packed ? 8 * block_bytes : block_bytes;
     const bool use_multi = token_count > 1 && micro_ops.qnk_q8_row_multi != nullptr;
-    int team_size = 1;
-#if defined(_OPENMP)
-    const uint64_t operations = static_cast<uint64_t>(rows) * columns * token_count;
-    team_size = static_cast<int>(std::min<size_t>(rows, static_cast<size_t>(cpu_linear_team_size(operations, dtype))));
-#endif
-#pragma omp parallel for schedule(static) num_threads(team_size) if (team_size > 1)
+#pragma omp for schedule(static) nowait
     for (int64_t row_index = 0; row_index < static_cast<int64_t>(rows); ++row_index)
     {
         const size_t row = static_cast<size_t>(row_index);
-        size_t encoded_stride = 0;
-        const uint8_t* first_block = qnk_row0(raw, packed, row, block_count, block_bytes, encoded_stride);
+        const uint8_t* first_block = qnk_row(raw, packed, row, block_count, block_bytes);
         if (use_multi)
         {
             for (size_t first_token = 0; first_token < token_count; first_token += 4)
@@ -221,258 +170,77 @@ static void qnk_q8_gemm(const uint8_t* raw,
     }
 }
 
-// One 8-row output tile of a native QnK matrix against a routed token batch.
-// The caller's token rows are already collected contiguously; each 256-value
-// weight block is decoded once and fed to the 4x8 float GEMM for every token
-// group, so the decode cost is amortized over the whole routed batch. Shared by
-// the whole-matrix loops in qnk_gemm and qnk_packed_gemm.
-static void qnk_gemm_tile(const uint8_t* raw,
-                          const QnKPack* packed,
-                          DType dtype,
-                          uint32_t columns,
-                          size_t first_row,
-                          uint32_t output_count,
-                          const float* input,
-                          size_t input_stride,
-                          size_t token_count,
-                          float* output,
-                          size_t output_stride) noexcept
+static void qnk_gemm(const uint8_t* raw, const uint8_t* packed, DType dtype,
+                     size_t rows, uint32_t cols, const float* input, size_t tokens,
+                     float* output) noexcept
 {
-    const uint32_t block_size = qnk_block_size(dtype);
-    const uint32_t block_count = columns / block_size;
-    const size_t block_bytes = qnk_block_bytes(dtype);
-    alignas(16) float decoded[8 * qnk_block_elements];
-    for (uint32_t block = 0; block < block_count; ++block)
+    const uint32_t size = qnk_block_size(dtype);
+    const uint32_t blocks = cols / size;
+    const size_t bytes = qnk_block_bytes(dtype);
+    const size_t stride = packed ? 8 * bytes : bytes;
+    if (tokens == 1)
     {
-        for (uint32_t row = 0; row < output_count; ++row)
+        const auto dot = size == 32 ? cpu_micro_ops().qnk_dot_row : nullptr;
+        if (dot)
         {
-            const size_t weight_row = first_row + row;
-            const uint8_t* encoded = packed
-                                         ? qnk_packed_block(*packed, weight_row, block)
-                                         : raw + ((weight_row * block_count + block) * block_bytes);
-            qnk_dequantize_block(dtype, encoded, decoded + static_cast<size_t>(row) * block_size);
-        }
-        if (block == 0)
-        {
-            for (size_t first_token = 0; first_token < token_count; first_token += 4)
-            {
-                const uint32_t input_count = static_cast<uint32_t>(std::min<size_t>(4, token_count - first_token));
-                const float* input_tile = input + first_token * input_stride + static_cast<size_t>(block) * block_size;
-                float* destination = output + first_token * output_stride + first_row;
-                float_gemm_4x8(decoded, block_size, input_tile, input_stride, block_size,
-                               output_count, input_count, destination, output_stride);
-            }
-        }
-        else
-        {
-            for (size_t first_token = 0; first_token < token_count; first_token += 4)
-            {
-                const uint32_t input_count = static_cast<uint32_t>(std::min<size_t>(4, token_count - first_token));
-                const float* input_tile = input + first_token * input_stride + static_cast<size_t>(block) * block_size;
-                float partial[4 * 8];
-                float_gemm_4x8(decoded, block_size, input_tile, input_stride, block_size,
-                               output_count, input_count, partial, 8);
-                for (uint32_t token = 0; token < input_count; ++token)
-                {
-                    float* token_output = output + (first_token + token) * output_stride + first_row;
-                    const float* values = partial + token * 8;
-                    for (uint32_t row = 0; row < output_count; ++row)
-                        token_output[row] += values[row];
-                }
-            }
-        }
-    }
-}
-
-template<bool paired>
-static void qnk_gemm(const uint8_t* raw,
-                     const QnKPack* packed,
-                     DType dtype,
-                     size_t rows,
-                     uint32_t columns,
-                     const float* input,
-                     size_t input_stride,
-                     size_t token_count,
-                     float* output,
-                     size_t output_stride,
-                     const TensorData* matrix2 = nullptr,
-                     const QnKPack* packed2 = nullptr,
-                     ActivationBuffer* output2 = nullptr,
-                     const QnkQ8Row* q8 = nullptr,
-                     const uint8_t* raw2_override = nullptr) noexcept
-{
-    assert(!q8 || token_count == 1);
-    const CpuMicroOps& micro_ops = cpu_micro_ops();
-    const CpuBackendCaps& caps = cpu_backend_caps();
-    const uint32_t block_size = qnk_block_size(dtype);
-    const uint32_t block_count = columns / block_size;
-    const size_t block_bytes = qnk_block_bytes(dtype);
-    size_t rows2 = 0;
-    const uint8_t* raw2 = nullptr;
-    float* output2_data = nullptr;
-    size_t output_stride2 = 0;
-    if (paired)
-    {
-        assert(matrix2->dtype == dtype);
-        rows2 = matrix2->shape[0];
-        raw2 = raw2_override != nullptr ? raw2_override : matrix2->qnk_values().data();
-        output2_data = output2->row(0);
-        output_stride2 = output2->columns();
-    }
-
-    const bool use_simd_block32 = block_size == 32
-                                  && ((caps.active_isa_flags & (CpuIsaX86Avx2Fma | CpuIsaX86Avx512)) != 0)
-                                  && micro_ops.qnk_dot_row != nullptr;
-    const bool is_arm_single = (caps.active_isa_flags & CpuIsaArmNeon) != 0 && token_count == 1;
-    const auto dot = [&](const uint8_t* data, const QnKPack* pack, float* result, size_t stride, size_t row) {
-        if (is_arm_single)
-        {
-            static_cast<void>(stride);
-            float sum = 0.0f;
-            for (uint32_t block = 0; block < block_count; ++block)
-            {
-                const uint8_t* encoded = pack
-                                             ? qnk_packed_block(*pack, row, block)
-                                             : data + ((row * static_cast<size_t>(block_count) + block) * block_bytes);
-                sum += qnk_dot_block(dtype,
-                                     encoded,
-                                     input + static_cast<size_t>(block) * block_size);
-            }
-            result[row] = sum;
-            return;
-        }
-        if (use_simd_block32)
-        {
-            size_t encoded_stride = 0;
-            const uint8_t* first = qnk_row0(data, pack, row, block_count, block_bytes, encoded_stride);
-            for (size_t token = 0; token < token_count; ++token)
-            {
-                result[token * stride + row] = micro_ops.qnk_dot_row(dtype,
-                                                                     first,
-                                                                     encoded_stride,
-                                                                     block_count,
-                                                                     input + token * input_stride);
-            }
-            return;
-        }
-        for (size_t token = 0; token < token_count; ++token)
-        {
-            const float* token_input = input + token * input_stride;
-            float sum = 0.0f;
-            for (uint32_t block = 0; block < block_count; ++block)
-            {
-                const uint8_t* encoded = pack
-                                             ? qnk_packed_block(*pack, row, block)
-                                             : data + ((row * static_cast<size_t>(block_count) + block) * block_bytes);
-                sum += qnk_dot_block(dtype,
-                                     encoded,
-                                     token_input + static_cast<size_t>(block) * block_size);
-            }
-            result[token * stride + row] = sum;
-        }
-    };
-    const auto row_q8 = [&](const uint8_t* data, const QnKPack* pack, float* result, size_t row) {
-        size_t encoded_stride = 0;
-        const uint8_t* first = qnk_row0(data, pack, row, block_count, block_bytes, encoded_stride);
-        result[row] = micro_ops.qnk_q8_row(dtype, first, encoded_stride, block_count,
-                                           q8->codes, q8->scales, q8->sums);
-    };
-
-    if (token_count == 1)
-    {
-        if (q8)
-        {
-#if defined(_OPENMP)
-            const uint64_t q8_operation_count = static_cast<uint64_t>(rows + rows2) * columns;
-            const int q8_team_size = static_cast<int>(std::min<size_t>(rows + rows2,
-                                                                       static_cast<size_t>(cpu_linear_team_size(q8_operation_count, dtype))));
-            if (q8_team_size > 1)
-            {
-                if (paired)
-                {
-#pragma omp parallel num_threads(q8_team_size)
-                    {
 #pragma omp for schedule(static) nowait
-                        for (int64_t row = 0; row < static_cast<int64_t>(rows); ++row)
-                            row_q8(raw, packed, output, static_cast<size_t>(row));
-#pragma omp for schedule(static) nowait
-                        for (int64_t row = 0; row < static_cast<int64_t>(rows2); ++row)
-                            row_q8(raw2, packed2, output2_data, static_cast<size_t>(row));
-                    }
-                }
-                else
-                {
-#pragma omp parallel for schedule(static) num_threads(q8_team_size)
-                    for (int64_t row = 0; row < static_cast<int64_t>(rows); ++row)
-                        row_q8(raw, packed, output, static_cast<size_t>(row));
-                }
-                return;
-            }
-#endif
-            for (size_t row = 0; row < rows; ++row)
-                row_q8(raw, packed, output, row);
-            if (paired)
-                for (size_t row = 0; row < rows2; ++row)
-                    row_q8(raw2, packed2, output2_data, row);
+            for (int64_t i = 0; i < static_cast<int64_t>(rows); ++i)
+                output[i] = dot(dtype, qnk_row(raw, packed, i, blocks, bytes), stride, blocks, input);
             return;
         }
-#if defined(_OPENMP)
-        const uint64_t operation_count = static_cast<uint64_t>(rows + rows2) * columns;
-        const int team_size = static_cast<int>(std::min<size_t>(rows + rows2, static_cast<size_t>(cpu_linear_team_size(operation_count, dtype))));
-#pragma omp parallel for schedule(static) num_threads(team_size) if (team_size > 1)
-#endif
-        for (int64_t index = 0; index < static_cast<int64_t>(rows + rows2); ++index)
+#pragma omp for schedule(static) nowait
+        for (int64_t i = 0; i < static_cast<int64_t>(rows); ++i)
         {
-            if (static_cast<size_t>(index) < rows)
-                dot(raw, packed, output, output_stride, static_cast<size_t>(index));
-            else if (paired)
-                dot(raw2, packed2, output2_data, output_stride2, static_cast<size_t>(index) - rows);
+            const uint8_t* w = qnk_row(raw, packed, i, blocks, bytes);
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < blocks; ++b)
+                sum += qnk_dot_block(dtype, w + b * stride, input + b * size);
+            output[i] = sum;
         }
         return;
     }
 
-    // Prefill decodes one 8-row weight tile per block and reuses it across four
-    // tokens, matching the GPU kernel's token tile instead of re-decoding the
-    // same block for every token.
-    const size_t first_tiles = (rows + 7) / 8;
-    const size_t tile_count = first_tiles + (rows2 + 7) / 8;
-#if defined(_OPENMP)
-    const uint64_t operation_count = static_cast<uint64_t>(rows + rows2) * columns * token_count;
-    const int team_size = static_cast<int>(std::min<size_t>(tile_count, static_cast<size_t>(cpu_linear_team_size(operation_count, dtype))));
-#pragma omp parallel for schedule(static) num_threads(team_size) if (team_size > 1)
-#endif
-    for (int64_t tile = 0; tile < static_cast<int64_t>(tile_count); ++tile)
+    // Decode each block once for all four-token groups in this tile.
+    const size_t step = packed ? bytes : blocks * bytes;
+    const uint8_t* weights = packed ? packed : raw;
+    const auto gemm = cpu_micro_ops().float_gemm_4x8;
+#pragma omp for schedule(static) nowait
+    for (int64_t i = 0; i < static_cast<int64_t>(rows); i += 8)
     {
-        size_t first_row = static_cast<size_t>(tile) * 8;
-        size_t tile_rows = rows;
-        const uint8_t* tile_raw = raw;
-        const QnKPack* tile_packed = packed;
-        float* tile_output = output;
-        size_t tile_stride = output_stride;
-        if (paired)
+        const size_t row = static_cast<size_t>(i);
+        const uint32_t n = static_cast<uint32_t>(std::min<size_t>(8, rows - row));
+        const uint8_t* w = weights + row * blocks * bytes;
+        alignas(16) float tile[8 * qnk_block_elements];
+        for (uint32_t b = 0; b < blocks; ++b)
         {
-            if (static_cast<size_t>(tile) >= first_tiles)
+            for (uint32_t r = 0; r < n; ++r)
+                qnk_dequantize_block(dtype, w + b * stride + r * step, tile + r * size);
+            const float* x = input + b * size;
+            float* dst = output + row;
+            if (!b)
             {
-                first_row = (static_cast<size_t>(tile) - first_tiles) * 8;
-                tile_rows = rows2;
-                tile_raw = raw2;
-                tile_packed = packed2;
-                tile_output = output2_data;
-                tile_stride = output_stride2;
+                for (size_t t = 0; t < tokens; t += 4)
+                {
+                    const uint32_t m = static_cast<uint32_t>(std::min<size_t>(4, tokens - t));
+                    gemm(tile, size, x + t * cols, cols, size, n, m, dst + t * rows, rows);
+                }
+                continue;
+            }
+            for (size_t t = 0; t < tokens; t += 4)
+            {
+                const uint32_t m = static_cast<uint32_t>(std::min<size_t>(4, tokens - t));
+                float tmp[4 * 8];
+                gemm(tile, size, x + t * cols, cols, size, n, m, tmp, 8);
+                for (uint32_t j = 0; j < m; ++j)
+                {
+                    float* y = dst + (t + j) * rows;
+                    for (uint32_t r = 0; r < n; ++r)
+                        y[r] += tmp[j * 8 + r];
+                }
             }
         }
-        const uint32_t output_count = static_cast<uint32_t>(std::min<size_t>(8, tile_rows - first_row));
-        qnk_gemm_tile(tile_raw, tile_packed, dtype, columns, first_row, output_count,
-                      input, input_stride, token_count, tile_output, tile_stride);
     }
 }
-
-enum QnKNeed : uint32_t
-{
-    QnKNeedNative = 1u,
-    QnKNeedQ8 = 2u,
-    QnKNeedRepack = 4u
-};
 
 enum QnKRepackLayout : uint32_t
 {
@@ -613,7 +381,7 @@ static void repack_build_block(DType dtype, const uint8_t* const* rows, uint8_t*
     }
 }
 
-// K-quant -> Q8_0 blocks for the int8-activation dots.
+// Convert NVFP4 blocks for the ARM Q8 dot product.
 static bool build_q8_compat(const uint8_t* raw,
                             DType dtype,
                             size_t rows,
@@ -692,206 +460,16 @@ static bool build_q8_pack(const uint8_t* raw,
     return true;
 }
 
-static bool qnk_pack_satisfied(const QnKPack* pack,
-                               DType dtype,
-                               size_t rows,
-                               uint32_t columns,
-                               uint32_t need) noexcept
+static bool qnk_pack_weights(const uint8_t* raw, DType dtype, size_t rows,
+                             uint32_t columns, std::vector<uint8_t>& output)
 {
-    if (!pack || !pack->valid_shape(dtype, rows, columns))
-        return false;
-    if ((need & QnKNeedNative) != 0 && !pack->valid())
-        return false;
-    if ((need & QnKNeedQ8) != 0 && pack->q8_compat.empty() && pack->q8_pack.empty())
-        return false;
-    if ((need & QnKNeedRepack) != 0 && pack->repack.empty())
-        return false;
-    return true;
-}
-
-static bool fill_qnk_pack(const TensorData& matrix,
-                          const Span<const uint8_t>& raw,
-                          const QnKPack* cached,
-                          bool shape_ok,
-                          size_t rows,
-                          uint32_t columns,
-                          uint32_t need,
-                          QnKPack* packed)
-{
-    const bool want_native = (need & QnKNeedNative) != 0 || (shape_ok && cached->valid());
-    const bool want_q8 = (need & QnKNeedQ8) != 0
-                         || (shape_ok && (!cached->q8_compat.empty() || !cached->q8_pack.empty()));
-    const bool want_repack = (need & QnKNeedRepack) != 0 || (shape_ok && !cached->repack.empty());
-    const bool copy_native = shape_ok && cached->valid();
-    const bool copy_q8_compat = shape_ok && !cached->q8_compat.empty();
-    const bool copy_q8_pack = shape_ok && !cached->q8_pack.empty();
-    const bool copy_repack = shape_ok && !cached->repack.empty();
-
-    if (copy_native)
-    {
-        packed->dtype = cached->dtype;
-        packed->rows = cached->rows;
-        packed->columns = cached->columns;
-        packed->block_count = cached->block_count;
-        packed->storage = cached->storage;
-    }
-    else if (want_native)
-    {
-        if (!qnk_pack_weights(raw.data(), raw.size(), matrix.dtype, rows, columns, *packed))
-            return false;
-    }
-    else
-    {
-        packed->dtype = matrix.dtype;
-        packed->rows = rows;
-        packed->columns = columns;
-        packed->block_count = columns / qnk_block_size(matrix.dtype);
-    }
-    if (copy_q8_compat)
-        packed->q8_compat = cached->q8_compat;
-    if (copy_q8_pack)
-        packed->q8_pack = cached->q8_pack;
-    if (want_q8 && !copy_q8_compat && !copy_q8_pack)
-    {
-        if (qnk_block_size(matrix.dtype) == 32)
-        {
-            if (matrix.dtype != DType::Q8_0
-                || !build_q8_pack(raw.data(), rows, columns, packed->q8_pack))
-                return false;
-        }
-        else if (!build_q8_compat(raw.data(), matrix.dtype, rows, columns, packed->q8_compat))
-        {
-            return false;
-        }
-    }
-    if (copy_repack)
-        packed->repack = cached->repack;
-    else if (want_repack && !qnk_repack_weights(raw.data(), raw.size(), matrix.dtype, rows, columns, packed->repack))
-        return false;
-    return true;
-}
-
-static const QnKPack* get_qnk_packed_weights(const TensorData& matrix,
-                                             CpuQnkSidecar* sidecar,
-                                             QnKPack* fallback_storage,
-                                             size_t rows,
-                                             uint32_t columns,
-                                             uint32_t need) noexcept
-{
-    static Mutex build_locks[64];
-    const Span<const uint8_t> raw = matrix.qnk_values();
-    if (raw.empty())
-        return 0;
-
-    if (sidecar != 0)
-    {
-        const QnKPack* fast = static_cast<const QnKPack*>(sidecar->active.load());
-        if (qnk_pack_satisfied(fast, matrix.dtype, rows, columns, need))
-            return fast;
-    }
-    else
-    {
-        if (fallback_storage == 0)
-            return 0;
-        fallback_storage->clear();
-        try
-        {
-            if (!fill_qnk_pack(matrix, raw, 0, false, rows, columns, need, fallback_storage))
-                return 0;
-            return fallback_storage;
-        }
-        catch (...)
-        {
-            return 0;
-        }
-    }
-
-    const uintptr_t storage_key = reinterpret_cast<uintptr_t>(raw.data());
-    Mutex& build_mutex = build_locks[(storage_key >> 6) & 63u];
-    build_mutex.lock();
-    QnKPack* packed = 0;
-    try
-    {
-        const QnKPack* cached = static_cast<const QnKPack*>(sidecar->active.load());
-        const bool shape_ok = cached && cached->valid_shape(matrix.dtype, rows, columns);
-        if (qnk_pack_satisfied(cached, matrix.dtype, rows, columns, need))
-        {
-            build_mutex.unlock();
-            return cached;
-        }
-
-        packed = new QnKPack();
-        if (!fill_qnk_pack(matrix, raw, cached, shape_ok, rows, columns, need, packed))
-        {
-            delete packed;
-            build_mutex.unlock();
-            return 0;
-        }
-        if (cached != 0)
-            sidecar->retired.push_back(cached);
-        sidecar->active.store(packed);
-        build_mutex.unlock();
-        return packed;
-    }
-    catch (...)
-    {
-        delete packed;
-        build_mutex.unlock();
-        return 0;
-    }
-}
-
-struct Q8Payload
-{
-    const QnKPack* pack;
-    const std::vector<uint8_t>* data;
-
-    Q8Payload()
-        : pack(0), data(0)
-    {
-    }
-
-    NCNN_MOE_NODISCARD bool valid() const noexcept
-    {
-        return data != 0 && !data->empty();
-    }
-};
-
-static Q8Payload q8_payload(const TensorData& matrix,
-                            CpuQnkSidecar* sidecar,
-                            QnKPack* fallback_storage,
-                            size_t rows,
-                            uint32_t columns)
-{
-    Q8Payload payload;
-    payload.pack = get_qnk_packed_weights(matrix, sidecar, fallback_storage, rows, columns, QnKNeedQ8);
-    if (!payload.pack)
-        return payload;
-    payload.data = !payload.pack->q8_compat.empty() ? &payload.pack->q8_compat : &payload.pack->q8_pack;
-    return payload;
-}
-
-bool qnk_pack_weights(const uint8_t* raw,
-                      size_t raw_bytes,
-                      DType dtype,
-                      size_t rows,
-                      uint32_t columns,
-                      QnKPack& output) noexcept
-{
-    const uint64_t expected = qnk_storage_bytes(dtype, rows, columns);
-    const uint64_t packed_bytes = qnk_packed_storage_bytes(dtype, rows, columns);
-    if (!raw || expected == 0 || expected != raw_bytes || packed_bytes == 0
-        || packed_bytes > std::numeric_limits<size_t>::max())
+    const uint64_t bytes = qnk_packed_storage_bytes(dtype, rows, columns);
+    if (!bytes || bytes > output.max_size())
         return false;
     const uint32_t block_count = columns / qnk_block_size(dtype);
     const size_t tile_count = (rows + 7) / 8;
     const size_t block_bytes = qnk_block_bytes(dtype);
-    QnKPack packed;
-    packed.dtype = dtype;
-    packed.rows = rows;
-    packed.columns = columns;
-    packed.block_count = block_count;
-    packed.storage.resize(static_cast<size_t>(packed_bytes), 0);
+    output.resize(static_cast<size_t>(bytes));
     for (size_t tile = 0; tile < tile_count; ++tile)
     {
         for (uint32_t block = 0; block < block_count; ++block)
@@ -899,7 +477,7 @@ bool qnk_pack_weights(const uint8_t* raw,
             for (uint32_t lane = 0; lane < 8; ++lane)
             {
                 const size_t row = tile * 8 + lane;
-                uint8_t* destination = packed.storage.data()
+                uint8_t* destination = output.data()
                                        + (((tile * block_count + block) * 8 + lane) * block_bytes);
                 if (row < rows)
                 {
@@ -910,52 +488,20 @@ bool qnk_pack_weights(const uint8_t* raw,
             }
         }
     }
-    output = std::move(packed);
     return true;
 }
 
-bool qnk_repack_dtype_supported(DType dtype) noexcept
+static bool qnk_repack_weights(const uint8_t* raw, DType dtype, size_t rows,
+                               uint32_t columns, std::vector<uint8_t>& output)
 {
-    return repack_block_bytes(dtype) != 0;
-}
-
-uint64_t qnk_repack_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept
-{
-    const uint64_t block_bytes = repack_block_bytes(dtype);
-    if (block_bytes == 0 || rows == 0 || columns == 0 || columns % qnk_block_elements != 0)
-        return 0;
-    const uint64_t tile_count = ((rows + 15) / 16) * 2;
-    const uint64_t block_count = columns / qnk_block_elements;
-    return tile_count * block_count * block_bytes;
-}
-
-bool qnk_repack_weights(const uint8_t* raw,
-                        size_t raw_bytes,
-                        DType dtype,
-                        size_t rows,
-                        uint32_t columns,
-                        std::vector<uint8_t>& output) noexcept
-{
-    const uint64_t expected = qnk_storage_bytes(dtype, rows, columns);
-    const uint64_t repack_bytes = qnk_repack_storage_bytes(dtype, rows, columns);
-    if (raw == nullptr || expected == 0 || expected != raw_bytes || repack_bytes == 0
-        || repack_bytes > std::numeric_limits<size_t>::max()
-        || !qnk_repack_dtype_supported(dtype))
-    {
-        return false;
-    }
     const uint32_t block_count = columns / qnk_block_elements;
     const uint32_t native_bytes = static_cast<uint32_t>(qnk_block_bytes(dtype));
     const uint32_t repack_bytes_per_block = repack_block_bytes(dtype);
-    const size_t tile_count = (rows + 15) / 16;
-    try
-    {
-        output.assign(static_cast<size_t>(repack_bytes), 0);
-    }
-    catch (...)
-    {
+    const size_t tile_count = rows / 16 + (rows % 16 != 0);
+    const uint64_t tile_bytes = 2ull * block_count * repack_bytes_per_block;
+    if (!tile_bytes || tile_count > output.max_size() / tile_bytes)
         return false;
-    }
+    output.resize(static_cast<size_t>(tile_count * tile_bytes));
     alignas(64) uint8_t zero_block[256] = {};
     for (size_t tile = 0; tile < tile_count; ++tile)
     {
@@ -981,16 +527,77 @@ bool qnk_repack_weights(const uint8_t* raw,
     return true;
 }
 
-static void qnk_repack_q8k_x4_pack(const uint8_t* const rows[4],
-                                   uint32_t block_count,
-                                   uint8_t* output) noexcept
+// Each immutable weight has at most one native and one ISA-specific layout.
+struct QnKPack final : CpuPack
 {
+    std::vector<uint8_t> data;
+    DType dtype;
+    uint32_t rows;
+    uint32_t cols;
+};
+
+static const uint8_t* qnk_pack(const TensorData& w, AtomicPtr& slot, bool native)
+{
+    const uint32_t rows = w.shape[0];
+    const uint32_t cols = w.shape[1];
+    const QnKPack* pack = static_cast<const QnKPack*>(static_cast<const CpuPack*>(slot.load()));
+    if (!pack)
+    {
+        // Serialize first use only. Never replace a layout that other sessions read.
+        static Mutex locks[64];
+        const uint8_t* src = w.qnk_values().data();
+        Mutex& lock = locks[(reinterpret_cast<uintptr_t>(src) >> 6) & 63u];
+        lock.lock();
+        pack = static_cast<const QnKPack*>(static_cast<const CpuPack*>(slot.load()));
+        if (!pack)
+        {
+            try
+            {
+                std::unique_ptr<QnKPack> next(new QnKPack);
+                next->dtype = w.dtype;
+                next->rows = rows;
+                next->cols = cols;
+                bool ok;
+                if (native)
+                    ok = qnk_pack_weights(src, w.dtype, rows, cols, next->data);
+                else if (w.dtype == DType::Q8_0)
+                    ok = build_q8_pack(src, rows, cols, next->data);
+                else if (w.dtype == DType::NvFp4)
+                    ok = build_q8_compat(src, w.dtype, rows, cols, next->data);
+                else
+                    ok = qnk_repack_weights(src, w.dtype, rows, cols, next->data);
+                if (ok)
+                {
+                    pack = next.get();
+                    slot.store(static_cast<CpuPack*>(next.release()));
+                }
+            }
+            catch (...)
+            {
+                lock.unlock();
+                return nullptr;
+            }
+        }
+        lock.unlock();
+    }
+    if (!pack || pack->dtype != w.dtype || pack->rows != rows || pack->cols != cols)
+        return nullptr;
+    return pack->data.data();
+}
+
+static const uint32_t kQ8Kx4Bytes = 1168;
+
+static void pack_q8k_x4(const uint8_t* const rows[4],
+                        uint32_t block_count,
+                        uint8_t* output) noexcept
+{
+    const size_t bytes = qnk_block_bytes(DType::Q8K);
     for (uint32_t block = 0; block < block_count; ++block)
     {
-        uint8_t* destination = output + static_cast<size_t>(block) * qnk_q8k_x4_block_bytes;
+        uint8_t* destination = output + static_cast<size_t>(block) * kQ8Kx4Bytes;
         for (size_t token = 0; token < 4; ++token)
         {
-            const uint8_t* row = rows[token] + static_cast<size_t>(block) * qnk_block_bytes(DType::Q8K);
+            const uint8_t* row = rows[token] + block * bytes;
             std::memcpy(destination + kRepackQ8kx4Doffset + token * 4, row, 4);
             const int8_t* codes = reinterpret_cast<const int8_t*>(row + 4);
             for (uint32_t group = 0; group < kRepackQ8kx4BlockElements / 4; ++group)
@@ -1003,592 +610,239 @@ static void qnk_repack_q8k_x4_pack(const uint8_t* const rows[4],
     }
 }
 
-static void qnk_q8k_repack_gemm(const QnKPack& repack,
+static void qnk_q8k_repack_gemm(const uint8_t* repack,
                                 DType dtype,
                                 size_t rows,
                                 uint32_t columns,
-                                const QnkQ8Input& quantized,
+                                const uint8_t* input,
+                                size_t token_count,
                                 float* output,
                                 size_t output_stride) noexcept
 {
     const CpuMicroOps& micro_ops = cpu_micro_ops();
-    if (!repack.valid_repack() || micro_ops.qnk_repack_tile16x4 == nullptr
-        || quantized.k_x4.empty() || quantized.k_x4_groups == 0
-        || output == nullptr || rows == 0 || columns == 0
-        || columns % qnk_block_elements != 0)
-    {
-        return;
-    }
     const uint32_t block_count = columns / qnk_block_elements;
     const uint32_t block_bytes = repack_block_bytes(dtype);
     const size_t tile_stride = static_cast<size_t>(block_count) * block_bytes;
-    const size_t group_stride = static_cast<size_t>(block_count) * qnk_q8k_x4_block_bytes;
+    const size_t group_stride = static_cast<size_t>(block_count) * kQ8Kx4Bytes;
     const size_t tile_count = (rows + kRepackRowsPerTile - 1) / kRepackRowsPerTile;
-    const size_t token_count = quantized.rows;
     const size_t groups = (token_count + 3) / 4;
-    int team_size = 1;
-#if defined(_OPENMP)
-    const uint64_t operations = static_cast<uint64_t>(rows) * columns * token_count;
-    team_size = static_cast<int>(std::min<size_t>(tile_count,
-                                                  static_cast<size_t>(cpu_linear_team_size(operations, dtype))));
-#endif
-#pragma omp parallel for schedule(static) num_threads(team_size) if (team_size > 1)
+#pragma omp for schedule(static) nowait
     for (int64_t tile_index = 0; tile_index < static_cast<int64_t>(tile_count); ++tile_index)
     {
         const size_t row0 = static_cast<size_t>(tile_index) * kRepackRowsPerTile;
         const uint32_t valid_rows = static_cast<uint32_t>(std::min<size_t>(kRepackRowsPerTile, rows - row0));
-        const uint8_t* weights = repack.repack.data() + static_cast<size_t>(tile_index) * 2 * tile_stride;
+        const uint8_t* weights = repack + static_cast<size_t>(tile_index) * 2 * tile_stride;
         for (size_t group = 0; group < groups; ++group)
         {
             const uint32_t valid_tokens = static_cast<uint32_t>(std::min<size_t>(4, token_count - group * 4));
             micro_ops.qnk_repack_tile16x4(dtype, weights, block_bytes, tile_stride, block_count,
-                                          quantized.k_x4.data() + group * group_stride,
+                                          input + group * group_stride,
                                           valid_tokens, valid_rows,
                                           output + group * 4 * output_stride + row0, output_stride);
         }
     }
 }
 
-static bool qnk_linear_impl(std::initializer_list<const TensorData*> matrices,
-                            const ActivationBuffer& input,
-                            std::initializer_list<ActivationBuffer*> outputs,
-                            bool use_packed_weights,
-                            Span<CpuQnkSidecar* const> sidecars,
-                            bool use_q8_activations,
-                            QnkQ8Input* q8_input)
+static void quantize_q8(const ActivationBuffer& input, Q8Input& q8, bool k, bool pack4)
 {
-    const size_t matrix_count = matrices.size();
-    const TensorData* const* weights = matrices.begin();
-    ActivationBuffer* const* results = outputs.begin();
-    bool convert_activations = input.dtype() == DType::BFloat16;
-    for (size_t index = 0; index < matrix_count; ++index)
-        convert_activations = convert_activations || results[index]->dtype() == DType::BFloat16;
-    if (convert_activations)
+    const CpuMicroOps& ops = cpu_micro_ops();
+    const size_t rows = input.rows();
+    const uint32_t cols = input.columns();
+    const uint32_t blocks = cols / (k ? qnk_block_elements : 32);
+    const size_t groups = pack4 ? (rows + 3) / 4 : rows;
+    int threads = 1;
+#if defined(_OPENMP)
+    if (groups > 1 && !omp_in_parallel())
+        threads = static_cast<int>(std::min<size_t>(groups, cpu_linear_num_threads()));
+#endif
+    if (!k)
     {
-        ActivationBuffer prepared;
-        const ActivationBuffer* float_input = &input;
-        if (input.dtype() == DType::BFloat16)
+        if (q8.codes.size() < rows * cols)
+            q8.codes.resize(rows * cols);
+        if (q8.scales.size() < rows * blocks)
+            q8.scales.resize(rows * blocks);
+        if (q8.sums.size() < rows * blocks)
+            q8.sums.resize(rows * blocks);
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+        for (int64_t i = 0; i < static_cast<int64_t>(rows); ++i)
         {
-            prepared.reset(input.rows(), input.columns(), false);
-            for (size_t row = 0; row < input.rows(); ++row)
-            {
-                const auto source = input.row_bytes(row);
-                for (uint32_t column = 0; column < input.columns(); ++column)
-                {
-                    uint16_t value;
-                    std::memcpy(&value, source.data() + column * sizeof(value), sizeof(value));
-                    prepared.row(row)[column] = bfloat16_to_float(value);
-                }
-            }
-            float_input = &prepared;
+            const size_t r = static_cast<size_t>(i);
+            ops.qnk_q8_quant(input.row(r), q8.codes.data() + r * cols, q8.scales.data() + r * blocks,
+                             q8.sums.data() + r * blocks, cols);
         }
-        std::array<ActivationBuffer, 2> projected;
-        const bool success = matrix_count == 1
-                                 ? qnk_linear_impl({weights[0]}, *float_input, {&projected[0]}, use_packed_weights, sidecars, use_q8_activations, q8_input)
-                                 : qnk_linear_impl({weights[0], weights[1]}, *float_input, {&projected[0], &projected[1]}, use_packed_weights, sidecars, use_q8_activations, q8_input);
-        if (!success)
-            return false;
-        for (size_t index = 0; index < matrix_count; ++index)
-        {
-            ActivationBuffer& destination = *results[index];
-            if (destination.dtype() == DType::Float32)
-            {
-                destination.swap(projected[index]);
-            }
-            else
-            {
-                destination.reset(projected[index].rows(), projected[index].columns(), false);
-                for (size_t row = 0; row < destination.rows(); ++row)
-                {
-                    const float* source = projected[index].row(row);
-                    auto bytes = destination.mutable_row_bytes(row);
-                    for (uint32_t column = 0; column < destination.columns(); ++column)
-                    {
-                        const uint16_t value = float_to_bfloat16(source[column]);
-                        std::memcpy(bytes.data() + column * sizeof(value), &value, sizeof(value));
-                    }
-                }
-            }
-        }
-        return true;
+        return;
     }
 
-    if (matrix_count == 0 || matrix_count > 2)
-        return false;
-    if (matrix_count == 2 && weights[0]->dtype != weights[1]->dtype)
+    const size_t stride = blocks * qnk_block_bytes(DType::Q8K);
+    if (!pack4)
+    {
+        if (q8.blocks.size() < rows * stride)
+            q8.blocks.resize(rows * stride);
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+        for (int64_t i = 0; i < static_cast<int64_t>(rows); ++i)
+            ops.qnk_q8k_quantize(input.row(i), q8.blocks.data() + i * stride, cols);
+        return;
+    }
+
+    // Each worker reuses four rows. Only the last group may need padding.
+    if (q8.blocks.size() < threads * 4 * stride)
+        q8.blocks.resize(threads * 4 * stride);
+    if (q8.pack4.size() < groups * blocks * kQ8Kx4Bytes)
+        q8.pack4.resize(groups * blocks * kQ8Kx4Bytes);
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+    for (int64_t i = 0; i < static_cast<int64_t>(groups); ++i)
+    {
+        uint8_t* tmp = q8.blocks.data();
+#if defined(_OPENMP)
+        tmp += omp_get_thread_num() * 4 * stride;
+#endif
+        const size_t first = static_cast<size_t>(i) * 4;
+        const size_t count = std::min<size_t>(4, rows - first);
+        for (size_t t = 0; t < count; ++t)
+            ops.qnk_q8k_quantize(input.row(first + t), tmp + t * stride, cols);
+        if (count < 4)
+            std::memset(tmp + count * stride, 0, (4 - count) * stride);
+        const uint8_t* src[4] = {tmp, tmp + stride, tmp + 2 * stride, tmp + 3 * stride};
+        pack_q8k_x4(src, blocks, q8.pack4.data() + i * blocks * kQ8Kx4Bytes);
+    }
+}
+
+bool forward_linear_qnk(std::initializer_list<const TensorData*> matrices,
+                        const ActivationBuffer& input,
+                        std::initializer_list<ActivationBuffer*> outputs,
+                        uint64_t flags,
+                        std::initializer_list<const CompiledOperator*> owners)
+{
+    const size_t count = matrices.size();
+    const TensorData* const* weights = matrices.begin();
+    ActivationBuffer* const* results = outputs.begin();
+    if (!count || count > 4 || outputs.size() != count || (owners.size() && owners.size() != count))
         return false;
 
     const DType dtype = weights[0]->dtype;
-    const uint32_t columns = weights[0]->shape[1];
-    for (size_t i = 0; i < matrix_count; ++i)
-        results[i]->reset(input.rows(), static_cast<uint32_t>(weights[i]->shape[0]), false);
-    if (input.rows() == 0)
+    const uint32_t cols = input.columns();
+    const size_t tokens = input.rows();
+    const uint8_t* raw[4] = {};
+    size_t rows = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const TensorData& w = *weights[i];
+        const Span<const uint8_t> data = w.qnk_values();
+        if (w.dtype != dtype || w.shape.size() != 2 || w.shape[1] != cols
+            || !qnk_shape_supported(dtype, w.shape[0], cols)
+            || data.size() != qnk_storage_bytes(dtype, w.shape[0], cols))
+            return false;
+        raw[i] = data.data();
+        rows += w.shape[0];
+    }
+
+    float* out[4] = {};
+    size_t width[4] = {};
+    for (size_t i = 0; i < count; ++i)
+    {
+        width[i] = weights[i]->shape[0];
+        results[i]->reset(tokens, weights[i]->shape[0], false);
+        if (tokens)
+            out[i] = results[i]->row(0);
+    }
+    if (!tokens)
         return true;
 
     const CpuBackendCaps& caps = cpu_backend_caps();
-    const CpuMicroOps& micro_ops = cpu_micro_ops();
+    const CpuMicroOps& micro = cpu_micro_ops();
     const CpuMacroOps& ops = cpu_macro_ops();
-
-    static thread_local QnkQ8Input q8_scratch;
-    static thread_local Q8PackScratch q8_pack_scratch;
-
-    const auto q8_row = [&]() {
-        const QnkQ8Input& act = (q8_input != nullptr && q8_input->columns == columns
-                                 && qnk_q8_input_matches(*q8_input, input))
-                                    ? *q8_input
-                                    : (qnk_quantize_input(input, q8_scratch), q8_scratch);
-        if (act.rows != input.rows() || act.columns != columns)
-            return QnkQ8Row{};
-        return QnkQ8Row{act.codes.data(), act.scales.data(), act.sums.data()};
-    };
-    const auto q8k_get = [&]() -> const uint8_t* {
-        if (!use_q8_activations || micro_ops.qnk_q8k_row == nullptr
-            || !qnk_has_q8k(dtype) || columns % qnk_block_elements != 0)
-            return nullptr;
-        // Multi-token Q4K/Q5K/Q6K requires batched VNNI kernel to beat float tile GEMM.
-        if (input.rows() > 1 && (dtype == DType::Q4K || dtype == DType::Q5K || dtype == DType::Q6K)
-            && micro_ops.qnk_q8k_row_multi == nullptr)
-            return nullptr;
-        if (q8_input != nullptr && q8_input->columns == columns && qnk_q8k_input_matches(*q8_input, input))
-            return q8_input->k_blocks.data();
-        qnk_quantize_input(input, q8_scratch, true);
-        if (q8_scratch.rows != input.rows() || q8_scratch.columns != columns || q8_scratch.k_blocks.empty())
-            return nullptr;
-        return q8_scratch.k_blocks.data();
-    };
-    const auto q8k_x4_get = [&]() -> const QnkQ8Input* {
-        if (q8_input != nullptr && q8_input->columns == columns && qnk_q8k_x4_input_matches(*q8_input, input))
-            return q8_input;
-        qnk_quantize_input_kx4(input, q8_scratch);
-        if (q8_scratch.rows != input.rows() || q8_scratch.columns != columns || q8_scratch.k_x4.empty())
-            return nullptr;
-        return &q8_scratch;
-    };
-    QnKPack fallback_packs[2];
-    QnKPack q8_fallback_packs[2];
-    const auto matrix_sidecar = [&](size_t i) -> CpuQnkSidecar* {
-        return i < sidecars.size() ? sidecars[i] : 0;
-    };
-    const auto acquire_native_packs = [&](const QnKPack*(&packs)[2]) -> bool {
-        if (!use_packed_weights)
-            return true;
-        for (size_t i = 0; i < matrix_count; ++i)
+    const bool int8 = has_flag(flags, OptimizationCpuInt8Activation);
+    const bool k = int8 && micro.qnk_q8k_row && micro.qnk_q8k_quantize && qnk_has_q8k(dtype);
+    const bool q8 = int8 && caps.qnk_q8_supported && micro.qnk_q8_quant
+                    && micro.qnk_q8_row && qnk_has_q8(dtype);
+    const bool arm = (caps.active_isa_flags & CpuIsaArmNeon) != 0;
+    const bool compat = q8 && arm && qnk_block_size(dtype) != 32;
+    const bool i8mm = q8 && dtype == DType::Q8_0 && caps.qnk_i8mm_supported
+                      && tokens % 4 == 0 && micro.qnk_q8_quant_pack4
+                      && ops.qnk_prefill_q8_0_gemm4 && ops.qnk_prefill_q8_0_gemm8;
+    const bool tiled = k && repack_block_bytes(dtype) != 0;
+    const uint8_t* packs[4] = {};
+    const auto acquire = [&](bool native) {
+        if (!owners.size())
+            return false;
+        for (size_t i = 0; i < count; ++i)
         {
-            packs[i] = get_qnk_packed_weights(*weights[i], matrix_sidecar(i), &fallback_packs[i], weights[i]->shape[0], columns, QnKNeedNative);
+            const CpuOperatorArtifacts* art = cpu_artifacts(owners.begin()[i]);
+            if (!art || !art->allows_cpu_pack() || (!native && i8mm && width[i] % 4))
+                return false;
+            packs[i] = qnk_pack(*weights[i], native ? art->qnk_native : art->qnk_int8, native);
             if (!packs[i])
                 return false;
         }
         return true;
     };
 
-    if (use_q8_activations && input.rows() >= 4
-        && micro_ops.qnk_repack_tile16x4 != nullptr
-        && qnk_repack_dtype_supported(dtype)
-        && matrix_sidecar(0) != nullptr
-        && (matrix_count == 1 || matrix_sidecar(1) != nullptr))
+    static thread_local Q8Input scratch;
+    Q8Input& act = scratch;
+    if (i8mm && acquire(false))
     {
-        const QnKPack* repacks[2] = {0, 0};
-        bool ok = true;
-        for (size_t i = 0; i < matrix_count; ++i)
-        {
-            repacks[i] = get_qnk_packed_weights(*weights[i], matrix_sidecar(i), &fallback_packs[i], weights[i]->shape[0], columns, QnKNeedRepack);
-            ok = ok && repacks[i] && repacks[i]->valid_repack();
-        }
-        if (ok)
-        {
-            if (const QnkQ8Input* x4 = q8k_x4_get())
-            {
-                for (size_t i = 0; i < matrix_count; ++i)
-                {
-                    qnk_q8k_repack_gemm(*repacks[i], dtype, weights[i]->shape[0], columns, *x4,
-                                        results[i]->row(0), results[i]->columns());
-                }
-                return true;
-            }
-        }
+        act.codes.resize(tokens * cols);
+        act.scales.resize(tokens * (cols / 32));
+        micro.qnk_q8_quant_pack4(input.row(0), tokens, cols, act.codes.data(), act.scales.data());
+        const uint8_t* codes = reinterpret_cast<const uint8_t*>(act.codes.data());
+        auto gemm = tokens % 8 == 0 ? ops.qnk_prefill_q8_0_gemm8 : ops.qnk_prefill_q8_0_gemm4;
+        if (count > 1 && tokens % 16 == 0 && ops.qnk_prefill_q8_0_gemm16)
+            gemm = ops.qnk_prefill_q8_0_gemm16;
+        for (size_t i = 0; i < count; ++i)
+            gemm(packs[i], width[i], cols, codes, act.scales.data(), tokens, out[i], width[i]);
+        return true;
     }
 
-    if (const uint8_t* q8k = q8k_get())
+    const bool pack4 = tiled && tokens >= 4 && micro.qnk_repack_tile16x4 && acquire(false);
+    const bool use_k = k && (!tiled || pack4 || tokens == 1 || micro.qnk_q8k_row_multi);
+    std::vector<uint8_t> tmp[4];
+    if (compat)
     {
-        const QnKPack* packs[2] = {0, 0};
-        if (acquire_native_packs(packs))
+        if (!acquire(false))
         {
-            for (size_t i = 0; i < matrix_count; ++i)
+            for (size_t i = 0; i < count; ++i)
             {
-                qnk_q8k_gemm(use_packed_weights ? nullptr : weights[i]->qnk_values().data(),
-                             packs[i], dtype, weights[i]->shape[0], columns, q8k, input.rows(),
-                             results[i]->row(0), results[i]->columns());
-            }
-            return true;
-        }
-    }
-
-    if (use_q8_activations && micro_ops.qnk_q8_row != nullptr
-        && qnk_q8_0_activation_dtype(dtype)
-        && (caps.active_isa_flags & (CpuIsaX86Avx2Fma | CpuIsaX86Avx512)) != 0
-        && columns % 32 == 0)
-    {
-        const QnKPack* packs[2] = {0, 0};
-        if (acquire_native_packs(packs))
-        {
-            const QnkQ8Row view = q8_row();
-            if (view.codes != nullptr)
-            {
-                for (size_t i = 0; i < matrix_count; ++i)
-                {
-                    qnk_q8_gemm(use_packed_weights ? nullptr : weights[i]->qnk_values().data(),
-                                packs[i], dtype, weights[i]->shape[0], columns,
-                                view.codes, view.scales, view.sums, input.rows(),
-                                results[i]->row(0), results[i]->columns());
-                }
-                return true;
+                if (!build_q8_compat(raw[i], dtype, width[i], cols, tmp[i]))
+                    return false;
+                packs[i] = tmp[i].data();
             }
         }
+        std::copy_n(packs, count, raw);
+    }
+    const DType type = compat ? DType::Q8_0 : dtype;
+    if (q8 && tokens > 1 && ops.qnk_prefill_q8)
+    {
+        quantize_q8(input, act, false, false);
+        for (size_t i = 0; i < count; ++i)
+        {
+            ops.qnk_prefill_q8(type, raw[i], width[i], cols, act.codes.data(), act.scales.data(),
+                               act.sums.data(), tokens, out[i], width[i]);
+        }
+        return true;
     }
 
-    const bool q8_dtype = dtype == DType::Q4_0 || dtype == DType::Q4_1
-                          || dtype == DType::Q5_0 || dtype == DType::Q5_1
-                          || dtype == DType::Q8_0 || dtype == DType::IQ4NL;
-    const bool has_arm_q8_prefill = caps.qnk_q8_supported
-                                    && ops.qnk_prefill_q8_0 != nullptr
-                                    && ops.qnk_prefill_q8_0_rows8 != nullptr
-                                    && ops.qnk_prefill_q8 != nullptr
-                                    && ops.qnk_prefill_q8_rows8 != nullptr;
+    if (!pack4 && (compat || !has_flag(flags, OptimizationCpuPackedWeights) || !acquire(true)))
+        std::fill_n(packs, count, nullptr);
+    if (use_k || q8)
+        quantize_q8(input, act, use_k, pack4);
 
-    if (use_q8_activations && input.rows() > 1 && is_qnk_dtype(dtype)
-        && qnk_block_size(dtype) != 32 && has_arm_q8_prefill)
+    const int threads = cpu_linear_team_size(rows * cols * static_cast<uint64_t>(tokens), dtype);
+#pragma omp parallel num_threads(threads) if (threads > 1)
     {
-        Q8Payload fallbacks[2];
-        bool ok = true;
-        for (size_t i = 0; i < matrix_count; ++i)
+        for (size_t i = 0; i < count; ++i)
         {
-            fallbacks[i] = q8_payload(*weights[i], matrix_sidecar(i), &q8_fallback_packs[i], weights[i]->shape[0], columns);
-            ok = ok && fallbacks[i].valid();
+            if (pack4)
+                qnk_q8k_repack_gemm(packs[i], dtype, width[i], cols, act.pack4.data(), tokens, out[i], width[i]);
+            else if (use_k)
+                qnk_q8k_gemm(raw[i], packs[i], dtype, width[i], cols, act.blocks.data(), tokens, out[i], width[i]);
+            else if (q8)
+                qnk_q8_gemm(raw[i], packs[i], type, width[i], cols, act.codes.data(), act.scales.data(),
+                            act.sums.data(), tokens, out[i], width[i]);
+            else
+                qnk_gemm(raw[i], packs[i], dtype, width[i], cols, input.row(0), tokens, out[i]);
         }
-        if (ok)
-        {
-            const QnkQ8Row view = q8_row();
-            if (view.codes != nullptr)
-            {
-                bool all_rows8 = true;
-                for (size_t i = 0; i < matrix_count; ++i)
-                    all_rows8 = all_rows8 && (weights[i]->shape[0] % 8 == 0);
-                for (size_t i = 0; i < matrix_count; ++i)
-                {
-                    if (all_rows8)
-                    {
-                        ops.qnk_prefill_q8_0_rows8(fallbacks[i].data->data(), weights[i]->shape[0], columns,
-                                                   view.codes, view.scales, input.rows(),
-                                                   results[i]->row(0), results[i]->columns());
-                    }
-                    else
-                    {
-                        ops.qnk_prefill_q8_0(fallbacks[i].data->data(), weights[i]->shape[0], columns,
-                                             view.codes, view.scales, input.rows(),
-                                             results[i]->row(0), results[i]->columns());
-                    }
-                }
-                return true;
-            }
-        }
-    }
-
-    if (use_q8_activations && input.rows() > 1 && q8_dtype && has_arm_q8_prefill)
-    {
-        bool rows_div4 = true;
-        for (size_t i = 0; i < matrix_count; ++i)
-            rows_div4 = rows_div4 && (weights[i]->shape[0] % 4 == 0);
-        if (dtype == DType::Q8_0 && rows_div4 && input.rows() % 4 == 0
-            && caps.qnk_i8mm_supported
-            && micro_ops.qnk_q8_quant_pack4 != nullptr
-            && ops.qnk_prefill_q8_0_gemm8 != nullptr
-            && ops.qnk_prefill_q8_0_gemm4 != nullptr
-            && (matrix_count == 1 || ops.qnk_prefill_q8_0_gemm16 != nullptr))
-        {
-            Q8Payload weight_packs[2];
-            bool ok = true;
-            for (size_t i = 0; i < matrix_count; ++i)
-            {
-                weight_packs[i] = q8_payload(*weights[i], matrix_sidecar(i), &q8_fallback_packs[i], weights[i]->shape[0], columns);
-                ok = ok && weight_packs[i].valid();
-            }
-            if (ok)
-            {
-                Q8PackScratch& scratch = q8_pack_scratch;
-                scratch.pack.resize(input.rows() * static_cast<std::size_t>(columns));
-                scratch.scales.resize(input.rows() * static_cast<std::size_t>(columns / 32));
-                micro_ops.qnk_q8_quant_pack4(input.row(0), input.rows(), columns,
-                                             scratch.pack.data(), scratch.scales.data());
-                const uint8_t* act_pack = reinterpret_cast<const uint8_t*>(scratch.pack.data());
-                const float* act_scales = scratch.scales.data();
-                for (size_t i = 0; i < matrix_count; ++i)
-                {
-                    if (matrix_count > 1 && input.rows() % 16 == 0)
-                    {
-                        ops.qnk_prefill_q8_0_gemm16(weight_packs[i].data->data(), weights[i]->shape[0], columns,
-                                                    act_pack, act_scales, input.rows(),
-                                                    results[i]->row(0), results[i]->columns());
-                    }
-                    else if (input.rows() % 8 == 0)
-                    {
-                        ops.qnk_prefill_q8_0_gemm8(weight_packs[i].data->data(), weights[i]->shape[0], columns,
-                                                   act_pack, act_scales, input.rows(),
-                                                   results[i]->row(0), results[i]->columns());
-                    }
-                    else
-                    {
-                        ops.qnk_prefill_q8_0_gemm4(weight_packs[i].data->data(), weights[i]->shape[0], columns,
-                                                   act_pack, act_scales, input.rows(),
-                                                   results[i]->row(0), results[i]->columns());
-                    }
-                }
-                return true;
-            }
-        }
-        const QnkQ8Row view = q8_row();
-        if (view.codes != nullptr)
-        {
-            bool all_rows8 = true;
-            for (size_t i = 0; i < matrix_count; ++i)
-                all_rows8 = all_rows8 && (weights[i]->shape[0] % 8 == 0);
-            for (size_t i = 0; i < matrix_count; ++i)
-            {
-                const uint8_t* wraw = weights[i]->qnk_values().data();
-                const size_t wrows = weights[i]->shape[0];
-                if (dtype == DType::Q8_0)
-                {
-                    if (all_rows8)
-                    {
-                        ops.qnk_prefill_q8_0_rows8(wraw, wrows, columns, view.codes, view.scales, input.rows(),
-                                                   results[i]->row(0), results[i]->columns());
-                    }
-                    else
-                    {
-                        ops.qnk_prefill_q8_0(wraw, wrows, columns, view.codes, view.scales, input.rows(),
-                                             results[i]->row(0), results[i]->columns());
-                    }
-                }
-                else if (all_rows8)
-                {
-                    ops.qnk_prefill_q8_rows8(dtype, wraw, wrows, columns, view.codes, view.scales, view.sums,
-                                             input.rows(), results[i]->row(0), results[i]->columns());
-                }
-                else
-                {
-                    ops.qnk_prefill_q8(dtype, wraw, wrows, columns, view.codes, view.scales, view.sums,
-                                       input.rows(), results[i]->row(0), results[i]->columns());
-                }
-            }
-            return true;
-        }
-    }
-
-    if ((caps.active_isa_flags & CpuIsaArmNeon) != 0
-        && use_q8_activations && input.rows() == 1 && is_qnk_dtype(dtype)
-        && qnk_block_size(dtype) != 32 && caps.qnk_q8_supported)
-    {
-        Q8Payload fallbacks[2];
-        bool ok = true;
-        for (size_t i = 0; i < matrix_count; ++i)
-        {
-            fallbacks[i] = q8_payload(*weights[i], matrix_sidecar(i), &q8_fallback_packs[i], weights[i]->shape[0], columns);
-            ok = ok && fallbacks[i].valid();
-        }
-        if (ok)
-        {
-            const QnkQ8Row q8 = q8_row();
-            if (q8.codes != nullptr)
-            {
-                if (matrix_count == 1)
-                {
-                    qnk_gemm<false>(fallbacks[0].data->data(), nullptr, DType::Q8_0, weights[0]->shape[0], columns,
-                                    input.row(0), columns, 1, results[0]->row(0), results[0]->columns(),
-                                    nullptr, nullptr, nullptr, &q8);
-                }
-                else
-                {
-                    qnk_gemm<true>(fallbacks[0].data->data(), nullptr, DType::Q8_0, weights[0]->shape[0], columns,
-                                   input.row(0), columns, 1, results[0]->row(0), results[0]->columns(),
-                                   weights[1], nullptr, results[1], &q8, fallbacks[1].data->data());
-                }
-                return true;
-            }
-        }
-    }
-
-    QnkQ8Row q8{};
-    bool q8_enabled = use_q8_activations && input.rows() == 1
-                      && qnk_block_size(dtype) == 32 && q8_dtype && caps.qnk_q8_supported;
-    if (q8_enabled)
-    {
-        q8 = q8_row();
-        q8_enabled = q8.codes != nullptr;
-    }
-
-    const QnKPack* packs[2] = {0, 0};
-    if (!acquire_native_packs(packs))
-        return false;
-
-    const uint8_t* raw0 = use_packed_weights ? nullptr : weights[0]->qnk_values().data();
-    if (matrix_count == 1)
-    {
-        qnk_gemm<false>(raw0, packs[0], dtype, weights[0]->shape[0], columns,
-                        input.row(0), columns, input.rows(), results[0]->row(0), results[0]->columns(),
-                        nullptr, nullptr, nullptr, q8_enabled ? &q8 : nullptr);
-    }
-    else
-    {
-        qnk_gemm<true>(use_packed_weights ? weights[0]->qnk_values().data() : raw0,
-                       packs[0], dtype, weights[0]->shape[0], columns,
-                       input.row(0), columns, input.rows(), results[0]->row(0), results[0]->columns(),
-                       weights[1], packs[1], results[1], q8_enabled ? &q8 : nullptr);
     }
     return true;
-}
-
-bool forward_linear_qnk(std::initializer_list<const TensorData*> matrices,
-                        const ActivationBuffer& input,
-                        std::initializer_list<ActivationBuffer*> outputs,
-                        bool use_packed_weights,
-                        Span<CpuQnkSidecar* const> sidecars,
-                        bool use_q8_activations,
-                        QnkQ8Input* q8_input)
-{
-    return qnk_linear_impl(matrices, input, outputs, use_packed_weights, sidecars, use_q8_activations, q8_input);
-}
-
-void qnk_quantize_input(const ActivationBuffer& input, QnkQ8Input& quantized, bool k_blocks) noexcept
-{
-    quantized.source = nullptr;
-    quantized.rows = 0;
-    quantized.columns = 0;
-    const CpuBackendCaps& caps = cpu_backend_caps();
-    const CpuMicroOps& micro_ops = cpu_micro_ops();
-    if ((k_blocks ? (micro_ops.qnk_q8k_quantize == nullptr || micro_ops.qnk_q8k_row == nullptr)
-                  : (!caps.qnk_q8_supported || micro_ops.qnk_q8_quant == nullptr))
-        || input.dtype() != DType::Float32 || input.rows() == 0 || input.columns() == 0
-        || input.columns() % (k_blocks ? qnk_block_elements : 32) != 0)
-    {
-        return;
-    }
-    try
-    {
-#if defined(_OPENMP)
-        const int team_size = omp_in_parallel() != 0
-                                  ? 1
-                                  : static_cast<int>(std::min<size_t>(input.rows(), static_cast<size_t>(cpu_linear_num_threads())));
-#else
-        const int team_size = 1;
-#endif
-        if (k_blocks)
-        {
-            const uint32_t block_count = input.columns() / qnk_block_elements;
-            const size_t block_bytes = qnk_block_bytes(DType::Q8K);
-            quantized.k_blocks.resize(input.rows() * static_cast<size_t>(block_count) * block_bytes);
-            uint8_t* blocks = quantized.k_blocks.data();
-            const size_t row_bytes = static_cast<size_t>(block_count) * block_bytes;
-#pragma omp parallel for schedule(static) num_threads(team_size) if (team_size > 1)
-            for (int64_t token_index = 0; token_index < static_cast<int64_t>(input.rows()); ++token_index)
-            {
-                const auto token = static_cast<std::size_t>(token_index);
-                micro_ops.qnk_q8k_quantize(input.row(token),
-                                           blocks + token * row_bytes,
-                                           input.columns());
-            }
-        }
-        else
-        {
-            const uint32_t block_count = input.columns() / 32;
-            quantized.codes.resize(input.rows() * input.columns());
-            quantized.scales.resize(input.rows() * block_count);
-            quantized.sums.resize(input.rows() * block_count);
-            int8_t* codes = quantized.codes.data();
-            float* scales = quantized.scales.data();
-            int32_t* sums = quantized.sums.data();
-#pragma omp parallel for schedule(static) num_threads(team_size) if (team_size > 1)
-            for (int64_t token_index = 0; token_index < static_cast<int64_t>(input.rows()); ++token_index)
-            {
-                const auto token = static_cast<std::size_t>(token_index);
-                int8_t* token_codes = codes + token * static_cast<std::size_t>(input.columns());
-                float* token_scales = scales + token * static_cast<std::size_t>(block_count);
-                int32_t* token_sums = sums + token * static_cast<std::size_t>(block_count);
-                micro_ops.qnk_q8_quant(input.row(token), token_codes, token_scales, token_sums, input.columns());
-            }
-        }
-        quantized.source = input.row(0);
-        quantized.rows = input.rows();
-        quantized.columns = input.columns();
-    }
-    catch (...)
-    {
-        quantized.source = nullptr;
-        quantized.rows = 0;
-        quantized.columns = 0;
-    }
-}
-
-void qnk_quantize_input_kx4(const ActivationBuffer& input, QnkQ8Input& quantized) noexcept
-{
-    quantized.source = nullptr;
-    quantized.rows = 0;
-    quantized.columns = 0;
-    quantized.k_x4.clear();
-    quantized.k_x4_groups = 0;
-    const CpuMicroOps& micro_ops = cpu_micro_ops();
-    if (micro_ops.qnk_repack_tile16x4 == nullptr || micro_ops.qnk_q8k_quantize == nullptr
-        || input.dtype() != DType::Float32 || input.rows() == 0 || input.columns() == 0
-        || input.columns() % qnk_block_elements != 0)
-    {
-        return;
-    }
-    try
-    {
-        const uint32_t block_count = input.columns() / qnk_block_elements;
-        const size_t block_bytes = qnk_block_bytes(DType::Q8K);
-        const size_t row_bytes = static_cast<size_t>(block_count) * block_bytes;
-        const size_t groups = (input.rows() + 3) / 4;
-        quantized.k_x4.resize(groups * block_count * qnk_q8k_x4_block_bytes);
-        uint8_t* output = quantized.k_x4.data();
-#if defined(_OPENMP)
-        const int team_size = omp_in_parallel() != 0
-                                  ? 1
-                                  : static_cast<int>(std::min<size_t>(groups, static_cast<size_t>(cpu_linear_num_threads())));
-#else
-        const int team_size = 1;
-#endif
-        static thread_local std::vector<uint8_t> scratch;
-#pragma omp parallel for schedule(static) num_threads(team_size) if (team_size > 1)
-        for (int64_t group_index = 0; group_index < static_cast<int64_t>(groups); ++group_index)
-        {
-            const auto group = static_cast<size_t>(group_index);
-            scratch.resize(4 * row_bytes);
-            const uint8_t* rows[4] = {};
-            for (size_t token = 0; token < 4; ++token)
-            {
-                const size_t index = group * 4 + token;
-                uint8_t* dst = scratch.data() + token * row_bytes;
-                if (index < input.rows())
-                    micro_ops.qnk_q8k_quantize(input.row(index), dst, input.columns());
-                else
-                    std::memset(dst, 0, row_bytes);
-                rows[token] = dst;
-            }
-            qnk_repack_q8k_x4_pack(rows, block_count,
-                                   output + group * block_count * qnk_q8k_x4_block_bytes);
-        }
-        quantized.source = input.row(0);
-        quantized.rows = input.rows();
-        quantized.columns = input.columns();
-        quantized.k_x4_groups = groups;
-    }
-    catch (...)
-    {
-        quantized.source = nullptr;
-        quantized.rows = 0;
-        quantized.columns = 0;
-        quantized.k_x4.clear();
-        quantized.k_x4_groups = 0;
-    }
 }
 
 } // namespace moe

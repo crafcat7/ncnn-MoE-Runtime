@@ -140,7 +140,8 @@ struct LayerCache
     // Host KV uses one typed allocation. The value plane follows the key
     // plane at capacity_tokens * columns, including unused ring slots.
     std::vector<float> keys;
-    std::vector<uint16_t> bf16;
+    // Unused BF16 slots stay untouched until the first write.
+    std::unique_ptr<uint16_t[]> bf16;
     std::shared_ptr<AttentionCache_vulkan> vulkan_attention_cache;
     uint64_t start_position = 0;
     uint64_t token_count = 0;
@@ -148,6 +149,8 @@ struct LayerCache
     uint64_t capacity_tokens = 0;
     uint64_t reserved_tokens = 0;
     uint32_t columns = 0;
+    // A nonzero width stores BF16 rows in separate rings per KV head.
+    uint32_t head_width = 0;
     DType dtype = DType::Float32;
     bool vulkan_attention_promotion_disabled = false;
     bool vulkan_attention_state_unknown = false;

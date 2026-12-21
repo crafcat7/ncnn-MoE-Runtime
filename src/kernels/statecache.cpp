@@ -14,7 +14,6 @@ namespace moe {
 // original backend ownership rules.
 LayerCache::LayerCache(const LayerCache& other)
     : keys(other.keys),
-      bf16(other.bf16),
       vulkan_attention_cache(other.vulkan_attention_cache),
       start_position(other.start_position),
       token_count(other.token_count),
@@ -22,6 +21,7 @@ LayerCache::LayerCache(const LayerCache& other)
       capacity_tokens(other.capacity_tokens),
       reserved_tokens(other.reserved_tokens),
       columns(other.columns),
+      head_width(other.head_width),
       dtype(other.dtype),
       vulkan_attention_promotion_disabled(other.vulkan_attention_promotion_disabled),
       vulkan_attention_state_unknown(other.vulkan_attention_state_unknown),
@@ -41,6 +41,22 @@ LayerCache::LayerCache(const LayerCache& other)
       ple(other.ple ? new PleCache(*other.ple) : nullptr),
       transaction(other.transaction)
 {
+    if (other.bf16)
+    {
+        const size_t count = 2 * static_cast<size_t>(capacity_tokens) * columns;
+        bf16.reset(new uint16_t[count]);
+        // Snapshots preserve the ring offset and skip unwritten slots.
+        const size_t width = head_width ? head_width : columns;
+        const size_t stride = static_cast<size_t>(capacity_tokens) * width;
+        const size_t offset = static_cast<size_t>(first_slot) * width;
+        const size_t size = static_cast<size_t>(token_count) * width;
+        const size_t first = std::min(size, stride - offset);
+        for (size_t i = 0; size && i < count; i += stride)
+        {
+            std::copy_n(other.bf16.get() + i + offset, first, bf16.get() + i + offset);
+            std::copy_n(other.bf16.get() + i, size - first, bf16.get() + i);
+        }
+    }
 }
 
 LayerCache& LayerCache::operator=(const LayerCache& other)
@@ -71,8 +87,10 @@ uint64_t LatentCache::allocated_bytes() const noexcept
 
 uint64_t LayerCache::allocated_bytes() const noexcept
 {
-    uint64_t bytes = device_allocated_size + keys.capacity() * sizeof(float) + bf16.capacity() * sizeof(uint16_t)
+    uint64_t bytes = device_allocated_size + keys.capacity() * sizeof(float)
                      + ple_token_history.capacity() * sizeof(int32_t);
+    if (bf16)
+        bytes += 2 * capacity_tokens * columns * sizeof(uint16_t);
     if (mla)
         bytes += sizeof(LatentCache) + mla->allocated_bytes();
     if (recurrent)

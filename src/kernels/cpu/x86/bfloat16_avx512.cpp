@@ -11,14 +11,6 @@
 #include <immintrin.h>
 #include <vector>
 
-#if defined(_MSC_VER)
-#define NCNN_MOE_FORCE_INLINE __forceinline
-#elif defined(__GNUC__) || defined(__clang__)
-#define NCNN_MOE_FORCE_INLINE inline __attribute__((always_inline))
-#else
-#define NCNN_MOE_FORCE_INLINE inline
-#endif
-
 #define NCNN_MOE_BF16_ROW2_LOAD(ptr, off) _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((ptr) + (off)))), 16))
 
 #define NCNN_MOE_BF16_TILE4X6_STEP(index)                                                                                    \
@@ -377,10 +369,10 @@ float avx512_bfloat16_pair_dot(const uint16_t* left,
     return sum;
 }
 
-static NCNN_MOE_FORCE_INLINE void avx512_bfloat16_linear_tile1x4(const uint16_t* weights,
-                                                                 const uint16_t* input,
-                                                                 uint32_t input_columns,
-                                                                 float* output) noexcept
+static NCNN_MOE_FORCEINLINE void avx512_bfloat16_linear_tile1x4(const uint16_t* weights,
+                                                                const uint16_t* input,
+                                                                uint32_t input_columns,
+                                                                float* output) noexcept
 {
     __m512 sum0 = _mm512_setzero_ps();
     __m512 sum1 = _mm512_setzero_ps();
@@ -404,12 +396,12 @@ static NCNN_MOE_FORCE_INLINE void avx512_bfloat16_linear_tile1x4(const uint16_t*
     output[3] = _mm512_reduce_add_ps(sum3);
 }
 
-static NCNN_MOE_FORCE_INLINE void avx512_bfloat16_linear_tile4x6(const uint16_t* weights,
-                                                                 const uint16_t* input,
-                                                                 uint32_t input_columns,
-                                                                 float* output,
-                                                                 size_t output_stride,
-                                                                 size_t valid_rows) noexcept
+static NCNN_MOE_FORCEINLINE void avx512_bfloat16_linear_tile4x6(const uint16_t* weights,
+                                                                const uint16_t* input,
+                                                                uint32_t input_columns,
+                                                                float* output,
+                                                                size_t output_stride,
+                                                                size_t valid_rows) noexcept
 {
     __m512 a00 = _mm512_setzero_ps();
     __m512 a01 = a00, a02 = a00, a03 = a00, a04 = a00, a05 = a00;
@@ -600,6 +592,12 @@ void avx512_bfloat16_single_token_linear(const uint16_t* weights,
     {
         const uint32_t first_output = static_cast<uint32_t>(output_group) * 4;
         const uint16_t* group_weights = weights + static_cast<size_t>(first_output) * input_columns;
+        const uint16_t* next = group_weights + static_cast<size_t>(4) * input_columns;
+        if (output_group + 1 < output_groups)
+        {
+            for (size_t k = 0; k < static_cast<size_t>(4) * input_columns; k += 32)
+                _mm_prefetch(reinterpret_cast<const char*>(next + k), _MM_HINT_T0);
+        }
         __m512 accumulator00 = _mm512_setzero_ps();
         __m512 accumulator01 = _mm512_setzero_ps();
         __m512 accumulator02 = _mm512_setzero_ps();

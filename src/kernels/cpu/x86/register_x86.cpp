@@ -5,6 +5,8 @@
 #include "kernels/qnk.h"
 #include "ncnn/moe/runtime.h"
 
+#include <cpu.h>
+
 namespace ncnn {
 namespace moe {
 
@@ -62,6 +64,8 @@ void register_x86_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t ena
         ops.qnk_dot_row = avx2_qnk_dot_row;
         ops.qnk_q8k_quantize = avx2_qnk_q8k_quantize;
         ops.qnk_q8_quant = avx2_qnk_q8_quant;
+        if (ncnn::cpu_support_x86_f16c())
+            ops.q8_0_gemm = avx2_q8_0_gemm;
         ops.qnk_q8_row = avx2_qnk_q8_row;
         ops.qnk_q8_row_multi = avx2_qnk_q8_row_multi;
         ops.qnk_q8k_row = avx2_qnk_q8k_row;
@@ -133,6 +137,9 @@ void register_x86_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t ena
         ops.qnk_q8k_quantize = avx512_qnk_q8k_quantize;
         if ((enabled_isa & CpuIsaX86Avx512Vnni) != 0)
         {
+            if (ops.q8_0_gemm)
+                ops.q8_0_gemm = avx512_q8_0_gemm;
+            ops.qnk_q8_row_multi = avx512_qnk_q8_row_multi;
             ops.qnk_q8k_row = avx512_qnk_q8k_row;
             ops.qnk_q8k_row_multi = avx512_qnk_q8k_row_multi;
             ops.qnk_repack_tile16x4 = avx512_qnk_repack_tile16x4;

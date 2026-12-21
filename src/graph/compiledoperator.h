@@ -89,18 +89,6 @@ public:
         return entries.size();
     }
 
-    NCNN_MOE_NODISCARD uint64_t cpu_packed_bytes() const noexcept
-    {
-        uint64_t total = 0;
-        for (const CompiledOperator& entry : entries)
-        {
-            const CpuPack* packed = static_cast<const CpuPack*>(entry.cpu.packed.load());
-            if (packed)
-                total += packed->bytes();
-        }
-        return total;
-    }
-
     NCNN_MOE_NODISCARD const CompiledOperator& at(CompiledOperatorHandle handle) const noexcept
     {
         return handle < entries.size() ? entries[handle] : empty_operator;

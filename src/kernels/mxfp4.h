@@ -12,7 +12,6 @@ namespace ncnn {
 namespace moe {
 
 NCNN_MOE_NODISCARD MxFp4KernelKind mxfp4_kernel_kind() noexcept;
-NCNN_MOE_NODISCARD const char* mxfp4_kernel_name() noexcept;
 NCNN_MOE_NODISCARD uint32_t mxfp4_decode_row_pair_group_size() noexcept;
 
 // Split GGUF's 17-byte blocks and reorder their low/high half-block nibbles
@@ -61,7 +60,6 @@ struct Mxfp4Q8Batch
 {
     std::vector<int8_t> values;
     std::vector<float> scales;
-    size_t rows = 0;
     uint32_t columns = 0;
 
     void reset(size_t row_count, uint32_t column_count);
@@ -79,9 +77,7 @@ struct Mxfp4Q8Batch
     }
 };
 
-void mxfp4_q8_quantize(const float* source, int8_t* values, float* scales, uint32_t columns) noexcept;
 void mxfp4_q8_quantize_batch(const float* source, size_t input_stride, size_t rows, uint32_t columns, Mxfp4Q8Batch& output) noexcept;
-NCNN_MOE_NODISCARD bool mxfp4_q8_kernel_available() noexcept;
 NCNN_MOE_NODISCARD float mxfp4_q8_dot(const uint8_t* packed, const uint8_t* scales, uint32_t block_count,
                                       const int8_t* input, const float* input_scales) noexcept;
 void mxfp4_q8_gemm_row(const uint8_t* packed, const uint8_t* scales, uint32_t block_count, const int8_t* input,
@@ -96,9 +92,7 @@ void mxfp4_q8_matmul_row_pairs(const uint8_t* packed, const uint8_t* scales, uin
                                size_t token_count, float* first_output, size_t first_pair_stride, size_t first_token_stride,
                                float* second_output, size_t second_pair_stride, size_t second_token_stride) noexcept;
 
-// Persistent MXFP4-Q8 weight layout uses 4x4/8x8 interleaved blocks.  The
-// object owns the reordered storage so callers can
-// pack a model weight once and reuse it across decode/prefill calls.
+// Each operator owns its interleaved MXFP4 weights for prefill and decode.
 struct Mxfp4Q8PackedMatrix
 {
     std::vector<uint8_t> storage;
@@ -106,22 +100,9 @@ struct Mxfp4Q8PackedMatrix
     uint32_t block_count = 0;
     uint32_t tile_rows = 0;
 
-    void clear() noexcept
-    {
-        storage.clear();
-        rows = 0;
-        block_count = 0;
-        tile_rows = 0;
-    }
-
     NCNN_MOE_NODISCARD bool valid() const noexcept
     {
         return rows != 0 && block_count != 0 && (tile_rows == 4 || tile_rows == 8) && !storage.empty();
-    }
-
-    NCNN_MOE_NODISCARD size_t group_count() const noexcept
-    {
-        return tile_rows == 0 ? 0 : (rows + tile_rows - 1) / tile_rows;
     }
 };
 
@@ -134,15 +115,12 @@ NCNN_MOE_NODISCARD uint64_t mxfp4_q8_packed_storage_bytes(size_t row_count,
 // cache the sidecar without accidentally selecting a slower fallback.
 NCNN_MOE_NODISCARD bool mxfp4_q8_ready() noexcept;
 
-// Reorders row-major MXFP4 weights (16 bytes and one E8M0 scale per 32-value
-// block) into persistent 4x4 or 8x8 interleaved blocks.  The source buffers
-// remain owned by the caller and may be released after this returns.
-NCNN_MOE_NODISCARD bool mxfp4_q8_pack_weights(const uint8_t* packed, const uint8_t* scales, uint32_t block_count,
-                                              size_t row_count, Mxfp4Q8PackedMatrix& output, uint32_t tile_rows = 0);
+struct TensorData;
+struct CompiledOperator;
 
-// Output layout is token-major: output[token * output_stride + row].  GEMV
-// writes one contiguous output vector; GEMM is the multi-token path.  Neither
-// function repacks weights; the packed object must outlive the call.
+NCNN_MOE_NODISCARD const Mxfp4Q8PackedMatrix* mxfp4_pack(const TensorData& matrix, const CompiledOperator* op);
+
+// GEMV writes one vector. GEMM stores each token at output + token * output_stride.
 void mxfp4_q8_packed_gemv(const Mxfp4Q8PackedMatrix& weights, const int8_t* input, const float* input_scales,
                           float* output) noexcept;
 void mxfp4_q8_packed_gemm(const Mxfp4Q8PackedMatrix& weights, const int8_t* input, size_t input_stride,

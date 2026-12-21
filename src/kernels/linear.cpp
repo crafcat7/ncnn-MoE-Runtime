@@ -317,7 +317,7 @@ bool bfloat16_linear_gemm_tile_into(const TensorData& matrix,
     return true;
 }
 
-void forward_linear(const TensorData& matrix, const TensorData& bias, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op, ExecutionBackend backend, ActivationBuffer* quantized_input_scratch, QnkQ8Input* q8_input)
+void forward_linear(const TensorData& matrix, const TensorData& bias, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op, ExecutionBackend backend, ActivationBuffer* quantized_input_scratch)
 {
     assert(matrix.shape.size() == 2);
     const uint32_t output_columns = matrix.shape[0];
@@ -330,7 +330,7 @@ void forward_linear(const TensorData& matrix, const TensorData& bias, const Acti
     }
     if (dispatch_vulkan_linear(op, input, output, backend))
         return;
-    forward_linear(matrix, input, output, optimization_flags, op, ExecutionBackend::Cpu, quantized_input_scratch, q8_input);
+    forward_linear(matrix, input, output, optimization_flags, op, ExecutionBackend::Cpu, quantized_input_scratch);
     add_bias_inplace(output, bias);
 }
 

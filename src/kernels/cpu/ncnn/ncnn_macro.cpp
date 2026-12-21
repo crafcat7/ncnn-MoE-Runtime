@@ -114,7 +114,6 @@ public:
     uint32_t out_cols = 0;
     uint32_t in_cols = 0;
     int nt = 1;
-    uint64_t pack_bytes = 0;
 
     ~LinearPack() override
     {
@@ -124,11 +123,6 @@ public:
             layer->destroy_pipeline(opt);
             delete layer;
         }
-    }
-
-    uint64_t bytes() const noexcept override
-    {
-        return pack_bytes;
     }
 };
 
@@ -230,7 +224,6 @@ static const LinearPack* get_linear_pack(const float* w,
             return 0;
         }
 
-        built->pack_bytes = static_cast<uint64_t>(out_cols) * in_cols * sizeof(float);
         slot->store(built);
         build_mutex.unlock();
         return built;
