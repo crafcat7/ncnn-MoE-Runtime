@@ -137,8 +137,7 @@ NCNN_MOE_NODISCARD inline bool make_attention_decode_plan(const AttentionDecodeC
 
 #if NCNN_MOE_WITH_VULKAN
 
-NCNN_MOE_NODISCARD AttentionDecodeCapabilities query_attention_decode_capabilities(const ncnn::GpuInfo& info);
-NCNN_MOE_NODISCARD uint32_t query_attention_device_parallelism(const ncnn::GpuInfo& info);
+NCNN_MOE_NODISCARD AttentionDecodeCapabilities query_attention_decode_capabilities(const VulkanContext& context);
 
 // ncnn copies push constants during recording. Keep only their host storage
 // across dispatches. Each caller writes every word before recording.

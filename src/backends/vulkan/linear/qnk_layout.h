@@ -10,6 +10,24 @@
 namespace ncnn {
 namespace moe {
 
+// qnk_expert_gemm.comp stores 16 K pairs with two padding entries per operand.
+inline uint32_t qnk_prefill_shared_bytes(uint32_t token_tile) noexcept
+{
+    return (64u + 2u + token_tile + 2u) * 16u * sizeof(uint32_t);
+}
+
+inline int qnk_prefill_type(DType dtype)
+{
+    switch (dtype)
+    {
+    case DType::Q4K: return 0;
+    case DType::Q5K: return 1;
+    case DType::Q6K: return 2;
+    case DType::IQ4XS: return 3;
+    default: return -1;
+    }
+}
+
 // Standalone projections expand these codes to Q8_0. Expert weights may
 // retain their native layout, so dispatch must use the actual storage type.
 inline DType qnk_storage_type(DType dtype) noexcept

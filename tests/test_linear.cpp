@@ -14,12 +14,16 @@
 #include "ncnn/moe/option.h"
 
 #if NCNN_MOE_WITH_VULKAN
+#include "backends/vulkan/core/context.h"
+#include "backends/vulkan/expert/backend.h"
 #include "backends/vulkan/expert/bank.h"
 #include "backends/vulkan/linear/bf16.h"
 #include "backends/vulkan/linear/float8.h"
 #include "backends/vulkan/linear/linear.h"
 #include "backends/vulkan/linear/mxfp4.h"
 #include "backends/vulkan/linear/qnk.h"
+#include "graph/router.h"
+#include <command.h>
 #endif
 
 #include <algorithm>
@@ -553,6 +557,212 @@ static int compare_buffer_relative(const ActivationBuffer& actual,
     return 0;
 }
 
+#if NCNN_MOE_WITH_VULKAN
+struct PrefillCase
+{
+    DType type;
+    uint32_t rows;
+};
+
+static int test_iq_expert_batch(uint32_t device, const VulkanRuntimePtr& runtime)
+{
+    const auto ctx = VulkanContext::acquire(device, runtime, OptimizationDefaultFlags);
+    TEST_CHECK(ctx);
+    const auto& info = ctx->device()->info;
+    const auto& limits = info.physicalDeviceProperties().limits;
+    if (!supports_workgroup(info, 128, 8192) || limits.maxPerStageDescriptorStorageBuffers < 5
+        || limits.maxDescriptorSetStorageBuffers < 5)
+        return 0;
+
+    VulkanExpertBackend backend(4 * 1024 * 1024, device, nullptr, runtime, OptimizationDefaultFlags);
+    auto x = test_random_buffer(23, 256, -0.2f, 0.2f);
+    auto input = std::make_shared<DeviceTensor_vulkan>();
+    ncnn::VkMat gpu;
+    ncnn::VkCompute cmd(ctx->device());
+    cmd.record_clone(ncnn::Mat(256, 23, x.row(0), sizeof(float)), gpu, make_vk_opt(*ctx));
+    TEST_CHECK(cmd.submit_and_wait() == 0 && input->assign_completed(gpu, ctx));
+
+    // Alternate packed and interleaved experts to check result ordering across groups.
+    const char* keys[] = {"iq-a", "iq-b", "iq-c", "iq-d"};
+    const uint32_t rows[] = {1, 17, 3, 21};
+    ExpertRequest requests[4];
+    std::vector<ExpertRoute> routes[4];
+    ActivationBuffer host[4], ref[4];
+    DeviceTensor_vulkan out[4];
+    std::shared_ptr<const void> pins[4];
+    for (uint32_t i = 0; i < 4; ++i)
+    {
+        const bool packed = i % 2 == 0;
+        auto gate = std::make_shared<TensorData>(test_make_qnk_tensor(packed ? DType::IQ2S : DType::IQ3XXS, 512, 256));
+        gate->qnk_interleave_rows = !packed;
+        const auto gb = test_make_f32_vector(512, -0.02f, 0.02f);
+        const auto db = test_make_f32_vector(256, -0.02f, 0.02f);
+        ExpertDemandRequest demand{};
+        demand.key = keys[i];
+        demand.gate_up = gate;
+        demand.gate_up_bias = &gb;
+        demand.down = std::make_shared<TensorData>(test_make_qnk_tensor(packed ? DType::IQ3XXS : DType::IQ3S, 256, 256));
+        demand.down_bias = &db;
+        demand.activation = ExpertActivation::Silu;
+        TEST_CHECK(backend.prepare_demand(demand, pins[i]));
+
+        for (uint32_t j = 0; j < rows[i]; ++j)
+            routes[i].push_back({(j * 7 + i) % 23, i, 1.f});
+        auto& r = requests[i];
+        r.key = keys[i];
+        r.input_rows = rows[i];
+        r.input_columns = 256;
+        r.output = &host[i];
+        r.device_input = input;
+        r.device_routes = routes[i];
+        r.device_output = &out[i];
+    }
+
+    // Each mixed pair must fall back to the phased projection. Use its
+    // outputs as the reference for the full grouped batch.
+    for (uint32_t i = 0; i < 4; i += 2)
+    {
+        const uint64_t start = get_vulkan_dispatches(runtime);
+        auto pair = backend.submit_batch({requests + i, 2});
+        TEST_CHECK(pair && pair->commit() && get_vulkan_dispatches(runtime) - start == 7);
+    }
+    for (uint32_t i = 0; i < 4; ++i)
+    {
+        TEST_CHECK(out[i].materialize(ref[i]));
+        out[i].reset();
+    }
+
+    auto aborted = backend.submit_batch(requests);
+    TEST_CHECK(aborted);
+    aborted->abort();
+    TEST_CHECK(!aborted->commit());
+    aborted.reset();
+    for (const auto& tensor : out)
+        TEST_CHECK(tensor.empty());
+
+    const uint64_t before = get_vulkan_dispatches(runtime);
+    auto batch = backend.submit_batch(requests);
+    TEST_CHECK(batch && batch->commit());
+    TEST_CHECK(get_vulkan_dispatches(runtime) - before == 5); // Gather and two groups per pass.
+    for (uint32_t i = 0; i < 4; ++i)
+    {
+        TEST_CHECK(out[i].materialize(host[i]));
+        TEST_CHECK(test_compare_buffer(host[i], ref[i], 1e-5f, "iq_batch") == 0);
+    }
+    return 0;
+}
+#endif
+
+static int test_vulkan_prefill()
+{
+#if NCNN_MOE_WITH_VULKAN
+    if (get_gpu_count() == 0)
+        return 0;
+    const VulkanRuntimePtr runtime = create_vulkan_runtime();
+    const uint64_t flags = OptimizationDefaultFlags;
+    const TensorData gate = test_make_float8_tensor(128, 128);
+    const TensorData up = test_make_float8_tensor(128, 128);
+    const TensorData down = test_make_float8_tensor(128, 128);
+    const TensorData packed = test_make_bf16_tensor(256, 128, -0.1f, 0.1f);
+    const TensorData projection = test_make_bf16_tensor(67, 128, -0.1f, 0.1f);
+    const TensorData bias = test_make_f32_vector(67, -0.05f, 0.05f);
+    for (uint32_t device = 0; device < get_gpu_count(); ++device)
+    {
+        TEST_CHECK(test_iq_expert_batch(device, runtime) == 0);
+        const auto expert = Float8Expert_vulkan::create(gate, up, down, 0.0f, device,
+                                                        ExpertActivation::Silu, runtime, flags);
+        TEST_CHECK(expert);
+        ActivationBuffer ref;
+        ActivationBuffer actual;
+        for (uint32_t rows : {1u, 5u})
+        {
+            const ActivationBuffer input = test_random_buffer(rows, 128, -0.2f, 0.2f);
+            reference_expert(&gate, 0, &up, 0, down, 0, ExpertActivation::Silu, 0.0f, input, ref);
+            TEST_CHECK(expert->forward(input, actual));
+            TEST_CHECK(test_compare_buffer(actual, ref, 5e-2f, "fp8_rows") == 0);
+        }
+
+        // The chain quantizes its intermediate in place, unlike two separate calls.
+        const auto fp8 = Float8Linear_vulkan::create(gate, nullptr, 1, device, runtime, flags);
+        const ActivationBuffer fp8_input = test_random_buffer(7, 128, -0.2f, 0.2f);
+        ActivationBuffer mid;
+        TEST_CHECK(fp8 && fp8->forward(fp8_input, mid) && fp8->forward(mid, ref));
+        TEST_CHECK(fp8->forward_chain(fp8_input, *fp8, actual));
+        TEST_CHECK(test_compare_buffer(actual, ref, 5e-3f, "fp8_chain") == 0);
+
+        // Five 256-column spans cross the workgroup boundary. Reverse the
+        // eight-column lanes to exercise the vector store's scatter address.
+        TensorData permuted = test_make_qnk_tensor(DType::Q4K, 34, 1280);
+        const ActivationBuffer input_k = test_random_buffer(65, 1280, -0.2f, 0.2f);
+        ActivationBuffer grouped;
+        grouped.reset(65, 1280, false);
+        permuted.input_column_indices.resize(1280);
+        for (uint32_t j = 0; j < 1280; ++j)
+        {
+            const uint32_t column = 1272 - j / 8 * 8 + j % 8;
+            permuted.input_column_indices[j] = column;
+            for (uint32_t row = 0; row < 65; ++row)
+                grouped.row(row)[j] = input_k.row(row)[column];
+        }
+        const auto scatter = QnkLinear_vulkan::create(permuted, nullptr, device, runtime, flags);
+        ActivationBuffer l1;
+        reference_linear(permuted, nullptr, grouped, ref, &l1);
+        TEST_CHECK(scatter && scatter->forward(input_k, actual));
+        TEST_CHECK(compare_buffer_l1(actual, ref, l1, 1e-3f, 2e-3f, "q4_scatter") == 0);
+
+        // A Qn_K bank ends with guard words. Its byte allocation must also
+        // accommodate VkMat's 16-byte cstep on devices with smaller alignment.
+        const TensorData k4 = test_make_qnk_tensor(DType::Q4K, 256, 256);
+        ExpertBankWeights_vulkan weights[1];
+        weights[0].layout = ExpertLayout::GateUpDown;
+        weights[0].gate_up = weights[0].up = weights[0].down = &k4;
+        const auto plan = ExpertBank_vulkan::plan(weights, fp8->context());
+        if (plan)
+        {
+            TEST_CHECK(plan.value().storage_size % 16 == 0);
+            const auto load = [](uint32_t index, void* data) -> Result<ExpertBankWeights_vulkan> {
+                return static_cast<ExpertBankWeights_vulkan*>(data)[index];
+            };
+            const auto bank = ExpertBank_vulkan::create(plan.value(), fp8->context(), load, weights);
+            TEST_CHECK(bank && bank.value()->physical_size() == plan.value().physical_size);
+        }
+
+        // Cover the IQ tile thresholds and the tails of both block GEMMs.
+        static const PrefillCase cases[] = {
+            {DType::IQ2S, 8},
+            {DType::IQ3XXS, 16},
+            {DType::IQ3S, 17},
+            {DType::Q8_0, 65},
+            {DType::Q4K, 65},
+            {DType::Q5K, 65},
+            {DType::Q6K, 65},
+            {DType::IQ4XS, 65}};
+        for (const auto& tc : cases)
+        {
+            const TensorData w = test_make_qnk_tensor(tc.type, 66, 256);
+            const TensorData b = test_make_f32_vector(66, -0.05f, 0.05f);
+            const TensorData* add = tc.type == DType::Q8_0 ? nullptr : &b;
+            const auto op = QnkLinear_vulkan::create(w, add, device, runtime, flags);
+            const ActivationBuffer x = test_random_buffer(tc.rows, 256, -0.2f, 0.2f);
+            ActivationBuffer norm;
+            reference_linear(w, add, x, ref, &norm);
+            TEST_CHECK(op && op->forward(x, actual));
+            TEST_CHECK(compare_buffer_l1(actual, ref, norm, 1e-3f, 2e-3f, "block_prefill") == 0);
+        }
+
+        if (!supports_subgroup_32(ncnn::get_gpu_info(device), 32))
+            continue;
+        const auto first = Bfloat16Linear_vulkan::create(packed, nullptr, device, runtime, flags);
+        const auto second = Bfloat16Linear_vulkan::create(projection, &bias, device, runtime, flags);
+        const ActivationBuffer input = test_random_buffer(9, 128, -0.2f, 0.2f);
+        reference_expert(&packed, 0, 0, 0, projection, &bias, ExpertActivation::Silu, 0.0f, input, ref);
+        TEST_CHECK(first && second && first->forward_swiglu_chain(input, *second, 128, ExpertActivation::Silu, 0.0f, false, actual));
+        TEST_CHECK(test_compare_buffer(actual, ref, 1e-3f, "bf16_down_tail") == 0);
+    }
+#endif
+    return 0;
+}
+
 static int test_linear_qnk_matrix()
 {
     static const DType dtypes[25] = {
@@ -635,6 +845,14 @@ static int test_linear_qnk_matrix()
             ActivationBuffer vk_out;
             TEST_CHECK(vk_exp->forward(ein, vk_out));
             TEST_CHECK(compare_buffer_relative(vk_out, eref, 0.5f, 0.05f, "qnk_vk_expert") == 0);
+            if (dt == DType::BFloat16)
+            {
+                // Reach the CM2 gate path even without a BF16 accumulator store.
+                const ActivationBuffer batch = test_random_buffer(9, 256, -0.05f, 0.05f);
+                reference_expert(&gate_up, 0, 0, 0, down, 0, ExpertActivation::Silu, 0.0f, batch, eref, true);
+                TEST_CHECK(vk_exp->forward(batch, vk_out));
+                TEST_CHECK(compare_buffer_relative(vk_out, eref, 3e-3f, 2e-2f, "bf16_gate_prefill") == 0);
+            }
         }
     }
 #endif
@@ -721,5 +939,6 @@ int main()
            || ncnn::moe::test_linear_int4_awq()
            || ncnn::moe::test_linear_mxfp4()
            || ncnn::moe::test_linear_qnk_matrix()
-           || ncnn::moe::test_dense_ffn_layouts();
+           || ncnn::moe::test_dense_ffn_layouts()
+           || ncnn::moe::test_vulkan_prefill();
 }

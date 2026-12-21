@@ -10,7 +10,6 @@
 #include "kernels/vulkan/float8_projection.comp.hex.h"
 #include "kernels/vulkan/float8_quantize.comp.hex.h"
 #include "kernels/vulkan/float8_rms_norm_quantize.comp.hex.h"
-#include "kernels/vulkan/float8_swiglu_quantize.comp.hex.h"
 #include "ncnn/moe/compat.h"
 
 #include <allocator.h>
@@ -34,12 +33,19 @@ namespace moe {
 static bool create_float8_pipeline(const std::shared_ptr<VulkanContext>& context,
                                    const ncnn::Option& option,
                                    const char* src, int len,
-                                   std::shared_ptr<ncnn::Pipeline>& destination)
+                                   std::shared_ptr<ncnn::Pipeline>& destination,
+                                   int variant = -1)
 {
-    ncnn::vk_specialization_type specs[1] = {};
-    specs[0].u32 = 32;
-    return create_pipeline(context, src, len, option, 0, 0, 32, destination,
-                           specs, 0, 1, 1, true);
+    const ncnn::GpuInfo& info = context->device()->info;
+    const bool use_32 = supports_subgroup_32(info, 32);
+    // At least 32 lanes keep a 128-element quantization block within four values per lane.
+    const uint32_t threads = use_32 ? 32u : std::max(32u, info.subgroup_size());
+    ncnn::vk_specialization_type specs[2] = {};
+    specs[0].u32 = threads;
+    specs[1].i = variant;
+    return create_pipeline(context, src, len, option, 0, variant + 1, threads, destination,
+                           Span<const ncnn::vk_specialization_type>(specs, variant < 0 ? 1 : 2),
+                           use_32 ? 32 : 0, 1, 1, true);
 }
 
 static size_t align_float8_upload(size_t bytes) noexcept
@@ -225,17 +231,16 @@ static bool prepare_host_io(const VulkanContext& context,
     return true;
 }
 
-static void record_float8_quantize(const ncnn::Pipeline* pipeline,
-                                   const ncnn::VkMat& data,
-                                   uint32_t columns,
-                                   uint32_t rows,
-                                   ncnn::VkCompute& command)
+static void record_float8_quantize(const std::shared_ptr<ncnn::Pipeline>& pipeline,
+                                   const ncnn::VkMat& src, const ncnn::VkMat& dst,
+                                   uint32_t columns, uint32_t rows, ncnn::VkCompute& cmd, float limit = 0.f)
 {
     ncnn::vk_constant_type constants[2];
     constants[0].u32 = columns;
-    constants[1].u32 = rows;
-    record_pipeline(command, pipeline, {data}, {0}, constants,
-                    static_cast<int>(columns / 128 * pipeline->local_size_x()), static_cast<int>(rows));
+    constants[1].f = limit;
+    // In-place quantization binds the same allocation for reads and writes.
+    const unsigned char readonly = src.data != dst.data;
+    record_dispatch(cmd, pipeline, {src, dst}, {readonly, 0}, constants, columns / 128, rows);
 }
 
 static void record_float8_rms_norm_quantize(const ncnn::Pipeline* pipeline,
@@ -254,177 +259,6 @@ static void record_float8_rms_norm_quantize(const ncnn::Pipeline* pipeline,
                     static_cast<int>(pipeline->local_size_x()), static_cast<int>(rows));
 }
 
-static void record_float8_swiglu_quantize(const ncnn::Pipeline* pipeline,
-                                          const ncnn::VkMat& gate,
-                                          const ncnn::VkMat& up,
-                                          uint32_t columns,
-                                          uint32_t rows,
-                                          float activation_limit,
-                                          ncnn::VkCompute& command)
-{
-    ncnn::vk_constant_type constants[3];
-    constants[0].u32 = columns;
-    constants[1].u32 = rows;
-    constants[2].f = activation_limit;
-    record_pipeline(command, pipeline, {gate, up}, {0, 0}, constants,
-                    static_cast<int>(columns / 128 * pipeline->local_size_x()), static_cast<int>(rows));
-}
-
-struct Float8ProjectionParams
-{
-    const ncnn::Pipeline* pipeline;
-    const ncnn::VkMat* packed;
-    const ncnn::VkMat* scales;
-    const ncnn::VkMat* bias;
-    uint32_t matrix_input_columns;
-    uint32_t logical_input_columns;
-    uint32_t output_columns;
-    uint32_t output_columns_per_group;
-    uint32_t block_count;
-    uint32_t scale_row_size;
-};
-
-static void record_float8_projection(const Float8ProjectionParams& params,
-                                     const ncnn::VkMat& input,
-                                     const ncnn::VkMat& output,
-                                     uint32_t token_count,
-                                     ncnn::VkCompute& command,
-                                     uint32_t output_stride = 0,
-                                     uint32_t output_offset = 0)
-{
-    if (output_stride == 0)
-        output_stride = params.output_columns;
-    ncnn::vk_constant_type constants[9];
-    constants[0].u32 = params.matrix_input_columns;
-    constants[1].u32 = params.logical_input_columns;
-    constants[2].u32 = params.output_columns;
-    constants[3].u32 = params.output_columns_per_group;
-    constants[4].u32 = params.block_count;
-    constants[5].u32 = token_count;
-    constants[6].u32 = params.scale_row_size;
-    constants[7].u32 = output_stride;
-    constants[8].u32 = output_offset;
-    record_pipeline(command, params.pipeline, {input, *params.packed, *params.scales, *params.bias, output},
-                    {1, 0, 0, 0, 0}, constants,
-                    static_cast<int>(params.output_columns * params.pipeline->local_size_x()), static_cast<int>(token_count));
-}
-
-static bool forward_float8_chain(const VulkanContext& context,
-                                 const ncnn::Option& option,
-                                 uint64_t optimization_flags,
-                                 const Float8ProjectionParams& first,
-                                 const Float8ProjectionParams& second,
-                                 const ncnn::Pipeline* quantize_pipeline,
-                                 const ncnn::Pipeline* rms_norm_quantize_pipeline,
-                                 const ncnn::VkMat& rms_norm_weight,
-                                 float rms_norm_epsilon,
-                                 const ActivationBuffer& input,
-                                 ActivationBuffer& output,
-                                 bool use_norm)
-{
-    if (use_norm)
-    {
-        if (!rms_norm_quantize_pipeline || rms_norm_weight.empty())
-            return false;
-    }
-
-    VulkanContext& mutable_context = const_cast<VulkanContext&>(context);
-    VulkanRuntimeState& runtime_state = mutable_context.runtime_state();
-    VkTransferLease transfer_lease = mutable_context.acquire_transfer_slot();
-    VkTransferSlot& transfer_slot = transfer_lease.slot();
-    bool direct_host_output = false;
-    DType output_dtype = DType::Float32;
-    if (!prepare_host_io(context,
-                         input,
-                         first.logical_input_columns,
-                         optimization_flags,
-                         true,
-                         second.output_columns,
-                         false,
-                         transfer_slot,
-                         direct_host_output,
-                         output_dtype,
-                         output))
-    {
-        return false;
-    }
-
-    Mutex& command_mutex = mutable_context.command_mutex();
-    command_mutex.lock();
-    const bool ok = [&]() -> bool {
-        ncnn::VkCompute& command = *transfer_slot.command;
-        if (!reset_slot_command(transfer_slot))
-            return false;
-
-        ncnn::VkMat input_gpu;
-        if (!record_mapped_upload(transfer_slot.upload, input_gpu, command, option))
-            return false;
-
-        ncnn::VkMat intermediate_gpu;
-        intermediate_gpu.create(static_cast<int>(first.output_columns),
-                                static_cast<int>(input.rows()),
-                                sizeof(float),
-                                context.blob_allocator());
-        ncnn::VkMat output_gpu;
-        if (intermediate_gpu.empty()
-            || !prepare_output_buffer(context,
-                                      second.output_columns,
-                                      input.rows(),
-                                      sizeof(float),
-                                      direct_host_output,
-                                      transfer_slot.download,
-                                      output_gpu))
-        {
-            return false;
-        }
-
-        const uint32_t rows = static_cast<uint32_t>(input.rows());
-        record_float8_projection(first, input_gpu, intermediate_gpu, rows, command);
-        if (use_norm)
-        {
-            record_float8_rms_norm_quantize(rms_norm_quantize_pipeline,
-                                            intermediate_gpu,
-                                            rms_norm_weight,
-                                            first.output_columns,
-                                            rows,
-                                            rms_norm_epsilon,
-                                            command);
-        }
-        else
-        {
-            record_float8_quantize(quantize_pipeline,
-                                   intermediate_gpu,
-                                   first.output_columns,
-                                   rows,
-                                   command);
-        }
-        record_float8_projection(second, intermediate_gpu, output_gpu, rows, command);
-
-        if (!record_optional_download(output_gpu,
-                                      input.rows(),
-                                      second.output_columns,
-                                      transfer_slot.download,
-                                      command,
-                                      context,
-                                      option,
-                                      output_dtype,
-                                      direct_host_output)
-            || submit_wait(command, context.device()) != 0
-            || !copy_staging_to_cpu_batch(transfer_slot.download, output))
-        {
-            return false;
-        }
-
-        runtime_state.dispatches += 2;
-        ++runtime_state.compute_submissions;
-        ++runtime_state.batch_uploads;
-        ++runtime_state.batch_downloads;
-        return true;
-    }();
-    command_mutex.unlock();
-    return ok;
-}
-
 // --- Float8Linear_vulkan::Implementation -------------------------------------
 
 void Float8Linear_vulkan::Implementation::record_projection(const ncnn::VkMat& input,
@@ -434,19 +268,72 @@ void Float8Linear_vulkan::Implementation::record_projection(const ncnn::VkMat& i
                                                             uint32_t output_stride,
                                                             uint32_t output_offset) const
 {
-    const Float8ProjectionParams params{
-        pipeline.get(),
-        &packed,
-        &scales,
-        &bias,
-        matrix_input_columns,
-        logical_input_columns,
-        output_columns,
-        output_columns_per_group,
-        block_count,
-        scale_row_size};
-    record_float8_projection(params, input, output, token_count, command,
-                             output_stride, output_offset);
+    ncnn::vk_constant_type constants[9];
+    constants[0].u32 = matrix_input_columns;
+    constants[1].u32 = logical_input_columns;
+    constants[2].u32 = output_columns;
+    constants[3].u32 = output_columns_per_group;
+    constants[4].u32 = block_count;
+    constants[5].u32 = token_count;
+    constants[6].u32 = scale_row_size;
+    constants[7].u32 = output_stride ? output_stride : output_columns;
+    constants[8].u32 = output_offset;
+    const bool tiled = token_count >= 3 && prefill_pipeline;
+    record_dispatch(command, tiled ? prefill_pipeline : pipeline, {input, packed, scales, bias, output},
+                    {1, 0, 0, 0, 0}, constants, output_columns, tiled ? (token_count + 3) / 4 : token_count);
+}
+
+bool Float8Linear_vulkan::Implementation::forward_chain(const Implementation& next,
+                                                        const ActivationBuffer& input,
+                                                        ActivationBuffer& output, bool norm) const
+{
+    if (vulkan_context != next.vulkan_context || output_columns != next.logical_input_columns
+        || (norm && (!rms_norm_quantize_pipeline || rms_norm_weight.empty())))
+        return false;
+
+    VulkanContext& context = *vulkan_context;
+    VkTransferLease lease = context.acquire_transfer_slot();
+    VkTransferSlot& slot = lease.slot();
+    bool direct = false;
+    DType dtype = DType::Float32;
+    if (!prepare_host_io(context, input, logical_input_columns, optimization_flags, true,
+                         next.output_columns, false, slot, direct, dtype, output))
+        return false;
+
+    Mutex& mutex = context.command_mutex();
+    mutex.lock();
+    const bool ok = [&]() -> bool {
+        ncnn::VkCompute& cmd = *slot.command;
+        ncnn::VkMat src, dst;
+        if (!reset_slot_command(slot) || !record_mapped_upload(slot.upload, src, cmd, option))
+            return false;
+
+        const uint32_t rows = static_cast<uint32_t>(input.rows());
+        ncnn::VkMat mid(static_cast<int>(output_columns), static_cast<int>(rows), sizeof(float), context.blob_allocator());
+        if (mid.empty() || !prepare_output_buffer(context, next.output_columns, rows, sizeof(float), direct, slot.download, dst))
+            return false;
+
+        record_projection(src, mid, rows, cmd);
+        if (norm)
+            record_float8_rms_norm_quantize(rms_norm_quantize_pipeline.get(), mid, rms_norm_weight,
+                                            output_columns, rows, rms_norm_epsilon, cmd);
+        else
+            record_float8_quantize(quantize_pipeline, mid, mid, output_columns, rows, cmd);
+        next.record_projection(mid, dst, rows, cmd);
+
+        if (!record_optional_download(dst, rows, next.output_columns, slot.download, cmd, context, option, dtype, direct)
+            || submit_wait(cmd, context.device()) != 0 || !copy_staging_to_cpu_batch(slot.download, output))
+            return false;
+
+        auto& state = context.runtime_state();
+        state.dispatches += 2;
+        ++state.compute_submissions;
+        ++state.batch_uploads;
+        ++state.batch_downloads;
+        return true;
+    }();
+    mutex.unlock();
+    return ok;
 }
 
 // --- Float8Linear_vulkan -----------------------------------------------------
@@ -614,18 +501,23 @@ std::shared_ptr<Float8Linear_vulkan> Float8Linear_vulkan::create_with_allocator(
     if (!create_float8_pipeline(implementation.vulkan_context, implementation.option,
                                 float8_projection_shader,
                                 static_cast<int>(sizeof(float8_projection_shader) - 1),
-                                implementation.pipeline)
+                                implementation.pipeline, 1)
         || !create_float8_pipeline(implementation.vulkan_context, implementation.option,
                                    float8_quantize_shader,
                                    static_cast<int>(sizeof(float8_quantize_shader) - 1),
-                                   implementation.quantize_pipeline)
+                                   implementation.quantize_pipeline, 0)
         || !create_float8_pipeline(implementation.vulkan_context, implementation.option,
-                                   float8_swiglu_quantize_shader,
-                                   static_cast<int>(sizeof(float8_swiglu_quantize_shader) - 1),
-                                   implementation.swiglu_quantize_pipeline))
+                                   float8_quantize_shader,
+                                   static_cast<int>(sizeof(float8_quantize_shader) - 1),
+                                   implementation.swiglu_quantize_pipeline, 1))
     {
         return {};
     }
+
+    (void)create_float8_pipeline(implementation.vulkan_context, implementation.option,
+                                 float8_projection_shader,
+                                 static_cast<int>(sizeof(float8_projection_shader) - 1),
+                                 implementation.prefill_pipeline, 4);
 
     const uint64_t projection_local_size = implementation.pipeline->local_size_x();
     const uint64_t quantize_local_size = std::max(implementation.quantize_pipeline->local_size_x(),
@@ -672,10 +564,12 @@ std::shared_ptr<Float8Linear_vulkan> Float8Linear_vulkan::create_with_allocator(
     {
         Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
-        ncnn::VkTransfer command(device);
-        command.record_upload(packed, implementation.packed, upload_option);
-        command.record_upload(scales, implementation.scales, upload_option);
-        command.record_upload(biases, implementation.bias, upload_option);
+        // The graph pool can be shared by compute and transfer queues.
+        // Keep these synchronous copies on the consuming queue.
+        ncnn::VkCompute command(device);
+        command.record_clone(packed, implementation.packed, upload_option);
+        command.record_clone(scales, implementation.scales, upload_option);
+        command.record_clone(biases, implementation.bias, upload_option);
         uploaded = !implementation.packed.empty()
                    && !implementation.scales.empty()
                    && !implementation.bias.empty()
@@ -721,8 +615,8 @@ bool Float8Linear_vulkan::prepare_rms_norm_weight(const TensorData& weight,
     {
         Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
-        ncnn::VkTransfer command(device);
-        command.record_upload(values, destination, upload_option);
+        ncnn::VkCompute command(device);
+        command.record_clone(values, destination, upload_option);
         uploaded = !destination.empty() && command.submit_and_wait() == 0;
         command_mutex.unlock();
     }
@@ -872,7 +766,7 @@ bool Float8Linear_vulkan::record_forward(const ncnn::VkMat& input,
         output_stride = d->output_columns;
 
     ncnn::VkMat quantized;
-    command.record_clone(input, quantized, d->option);
+    quantized.create(static_cast<int>(scratch_columns), input.h, sizeof(float), d->option.blob_vkallocator);
     if (output_column_offset == 0 && output_stride == d->output_columns)
     {
         output.create(static_cast<int>(d->output_columns), input.h, sizeof(float),
@@ -882,7 +776,7 @@ bool Float8Linear_vulkan::record_forward(const ncnn::VkMat& input,
         return false;
 
     const uint32_t row_count = static_cast<uint32_t>(rows);
-    record_float8_quantize(d->quantize_pipeline.get(), quantized, scratch_columns, row_count, command);
+    record_float8_quantize(d->quantize_pipeline, input, quantized, scratch_columns, row_count, command);
     d->record_projection(quantized,
                          output,
                          row_count,
@@ -982,84 +876,14 @@ bool Float8Linear_vulkan::forward_chain(const ActivationBuffer& input,
                                         const Float8Linear_vulkan& next,
                                         ActivationBuffer& output) const
 {
-    const Implementation& first = *d;
-    const Implementation& second = *next.d;
-    const Float8ProjectionParams first_params{
-        first.pipeline.get(),
-        &first.packed,
-        &first.scales,
-        &first.bias,
-        first.matrix_input_columns,
-        first.logical_input_columns,
-        first.output_columns,
-        first.output_columns_per_group,
-        first.block_count,
-        first.scale_row_size};
-    const Float8ProjectionParams second_params{
-        second.pipeline.get(),
-        &second.packed,
-        &second.scales,
-        &second.bias,
-        second.matrix_input_columns,
-        second.logical_input_columns,
-        second.output_columns,
-        second.output_columns_per_group,
-        second.block_count,
-        second.scale_row_size};
-    return forward_float8_chain(*first.vulkan_context,
-                                first.option,
-                                first.optimization_flags,
-                                first_params,
-                                second_params,
-                                first.quantize_pipeline.get(),
-                                first.rms_norm_quantize_pipeline.get(),
-                                first.rms_norm_weight,
-                                first.rms_norm_epsilon,
-                                input,
-                                output,
-                                false);
+    return d->forward_chain(*next.d, input, output, false);
 }
 
 bool Float8Linear_vulkan::forward_rms_norm_chain(const ActivationBuffer& input,
                                                  const Float8Linear_vulkan& next,
                                                  ActivationBuffer& output) const
 {
-    const Implementation& first = *d;
-    const Implementation& second = *next.d;
-    const Float8ProjectionParams first_params{
-        first.pipeline.get(),
-        &first.packed,
-        &first.scales,
-        &first.bias,
-        first.matrix_input_columns,
-        first.logical_input_columns,
-        first.output_columns,
-        first.output_columns_per_group,
-        first.block_count,
-        first.scale_row_size};
-    const Float8ProjectionParams second_params{
-        second.pipeline.get(),
-        &second.packed,
-        &second.scales,
-        &second.bias,
-        second.matrix_input_columns,
-        second.logical_input_columns,
-        second.output_columns,
-        second.output_columns_per_group,
-        second.block_count,
-        second.scale_row_size};
-    return forward_float8_chain(*first.vulkan_context,
-                                first.option,
-                                first.optimization_flags,
-                                first_params,
-                                second_params,
-                                first.quantize_pipeline.get(),
-                                first.rms_norm_quantize_pipeline.get(),
-                                first.rms_norm_weight,
-                                first.rms_norm_epsilon,
-                                input,
-                                output,
-                                true);
+    return d->forward_chain(*next.d, input, output, true);
 }
 
 bool Float8Linear_vulkan::forward_rms_norm_chain_parallel(const ActivationBuffer& input,
@@ -1160,11 +984,11 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel(const ActivationBuffer
         const uint32_t rows = static_cast<uint32_t>(input.rows());
         if (count != 0)
         {
-            // BF16 projections read the original input. Quantize a private copy.
-            command.record_clone(original_input_gpu, input_gpu, first.option);
+            // BF16 projections still need the unquantized input.
+            input_gpu.create_like(original_input_gpu, first.option.blob_vkallocator);
             if (input_gpu.empty())
                 return false;
-            record_float8_quantize(first.quantize_pipeline.get(), input_gpu,
+            record_float8_quantize(first.quantize_pipeline, original_input_gpu, input_gpu,
                                    first.logical_input_columns, rows, command);
         }
         else if (normalize_input)
@@ -1371,13 +1195,8 @@ bool Float8Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
         const uint32_t rows = static_cast<uint32_t>(input.rows());
         gate.record_projection(input_gpu, gate_gpu, rows, command);
         up.record_projection(input_gpu, up_gpu, rows, command);
-        record_float8_swiglu_quantize(gate.swiglu_quantize_pipeline.get(),
-                                      gate_gpu,
-                                      up_gpu,
-                                      gate.output_columns,
-                                      rows,
-                                      activation_limit,
-                                      command);
+        record_float8_quantize(gate.swiglu_quantize_pipeline, up_gpu, gate_gpu, gate.output_columns,
+                               rows, command, activation_limit);
         down.record_projection(gate_gpu, output_gpu, rows, command);
 
         if (!record_optional_download(output_gpu,
@@ -1451,13 +1270,8 @@ bool Float8Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
 
     const uint32_t row_count = static_cast<uint32_t>(rows);
     up.record_projection(quantized, up_gpu, row_count, command);
-    record_float8_swiglu_quantize(gate.swiglu_quantize_pipeline.get(),
-                                  gate_gpu,
-                                  up_gpu,
-                                  gate.output_columns,
-                                  row_count,
-                                  activation_limit,
-                                  command);
+    record_float8_quantize(gate.swiglu_quantize_pipeline, up_gpu, gate_gpu, gate.output_columns,
+                           row_count, command, activation_limit);
     down.record_projection(gate_gpu, result, row_count, command);
     output = result;
     statistics.dispatches += 5; // Input quantization, Gate, Up, gated quantization, Down.
@@ -1540,13 +1354,8 @@ bool Float8Linear_vulkan::record_swiglu_chain_router_gate(const ncnn::VkMat& inp
     const uint32_t row_count = static_cast<uint32_t>(rows);
     up.record_projection(quantized, up_gpu, row_count, command);
     router.record_projection(quantized, router_logits, row_count, command);
-    record_float8_swiglu_quantize(gate.swiglu_quantize_pipeline.get(),
-                                  gate_gpu,
-                                  up_gpu,
-                                  gate.output_columns,
-                                  row_count,
-                                  activation_limit,
-                                  command);
+    record_float8_quantize(gate.swiglu_quantize_pipeline, up_gpu, gate_gpu, gate.output_columns,
+                           row_count, command, activation_limit);
     down.record_projection(gate_gpu, unscaled, row_count, command);
 
     // Shared Expert router gate: output = down_output * sigmoid(router_logit).
@@ -1684,8 +1493,7 @@ Float8Expert_vulkan::create_with_allocator(const TensorData& gate,
                                            uint64_t optimization_flags,
                                            VkWeightBatch* upload_batch)
 {
-    // The shared swiglu-quantize micro shader implements the Silu epilogue;
-    // DeepSeekSwiGlu is the same activation with an optional clamp.
+    // DeepSeekSwiGlu adds an optional clamp to the SiLU gate.
     if (activation != ExpertActivation::Silu && activation != ExpertActivation::DeepSeekSwiGlu)
         return {};
     if (gate.dtype != DType::Float8E4M3 || up.dtype != DType::Float8E4M3
@@ -1867,13 +1675,8 @@ bool Float8Expert_vulkan::forward_batch(Span<const Float8Expert_vulkan*> experts
             const ncnn::VkMat quantized = workspace.back();
             expert.up->d->record_projection(quantized, up_gpu, static_cast<uint32_t>(rows), command);
             const float limit = expert.activation == ExpertActivation::DeepSeekSwiGlu ? expert.activation_limit : 0.0f;
-            record_float8_swiglu_quantize(gate.swiglu_quantize_pipeline.get(),
-                                          gate_gpu,
-                                          up_gpu,
-                                          gate.output_columns,
-                                          static_cast<uint32_t>(rows),
-                                          limit,
-                                          command);
+            record_float8_quantize(gate.swiglu_quantize_pipeline, up_gpu, gate_gpu, gate.output_columns,
+                                   static_cast<uint32_t>(rows), command, limit);
             down.record_projection(gate_gpu, output_view, static_cast<uint32_t>(rows), command);
             workspace.push_back(gate_gpu);
             workspace.push_back(up_gpu);

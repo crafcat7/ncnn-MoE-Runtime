@@ -6,10 +6,11 @@
 #endif
 
 layout(constant_id = 0) const uint workgroup_size = 32;
+layout(constant_id = 1) const uint tile_rows = 1;
 
 layout(binding = 0) readonly buffer input_blob
 {
-    float input_data[];
+    vec4 input_data[];
 };
 layout(binding = 1) readonly buffer packed_blob
 {
@@ -42,12 +43,6 @@ layout(push_constant) uniform parameter
 }
 p;
 
-uint packed_byte(uint index)
-{
-    const uint word = packed_words[index >> 2];
-    return (word >> ((index & 3) * 8)) & 255;
-}
-
 float decode_float8_e4m3(uint value)
 {
     const uint magnitude = value & 127;
@@ -61,40 +56,55 @@ float decode_float8_e4m3(uint value)
     return (value & 128) == 0 ? decoded : -decoded;
 }
 
-shared float partial_sum[workgroup_size];
+shared vec4 partial_sum[workgroup_size];
 
 void main()
 {
     const uint output_column = gl_WorkGroupID.x;
-    const uint token = gl_WorkGroupID.y;
+    const uint token = gl_WorkGroupID.y * tile_rows;
     const uint lane = gl_LocalInvocationIndex;
     const bool valid = output_column < p.output_columns && token < p.token_count;
     const uint input_group = output_column / p.output_columns_per_group;
     const uint input_row = token * p.logical_input_columns + input_group * p.matrix_input_columns;
     const uint weight_row = output_column * p.matrix_input_columns;
     const uint scale_row = (output_column / p.scale_row_size) * p.block_count;
-    float sum = 0.0;
-    for (uint block = 0; block < p.block_count; ++block)
+    // Clamp the final tile's loads and mask only the stores.
+    const uvec4 rows = min(uvec4(0, 1, 2, 3), uvec4(p.token_count - 1u - token));
+    const uvec4 base = input_row + rows * p.logical_input_columns;
+    vec4 sum = vec4(0.0);
+    if (valid && lane < 32u)
     {
-        for (uint logical_lane = lane; valid && logical_lane < 32; logical_lane += workgroup_size)
+        for (uint block = 0; block < p.block_count; ++block)
         {
             const uint block_begin = block * 128;
             const float scale = scale_data[scale_row + block];
-            const uint column = block_begin + logical_lane * 4;
+            const uint column = block_begin + lane * 4u;
             const uint word = packed_words[(weight_row + column) >> 2];
+            // Each 128-column group starts on a vec4 boundary.
+            const vec4 x0 = input_data[(base.x + column) >> 2u];
+            vec4 x1, x2, x3;
+            if (tile_rows > 1u)
+            {
+                x1 = input_data[(base.y + column) >> 2u];
+                x2 = input_data[(base.z + column) >> 2u];
+                x3 = input_data[(base.w + column) >> 2u];
+            }
             for (uint offset = 0; offset < 4; ++offset)
             {
                 const float weight = decode_float8_e4m3((word >> (offset * 8)) & 255);
-                sum += weight * input_data[input_row + column + offset] * scale;
+                if (tile_rows == 1)
+                    sum.x += weight * x0[offset] * scale;
+                else
+                {
+                    const vec4 x = vec4(x0[offset], x1[offset], x2[offset], x3[offset]);
+                    sum += weight * x * scale;
+                }
             }
         }
     }
-    float reduced_sum = 0.0;
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
     if (gl_NumSubgroups == 1)
-    {
-        reduced_sum = subgroupAdd(sum);
-    }
+        sum = subgroupAdd(sum);
     else
 #endif
     {
@@ -106,8 +116,11 @@ void main()
                 partial_sum[lane] += partial_sum[lane + stride];
             barrier();
         }
-        reduced_sum = partial_sum[0];
+        sum = partial_sum[0];
     }
     if (valid && lane == 0)
-        output_data[token * p.output_stride + p.output_offset + output_column] = reduced_sum + bias_data[output_column];
+    {
+        for (uint r = 0; r < tile_rows && token + r < p.token_count; ++r)
+            output_data[(token + r) * p.output_stride + p.output_offset + output_column] = sum[r] + bias_data[output_column];
+    }
 }

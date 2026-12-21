@@ -366,16 +366,16 @@ static int test_router_and_combine()
 
 static int test_standard_attention()
 {
-    static const AttentionTestCase cases[2] = {
+    static const AttentionTestCase cases[] = {
         {4, 2, 8, 0, false, false},
         {4, 2, 8, 2, true, true},
+        {2, 1, 256, 0, false, false},
     };
     const uint32_t hidden = 32;
     const ActivationBuffer prefill_in = test_random_buffer(4, hidden, -0.5f, 0.5f);
 
-    for (size_t ci = 0; ci < 2; ++ci)
+    for (const AttentionTestCase& tc : cases)
     {
-        const AttentionTestCase& tc = cases[ci];
         WeightStore weights;
         CompiledOperatorTable operators;
         AttentionBlockPlan plan;
@@ -395,7 +395,8 @@ static int test_standard_attention()
         TEST_CHECK(add_f32_weight(weights, "q", q_cols, hidden, plan.query_weight) == 0);
         TEST_CHECK(add_f32_weight(weights, "k", kv_cols, hidden, plan.key_weight) == 0);
         TEST_CHECK(add_f32_weight(weights, "v", kv_cols, hidden, plan.value_weight) == 0);
-        TEST_CHECK(add_f32_weight(weights, "o", hidden, q_cols, plan.output_weight) == 0);
+        const float bound = std::min(0.35f, 2.0f / sqrtf(static_cast<float>(q_cols)));
+        TEST_CHECK(add_f32_weight(weights, "o", hidden, q_cols, plan.output_weight, -bound, bound) == 0);
         if (tc.qk_norm)
         {
             plan.flags |= AttentionBlockQueryKeyNorm;
@@ -470,7 +471,7 @@ static int test_standard_attention()
         TEST_CHECK(test_compare_buffer(replay_out, batch_out, 1e-5f, "std_attn_reset") == 0);
 
 #if NCNN_MOE_WITH_VULKAN
-        if (ci == 0 && get_gpu_count() > 0)
+        for (uint32_t gpu = 0; !tc.qk_norm && gpu < get_gpu_count(); ++gpu)
         {
             const VulkanRuntimePtr rt = create_vulkan_runtime();
             TEST_CHECK(static_cast<bool>(rt));
@@ -479,8 +480,8 @@ static int test_standard_attention()
             qkv_mats.push_back(&weights.at(plan.key_weight));
             qkv_mats.push_back(&weights.at(plan.value_weight));
             std::vector<const TensorData*> qkv_biases(3, nullptr);
-            const std::shared_ptr<Linear> qkv_vk = Linear::create_fused(qkv_mats, qkv_biases, get_default_gpu_index(), rt, OptimizationDefaultFlags);
-            const std::shared_ptr<Linear> out_vk = Linear::create(weights.at(plan.output_weight), nullptr, get_default_gpu_index(), rt, OptimizationDefaultFlags);
+            const std::shared_ptr<Linear> qkv_vk = Linear::create_fused(qkv_mats, qkv_biases, gpu, rt, OptimizationDefaultFlags);
+            const std::shared_ptr<Linear> out_vk = Linear::create(weights.at(plan.output_weight), nullptr, gpu, rt, OptimizationDefaultFlags);
             TEST_CHECK(static_cast<bool>(qkv_vk) && static_cast<bool>(out_vk));
 
             AttentionConfig_vulkan cfg;
@@ -504,6 +505,7 @@ static int test_standard_attention()
             LayerCache vk_cache;
             ActivationBuffer vk_prefill;
             TEST_CHECK(attn_vk->forward(0, vk_cache, prefix_in, vk_prefill));
+            TEST_CHECK(test_compare_buffer(vk_prefill, prefix_out, 2e-3f, "vk_std_prefill") == 0);
             ActivationBuffer vk_decode;
             TEST_CHECK(attn_vk->forward(3, vk_cache, last_in, vk_decode));
             TEST_CHECK(test_compare_floats(vk_decode.row(0), batch_out.row(3), hidden, 2e-3f, "vk_std_attn") == 0);

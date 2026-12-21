@@ -56,6 +56,7 @@ struct TileGemm
     uint32_t bm = 0;
     uint32_t bn = 0;
     uint32_t wg = 0;
+    uint32_t min_groups = 0;
 };
 
 // Native NV cooperative_matrix2 GEMM geometries.
@@ -143,6 +144,7 @@ public:
     bool has_nonzero_bias = false;
     std::shared_ptr<ncnn::Pipeline> row_rms_scale_pipeline;
     mutable std::shared_ptr<ncnn::Pipeline> swiglu_down_pipeline;
+    mutable std::shared_ptr<ncnn::Pipeline> swiglu_down_prefill;
     mutable std::shared_ptr<ncnn::Pipeline> swiglu_pipe;
     mutable uint32_t swiglu_down_key = UINT32_MAX;
     mutable uint32_t swiglu_pipe_key = UINT32_MAX;
@@ -211,6 +213,7 @@ public:
     std::shared_ptr<VulkanContext> vulkan_context;
     std::unique_ptr<ncnn::VkWeightStagingAllocator> weight_staging_allocator;
     std::shared_ptr<ncnn::Pipeline> pipeline;
+    std::shared_ptr<ncnn::Pipeline> prefill_pipeline;
     std::shared_ptr<ncnn::Pipeline> quantize_pipeline;
     std::shared_ptr<ncnn::Pipeline> swiglu_quantize_pipeline;
     std::shared_ptr<ncnn::Pipeline> rms_norm_quantize_pipeline;
@@ -233,6 +236,8 @@ public:
     float rms_norm_epsilon = 0.0f;
     float input_rms_norm_epsilon = 0.0f;
 
+    bool forward_chain(const Implementation& next, const ActivationBuffer& input,
+                       ActivationBuffer& output, bool norm) const;
     void record_projection(const ncnn::VkMat& input,
                            const ncnn::VkMat& output,
                            uint32_t token_count,
@@ -288,8 +293,10 @@ public:
     std::shared_ptr<ncnn::Pipeline> q8_split_pipe;
     // Quantized dense-weight decoder feeding the cooperative-matrix prefill GEMM.
     std::shared_ptr<ncnn::Pipeline> decode_matrix_f16_pipeline;
-    // Ported ggml-vulkan subgroup Q8_0 matmul (64x64 or 32x64 tile).
-    std::shared_ptr<ncnn::Pipeline> q8_gemm_pipe;
+    // 64x64 block GEMM and its 32x64 (Q8) or 64x32 (Qn_K) variant.
+    std::shared_ptr<ncnn::Pipeline> block_gemm;
+    std::shared_ptr<ncnn::Pipeline> block_gemm_small;
+    uint64_t block_min_outputs = 0;
     TileGemm tile_gemm[2];
     Cm2Gemm gemm_cm2[4];
     Cm2Gemm gemm_cm2_bf16[4];
@@ -297,7 +304,8 @@ public:
     bool cm2_ok = false;
     bool cm2_bf16_ok = false;
     bool has_nonzero_bias = false;
-    uint32_t q8_gemm_tile_m = 64;
+    uint8_t iq_type = 0;
+    uint8_t tile8_min_rows = 8;
     // Output columns per subgroup: 0 = one, 1 = two, 2 = four. Wider levels
     // share each activation load across the columns.
     uint32_t output_level = 0;

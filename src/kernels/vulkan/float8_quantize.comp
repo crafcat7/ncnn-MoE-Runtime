@@ -6,8 +6,13 @@
 #endif
 
 layout(constant_id = 0) const uint workgroup_size = 32;
+layout(constant_id = 1) const bool swiglu = false;
 
-layout(binding = 0) buffer data_blob
+layout(binding = 0) readonly buffer src_blob
+{
+    float source_data[];
+};
+layout(binding = 1) buffer data_blob
 {
     float data[];
 };
@@ -15,7 +20,7 @@ layout(binding = 0) buffer data_blob
 layout(push_constant) uniform parameter
 {
     uint columns;
-    uint token_count;
+    float limit;
 }
 p;
 
@@ -51,16 +56,26 @@ float quantize_float8_e4m3(float value)
 
 void main()
 {
-    const uint block = gl_WorkGroupID.x;
-    const uint token = gl_WorkGroupID.y;
+    // Each workgroup owns a full block, with at most four values per lane.
+    const uint base = gl_WorkGroupID.y * p.columns + gl_WorkGroupID.x * 128u;
     const uint lane = gl_LocalInvocationIndex;
-    const uint block_begin = block * 128;
+    vec4 cached = vec4(0.0);
     float maximum = 0.0001;
-    for (uint offset = lane; offset < 128; offset += workgroup_size)
+    for (uint offset = lane; offset < 128u; offset += workgroup_size)
     {
-        const uint column = block_begin + offset;
-        if (token < p.token_count && column < p.columns)
-            maximum = max(maximum, abs(data[token * p.columns + column]));
+        float v = source_data[base + offset];
+        if (swiglu)
+        {
+            float gate = data[base + offset];
+            if (p.limit > 0.0)
+            {
+                gate = min(gate, p.limit);
+                v = clamp(v, -p.limit, p.limit);
+            }
+            v *= gate / (1.0 + exp(-gate));
+        }
+        cached[offset / workgroup_size] = v;
+        maximum = max(maximum, abs(v));
     }
     float scale = 0.0;
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
@@ -82,13 +97,9 @@ void main()
         }
         scale = exp2(ceil(log2(maxima[0] / 448.0)));
     }
-    for (uint offset = lane; offset < 128; offset += workgroup_size)
+    for (uint offset = lane; offset < 128u; offset += workgroup_size)
     {
-        const uint column = block_begin + offset;
-        if (token < p.token_count && column < p.columns)
-        {
-            const uint index = token * p.columns + column;
-            data[index] = quantize_float8_e4m3(clamp(data[index] / scale, -448.0, 448.0)) * scale;
-        }
+        const float v = cached[offset / workgroup_size] / scale;
+        data[base + offset] = quantize_float8_e4m3(clamp(v, -448.0, 448.0)) * scale;
     }
 }

@@ -1,0 +1,165 @@
+#version 450
+
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#endif
+
+// Each group of 32 lanes decodes two rows of an IQ matrix. Gate and up
+// share one input and write just the activated value for the down pass.
+layout(constant_id = 0) const uint weight_type = 20u;
+layout(constant_id = 1) const uint tile_rows = 4u;
+layout(constant_id = 2) const uint gate_layout = 0u; // down, packed, interleaved
+
+layout(binding = 0) readonly buffer input_blob
+{ vec4 input_data[]; };
+layout(binding = 1) readonly buffer weight_blob
+{ uint quantized_words[]; };
+// First row, end row, weight byte offset, bias word offset.
+layout(binding = 2) readonly buffer tile_blob
+{ uvec4 tiles[]; };
+layout(binding = 3) writeonly buffer output_blob
+{ float output_data[]; };
+layout(binding = 4) readonly buffer iq_grid_blob
+{ uint iq_grid_words[]; };
+
+layout(push_constant) uniform parameter
+{
+    uint block_count;
+    uint block_bytes;
+    uint output_columns;
+    uint first_tile;
+    uint tile_count;
+}
+p;
+
+#include "qnk_bytes.glsl"
+
+#define QNK_IQ2S_GRID_OFFSET   2560u
+#define QNK_IQ3XXS_GRID_OFFSET 4608u
+#define QNK_IQ3S_GRID_OFFSET   4864u
+
+#include "qnk_iq.glsl"
+
+shared vec4 scratch[64 * tile_rows];
+
+void reduce_pair(inout vec4 a, inout vec4 b, inout vec4 c, inout vec4 d)
+{
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    if (gl_SubgroupSize == 32u)
+    {
+        a = subgroupAdd(a);
+        b = subgroupAdd(b);
+        if (tile_rows == 8u)
+        {
+            c = subgroupAdd(c);
+            d = subgroupAdd(d);
+        }
+        return;
+    }
+#endif
+    // Reuse the last activation tile for both columns, keeping the same
+    // 32-lane reduction tree as qnk_projection on devices without subgroups.
+    const uint i = gl_LocalInvocationID.x;
+    barrier();
+    scratch[i] = a;
+    scratch[i + 128u] = b;
+    if (tile_rows == 8u)
+    {
+        scratch[i + 256u] = c;
+        scratch[i + 384u] = d;
+    }
+    barrier();
+    for (uint stride = 16u; stride > 0u; stride >>= 1u)
+    {
+        if ((i & 31u) < stride)
+        {
+            scratch[i] += scratch[i + stride];
+            scratch[i + 128u] += scratch[i + 128u + stride];
+            if (tile_rows == 8u)
+            {
+                scratch[i + 256u] += scratch[i + 256u + stride];
+                scratch[i + 384u] += scratch[i + 384u + stride];
+            }
+        }
+        barrier();
+    }
+    a = scratch[i];
+    b = scratch[i + 128u];
+    if (tile_rows == 8u)
+    {
+        c = scratch[i + 256u];
+        d = scratch[i + 384u];
+    }
+}
+
+void project(uvec4 tile)
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u;
+    const uint pair = gl_WorkGroupID.x * 4u + tid / 32u;
+    const uint col = gate_layout == 1u ? pair : pair * 2u;
+    const uint col_b = gate_layout == 1u ? pair + p.output_columns : col + 1u;
+    const uint stride = p.block_count * p.block_bytes;
+    vec4 a = vec4(0.0);
+    vec4 b = vec4(0.0);
+    vec4 c = vec4(0.0);
+    vec4 d = vec4(0.0);
+    for (uint block = 0u; block < p.block_count; ++block)
+    {
+        barrier();
+        for (uint i = tid; i < tile_rows * 64u; i += 128u)
+        {
+            const uint row = tile.x + i / 64u;
+            scratch[i] = row < tile.y ? input_data[(row * p.block_count + block) * 64u + i % 64u] : vec4(0.0);
+        }
+        barrier();
+        vec4 low, high, low_b, high_b;
+        const uint base = tile.z + block * p.block_bytes;
+        qnk_decode_iq8(base + col * stride, weight_type, lane, low, high);
+        qnk_decode_iq8(base + col_b * stride, weight_type, lane, low_b, high_b);
+        for (uint row = 0u; row < tile_rows; ++row)
+        {
+            const uint index = row * 64u + lane * 2u;
+            const vec4 x = scratch[index];
+            const vec4 y = scratch[index + 1u];
+            const float v = dot(low, x) + dot(high, y);
+            const float w = dot(low_b, x) + dot(high_b, y);
+            if (row < 4u)
+            {
+                a[row] += v;
+                b[row] += w;
+            }
+            else
+            {
+                c[row - 4u] += v;
+                d[row - 4u] += w;
+            }
+        }
+    }
+    reduce_pair(a, b, c, d);
+    if (lane == 0u)
+    {
+        const float bias = uintBitsToFloat(quantized_words[tile.w + col]);
+        const float bias_b = uintBitsToFloat(quantized_words[tile.w + col_b]);
+        for (uint row = 0u; row < tile_rows && tile.x + row < tile.y; ++row)
+        {
+            const float gate = (row < 4u ? a[row] : c[row - 4u]) + bias;
+            const float up = (row < 4u ? b[row] : d[row - 4u]) + bias_b;
+            const uint dst = (tile.x + row) * p.output_columns;
+            if (gate_layout != 0u)
+                output_data[dst + pair] = (gate / (1.0 + exp(-gate))) * up;
+            else
+            {
+                output_data[dst + col] = gate;
+                output_data[dst + col_b] = up;
+            }
+        }
+    }
+}
+
+void main()
+{
+    for (uint i = gl_WorkGroupID.y; i < p.tile_count; i += gl_NumWorkGroups.y)
+        project(tiles[p.first_tile + i]);
+}

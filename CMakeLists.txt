@@ -714,7 +714,6 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/float8_projection.comp
         src/kernels/vulkan/float8_quantize.comp
         src/kernels/vulkan/float8_rms_norm_quantize.comp
-        src/kernels/vulkan/float8_swiglu_quantize.comp
         src/kernels/vulkan/projection_matvec.comp
         src/kernels/vulkan/gated_delta_conv.comp
         src/kernels/vulkan/gated_delta_conv_history.comp
@@ -769,12 +768,14 @@ if(NCNN_MOE_WITH_VULKAN)
         src/kernels/vulkan/mxfp4_route_aggregation.comp
         src/kernels/vulkan/qnk_projection.comp
         src/kernels/vulkan/qnk_expert_grouped.comp
+        src/kernels/vulkan/qnk_expert_iq.comp
         src/kernels/vulkan/qnk_expert_gemm.comp
         src/kernels/vulkan/ggml_q8_0_matmul.comp
         src/kernels/vulkan/qnk_decode_q8.comp
         src/kernels/vulkan/qnk_decode_bf16.comp
         src/kernels/vulkan/float16_gemm_cm2.comp
         src/kernels/vulkan/fp32_to_f16.comp
+        src/kernels/vulkan/pack_half_probe.comp
         src/kernels/vulkan/qnk_matrix_decode_f16.comp
         src/kernels/vulkan/qnk_swiglu.comp
         src/kernels/vulkan/host_offload.comp

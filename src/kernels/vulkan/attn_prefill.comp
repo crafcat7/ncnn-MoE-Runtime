@@ -1,14 +1,16 @@
 #version 450
 
-// Flash attention for the multi-row prefill path. The query tile and K/V tiles
-// are generated for head_dimension 64 (64x64) and 128 (32x32); both variants
-// stage fp16 K/V in shared memory and evaluate the mask inline.
+// The host selects a query and K/V tile that fits the available shared memory.
+// For tiles below 32 keys, unused score lanes still participate in reductions.
 
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef ATTN_SHUFFLE
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = ATTN_THREADS, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer query_blob
 {
@@ -60,35 +62,26 @@ layout(push_constant) uniform parameter
 }
 p;
 
-#ifndef ATTN_D
-#define ATTN_D 64u
-#endif
-#ifndef ATTN_M
-#define ATTN_M 64u
-#endif
-#ifndef ATTN_N
-#define ATTN_N 64u
-#endif
-#ifndef ATTN_ROWS
-#define ATTN_ROWS 8u
-#endif
 const uint D = ATTN_D;
 const uint M = ATTN_M;
 const uint N = ATTN_N;
-const uint ROWS = ATTN_ROWS;
+const uint SUBGROUPS = ATTN_THREADS / 32u;
+const uint ROWS = M / SUBGROUPS;
 const uint PAIRS = D / 2u;
-const uint KEYS = N / 32u;
+const uint KEYS = (N + 31u) / 32u;
 const uint VALUE_PAIRS = PAIRS / 32u;
 const uint WORDS = D / 4u;
 
 shared uint shared_query[M * PAIRS];
 shared uint shared_key[PAIRS * N];
 shared uint shared_value[N * PAIRS];
-shared float shared_weights[8u * N];
+#ifndef ATTN_SHUFFLE
+shared float shared_weights[SUBGROUPS * N];
+#endif
 
 void load_tile(uint key_base, uint value_base, uint key_offset)
 {
-    for (uint index = gl_LocalInvocationIndex; index < N * WORDS; index += 256u)
+    for (uint index = gl_LocalInvocationIndex; index < N * WORDS; index += ATTN_THREADS)
     {
         const uint row = index / WORDS;
         const uint column = index % WORDS;
@@ -137,7 +130,7 @@ void main()
     const uint key_base = key_value_head * p.key_cstep;
     const uint value_base = key_value_head * p.value_cstep;
 
-    for (uint index = gl_LocalInvocationIndex; index < M * WORDS; index += 256u)
+    for (uint index = gl_LocalInvocationIndex; index < M * WORDS; index += ATTN_THREADS)
     {
         const uint row = index / WORDS;
         const uint column = index % WORDS;
@@ -194,6 +187,11 @@ void main()
             [[unroll]] for (uint k = 0u; k < KEYS; ++k)
             {
                 const uint key_index = lane + 32u * k;
+                if (key_index >= N)
+                {
+                    score[k] = -3.402823466e+38;
+                    continue;
+                }
                 float value = 0.0;
                 [[unroll]] for (uint pair = 0u; pair < PAIRS; ++pair)
                 {
@@ -218,7 +216,10 @@ void main()
             [[unroll]] for (uint k = 0u; k < KEYS; ++k)
             {
                 const float weight = score[k] == -3.402823466e+38 ? 0.0 : exp(score[k] - next_maximum);
-                shared_weights[subgroup * N + lane + 32u * k] = weight;
+#ifndef ATTN_SHUFFLE
+                if (lane + 32u * k < N)
+                    shared_weights[subgroup * N + lane + 32u * k] = weight;
+#endif
                 tile_sum += weight;
             }
             running_sum[r] = running_sum[r] * correction + subgroupAdd(tile_sum);
@@ -228,11 +229,19 @@ void main()
                 acc_even[r * VALUE_PAIRS + pair] *= correction;
                 acc_odd[r * VALUE_PAIRS + pair] *= correction;
             }
+#ifndef ATTN_SHUFFLE
             barrier();
+#endif
 
             [[unroll]] for (uint index = 0u; index < N; ++index)
             {
+#ifdef ATTN_SHUFFLE
+                // One key per active score lane. The cross-subgroup barrier
+                // below still protects the K/V tile from the next load.
+                const float weight = subgroupShuffle(tile_sum, index);
+#else
                 const float weight = shared_weights[subgroup * N + index];
+#endif
                 [[unroll]] for (uint pair = 0u; pair < VALUE_PAIRS; ++pair)
                 {
                     const uint pair_index = lane + 32u * pair;
@@ -241,7 +250,9 @@ void main()
                     acc_odd[r * VALUE_PAIRS + pair] += weight * value.y;
                 }
             }
+#ifndef ATTN_SHUFFLE
             barrier();
+#endif
         }
         barrier();
     }

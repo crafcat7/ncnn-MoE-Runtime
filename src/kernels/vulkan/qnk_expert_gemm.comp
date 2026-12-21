@@ -13,7 +13,9 @@
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint WEIGHT_TYPE = 0u; // 0 = Q4_K, 1 = Q5_K
-layout(constant_id = 1) const uint PASS_MODE = 0u;   // 0 = gate/up, 1 = down
+#ifndef NCNN_QNK_DENSE
+layout(constant_id = 1) const uint PASS_MODE = 0u; // 0 = gate/up, 1 = down
+#endif
 
 layout(binding = 0) readonly buffer W
 { uint weights[]; };
@@ -21,6 +23,24 @@ layout(binding = 1) readonly buffer B
 { vec4 data_b[]; };
 layout(binding = 2) writeonly buffer D
 { float data_d[]; };
+#ifdef NCNN_QNK_DENSE
+// Same dispatch layout as ggml_q8_0_matmul, with a bias instead of the permutation.
+layout(binding = 3) readonly buffer Bias
+{ float bias[]; };
+
+layout(push_constant) uniform parameter
+{
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+    uint output_offset;
+    uint permuted;
+}
+p;
+#else
 layout(binding = 3) readonly buffer T
 { uint tasks[]; };
 layout(binding = 4) readonly buffer R
@@ -40,6 +60,7 @@ layout(push_constant) uniform parameter
     float activation_limit;
 }
 p;
+#endif
 
 const uint BK = 32;
 const uint BM = 64;
@@ -54,10 +75,12 @@ const uint WMITER = 2;
 const uint TM = 4;
 const uint TN = 2;
 const uint WARP = 32;
-const uint SHMEM_STRIDE = 17;
+// Each K pair exposes consecutive output rows to the register tile.
+const uint STRIDE_A = BM + 2u;
+const uint STRIDE_B = BN + 2u;
 
-shared f16vec2 buf_a[BM * SHMEM_STRIDE];
-shared f16vec2 buf_b[BN * SHMEM_STRIDE];
+shared f16vec2 buf_a[STRIDE_A * (BK / 2u)];
+shared f16vec2 buf_b[STRIDE_B * (BK / 2u)];
 
 uint read_word(uint byte_offset)
 {
@@ -107,7 +130,7 @@ const int iq4nl_values[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
 
 void store_a(uint row, uint k_pair, f16vec2 value)
 {
-    buf_a[row * SHMEM_STRIDE + k_pair] = value;
+    buf_a[k_pair * STRIDE_A + row] = value;
 }
 
 void load_a_to_shmem(uint k, uint k_group, uint col, uint output_row, uint expert_base_words)
@@ -195,26 +218,31 @@ void load_a_to_shmem(uint k, uint k_group, uint col, uint output_row, uint exper
     store_a(col, k_group * 2u + 1u, f16vec2(values.z, values.w));
 }
 
+void store_b(uint base, vec4 low, vec4 high)
+{
+    buf_b[base] = f16vec2(low.xy);
+    buf_b[base + STRIDE_B] = f16vec2(low.zw);
+    buf_b[base + 2u * STRIDE_B] = f16vec2(high.xy);
+    buf_b[base + 3u * STRIDE_B] = f16vec2(high.zw);
+}
+
 void load_b_to_shmem(uint k, uint k_group, uint col, uint first_route, uint task_rows)
 {
+    const uint base = k_group * 4u * STRIDE_B + col;
     if (col >= task_rows)
     {
-        buf_b[col * SHMEM_STRIDE + k_group * 4u] = f16vec2(0.0);
-        buf_b[col * SHMEM_STRIDE + k_group * 4u + 1u] = f16vec2(0.0);
-        buf_b[col * SHMEM_STRIDE + k_group * 4u + 2u] = f16vec2(0.0);
-        buf_b[col * SHMEM_STRIDE + k_group * 4u + 3u] = f16vec2(0.0);
+        store_b(base, vec4(0.0), vec4(0.0));
         return;
     }
+#ifdef NCNN_QNK_DENSE
+    const uint input_row = first_route + col;
+#else
     const uint pair = 2u * (first_route + col);
     const uint route = routes[pair];
     const uint input_row = PASS_MODE == 0u ? routes[pair + 1u] : route;
+#endif
     const uint idx = input_row * (p.stride_b >> 3u) + (k >> 3u) + k_group;
-    const vec4 low = data_b[idx * 2u];
-    const vec4 high = data_b[idx * 2u + 1u];
-    buf_b[col * SHMEM_STRIDE + k_group * 4u] = f16vec2(low.xy);
-    buf_b[col * SHMEM_STRIDE + k_group * 4u + 1u] = f16vec2(low.zw);
-    buf_b[col * SHMEM_STRIDE + k_group * 4u + 2u] = f16vec2(high.xy);
-    buf_b[col * SHMEM_STRIDE + k_group * 4u + 3u] = f16vec2(high.zw);
+    store_b(base, data_b[idx * 2u], data_b[idx * 2u + 1u]);
 }
 
 vec2 dot_product_v2(f16vec2 a0, f16vec2 a1, f16vec2 b, vec2 acc)
@@ -245,12 +273,18 @@ void main()
 
     const uint ir = gl_WorkGroupID.x;
     const uint task = gl_WorkGroupID.y;
+#ifdef NCNN_QNK_DENSE
+    const uint first_route = task * BN;
+    const uint task_rows = min(p.N - first_route, BN);
+    const uint expert_base_words = 0u;
+#else
     const uint expert = tasks[task * 4u];
     const uint first_route = tasks[task * 4u + 1u];
     const uint task_rows = tasks[task * 4u + 2u];
     const uint expert_base_words = PASS_MODE == 0u ? expert * p.gate_stride
                                                    : p.down_weights + expert * p.down_stride;
     const uint bias_base_words = expert_base_words + (PASS_MODE == 0u ? p.gate_bias : p.down_bias);
+#endif
     const uint n_limit = min(task_rows, BN);
     const bool warp_has_rows = warp_c * WN < n_limit;
 
@@ -280,13 +314,13 @@ void main()
                 [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
                 {
                     [[unroll]] for (uint j = 0; j < TM; j++)
-                        cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
+                        cache_a[wsir * TM + j] = buf_a[i * STRIDE_A + warp_r * WM + wsir * WSUBM + tiwr * TM + j];
                 }
                 [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
                 {
                     [[unroll]] for (uint cc = 0; cc < TN; cc++)
                     {
-                        const f16vec2 cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
+                        const f16vec2 cache_b = buf_b[i * STRIDE_B + warp_c * WN + wsic * WSUBN + tiwc * TN + cc];
                         [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
                         {
                             [[unroll]] for (uint cr = 0; cr < TM / 2u; cr++)
@@ -318,7 +352,11 @@ void main()
                 const uint row = dc_warp + cc;
                 if (row >= task_rows)
                     continue;
+#ifdef NCNN_QNK_DENSE
+                const uint route = first_route + row;
+#else
                 const uint route = routes[2u * (first_route + row)];
+#endif
                 [[unroll]] for (uint cr = 0; cr < TM / 2u; cr++)
                 {
                     const uint m = dr_warp + 2u * cr;
@@ -326,6 +364,11 @@ void main()
                         continue;
                     const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2u)
                                           + wsir * (TM / 2u) + cr;
+#ifdef NCNN_QNK_DENSE
+                    const uint dst = route * p.stride_d + p.output_offset + m;
+                    data_d[dst] = sums[sums_idx].x + bias[m];
+                    data_d[dst + 1u] = sums[sums_idx].y + bias[m + 1u];
+#else
                     if (PASS_MODE == 0u)
                     {
                         float gate = sums[sums_idx].x + uintBitsToFloat(weights[bias_base_words + m]);
@@ -342,6 +385,7 @@ void main()
                         data_d[route * p.stride_d + m] = sums[sums_idx].x + uintBitsToFloat(weights[bias_base_words + m]);
                         data_d[route * p.stride_d + m + 1u] = sums[sums_idx].y + uintBitsToFloat(weights[bias_base_words + m + 1u]);
                     }
+#endif
                 }
             }
         }

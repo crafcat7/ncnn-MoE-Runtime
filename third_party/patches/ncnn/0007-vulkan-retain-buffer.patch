@@ -1,0 +1,53 @@
+diff --git a/src/command.h b/src/command.h
+--- a/src/command.h
++++ b/src/command.h
+@@ -109,6 +109,9 @@
+ #endif // __ANDROID_API__ >= 26
+ #endif // NCNN_PLATFORM_API
+ 
++    // Keep a buffer alive until completion or a reset that discards the recording.
++    void retain_buffer(const VkMat& buffer);
++
+     int submit();
+     // Caller exclusively owns this compute-family queue through completion.
+     // The command does not acquire or reclaim a borrowed queue.
+diff --git a/src/command.cpp b/src/command.cpp
+--- a/src/command.cpp
++++ b/src/command.cpp
+@@ -62,6 +62,7 @@
+     VkFence compute_command_fence;
+ 
+     std::vector<VkMat> upload_staging_buffers;
++    std::vector<VkMat> retained_buffers;
+     std::vector<VkMat> download_post_buffers;
+     std::vector<Mat> download_post_mats_fp16;
+     std::vector<Mat> download_post_mats;
+@@ -2176,6 +2177,12 @@
+ #endif // __ANDROID_API__ >= 26
+ #endif // NCNN_PLATFORM_API
+ 
++void VkCompute::retain_buffer(const VkMat& buffer)
++{
++    if (!buffer.empty() && (d->retained_buffers.empty() || d->retained_buffers.back().data != buffer.data))
++        d->retained_buffers.push_back(buffer);
++}
++
+ int VkCompute::submit()
+ {
+     return submit(0);
+@@ -2408,6 +2415,7 @@
+     d->delayed_image_barriers.clear();
+     d->delayed_buffer_barrier_batches.clear();
+ 
++    d->retained_buffers.clear();
+     d->pending_dispatch_total = 0;
+     d->submitted = false;
+ 
+@@ -2429,6 +2437,7 @@
+         return -1;
+     }
+ 
++    d->retained_buffers.clear();
+     d->upload_staging_buffers.clear();
+     d->download_post_buffers.clear();
+     d->download_post_mats_fp16.clear();

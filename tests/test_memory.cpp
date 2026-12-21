@@ -724,12 +724,49 @@ static int test_delta_segments(VkGraphAllocator& pool, size_t page)
     return 0;
 }
 
+static int test_cm2_scratch(VulkanContext& context)
+{
+    auto* kv = context.kv_allocator();
+    const uint64_t initial = kv->usage().live_bytes;
+    ncnn::VkCompute cmd(context.device());
+    ncnn::Option opt = make_vk_opt(context);
+    opt.blob_vkallocator = kv;
+    opt.staging_vkallocator = context.staging_allocator();
+
+    // Record a round trip, then grow the scratch before submitting the copies.
+    ncnn::Mat input(1024, sizeof(float));
+    input.fill(3.0f);
+    ncnn::Mat output;
+    auto small = context.cm2_scratch(cmd, input.w, 0, sizeof(float));
+    TEST_CHECK(!small.empty());
+    const uint64_t bytes = small.buffer_capacity();
+    cmd.record_clone(input, small, opt);
+    cmd.record_clone(small, output, opt);
+    small.release();
+
+    auto large = context.cm2_scratch(cmd, 1024, 16, sizeof(uint16_t));
+    TEST_CHECK(!large.empty() && kv->usage().live_bytes == initial + bytes + large.buffer_capacity());
+    TEST_CHECK(submit_wait(cmd, context.device()) == 0);
+    TEST_CHECK(!output.empty() && output[0] == 3.0f && output[input.w - 1] == 3.0f);
+    TEST_CHECK(kv->usage().live_bytes == initial + large.buffer_capacity());
+
+    // Discarding a recording must also release its old scratch.
+    TEST_CHECK(cmd.reset() == 0);
+    large.release();
+    TEST_CHECK(!context.cm2_scratch(cmd, 1024, 16, sizeof(uint16_t)).empty());
+    auto next = context.cm2_scratch(cmd, 1024, 32, sizeof(uint16_t));
+    TEST_CHECK(!next.empty() && cmd.reset() == 0);
+    TEST_CHECK(kv->usage().live_bytes == initial + next.buffer_capacity());
+    return 0;
+}
+
 static int test_pools(uint32_t device)
 {
     CompiledModel model;
     model.vulkan_runtime = create_vulkan_runtime();
     auto context = VulkanContext::acquire(device, model.vulkan_runtime, model.opt.optimization_flags);
     TEST_CHECK(context);
+    TEST_CHECK(test_cm2_scratch(*context) == 0);
     VkGraphAllocator pool(context->device());
     TEST_CHECK(test_ffn_workspace(pool, context->device()->info.buffer_offset_alignment()) == 0);
     const size_t page = std::max<size_t>(graph_page_size, context->device()->info.buffer_offset_alignment());

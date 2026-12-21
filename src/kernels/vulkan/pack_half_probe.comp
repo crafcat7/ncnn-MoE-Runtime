@@ -1,0 +1,23 @@
+#version 450
+
+// Evaluate both signs of ties (even and odd), their neighbours, the
+// subnormal/normal transition, and the overflow threshold on this driver.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) writeonly buffer result_blob
+{
+    uint result[];
+};
+
+#include "f32_to_f16.glsl"
+
+void main()
+{
+    const uint i = gl_LocalInvocationIndex;
+    const uint edges[8] = uint[8](0x00000000u, 0x33000000u, 0x33c00000u, 0x387fe000u,
+                                  0x3f801000u, 0x3f803000u, 0x477ff000u, 0x7f800000u);
+    const uint base = edges[i >> 4u];
+    const uint bits = base == 0u || base == 0x7f800000u ? base : base + (i & 15u) - 8u;
+    const float x = uintBitsToFloat(bits);
+    const uint expected = f32_to_f16_rne(x) | (f32_to_f16_rne(-x) << 16u);
+    result[i] = packHalf2x16(vec2(x, -x)) == expected ? 1u : 0u;
+}
