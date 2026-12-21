@@ -66,5 +66,5 @@ Nemotron-Labs-Image uses the native L24SQ encoder and decoder. Its
 `Nemotron-Labs-Image-Tokenizer/` subdirectory must contain `config.json` and
 `model.safetensors`. Both dimensions passed to `--size` must be multiples of 16.
 
-In `chat`, attach files with `/img`, `/video` or `/audio` before sending a prompt.
+In `chat`, attach files with `/image`, `/video` or `/audio` before sending a prompt.
 Use `/gen 1024x1024 A red fox` with an image generation model.

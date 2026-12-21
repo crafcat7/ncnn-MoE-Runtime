@@ -48,7 +48,7 @@ from tools.worker_client import (
 _LARGE_IMAGE_TOKENS = 8192
 _SUGGESTED_GPU_CACHE_MB = 2000
 _COMMANDS = (
-    "/gen", "/img", "/video", "/audio", "/size", "/think", "/open", "/save", "/stats",
+    "/gen", "/image", "/video", "/audio", "/size", "/think", "/open", "/save", "/stats",
     "/reasoning", "/context", "/compact", "/reset", "/new", "/sessions", "/clear", "/help", "/quit",
 )
 
@@ -703,7 +703,7 @@ class ConversationApp:
         return (
             "Commands:\n"
             "  /gen [WxH] <prompt>   Generate an image via L24SQ-ViT (e.g. /gen 1024x1024 A fox)\n"
-            "  /img <path>           Attach an input image for next prompt (/img clear to drop)\n"
+            "  /image <path>           Attach an input image for next prompt (/image clear to drop)\n"
             "  /video <path>         Attach a GIF, frame folder, or video (/video clear to drop)\n"
             "  /audio <path>         Attach a WAV or audio clip (/audio clear to drop)\n"
             f"  /size WxH             Set default image size (presets: {', '.join(RECOMMENDED_IMAGE_SIZES)})\n"
@@ -784,8 +784,8 @@ class ConversationApp:
             print(self._help_text())
         elif cmd == "/gen":
             self._command_gen(parts, rest)
-        elif cmd in {"/img", "/video", "/audio"}:
-            kind = {"/img": "image", "/video": "video", "/audio": "audio"}[cmd]
+        elif cmd in {"/image", "/video", "/audio"}:
+            kind = {"/image": "image", "/video": "video", "/audio": "audio"}[cmd]
             self._command_attach(kind, parts, rest)
         elif cmd == "/size":
             self._command_size(parts)
