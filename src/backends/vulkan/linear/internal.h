@@ -167,12 +167,8 @@ public:
     uint32_t output_columns = 0;
     uint32_t block_count = 0;
 
-    NCNN_MOE_NODISCARD bool record_projection(const ncnn::VkMat& input,
-                                              ncnn::VkMat& output,
-                                              uint32_t token_count,
-                                              ncnn::VkCompute& command,
-                                              std::vector<ncnn::VkMat>& bindings,
-                                              std::vector<ncnn::vk_constant_type>& constants) const;
+    void record_projection(const ncnn::VkMat& input, ncnn::VkMat& output,
+                           uint32_t token_count, ncnn::VkCompute& command) const;
     NCNN_MOE_NODISCARD bool record_tile(const ncnn::VkMat& input,
                                         ncnn::VkMat& output,
                                         uint32_t rows,
@@ -280,6 +276,8 @@ public:
 class QnkLinear_vulkan::Implementation
 {
 public:
+    // The factory shares this allocation with uploads through an aliasing pointer.
+    QnkLinear_vulkan op{this};
     std::shared_ptr<VulkanContext> vulkan_context;
     std::unique_ptr<ncnn::VkWeightAllocator> weight_allocator;
     std::unique_ptr<ncnn::VkWeightStagingAllocator> weight_staging_allocator;
@@ -330,6 +328,8 @@ public:
 class QnkExpert_vulkan::Implementation
 {
 public:
+    // The factory shares this allocation with uploads through an aliasing pointer.
+    QnkExpert_vulkan op{this};
     std::unique_ptr<VkFfnPlan> ffn_plan;
     std::shared_ptr<VulkanContext> vulkan_context;
     std::shared_ptr<QnkLinear_vulkan> gate_up;

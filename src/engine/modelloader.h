@@ -26,8 +26,8 @@ public:
 private:
     NCNN_MOE_NODISCARD Result<void> validate_option();
     NCNN_MOE_NODISCARD Result<void> resolve_gpu_devices();
-    NCNN_MOE_NODISCARD Result<WeightMapping> load_weights(const FilePath& model_path);
-    NCNN_MOE_NODISCARD Result<void> compile_model(WeightMapping&& weights);
+    NCNN_MOE_NODISCARD Result<WeightMapping> load_weights(const FilePath& model_path, std::vector<MappedExpert>& experts);
+    NCNN_MOE_NODISCARD Result<void> compile_model(const FilePath& model_path);
     NCNN_MOE_NODISCARD Result<void> configure_expert_cache();
 #if NCNN_MOE_WITH_VULKAN
     NCNN_MOE_NODISCARD Result<void> configure_gpu_cache(std::shared_ptr<ExpertVictimCache>& victim_cache);

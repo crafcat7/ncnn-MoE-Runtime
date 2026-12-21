@@ -120,6 +120,27 @@ endif()
 # ==============================================================================
 # Runtime library
 # ==============================================================================
+# Model and package readers share the cold-path compile options.
+set(NCNN_MOE_MODEL_SOURCES
+    src/models/modeladapter.cpp
+    src/models/modeladapter_gptoss.cpp
+    src/models/modeladapter_deepseekv4.cpp
+    src/models/modeladapter_gemma4.cpp
+    src/models/modeladapter_qwen3.cpp
+    src/models/modeladapter_qwen3_5.cpp
+    src/models/modeladapter_qwen4exp.cpp
+    src/models/modeladapter_phimoe.cpp
+    src/models/modeladapter_ling.cpp
+    src/models/modeladapter_nemotronh.cpp
+    src/models/safetensors.cpp
+    src/models/gguf.cpp
+    src/models/ggufmodel.cpp
+    src/models/ggufmodel_gptoss.cpp
+    src/models/ggufmodel_qwen.cpp
+    src/models/ggufmodel_qwen3.cpp
+    src/models/tokenizer.cpp
+)
+
 # Runtime sources (Vulkan backend or stub.cpp is attached after NCNN_MOE_WITH_VULKAN resolves).
 set(NCNN_MOE_SOURCES
     src/backends/capabilities.cpp
@@ -184,24 +205,7 @@ set(NCNN_MOE_SOURCES
     src/kernels/cpu/scalar/qnk_scalar.cpp
     src/kernels/cpu/x86/register_x86.cpp
     src/kernels/cpu/arm/register_arm.cpp
-    # Models and package I/O
-    src/models/modeladapter.cpp
-    src/models/modeladapter_gptoss.cpp
-    src/models/modeladapter_deepseekv4.cpp
-    src/models/modeladapter_gemma4.cpp
-    src/models/modeladapter_qwen3.cpp
-    src/models/modeladapter_qwen3_5.cpp
-    src/models/modeladapter_qwen4exp.cpp
-    src/models/modeladapter_phimoe.cpp
-    src/models/modeladapter_ling.cpp
-    src/models/modeladapter_nemotronh.cpp
-    src/models/safetensors.cpp
-    src/models/gguf.cpp
-    src/models/ggufmodel.cpp
-    src/models/ggufmodel_gptoss.cpp
-    src/models/ggufmodel_qwen.cpp
-    src/models/ggufmodel_qwen3.cpp
-    src/models/tokenizer.cpp
+    ${NCNN_MOE_MODEL_SOURCES}
     # Storage
     src/storage/expertcache.cpp
     src/storage/expertresidency.cpp
@@ -230,23 +234,7 @@ if(NCNN_MOE_SIZE_OPTIMIZE_COLD_PATHS AND NOT NCNN_MOE_OPT_LEVEL STREQUAL "O0")
         src/graph/graphmemory.cpp
         src/graph/memoryplan.cpp
         src/graph/resourceplan.cpp
-        src/models/gguf.cpp
-        src/models/ggufmodel.cpp
-        src/models/ggufmodel_gptoss.cpp
-        src/models/ggufmodel_qwen.cpp
-        src/models/ggufmodel_qwen3.cpp
-        src/models/modeladapter.cpp
-        src/models/modeladapter_deepseekv4.cpp
-        src/models/modeladapter_gemma4.cpp
-        src/models/modeladapter_gptoss.cpp
-        src/models/modeladapter_ling.cpp
-        src/models/modeladapter_nemotronh.cpp
-        src/models/modeladapter_phimoe.cpp
-        src/models/modeladapter_qwen3.cpp
-        src/models/modeladapter_qwen3_5.cpp
-        src/models/modeladapter_qwen4exp.cpp
-        src/models/safetensors.cpp
-        src/models/tokenizer.cpp
+        ${NCNN_MOE_MODEL_SOURCES}
         src/storage/mappedfile.cpp
         src/storage/weightstore.cpp
     )

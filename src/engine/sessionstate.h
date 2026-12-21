@@ -1,6 +1,7 @@
 #ifndef NCNN_MOE_SESSIONSTATE_H
 #define NCNN_MOE_SESSIONSTATE_H
 
+#include "backends/vulkan/core/tensor.h"
 #include "backends/vulkan/layer/attention_vulkan.h"
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
 #include "backends/vulkan/net/latent_layer.h"
@@ -48,7 +49,7 @@ struct ExpertState
     ExpertBatch batch;
     ActivationBuffer input;
     ActivationBuffer output;
-    std::shared_ptr<DeviceTensor_vulkan> device_output;
+    DeviceTensor_vulkan device_output;
     ExpertCacheLease lease;
     uint64_t cache_wait_us = 0;
 
@@ -131,9 +132,8 @@ struct ExpertScratch
     // Final arrays are consumed synchronously before the next wait. Pending
     // submissions keep their own reservations and never borrow this storage.
     std::vector<ExpertStatus> backend_results;
-    // Retain wave capacity across calls and release owners after execution.
+    // The upload takes ownership of the requested weights at submission.
     std::vector<ExpertDemandRequest> wave_demands;
-    std::vector<std::shared_ptr<const void>> prepared_pins;
     std::vector<MoeCombineInput_vulkan> combine_inputs;
     std::vector<ExpertRoute> identity_routes;
     // Nonempty only when the backend published all routed rows.

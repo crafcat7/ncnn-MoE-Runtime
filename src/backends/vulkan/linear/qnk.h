@@ -18,7 +18,8 @@ NCNN_MOE_NODISCARD TensorData qnk_view(const TensorData& matrix);
 class QnkLinear_vulkan
 {
 public:
-    ~QnkLinear_vulkan();
+    QnkLinear_vulkan(const QnkLinear_vulkan&) = delete;
+    QnkLinear_vulkan& operator=(const QnkLinear_vulkan&) = delete;
 
     NCNN_MOE_NODISCARD static uint64_t storage_bytes(const TensorData& matrix, uint64_t alignment) noexcept;
     // Standalone projections may unpack low-bit codes at load time; experts keep native blocks.
@@ -90,14 +91,17 @@ private:
 
     class Implementation;
 
-    QnkLinear_vulkan();
-    std::unique_ptr<Implementation> d;
+    explicit QnkLinear_vulkan(Implementation* impl) : d(impl)
+    {
+    }
+    Implementation* const d;
 };
 
 class QnkExpert_vulkan
 {
 public:
-    ~QnkExpert_vulkan();
+    QnkExpert_vulkan(const QnkExpert_vulkan&) = delete;
+    QnkExpert_vulkan& operator=(const QnkExpert_vulkan&) = delete;
 
     NCNN_MOE_NODISCARD static std::shared_ptr<QnkExpert_vulkan> create(const TensorData& gate_up,
                                                                        const TensorData* gate_up_bias,
@@ -199,8 +203,10 @@ private:
 
     class Implementation;
 
-    QnkExpert_vulkan();
-    std::unique_ptr<Implementation> d;
+    explicit QnkExpert_vulkan(Implementation* impl) : d(impl)
+    {
+    }
+    Implementation* const d;
 };
 
 #if NCNN_MOE_WITH_VULKAN

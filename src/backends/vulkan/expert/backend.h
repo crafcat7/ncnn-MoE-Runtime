@@ -9,6 +9,7 @@
 #include "ncnn/moe/compat.h"
 
 #if NCNN_MOE_WITH_VULKAN
+#include "backends/vulkan/core/tensor.h"
 #include "backends/vulkan/linear/qnk.h"
 #include <mat.h>
 
@@ -273,11 +274,11 @@ private:
         struct Target
         {
             ActivationBuffer* output;
-            std::shared_ptr<DeviceTensor_vulkan>* device_output;
+            DeviceTensor_vulkan* device_output;
             ActivationBuffer* aggregate;
             uint8_t* completed;
             ActivationBuffer host;
-            std::shared_ptr<DeviceTensor_vulkan> device;
+            DeviceTensor_vulkan device;
             uint8_t routed;
         };
 

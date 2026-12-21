@@ -11,89 +11,56 @@
 namespace ncnn {
 namespace moe {
 
-static Result<void> inspect_gpt_oss_experts(const SafetensorsArchive& archive,
-                                            const std::string& source, MoeDescriptor& moe)
+static bool has_blocks(const SafetensorsArchive& archive, const std::string& source)
 {
-    const auto* gguf_gate = archive.find(source + "0.gate_proj.weight");
-    if (gguf_gate && gguf_gate->ggml_type == 39)
+    return archive.contains_tensor(source + "gate_up_proj_blocks")
+           || archive.contains_tensor(source + "0.gate_up_proj_blocks");
+}
+
+static Result<void> read_gpt_oss_experts(const SafetensorsArchive& archive, const std::string& source, MoeDescriptor& moe)
+{
+    if (!has_blocks(archive, source))
+        return read_experts(archive, source, moe, mlp_projections, /*mixed=*/true);
+
+    std::string key;
+    key.reserve(source.size() + 32);
+    for (uint32_t i = 0; i < moe.expert_count; ++i)
     {
-        for (uint32_t expert_id = 0; expert_id < moe.expert_count; ++expert_id)
-        {
-            const std::string expert = source + std::to_string(expert_id) + ".";
-            for (const char* role : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"})
-            {
-                const auto* info = archive.find(expert + role);
-                if (!info || info->ggml_type != 39)
-                    return Error{ErrorCode::InvalidModel, "inconsistent GPT-OSS GGUF MXFP4 projections: " + expert};
-            }
-            if (archive.contains_tensor(expert + "gate_up_proj.weight") || archive.find(expert + "gate_up_proj_blocks"))
-                return Error{ErrorCode::InvalidModel, "duplicate GPT-OSS GGUF Expert projections: " + expert};
-        }
-        moe.layout = ExpertLayout::InterleavedGateUpDown;
-        moe.expert_weight_dtype = DType::MxFp4;
-        return {};
+        key.assign(source).append(std::to_string(i)).append(".");
+        const size_t base = key.size();
+        if (archive.contains_tensor(key.append("gate_up_proj.weight"))
+            || archive.contains_tensor(key.replace(base, std::string::npos, "gate_proj.weight"))
+            || archive.contains_tensor(key.replace(base, std::string::npos, "up_proj.weight")))
+            return Error{ErrorCode::InvalidModel, "duplicate GPT-OSS Expert projection encodings: " + key};
     }
-    const bool official = archive.find(source + "gate_up_proj_blocks") != nullptr
-                          || archive.find(source + "0.gate_up_proj_blocks") != nullptr;
-    if (official)
-    {
-        moe.layout = ExpertLayout::InterleavedGateUpDown;
-        moe.expert_weight_dtype = DType::MxFp4;
-        for (uint32_t expert_id = 0; expert_id < moe.expert_count; ++expert_id)
-        {
-            const std::string expert = source + std::to_string(expert_id) + ".";
-            if (archive.contains_tensor(expert + "gate_up_proj.weight")
-                || archive.contains_tensor(expert + "gate_proj.weight")
-                || archive.contains_tensor(expert + "up_proj.weight"))
-                return Error{ErrorCode::InvalidModel, "duplicate GPT-OSS Expert projection encodings: " + expert};
-        }
-        return {};
-    }
-    const bool fused = archive.contains_tensor(source + "0.gate_up_proj.weight");
-    moe.layout = fused ? ExpertLayout::InterleavedGateUpDown : ExpertLayout::GateUpDown;
-    moe.expert_weight_dtype = DType::BFloat16;
-    static const char* const fused_projections[] = {"gate_up_proj", "down_proj"};
-    static const char* const separate_projections[] = {"gate_proj", "up_proj", "down_proj"};
-    const char* const* projections = fused ? fused_projections : separate_projections;
-    const size_t projection_count = fused ? 2 : 3;
-    for (uint32_t expert_id = 0; expert_id < moe.expert_count; ++expert_id)
-    {
-        const std::string expert = source + std::to_string(expert_id) + ".";
-        if (archive.contains_tensor(expert + "gate_up_proj.weight") != fused
-            || (fused && (archive.contains_tensor(expert + "gate_proj.weight") || archive.contains_tensor(expert + "up_proj.weight"))))
-            return Error{ErrorCode::InvalidModel, "inconsistent GPT-OSS Expert projection layout: " + expert};
-        for (size_t projection_index = 0; projection_index < projection_count; ++projection_index)
-        {
-            auto dtype = archive.tensor_dtype(expert + projections[projection_index] + ".weight");
-            if (!dtype)
-                return dtype.error();
-            // The compiler validates each projection independently. This is
-            // only the descriptor's memory-planning estimate for mixed banks.
-            if (expert_id == 0 && projection_index == 0)
-                moe.expert_weight_dtype = dtype.value();
-        }
-    }
+    moe.layout = ExpertLayout::InterleavedGateUpDown;
+    moe.expert_weight_dtype = DType::MxFp4;
     return {};
 }
 
 static Result<void> add_gpt_oss_expert_bias(WeightMapping& mapping, const SafetensorsArchive& archive,
-                                            const std::string& source, const std::string& target,
+                                            std::string& key, const std::string& target,
+                                            const SafetensorsArchive::Bank& gate_bias, const SafetensorsArchive::Bank& down_bias,
                                             uint32_t expert_id, uint32_t intermediate_size, uint32_t hidden_size,
                                             ExpertLayout layout)
 {
-    const std::string expert = source + std::to_string(expert_id) + ".";
+    const size_t base = key.size();
+    const auto name = [&](const char* suffix) -> const std::string& {
+        return key.replace(base, std::string::npos, suffix);
+    };
     const bool separate = layout == ExpertLayout::GateUpDown;
-    if (!separate && archive.contains_tensor(expert + "gate_proj.bias") && archive.contains_tensor(expert + "up_proj.bias"))
+    const bool gate_bias_found = archive.contains_tensor(name("gate_proj.bias"));
+    if (!separate && gate_bias_found && archive.contains_tensor(name("up_proj.bias")))
     {
-        auto gate = archive.load_tensor(expert + "gate_proj.bias");
-        auto up = archive.load_tensor(expert + "up_proj.bias");
+        auto gate = archive.load_tensor(name("gate_proj.bias"));
+        auto up = archive.load_tensor(name("up_proj.bias"));
         if (!gate)
             return gate.error();
         if (!up)
             return up.error();
         if (gate.value().dtype != DType::BFloat16 || up.value().dtype != DType::BFloat16
-            || gate.value().shape != std::vector<uint32_t>{intermediate_size} || up.value().shape != gate.value().shape)
-            return Error{ErrorCode::InvalidModel, "invalid GPT-OSS GGUF Expert bias shape: " + expert};
+            || gate.value().shape.size() != 1 || gate.value().shape[0] != intermediate_size || up.value().shape != gate.value().shape)
+            return Error{ErrorCode::InvalidModel, "invalid GPT-OSS GGUF Expert bias shape: " + key};
         TensorData fused;
         fused.dtype = DType::BFloat16;
         fused.shape = {intermediate_size * 2};
@@ -105,20 +72,20 @@ static Result<void> add_gpt_oss_expert_bias(WeightMapping& mapping, const Safete
         }
         mapping.emplace(target + "gate_up.bias", std::move(fused));
     }
-    else if (separate && (archive.contains_tensor(expert + "gate_proj.bias") || archive.contains_tensor(expert + "up_proj.bias")))
+    else if (separate && (gate_bias_found || archive.contains_tensor(name("up_proj.bias"))))
     {
-        auto status = add_tensor(mapping, archive, target + "gate.bias", expert + "gate_proj.bias");
+        auto status = add_tensor(mapping, archive, target + "gate.bias", name("gate_proj.bias"));
         if (!status)
             return status.error();
-        status = add_tensor(mapping, archive, target + "up.bias", expert + "up_proj.bias");
+        status = add_tensor(mapping, archive, target + "up.bias", name("up_proj.bias"));
         if (!status)
             return status.error();
     }
     else
     {
-        auto bias = archive.contains_tensor(expert + "gate_up_proj.bias")
-                        ? archive.load_tensor(expert + "gate_up_proj.bias")
-                        : archive.load_bfloat16_slice(source + "gate_up_proj_bias", expert_id, {intermediate_size * 2});
+        auto bias = archive.contains_tensor(name("gate_up_proj.bias"))
+                        ? archive.load_tensor(key)
+                        : archive.load_bfloat16_slice(gate_bias, expert_id, {intermediate_size * 2});
         if (!bias)
             return bias.error();
         if (!separate)
@@ -126,9 +93,9 @@ static Result<void> add_gpt_oss_expert_bias(WeightMapping& mapping, const Safete
         else
         {
             const TensorData& packed = bias.value();
-            if (packed.dtype != DType::BFloat16 || packed.shape != std::vector<uint32_t>{intermediate_size * 2}
+            if (packed.dtype != DType::BFloat16 || packed.shape.size() != 1 || packed.shape[0] != intermediate_size * 2
                 || packed.bfloat16_values().size() != static_cast<uint64_t>(intermediate_size) * 2)
-                return Error{ErrorCode::InvalidModel, "invalid GPT-OSS interleaved Expert bias: " + expert};
+                return Error{ErrorCode::InvalidModel, "invalid GPT-OSS interleaved Expert bias: " + key};
             TensorData gate;
             gate.dtype = DType::BFloat16;
             gate.shape = {intermediate_size};
@@ -143,9 +110,13 @@ static Result<void> add_gpt_oss_expert_bias(WeightMapping& mapping, const Safete
             mapping.emplace(target + "up.bias", std::move(up));
         }
     }
-    if (archive.contains_tensor(expert + "down_proj.bias"))
-        return add_tensor(mapping, archive, target + "down.bias", expert + "down_proj.bias");
-    return add_bfloat16_slice(mapping, archive, target + "down.bias", source + "down_proj_bias", expert_id, {hidden_size});
+    auto down = archive.contains_tensor(name("down_proj.bias"))
+                    ? archive.load_tensor(key)
+                    : archive.load_bfloat16_slice(down_bias, expert_id, {hidden_size});
+    if (!down)
+        return down.error();
+    mapping.emplace(target + "down.bias", std::move(down).value());
+    return {};
 }
 
 bool GptOssModelAdapter::can_load(const ModelManifest& manifest) const
@@ -158,33 +129,11 @@ Result<MoeModelDescriptor> GptOssModelAdapter::parse_model(const ModelPackage& p
     if (package.manifest.model_type != "gpt_oss")
         return Error{ErrorCode::UnsupportedModel, "unsupported built-in model_type: " + package.manifest.model_type};
     const std::string& json = package.manifest.raw_json;
-    auto vocabulary_size = read_manifest_uint32(json, "vocab_size");
-    if (!vocabulary_size)
-        return vocabulary_size.error();
-    auto hidden_size = read_manifest_uint32(json, "hidden_size");
-    if (!hidden_size)
-        return hidden_size.error();
-    auto intermediate_size = read_manifest_uint32(json, "intermediate_size");
-    if (!intermediate_size)
-        return intermediate_size.error();
-    auto layer_count = read_manifest_uint32(json, "num_hidden_layers");
+    MoeModelDescriptor descriptor;
+    descriptor.model_type = "gpt_oss";
+    auto layer_count = read_dimensions(json, descriptor, "", "intermediate_size", "num_local_experts", "experts_per_token");
     if (!layer_count)
         return layer_count.error();
-    auto expert_count = read_manifest_uint32(json, "num_local_experts");
-    if (!expert_count)
-        return expert_count.error();
-    auto top_k = read_manifest_uint32(json, "experts_per_token");
-    if (!top_k)
-        return top_k.error();
-    auto attention_head_count = read_manifest_uint32(json, "num_attention_heads");
-    if (!attention_head_count)
-        return attention_head_count.error();
-    auto kv_head_count = read_manifest_uint32(json, "num_key_value_heads");
-    if (!kv_head_count)
-        return kv_head_count.error();
-    auto head_dimension = read_manifest_uint32(json, "head_dim");
-    if (!head_dimension)
-        return head_dimension.error();
     auto sliding_window = read_manifest_uint32(json, "sliding_window");
     if (!sliding_window)
         return sliding_window.error();
@@ -195,18 +144,6 @@ Result<MoeModelDescriptor> GptOssModelAdapter::parse_model(const ModelPackage& p
     if (!max_context_length)
         return max_context_length.error();
 
-    MoeModelDescriptor descriptor;
-    descriptor.model_type = "gpt_oss";
-    descriptor.vocabulary_size = vocabulary_size.value();
-    descriptor.hidden_size = hidden_size.value();
-    descriptor.intermediate_size = intermediate_size.value();
-    descriptor.attention_head_count = attention_head_count.value();
-    descriptor.kv_head_count = kv_head_count.value();
-    descriptor.head_dimension = head_dimension.value();
-    descriptor.expert_count = expert_count.value();
-    descriptor.experts_per_token = top_k.value();
-    descriptor.activation_dtype = DType::BFloat16;
-    descriptor.kv_cache_dtype = DType::BFloat16;
     descriptor.norm_epsilon = optional_manifest_float(json, "rms_norm_eps", 1e-5f);
 
     MoeDescriptor moe;
@@ -268,7 +205,7 @@ Result<MoeModelDescriptor> GptOssModelAdapter::parse_model(const ModelPackage& p
         layer.moe = moe;
         if (archive)
         {
-            auto status = inspect_gpt_oss_experts(*archive, "model.layers." + std::to_string(layer_id) + ".mlp.experts.", layer.moe);
+            auto status = read_gpt_oss_experts(*archive, "model.layers." + std::to_string(layer_id) + ".mlp.experts.", layer.moe);
             if (!status)
                 return status.error();
         }
@@ -280,6 +217,7 @@ Result<WeightMapping> GptOssModelAdapter::map_weights(const ModelPackage& packag
 {
     if (descriptor.model_type != "gpt_oss")
         return Error{ErrorCode::UnsupportedModel, "unsupported built-in model_type: " + descriptor.model_type};
+    const bool indexed = has_index();
     auto opened = open_weights(package);
     if (!opened)
         return opened.error();
@@ -287,13 +225,6 @@ Result<WeightMapping> GptOssModelAdapter::map_weights(const ModelPackage& packag
     uint32_t expert_load_flags = 0;
     if (has_flag(package.flags, ModelPackageDeferMxfp4Experts))
         expert_load_flags |= SafetensorLoadDeferMxfp4Data;
-    static const std::pair<const char*, const char*> fused_projections[] = {
-        {"gate_up", "gate_up_proj"},
-        {"down", "down_proj"}};
-    static const std::pair<const char*, const char*> separate_projections[] = {
-        {"gate", "gate_proj"},
-        {"up", "up_proj"},
-        {"down", "down_proj"}};
     WeightMapping mapping;
 
     auto status = add_tensor(mapping, archive, "token_embedding.weight", "model.embed_tokens.weight");
@@ -307,41 +238,27 @@ Result<WeightMapping> GptOssModelAdapter::map_weights(const ModelPackage& packag
         status = add_tensor(mapping, archive, target + "pre_attention_norm.weight", source + "input_layernorm.weight");
         if (!status)
             return status.error();
-        status = add_tensor(mapping, archive, target + "attention.query.weight", source + "self_attn.q_proj.weight");
-        if (!status)
-            return status.error();
-        if (has_flag(descriptor.layers[layer_id].attention.flags, AttentionDescriptorBias))
+        static const std::pair<const char*, const char*> projections[] = {
+            {"attention.query.", "self_attn.q_proj."},
+            {"attention.key.", "self_attn.k_proj."},
+            {"attention.value.", "self_attn.v_proj."},
+            {"attention.output.", "self_attn.o_proj."}};
+        const bool bias = has_flag(descriptor.layers[layer_id].attention.flags, AttentionDescriptorBias);
+        std::string src;
+        src.reserve(source.size() + 32);
+        for (const auto& proj : projections)
         {
-            status = add_tensor(mapping, archive, target + "attention.query.bias", source + "self_attn.q_proj.bias");
+            src.assign(source).append(proj.second);
+            const size_t base = src.size();
+            status = add_tensor(mapping, archive, target + proj.first + "weight", src.append("weight"));
             if (!status)
                 return status.error();
-        }
-        status = add_tensor(mapping, archive, target + "attention.key.weight", source + "self_attn.k_proj.weight");
-        if (!status)
-            return status.error();
-        if (has_flag(descriptor.layers[layer_id].attention.flags, AttentionDescriptorBias))
-        {
-            status = add_tensor(mapping, archive, target + "attention.key.bias", source + "self_attn.k_proj.bias");
-            if (!status)
-                return status.error();
-        }
-        status = add_tensor(mapping, archive, target + "attention.value.weight", source + "self_attn.v_proj.weight");
-        if (!status)
-            return status.error();
-        if (has_flag(descriptor.layers[layer_id].attention.flags, AttentionDescriptorBias))
-        {
-            status = add_tensor(mapping, archive, target + "attention.value.bias", source + "self_attn.v_proj.bias");
-            if (!status)
-                return status.error();
-        }
-        status = add_tensor(mapping, archive, target + "attention.output.weight", source + "self_attn.o_proj.weight");
-        if (!status)
-            return status.error();
-        if (has_flag(descriptor.layers[layer_id].attention.flags, AttentionDescriptorBias))
-        {
-            status = add_tensor(mapping, archive, target + "attention.output.bias", source + "self_attn.o_proj.bias");
-            if (!status)
-                return status.error();
+            if (bias)
+            {
+                status = add_tensor(mapping, archive, target + proj.first + "bias", src.replace(base, std::string::npos, "bias"));
+                if (!status)
+                    return status.error();
+            }
         }
         status = add_tensor(mapping, archive, target + "attention.sinks", source + "self_attn.sinks");
         if (!status)
@@ -357,78 +274,62 @@ Result<WeightMapping> GptOssModelAdapter::map_weights(const ModelPackage& packag
             return status.error();
 
         const std::string experts_source = source + "mlp.experts.";
-        const std::string gate_up_blocks = source + "mlp.experts.gate_up_proj_blocks";
-        const std::string gate_up_scales = source + "mlp.experts.gate_up_proj_scales";
-        const std::string down_blocks = source + "mlp.experts.down_proj_blocks";
-        const std::string down_scales = source + "mlp.experts.down_proj_scales";
         MoeDescriptor moe = descriptor.layers[layer_id].moe;
-        status = inspect_gpt_oss_experts(archive, experts_source, moe);
-        if (!status)
-            return status.error();
-        if (moe.layout != descriptor.layers[layer_id].moe.layout)
-            return Error{ErrorCode::InvalidModel, "GPT-OSS Expert layout changed after model parsing"};
-        for (uint32_t expert_id = 0; expert_id < descriptor.expert_count; ++expert_id)
+        // Standalone adapters may reopen a different checkpoint after parsing.
+        if (!indexed)
         {
-            const std::string expert = expert_prefix(layer_id, expert_id);
-            status = add_gpt_oss_expert_bias(mapping, archive, experts_source, expert, expert_id,
-                                             descriptor.intermediate_size, descriptor.hidden_size, moe.layout);
+            status = read_gpt_oss_experts(archive, experts_source, moe);
             if (!status)
                 return status.error();
-            if (moe.expert_weight_dtype != DType::MxFp4)
-            {
-                const std::string expert_source = experts_source + std::to_string(expert_id) + ".";
-                const bool fused = moe.layout == ExpertLayout::InterleavedGateUpDown;
-                const auto* projections = fused ? fused_projections : separate_projections;
-                const size_t projection_count = fused ? 2 : 3;
-                for (size_t projection_index = 0; projection_index < projection_count; ++projection_index)
-                {
-                    const auto& projection = projections[projection_index];
-                    status = add_tensor(mapping, archive, expert + projection.first + ".weight",
-                                        expert_source + projection.second + ".weight", expert_load_flags);
-                    if (!status)
-                        return status.error();
-                }
-                continue;
-            }
-            const std::string native_expert = experts_source + std::to_string(expert_id) + ".";
-            const auto* info = archive.find(native_expert + "gate_proj.weight");
-            if (info && info->ggml_type == 39)
-            {
-                auto gate_up = archive.load_mxfp4(native_expert + "gate_proj.weight", {},
-                                                  native_expert + "up_proj.weight", {},
-                                                  descriptor.intermediate_size, descriptor.hidden_size, expert_load_flags);
-                if (!gate_up)
-                    return gate_up.error();
-                mapping.emplace(expert + "gate_up.weight", std::move(gate_up).value());
-                auto down = archive.load_mxfp4_tensor(native_expert + "down_proj.weight", {},
-                                                      descriptor.hidden_size, descriptor.intermediate_size, expert_load_flags);
-                if (!down)
-                    return down.error();
-                mapping.emplace(expert + "down.weight", std::move(down).value());
-                continue;
-            }
-            if (archive.find(native_expert + "gate_up_proj_blocks"))
-            {
-                auto gate_up = archive.load_mxfp4_tensor(native_expert + "gate_up_proj_blocks", native_expert + "gate_up_proj_scales",
-                                                         descriptor.intermediate_size * 2, descriptor.hidden_size, expert_load_flags);
-                if (!gate_up)
-                    return gate_up.error();
-                mapping.emplace(expert + "gate_up.weight", std::move(gate_up).value());
-                auto down = archive.load_mxfp4_tensor(native_expert + "down_proj_blocks", native_expert + "down_proj_scales",
-                                                      descriptor.hidden_size, descriptor.intermediate_size, expert_load_flags);
-                if (!down)
-                    return down.error();
-                mapping.emplace(expert + "down.weight", std::move(down).value());
-                continue;
-            }
-            status = add_mxfp4_expert(mapping, archive, expert + "gate_up.weight", gate_up_blocks, gate_up_scales,
-                                      expert_id, descriptor.intermediate_size * 2, descriptor.hidden_size,
-                                      expert_load_flags);
+            if (moe.layout != descriptor.layers[layer_id].moe.layout)
+                return Error{ErrorCode::InvalidModel, "GPT-OSS Expert layout changed after model parsing"};
+        }
+        const bool blocks = moe.expert_weight_dtype == DType::MxFp4 && has_blocks(archive, experts_source);
+        const auto gate_up_blocks = blocks ? archive.bank(experts_source + "gate_up_proj_blocks") : SafetensorsArchive::Bank{};
+        const auto gate_up_scales = blocks ? archive.bank(experts_source + "gate_up_proj_scales") : SafetensorsArchive::Bank{};
+        const auto down_blocks = blocks ? archive.bank(experts_source + "down_proj_blocks") : SafetensorsArchive::Bank{};
+        const auto down_scales = blocks ? archive.bank(experts_source + "down_proj_scales") : SafetensorsArchive::Bank{};
+        const auto gate_bias = archive.bank(experts_source + "gate_up_proj_bias");
+        const auto down_bias = archive.bank(experts_source + "down_proj_bias");
+        std::string expert = target + "experts.";
+        const size_t pos = expert.size();
+        const uint32_t inter = moe.intermediate_size;
+        if (inter > UINT32_MAX / 2)
+            return Error{ErrorCode::InvalidModel, "GPT-OSS Expert dimensions overflow"};
+        src.reserve(experts_source.size() + 32);
+        for (uint32_t i = 0; i < moe.expert_count; ++i)
+        {
+            const std::string id = std::to_string(i);
+            expert.resize(pos);
+            expert.append(id).append(".");
+            src.assign(experts_source).append(id).append(".");
+            const size_t base = src.size();
+            status = add_gpt_oss_expert_bias(mapping, archive, src, expert, gate_bias, down_bias,
+                                             i, inter, descriptor.hidden_size, moe.layout);
             if (!status)
                 return status.error();
-            status = add_mxfp4_expert(mapping, archive, expert + "down.weight", down_blocks, down_scales,
-                                      expert_id, descriptor.hidden_size, descriptor.intermediate_size,
-                                      expert_load_flags);
+            if (!blocks)
+                continue;
+
+            src.resize(base);
+            const bool individual = archive.contains_tensor(src.append("gate_up_proj_blocks"));
+            src.resize(base);
+            auto gate_up = individual
+                               ? archive.load_mxfp4_tensor(src + "gate_up_proj_blocks", src + "gate_up_proj_scales", inter * 2, descriptor.hidden_size, expert_load_flags)
+                               : archive.load_mxfp4_expert(gate_up_blocks, gate_up_scales, src, i, inter * 2, descriptor.hidden_size, expert_load_flags);
+            if (!gate_up)
+                return gate_up.error();
+            auto down = individual
+                            ? archive.load_mxfp4_tensor(src + "down_proj_blocks", src + "down_proj_scales", descriptor.hidden_size, inter, expert_load_flags)
+                            : archive.load_mxfp4_expert(down_blocks, down_scales, src, i, descriptor.hidden_size, inter, expert_load_flags);
+            if (!down)
+                return down.error();
+            mapping.emplace(expert + "gate_up.weight", std::move(gate_up).value());
+            mapping.emplace(expert + "down.weight", std::move(down).value());
+        }
+        if (!blocks)
+        {
+            status = add_experts(mapping, archive, experts_source, target, moe, descriptor.hidden_size, expert_load_flags);
             if (!status)
                 return status.error();
         }

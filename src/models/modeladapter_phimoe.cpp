@@ -21,33 +21,11 @@ Result<MoeModelDescriptor> PhiMoeModelAdapter::parse_model(const ModelPackage& p
         return Error{ErrorCode::UnsupportedModel, "unsupported Phi model_type: " + package.manifest.model_type};
 
     const std::string& json = package.manifest.raw_json;
-    auto vocabulary_size = read_manifest_uint32(json, "vocab_size", "PhiMoE ");
-    if (!vocabulary_size)
-        return vocabulary_size.error();
-    auto hidden_size = read_manifest_uint32(json, "hidden_size", "PhiMoE ");
-    if (!hidden_size)
-        return hidden_size.error();
-    auto intermediate_size = read_manifest_uint32(json, "intermediate_size", "PhiMoE ");
-    if (!intermediate_size)
-        return intermediate_size.error();
-    auto layer_count = read_manifest_uint32(json, "num_hidden_layers", "PhiMoE ");
+    MoeModelDescriptor descriptor;
+    descriptor.model_type = package.manifest.model_type;
+    auto layer_count = read_dimensions(json, descriptor, "PhiMoE ", "intermediate_size", "num_local_experts");
     if (!layer_count)
         return layer_count.error();
-    auto expert_count = read_manifest_uint32(json, "num_local_experts", "PhiMoE ");
-    if (!expert_count)
-        return expert_count.error();
-    auto top_k = read_manifest_uint32(json, "num_experts_per_tok", "PhiMoE ");
-    if (!top_k)
-        return top_k.error();
-    auto attention_head_count = read_manifest_uint32(json, "num_attention_heads", "PhiMoE ");
-    if (!attention_head_count)
-        return attention_head_count.error();
-    auto kv_head_count = read_manifest_uint32(json, "num_key_value_heads", "PhiMoE ");
-    if (!kv_head_count)
-        return kv_head_count.error();
-    auto head_dimension = read_manifest_uint32(json, "head_dim", "PhiMoE ");
-    if (!head_dimension)
-        return head_dimension.error();
     auto maximum_context = read_manifest_uint32(json, "max_position_embeddings", "PhiMoE ");
     if (!maximum_context)
         return maximum_context.error();
@@ -67,10 +45,10 @@ Result<MoeModelDescriptor> PhiMoeModelAdapter::parse_model(const ModelPackage& p
     if (!attention_bias)
         return attention_bias.error();
 
-    if (kv_head_count.value() == 0
-        || attention_head_count.value() % kv_head_count.value() != 0
-        || head_dimension.value() == 0
-        || head_dimension.value() % 2 != 0
+    if (descriptor.kv_head_count == 0
+        || descriptor.attention_head_count % descriptor.kv_head_count != 0
+        || descriptor.head_dimension == 0
+        || descriptor.head_dimension % 2 != 0
         || activation.value() != "silu"
         || (activation_dtype.value() != "bfloat16" && activation_dtype.value() != "float16")
         || !attention_bias.value())
@@ -80,11 +58,11 @@ Result<MoeModelDescriptor> PhiMoeModelAdapter::parse_model(const ModelPackage& p
 
     AttentionDescriptor attention;
     attention.kind = AttentionKind::Standard;
-    attention.head_count = attention_head_count.value();
-    attention.kv_head_count = kv_head_count.value();
-    attention.head_dimension = head_dimension.value();
-    attention.qk_rope_head_dimension = head_dimension.value();
-    attention.value_head_dimension = head_dimension.value();
+    attention.head_count = descriptor.attention_head_count;
+    attention.kv_head_count = descriptor.kv_head_count;
+    attention.head_dimension = descriptor.head_dimension;
+    attention.qk_rope_head_dimension = descriptor.head_dimension;
+    attention.value_head_dimension = descriptor.head_dimension;
     // The official PhiMoE eager/SDPA attention is full causal attention.
     // Sliding window is only active in the FlashAttention path, so keep the
     // runtime cache full length.
@@ -95,9 +73,9 @@ Result<MoeModelDescriptor> PhiMoeModelAdapter::parse_model(const ModelPackage& p
     attention.flags = AttentionDescriptorBias;
 
     MoeDescriptor moe;
-    moe.expert_count = expert_count.value();
-    moe.top_k = top_k.value();
-    moe.intermediate_size = intermediate_size.value();
+    moe.expert_count = descriptor.expert_count;
+    moe.top_k = descriptor.experts_per_token;
+    moe.intermediate_size = descriptor.intermediate_size;
     moe.score_function = RouterScoreFunction::SparseMixer;
     moe.jitter = optional_manifest_float(json, "router_jitter_noise", 0.01f);
     moe.normalization = RouterNormalization::SelectedExperts;
@@ -105,18 +83,6 @@ Result<MoeModelDescriptor> PhiMoeModelAdapter::parse_model(const ModelPackage& p
     moe.layout = ExpertLayout::GateUpDown;
     moe.expert_weight_dtype = DType::BFloat16;
 
-    MoeModelDescriptor descriptor;
-    descriptor.model_type = package.manifest.model_type;
-    descriptor.vocabulary_size = vocabulary_size.value();
-    descriptor.hidden_size = hidden_size.value();
-    descriptor.intermediate_size = intermediate_size.value();
-    descriptor.attention_head_count = attention_head_count.value();
-    descriptor.kv_head_count = kv_head_count.value();
-    descriptor.head_dimension = head_dimension.value();
-    descriptor.expert_count = expert_count.value();
-    descriptor.experts_per_token = top_k.value();
-    descriptor.activation_dtype = DType::BFloat16;
-    descriptor.kv_cache_dtype = DType::BFloat16;
     descriptor.norm_epsilon = norm_epsilon.value();
     descriptor.norm_weight_offset = 0.0f;
     descriptor.final_norm = NormType::LayerNorm;
@@ -200,22 +166,10 @@ Result<WeightMapping> PhiMoeModelAdapter::map_weights(const ModelPackage& packag
         }
 
         const MoeDescriptor& moe = descriptor.layers[layer_id].moe;
-        for (uint32_t expert_id = 0; expert_id < moe.expert_count; ++expert_id)
-        {
-            const std::string expert_source = source + "block_sparse_moe.experts." + std::to_string(expert_id) + ".";
-            const std::string expert_target = expert_prefix(layer_id, expert_id);
-            const std::pair<const char*, const char*> expert_tensors[] = {
-                {"gate.weight", "w1.weight"},
-                {"up.weight", "w3.weight"},
-                {"down.weight", "w2.weight"},
-            };
-            for (const auto& item : expert_tensors)
-            {
-                status = add_tensor(mapping, archive, expert_target + item.first, expert_source + item.second, expert_load_flags);
-                if (!status)
-                    return status.error();
-            }
-        }
+        status = add_experts(mapping, archive, source + "block_sparse_moe.experts.", target,
+                             moe, descriptor.hidden_size, expert_load_flags, w_projections);
+        if (!status)
+            return status.error();
     }
     return mapping;
 }

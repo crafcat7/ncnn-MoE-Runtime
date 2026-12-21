@@ -600,9 +600,19 @@ bool VkWeightTransfer::submit_and_wait()
 
 bool VkWeightTransfer::recycle() noexcept
 {
-    // Only a completed visibility wait has returned both queues and the lane.
     if (!d->settled)
-        return false;
+    {
+        // A partial submission must drain and discard its semaphore. A recording
+        // that never reached submit can be reset on the next lane acquisition.
+        if (d->attempted)
+            return false;
+
+        d->pending_storage.release();
+        d->pending_bytes = 0;
+        d->context->transfer_pool().release(d->lane, true);
+        d->lane = nullptr;
+        d->failed = false;
+    }
 
     d->staging.clear();
     d->destinations.clear();

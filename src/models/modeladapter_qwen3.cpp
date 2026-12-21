@@ -147,20 +147,19 @@ Result<MoeModelDescriptor> Qwen3Adapter::parse_model(const ModelPackage& package
         layer.attention.rope_theta = rope_theta.value();
         layer.attention.flags = AttentionDescriptorQueryKeyNorm;
         layer.dense.intermediate_size = descriptor.intermediate_size;
-        const std::pair<const char*, DType*> projections[] = {
-            {"gate_proj.weight", &layer.dense.gate_weight_dtype},
-            {"up_proj.weight", &layer.dense.up_weight_dtype},
-            {"down_proj.weight", &layer.dense.down_weight_dtype},
-        };
-        for (const auto& projection : projections)
+        DenseDescriptor& ffn = layer.dense;
+        ffn.gate_weight_dtype = ffn.up_weight_dtype = ffn.down_weight_dtype = weight_dtype;
+        if (archive)
         {
-            *projection.second = weight_dtype;
-            if (archive)
+            DType* const types[] = {&ffn.gate_weight_dtype, &ffn.up_weight_dtype, &ffn.down_weight_dtype};
+            std::string key = "model.layers." + std::to_string(layer_id) + ".mlp.";
+            const size_t base = key.size();
+            for (int i = 0; i < 3; ++i)
             {
-                auto dtype = archive->tensor_dtype("model.layers." + std::to_string(layer_id) + ".mlp." + projection.first);
+                auto dtype = archive->tensor_dtype(key.replace(base, std::string::npos, mlp_projections[i].second));
                 if (!dtype)
                     return dtype.error();
-                *projection.second = dtype.value();
+                *types[i] = dtype.value();
             }
         }
     }

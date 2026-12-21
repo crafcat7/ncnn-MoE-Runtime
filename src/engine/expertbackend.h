@@ -99,8 +99,8 @@ struct ExpertRequest
     std::shared_ptr<const DeviceTensor_vulkan> device_input;
     Span<const ExpertRoute> device_routes;
     // Optional completed FP32 output, published only by successful commit().
-    // Unsupported backends return a host output and publish an empty pointer.
-    std::shared_ptr<DeviceTensor_vulkan>* device_output = nullptr;
+    // Unsupported backends return a host output and clear the device view.
+    DeviceTensor_vulkan* device_output = nullptr;
     // Explicit logical shape permits device execution without allocating a
     // gathered host tensor. Legacy callers can continue providing input only.
     size_t input_rows = 0;

@@ -596,6 +596,41 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
     return {};
 }
 
+static Result<void> prepare_attention(const WeightStore& weights, const CompiledOperatorTable& operators,
+                                      const AttentionBlockPlan& plan, uint64_t position_offset,
+                                      LayerCache& cache, AttentionScratch& scratch, const ActivationBuffer& hidden,
+                                      const ActivationBuffer*& normalized, ActivationBuffer*& quantized_input,
+                                      uint64_t optimization_flags)
+{
+    configure_cache(cache, plan.kv_head_count * plan.head_dimension,
+                    plan.kv_cache_dtype);
+    quantized_input = scratch.quantized_input.dtype() == DType::Float32
+                              && &scratch.quantized_input != &hidden
+                          ? &scratch.quantized_input
+                          : nullptr;
+    normalized = &hidden;
+    if (plan.pre_attention_norm_bias != invalid_tensor_handle)
+    {
+        forward_layer_norm(hidden,
+                           weights.at(plan.pre_attention_norm_weight),
+                           weights.at(plan.pre_attention_norm_bias),
+                           plan.norm_epsilon,
+                           scratch.normalized);
+        normalized = &scratch.normalized;
+    }
+    else if (plan.pre_attention_norm_weight != invalid_tensor_handle)
+    {
+        forward_rms_norm(hidden,
+                         weights.at(plan.pre_attention_norm_weight),
+                         plan.norm_epsilon,
+                         scratch.normalized,
+                         plan.norm_weight_offset);
+        normalized = &scratch.normalized;
+    }
+    return project_and_append_qsa_keys(weights, operators, plan, position_offset,
+                                       *normalized, cache, scratch, quantized_input, optimization_flags);
+}
+
 Result<void> append_attention_context(const WeightStore& weights,
                                       const CompiledOperatorTable& operators,
                                       const AttentionBlockPlan& plan,
@@ -631,36 +666,12 @@ Result<void> append_attention_context(const WeightStore& weights,
             "state cache transaction does not support sliding Attention"};
     }
 
-    configure_cache(cache, plan.kv_head_count * plan.head_dimension,
-                    plan.kv_cache_dtype);
-    ActivationBuffer* quantized_input = scratch.quantized_input.dtype() == DType::Float32
-                                                && &scratch.quantized_input != &hidden
-                                            ? &scratch.quantized_input
-                                            : nullptr;
-    const ActivationBuffer* normalized = &hidden;
-    if (plan.pre_attention_norm_bias != invalid_tensor_handle)
-    {
-        forward_layer_norm(hidden,
-                           weights.at(plan.pre_attention_norm_weight),
-                           weights.at(plan.pre_attention_norm_bias),
-                           plan.norm_epsilon,
-                           scratch.normalized);
-        normalized = &scratch.normalized;
-    }
-    else if (plan.pre_attention_norm_weight != invalid_tensor_handle)
-    {
-        forward_rms_norm(hidden,
-                         weights.at(plan.pre_attention_norm_weight),
-                         plan.norm_epsilon,
-                         scratch.normalized,
-                         plan.norm_weight_offset);
-        normalized = &scratch.normalized;
-    }
-    auto qsa_status = project_and_append_qsa_keys(weights, operators, plan, position_offset,
-                                                  *normalized, cache, scratch, quantized_input,
-                                                  optimization_flags);
-    if (!qsa_status)
-        return qsa_status.error();
+    const ActivationBuffer* normalized;
+    ActivationBuffer* quantized_input;
+    auto status = prepare_attention(weights, operators, plan, position_offset, cache, scratch,
+                                    hidden, normalized, quantized_input, optimization_flags);
+    if (!status)
+        return status;
     ActivationBuffer& key = scratch.key;
     ActivationBuffer& value = scratch.value;
     ActivationBuffer& fused_qkv = scratch.fused_qkv;
@@ -795,36 +806,12 @@ Result<void> forward_attention(const WeightStore& weights,
             "Vulkan Attention execution failed"};
     }
 
-    configure_cache(cache, plan.kv_head_count * plan.head_dimension,
-                    plan.kv_cache_dtype);
-    ActivationBuffer* quantized_input = scratch.quantized_input.dtype() == DType::Float32
-                                                && &scratch.quantized_input != &hidden
-                                            ? &scratch.quantized_input
-                                            : nullptr;
-    const ActivationBuffer* normalized = &hidden;
-    if (plan.pre_attention_norm_bias != invalid_tensor_handle)
-    {
-        forward_layer_norm(hidden,
-                           weights.at(plan.pre_attention_norm_weight),
-                           weights.at(plan.pre_attention_norm_bias),
-                           plan.norm_epsilon,
-                           scratch.normalized);
-        normalized = &scratch.normalized;
-    }
-    else if (plan.pre_attention_norm_weight != invalid_tensor_handle)
-    {
-        forward_rms_norm(hidden,
-                         weights.at(plan.pre_attention_norm_weight),
-                         plan.norm_epsilon,
-                         scratch.normalized,
-                         plan.norm_weight_offset);
-        normalized = &scratch.normalized;
-    }
-    auto qsa_status = project_and_append_qsa_keys(weights, operators, plan, position_offset,
-                                                  *normalized, cache, scratch, quantized_input,
-                                                  optimization_flags);
-    if (!qsa_status)
-        return qsa_status.error();
+    const ActivationBuffer* normalized;
+    ActivationBuffer* quantized_input;
+    auto status = prepare_attention(weights, operators, plan, position_offset, cache, scratch,
+                                    hidden, normalized, quantized_input, optimization_flags);
+    if (!status)
+        return status;
     ActivationBuffer& query = scratch.query;
     ActivationBuffer& key = scratch.key;
     ActivationBuffer& value = scratch.value;
@@ -1036,9 +1023,9 @@ Result<void> forward_attention(const WeightStore& weights,
     append_cache(cache, key, value);
     if (has_flag(plan.flags, AttentionBlockQsa))
     {
-        qsa_status = prepare_qsa_selection(weights, plan, position_offset, cache, *scratch.qsa);
-        if (!qsa_status)
-            return qsa_status.error();
+        status = prepare_qsa_selection(weights, plan, position_offset, cache, *scratch.qsa);
+        if (!status)
+            return status.error();
     }
     sdpa_into(plan,
               plan.sinks == invalid_tensor_handle ? nullptr : &weights.at(plan.sinks),

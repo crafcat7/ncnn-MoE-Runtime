@@ -124,7 +124,7 @@ std::shared_ptr<Router_vulkan> Router_vulkan::create(const TensorData& weight,
         compile_opt.use_subgroup_ops = true;
 
         // maintenance4 triggers SPIR-V 1.6 so local_size_x == subgroup makes all lanes active.
-        std::vector<ncnn::vk_specialization_type> specs(1);
+        ncnn::vk_specialization_type specs[1] = {};
         specs[0].u32 = experts_per_lane;
         if (!create_pipeline(impl.context, router_select_raw_shader,
                              static_cast<int>(sizeof(router_select_raw_shader) - 1),

@@ -33,6 +33,8 @@ NCNN_MOE_NODISCARD size_t qnk_block_bytes(DType dtype) noexcept;
 // the host-offload shaders. One table keeps the three pipelines on the same
 // weight-type ABI.
 NCNN_MOE_NODISCARD uint32_t qnk_shader_type(DType dtype) noexcept;
+// Raw block storage includes GGUF MXFP4. Qn_K packing excludes it.
+NCNN_MOE_NODISCARD uint64_t block_storage_bytes(DType dtype, uint64_t rows, uint32_t columns) noexcept;
 NCNN_MOE_NODISCARD uint64_t qnk_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept;
 NCNN_MOE_NODISCARD uint64_t qnk_packed_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept;
 NCNN_MOE_NODISCARD bool qnk_shape_supported(DType dtype, size_t rows, uint32_t columns) noexcept;

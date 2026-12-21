@@ -111,39 +111,19 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
         rope_json = &rope_parameters_json;
     }
     const std::string& json = *config_json;
-    auto vocabulary_size = read_manifest_uint32(json, "vocab_size", "Qwen3 MoE ");
-    if (!vocabulary_size)
-        return vocabulary_size.error();
-    auto hidden_size = read_manifest_uint32(json, "hidden_size", "Qwen3 MoE ");
-    if (!hidden_size)
-        return hidden_size.error();
-    auto intermediate_size = read_manifest_uint32(json, dense ? "intermediate_size" : "moe_intermediate_size", "Qwen3 ");
-    if (!intermediate_size)
-        return intermediate_size.error();
-    auto shared_intermediate_size = dense ? Result<uint32_t>(intermediate_size.value()) : read_manifest_uint32(json, "shared_expert_intermediate_size", "Qwen3 MoE ");
-    if (!shared_intermediate_size)
-        return shared_intermediate_size.error();
-    auto layer_count = read_manifest_uint32(json, "num_hidden_layers", "Qwen3 MoE ");
+    MoeModelDescriptor descriptor;
+    descriptor.model_type = package.manifest.model_type;
+    auto layer_count = read_dimensions(json, descriptor, "Qwen3 MoE ",
+                                       dense ? "intermediate_size" : "moe_intermediate_size",
+                                       dense ? nullptr : "num_experts");
     if (!layer_count)
         return layer_count.error();
+    auto shared_intermediate_size = dense ? Result<uint32_t>(descriptor.intermediate_size) : read_manifest_uint32(json, "shared_expert_intermediate_size", "Qwen3 MoE ");
+    if (!shared_intermediate_size)
+        return shared_intermediate_size.error();
     auto mtp_layer_count = dense ? Result<uint32_t>(0) : read_manifest_uint32(json, "mtp_num_hidden_layers", "Qwen3 MoE ");
     if (!mtp_layer_count)
         return mtp_layer_count.error();
-    auto expert_count = dense ? Result<uint32_t>(0) : read_manifest_uint32(json, "num_experts", "Qwen3 MoE ");
-    if (!expert_count)
-        return expert_count.error();
-    auto top_k = dense ? Result<uint32_t>(0) : read_manifest_uint32(json, "num_experts_per_tok", "Qwen3 MoE ");
-    if (!top_k)
-        return top_k.error();
-    auto attention_head_count = read_manifest_uint32(json, "num_attention_heads", "Qwen3 MoE ");
-    if (!attention_head_count)
-        return attention_head_count.error();
-    auto kv_head_count = read_manifest_uint32(json, "num_key_value_heads", "Qwen3 MoE ");
-    if (!kv_head_count)
-        return kv_head_count.error();
-    auto head_dimension = read_manifest_uint32(json, "head_dim", "Qwen3 MoE ");
-    if (!head_dimension)
-        return head_dimension.error();
     auto linear_key_head_count = read_manifest_uint32(json, "linear_num_key_heads", "Qwen3 MoE ");
     if (!linear_key_head_count)
         return linear_key_head_count.error();
@@ -195,17 +175,17 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
     if (!mtp_dedicated_embeddings)
         return mtp_dedicated_embeddings.error();
 
-    if (kv_head_count.value() == 0 || linear_key_head_count.value() == 0)
+    if (descriptor.kv_head_count == 0 || linear_key_head_count.value() == 0)
         return Error{ErrorCode::InvalidModel, "unsupported Qwen3 MoE architectural dimensions"};
 
-    auto rotary_dimension_result = get_rotary_dimension(head_dimension.value(), partial_rotary_factor.value(),
+    auto rotary_dimension_result = get_rotary_dimension(descriptor.head_dimension, partial_rotary_factor.value(),
                                                         "unsupported Qwen3 MoE architectural dimensions");
     if (!rotary_dimension_result)
         return rotary_dimension_result.error();
     const uint32_t rotary_dimension = rotary_dimension_result.value();
     if (layer_types.value().size() != layer_count.value()
-        || shared_intermediate_size.value() != intermediate_size.value()
-        || attention_head_count.value() % kv_head_count.value() != 0
+        || shared_intermediate_size.value() != descriptor.intermediate_size
+        || descriptor.attention_head_count % descriptor.kv_head_count != 0
         || linear_value_head_count.value() % linear_key_head_count.value() != 0
         || activation.value() != "silu"
         || (activation_dtype.value() != "bfloat16" && activation_dtype.value() != "float16")
@@ -221,10 +201,10 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
 
     AttentionDescriptor full_attention;
     full_attention.kind = AttentionKind::Standard;
-    full_attention.head_count = attention_head_count.value();
-    full_attention.kv_head_count = kv_head_count.value();
-    full_attention.head_dimension = head_dimension.value();
-    full_attention.value_head_dimension = head_dimension.value();
+    full_attention.head_count = descriptor.attention_head_count;
+    full_attention.kv_head_count = descriptor.kv_head_count;
+    full_attention.head_dimension = descriptor.head_dimension;
+    full_attention.value_head_dimension = descriptor.head_dimension;
     full_attention.qk_rope_head_dimension = rotary_dimension;
     full_attention.initial_context_length = maximum_context.value();
     full_attention.max_context_length = maximum_context.value();
@@ -244,9 +224,9 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
     linear_attention.max_context_length = maximum_context.value();
 
     MoeDescriptor moe;
-    moe.expert_count = expert_count.value();
-    moe.top_k = top_k.value();
-    moe.intermediate_size = intermediate_size.value();
+    moe.expert_count = descriptor.expert_count;
+    moe.top_k = descriptor.experts_per_token;
+    moe.intermediate_size = descriptor.intermediate_size;
     moe.shared_expert_count = 1;
     moe.score_function = RouterScoreFunction::Softmax;
     moe.normalization = RouterNormalization::SelectedExperts;
@@ -261,9 +241,9 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
         auto artifact_status = validate_mxfp4_artifact(package,
                                                        layer_count.value(),
                                                        mtp_layer_count.value(),
-                                                       expert_count.value(),
-                                                       hidden_size.value(),
-                                                       intermediate_size.value());
+                                                       descriptor.expert_count,
+                                                       descriptor.hidden_size,
+                                                       descriptor.intermediate_size);
         if (!artifact_status)
             return artifact_status.error();
     }
@@ -278,18 +258,6 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
     moe.shared_expert_weight_dtype = DType::BFloat16;
     moe.flags = MoeDescriptorSharedExpertGate;
 
-    MoeModelDescriptor descriptor;
-    descriptor.model_type = package.manifest.model_type;
-    descriptor.vocabulary_size = vocabulary_size.value();
-    descriptor.hidden_size = hidden_size.value();
-    descriptor.intermediate_size = intermediate_size.value();
-    descriptor.attention_head_count = attention_head_count.value();
-    descriptor.kv_head_count = kv_head_count.value();
-    descriptor.head_dimension = head_dimension.value();
-    descriptor.expert_count = expert_count.value();
-    descriptor.experts_per_token = top_k.value();
-    descriptor.activation_dtype = DType::BFloat16;
-    descriptor.kv_cache_dtype = DType::BFloat16;
     descriptor.norm_epsilon = norm_epsilon.value();
     descriptor.norm_weight_offset = 1.0f;
     if (artifact_exists)
@@ -310,49 +278,26 @@ Result<MoeModelDescriptor> Qwen3_5MoeModelAdapter::parse_model(const ModelPackag
         layer.attention = layer_type == "linear_attention" ? linear_attention : full_attention;
         if (dense)
         {
-            layer.dense.intermediate_size = intermediate_size.value();
+            layer.dense.intermediate_size = descriptor.intermediate_size;
             layer.dense.gate_weight_dtype = DType::BFloat16;
             layer.dense.up_weight_dtype = DType::BFloat16;
             layer.dense.down_weight_dtype = DType::BFloat16;
             layer.dense.activation = ExpertActivation::Silu;
             if (model_archive)
             {
-                const std::string source = "model.language_model.layers." + std::to_string(layer_id) + ".mlp.";
-                const std::pair<const char*, DType*> projections[] = {
-                    {"gate_proj.weight", &layer.dense.gate_weight_dtype},
-                    {"up_proj.weight", &layer.dense.up_weight_dtype},
-                    {"down_proj.weight", &layer.dense.down_weight_dtype},
-                };
-                for (const auto& projection : projections)
+                std::string key = "model.language_model.layers." + std::to_string(layer_id) + ".mlp.";
+                const size_t base = key.size();
+                DenseDescriptor& ffn = layer.dense;
+                DType* const types[] = {&ffn.gate_weight_dtype, &ffn.up_weight_dtype, &ffn.down_weight_dtype};
+                for (int i = 0; i < 3; ++i)
                 {
-                    const std::string name = source + projection.first;
-                    const auto* tensor = model_archive->find(name);
-                    if (model_archive->contains_tensor(name))
-                    {
-                        auto dtype = model_archive->tensor_dtype(name);
-                        if (dtype)
-                        {
-                            *projection.second = dtype.value();
-                            continue;
-                        }
-                        if (!tensor || tensor->dtype != "U8")
-                            return dtype.error();
-                        const bool down = StringView(projection.first) == "down_proj.weight";
-                        const auto legacy_dtype = model_archive->find_qnk_expert_dtype(name, 1,
-                                                                                       down ? hidden_size.value() : intermediate_size.value(),
-                                                                                       down ? intermediate_size.value() : hidden_size.value());
-                        if (!legacy_dtype)
-                            return Error{ErrorCode::InvalidModel, "invalid Qwen dense native FFN tensor: " + name};
-                        *projection.second = *legacy_dtype;
-                        continue;
-                    }
-                    if (tensor)
-                    {
-                        auto dtype = model_archive->tensor_dtype(name);
-                        if (!dtype)
-                            return dtype.error();
-                        *projection.second = dtype.value();
-                    }
+                    auto dtype = model_archive->matrix_dtype(key.replace(base, std::string::npos, mlp_projections[i].second),
+                                                             i == 2 ? descriptor.hidden_size : ffn.intermediate_size,
+                                                             i == 2 ? ffn.intermediate_size : descriptor.hidden_size,
+                                                             *types[i]);
+                    if (!dtype)
+                        return dtype.error();
+                    *types[i] = dtype.value();
                 }
             }
         }
@@ -431,32 +376,22 @@ Result<WeightMapping> Qwen3_5MoeModelAdapter::map_weights(const ModelPackage& pa
             return status.error();
         if (dense)
         {
-            const std::pair<const char*, const char*> projections[] = {
-                {"gate", "gate_proj"},
-                {"up", "up_proj"},
-                {"down", "down_proj"},
-            };
-            for (const auto& projection : projections)
+            const DenseDescriptor& ffn = descriptor.layers[layer_id].dense;
+            const DType types[] = {ffn.gate_weight_dtype, ffn.up_weight_dtype, ffn.down_weight_dtype};
+            std::string key = source + "mlp.";
+            const size_t base = key.size();
+            const std::string dst = target + "ffn.";
+            for (int i = 0; i < 3; ++i)
             {
-                const std::string tensor_source = source + "mlp." + projection.second + ".weight";
-                const std::string tensor_target = target + "ffn." + projection.first + ".weight";
-                const auto& ffn = descriptor.layers[layer_id].dense;
-                const bool down = StringView(projection.first) == "down";
-                const DType dtype = down ? ffn.down_weight_dtype : StringView(projection.first) == "up" ? ffn.up_weight_dtype
-                                                                                                        : ffn.gate_weight_dtype;
-                if (is_qnk_dtype(dtype))
-                {
-                    auto tensor = archive.load_qnk_tensor(tensor_source, dtype,
-                                                          down ? descriptor.hidden_size : ffn.intermediate_size,
-                                                          down ? ffn.intermediate_size : descriptor.hidden_size);
-                    if (!tensor)
-                        return tensor.error();
-                    mapping.emplace(tensor_target, std::move(tensor).value());
-                }
-                else
-                    status = add_tensor(mapping, archive, tensor_target, tensor_source);
-                if (!status)
-                    return status.error();
+                key.replace(base, std::string::npos, mlp_projections[i].second);
+                auto tensor = is_qnk_dtype(types[i])
+                                  ? archive.load_qnk_tensor(key, types[i],
+                                                            i == 2 ? descriptor.hidden_size : ffn.intermediate_size,
+                                                            i == 2 ? ffn.intermediate_size : descriptor.hidden_size)
+                                  : archive.load_tensor(key);
+                if (!tensor)
+                    return tensor.error();
+                mapping.emplace(dst + mlp_projections[i].first, std::move(tensor).value());
             }
         }
         else

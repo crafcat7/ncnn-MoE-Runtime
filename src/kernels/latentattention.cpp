@@ -1271,15 +1271,15 @@ Result<void> forward_latent_batch(const WeightStore& weights,
         {
             if (fused_compressor_count != 0)
             {
-                chained_query = query_a_operator.float8->forward_rms_norm_chain_parallel_bfloat16(normalized,
-                                                                                                  *query_b_operator.float8,
-                                                                                                  *key_value_operator.float8,
-                                                                                                  Span<const Bfloat16Linear_vulkan*>(fused_compressor_operators.data(),
-                                                                                                                                     fused_compressor_count),
-                                                                                                  Span<ActivationBuffer*>(fused_compressor_outputs.data(),
-                                                                                                                          fused_compressor_count),
-                                                                                                  query,
-                                                                                                  key_value, retained_query_output);
+                chained_query = query_a_operator.float8->forward_rms_norm_chain_parallel(normalized,
+                                                                                         *query_b_operator.float8,
+                                                                                         *key_value_operator.float8,
+                                                                                         query,
+                                                                                         key_value,
+                                                                                         retained_query_output,
+                                                                                         false,
+                                                                                         {fused_compressor_operators.data(), fused_compressor_count},
+                                                                                         {fused_compressor_outputs.data(), fused_compressor_count});
                 key_value_ready = chained_query;
                 compressor_ready = chained_query;
             }
@@ -1289,11 +1289,13 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                     && has_flag(optimization_flags,
                                 OptimizationVulkanLatentInputRmsNorm))
                 {
-                    chained_query = query_a_operator.float8->forward_input_rms_norm_chain_parallel(input,
-                                                                                                   *query_b_operator.float8,
-                                                                                                   *key_value_operator.float8,
-                                                                                                   query,
-                                                                                                   key_value, retained_query_output);
+                    chained_query = query_a_operator.float8->forward_rms_norm_chain_parallel(input,
+                                                                                             *query_b_operator.float8,
+                                                                                             *key_value_operator.float8,
+                                                                                             query,
+                                                                                             key_value,
+                                                                                             retained_query_output,
+                                                                                             true);
                     key_value_ready = chained_query;
                     if (!chained_query)
                         return Error{ErrorCode::InternalError, "Vulkan latent attention input-normalized query chain failed"};
@@ -1813,11 +1815,13 @@ Result<void> forward_dspark_attention(const WeightStore& weights,
             if (has_flag(optimization_flags,
                          OptimizationVulkanLatentInputRmsNorm))
             {
-                chained_query = query_a_operator.float8->forward_input_rms_norm_chain_parallel(input,
-                                                                                               *query_b_operator.float8,
-                                                                                               *key_value_operator.float8,
-                                                                                               query,
-                                                                                               key_value);
+                chained_query = query_a_operator.float8->forward_rms_norm_chain_parallel(input,
+                                                                                         *query_b_operator.float8,
+                                                                                         *key_value_operator.float8,
+                                                                                         query,
+                                                                                         key_value,
+                                                                                         nullptr,
+                                                                                         true);
                 key_value_ready = chained_query;
                 if (!chained_query)
                     return Error{ErrorCode::InternalError, "Vulkan DSpark input-normalized query chain failed"};

@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <cmath>
 #include <limits>
 #include <sstream>
@@ -180,9 +181,20 @@ static Result<std::vector<uint8_t>> read_range(const FilePath& path, uint64_t of
     return data;
 }
 
-static std::string packed_tensor_name(const std::string& name)
+static const char packed_prefix[] = "__ncnn_moe_packed__.";
+
+static const SafetensorInfo* find_packed(const SafetensorsArchive& archive, const std::string& name, std::string& key)
 {
-    return "__ncnn_moe_packed__." + name;
+    key.reserve(sizeof(packed_prefix) - 1 + name.size());
+    return archive.find(key.assign(packed_prefix).append(name));
+}
+
+static const std::string& scale_key(const std::string& name, const std::string& scale, std::string& key)
+{
+    if (!scale.empty() || !str_ends_with(name, ".weight"))
+        return scale;
+    key.reserve(name.size());
+    return key.assign(name, 0, name.size() - 6).append("scale");
 }
 
 static Result<std::vector<uint32_t>> parse_shape(StringView object)
@@ -201,7 +213,7 @@ static Result<std::vector<uint32_t>> parse_shape(StringView object)
     return shape;
 }
 
-static Result<void> parse_header(const FilePath& path,
+static Result<void> parse_header(const WeightFile& path,
                                  StringView json,
                                  uint64_t data_start,
                                  uint64_t file_size,
@@ -293,14 +305,14 @@ static Result<void> parse_header(const FilePath& path,
                 || end - begin != element_count * element_size)
                 return Error{ErrorCode::InvalidModel, "safetensors tensor byte count disagrees with its shape: " + name};
         }
-        if (tensors.find(name) != tensors.end())
-            return Error{ErrorCode::InvalidModel, "duplicate safetensors tensor: " + name};
-        tensors.emplace(std::move(name), SafetensorInfo{path, std::move(*dtype), std::move(shape).value(), data_start + begin, end - begin});
+        auto entry = tensors.emplace(std::move(name), SafetensorInfo{path, std::move(*dtype), std::move(shape).value(), data_start + begin, end - begin});
+        if (!entry.second)
+            return Error{ErrorCode::InvalidModel, "duplicate safetensors tensor: " + entry.first->first};
     }
     return {};
 }
 
-static Result<void> open_safetensors_file(const FilePath& path,
+static Result<void> open_safetensors_file(const FilePath& path, uint32_t id,
                                           std::unordered_map<std::string, SafetensorInfo>& tensors)
 {
     uint64_t file_size = 0;
@@ -321,77 +333,70 @@ static Result<void> open_safetensors_file(const FilePath& path,
         stream.read(&header[0], static_cast<std::streamsize>(header_length));
     if (!stream)
         return Error{ErrorCode::InvalidModel, "truncated safetensors header: " + path.string()};
-    return parse_header(path,
+    return parse_header(WeightFile(path, id),
                         header,
                         sizeof(header_length) + header_length,
                         file_size,
                         tensors);
 }
 
-static std::string source_quantized_prefix(const std::string& name)
+enum QuantField
 {
-    if (str_ends_with(name, ".weight"))
-        return name.substr(0, name.size() - 6);
-    if (str_ends_with(name, ".qweight"))
-        return name.substr(0, name.size() - 7);
-    return {};
-}
+    Int4Shape,
+    Int4Scales,
+    Int4Zeros,
+    Int4Groups,
+    QnkShape,
+    QnkColumns,
+    Mxfp4Columns,
+    QuantFieldCount
+};
 
-// Sharded embedding tables (for example Qwen4 PLE ngram tables) store one
-// per-tensor dequantization scale on the parent module while the weight itself
-// is split into <module>.shard_<n>.weight. Return that parent prefix.
-static Optional<std::string> sharded_module_prefix(const std::string& name)
-{
-    if (!str_ends_with(name, ".weight"))
-        return nullopt;
-    const std::string base = name.substr(0, name.size() - 7);
-    static const char* const marker = ".shard_";
-    const size_t marker_len = sizeof(".shard_") - 1;
-    const size_t separator = base.rfind(marker);
-    if (separator == std::string::npos || separator + marker_len == base.size())
-        return nullopt;
-    for (size_t index = separator + marker_len; index < base.size(); ++index)
-    {
-        if (base[index] < '0' || base[index] > '9')
-            return nullopt;
-    }
-    return base.substr(0, separator);
-}
+static_assert(QuantFieldCount <= 8, "Quantized metadata must fit in the archive mask");
 
-static bool find_float8_scale_name(const SafetensorsArchive& archive, const std::string& name,
-                                   std::string& scale_name)
+static const char* const suffixes[QuantFieldCount] = {
+    ".__int4_shape", ".__int4_scales", ".__int4_zeros", ".__int4_g_idx",
+    ".__qnk_shape", ".__qnk_columns", ".__mxfp4_columns"};
+
+static const SafetensorInfo* find_float8_scale(const SafetensorsArchive& archive,
+                                               const std::string& name, std::string& key)
 {
-    const StringView base = str_ends_with(name, ".weight") ? StringView(name.data(), name.size() - 7)
-                                                           : StringView(name);
-    static const char* const base_suffixes[] = {".weight_scale_inv", ".weight_scale", ".scale", ".scale_inv"};
-    for (const char* suffix : base_suffixes)
+    const bool weight = str_ends_with(name, ".weight");
+    const size_t base = weight ? name.size() - 7 : name.size();
+    key.reserve(base + sizeof(".weight_scale_inv"));
+    const auto find = [&](size_t n, const char* suffix) {
+        return archive.find(key.assign(name, 0, n).append(suffix));
+    };
+    for (const char* suffix : {".weight_scale_inv", ".weight_scale", ".scale", ".scale_inv"})
     {
-        scale_name.assign(base.data(), base.size());
-        scale_name += suffix;
-        if (archive.find(scale_name))
-            return true;
+        if (const SafetensorInfo* scale = find(base, suffix))
+            return scale;
     }
-    static const char* const direct_suffixes[] = {"_scale_inv", "_scale"};
-    for (const char* suffix : direct_suffixes)
+    if (!weight)
     {
-        scale_name = name;
-        scale_name += suffix;
-        if (archive.find(scale_name))
-            return true;
-    }
-    const auto module = sharded_module_prefix(name);
-    if (module)
-    {
-        static const char* const module_suffixes[] = {".weight_scale_inv", ".weight_scale", ".scale"};
-        for (const char* suffix : module_suffixes)
+        for (const char* suffix : {"_scale_inv", "_scale"})
         {
-            scale_name = *module;
-            scale_name += suffix;
-            if (archive.find(scale_name))
-                return true;
+            if (const SafetensorInfo* scale = find(base, suffix))
+                return scale;
         }
+        return nullptr;
     }
-    return false;
+
+    // Sharded embedding tables can share one scale on the parent module.
+    const size_t shard = name.rfind(".shard_", base);
+    if (shard == std::string::npos || shard + 7 >= base)
+        return nullptr;
+    for (size_t i = shard + 7; i < base; ++i)
+    {
+        if (name[i] < '0' || name[i] > '9')
+            return nullptr;
+    }
+    for (const char* suffix : {".weight_scale_inv", ".weight_scale", ".scale"})
+    {
+        if (const SafetensorInfo* scale = find(shard, suffix))
+            return scale;
+    }
+    return nullptr;
 }
 
 struct Int4Info
@@ -406,7 +411,12 @@ struct Int4Info
     uint32_t groups = 0;
 };
 
-static Result<Int4Info> int4_info(const SafetensorsArchive& archive,
+static bool has_shape(const std::vector<uint32_t>& shape, std::initializer_list<uint32_t> dims) noexcept
+{
+    return shape.size() == dims.size() && std::equal(shape.begin(), shape.end(), dims.begin());
+}
+
+static Result<Int4Info> int4_info(const SafetensorsArchive& archive, const SafetensorInfo& weights,
                                   const std::string& name,
                                   const std::string& method,
                                   int64_t group_size,
@@ -414,13 +424,20 @@ static Result<Int4Info> int4_info(const SafetensorsArchive& archive,
 {
     if (method != "awq" && method != "gptq")
         return Error{ErrorCode::UnsupportedModel, "source qweight requires AWQ/GPTQ quantization_config: " + name};
-    const std::string prefix = source_quantized_prefix(name);
+    const size_t prefix = name.rfind('.') + 1;
+    std::string key;
+    key.reserve(name.size());
+    key.assign(name, 0, prefix);
+    const auto find = [&](const char* suffix) {
+        key.resize(prefix);
+        return archive.find(key.append(suffix));
+    };
     Int4Info info;
-    info.weights = archive.find(prefix + "qweight");
-    info.zeros = archive.find(prefix + "qzeros");
-    info.scales = archive.find(prefix + "scales");
-    info.indices = archive.find(prefix + "g_idx");
-    if (prefix.empty() || !info.weights || !info.zeros || !info.scales || archive.find(prefix + "weight"))
+    info.weights = &weights;
+    info.zeros = find("qzeros");
+    info.scales = find("scales");
+    info.indices = find("g_idx");
+    if (!info.zeros || !info.scales || find("weight"))
         return Error{ErrorCode::InvalidModel, "incomplete or duplicate AWQ/GPTQ projection: " + name};
     if (info.weights->dtype != "I32" || info.weights->shape.size() != 2
         || info.weights->shape[0] == 0 || info.weights->shape[1] == 0)
@@ -443,9 +460,9 @@ static Result<Int4Info> int4_info(const SafetensorsArchive& archive,
     const uint64_t metadata_elements = rows * info.groups;
     const uint32_t scale_bytes = info.scales->dtype == "F32" ? 4 : info.scales->dtype == "F16" || info.scales->dtype == "BF16" ? 2
                                                                                                                                : 0;
-    if (info.zeros->dtype != "I32" || info.zeros->shape != std::vector<uint32_t>{info.groups, info.rows / 8}
+    if (info.zeros->dtype != "I32" || !has_shape(info.zeros->shape, {info.groups, info.rows / 8})
         || info.zeros->size != metadata_elements / 2 || scale_bytes == 0
-        || info.scales->shape != std::vector<uint32_t>{info.groups, info.rows}
+        || !has_shape(info.scales->shape, {info.groups, info.rows})
         || metadata_elements > std::numeric_limits<size_t>::max() / sizeof(float)
         || info.scales->size != metadata_elements * scale_bytes
         || rows * ((columns + 1) / 2) > std::numeric_limits<size_t>::max())
@@ -453,7 +470,7 @@ static Result<Int4Info> int4_info(const SafetensorsArchive& archive,
         return Error{ErrorCode::InvalidModel, "AWQ/GPTQ qzeros/scales shapes or byte counts disagree with groups: " + name};
     }
     if ((method == "awq" && info.indices) || (desc_act && !info.indices)
-        || (info.indices && (info.indices->dtype != "I32" || info.indices->shape != std::vector<uint32_t>{info.columns} || info.indices->size != columns * sizeof(int32_t))))
+        || (info.indices && (info.indices->dtype != "I32" || !has_shape(info.indices->shape, {info.columns}) || info.indices->size != columns * sizeof(int32_t))))
     {
         return Error{ErrorCode::InvalidModel, "invalid AWQ/GPTQ g_idx metadata: " + name};
     }
@@ -485,12 +502,13 @@ Result<SafetensorsArchive> SafetensorsArchive::open(const FilePath& root, String
     std::vector<FilePath> entries;
     if (!fs_list_directory(root, &entries))
         return Error{ErrorCode::IoError, "cannot enumerate model directory: " + root.string()};
+    uint32_t id = 0;
     for (size_t i = 0; i < entries.size(); ++i)
     {
         if (!fs_is_regular_file(entries[i]) || entries[i].extension().string() != ".safetensors")
             continue;
 
-        auto status = open_safetensors_file(entries[i], archive.tensors);
+        auto status = open_safetensors_file(entries[i], id++, archive.tensors);
         if (!status)
             return status.error();
     }
@@ -502,102 +520,129 @@ Result<SafetensorsArchive> SafetensorsArchive::open(const FilePath& root, String
     archive.quant_method = config.value().method;
     archive.quant_group_size = config.value().group_size;
     archive.quant_desc_act = config.value().desc_act;
-    for (const auto& item : archive.tensors)
-    {
-        if (str_ends_with(item.first, ".qweight"))
-        {
-            auto info = int4_info(archive, item.first, archive.quant_method,
-                                  archive.quant_group_size, archive.quant_desc_act);
-            if (!info)
-                return info.error();
-        }
-        else if (!archive.quant_method.empty()
-                 && (str_ends_with(item.first, ".qzeros") || str_ends_with(item.first, ".g_idx")))
-        {
-            const std::string prefix = item.first.substr(0, item.first.size() - (str_ends_with(item.first, ".g_idx") ? 5 : 6));
-            if (!archive.find(prefix + "qweight"))
-                return Error{ErrorCode::InvalidModel, "orphan AWQ/GPTQ quantization metadata: " + item.first};
-        }
-    }
+    auto status = archive.index(true);
+    if (!status)
+        return status.error();
     return archive;
 }
 
 Result<SafetensorsArchive> SafetensorsArchive::open_file(const FilePath& path)
 {
     SafetensorsArchive archive;
-    auto status = open_safetensors_file(path, archive.tensors);
+    auto status = open_safetensors_file(path, 0, archive.tensors);
     if (!status)
         return status.error();
     if (archive.tensors.empty())
         return Error{ErrorCode::InvalidModel, "safetensors file contains no tensors: " + path.string()};
+    status = archive.index(false);
+    if (!status)
+        return status.error();
     return archive;
 }
 
-const SafetensorInfo* SafetensorsArchive::find(const std::string& name) const noexcept
+Result<void> SafetensorsArchive::index(bool validate)
 {
-    const auto iterator = tensors.find(name);
-    if (iterator != tensors.end())
-        return &iterator->second;
-    const StringView prefix = "model.language_model.";
-    if (str_starts_with(name.data(), name.size(), prefix.data(), prefix.size()))
-    {
-        const auto alias = tensors.find("model." + name.substr(prefix.size()));
-        if (alias != tensors.end())
-            return &alias->second;
-    }
-    return nullptr;
-}
-
-bool SafetensorsArchive::contains_tensor(const std::string& name, bool include_metadata) const noexcept
-{
-    if (find(name))
-        return true;
-    const std::string prefix = source_quantized_prefix(name);
-    if (!prefix.empty() && find(prefix + "qweight"))
-        return true;
-    return include_metadata && (find(name + ".__int4_shape") || find(name + ".__int4_scales") || find(name + ".__int4_zeros") || find(name + ".__int4_g_idx") || find(name + ".__qnk_shape") || find(name + ".__qnk_columns") || find(name + ".__mxfp4_columns"));
-}
-
-bool SafetensorsArchive::has_native_quantized_tensors() const noexcept
-{
-    if (gguf_source)
-        return true;
-    for (const auto& item : tensors)
-    {
-        if (str_ends_with(item.first, ".__int4_shape") || str_ends_with(item.first, ".__qnk_shape")
-            || str_ends_with(item.first, ".__mxfp4_columns"))
-            return true;
-        if (item.second.dtype == "I8" && str_ends_with(item.first, ".weight"))
-        {
-            const std::string scale_name = item.first.substr(0, item.first.size() - 6) + "scale";
-            const auto scale = tensors.find(scale_name);
-            if (scale != tensors.end() && scale->second.dtype == "F8_E8M0")
-                return true;
-        }
-        if (!quant_method.empty() && str_ends_with(item.first, ".qweight"))
-            return true;
-    }
-    return false;
-}
-
-bool SafetensorsArchive::has_int4_experts() const noexcept
-{
+    // All shards are present. Record only the suffixes used by this archive.
+    std::string key;
     for (const auto& item : tensors)
     {
         const std::string& name = item.first;
-        if (name.find(".experts.") == std::string::npos)
-            continue;
-        if (str_ends_with(name, ".qweight") || str_ends_with(name, ".__int4_shape"))
-            return true;
+        const SafetensorInfo& info = item.second;
+        if (name.find(".__") != std::string::npos)
+        {
+            for (unsigned i = 0; i < QuantFieldCount; ++i)
+            {
+                if (str_ends_with(name, suffixes[i]))
+                    metadata |= 1u << i;
+            }
+        }
+        const bool quantized = str_ends_with(name, ".qweight");
+        if (quantized)
+        {
+            qweights = true;
+            if (validate)
+            {
+                auto parsed = int4_info(*this, info, name, quant_method, quant_group_size, quant_desc_act);
+                if (!parsed)
+                    return parsed.error();
+            }
+        }
+        else if (!quant_method.empty() && (str_ends_with(name, ".qzeros") || str_ends_with(name, ".g_idx")))
+        {
+            if (!find(key.assign(name, 0, name.rfind('.') + 1).append("qweight")))
+                return Error{ErrorCode::InvalidModel, "orphan AWQ/GPTQ quantization metadata: " + name};
+        }
+
+        if ((quantized || str_ends_with(name, suffixes[Int4Shape])) && name.find(".experts.") != std::string::npos)
+            int4_experts = true;
+        if (str_starts_with(name, packed_prefix))
+            packed = true;
+        if (info.dtype == "F8_E4M3")
+            float8 = true;
+        if (!native && info.dtype == "I8" && str_ends_with(name, ".weight"))
+        {
+            const auto scale = tensors.find(key.assign(name, 0, name.size() - 6).append("scale"));
+            native = scale != tensors.end() && scale->second.dtype == "F8_E8M0";
+        }
     }
-    return false;
+    native = native || (qweights && !quant_method.empty())
+             || (metadata & ((1u << Int4Shape) | (1u << QnkShape) | (1u << Mxfp4Columns)));
+    return {};
 }
 
-bool SafetensorsArchive::has_float8_tensors() const noexcept
+const SafetensorInfo* SafetensorsArchive::find(const std::string& name) const
 {
-    return std::any_of(tensors.begin(), tensors.end(), [](const std::pair<const std::string, SafetensorInfo>& item) {
-        return item.second.dtype == "F8_E4M3";
-    });
+    const auto it = tensors.find(name);
+    if (it != tensors.end())
+        return &it->second;
+    if (!str_starts_with(name, "model.language_model."))
+        return nullptr;
+    std::string key("model.");
+    key.append(name, sizeof("model.language_model.") - 1, std::string::npos);
+    const auto alias = tensors.find(key);
+    return alias == tensors.end() ? nullptr : &alias->second;
+}
+
+const SafetensorInfo* SafetensorsArchive::find_qweight(const std::string& name) const
+{
+    if (!qweights)
+        return nullptr;
+    if (str_ends_with(name, ".qweight"))
+        return find(name);
+    if (!str_ends_with(name, ".weight"))
+        return nullptr;
+    std::string key;
+    key.reserve(name.size() + 1);
+    return find(key.assign(name, 0, name.size() - 6).append("qweight"));
+}
+
+bool SafetensorsArchive::find_metadata(const std::string& name, const SafetensorInfo** fields) const
+{
+    if (!metadata)
+        return false;
+    std::string key;
+    key.reserve(name.size() + sizeof(".__mxfp4_columns"));
+    key.assign(name);
+    bool found = false;
+    for (unsigned i = 0; i < QuantFieldCount; ++i)
+    {
+        if (!(metadata & (1u << i)))
+            continue;
+        key.resize(name.size());
+        const SafetensorInfo* info = find(key.append(suffixes[i]));
+        if (!info)
+            continue;
+        if (!fields)
+            return true;
+        fields[i] = info;
+        found = true;
+    }
+    return found;
+}
+
+bool SafetensorsArchive::contains_tensor(const std::string& name, bool include_metadata) const
+{
+    return find(name) || find_qweight(name) || (include_metadata && find_metadata(name, nullptr));
 }
 
 struct QuantizedTensorInfo
@@ -606,13 +651,14 @@ struct QuantizedTensorInfo
     uint32_t rows;
     uint32_t columns;
     uint32_t group_size;
+    const SafetensorInfo* indices;
+    const SafetensorInfo* scales;
+    const SafetensorInfo* zeros;
 };
 
-static Result<std::array<int64_t, 3>> read_quantized_shape(const SafetensorsArchive& archive,
-                                                           const std::string& name)
+static Result<std::array<int64_t, 3>> read_quantized_shape(const SafetensorInfo* shape, const std::string& name)
 {
-    const SafetensorInfo* shape = archive.find(name);
-    if (!shape || shape->dtype != "I64" || shape->shape != std::vector<uint32_t>{3}
+    if (!shape || shape->dtype != "I64" || !has_shape(shape->shape, {3})
         || shape->size != 3 * sizeof(int64_t))
     {
         return Error{ErrorCode::InvalidModel, "invalid quantized tensor shape metadata: " + name};
@@ -630,111 +676,75 @@ static Result<std::array<int64_t, 3>> read_quantized_shape(const SafetensorsArch
     return values;
 }
 
-static const DType gguf_quantized_dtypes[] = {
-    DType::Q2K,
-    DType::Q3K,
-    DType::Q4K,
-    DType::Q5K,
-    DType::Q6K,
-    DType::Q8K,
-    DType::Q4_0,
-    DType::Q4_1,
-    DType::Q5_0,
-    DType::Q8_0,
-    DType::Q5_1,
-    DType::IQ4NL,
-    DType::IQ4XS,
-    DType::NvFp4,
-};
-
-static Optional<DType> gguf_quantized_dtype(uint32_t type) noexcept
+static Optional<DType> qnk_dtype(uint32_t tag) noexcept
 {
-    switch (type)
-    {
-    case 2: return DType::Q4_0;
-    case 3: return DType::Q4_1;
-    case 6: return DType::Q5_0;
-    case 7: return DType::Q5_1;
-    case 8: return DType::Q8_0;
-    // Additional GGUF block families shared with include/ncnn/moe/types.h and
-    // the native safetensors tags (256 + ggml type). Keeping the two mappings
-    // identical lets GGUF sources and converted native files load the same way.
-    case 16: return DType::IQ2XXS;
-    case 17: return DType::IQ2XS;
-    case 18: return DType::IQ3XXS;
-    case 19: return DType::IQ1S;
-    case 21: return DType::IQ3S;
-    case 22: return DType::IQ2S;
-    case 29: return DType::IQ1M;
-    case 34: return DType::TQ1_0;
-    case 35: return DType::TQ2_0;
-    case 41: return DType::Q1_0;
-    case 42: return DType::Q2_0;
-    case 20: return DType::IQ4NL;
-    case 23: return DType::IQ4XS;
-    case 40: return DType::NvFp4;
-    default:
-        if (type >= 10 && type <= 15)
-            return gguf_quantized_dtypes[type - 10];
+    // K-quants use their original bit widths. Other tags store 256 + GGML id.
+    if (tag >= 2 && tag <= 6)
+        return gguf_dtype(tag + 8);
+    if (tag == 8)
+        return DType::Q8K;
+    if (tag < 256)
         return {};
-    }
+    const uint32_t type = tag - 256;
+    if (type >= 10 && type <= 15)
+        return {};
+    const auto dtype = gguf_dtype(type);
+    return dtype && is_qnk_dtype(*dtype) ? dtype : nullopt;
 }
 
-static Result<QuantizedTensorInfo> tensor_encoding(const SafetensorsArchive& archive,
-                                                   const std::string& name,
-                                                   const SafetensorInfo* source)
+static Result<QuantizedTensorInfo> tensor_encoding(const SafetensorsArchive& archive, const std::string& name,
+                                                   const SafetensorInfo* source, const SafetensorInfo* const* fields)
 {
     if (!source)
         return Error{ErrorCode::InvalidModel, "missing safetensors tensor: " + name};
-    if (const auto dtype = gguf_quantized_dtype(source->ggml_type))
+    if (source->gguf_dtype)
     {
-        if (source->shape.size() != 2)
-            return Error{ErrorCode::InvalidModel, "GGUF block-quantized tensor must be a matrix: " + name};
-        return QuantizedTensorInfo{*dtype, source->shape[0], source->shape[1], 0};
+        const DType dtype = *source->gguf_dtype;
+        if (is_qnk_dtype(dtype) || dtype == DType::MxFp4)
+        {
+            if (source->shape.size() != 2 || !source->size
+                || source->size != block_storage_bytes(dtype, source->shape[0], source->shape[1]))
+                return Error{ErrorCode::InvalidModel, "invalid GGUF block-quantized matrix: " + name};
+            return QuantizedTensorInfo{dtype, source->shape[0], source->shape[1], 0, nullptr};
+        }
+        if (dtype == DType::Float16)
+            return QuantizedTensorInfo{DType::BFloat16};
+        if (dtype == DType::Int32)
+            return QuantizedTensorInfo{DType::Int64};
+        return QuantizedTensorInfo{dtype};
     }
-    if (source->dtype == "MXFP4")
-    {
-        if (source->shape.size() != 2 || source->shape[0] == 0 || source->shape[1] == 0
-            || source->shape[1] % 32 != 0
-            || source->size != static_cast<uint64_t>(source->shape[0]) * (source->shape[1] / 32) * 17)
-            return Error{ErrorCode::InvalidModel, "invalid GGUF MXFP4 matrix: " + name};
-        return QuantizedTensorInfo{DType::MxFp4, source->shape[0], source->shape[1], 0};
-    }
+
+    const bool int4 = fields[Int4Shape] || fields[Int4Scales] || fields[Int4Zeros] || fields[Int4Groups];
+    const bool qnk = fields[QnkShape] || fields[QnkColumns];
+    if ((int4 && qnk) || (fields[Mxfp4Columns] && (int4 || qnk)))
+        return Error{ErrorCode::InvalidModel, "conflicting quantized tensor metadata: " + name};
+    const auto valid_indices = [](const SafetensorInfo* indices, uint32_t columns) {
+        return !indices || (indices->dtype == "I64" && has_shape(indices->shape, {columns}) && indices->size == static_cast<uint64_t>(columns) * sizeof(int64_t));
+    };
     if (source->dtype == "I8" && str_ends_with(name, ".weight"))
     {
-        const std::string scale_name = name.substr(0, name.size() - 6) + "scale";
-        const SafetensorInfo* scales = archive.find(scale_name);
+        std::string key;
+        const SafetensorInfo* scales = archive.find(scale_key(name, {}, key));
         if (scales)
         {
-            if (archive.find(name + ".__int4_shape") || archive.find(name + ".__int4_scales")
-                || archive.find(name + ".__int4_zeros") || archive.find(name + ".__int4_g_idx")
-                || archive.find(name + ".__qnk_shape") || archive.find(name + ".__qnk_columns"))
+            if (int4 || qnk)
                 return Error{ErrorCode::InvalidModel, "conflicting quantized tensor metadata: " + name};
             if (source->shape.size() != 2 || source->shape[0] == 0 || source->shape[1] == 0
                 || source->shape[1] % 16 != 0 || source->shape[1] > std::numeric_limits<uint32_t>::max() / 2
                 || scales->dtype != "F8_E8M0"
-                || scales->shape != std::vector<uint32_t>{source->shape[0], source->shape[1] / 16}
+                || !has_shape(scales->shape, {source->shape[0], source->shape[1] / 16})
                 || source->size != static_cast<uint64_t>(source->shape[0]) * source->shape[1]
                 || scales->size != static_cast<uint64_t>(source->shape[0]) * (source->shape[1] / 16))
                 return Error{ErrorCode::InvalidModel, "invalid native MXFP4 safetensors pair: " + name};
-            const uint32_t logical_columns = source->shape[1] * 2;
-            const SafetensorInfo* columns = archive.find(name + ".__mxfp4_columns");
-            if (columns && (columns->dtype != "I64" || columns->shape != std::vector<uint32_t>{logical_columns} || columns->size != static_cast<uint64_t>(logical_columns) * sizeof(int64_t)))
+            const uint32_t columns = source->shape[1] * 2;
+            if (!valid_indices(fields[Mxfp4Columns], columns))
                 return Error{ErrorCode::InvalidModel, "invalid MXFP4 input-column metadata: " + name};
-            return QuantizedTensorInfo{DType::MxFp4, source->shape[0], logical_columns, 0};
+            return QuantizedTensorInfo{DType::MxFp4, source->shape[0], columns, 0, fields[Mxfp4Columns], scales};
         }
     }
-    const bool int4 = archive.find(name + ".__int4_shape")
-                      || archive.find(name + ".__int4_scales")
-                      || archive.find(name + ".__int4_zeros")
-                      || archive.find(name + ".__int4_g_idx");
-    const bool qnk = archive.find(name + ".__qnk_shape") || archive.find(name + ".__qnk_columns");
-    const bool mxfp4_columns = archive.find(name + ".__mxfp4_columns") != nullptr;
-    if ((int4 && qnk) || (mxfp4_columns && (int4 || qnk)))
-        return Error{ErrorCode::InvalidModel, "conflicting quantized tensor metadata: " + name};
     if (int4)
     {
-        auto shape = read_quantized_shape(archive, name + ".__int4_shape");
+        auto shape = read_quantized_shape(fields[Int4Shape], name);
         if (!shape)
             return shape.error();
         QuantizedTensorInfo result{DType::Int4,
@@ -744,16 +754,16 @@ static Result<QuantizedTensorInfo> tensor_encoding(const SafetensorsArchive& arc
         const uint32_t packed_columns = result.columns / 2 + result.columns % 2;
         const uint32_t groups = result.columns / result.group_size + (result.columns % result.group_size != 0);
         const uint64_t group_count = static_cast<uint64_t>(result.rows) * groups;
-        const SafetensorInfo* scales = archive.find(name + ".__int4_scales");
-        const SafetensorInfo* zeros = archive.find(name + ".__int4_zeros");
-        const SafetensorInfo* indices = archive.find(name + ".__int4_g_idx");
-        if (source->dtype != "U8" || source->shape != std::vector<uint32_t>{result.rows, packed_columns}
+        result.scales = fields[Int4Scales];
+        result.zeros = fields[Int4Zeros];
+        result.indices = fields[Int4Groups];
+        if (!source->is_bytes() || !has_shape(source->shape, {result.rows, packed_columns})
             || source->size != static_cast<uint64_t>(result.rows) * packed_columns
             || group_count > std::numeric_limits<size_t>::max() / sizeof(float)
-            || !scales || scales->dtype != "F32" || scales->shape != std::vector<uint32_t>{result.rows, groups}
-            || scales->size != group_count * sizeof(float)
-            || !zeros || zeros->dtype != "U8" || zeros->shape != scales->shape || zeros->size != group_count
-            || (indices && (indices->dtype != "I64" || indices->shape != std::vector<uint32_t>{result.columns} || indices->size != static_cast<uint64_t>(result.columns) * sizeof(int64_t))))
+            || !result.scales || result.scales->dtype != "F32" || !has_shape(result.scales->shape, {result.rows, groups})
+            || result.scales->size != group_count * sizeof(float)
+            || !result.zeros || result.zeros->dtype != "U8" || result.zeros->shape != result.scales->shape || result.zeros->size != group_count
+            || !valid_indices(result.indices, result.columns))
         {
             return Error{ErrorCode::InvalidModel, "invalid native INT4 safetensors tensor: " + name};
         }
@@ -761,58 +771,22 @@ static Result<QuantizedTensorInfo> tensor_encoding(const SafetensorsArchive& arc
     }
     if (qnk)
     {
-        auto shape = read_quantized_shape(archive, name + ".__qnk_shape");
+        const SafetensorInfo* column_indices = fields[QnkColumns];
+        auto shape = read_quantized_shape(fields[QnkShape], name);
         if (!shape)
             return shape.error();
-        DType dtype;
-        switch (shape.value()[0])
-        {
-        case 2: dtype = DType::Q2K; break;
-        case 3: dtype = DType::Q3K; break;
-        case 4: dtype = DType::Q4K; break;
-        case 5: dtype = DType::Q5K; break;
-        case 6: dtype = DType::Q6K; break;
-        case 8: dtype = DType::Q8K; break;
-        case 258: dtype = DType::Q4_0; break;
-        case 259: dtype = DType::Q4_1; break;
-        case 262: dtype = DType::Q5_0; break;
-        case 263: dtype = DType::Q5_1; break;
-        case 264: dtype = DType::Q8_0; break;
-        case 276: dtype = DType::IQ4NL; break;
-        case 279: dtype = DType::IQ4XS; break;
-        case 296: dtype = DType::NvFp4; break;
-        // Other native block formats use 256 + their GGML type id, so a tagged
-        // Qn_K matrix is unambiguous regardless of block/byte size.
-        case 272: dtype = DType::IQ2XXS; break;
-        case 273: dtype = DType::IQ2XS; break;
-        case 274: dtype = DType::IQ3XXS; break;
-        case 275: dtype = DType::IQ1S; break;
-        case 277: dtype = DType::IQ3S; break;
-        case 278: dtype = DType::IQ2S; break;
-        case 285: dtype = DType::IQ1M; break;
-        case 290: dtype = DType::TQ1_0; break;
-        case 291: dtype = DType::TQ2_0; break;
-        case 297: dtype = DType::Q1_0; break;
-        case 298: dtype = DType::Q2_0; break;
-        default: return Error{ErrorCode::InvalidModel, "invalid native quantization tag: " + name};
-        }
+        const auto dtype = qnk_dtype(static_cast<uint32_t>(shape.value()[0]));
+        if (!dtype)
+            return Error{ErrorCode::InvalidModel, "invalid native quantization tag: " + name};
         const uint32_t rows = static_cast<uint32_t>(shape.value()[1]);
         const uint32_t columns = static_cast<uint32_t>(shape.value()[2]);
-        const SafetensorInfo* column_indices = archive.find(name + ".__qnk_columns");
-        uint64_t byte_count = 1;
-        for (const uint32_t dimension : source->shape)
-        {
-            if (dimension == 0 || byte_count > std::numeric_limits<uint64_t>::max() / dimension)
-                return Error{ErrorCode::InvalidModel, "invalid tagged Qn_K storage shape: " + name};
-            byte_count *= dimension;
-        }
-        if (source->dtype != "U8" || !qnk_shape_supported(dtype, rows, columns)
-            || source->size != byte_count || source->size != qnk_storage_bytes(dtype, rows, columns)
-            || (column_indices && (column_indices->dtype != "I64" || column_indices->shape != std::vector<uint32_t>{columns} || column_indices->size != static_cast<uint64_t>(columns) * sizeof(int64_t))))
+        // The archive already checked the U8 extent against the file range.
+        if (!source->is_bytes() || !source->size || source->size != qnk_storage_bytes(*dtype, rows, columns)
+            || !valid_indices(column_indices, columns))
         {
             return Error{ErrorCode::InvalidModel, "invalid tagged Qn_K safetensors tensor: " + name};
         }
-        return QuantizedTensorInfo{dtype, rows, columns, 0};
+        return QuantizedTensorInfo{*dtype, rows, columns, 0, column_indices};
     }
     if (source->dtype == "BF16" || source->dtype == "F16")
         return QuantizedTensorInfo{DType::BFloat16};
@@ -825,71 +799,76 @@ static Result<QuantizedTensorInfo> tensor_encoding(const SafetensorsArchive& arc
     return Error{ErrorCode::UnsupportedModel, "unsupported safetensors dtype for tensor: " + name};
 }
 
-Result<DType> SafetensorsArchive::tensor_dtype(const std::string& name) const
+Result<DType> SafetensorsArchive::tensor_dtype(const std::string& name, Optional<DType> fallback, uint32_t flags) const
 {
-    const std::string prefix = source_quantized_prefix(name);
-    if (!prefix.empty() && find(prefix + "qweight"))
+    if (const SafetensorInfo* weights = find_qweight(name))
     {
-        auto info = int4_info(*this, name, quant_method, quant_group_size,
-                              quant_desc_act);
+        auto info = int4_info(*this, *weights, name, quant_method, quant_group_size, quant_desc_act);
         if (!info)
             return info.error();
         return DType::Int4;
     }
-    auto encoding = tensor_encoding(*this, name, find(name));
+    const SafetensorInfo* source = find(name);
+    if (!source && fallback)
+        return *fallback;
+    const SafetensorInfo* fields[QuantFieldCount] = {};
+    find_metadata(name, fields);
+    auto encoding = tensor_encoding(*this, name, source, fields);
     if (!encoding)
         return encoding.error();
-    if ((!quant_method.empty() || gguf_source) && encoding.value().dtype == DType::Float32)
+    if (encoding.value().dtype == DType::Float32
+        && (!quant_method.empty() || gguf_source || has_flag(flags, SafetensorLoadConvertFloat32ToBFloat16)))
         return DType::BFloat16;
     return encoding.value().dtype;
+}
+
+// Older dense checkpoints use untagged block ranges. Only the logical
+// dimensions can disambiguate those ranges from other byte tensors.
+Result<DType> SafetensorsArchive::matrix_dtype(const std::string& name, uint32_t rows, uint32_t columns, DType fallback) const
+{
+    auto dtype = tensor_dtype(name, fallback);
+    if (dtype)
+        return dtype;
+    const SafetensorInfo* source = find(name);
+    if (!source || !source->is_bytes())
+        return dtype;
+    auto legacy = find_qnk_expert_dtype(name, 1, rows, columns, source);
+    if (!legacy)
+        return Error{ErrorCode::InvalidModel, "invalid native FFN tensor: " + name};
+    return *legacy;
 }
 
 Optional<DType> SafetensorsArchive::find_qnk_expert_dtype(const std::string& name,
                                                           uint32_t expert_count,
                                                           uint32_t rows,
-                                                          uint32_t columns) const noexcept
+                                                          uint32_t columns, const SafetensorInfo* source) const
 {
     if (expert_count == 0 || rows == 0 || columns == 0)
         return {};
 
-    const SafetensorInfo* source = find(name);
-    if (source && source->dtype == "U8" && find(name + ".__qnk_shape"))
+    if (!source)
+        source = find(name);
+    if (!source || !source->is_bytes() || !source->size || source->size % expert_count)
+        return {};
+    const uint64_t bytes = source->size / expert_count;
+    if (source->gguf_dtype)
+        return bytes == qnk_storage_bytes(*source->gguf_dtype, rows, columns) ? source->gguf_dtype : nullopt;
+    const SafetensorInfo* fields[QuantFieldCount] = {};
+    if ((metadata & (1u << QnkShape)) && find_metadata(name, fields) && fields[QnkShape])
     {
-        try
-        {
-            auto encoding = tensor_encoding(*this, name, source);
-            if (encoding && encoding.value().rows == rows && encoding.value().columns == columns
-                && qnk_storage_bytes(encoding.value().dtype, rows, columns) <= UINT64_MAX / expert_count
-                && source->size == qnk_storage_bytes(encoding.value().dtype, rows, columns) * expert_count)
-                return encoding.value().dtype;
-        }
-        catch (...)
-        {
-        }
+        const auto encoding = tensor_encoding(*this, name, source, fields);
+        if (encoding && expert_count == 1 && encoding.value().rows == rows && encoding.value().columns == columns)
+            return encoding.value().dtype;
         return {};
     }
-    if (!source || source->dtype != "U8")
-        return {};
-    const auto source_dtype = gguf_quantized_dtype(source->ggml_type);
-    const bool untagged = source->ggml_type == UINT32_MAX;
-    if (!untagged && !source_dtype)
-        return {};
-    const Span<const DType> dtypes = source_dtype ? Span<const DType>(&*source_dtype, 1)
-                                                  : Span<const DType>(gguf_quantized_dtypes);
-    for (const DType dtype : dtypes)
+
+    // Preserve the legacy probe order for untagged U8 banks with equal byte counts.
+    static const DType legacy[] = {DType::Q2K, DType::Q3K, DType::Q4K, DType::Q5K,
+                                   DType::Q6K, DType::Q8K, DType::Q8_0, DType::NvFp4};
+    for (DType dtype : legacy)
     {
-        if (untagged && (dtype == DType::Q4_0 || dtype == DType::Q4_1 || dtype == DType::Q5_0 || dtype == DType::Q5_1 || dtype == DType::IQ4NL || dtype == DType::IQ4XS))
-            continue;
-        const uint64_t expert_size = qnk_storage_bytes(dtype, rows, columns);
-        if (expert_size == 0
-            || expert_size > std::numeric_limits<uint64_t>::max() / expert_count)
-        {
-            continue;
-        }
-        if (source->size == expert_size * expert_count)
-        {
+        if (bytes == qnk_storage_bytes(dtype, rows, columns))
             return dtype;
-        }
     }
     return {};
 }
@@ -939,10 +918,9 @@ static float read_safetensor_float(const uint8_t* data, size_t index, const std:
     return safetensor_half_to_float(value);
 }
 
-Result<TensorData> SafetensorsArchive::load_int4_tensor(const std::string& name) const
+Result<TensorData> SafetensorsArchive::load_int4_tensor(const std::string& name, const SafetensorInfo& source) const
 {
-    auto parsed = int4_info(*this, name, quant_method, quant_group_size,
-                            quant_desc_act);
+    auto parsed = int4_info(*this, source, name, quant_method, quant_group_size, quant_desc_act);
     if (!parsed)
         return parsed.error();
     const Int4Info& info = parsed.value();
@@ -1039,12 +1017,14 @@ Result<TensorData> SafetensorsArchive::load_int4_tensor(const std::string& name)
     return tensor;
 }
 
-Result<TensorData> SafetensorsArchive::load_float32_tensor(const std::string& name) const
+Result<TensorData> SafetensorsArchive::load_float32_tensor(const std::string& name, bool allow_other) const
 {
     const SafetensorInfo* info = find(name);
+    if (allow_other && (!info || info->dtype != "F32"))
+        return load_tensor(name);
     if (info && info->transform)
         return load_gguf_tensor(*info, nullopt, {}, true);
-    if (info && (gguf_source || info->ggml_type != UINT32_MAX) && info->dtype != "F32")
+    if (info && (gguf_source || info->gguf_dtype) && info->dtype != "F32")
     {
         TensorData tensor;
         tensor.dtype = DType::Float32;
@@ -1110,65 +1090,226 @@ Result<TensorData> SafetensorsArchive::load_float32_tensor(const std::string& na
     return tensor;
 }
 
+static Result<void> set_qnk_file_range(WeightStorage& storage,
+                                       const SafetensorInfo& source,
+                                       uint64_t offset,
+                                       uint64_t size,
+                                       size_t index)
+{
+    if (source.path.empty() || size == 0 || offset > std::numeric_limits<uint64_t>::max() - size)
+        return Error{ErrorCode::InvalidModel, "invalid file-backed Qn_K range"};
+    if (index == 0)
+    {
+        storage.blocks_path = source.path;
+        storage.blocks_offset = offset;
+        storage.blocks_size = size;
+    }
+    else if (index == 1)
+    {
+        storage.secondary_blocks_path = source.path;
+        storage.secondary_blocks_offset = offset;
+        storage.secondary_blocks_size = size;
+    }
+    else
+        return Error{ErrorCode::UnsupportedModel, "file-backed Qn_K transforms support at most two ranges"};
+    return {};
+}
+
+static Result<void> load_input_columns(TensorData& tensor, const SafetensorInfo& indices)
+{
+    auto data = read_range(indices.path, indices.offset, indices.size);
+    if (!data)
+        return data.error();
+    const uint32_t columns = tensor.shape[1];
+    tensor.input_column_indices.resize(columns);
+    for (uint32_t column = 0; column < columns; ++column)
+    {
+        int64_t index;
+        std::memcpy(&index, data.value().data() + static_cast<size_t>(column) * sizeof(index), sizeof(index));
+        if (index < 0 || static_cast<uint64_t>(index) >= columns)
+            return Error{ErrorCode::InvalidModel, "quantized input-column index is out of range"};
+        tensor.input_column_indices[column] = static_cast<uint32_t>(index);
+    }
+    return check_input_columns(tensor);
+}
+
+static Result<TensorData> load_qnk_range(const SafetensorInfo& source, const QuantizedTensorInfo& info,
+                                         uint64_t offset, uint64_t size, uint32_t flags, bool prefault)
+{
+    TensorData tensor;
+    tensor.dtype = info.dtype;
+    tensor.shape = {info.rows, info.columns};
+    if (info.indices)
+    {
+        auto status = load_input_columns(tensor, *info.indices);
+        if (!status)
+            return status.error();
+    }
+    if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
+    {
+        auto storage = std::make_shared<WeightStorage>();
+        auto range = set_qnk_file_range(*storage, source, offset, size, 0);
+        if (!range)
+            return range.error();
+        tensor.mxfp4_file_storage = std::move(storage);
+        return tensor;
+    }
+    auto mapped = MappedFileRange::open(source.path, offset, size);
+    if (mapped)
+    {
+        if (prefault)
+            mapped.value()->prefault();
+        tensor.mapped_data = mapped.value()->share_data();
+        tensor.mapped_size = size;
+        return tensor;
+    }
+    auto data = read_range(source.path, offset, size);
+    if (!data)
+        return data.error();
+    tensor.quantized_data = std::move(data).value();
+    return tensor;
+}
+
+static Result<TensorData> load_float8_matrix(const SafetensorInfo* weight, const SafetensorInfo* scale,
+                                             const std::string& weight_name, const std::string& scale_name)
+{
+    if (!weight || !scale || weight->dtype != "F8_E4M3"
+        || (scale->dtype != "F8_E8M0" && scale->dtype != "F32" && scale->dtype != "F16" && scale->dtype != "BF16")
+        || weight->shape.size() != 2 || weight->shape[0] == 0 || weight->shape[1] == 0)
+        return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 tensor: " + weight_name};
+    const uint32_t output_blocks = (weight->shape[0] - 1) / 128 + 1;
+    const uint32_t input_blocks = (weight->shape[1] - 1) / 128 + 1;
+    const size_t scale_bytes = scale->dtype == "F32" ? 4 : scale->dtype == "F8_E8M0" ? 1
+                                                                                     : 2;
+    // A one-element scale quantizes the whole matrix with one value. Expand it
+    // to the blockwise layout so validation, row selection and every kernel
+    // lookup share one representation.
+    const bool per_tensor = scale->shape.empty()
+                            || has_shape(scale->shape, {1})
+                            || has_shape(scale->shape, {1, 1});
+    if (weight->size != static_cast<uint64_t>(weight->shape[0]) * weight->shape[1]
+        || (per_tensor ? scale->size != scale_bytes
+                       : !has_shape(scale->shape, {output_blocks, input_blocks})
+                             || scale->size != static_cast<uint64_t>(output_blocks) * input_blocks * scale_bytes))
+    {
+        return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 tensor shape: " + weight_name};
+    }
+
+    TensorData tensor;
+    tensor.dtype = DType::Float8E4M3;
+    tensor.shape = weight->shape;
+    auto mapped = MappedFileRange::open(weight->path, weight->offset, weight->size);
+    if (mapped)
+    {
+        tensor.mapped_data = mapped.value()->share_data();
+        tensor.mapped_size = weight->size;
+    }
+    else
+    {
+        return Error{ErrorCode::IoError, "cannot map blockwise FP8 tensor: " + weight_name};
+    }
+
+    auto scale_data = read_range(scale->path, scale->offset, scale->size);
+    if (!scale_data)
+        return scale_data.error();
+    tensor.quantization_scales.resize(static_cast<size_t>(output_blocks) * input_blocks);
+    const size_t stored_scales = per_tensor ? 1 : tensor.quantization_scales.size();
+    for (size_t index = 0; index < stored_scales; ++index)
+    {
+        const float value = scale->dtype == "F8_E8M0"
+                                ? std::ldexp(1.0f, static_cast<int>(scale_data.value()[index]) - 127)
+                                : read_safetensor_float(scale_data.value().data(), index, scale->dtype);
+        if (!std::isfinite(value) || value <= 0.0f)
+            return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 scale: " + scale_name};
+        if (per_tensor)
+            std::fill(tensor.quantization_scales.begin(), tensor.quantization_scales.end(), value);
+        else
+            tensor.quantization_scales[index] = value;
+    }
+    return tensor;
+}
+
+Result<TensorData> SafetensorsArchive::load_float8_tensor(const std::string& weight_name, const std::string& scale_name) const
+{
+    return load_float8_matrix(find(weight_name), find(scale_name), weight_name, scale_name);
+}
+
+static Result<TensorData> load_mxfp4_matrix(const SafetensorInfo& blocks, const SafetensorInfo& scales,
+                                            uint64_t block_offset, uint64_t scale_offset,
+                                            uint32_t rows, uint32_t columns, uint32_t flags)
+{
+    TensorData tensor;
+    tensor.dtype = DType::MxFp4;
+    tensor.shape = {rows, columns};
+    WeightStorage file;
+    file.blocks_path = blocks.path;
+    file.blocks_offset = block_offset;
+    file.blocks_size = static_cast<uint64_t>(rows) * columns / 2;
+    file.scales_path = scales.path;
+    file.scales_offset = scale_offset;
+    file.scales_size = static_cast<uint64_t>(rows) * columns / 32;
+    if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
+    {
+        tensor.mxfp4_file_storage = std::make_shared<WeightStorage>(std::move(file));
+        return tensor;
+    }
+    if (map_weight(tensor, file, true))
+        return tensor;
+
+    auto block_data = read_range(blocks.path, block_offset, file.blocks_size);
+    if (!block_data)
+        return block_data.error();
+    auto scale_data = read_range(scales.path, scale_offset, file.scales_size);
+    if (!scale_data)
+        return scale_data.error();
+    tensor.mxfp4_blocks.assign(block_data.value().data(), block_data.value().size());
+    tensor.mxfp4_scales.assign(scale_data.value().data(), scale_data.value().size());
+    return tensor;
+}
+
 Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint32_t flags) const
 {
+    if (const SafetensorInfo* weights = find_qweight(name))
+        return load_int4_tensor(name, *weights);
     const SafetensorInfo* info = find(name);
     if (info && info->transform)
     {
-        if (has_flag(flags, SafetensorLoadDeferMxfp4Data) && gguf_quantized_dtype(info->ggml_type))
+        if (has_flag(flags, SafetensorLoadDeferMxfp4Data) && info->gguf_dtype && is_qnk_dtype(*info->gguf_dtype))
         {
-            auto encoding = tensor_encoding(*this, name, info);
-            if (!encoding)
-                return encoding.error();
-            if (is_qnk_dtype(encoding.value().dtype))
-                return load_qnk_tensor(name, encoding.value().dtype, encoding.value().rows, encoding.value().columns, flags);
+            if (info->shape.size() != 2)
+                return Error{ErrorCode::InvalidModel, "GGUF block-quantized tensor must be a matrix: " + name};
+            return load_qnk_tensor(name, *info->gguf_dtype, info->shape[0], info->shape[1], flags, info);
         }
         return load_gguf_tensor(*info);
     }
-    const std::string prefix = source_quantized_prefix(name);
-    if (!prefix.empty() && find(prefix + "qweight"))
-        return load_int4_tensor(name);
     if (info && info->dtype == "F8_E4M3")
     {
         std::string scale_name;
-        if (find_float8_scale_name(*this, name, scale_name))
-            return load_float8_tensor(name, scale_name);
+        if (const SafetensorInfo* scale = find_float8_scale(*this, name, scale_name))
+            return load_float8_matrix(info, scale, name, scale_name);
         return Error{ErrorCode::InvalidModel, "missing FP8 scale: " + name};
     }
-    auto encoding = tensor_encoding(*this, name, info);
+    const SafetensorInfo* fields[QuantFieldCount] = {};
+    find_metadata(name, fields);
+    auto encoding = tensor_encoding(*this, name, info, fields);
     if (!encoding)
         return encoding.error();
     if (is_qnk_dtype(encoding.value().dtype))
-        return load_qnk_tensor(name, encoding.value().dtype, encoding.value().rows, encoding.value().columns, flags);
+        return load_qnk_range(*info, encoding.value(), info->offset, info->size, flags, !info->gguf_dtype);
     if (encoding.value().dtype == DType::MxFp4)
     {
-        std::string scales_name;
-        if (info->dtype == "I8" && str_ends_with(name, ".weight"))
-            scales_name = name.substr(0, name.size() - 6) + "scale";
-        auto tensor = load_mxfp4_tensor(name, scales_name, encoding.value().rows, encoding.value().columns, flags);
+        const auto& matrix = encoding.value();
+        const SafetensorInfo* scales = matrix.scales;
+        auto tensor = scales && !packed
+                          ? load_mxfp4_matrix(*info, *scales, info->offset, scales->offset, matrix.rows, matrix.columns, flags)
+                          : load_mxfp4_tensor(name, {}, matrix.rows, matrix.columns, flags);
         if (!tensor)
             return tensor.error();
-        if (info->dtype == "I8")
+        if (matrix.indices)
         {
-            const SafetensorInfo* columns = find(name + ".__mxfp4_columns");
-            if (columns)
-            {
-                auto data = read_range(columns->path, columns->offset, columns->size);
-                if (!data)
-                    return data.error();
-                tensor.value().input_column_indices.resize(tensor.value().shape[1]);
-                for (size_t column = 0; column < tensor.value().input_column_indices.size(); ++column)
-                {
-                    int64_t index = -1;
-                    std::memcpy(&index, data.value().data() + column * sizeof(index), sizeof(index));
-                    if (index < 0 || static_cast<uint64_t>(index) >= tensor.value().shape[1])
-                        return Error{ErrorCode::InvalidModel, "MXFP4 input-column index is out of range: " + name};
-                    tensor.value().input_column_indices[column] = static_cast<uint32_t>(index);
-                }
-                auto valid_columns = check_input_columns(tensor.value());
-                if (!valid_columns)
-                    return valid_columns.error();
-            }
+            auto status = load_input_columns(tensor.value(), *matrix.indices);
+            if (!status)
+                return status.error();
         }
         return tensor;
     }
@@ -1196,8 +1337,8 @@ Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint
         tensor.dtype = DType::Int4;
         tensor.shape = {encoding.value().rows, encoding.value().columns};
         tensor.quantization_group_size = encoding.value().group_size;
-        const SafetensorInfo* scales = find(name + ".__int4_scales");
-        const SafetensorInfo* zeros = find(name + ".__int4_zeros");
+        const SafetensorInfo* scales = encoding.value().scales;
+        const SafetensorInfo* zeros = encoding.value().zeros;
         auto scale_data = read_range(scales->path, scales->offset, scales->size);
         if (!scale_data)
             return scale_data.error();
@@ -1207,7 +1348,7 @@ Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint
         if (!zero_data)
             return zero_data.error();
         tensor.quantization_zero_points = std::move(zero_data).value();
-        const SafetensorInfo* indices = find(name + ".__int4_g_idx");
+        const SafetensorInfo* indices = encoding.value().indices;
         if (indices)
         {
             auto index_data = read_range(indices->path, indices->offset, indices->size);
@@ -1262,9 +1403,9 @@ Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint
             && has_flag(flags, SafetensorLoadDeferMxfp4Data)
             && tensor.shape.size() == 2 && tensor.element_count() != 0)
         {
-            auto storage = std::make_shared<MxFp4FileStorage>();
-            storage->layout = MxFp4FileLayout::Separate;
-            storage->blocks_path = info->path.string();
+            auto storage = std::make_shared<WeightStorage>();
+            storage->layout = WeightLayout::Separate;
+            storage->blocks_path = info->path;
             storage->blocks_offset = info->offset;
             storage->blocks_size = info->size;
             tensor.dtype = DType::BFloat16;
@@ -1643,31 +1784,6 @@ Result<TensorData> SafetensorsArchive::load_gguf_source(SafetensorInfo info,
     return preserve_float32 ? archive.load_float32_tensor("source") : archive.load_tensor("source");
 }
 
-static Result<void> set_qnk_file_range(MxFp4FileStorage& storage,
-                                       const SafetensorInfo& source,
-                                       uint64_t offset,
-                                       uint64_t size,
-                                       size_t index)
-{
-    if (source.path.empty() || size == 0 || offset > std::numeric_limits<uint64_t>::max() - size)
-        return Error{ErrorCode::InvalidModel, "invalid file-backed Qn_K range"};
-    if (index == 0)
-    {
-        storage.blocks_path = source.path.string();
-        storage.blocks_offset = offset;
-        storage.blocks_size = size;
-    }
-    else if (index == 1)
-    {
-        storage.secondary_blocks_path = source.path.string();
-        storage.secondary_blocks_offset = offset;
-        storage.secondary_blocks_size = size;
-    }
-    else
-        return Error{ErrorCode::UnsupportedModel, "file-backed Qn_K transforms support at most two ranges"};
-    return {};
-}
-
 static Result<TensorData> defer_gguf_qnk(const SafetensorInfo& info,
                                          DType dtype,
                                          uint32_t rows,
@@ -1677,7 +1793,7 @@ static Result<TensorData> defer_gguf_qnk(const SafetensorInfo& info,
 {
     if (!info.transform)
         return Error{ErrorCode::InvalidArgument, "GGUF Qn_K tensor has no transformation"};
-    if ((!slice && info.shape != std::vector<uint32_t>{rows, columns})
+    if ((!slice && !has_shape(info.shape, {rows, columns}))
         || (slice && (info.shape.size() != 3 || info.shape[0] != expert_count || info.shape[1] != rows || info.shape[2] != columns)))
         return Error{ErrorCode::InvalidModel, "GGUF Qn_K transform shape mismatch"};
     if (!qnk_shape_supported(dtype, rows, columns))
@@ -1697,13 +1813,12 @@ static Result<TensorData> defer_gguf_qnk(const SafetensorInfo& info,
     if (!valid_columns)
         return Error{ErrorCode::InvalidModel, valid_columns.error().message};
 
-    auto storage = std::make_shared<MxFp4FileStorage>();
+    auto storage = std::make_shared<WeightStorage>();
     uint64_t total_rows = 0;
     for (size_t index = 0; index < transform.sources.size(); ++index)
     {
         const SafetensorInfo& source = transform.sources[index];
-        const auto source_dtype = gguf_quantized_dtype(source.ggml_type);
-        if (source.dtype != "U8" || !source_dtype || *source_dtype != dtype)
+        if (source.dtype != "U8" || source.gguf_dtype != dtype)
             return Error{ErrorCode::InvalidModel, "GGUF Qn_K transform source encoding mismatch"};
 
         uint32_t source_rows = 0;
@@ -1752,9 +1867,10 @@ Result<TensorData> SafetensorsArchive::load_qnk_tensor(const std::string& name,
                                                        DType dtype,
                                                        uint32_t rows,
                                                        uint32_t columns,
-                                                       uint32_t flags) const
+                                                       uint32_t flags, const SafetensorInfo* source) const
 {
-    const SafetensorInfo* source = find(name);
+    if (!source)
+        source = find(name);
     if (source && source->transform)
     {
         if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
@@ -1766,84 +1882,34 @@ Result<TensorData> SafetensorsArchive::load_qnk_tensor(const std::string& name,
         auto tensor = load_gguf_tensor(*source);
         if (!tensor)
             return tensor.error();
-        if (tensor.value().dtype != dtype || tensor.value().shape != std::vector<uint32_t>{rows, columns})
+        if (tensor.value().dtype != dtype || !has_shape(tensor.value().shape, {rows, columns}))
             return Error{ErrorCode::InvalidModel, "transformed GGUF Qn_K shape mismatch: " + name};
         return tensor;
     }
-    if (!qnk_shape_supported(dtype, rows, columns))
+    const uint64_t size = qnk_storage_bytes(dtype, rows, columns);
+    if (!size)
         return Error{ErrorCode::InvalidArgument, "invalid Qn_K tensor shape: " + name};
-    if (find(name + ".__qnk_shape") || find(name + ".__qnk_columns"))
+    if (!source || !source->is_bytes() || source->size != size)
+        return Error{ErrorCode::InvalidModel, "invalid Qn_K safetensors tensor: " + name};
+    if (source->gguf_dtype && source->gguf_dtype != dtype)
+        return Error{ErrorCode::InvalidModel, "Qn_K tensor GGUF type disagrees with its dtype: " + name};
+
+    QuantizedTensorInfo info{dtype, rows, columns, 0, nullptr};
+    const SafetensorInfo* fields[QuantFieldCount] = {};
+    if ((metadata & ((1u << QnkShape) | (1u << QnkColumns))) && find_metadata(name, fields)
+        && (fields[QnkShape] || fields[QnkColumns]))
     {
-        auto encoding = tensor_encoding(*this, name, source);
+        auto encoding = tensor_encoding(*this, name, source, fields);
         if (!encoding)
             return encoding.error();
-        if (encoding.value().dtype != dtype || encoding.value().rows != rows || encoding.value().columns != columns)
+        info = encoding.value();
+        if (info.dtype != dtype || info.rows != rows || info.columns != columns)
             return Error{ErrorCode::InvalidModel, "Qn_K tensor metadata disagrees with requested matrix shape: " + name};
     }
-    const uint64_t expected_size = qnk_storage_bytes(dtype, rows, columns);
-    if (!source || source->dtype != "U8" || source->size != expected_size)
-        return Error{ErrorCode::InvalidModel, "invalid Qn_K safetensors tensor: " + name};
-    if (source->ggml_type != UINT32_MAX)
-    {
-        const auto source_dtype = gguf_quantized_dtype(source->ggml_type);
-        if (!source_dtype || *source_dtype != dtype)
-            return Error{ErrorCode::InvalidModel, "Qn_K tensor GGUF type disagrees with its dtype: " + name};
-    }
-
-    TensorData tensor;
-    tensor.dtype = dtype;
-    tensor.shape = {rows, columns};
-    const SafetensorInfo* column_indices = find(name + ".__qnk_columns");
-    if (column_indices)
-    {
-        if (!find(name + ".__qnk_shape") || column_indices->dtype != "I64"
-            || column_indices->shape != std::vector<uint32_t>{columns}
-            || column_indices->size != static_cast<uint64_t>(columns) * sizeof(int64_t))
-        {
-            return Error{ErrorCode::InvalidModel, "invalid Qn_K input-column metadata: " + name};
-        }
-        auto index_data = read_range(column_indices->path, column_indices->offset, column_indices->size);
-        if (!index_data)
-            return index_data.error();
-        tensor.input_column_indices.resize(columns);
-        for (uint32_t column = 0; column < columns; ++column)
-        {
-            int64_t index;
-            std::memcpy(&index, index_data.value().data() + static_cast<size_t>(column) * sizeof(index), sizeof(index));
-            if (index < 0 || static_cast<uint64_t>(index) >= columns)
-                return Error{ErrorCode::InvalidModel, "Qn_K input-column index is out of range: " + name};
-            tensor.input_column_indices[column] = static_cast<uint32_t>(index);
-        }
-        auto status = check_input_columns(tensor);
-        if (!status)
-            return Error{ErrorCode::InvalidModel, status.error().message + ": " + name};
-    }
-    if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
-    {
-        auto storage = std::make_shared<MxFp4FileStorage>();
-        auto range = set_qnk_file_range(*storage, *source, source->offset, source->size, 0);
-        if (!range)
-            return range.error();
-        tensor.mxfp4_file_storage = std::move(storage);
-        return tensor;
-    }
-    auto mapped = MappedFileRange::open(source->path, source->offset, source->size);
-    if (mapped)
-    {
-        if (source->ggml_type == UINT32_MAX)
-            mapped.value()->prefault();
-        tensor.mapped_data = mapped.value()->share_data();
-        tensor.mapped_size = source->size;
-        return tensor;
-    }
-    auto data = read_range(source->path, source->offset, source->size);
-    if (!data)
-        return data.error();
-    tensor.quantized_data = std::move(data).value();
-    return tensor;
+    return load_qnk_range(*source, info, source->offset, size, flags, !source->gguf_dtype);
 }
 
-Result<TensorData> SafetensorsArchive::load_qnk_expert(const std::string& name,
+Result<TensorData> SafetensorsArchive::load_qnk_expert(const Bank& source,
                                                        DType dtype,
                                                        uint32_t expert_id,
                                                        uint32_t expert_count,
@@ -1851,7 +1917,8 @@ Result<TensorData> SafetensorsArchive::load_qnk_expert(const std::string& name,
                                                        uint32_t columns,
                                                        uint32_t flags) const
 {
-    const auto* info = find(name);
+    const std::string& name = source.name;
+    const SafetensorInfo* info = source.info;
     if (info && info->transform)
     {
         if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
@@ -1865,176 +1932,42 @@ Result<TensorData> SafetensorsArchive::load_qnk_expert(const std::string& name,
         auto tensor = load_gguf_tensor(*info, expert_id, {rows, columns});
         if (!tensor)
             return tensor.error();
-        if (tensor.value().dtype != dtype || tensor.value().shape != std::vector<uint32_t>{rows, columns}
+        if (tensor.value().dtype != dtype || !has_shape(tensor.value().shape, {rows, columns})
             || info->shape.empty() || info->shape[0] != expert_count)
             return Error{ErrorCode::InvalidModel, "transformed GGUF Qn_K Expert mismatch: " + name};
         return tensor;
     }
-    if (expert_count == 0 || expert_id >= expert_count || !qnk_shape_supported(dtype, rows, columns))
+    const uint64_t size = qnk_storage_bytes(dtype, rows, columns);
+    if (expert_id >= expert_count || !size)
         return Error{ErrorCode::InvalidArgument, "invalid Qn_K Expert shape: " + name};
-    const uint64_t expert_size = qnk_storage_bytes(dtype, rows, columns);
-    const SafetensorInfo* source = find(name);
-    if (!source || source->dtype != "U8"
-        || expert_size > std::numeric_limits<uint64_t>::max() / expert_count
-        || source->size != expert_size * expert_count)
-    {
+    if (!info || info->dtype != "U8" || size > UINT64_MAX / expert_count || info->size != size * expert_count)
         return Error{ErrorCode::InvalidModel, "invalid Qn_K Expert tensor: " + name};
-    }
-    if (source->ggml_type != UINT32_MAX)
-    {
-        const auto source_dtype = gguf_quantized_dtype(source->ggml_type);
-        if (!source_dtype || *source_dtype != dtype)
-            return Error{ErrorCode::InvalidModel, "Qn_K Expert GGUF type disagrees with its dtype: " + name};
-    }
-    if (source->offset > std::numeric_limits<uint64_t>::max() - source->size)
+    if (info->gguf_dtype && info->gguf_dtype != dtype)
+        return Error{ErrorCode::InvalidModel, "Qn_K Expert GGUF type disagrees with its dtype: " + name};
+    if (info->offset > UINT64_MAX - info->size)
         return Error{ErrorCode::InvalidModel, "Qn_K Expert source range overflows: " + name};
-    const uint64_t relative = static_cast<uint64_t>(expert_id) * expert_size;
-    if (expert_id != 0 && relative / expert_id != expert_size)
-        return Error{ErrorCode::InvalidModel, "Qn_K Expert slice offset overflows: " + name};
-    if (source->offset > std::numeric_limits<uint64_t>::max() - relative)
-        return Error{ErrorCode::InvalidModel, "Qn_K Expert slice offset overflows: " + name};
-    const uint64_t offset = source->offset + relative;
-    const uint64_t source_end = source->offset + source->size;
-    if (offset > source_end || expert_size > source_end - offset)
-        return Error{ErrorCode::InvalidModel, "Qn_K Expert slice exceeds its source range: " + name};
 
-    TensorData tensor;
-    tensor.dtype = dtype;
-    tensor.shape = {rows, columns};
-    if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
-    {
-        auto storage = std::make_shared<MxFp4FileStorage>();
-        auto range = set_qnk_file_range(*storage, *source, offset, expert_size, 0);
-        if (!range)
-            return range.error();
-        tensor.mxfp4_file_storage = std::move(storage);
-        return tensor;
-    }
-    auto mapped = MappedFileRange::open(source->path, offset, expert_size);
-    if (mapped)
-    {
-        mapped.value()->prefault();
-        tensor.mapped_data = mapped.value()->share_data();
-        tensor.mapped_size = expert_size;
-        return tensor;
-    }
-    auto data = read_range(source->path, offset, expert_size);
-    if (!data)
-        return data.error();
-    tensor.quantized_data = std::move(data).value();
-    return tensor;
-}
-
-Result<TensorData> SafetensorsArchive::load_float8_tensor(const std::string& weight_name, const std::string& scale_name) const
-{
-    const SafetensorInfo* weight = find(weight_name);
-    const SafetensorInfo* scale = find(scale_name);
-    if (!weight || !scale || weight->dtype != "F8_E4M3"
-        || (scale->dtype != "F8_E8M0" && scale->dtype != "F32" && scale->dtype != "F16" && scale->dtype != "BF16")
-        || weight->shape.size() != 2 || weight->shape[0] == 0 || weight->shape[1] == 0)
-        return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 tensor: " + weight_name};
-    const uint32_t output_blocks = (weight->shape[0] + 127) / 128;
-    const uint32_t input_blocks = (weight->shape[1] + 127) / 128;
-    const size_t scale_bytes = scale->dtype == "F32" ? 4 : scale->dtype == "F8_E8M0" ? 1
-                                                                                     : 2;
-    // A one-element scale quantizes the whole matrix with one value. Expand it
-    // to the blockwise layout so validation, row selection and every kernel
-    // lookup share one representation.
-    const bool per_tensor = scale->shape.empty()
-                            || scale->shape == std::vector<uint32_t>{1}
-                            || scale->shape == std::vector<uint32_t>{1, 1};
-    if (weight->size != static_cast<uint64_t>(weight->shape[0]) * weight->shape[1]
-        || (per_tensor ? scale->size != scale_bytes
-                       : scale->shape != std::vector<uint32_t>{output_blocks, input_blocks}
-                             || scale->size != static_cast<uint64_t>(output_blocks) * input_blocks * scale_bytes))
-    {
-        return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 tensor shape: " + weight_name};
-    }
-
-    TensorData tensor;
-    tensor.dtype = DType::Float8E4M3;
-    tensor.shape = weight->shape;
-    auto mapped = MappedFileRange::open(weight->path, weight->offset, weight->size);
-    if (mapped)
-    {
-        tensor.mapped_data = mapped.value()->share_data();
-        tensor.mapped_size = weight->size;
-    }
-    else
-    {
-        return Error{ErrorCode::IoError, "cannot map blockwise FP8 tensor: " + weight_name};
-    }
-
-    auto scale_data = read_range(scale->path, scale->offset, scale->size);
-    if (!scale_data)
-        return scale_data.error();
-    tensor.quantization_scales.resize(static_cast<size_t>(output_blocks) * input_blocks);
-    const size_t stored_scales = per_tensor ? 1 : tensor.quantization_scales.size();
-    for (size_t index = 0; index < stored_scales; ++index)
-    {
-        const float value = scale->dtype == "F8_E8M0"
-                                ? std::ldexp(1.0f, static_cast<int>(scale_data.value()[index]) - 127)
-                                : read_safetensor_float(scale_data.value().data(), index, scale->dtype);
-        if (!std::isfinite(value) || value <= 0.0f)
-            return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 scale: " + scale_name};
-        if (per_tensor)
-            std::fill(tensor.quantization_scales.begin(), tensor.quantization_scales.end(), value);
-        else
-            tensor.quantization_scales[index] = value;
-    }
-    return tensor;
-}
-
-static Result<TensorData> load_mxfp4_matrix(const SafetensorInfo& blocks, const SafetensorInfo& scales,
-                                            uint64_t block_offset, uint64_t scale_offset,
-                                            uint32_t rows, uint32_t columns, uint32_t flags)
-{
-    TensorData tensor;
-    tensor.dtype = DType::MxFp4;
-    tensor.shape = {rows, columns};
-    MxFp4FileStorage file;
-    file.blocks_path = blocks.path.string();
-    file.blocks_offset = block_offset;
-    file.blocks_size = static_cast<uint64_t>(rows) * columns / 2;
-    file.scales_path = scales.path.string();
-    file.scales_offset = scale_offset;
-    file.scales_size = static_cast<uint64_t>(rows) * columns / 32;
-    if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
-    {
-        tensor.mxfp4_file_storage = std::make_shared<MxFp4FileStorage>(std::move(file));
-        return tensor;
-    }
-    if (map_weight(tensor, file, true))
-        return tensor;
-
-    auto block_data = read_range(blocks.path, block_offset, file.blocks_size);
-    if (!block_data)
-        return block_data.error();
-    auto scale_data = read_range(scales.path, scale_offset, file.scales_size);
-    if (!scale_data)
-        return scale_data.error();
-    tensor.mxfp4_blocks.assign(block_data.value().data(), block_data.value().size());
-    tensor.mxfp4_scales.assign(scale_data.value().data(), scale_data.value().size());
-    return tensor;
+    // The checked bank size and expert index bound both ends of this slice.
+    const uint64_t offset = info->offset + expert_id * size;
+    return load_qnk_range(*info, {dtype, rows, columns, 0, nullptr}, offset, size, flags, true);
 }
 
 Result<TensorData> SafetensorsArchive::load_mxfp4_tensor(const std::string& blocks_name, const std::string& scales_name, uint32_t rows, uint32_t columns, uint32_t flags) const
 {
-    const SafetensorInfo* blocks = find(blocks_name);
-    if (blocks && blocks->ggml_type == 39)
+    const SafetensorInfo* blocks = gguf_source ? find(blocks_name) : nullptr;
+    if (blocks && blocks->gguf_dtype == DType::MxFp4)
     {
-        if (rows == 0 || columns == 0 || columns % 32 != 0
-            || blocks->shape != std::vector<uint32_t>{rows, columns}
-            || blocks->size != static_cast<uint64_t>(rows) * (columns / 32) * 17)
+        if (!has_shape(blocks->shape, {rows, columns})
+            || !blocks->size || blocks->size != block_storage_bytes(DType::MxFp4, rows, columns))
             return Error{ErrorCode::InvalidModel, "invalid GGUF MXFP4 matrix: " + blocks_name};
         TensorData tensor;
         tensor.dtype = DType::MxFp4;
         tensor.shape = {rows, columns};
         if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
         {
-            auto storage = std::make_shared<MxFp4FileStorage>();
-            storage->layout = MxFp4FileLayout::GgufBlockInterleaved;
-            storage->blocks_path = blocks->path.string();
+            auto storage = std::make_shared<WeightStorage>();
+            storage->layout = WeightLayout::GgufBlockInterleaved;
+            storage->blocks_path = blocks->path;
             storage->blocks_offset = blocks->offset;
             storage->blocks_size = blocks->size;
             tensor.mxfp4_file_storage = std::move(storage);
@@ -2051,27 +1984,29 @@ Result<TensorData> SafetensorsArchive::load_mxfp4_tensor(const std::string& bloc
             return Error{ErrorCode::InvalidModel, "invalid GGUF MXFP4 blocks: " + blocks_name};
         return tensor;
     }
-    const std::string scale = scales_name.empty() && str_ends_with(blocks_name, ".weight")
-                                  ? blocks_name.substr(0, blocks_name.size() - 6) + "scale"
-                                  : scales_name;
-    const SafetensorInfo* scales = find(scale);
-    const SafetensorInfo* packed_blocks = find(packed_tensor_name(blocks_name));
-    const SafetensorInfo* packed_scales = find(packed_tensor_name(scale));
-    if ((packed_blocks == nullptr) != (packed_scales == nullptr))
+    std::string key;
+    const std::string& scale = scale_key(blocks_name, scales_name, key);
+    const SafetensorInfo* scales = nullptr;
+    if (packed)
     {
-        return Error{ErrorCode::InvalidModel, "incomplete packed MXFP4 tensor pair: " + blocks_name};
+        std::string tmp;
+        blocks = find_packed(*this, blocks_name, tmp);
+        scales = find_packed(*this, scale, tmp);
+        if ((blocks == nullptr) != (scales == nullptr))
+            return Error{ErrorCode::InvalidModel, "incomplete packed MXFP4 tensor pair: " + blocks_name};
     }
-    if (packed_blocks)
+    if (!scales)
     {
-        blocks = packed_blocks;
-        scales = packed_scales;
+        if (!gguf_source)
+            blocks = find(blocks_name);
+        scales = find(scale);
     }
     if (!blocks || !scales || blocks->dtype != "I8" || scales->dtype != "F8_E8M0"
         || rows == 0 || columns == 0 || columns % 32 != 0
         || blocks->size != static_cast<uint64_t>(rows) * columns / 2
         || scales->size != static_cast<uint64_t>(rows) * columns / 32
-        || blocks->shape != std::vector<uint32_t>{rows, columns / 2}
-        || scales->shape != std::vector<uint32_t>{rows, columns / 32})
+        || !has_shape(blocks->shape, {rows, columns / 2})
+        || !has_shape(scales->shape, {rows, columns / 32}))
     {
         return Error{ErrorCode::InvalidModel, "invalid packed MXFP4 tensor: " + blocks_name};
     }
@@ -2090,22 +2025,23 @@ Result<TensorData> SafetensorsArchive::load_mxfp4(const std::string& gate_blocks
     }
     const uint64_t block_size = static_cast<uint64_t>(rows) * columns / 2;
     const uint64_t scale_size = static_cast<uint64_t>(rows) * columns / 32;
-    const SafetensorInfo* gguf_gate = find(gate_blocks_name);
-    const SafetensorInfo* gguf_up = find(up_blocks_name);
-    if (gguf_gate && gguf_gate->ggml_type == 39 && has_flag(flags, SafetensorLoadDeferMxfp4Data))
+    const SafetensorInfo* gguf_gate = gguf_source ? find(gate_blocks_name) : nullptr;
+    if (gguf_gate && gguf_gate->gguf_dtype == DType::MxFp4 && has_flag(flags, SafetensorLoadDeferMxfp4Data))
     {
-        if (!gguf_up || gguf_up->ggml_type != 39 || gguf_gate->shape != std::vector<uint32_t>{rows, columns}
-            || gguf_up->shape != gguf_gate->shape || gguf_gate->size != scale_size * 17 || gguf_up->size != gguf_gate->size)
+        const SafetensorInfo* gguf_up = find(up_blocks_name);
+        if (!gguf_up || gguf_up->gguf_dtype != DType::MxFp4 || !has_shape(gguf_gate->shape, {rows, columns})
+            || gguf_up->shape != gguf_gate->shape
+            || gguf_gate->size != block_storage_bytes(DType::MxFp4, rows, columns) || gguf_up->size != gguf_gate->size)
             return Error{ErrorCode::InvalidModel, "invalid GGUF interleaved MXFP4 projections: " + gate_blocks_name};
         TensorData tensor;
         tensor.dtype = DType::MxFp4;
         tensor.shape = {rows * 2, columns};
-        auto storage = std::make_shared<MxFp4FileStorage>();
-        storage->layout = MxFp4FileLayout::GgufBlockInterleaved;
-        storage->blocks_path = gguf_gate->path.string();
+        auto storage = std::make_shared<WeightStorage>();
+        storage->layout = WeightLayout::GgufBlockInterleaved;
+        storage->blocks_path = gguf_gate->path;
         storage->blocks_offset = gguf_gate->offset;
         storage->blocks_size = gguf_gate->size;
-        storage->secondary_blocks_path = gguf_up->path.string();
+        storage->secondary_blocks_path = gguf_up->path;
         storage->secondary_blocks_offset = gguf_up->offset;
         storage->secondary_blocks_size = gguf_up->size;
         storage->interleave_rows = true;
@@ -2114,43 +2050,39 @@ Result<TensorData> SafetensorsArchive::load_mxfp4(const std::string& gate_blocks
     }
     if (has_flag(flags, SafetensorLoadDeferMxfp4Data))
     {
-        const std::string resolved_gate_scales_name = gate_scales_name.empty() && str_ends_with(gate_blocks_name, ".weight")
-                                                          ? gate_blocks_name.substr(0, gate_blocks_name.size() - 6) + "scale"
-                                                          : gate_scales_name;
-        const std::string resolved_up_scales_name = up_scales_name.empty() && str_ends_with(up_blocks_name, ".weight")
-                                                        ? up_blocks_name.substr(0, up_blocks_name.size() - 6) + "scale"
-                                                        : up_scales_name;
-        const SafetensorInfo* gate_blocks = find(gate_blocks_name);
-        const SafetensorInfo* gate_scales = find(resolved_gate_scales_name);
-        const SafetensorInfo* up_blocks = find(up_blocks_name);
-        const SafetensorInfo* up_scales = find(resolved_up_scales_name);
-        const SafetensorInfo* packed_gate_blocks = find(packed_tensor_name(gate_blocks_name));
-        const SafetensorInfo* packed_gate_scales = find(packed_tensor_name(resolved_gate_scales_name));
-        const SafetensorInfo* packed_up_blocks = find(packed_tensor_name(up_blocks_name));
-        const SafetensorInfo* packed_up_scales = find(packed_tensor_name(resolved_up_scales_name));
-        const bool any_packed = packed_gate_blocks || packed_gate_scales
-                                || packed_up_blocks || packed_up_scales;
-        const bool all_packed = packed_gate_blocks && packed_gate_scales
-                                && packed_up_blocks && packed_up_scales;
-        if (any_packed && !all_packed)
+        std::string gate_key;
+        std::string up_key;
+        const std::string& gate_scale = scale_key(gate_blocks_name, gate_scales_name, gate_key);
+        const std::string& up_scale = scale_key(up_blocks_name, up_scales_name, up_key);
+        const SafetensorInfo* gate_blocks = nullptr;
+        const SafetensorInfo* gate_scales = nullptr;
+        const SafetensorInfo* up_blocks = nullptr;
+        const SafetensorInfo* up_scales = nullptr;
+        if (packed)
         {
-            return Error{ErrorCode::InvalidModel, "incomplete packed interleaved MXFP4 tensor: " + gate_blocks_name};
+            std::string key;
+            gate_blocks = find_packed(*this, gate_blocks_name, key);
+            gate_scales = find_packed(*this, gate_scale, key);
+            up_blocks = find_packed(*this, up_blocks_name, key);
+            up_scales = find_packed(*this, up_scale, key);
+            if ((gate_blocks || gate_scales || up_blocks || up_scales) && !(gate_blocks && gate_scales && up_blocks && up_scales))
+                return Error{ErrorCode::InvalidModel, "incomplete packed interleaved MXFP4 tensor: " + gate_blocks_name};
         }
-        if (all_packed)
+        if (!gate_blocks)
         {
-            gate_blocks = packed_gate_blocks;
-            gate_scales = packed_gate_scales;
-            up_blocks = packed_up_blocks;
-            up_scales = packed_up_scales;
+            gate_blocks = find(gate_blocks_name);
+            gate_scales = find(gate_scale);
+            up_blocks = find(up_blocks_name);
+            up_scales = find(up_scale);
         }
         if (!gate_blocks || !gate_scales || !up_blocks || !up_scales
             || gate_blocks->dtype != "I8" || up_blocks->dtype != "I8"
             || gate_scales->dtype != "F8_E8M0" || up_scales->dtype != "F8_E8M0"
             || gate_blocks->size != block_size || up_blocks->size != block_size
             || gate_scales->size != scale_size || up_scales->size != scale_size
-            || gate_blocks->shape != std::vector<uint32_t>{rows, columns / 2}
+            || !has_shape(gate_blocks->shape, {rows, columns / 2})
             || up_blocks->shape != gate_blocks->shape
-            || gate_scales->shape != std::vector<uint32_t>{rows, columns / 32}
+            || !has_shape(gate_scales->shape, {rows, columns / 32})
             || up_scales->shape != gate_scales->shape)
         {
             return Error{ErrorCode::InvalidModel, "invalid interleaved MXFP4 tensor: " + gate_blocks_name};
@@ -2158,17 +2090,17 @@ Result<TensorData> SafetensorsArchive::load_mxfp4(const std::string& gate_blocks
         TensorData tensor;
         tensor.dtype = DType::MxFp4;
         tensor.shape = {rows * 2, columns};
-        auto storage = std::make_shared<MxFp4FileStorage>();
-        storage->blocks_path = gate_blocks->path.string();
+        auto storage = std::make_shared<WeightStorage>();
+        storage->blocks_path = gate_blocks->path;
         storage->blocks_offset = gate_blocks->offset;
         storage->blocks_size = gate_blocks->size;
-        storage->scales_path = gate_scales->path.string();
+        storage->scales_path = gate_scales->path;
         storage->scales_offset = gate_scales->offset;
         storage->scales_size = gate_scales->size;
-        storage->secondary_blocks_path = up_blocks->path.string();
+        storage->secondary_blocks_path = up_blocks->path;
         storage->secondary_blocks_offset = up_blocks->offset;
         storage->secondary_blocks_size = up_blocks->size;
-        storage->secondary_scales_path = up_scales->path.string();
+        storage->secondary_scales_path = up_scales->path;
         storage->secondary_scales_offset = up_scales->offset;
         storage->secondary_scales_size = up_scales->size;
         storage->interleave_rows = true;
@@ -2202,12 +2134,43 @@ Result<TensorData> SafetensorsArchive::load_mxfp4(const std::string& gate_blocks
     return tensor;
 }
 
-Result<TensorData> SafetensorsArchive::load_bfloat16_slice(const std::string& name, uint32_t index, std::vector<uint32_t> shape) const
+Result<void> SafetensorsArchive::check_bytes(const std::string& name, std::initializer_list<uint32_t> shape,
+                                             const char* description) const
 {
     const SafetensorInfo* info = find(name);
+    if (!info)
+        return Error{ErrorCode::InvalidModel, std::string(description) + " is missing tensor: " + name};
+
+    // The file header already checked the byte count for ordinary U8 tensors.
+    if (!info->is_bytes() || info->gguf_dtype || !has_shape(info->shape, shape))
+        return Error{ErrorCode::InvalidModel, "invalid " + std::string(description) + " tensor: " + name};
+    return {};
+}
+
+Result<std::shared_ptr<const uint8_t>> SafetensorsArchive::map_bfloat16_bank(const std::string& name,
+                                                                             uint32_t count, uint32_t rows, uint32_t columns) const
+{
+    const SafetensorInfo* info = find(name);
+    const uint64_t elements = static_cast<uint64_t>(rows) * columns;
+    if (!info || !info->is_bfloat16() || !count || !elements || !has_shape(info->shape, {count, rows, columns})
+        || elements > SIZE_MAX / sizeof(uint16_t) || elements > UINT64_MAX / sizeof(uint16_t) / count
+        || info->size != elements * sizeof(uint16_t) * count || info->offset > UINT64_MAX - info->size)
+        return Error{ErrorCode::InvalidModel, "invalid BF16 Expert bank tensor: " + name};
+
+    // An unaligned bank still supports individual copied slices.
+    auto mapped = MappedFileRange::open(info->path, info->offset, info->size);
+    if (!mapped || reinterpret_cast<uintptr_t>(mapped.value()->data()) % alignof(uint16_t) != 0)
+        return std::shared_ptr<const uint8_t>();
+    return mapped.value()->share_data();
+}
+
+Result<TensorData> SafetensorsArchive::load_bfloat16_slice(const Bank& source, uint32_t index, std::vector<uint32_t> shape) const
+{
+    const std::string& name = source.name;
+    const SafetensorInfo* info = source.info;
     if (info && info->transform)
         return load_gguf_tensor(*info, index, std::move(shape));
-    if (!info || info->dtype != "BF16" || info->shape.empty() || index >= info->shape[0])
+    if (!info || !info->is_bfloat16() || info->shape.empty() || index >= info->shape[0])
         return Error{ErrorCode::InvalidModel, "invalid BF16 tensor slice: " + name};
     uint64_t element_count = 1;
     if (std::find(shape.begin(), shape.end(), 0) != shape.end())
@@ -2250,57 +2213,46 @@ Result<TensorData> SafetensorsArchive::load_bfloat16_slice(const std::string& na
     return tensor;
 }
 
-Result<TensorData> SafetensorsArchive::load_mxfp4_expert(const std::string& blocks_name,
-                                                         const std::string& scales_name,
-                                                         uint32_t expert_id,
-                                                         uint32_t rows,
-                                                         uint32_t columns,
-                                                         uint32_t flags) const
+Result<TensorData> SafetensorsArchive::load_mxfp4_expert(const Bank& data_bank, const Bank& scale_bank, std::string& key,
+                                                         uint32_t expert_id, uint32_t rows, uint32_t columns, uint32_t flags) const
 {
-    const SafetensorInfo* blocks = find(blocks_name);
-    const SafetensorInfo* scales = find(scales_name);
+    const std::string& blocks_name = data_bank.name;
+    const std::string& scales_name = scale_bank.name;
+    const SafetensorInfo* blocks = data_bank.info;
+    const SafetensorInfo* scales = scale_bank.info;
     if (!blocks || !scales || blocks->dtype != "U8" || scales->dtype != "U8"
         || rows == 0 || columns == 0 || columns % 32 != 0
         || blocks->shape.size() != 4 || scales->shape.size() != 3)
         return Error{ErrorCode::InvalidModel, "invalid MXFP4 expert tensors: " + blocks_name};
-    const std::vector<uint32_t> expected_blocks = {blocks->shape[0], rows, columns / 32, 16};
-    const std::vector<uint32_t> expected_scales = {scales->shape[0], rows, columns / 32};
-    if (blocks->shape != expected_blocks || scales->shape != expected_scales
-        || blocks->shape[0] != scales->shape[0] || expert_id >= blocks->shape[0])
+    if (!has_shape(blocks->shape, {blocks->shape[0], rows, columns / 32, 16})
+        || !has_shape(scales->shape, {blocks->shape[0], rows, columns / 32}) || expert_id >= blocks->shape[0])
         return Error{ErrorCode::InvalidModel, "invalid MXFP4 expert tensors: " + blocks_name};
 
     const uint64_t block_size = static_cast<uint64_t>(rows) * columns / 2;
     const uint64_t scale_size = static_cast<uint64_t>(rows) * columns / 32;
     const uint64_t expert_count = blocks->shape[0];
-    const std::string packed_prefix = "__ncnn_moe_packed__." + std::to_string(expert_id) + ".";
-    const SafetensorInfo* packed_blocks = find(packed_prefix + blocks_name);
-    const SafetensorInfo* packed_scales = find(packed_prefix + scales_name);
-    if ((packed_blocks == nullptr) != (packed_scales == nullptr))
+    if (packed)
     {
-        return Error{ErrorCode::InvalidModel, "incomplete packed MXFP4 Expert pair: " + blocks_name};
+        key.reserve(sizeof(packed_prefix) + 10 + std::max(blocks_name.size(), scales_name.size()));
+        key.assign(packed_prefix).append(std::to_string(expert_id)).append(".");
+        const size_t prefix = key.size();
+        const SafetensorInfo* data = find(key.append(blocks_name));
+        key.resize(prefix);
+        const SafetensorInfo* scale = find(key.append(scales_name));
+        if (data || scale)
+        {
+            if (!data || !scale)
+                return Error{ErrorCode::InvalidModel, "incomplete packed MXFP4 Expert pair: " + blocks_name};
+            if (data->dtype != "U8" || scale->dtype != "U8" || data->size != block_size || scale->size != scale_size
+                || !has_shape(data->shape, {rows, columns / 32, 16}) || !has_shape(scale->shape, {rows, columns / 32}))
+                return Error{ErrorCode::InvalidModel, "invalid packed MXFP4 Expert tensors: " + blocks_name};
+            return load_mxfp4_matrix(*data, *scale, data->offset, scale->offset, rows, columns, flags);
+        }
     }
-    if (packed_blocks
-        && (packed_blocks->dtype != "U8"
-            || packed_scales->dtype != "U8"
-            || packed_blocks->size != block_size
-            || packed_scales->size != scale_size
-            || packed_blocks->shape != std::vector<uint32_t>{rows, columns / 32, 16}
-            || packed_scales->shape != std::vector<uint32_t>{rows, columns / 32}))
-    {
-        return Error{ErrorCode::InvalidModel, "invalid packed MXFP4 Expert tensors: " + blocks_name};
-    }
-    if (!packed_blocks
-        && (block_size > std::numeric_limits<uint64_t>::max() / expert_count
-            || blocks->size != block_size * expert_count
-            || scales->size != scale_size * expert_count))
-    {
+    if (block_size > UINT64_MAX / expert_count || blocks->size != block_size * expert_count || scales->size != scale_size * expert_count)
         return Error{ErrorCode::InvalidModel, "invalid MXFP4 Expert tensors: " + blocks_name};
-    }
-    const SafetensorInfo* selected_blocks = packed_blocks ? packed_blocks : blocks;
-    const SafetensorInfo* selected_scales = packed_scales ? packed_scales : scales;
-    const uint64_t block_offset = selected_blocks->offset + (packed_blocks ? 0 : expert_id * block_size);
-    const uint64_t scale_offset = selected_scales->offset + (packed_scales ? 0 : expert_id * scale_size);
-    return load_mxfp4_matrix(*selected_blocks, *selected_scales, block_offset, scale_offset, rows, columns, flags);
+    return load_mxfp4_matrix(*blocks, *scales, blocks->offset + expert_id * block_size,
+                             scales->offset + expert_id * scale_size, rows, columns, flags);
 }
 
 } // namespace moe

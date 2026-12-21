@@ -880,150 +880,91 @@ static void dequantize_extended_qnk(DType dtype, const uint8_t* block, float* ou
 
 // First block of one weight row plus the byte distance to the next block.
 // Packed tiles interleave eight rows, so their blocks are eight slots apart.
+struct QnkFormat
+{
+    uint16_t elements;
+    uint16_t bytes;
+    uint32_t shader;
+};
+
+// Shader slots are part of the Vulkan ABI, independent of the GGML type ids.
+static QnkFormat qnk_format(DType dtype) noexcept
+{
+    switch (dtype)
+    {
+    case DType::Q2K: return {256, 84, 0};
+    case DType::Q3K: return {256, 110, 1};
+    case DType::Q4K: return {256, 144, 2};
+    case DType::Q5K: return {256, 176, 3};
+    case DType::Q6K: return {256, 210, 4};
+    case DType::Q8K: return {256, 292, 5};
+    case DType::Int4: return {0, 0, 6};
+    case DType::BFloat16: return {0, 0, 7};
+    case DType::Float32: return {0, 0, 8};
+    case DType::Q8_0: return {32, 34, 9};
+    case DType::IQ4NL: return {32, 18, 10};
+    case DType::Q5_1: return {32, 24, 11};
+    case DType::Q4_0: return {32, 18, 12};
+    case DType::Q4_1: return {32, 20, 13};
+    case DType::Q5_0: return {32, 22, 14};
+    case DType::IQ4XS: return {256, 136, 15};
+    case DType::NvFp4: return {64, 36, 16};
+    case DType::MxFp4: return {32, 17, 17};
+    case DType::IQ2XXS: return {256, 66, 18};
+    case DType::IQ2XS: return {256, 74, 19};
+    case DType::IQ2S: return {256, 82, 20};
+    case DType::IQ3XXS: return {256, 98, 21};
+    case DType::IQ3S: return {256, 110, 22};
+    case DType::IQ1S: return {256, 50, 23};
+    case DType::IQ1M: return {256, 56, 24};
+    case DType::TQ1_0: return {256, 54, 25};
+    case DType::TQ2_0: return {256, 66, 26};
+    case DType::Q1_0: return {128, 18, 27};
+    case DType::Q2_0: return {64, 18, 28};
+    default: return {0, 0, static_cast<uint32_t>(dtype) - static_cast<uint32_t>(DType::Q2K)};
+    }
+}
+
 uint32_t qnk_block_size(DType dtype) noexcept
 {
-    if (dtype == DType::NvFp4)
-        return 64;
-    if (dtype == DType::MxFp4)
-        return 32;
-    if (dtype == DType::Q1_0)
-        return 128;
-    if (dtype == DType::Q2_0)
-        return 64;
-    if (dtype == DType::IQ2XXS || dtype == DType::IQ2XS || dtype == DType::IQ2S
-        || dtype == DType::IQ3XXS || dtype == DType::IQ3S
-        || dtype == DType::IQ1S || dtype == DType::IQ1M
-        || dtype == DType::TQ1_0 || dtype == DType::TQ2_0)
-        return 256;
-    return dtype == DType::Q8_0 || dtype == DType::IQ4NL || dtype == DType::Q5_1
-                   || dtype == DType::Q4_0 || dtype == DType::Q4_1 || dtype == DType::Q5_0
-               ? 32
-               : (is_qnk_dtype(dtype) ? qnk_block_elements : 0);
+    return qnk_format(dtype).elements;
 }
 
 uint32_t qnk_shader_type(DType dtype) noexcept
 {
-    // Ids 0..5 are the native K-quants in DType order (Q2K..Q8K); 6..16 add
-    // INT4/BF16/F32/32-value/FP4 slots; 18..28 are the IQ/TQ/legacy families.
-    if (dtype == DType::Int4)
-        return 6u;
-    if (dtype == DType::BFloat16)
-        return 7u;
-    if (dtype == DType::Float32)
-        return 8u;
-    if (dtype == DType::Q8_0)
-        return 9u;
-    if (dtype == DType::IQ4NL)
-        return 10u;
-    if (dtype == DType::Q5_1)
-        return 11u;
-    if (dtype == DType::Q4_0)
-        return 12u;
-    if (dtype == DType::Q4_1)
-        return 13u;
-    if (dtype == DType::Q5_0)
-        return 14u;
-    if (dtype == DType::IQ4XS)
-        return 15u;
-    if (dtype == DType::NvFp4)
-        return 16u;
-    if (dtype == DType::MxFp4)
-        return 17u;
-    if (dtype == DType::IQ2XXS)
-        return 18u;
-    if (dtype == DType::IQ2XS)
-        return 19u;
-    if (dtype == DType::IQ2S)
-        return 20u;
-    if (dtype == DType::IQ3XXS)
-        return 21u;
-    if (dtype == DType::IQ3S)
-        return 22u;
-    if (dtype == DType::IQ1S)
-        return 23u;
-    if (dtype == DType::IQ1M)
-        return 24u;
-    if (dtype == DType::TQ1_0)
-        return 25u;
-    if (dtype == DType::TQ2_0)
-        return 26u;
-    if (dtype == DType::Q1_0)
-        return 27u;
-    if (dtype == DType::Q2_0)
-        return 28u;
-    return static_cast<uint32_t>(dtype) - static_cast<uint32_t>(DType::Q2K);
+    return qnk_format(dtype).shader;
 }
 
 size_t qnk_block_bytes(DType dtype) noexcept
 {
-    switch (dtype)
-    {
-    case DType::Q2K: return 84;
-    case DType::Q3K: return 110;
-    case DType::Q4K: return 144;
-    case DType::Q5K: return 176;
-    case DType::Q6K: return 210;
-    case DType::Q8K: return 292;
-    case DType::Q8_0: return 34;
-    case DType::IQ4NL: return 18;
-    case DType::Q5_1: return 24;
-    case DType::Q4_0: return 18;
-    case DType::Q4_1: return 20;
-    case DType::Q5_0: return 22;
-    case DType::IQ4XS: return 136;
-    case DType::MxFp4: return 17;
-    case DType::NvFp4: return 36;
-    case DType::IQ2XXS: return 66;
-    case DType::IQ2XS: return 74;
-    case DType::IQ2S: return 82;
-    case DType::IQ3XXS: return 98;
-    case DType::IQ3S: return 110;
-    case DType::IQ1S: return 50;
-    case DType::IQ1M: return 56;
-    case DType::TQ1_0: return 54;
-    case DType::TQ2_0: return 66;
-    case DType::Q1_0: return 18;
-    case DType::Q2_0: return 18;
-    default: return 0;
-    }
+    return qnk_format(dtype).bytes;
+}
+
+uint64_t block_storage_bytes(DType dtype, uint64_t rows, uint32_t columns) noexcept
+{
+    const QnkFormat format = qnk_format(dtype);
+    if (!format.elements || !columns || columns % format.elements)
+        return 0;
+    const uint64_t stride = static_cast<uint64_t>(columns / format.elements) * format.bytes;
+    return rows > std::numeric_limits<uint64_t>::max() / stride ? 0 : rows * stride;
 }
 
 uint64_t qnk_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept
 {
-    if (!qnk_shape_supported(dtype, rows, columns))
-        return 0;
-    const uint64_t row_blocks = static_cast<uint64_t>(columns / qnk_block_size(dtype));
-    const uint64_t bytes_per_block = qnk_block_bytes(dtype);
-    if (row_blocks != 0 && bytes_per_block > std::numeric_limits<uint64_t>::max() / row_blocks)
-        return 0;
-    const uint64_t row_bytes = row_blocks * bytes_per_block;
-    if (rows != 0 && row_bytes > std::numeric_limits<uint64_t>::max() / rows)
-        return 0;
-    return row_bytes * rows;
+    return is_qnk_dtype(dtype) ? block_storage_bytes(dtype, rows, columns) : 0;
 }
 
 uint64_t qnk_packed_storage_bytes(DType dtype, size_t rows, uint32_t columns) noexcept
 {
-    if (!qnk_shape_supported(dtype, rows, columns)
-        || rows > std::numeric_limits<size_t>::max() - 7)
-    {
+    if (rows > std::numeric_limits<size_t>::max() - 7)
         return 0;
-    }
-    const uint64_t padded_rows = (rows + 7) / 8 * 8;
-    const uint64_t block_count = columns / qnk_block_size(dtype);
-    const uint64_t block_bytes = qnk_block_bytes(dtype);
-    if (padded_rows > std::numeric_limits<uint64_t>::max() / block_count
-        || padded_rows * block_count > std::numeric_limits<uint64_t>::max() / block_bytes)
-    {
-        return 0;
-    }
-    return padded_rows * block_count * block_bytes;
+    return qnk_storage_bytes(dtype, (rows + 7) / 8 * 8, columns);
 }
 
 bool qnk_shape_supported(DType dtype, size_t rows, uint32_t columns) noexcept
 {
-    return is_qnk_dtype(dtype) && rows != 0 && columns != 0 && columns % qnk_block_size(dtype) == 0
-           && qnk_block_bytes(dtype) != 0;
+    const uint32_t block = qnk_block_size(dtype);
+    return is_qnk_dtype(dtype) && rows && columns && block && columns % block == 0;
 }
 
 static inline float forward_qnk(DType dtype,

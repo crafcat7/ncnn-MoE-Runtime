@@ -272,16 +272,22 @@ static Result<std::string> deepseek_gguf_tensor_name(const std::string& name,
     return Error{ErrorCode::UnsupportedModel, "unsupported DeepSeek GGUF tensor: " + name};
 }
 
-std::string gguf_storage_dtype(uint32_t type)
+SafetensorInfo::SafetensorInfo(const GgufTensorInfo& info)
+    : SafetensorInfo(info, info.shape, info.offset, info.size)
 {
-    switch (type)
+}
+
+SafetensorInfo::SafetensorInfo(const GgufTensorInfo& info, std::vector<uint32_t> dims, uint64_t start, uint64_t bytes)
+    : path(info.path), shape(std::move(dims)), offset(start), size(bytes), gguf_dtype(info.dtype)
+{
+    switch (info.dtype)
     {
-    case 0: return "F32";
-    case 1: return "F16";
-    case 26: return "I32";
-    case 30: return "BF16";
-    case 39: return "MXFP4";
-    default: return "U8";
+    case DType::Float32: dtype = "F32"; break;
+    case DType::Float16: dtype = "F16"; break;
+    case DType::Int32: dtype = "I32"; break;
+    case DType::BFloat16: dtype = "BF16"; break;
+    case DType::MxFp4: dtype = "MXFP4"; break;
+    default: dtype = "U8"; break;
     }
 }
 
@@ -332,7 +338,7 @@ static Result<std::unordered_map<std::string, SafetensorInfo>> deepseek_gguf_ten
             for (uint32_t expert = 0; expert < *expert_count; ++expert)
             {
                 const std::string target = "layers." + std::string(number) + ".ffn.experts." + std::to_string(expert) + "." + std::string(role) + ".weight";
-                SafetensorInfo slice{info.path, gguf_storage_dtype(info.ggml_type), {info.shape[1], info.shape[2]}, info.offset + expert * slice_size, slice_size, info.ggml_type};
+                SafetensorInfo slice{info, {info.shape[1], info.shape[2]}, info.offset + expert * slice_size, slice_size};
                 if (!result.emplace(target, std::move(slice)).second)
                     return Error{ErrorCode::InvalidModel, "duplicate mapped GGUF tensor: " + target};
             }
@@ -343,7 +349,7 @@ static Result<std::unordered_map<std::string, SafetensorInfo>> deepseek_gguf_ten
             return target.error();
         if (result.size() >= maximum_tensor_aliases)
             return Error{ErrorCode::InvalidModel, "GGUF tensor aliases exceed the supported catalog size"};
-        SafetensorInfo tensor{info.path, gguf_storage_dtype(info.ggml_type), info.shape, info.offset, info.size, info.ggml_type};
+        SafetensorInfo tensor(info);
         if (!result.emplace(target.value(), std::move(tensor)).second)
             return Error{ErrorCode::InvalidModel, "duplicate mapped GGUF tensor: " + target.value()};
     }

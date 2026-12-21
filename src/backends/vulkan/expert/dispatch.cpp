@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <vector>
 
 namespace ncnn {
@@ -651,12 +652,10 @@ bool VulkanExpertBackend::forward_batch(WorkItem& work, Span<const Selection> se
                     const auto& request = requests[selected[s].request_index];
                     if (request.device_output)
                     {
-                        auto completed = std::make_shared<DeviceTensor_vulkan>();
-                        const ncnn::VkMat val = align_output_rows ? outputs[s].value
-                                                                  : row_view(output_gpu, row_offset, request.rows());
-                        if (!completed->assign_completed(val, first_gate.vulkan_context))
+                        const ncnn::VkMat& value = align_output_rows ? outputs[s].value
+                                                                     : row_view(output_gpu, row_offset, request.rows());
+                        if (!request.device_output->assign_completed(value, first_gate.vulkan_context))
                             return false;
-                        *request.device_output = std::move(completed);
                     }
                     row_offset += request.rows();
                 }
@@ -744,7 +743,7 @@ static bool create_grouped_expert_pipeline(const std::shared_ptr<VulkanContext>&
                                            uint32_t weight_type,
                                            std::shared_ptr<ncnn::Pipeline>& destination)
 {
-    static thread_local std::vector<ncnn::vk_specialization_type> specialization(1);
+    ncnn::vk_specialization_type specialization[1];
     specialization[0].u32 = weight_type;
     return create_pipeline(context, qnk_expert_grouped_shader,
                            static_cast<int>(sizeof(qnk_expert_grouped_shader) - 1),
@@ -1226,7 +1225,7 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
                     }
                     else if (selection.entry->bfloat16_operation)
                     {
-                        if (!selection.entry->bfloat16_operation->record(input_view, output_gpu, cmd, workspace, bindings, constants))
+                        if (!selection.entry->bfloat16_operation->record(input_view, output_gpu, cmd, workspace))
                             return false;
                     }
                     else
@@ -1251,13 +1250,11 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
             else
             {
                 if (submit_wait(cmd, context->device()) != 0) return false;
-                // WorkItem holds these outputs privately until commit().
                 for (size_t i = 0; i < selected.size(); ++i)
                 {
-                    auto val = std::make_shared<DeviceTensor_vulkan>();
-                    if (!val->assign_completed(outputs[i].value, context))
+                    const auto& request = requests[selected[i].request_index];
+                    if (!request.device_output->assign_completed(outputs[i].value, context))
                         return false;
-                    *requests[selected[i].request_index].device_output = std::move(val);
                 }
             }
 

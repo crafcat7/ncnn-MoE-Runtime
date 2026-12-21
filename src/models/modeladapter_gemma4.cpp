@@ -710,58 +710,13 @@ Result<WeightMapping> Gemma4ModelAdapter::map_weights(const ModelPackage& packag
         if (!status)
             return status.error();
 
-        const uint32_t expert_intermediate = layer.moe.intermediate_size;
         if (mxfp4_archive)
-        {
-            const std::string artifact_experts = expert_prefix(layer_id);
-            for (uint32_t expert_id = 0; expert_id < descriptor.expert_count; ++expert_id)
-            {
-                const std::string expert = target + "experts." + std::to_string(expert_id) + ".";
-                status = add_mxfp4_expert(mapping,
-                                          *mxfp4_archive,
-                                          expert + "gate_up.weight",
-                                          artifact_experts + "gate_up.blocks",
-                                          artifact_experts + "gate_up.scales",
-                                          expert_id,
-                                          expert_intermediate * 2,
-                                          descriptor.hidden_size,
-                                          expert_load_flags);
-                if (!status)
-                    return status.error();
-                status = add_mxfp4_expert(mapping,
-                                          *mxfp4_archive,
-                                          expert + "down.weight",
-                                          artifact_experts + "down.blocks",
-                                          artifact_experts + "down.scales",
-                                          expert_id,
-                                          descriptor.hidden_size,
-                                          expert_intermediate,
-                                          expert_load_flags);
-                if (!status)
-                    return status.error();
-            }
-        }
+            status = add_mxfp4_experts(mapping, *mxfp4_archive, expert_prefix(layer_id), target,
+                                       layer.moe, descriptor.hidden_size, expert_load_flags);
         else
-        {
-            status = add_bfloat16_expert_bank(mapping,
-                                              archive,
-                                              target,
-                                              "gate_up.weight",
-                                              source + "experts.gate_up_proj",
-                                              descriptor.expert_count,
-                                              {expert_intermediate * 2, descriptor.hidden_size});
-            if (!status)
-                return status.error();
-            status = add_bfloat16_expert_bank(mapping,
-                                              archive,
-                                              target,
-                                              "down.weight",
-                                              source + "experts.down_proj",
-                                              descriptor.expert_count,
-                                              {descriptor.hidden_size, expert_intermediate});
-            if (!status)
-                return status.error();
-        }
+            status = add_bfloat16_experts(mapping, archive, source + "experts.", target, layer.moe, descriptor.hidden_size);
+        if (!status)
+            return status.error();
     }
     return mapping;
 }

@@ -1,4 +1,5 @@
 #include "expertbackend.h"
+#include "backends/vulkan/core/tensor.h"
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>

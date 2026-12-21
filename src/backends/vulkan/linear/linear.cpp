@@ -123,7 +123,7 @@ bool create_matvec_pipeline(const std::shared_ptr<VulkanContext>& context,
                          | (static_cast<uint64_t>(output_pack) << 12)
                          | (static_cast<uint64_t>(option.use_subgroup_ops) << 16);
 
-    std::vector<ncnn::vk_specialization_type> specs(3);
+    ncnn::vk_specialization_type specs[3] = {};
     specs[0].u32 = bfloat16 ? 1 : 0;
     specs[1].u32 = input_pack;
     specs[2].u32 = output_pack;

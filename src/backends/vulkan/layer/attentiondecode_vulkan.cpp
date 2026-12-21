@@ -155,7 +155,7 @@ bool AttentionDecodeVulkan::create(const std::shared_ptr<VulkanContext>& request
                              | (static_cast<uint64_t>(plan.workgroup_size) << 40)
                              | (static_cast<uint64_t>(plan.shape.kv_storage_bfloat16) << 56);
 
-    std::vector<ncnn::vk_specialization_type> specs(4);
+    ncnn::vk_specialization_type specs[4] = {};
     specs[0].u32 = plan.query_tile;
     specs[1].u32 = plan.kv_tile;
     specs[2].u32 = plan.shape.head_dimension;

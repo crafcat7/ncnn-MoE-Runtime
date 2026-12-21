@@ -199,7 +199,7 @@ static bool create_qsa_prefill_cm2_pipeline(const std::shared_ptr<VulkanContext>
                              | (static_cast<uint64_t>(kv_bfloat16 ? 1u : 0u) << 36);
     ncnn::Option compile_option = make_vk_opt(*context);
     compile_option.use_bf16_storage = true;
-    std::vector<ncnn::vk_specialization_type> specs(4);
+    ncnn::vk_specialization_type specs[4] = {};
     specs[0].u32 = br;
     specs[1].u32 = bc;
     specs[2].u32 = head_dimension;

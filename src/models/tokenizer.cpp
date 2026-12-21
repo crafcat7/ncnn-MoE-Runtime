@@ -1645,6 +1645,20 @@ bool Tokenizer::add_added_token(std::vector<AddedTokenNode>& trie, StringView co
     return true;
 }
 
+static bool read_vocab_entry(StringView json, size_t& position, std::string& piece, uint32_t& id)
+{
+    if (!parse_json_string(json, position, &piece))
+        return false;
+    position = skip_space(json, position);
+    if (position >= json.size() || json[position++] != ':')
+        return false;
+    position = skip_space(json, position);
+    const size_t begin = position;
+    while (position < json.size() && json[position] != ',' && json[position] != '}' && !is_space(json[position]))
+        ++position;
+    return parse_u32(json.data() + begin, json.data() + position, &id);
+}
+
 bool Tokenizer::load_impl(const std::string& model_directory, const std::string& asset_directory, size_t vocabulary_size)
 {
     static const std::string qwen3_regex = R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
@@ -2207,17 +2221,8 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
                 return false;
             break;
         }
-        if (!parse_json_string(vocab_json, position, &piece))
-            return false;
-        position = skip_space(vocab_json, position);
-        if (position >= vocab_json.size() || vocab_json[position++] != ':')
-            return false;
-        position = skip_space(vocab_json, position);
-        const size_t begin = position;
-        while (position < vocab_json.size() && vocab_json[position] != ',' && vocab_json[position] != '}' && !is_space(vocab_json[position]))
-            ++position;
         uint32_t id = 0;
-        if (!parse_u32(vocab_json.data() + begin, vocab_json.data() + position, &id)
+        if (!read_vocab_entry(vocab_json, position, piece, id)
             || id >= base_ids.size() || base_ids[id] || !vocab.emplace(piece, id).second)
             return false;
         base_ids[id] = true;
@@ -3283,17 +3288,8 @@ bool Tokenizer::load_sentencepiece(StringView tokenizer, StringView config, Stri
                 ++position;
                 break;
             }
-            if (!parse_json_string(vocab_json, position, &piece))
-                return false;
-            position = skip_space(vocab_json, position);
-            if (position >= vocab_json.size() || vocab_json[position++] != ':')
-                return false;
-            position = skip_space(vocab_json, position);
-            const size_t begin = position;
-            while (position < vocab_json.size() && vocab_json[position] != ',' && vocab_json[position] != '}' && !is_space(vocab_json[position]))
-                ++position;
             uint32_t id = 0;
-            if (!parse_u32(vocab_json.data() + begin, vocab_json.data() + position, &id) || id >= total_vocabulary)
+            if (!read_vocab_entry(vocab_json, position, piece, id) || id >= total_vocabulary)
                 return false;
             if (!vocab.emplace(piece, id).second)
                 return false;

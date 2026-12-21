@@ -30,6 +30,9 @@ class DeviceTensor_vulkan
 {
 public:
     DeviceTensor_vulkan() = default;
+
+    // Retain the same storage and completion state for a deferred command.
+    explicit DeviceTensor_vulkan(const DeviceTensor_vulkan&) = default;
 #if NCNN_MOE_WITH_VULKAN
     DeviceTensor_vulkan(DeviceTensor_vulkan&&) noexcept;
     DeviceTensor_vulkan& operator=(DeviceTensor_vulkan&&) noexcept;
@@ -37,6 +40,16 @@ public:
     DeviceTensor_vulkan(DeviceTensor_vulkan&&) noexcept = default;
     DeviceTensor_vulkan& operator=(DeviceTensor_vulkan&&) noexcept = default;
 #endif
+
+    void reset() noexcept
+    {
+#if NCNN_MOE_WITH_VULKAN
+        mat.release();
+        owner.reset();
+        graph.reset();
+        h = w = 0;
+#endif
+    }
 
     NCNN_MOE_NODISCARD bool empty() const noexcept;
     NCNN_MOE_NODISCARD size_t rows() const noexcept;
@@ -63,7 +76,6 @@ public:
 #endif
 
 private:
-    DeviceTensor_vulkan(const DeviceTensor_vulkan&);
     DeviceTensor_vulkan& operator=(const DeviceTensor_vulkan&);
 
 #if NCNN_MOE_WITH_VULKAN

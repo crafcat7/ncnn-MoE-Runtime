@@ -2415,6 +2415,32 @@ public:
         metrics_ctx.interval_ms = request.metrics_interval_ms;
         std::thread metrics_thread;
 
+        const auto stop_metrics = [&]() {
+            if (metrics_thread.joinable())
+            {
+                metrics_ctx.mutex.lock();
+                metrics_ctx.stop = true;
+                metrics_ctx.mutex.unlock();
+                metrics_ctx.condition.broadcast();
+                metrics_thread.join();
+            }
+        };
+        const auto fail = [&](std::string message, const char* code) {
+            stream_ctx.pending_utf8.clear();
+            flush_pending_text(stream_ctx);
+            flush_vis_batch(stream_ctx);
+            worker_session.committed_tokens.clear();
+            worker_session.committed_media.clear();
+            const std::string reset_error = reset_session_error(session);
+            generation_running.store(0);
+            if (!reset_error.empty())
+            {
+                message += "; session reset failed: " + reset_error;
+                code = "worker_exception";
+            }
+            emit_error(request.request_id, message, code);
+        };
+
         try
         {
             if (request.metrics_interval_ms != 0)
@@ -2454,34 +2480,13 @@ public:
                                              0,
                                              0,
                                              multimodal_request ? &multimodal : 0);
-            if (metrics_thread.joinable())
-            {
-                metrics_ctx.mutex.lock();
-                metrics_ctx.stop = true;
-                metrics_ctx.mutex.unlock();
-                metrics_ctx.condition.broadcast();
-                metrics_thread.join();
-            }
+            stop_metrics();
             if (metrics_ctx.has_error)
                 throw std::runtime_error(metrics_ctx.error_message);
 
             if (gen_rc != NCNN_MOE_OK)
             {
-                stream_ctx.pending_utf8.clear();
-                flush_pending_text(stream_ctx);
-                flush_vis_batch(stream_ctx);
-                worker_session.committed_tokens.clear();
-                worker_session.committed_media.clear();
-                std::string message = generator.last_error();
-                const char* code = status_code_name(gen_rc);
-                const std::string reset_error = reset_session_error(session);
-                generation_running.store(0);
-                if (!reset_error.empty())
-                {
-                    message += "; session reset failed: " + reset_error;
-                    code = "worker_exception";
-                }
-                emit_error(request.request_id, message, code);
+                fail(generator.last_error(), status_code_name(gen_rc));
                 return;
             }
 
@@ -2552,47 +2557,13 @@ public:
         }
         catch (const std::exception& exception)
         {
-            if (metrics_thread.joinable())
-            {
-                metrics_ctx.mutex.lock();
-                metrics_ctx.stop = true;
-                metrics_ctx.mutex.unlock();
-                metrics_ctx.condition.broadcast();
-                metrics_thread.join();
-            }
-            stream_ctx.pending_utf8.clear();
-            flush_pending_text(stream_ctx);
-            flush_vis_batch(stream_ctx);
-            worker_session.committed_tokens.clear();
-            worker_session.committed_media.clear();
-            std::string message = exception.what();
-            const std::string reset_error = reset_session_error(session);
-            generation_running.store(0);
-            if (!reset_error.empty())
-                message += "; session reset failed: " + reset_error;
-            emit_error(request.request_id, message, "worker_exception");
+            stop_metrics();
+            fail(exception.what(), "worker_exception");
         }
         catch (...)
         {
-            if (metrics_thread.joinable())
-            {
-                metrics_ctx.mutex.lock();
-                metrics_ctx.stop = true;
-                metrics_ctx.mutex.unlock();
-                metrics_ctx.condition.broadcast();
-                metrics_thread.join();
-            }
-            stream_ctx.pending_utf8.clear();
-            flush_pending_text(stream_ctx);
-            flush_vis_batch(stream_ctx);
-            worker_session.committed_tokens.clear();
-            worker_session.committed_media.clear();
-            std::string message = "unknown exception in generation";
-            const std::string reset_error = reset_session_error(session);
-            generation_running.store(0);
-            if (!reset_error.empty())
-                message += "; session reset failed: " + reset_error;
-            emit_error(request.request_id, message, "worker_exception");
+            stop_metrics();
+            fail("unknown exception in generation", "worker_exception");
         }
     }
 

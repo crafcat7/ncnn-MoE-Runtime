@@ -842,7 +842,7 @@ static bool create_prefill_cm2_pipeline(const std::shared_ptr<VulkanContext>& co
                              | (static_cast<uint64_t>(has_sink ? 1u : 0u) << 39);
     ncnn::Option compile_option = make_vk_opt(*context);
     compile_option.use_bf16_storage = true;
-    std::vector<ncnn::vk_specialization_type> specs(6);
+    ncnn::vk_specialization_type specs[6] = {};
     specs[0].u32 = br;
     specs[1].u32 = bc;
     specs[2].u32 = head_dimension;
@@ -1826,7 +1826,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
     const uint64_t kv_variant = pipeline_opt_variant(implementation.kv_option);
     const bool norm_rope_needed = needs_norm_rope(config, query_key_norm, output_gate);
 
-    std::vector<ncnn::vk_specialization_type> decode_sdpa_specs(1);
+    ncnn::vk_specialization_type decode_sdpa_specs[1] = {};
     {
         const uint32_t subgroup = vkdev->info.subgroup_size();
         const uint32_t required_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
@@ -1952,7 +1952,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
             const uint32_t group_size = config.head_count / config.kv_head_count;
             if (group_size >= 4 && group_size <= 16)
             {
-                std::vector<ncnn::vk_specialization_type> specializations(5);
+                ncnn::vk_specialization_type specializations[5] = {};
                 specializations[0].u32 = config.head_dimension;
                 specializations[1].u32 = 16;
                 specializations[2].u32 = 16;

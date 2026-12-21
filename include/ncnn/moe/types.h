@@ -328,44 +328,122 @@ struct GpuInfo
     std::string device_name;
 };
 
-enum class MxFp4FileLayout
+// All slices of one shard share its path. The ordinal is local to its archive.
+class WeightFile
+{
+public:
+    WeightFile() = default;
+    WeightFile(FilePath path, uint32_t id = UINT32_MAX)
+        : source(path.empty() ? nullptr : std::make_shared<Source>(std::move(path), id))
+    {
+    }
+
+    WeightFile(const std::string& path)
+        : WeightFile(FilePath(path))
+    {
+    }
+
+    WeightFile(const char* path)
+        : WeightFile(FilePath(path))
+    {
+    }
+
+    uint32_t id() const noexcept
+    {
+        return source ? source->id : UINT32_MAX;
+    }
+
+    bool empty() const noexcept
+    {
+        return !source || source->path.empty();
+    }
+
+    operator const FilePath&() const noexcept
+    {
+        static const FilePath missing;
+        return source ? source->path : missing;
+    }
+
+    const std::string& string() const noexcept
+    {
+        return static_cast<const FilePath&>(*this).string();
+    }
+
+    bool operator==(const WeightFile& other) const noexcept
+    {
+        return source == other.source || string() == other.string();
+    }
+
+private:
+    struct Source
+    {
+        Source(FilePath&& p, uint32_t i)
+            : path(std::move(p)), id(i)
+        {
+        }
+
+        FilePath path;
+        uint32_t id;
+    };
+
+    std::shared_ptr<const Source> source;
+};
+
+enum class WeightLayout
 {
     Separate,
     GgufBlockInterleaved
 };
 
-struct MxFp4FileStorage
+// Borrowed for the duration of a read. WeightStorage owns the shard references.
+struct WeightSlice
 {
-    MxFp4FileStorage()
-        : blocks_offset(0),
-          blocks_size(0),
-          scales_offset(0),
-          scales_size(0),
-          secondary_blocks_offset(0),
-          secondary_blocks_size(0),
-          secondary_scales_offset(0),
-          secondary_scales_size(0),
-          interleave_rows(false),
-          layout(MxFp4FileLayout::Separate)
+    const WeightFile* file;
+    uint64_t offset;
+    uint64_t size;
+};
+
+struct WeightStorage
+{
+    WeightFile blocks_path;
+    uint64_t blocks_offset = 0;
+    uint64_t blocks_size = 0;
+    WeightFile scales_path;
+    uint64_t scales_offset = 0;
+    uint64_t scales_size = 0;
+    WeightFile secondary_blocks_path;
+    uint64_t secondary_blocks_offset = 0;
+    uint64_t secondary_blocks_size = 0;
+    WeightFile secondary_scales_path;
+    uint64_t secondary_scales_offset = 0;
+    uint64_t secondary_scales_size = 0;
+    bool interleave_rows = false;
+    WeightLayout layout = WeightLayout::Separate;
+
+    WeightSlice blocks() const noexcept
     {
+        return {&blocks_path, blocks_offset, blocks_size};
     }
 
-    std::string blocks_path;
-    uint64_t blocks_offset;
-    uint64_t blocks_size;
-    std::string scales_path;
-    uint64_t scales_offset;
-    uint64_t scales_size;
-    std::string secondary_blocks_path;
-    uint64_t secondary_blocks_offset;
-    uint64_t secondary_blocks_size;
-    std::string secondary_scales_path;
-    uint64_t secondary_scales_offset;
-    uint64_t secondary_scales_size;
-    bool interleave_rows;
-    // GGUF block-interleaved or separate raw blocks storage.
-    MxFp4FileLayout layout;
+    WeightSlice scales() const noexcept
+    {
+        return {&scales_path, scales_offset, scales_size};
+    }
+
+    WeightSlice secondary_blocks() const noexcept
+    {
+        return {&secondary_blocks_path, secondary_blocks_offset, secondary_blocks_size};
+    }
+
+    WeightSlice secondary_scales() const noexcept
+    {
+        return {&secondary_scales_path, secondary_scales_offset, secondary_scales_size};
+    }
 };
+
+// Keep adapter source names for existing MXFP4 checkpoints.
+typedef WeightLayout MxFp4FileLayout;
+typedef WeightStorage MxFp4FileStorage;
 
 struct TensorData
 {
@@ -380,6 +458,14 @@ struct TensorData
     }
 
     DType dtype;
+
+private:
+    friend class WeightStore;
+    friend class ExpertCache;
+    // Only immutable projections in a compiled model share a pair ID.
+    uint32_t pair_id = UINT32_MAX;
+
+public:
     std::vector<uint32_t> shape;
     std::vector<float> float32_data;
     std::vector<uint16_t> bfloat16_data;
@@ -402,7 +488,7 @@ struct TensorData
     MxFp4ByteBuffer mxfp4_scales;
     std::shared_ptr<const uint8_t> mapped_data;
     uint64_t mapped_size;
-    std::shared_ptr<const MxFp4FileStorage> mxfp4_file_storage;
+    std::shared_ptr<const WeightStorage> mxfp4_file_storage;
     // Retained block-quantized decode shadow for BF16-expanded dense tensors.
     DType qnk_dtype;
 

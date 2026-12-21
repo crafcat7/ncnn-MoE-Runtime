@@ -568,7 +568,7 @@ NCNN_MOE_NODISCARD bool create_pipeline(const std::shared_ptr<VulkanContext>& ct
                                         uint64_t pipe_variant,
                                         int lx,
                                         std::shared_ptr<ncnn::Pipeline>& dst,
-                                        const std::vector<ncnn::vk_specialization_type>& specs = {},
+                                        Span<const ncnn::vk_specialization_type> params = {},
                                         int subgroup_size = 0,
                                         int ly = 1,
                                         int lz = 1,
@@ -584,7 +584,7 @@ NCNN_MOE_NODISCARD bool create_pipeline_prefixed(const std::shared_ptr<VulkanCon
                                                  uint64_t pipe_variant,
                                                  int lx,
                                                  std::shared_ptr<ncnn::Pipeline>& dst,
-                                                 const std::vector<ncnn::vk_specialization_type>& specs = {},
+                                                 Span<const ncnn::vk_specialization_type> params = {},
                                                  int subgroup_size = 0,
                                                  int ly = 1,
                                                  int lz = 1);

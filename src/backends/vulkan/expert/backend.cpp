@@ -193,11 +193,11 @@ static uint64_t exec_expert_bytes(const TensorData& gate_up, const TensorData* u
             return true;
         if (!matrix.mxfp4_file_storage)
             return false;
-        const MxFp4FileStorage& storage = *matrix.mxfp4_file_storage;
-        const uint64_t expected_blocks = storage.layout == MxFp4FileLayout::GgufBlockInterleaved ? scales * 17 : blocks;
+        const WeightStorage& storage = *matrix.mxfp4_file_storage;
+        const uint64_t expected_blocks = storage.layout == WeightLayout::GgufBlockInterleaved ? scales * 17 : blocks;
         return storage.blocks_size <= expected_blocks
                && storage.secondary_blocks_size == expected_blocks - storage.blocks_size
-               && (storage.layout == MxFp4FileLayout::GgufBlockInterleaved
+               && (storage.layout == WeightLayout::GgufBlockInterleaved
                    || (storage.scales_size <= scales && storage.secondary_scales_size == scales - storage.scales_size));
     };
     const auto valid_bias = [](const TensorData* bias, uint32_t columns) {
@@ -1028,8 +1028,8 @@ bool VulkanExpertVictimCache::download(const DeviceEntry& entry, const TensorDat
     {
         if (!gate_up_source.mxfp4_file_storage || !down_source.mxfp4_file_storage)
             return false;
-        const MxFp4FileStorage& gate_file = *gate_up_source.mxfp4_file_storage;
-        const MxFp4FileStorage& down_file = *down_source.mxfp4_file_storage;
+        const WeightStorage& gate_file = *gate_up_source.mxfp4_file_storage;
+        const WeightStorage& down_file = *down_source.mxfp4_file_storage;
         if (gate_file.blocks_size != entry.gate_blocks_size || gate_file.scales_size != entry.gate_scales_size
             || down_file.blocks_size != entry.down_blocks_size || down_file.scales_size != entry.down_scales_size)
         {
@@ -1641,12 +1641,16 @@ size_t VulkanExpertBackend::prepare_batch(Span<const PendingAdmission> candidate
                 if (upload_succeeded)
                     break;
 
-                // Drop failed command/staging buffers before evicting or shrinking.
                 std::fill_n(loaded, count, std::shared_ptr<Entry>());
-                if (admission_staging_allocator)
+
+                // A weight pool limit cannot be relieved by freeing host staging.
+                // Keep those buffers for the retry, but release local memory and
+                // clear the cache on actual upload failures.
+                const bool limit_hit = allocator->physical_limit_rejections() != rejections_before;
+                const uint32_t type = admission_staging_allocator->buffer_memory_type_index;
+                if (!limit_hit || type == UINT32_MAX || vulkan_context->device()->is_device_local(type))
                     admission_staging_allocator->clear();
 
-                const bool limit_hit = allocator->physical_limit_rejections() != rejections_before;
                 if ((!limit_hit || attempt >= maximum_physical_evictions) && retry_single)
                 {
                     retry_single = false;
@@ -2482,7 +2486,7 @@ uint64_t VulkanExpertBackend::reclaim_vram(uint64_t target)
 VulkanExpertBackend::Submission::~Submission()
 {
     if (!work) return;
-    if (!waited) wait_completion();
+    wait_completion();
     work->clear_references();
 }
 
@@ -2502,6 +2506,7 @@ Span<const ExpertStatus> VulkanExpertBackend::Submission::reservations() const n
 
 void VulkanExpertBackend::Submission::wait_completion()
 {
+    if (waited) return;
     work->mutex.lock();
     while (!work->done)
         work->completed.wait(work->mutex);
@@ -2524,73 +2529,52 @@ void VulkanExpertBackend::Submission::wait(std::vector<ExpertStatus>& results)
 
 bool VulkanExpertBackend::Submission::commit()
 {
-    if (!waited)
-        wait_completion();
+    wait_completion();
     if (committed || aborted)
         return committed;
 
-    // Validate the complete publication set before touching any
-    // caller-owned buffer. A failed reservation must be a safe CPU
-    // fallback, never a partially published batch.
-    ActivationBuffer* route_output = nullptr;
-    size_t route_requests = 0;
-    size_t executed_route_requests = 0;
-    size_t completed_route_requests = 0;
-    bool require_all_route_requests = false;
-    for (size_t index = 0; index < work->final.size(); ++index)
+    // Validate every destination before publishing any part of the batch.
+    ActivationBuffer* aggregate = nullptr;
+    size_t requested = 0;
+    size_t executed = 0;
+    size_t routed = 0;
+    bool require_all = false;
+    for (size_t i = 0; i < work->final.size(); ++i)
     {
-        auto& target = work->targets[index];
-        const bool executed = work->final[index] == ExpertStatus::Executed;
-        if (executed && !target.output)
+        const auto& target = work->targets[i];
+        const bool done = work->final[i] == ExpertStatus::Executed;
+        if (done && !target.output)
         {
             aborted = true;
             return false;
         }
-        if (executed && target.device
-            && (!target.device_output || target.device->empty()
-                || target.device->rows() != work->requests[index].rows()))
+        if (done && !target.device.empty()
+            && (!target.device_output || target.device.rows() != work->requests[i].rows()))
         {
             aborted = true;
             return false;
         }
-        if (!target.aggregate)
+        if (target.aggregate)
         {
-            if (target.routed != 0)
-            {
-                aborted = true;
-                return false;
-            }
-            continue;
+            ++requested;
+            executed += done;
+            require_all |= work->requests[i].route_aggregation.require_all_requests;
         }
-        ++route_requests;
-        require_all_route_requests = require_all_route_requests
-                                     || work->requests[index].route_aggregation.require_all_requests;
-        if (executed)
-            ++executed_route_requests;
-        if (target.routed != 0)
+        if (!target.routed) continue;
+        if (!done || !target.aggregate || (aggregate && aggregate != target.aggregate))
         {
-            if (!executed || (route_output && route_output != target.aggregate))
-            {
-                aborted = true;
-                return false;
-            }
-            route_output = target.aggregate;
-            ++completed_route_requests;
+            aborted = true;
+            return false;
         }
+        aggregate = target.aggregate;
+        ++routed;
     }
-    if (completed_route_requests != 0)
+    if (routed && routed != (require_all ? requested : executed))
     {
-        const size_t expected_route_requests = require_all_route_requests
-                                                   ? route_requests
-                                                   : executed_route_requests;
-        if (completed_route_requests != expected_route_requests)
-        {
-            aborted = true;
-            return false;
-        }
+        aborted = true;
+        return false;
     }
 
-    bool route_published = false;
     for (size_t index = 0; index < work->final.size(); ++index)
     {
         if (work->final[index] != ExpertStatus::Executed)
@@ -2598,13 +2582,13 @@ bool VulkanExpertBackend::Submission::commit()
         auto& target = work->targets[index];
         target.output->swap(target.host);
         if (target.device_output)
-            target.device_output->swap(target.device);
+            *target.device_output = std::move(target.device);
         if (target.routed != 0)
         {
-            if (!route_published)
+            if (aggregate)
             {
-                target.aggregate->swap(work->private_aggregation);
-                route_published = true;
+                aggregate->swap(work->private_aggregation);
+                aggregate = nullptr;
             }
             if (target.completed)
                 *target.completed = 1;

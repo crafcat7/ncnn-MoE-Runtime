@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,9 +31,26 @@ namespace moe {
 typedef uint32_t CompiledOperatorHandle;
 static const CompiledOperatorHandle invalid_compiled_operator_handle = 0xffffffffu;
 
+// Model-local handle. Cache entries own a copy of the bytes. Requests borrow
+// them from the immutable plan, including after a layer is copied.
+struct ExpertKey
+{
+    TensorHandle id = invalid_tensor_handle;
+
+    bool empty() const noexcept
+    { return id == invalid_tensor_handle; }
+    size_t size() const noexcept
+    { return empty() ? 0 : sizeof(id); }
+    const char* data() const noexcept
+    { return reinterpret_cast<const char*>(&id); }
+    operator StringView() const noexcept
+    { return StringView(data(), size()); }
+};
+
 struct ExpertPlan
 {
-    std::string cache_key;
+    ExpertPairSize cache_size;
+    ExpertKey cache_key;
     TensorHandle gate_weight = invalid_tensor_handle;
     TensorHandle up_weight = invalid_tensor_handle;
     TensorHandle gate_up_weight = invalid_tensor_handle;

@@ -56,7 +56,7 @@ NCNN_MOE_NODISCARD Result<void> compile_model(MoeModelDescriptor descriptor, Wei
 NCNN_MOE_NODISCARD Result<void> compile_model(MoeModelDescriptor descriptor, WeightMapping mapping, CompiledModel& compiled, HybridMode hybrid_mode, const CompilerOption& opt);
 
 // Compile a descriptor that the caller has already validated.
-NCNN_MOE_NODISCARD Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMapping mapping, CompiledModel& compiled, HybridMode hybrid_mode, const CompilerOption& opt);
+NCNN_MOE_NODISCARD Result<void> compile_model_validated(MoeModelDescriptor&& descriptor, WeightMapping&& mapping, CompiledModel& compiled, HybridMode hybrid_mode, const CompilerOption& opt, Span<const MappedExpert> experts = {});
 
 } // namespace moe
 } // namespace ncnn

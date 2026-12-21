@@ -462,7 +462,7 @@ bool create_pipeline(const std::shared_ptr<VulkanContext>& ctx,
                      uint64_t pipe_variant,
                      int lx,
                      std::shared_ptr<ncnn::Pipeline>& dst,
-                     const std::vector<ncnn::vk_specialization_type>& specs,
+                     Span<const ncnn::vk_specialization_type> params,
                      int subgroup_size,
                      int ly,
                      int lz,
@@ -480,6 +480,9 @@ bool create_pipeline(const std::shared_ptr<VulkanContext>& ctx,
     if (subgroup_size > 0)
         pipe->set_subgroup_size(subgroup_size);
     pipe->set_local_size_xyz(lx, ly, lz);
+    std::vector<ncnn::vk_specialization_type> specs;
+    if (!params.empty())
+        specs.assign(params.begin(), params.end());
 
     if (lock_create)
     {
@@ -525,7 +528,7 @@ bool create_pipeline_prefixed(const std::shared_ptr<VulkanContext>& ctx,
                               uint64_t pipe_variant,
                               int lx,
                               std::shared_ptr<ncnn::Pipeline>& dst,
-                              const std::vector<ncnn::vk_specialization_type>& specs,
+                              Span<const ncnn::vk_specialization_type> params,
                               int subgroup_size,
                               int ly,
                               int lz)
@@ -549,6 +552,9 @@ bool create_pipeline_prefixed(const std::shared_ptr<VulkanContext>& ctx,
     if (subgroup_size > 0)
         pipe->set_subgroup_size(subgroup_size);
     pipe->set_local_size_xyz(lx, ly, lz);
+    std::vector<ncnn::vk_specialization_type> specs;
+    if (!params.empty())
+        specs.assign(params.begin(), params.end());
 
     if (pipe->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs) != 0)
         return false;

@@ -11,39 +11,36 @@ namespace ncnn {
 namespace moe {
 
 // Attention, PLE, and residual helpers implemented in `compiler_attention.cpp`.
-NCNN_MOE_NODISCARD Result<void> compile_gated_residual_plan(const WeightStore& weights,
-                                                            const std::string& prefix,
+NCNN_MOE_NODISCARD Result<void> compile_gated_residual_plan(WeightBinding& parent,
+                                                            const char* prefix,
                                                             const MoeModelDescriptor& descriptor,
                                                             bool with_injection,
                                                             GatedResidualPlan& plan);
 
-NCNN_MOE_NODISCARD Result<void> compile_ple_plan(CompiledModel& compiled,
-                                                 const std::string& layer_name,
+NCNN_MOE_NODISCARD Result<void> compile_ple_plan(CompiledModel& compiled, WeightBinding& w,
                                                  const PleDescriptor& descriptor,
                                                  PleBlockPlan& plan);
 
-NCNN_MOE_NODISCARD Result<void> compile_attention(const WeightStore& weights, const std::string& layer_name,
+NCNN_MOE_NODISCARD Result<void> compile_attention(WeightBinding& w,
                                                   const MoeModelDescriptor& descriptor, const LayerDescriptor& layer,
                                                   AttentionBlockPlan& plan);
 
 // Bind a target or draft layer from its canonical weights.
-NCNN_MOE_NODISCARD Result<void> compile_layer(CompiledModel& compiled, const std::string& layer_name,
-                                              const LayerDescriptor& layer, CompiledLayerPlan& layer_plan, uint32_t flags);
+NCNN_MOE_NODISCARD Result<void> compile_layer(CompiledModel& compiled, WeightMapping& mapping, std::string layer_name,
+                                              const LayerDescriptor& layer, CompiledLayerPlan& layer_plan, uint32_t flags, const MappedExpert* experts = nullptr);
 
-NCNN_MOE_NODISCARD Result<void> compile_moe_layer(CompiledModel& compiled,
-                                                  const std::string& layer_name,
+NCNN_MOE_NODISCARD Result<void> compile_moe_layer(CompiledModel& compiled, WeightBinding& w,
                                                   const LayerDescriptor& layer,
                                                   CompiledLayerPlan& layer_plan,
-                                                  bool use_file_backed_experts);
+                                                  bool use_file_backed_experts, const MappedExpert* experts = nullptr);
 
-NCNN_MOE_NODISCARD Result<void> compile_dense_layer(CompiledModel& compiled,
-                                                    const std::string& layer_name,
+NCNN_MOE_NODISCARD Result<void> compile_dense_layer(CompiledModel& compiled, WeightBinding& w,
                                                     const LayerDescriptor& layer,
                                                     CompiledLayerPlan& layer_plan,
                                                     bool use_vulkan_experts);
 
 // Speculative model compilation implemented in `compiler_speculative.cpp`.
-NCNN_MOE_NODISCARD Result<void> compile_speculative_model(CompiledModel& compiled, uint32_t flags);
+NCNN_MOE_NODISCARD Result<void> compile_speculative_model(CompiledModel& compiled, WeightMapping& mapping, uint32_t flags);
 
 } // namespace moe
 } // namespace ncnn

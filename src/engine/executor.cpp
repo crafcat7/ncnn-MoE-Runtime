@@ -236,8 +236,8 @@ static bool collect_combine_inputs(LayerState& layer_state, std::vector<MoeCombi
     inputs.reserve(layer_state.active_experts().size());
     for (const ExpertState& active : layer_state.active_experts())
     {
-        if (active.device_output && !active.device_output->empty())
-            inputs.push_back({nullptr, active.device_output, active.batch.routes});
+        if (!active.device_output.empty())
+            inputs.push_back({nullptr, &active.device_output, active.batch.routes});
         else if (active.output.rows() != 0)
             inputs.push_back({&active.output, nullptr, active.batch.routes});
         else
@@ -301,7 +301,7 @@ Result<void> combine_experts(const CompiledModel& model,
         output.reset(rows, columns, true);
         for (ExpertState& active : layer.active_experts())
         {
-            if (active.device_output && !MoeCombine_vulkan::materialize(*active.device_output, active.output))
+            if (!active.device_output.empty() && !MoeCombine_vulkan::materialize(active.device_output, active.output))
                 return Error{ErrorCode::InternalError, "cannot materialize resident Expert output"};
             for (size_t i = 0; i < active.batch.routes.size(); ++i)
             {
@@ -335,7 +335,7 @@ bool defer_gated_experts(SessionState& state, const MoeBlockPlan& moe, size_t ro
         for (size_t i = first; i < rows; ++i)
             routes[i] = {static_cast<uint32_t>(i), 0u, 1.0f};
         inputs.resize(1);
-        inputs[0] = {nullptr, std::move(layer.combined_device), routes};
+        inputs[0] = {nullptr, layer.combined_device.get(), routes};
     }
     else if (!collect_combine_inputs(layer, inputs))
         return false;
@@ -372,6 +372,8 @@ struct Forward
 
     ~Forward()
     {
+        // A failed layer can leave leases in a shared batch workspace.
+        layer_state.reset();
         if (pending_predict)
             pending_predict->worker->wait();
         if (model.vulkan_runtime)
@@ -412,7 +414,6 @@ struct Forward
     Result<void> resident(size_t count);
     Result<void> download();
     Result<void> publish(size_t rows);
-    void measure(uint64_t& elapsed, uint64_t& calls, uint64_t* total, uint64_t* dispatches = nullptr);
     Span<LayerCache* const> layer_caches(uint32_t id);
     Result<void> predict_router(const CompiledLayerPlan& layer);
     Result<void> attention(const CompiledLayerPlan& layer, Span<const int64_t> mrope_positions,
@@ -443,8 +444,6 @@ struct Forward
     Span<const uint64_t> positions;
     LayerCache* single_cache = nullptr;
     VulkanStatistics initial;
-    uint64_t start;
-    uint64_t dispatch_start;
 };
 
 // Advance the baseline once for shared work and once per fallback row.
@@ -787,11 +786,7 @@ Result<void> Forward::dense(const CompiledLayerPlan& layer)
     if (!layer_state.shared)
         layer_state.shared.reset(new ExpertWorkspace);
     auto ret = forward_dense_ffn(model, layer.dense_ffn, norm, output, *layer_state.shared, layer.dense_backend);
-    if (!ret)
-    {
-        output.clear();
-        return ret;
-    }
+    if (!ret) return ret;
     if (layer.moe.parallel_ffn)
     {
         // The parallel MoE branch consumes this result during combine.
@@ -908,7 +903,7 @@ Result<void> Forward::combine(const CompiledLayerPlan& layer, bool capture)
     const bool fused = layer_state.normalized_device != nullptr;
     const auto& shared = layer_state.shared_expert_device_output;
     const auto active = layer_state.active_experts();
-    const auto on_device = [](const ExpertState& slot) { return slot.device_output != nullptr; };
+    const auto on_device = [](const ExpertState& slot) { return !slot.device_output.empty(); };
     const bool device = fused && !scratch.aggregate.rows()
                         && (shared || std::any_of(active.begin(), active.end(), on_device));
     if (!device)
@@ -980,7 +975,7 @@ Result<void> Forward::project(const ActivationBuffer& input, bool defer_norm)
     const auto* op = model.operators.find_weight(model.lm_head_weight);
     if (defer_norm && backend == ExecutionBackend::Vulkan && op && op->bfloat16 && op->bfloat16->has_rms_norm_chain())
     {
-        if (!op->bfloat16->forward_rms_norm_chain(input, logits))
+        if (!op->bfloat16->forward(input, logits, true))
             return Error{ErrorCode::InternalError, "Vulkan LM head RMSNorm chain execution failed"};
         return {};
     }
@@ -1214,25 +1209,11 @@ Result<void> Forward::resident(size_t count)
     return partial ? download() : publish(input_ids.size());
 }
 
-void Forward::measure(uint64_t& elapsed, uint64_t& calls, uint64_t* total, uint64_t* dispatches)
-{
-    const uint64_t now = monotonic_time_us();
-    const uint64_t after = get_vulkan_dispatches(model.vulkan_runtime);
-    const uint64_t us = now >= start ? now - start : 0;
-    const uint64_t count = after >= dispatch_start ? after - dispatch_start : 0;
-    elapsed += us;
-    calls += count;
-    if (total) *total += us;
-    if (dispatches) *dispatches += count;
-    start = now;
-    dispatch_start = after;
-}
-
 Result<void> Forward::run(const PromptRows* prompt, const uint64_t* host_slot)
 {
     if (input_ids.empty())
         return Error{ErrorCode::InvalidArgument, "expected at least one input token"};
-    SessionStatistics& statistics = *entries.front().statistics;
+    auto& stats = *entries.front().statistics;
     const uint64_t position_offset = entries.front().position_offset;
     const auto& weights = model.weights;
     const auto& plans = model.net.layer_plans;
@@ -1314,94 +1295,86 @@ Result<void> Forward::run(const PromptRows* prompt, const uint64_t* host_slot)
     }
 
     const bool predict_row = predict && rows == 1 && model.expert_cache && model.opt.num_concurrent_sessions == 1;
-    LayerProfileTiming* timing = !batch && has_flag(model.opt.flags, OptionProfileExpertTime) ? statistics.layer_profile : nullptr;
-    Optional<LayerProfileTiming> overflow;
-    Result<void> ret;
-    try
+    const bool profile = !batch && has_flag(model.opt.flags, OptionProfileExpertTime);
+    uint64_t start = 0;
+    uint64_t dispatch = 0;
+    const auto measure = [&](uint64_t& elapsed, uint64_t* total, uint64_t& calls, uint64_t* layer_calls) {
+        const uint64_t now = monotonic_time_us();
+        const uint64_t after = get_vulkan_dispatches(model.vulkan_runtime);
+        const uint64_t us = now >= start ? now - start : 0;
+        const uint64_t count = after >= dispatch ? after - dispatch : 0;
+        elapsed += us;
+        calls += count;
+        if (total) *total += us;
+        if (layer_calls) *layer_calls += count;
+        start = now;
+        dispatch = after;
+    };
+
+    // Session totals include layers beyond the fixed profile array.
+    LayerProfileTiming overflow;
+    for (size_t i = first; i < plans.size(); ++i)
     {
-        for (size_t i = first; i < plans.size(); ++i)
+        const CompiledLayerPlan& layer = plans[i];
+        LayerProfileTiming* t = nullptr;
+        if (profile)
         {
-            const CompiledLayerPlan& layer = plans[i];
-            if (timing)
-            {
-                // Keep session totals beyond the fixed per-layer profile.
-                if (i < NCNN_MOE_PROFILE_MAX_LAYERS)
-                    timing = &statistics.layer_profile[i];
-                else if (!overflow)
-                    timing = &overflow.emplace();
-                start = monotonic_time_us();
-                dispatch_start = get_vulkan_dispatches(model.vulkan_runtime);
-            }
-            if (layer.attention.kind != AttentionKind::None)
-            {
-                ret = attention(layer, mrope_positions, use_segments, fuse);
-                if (!ret) break;
-                if (timing)
-                {
-                    if (layer.attention.kind == AttentionKind::GatedDeltaNet)
-                        measure(timing->gated_delta_microseconds, statistics.gated_delta_dispatches,
-                                &statistics.gated_delta_microseconds, &timing->gated_delta_dispatches);
-                    else
-                        measure(timing->attention_microseconds, statistics.attention_dispatches,
-                                &statistics.attention_microseconds, &timing->attention_dispatches);
-                }
-                if (gpu_chain && state.gated_residual_layer.combined())
-                    continue;
-            }
-            if (layer.dense_ffn.down_weight != invalid_tensor_handle)
-            {
-                ret = dense(layer);
-                if (!ret) break;
-                if (timing)
-                    measure(timing->dense_ffn_microseconds, statistics.other_dispatches, &statistics.dense_ffn_microseconds);
-                if (!layer.moe.parallel_ffn)
-                    continue;
-            }
-            if (layer.moe.experts.empty())
-                continue;
-
-            // Fused attention already produced both the input and its routes.
-            if (!layer_state.normalized_device)
-            {
-                ret = predict_row ? predict_router(layer) : router_fwd(model, layer, hidden, work);
-                if (!ret) break;
-                if (timing)
-                    measure(timing->router_microseconds, statistics.other_dispatches, &statistics.router_microseconds);
-                const auto options = route_opt(model, layer.moe, input_ids, work.explicit_expert_ids, vision_mask);
-                ret = forward_router(layer_state.router_logits.values(), static_cast<uint32_t>(rows), options, layer_state.dispatch_plan);
-                if (!ret) break;
-            }
-            if (predict_row)
-                resolve_routes(model, layer, layer_state.dispatch_plan, state, statistics);
-
-            const bool capture = speculative && layer.capture_index != UINT32_MAX;
-            ret = experts(layer, !capture && (!mtp || layer.layer_id != plans.size() - 1));
-            if (!ret) break;
-            if (timing)
-                measure(timing->expert_microseconds, statistics.expert_dispatches,
-                        nullptr, &timing->expert_dispatches);
-
-            ret = combine(layer, capture);
-            if (!ret) break;
-            layer_state.reset();
-            if (capture)
-                capture_draft(model, entries, hidden, layer.capture_index);
-            if (timing)
-                measure(timing->combine_microseconds, statistics.other_dispatches, &statistics.combine_microseconds);
+            t = i < NCNN_MOE_PROFILE_MAX_LAYERS ? &stats.layer_profile[i] : &overflow;
+            start = monotonic_time_us();
+            dispatch = get_vulkan_dispatches(model.vulkan_runtime);
         }
-    }
-    catch (...)
-    {
-        // A batch workspace can be reused by another session after a failure.
-        layer_state.reset();
-        throw;
-    }
+        if (layer.attention.kind != AttentionKind::None)
+        {
+            auto ret = attention(layer, mrope_positions, use_segments, fuse);
+            if (!ret) return ret;
+            if (t)
+            {
+                if (layer.attention.kind == AttentionKind::GatedDeltaNet)
+                    measure(t->gated_delta_microseconds, &stats.gated_delta_microseconds, stats.gated_delta_dispatches, &t->gated_delta_dispatches);
+                else
+                    measure(t->attention_microseconds, &stats.attention_microseconds, stats.attention_dispatches, &t->attention_dispatches);
+            }
+            if (gpu_chain && state.gated_residual_layer.combined())
+                continue;
+        }
+        if (layer.dense_ffn.down_weight != invalid_tensor_handle)
+        {
+            auto ret = dense(layer);
+            if (!ret) return ret;
+            if (t) measure(t->dense_ffn_microseconds, &stats.dense_ffn_microseconds, stats.other_dispatches, nullptr);
+            if (!layer.moe.parallel_ffn)
+                continue;
+        }
+        if (layer.moe.experts.empty())
+            continue;
 
-    if (!ret)
-    {
+        // Fused attention already produced both the input and its routes.
+        if (!layer_state.normalized_device)
+        {
+            auto ret = predict_row ? predict_router(layer) : router_fwd(model, layer, hidden, work);
+            if (!ret) return ret;
+            if (t) measure(t->router_microseconds, &stats.router_microseconds, stats.other_dispatches, nullptr);
+            const auto options = route_opt(model, layer.moe, input_ids, work.explicit_expert_ids, vision_mask);
+            ret = forward_router(layer_state.router_logits.values(), static_cast<uint32_t>(rows), options, layer_state.dispatch_plan);
+            if (!ret) return ret;
+        }
+        if (predict_row)
+            resolve_routes(model, layer, layer_state.dispatch_plan, state, stats);
+
+        const bool capture = speculative && layer.capture_index != UINT32_MAX;
+        auto ret = experts(layer, !capture && (!mtp || layer.layer_id != plans.size() - 1));
+        if (!ret) return ret;
+        if (t) measure(t->expert_microseconds, nullptr, stats.expert_dispatches, &t->expert_dispatches);
+
+        ret = combine(layer, capture);
+        if (!ret) return ret;
         layer_state.reset();
-        return ret;
+        if (capture)
+            capture_draft(model, entries, hidden, layer.capture_index);
+        if (t) measure(t->combine_microseconds, &stats.combine_microseconds, stats.other_dispatches, nullptr);
     }
+    // Each completed MoE layer has already released its leases.
+    layer_state.resize_experts(0);
     if (pending_predict)
         return Error{ErrorCode::InternalError, "forward ended before a Router prediction target"};
 
@@ -1596,7 +1569,7 @@ static Result<void> run_predict(RouterPrediction& job, const ActivationBuffer& i
         // A missed prefetch is handled by the normal demand path.
         (void)model.expert_cache->prefetch_pair(model.weights.at(expert.gate_up_weight),
                                                 model.weights.at(expert.down_weight),
-                                                layer.layer_id, expert.cache_key);
+                                                layer.layer_id, expert.cache_key, expert.cache_size);
     }
     return {};
 }
@@ -1629,7 +1602,7 @@ static void apply_predict(const RouterPrediction& job, SessionStatistics& statis
         const auto& down = model.weights.at(expert.down_weight);
         if (!gate.mxfp4_file_storage || !down.mxfp4_file_storage) continue;
 
-        const ExpertCachePairRequest request{&gate, &down, layer.layer_id, expert.cache_key, metadata};
+        const ExpertCachePairRequest request{&gate, &down, layer.layer_id, expert.cache_key, metadata, expert.cache_size};
         ExpertCacheLease lease;
         auto ready = model.expert_cache->try_acquire_ready_pairs({&request, 1}, {&lease, 1});
         if (!ready || !ready.value()) continue;

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <tuple>
 #include <utility>
 
 namespace ncnn {
@@ -385,41 +386,42 @@ static Result<void> bind_backends(CompiledModel& model, bool gpu_experts)
     return {};
 }
 
-Result<void> compile_layer(CompiledModel& compiled, const std::string& layer_name,
-                           const LayerDescriptor& layer, CompiledLayerPlan& layer_plan, uint32_t flags)
+Result<void> compile_layer(CompiledModel& compiled, WeightMapping& mapping, std::string layer_name,
+                           const LayerDescriptor& layer, CompiledLayerPlan& layer_plan, uint32_t flags, const MappedExpert* experts)
 {
+    WeightBinding w{compiled.weights, mapping, std::move(layer_name), {}};
     if (compiled.descriptor.hyper_connection_kind == HyperConnectionKind::Sinkhorn)
     {
         const uint32_t multiplier = compiled.descriptor.hyper_connection_multiplier;
         const uint32_t mix_count = (2 + multiplier) * multiplier;
         const uint32_t hyper_columns = multiplier * compiled.descriptor.hidden_size;
-        auto status = bind_linear(compiled.weights, layer_name + "hyper.attention.function", {mix_count, hyper_columns}, layer_plan.hyper_connection.attention_function);
+        auto status = w.linear("hyper.attention.function", {mix_count, hyper_columns}, layer_plan.hyper_connection.attention_function);
         if (!status)
             return status;
-        status = bind_tensor(compiled.weights, layer_name + "hyper.attention.base", {mix_count}, DType::Float32, layer_plan.hyper_connection.attention_base);
+        status = w.tensor("hyper.attention.base", {mix_count}, DType::Float32, layer_plan.hyper_connection.attention_base);
         if (!status)
             return status;
-        status = bind_tensor(compiled.weights, layer_name + "hyper.attention.scale", {3}, DType::Float32, layer_plan.hyper_connection.attention_scale);
+        status = w.tensor("hyper.attention.scale", {3}, DType::Float32, layer_plan.hyper_connection.attention_scale);
         if (!status)
             return status;
-        status = bind_linear(compiled.weights, layer_name + "hyper.ffn.function", {mix_count, hyper_columns}, layer_plan.hyper_connection.ffn_function);
+        status = w.linear("hyper.ffn.function", {mix_count, hyper_columns}, layer_plan.hyper_connection.ffn_function);
         if (!status)
             return status;
-        status = bind_tensor(compiled.weights, layer_name + "hyper.ffn.base", {mix_count}, DType::Float32, layer_plan.hyper_connection.ffn_base);
+        status = w.tensor("hyper.ffn.base", {mix_count}, DType::Float32, layer_plan.hyper_connection.ffn_base);
         if (!status)
             return status;
-        status = bind_tensor(compiled.weights, layer_name + "hyper.ffn.scale", {3}, DType::Float32, layer_plan.hyper_connection.ffn_scale);
+        status = w.tensor("hyper.ffn.scale", {3}, DType::Float32, layer_plan.hyper_connection.ffn_scale);
         if (!status)
             return status;
     }
     else if (compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual)
     {
-        auto status = compile_gated_residual_plan(compiled.weights, layer_name + "gated_residual.attention.",
+        auto status = compile_gated_residual_plan(w, "gated_residual.attention.",
                                                   compiled.descriptor, true,
                                                   layer_plan.attention_gated_residual);
         if (!status)
             return status;
-        status = compile_gated_residual_plan(compiled.weights, layer_name + "gated_residual.ffn.",
+        status = compile_gated_residual_plan(w, "gated_residual.ffn.",
                                              compiled.descriptor, true,
                                              layer_plan.ffn_gated_residual);
         if (!status)
@@ -428,21 +430,21 @@ Result<void> compile_layer(CompiledModel& compiled, const std::string& layer_nam
 
     if (layer.attention.kind != AttentionKind::None)
     {
-        auto ret = compile_attention(compiled.weights, layer_name, compiled.descriptor, layer, layer_plan.attention);
+        auto ret = compile_attention(w, compiled.descriptor, layer, layer_plan.attention);
         if (!ret)
             return ret;
     }
-    auto ret = compile_ple_plan(compiled, layer_name, layer.ple, layer_plan.ple);
+    auto ret = compile_ple_plan(compiled, w, layer.ple, layer_plan.ple);
     if (!ret)
         return ret;
     if (layer.dense.enabled())
     {
-        ret = compile_dense_layer(compiled, layer_name, layer, layer_plan, has_flag(flags, BackendVulkanExperts));
+        ret = compile_dense_layer(compiled, w, layer, layer_plan, has_flag(flags, BackendVulkanExperts));
         if (!ret)
             return ret;
     }
     if (layer.moe.expert_count)
-        return compile_moe_layer(compiled, layer_name, layer, layer_plan, has_flag(flags, BackendFileBackedExperts));
+        return compile_moe_layer(compiled, w, layer, layer_plan, has_flag(flags, BackendFileBackedExperts), experts);
     return {};
 }
 
@@ -466,7 +468,53 @@ Result<void> compile_model(MoeModelDescriptor descriptor, WeightMapping mapping,
     return compile_model_validated(std::move(descriptor), std::move(mapping), compiled, hybrid_mode, opt);
 }
 
-Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMapping mapping, CompiledModel& compiled, HybridMode hybrid_mode, const CompilerOption& opt)
+// Merge aliases across the target and draft before any cache can observe a
+// key. Compare physical ranges first, then the interpretation of their bytes.
+static void merge_expert_keys(CompiledModel& model)
+{
+    std::vector<ExpertPlan*> slots;
+    size_t count = 0;
+    for (Net* net : {&model.net, &model.speculative.net})
+        for (const auto& layer : net->layer_plans)
+            count += layer.moe.experts.size();
+    slots.reserve(count);
+    for (Net* net : {&model.net, &model.speculative.net})
+        for (auto& layer : net->layer_plans)
+            for (auto& expert : layer.moe.experts)
+                if (expert.cache_size.resident)
+                    slots.push_back(&expert);
+
+    const WeightStorage empty;
+    const auto source = [&](TensorHandle handle) {
+        const TensorData& t = model.weights.at(handle);
+        const WeightStorage& f = t.mxfp4_file_storage ? *t.mxfp4_file_storage : empty;
+        return std::tie(f.blocks_offset, f.blocks_size, f.blocks_path.string(),
+                        f.secondary_blocks_offset, f.secondary_blocks_size, f.secondary_blocks_path.string(),
+                        f.scales_offset, f.scales_size, f.scales_path.string(),
+                        f.secondary_scales_offset, f.secondary_scales_size, f.secondary_scales_path.string(),
+                        f.layout, f.interleave_rows, t.mapped_data, t.mapped_size, t.dtype, t.shape,
+                        t.qnk_interleave_rows, t.input_column_indices);
+    };
+    const auto less = [&](const ExpertPlan* a, const ExpertPlan* b) {
+        if (a->layout != b->layout)
+            return a->layout < b->layout;
+        const auto first = source(ffn_cache_primary_weight(*a));
+        const auto second = source(ffn_cache_primary_weight(*b));
+        if (first != second)
+            return first < second;
+        return source(a->down_weight) < source(b->down_weight);
+    };
+    std::sort(slots.begin(), slots.end(), less);
+    for (size_t i = 0; i < slots.size(); ++i)
+    {
+        ExpertPlan& expert = *slots[i];
+        if (i && !less(slots[i - 1], &expert))
+            expert.cache_key = slots[i - 1]->cache_key;
+        model.weights.bind_pair(ffn_cache_primary_weight(expert), expert.down_weight, expert.cache_key.id);
+    }
+}
+
+Result<void> compile_model_validated(MoeModelDescriptor&& descriptor, WeightMapping&& mapping, CompiledModel& compiled, HybridMode hybrid_mode, const CompilerOption& opt, Span<const MappedExpert> experts)
 {
     if (!has_flag(opt.flags, BackendCpuExecution))
         return Error{ErrorCode::UnsupportedModel, "compiler requires a CPU execution backend"};
@@ -554,32 +602,33 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
             }
         }
     }
-    auto ret = compiled.weights.load(std::move(mapping));
+    WeightBinding w{compiled.weights, mapping, {}, {}};
+    size_t joined = 0;
+    if (has_flag(opt.flags, BackendFileBackedExperts))
+    {
+        for (const MappedExpert& expert : experts)
+            joined += expert.joined;
+    }
+    auto ret = w.reserve(joined);
     if (!ret)
         return ret;
 
     const auto& desc = compiled.descriptor;
-    DType embedding_dtype = desc.activation_dtype;
-    const TensorHandle embedding_handle = compiled.weights.find_handle("token_embedding.weight");
-    if (embedding_handle != invalid_tensor_handle)
-    {
-        const DType stored_dtype = compiled.weights.at(embedding_handle).dtype;
-        if (stored_dtype == DType::Int4 || stored_dtype == DType::MxFp4 || is_qnk_dtype(stored_dtype))
-            embedding_dtype = stored_dtype;
-    }
-    ret = bind_tensor(compiled.weights, "token_embedding.weight", {desc.vocabulary_size, desc.hidden_size},
-                      embedding_dtype, compiled.token_embedding);
+    const auto embedding = w.find("token_embedding.weight");
+    const DType stored = embedding == mapping.end() ? desc.activation_dtype : embedding->second.dtype;
+    const DType dtype = stored == DType::Int4 || stored == DType::MxFp4 || is_qnk_dtype(stored) ? stored : desc.activation_dtype;
+    ret = w.bind(embedding, {desc.vocabulary_size, desc.hidden_size}, compiled.token_embedding, &dtype);
     if (!ret)
         return ret;
 
     if (desc.final_norm == NormType::RmsNorm || desc.final_norm == NormType::LayerNorm)
     {
-        ret = bind_tensor(compiled.weights, "final_norm.weight", {desc.hidden_size}, desc.activation_dtype, compiled.final_norm_weight);
+        ret = w.tensor("final_norm.weight", {desc.hidden_size}, desc.activation_dtype, compiled.final_norm_weight);
         if (!ret)
             return ret;
         if (desc.final_norm == NormType::LayerNorm)
         {
-            ret = bind_tensor(compiled.weights, "final_norm.bias", {desc.hidden_size}, desc.activation_dtype, compiled.final_norm_bias);
+            ret = w.tensor("final_norm.bias", {desc.hidden_size}, desc.activation_dtype, compiled.final_norm_bias);
             if (!ret)
                 return ret;
         }
@@ -589,25 +638,22 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
         return Error{ErrorCode::UnsupportedModel, "unsupported final normalization"};
     }
 
-    ret = bind_linear(compiled.weights, "lm_head.weight", {desc.vocabulary_size, desc.hidden_size}, compiled.lm_head_weight);
+    ret = w.linear("lm_head.weight", {desc.vocabulary_size, desc.hidden_size}, compiled.lm_head_weight);
     if (!ret)
         return ret;
-    if (compiled.weights.find_handle("lm_head.bias") != invalid_tensor_handle)
-    {
-        ret = bind_tensor(compiled.weights, "lm_head.bias", {desc.vocabulary_size}, desc.activation_dtype, compiled.lm_head_bias);
-        if (!ret)
-            return ret;
-    }
+    ret = w.tensor("lm_head.bias", {desc.vocabulary_size}, desc.activation_dtype, compiled.lm_head_bias, true);
+    if (!ret)
+        return ret;
     if (desc.hyper_connection_kind == HyperConnectionKind::Sinkhorn)
     {
         const uint32_t hyper_columns = desc.hyper_connection_multiplier * desc.hidden_size;
-        auto status = bind_linear(compiled.weights, "hyper.head.function", {desc.hyper_connection_multiplier, hyper_columns}, compiled.hyper_head_function);
+        auto status = w.linear("hyper.head.function", {desc.hyper_connection_multiplier, hyper_columns}, compiled.hyper_head_function);
         if (!status)
             return status.error();
-        status = bind_tensor(compiled.weights, "hyper.head.base", {desc.hyper_connection_multiplier}, DType::Float32, compiled.hyper_head_base);
+        status = w.tensor("hyper.head.base", {desc.hyper_connection_multiplier}, DType::Float32, compiled.hyper_head_base);
         if (!status)
             return status.error();
-        status = bind_tensor(compiled.weights, "hyper.head.scale", {1}, DType::Float32, compiled.hyper_head_scale);
+        status = w.tensor("hyper.head.scale", {1}, DType::Float32, compiled.hyper_head_scale);
         if (!status)
             return status.error();
         if (desc.hyper_connection_iterations == 0 || desc.hyper_connection_epsilon <= 0.0f)
@@ -620,7 +666,7 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
         {
             return Error{ErrorCode::InvalidModel, "invalid gated-residual configuration"};
         }
-        auto status = compile_gated_residual_plan(compiled.weights, "gated_residual.head.", desc,
+        auto status = compile_gated_residual_plan(w, "gated_residual.head.", desc,
                                                   false, compiled.gated_residual_head);
         if (!status)
             return status.error();
@@ -655,16 +701,24 @@ Result<void> compile_model_validated(MoeModelDescriptor descriptor, WeightMappin
         if (layer.attention.kind != AttentionKind::None)
             compiled.max_context = std::max(compiled.max_context, layer.attention.max_context_length);
         layer_plan.vulkan_device_index = choose_layer_device(use_vulkan_dense, dense_device_indices, device_layer_counts, smooth_device_scores, total_device_score);
-        ret = compile_layer(compiled, layer_prefix(layer_id), layer, layer_plan, opt.flags);
+        const MappedExpert* slots = nullptr;
+        if (moe.expert_count && experts.size() >= moe.expert_count)
+        {
+            if (has_flag(opt.flags, BackendFileBackedExperts) && has_flag(moe.flags, MoeDescriptorFileBackedExperts))
+                slots = experts.data();
+            experts = experts.subspan(moe.expert_count);
+        }
+        ret = compile_layer(compiled, mapping, layer_prefix(layer_id), layer, layer_plan, opt.flags, slots);
         if (!ret)
             return ret;
     }
 
-    ret = compile_speculative_model(compiled, opt.flags);
+    ret = compile_speculative_model(compiled, mapping, opt.flags);
     if (!ret)
         return ret;
     // Both networks now reference weights by handle.
-    compiled.weights.finalize();
+    w.finalize();
+    merge_expert_keys(compiled);
     ret = prepare_model_pipeline(compiled, opt);
     if (!ret)
         return ret;

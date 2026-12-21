@@ -1215,7 +1215,7 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
             {
                 ncnn::Option fast_opt = implementation.opt;
                 fast_opt.use_subgroup_ops = true;
-                std::vector<ncnn::vk_specialization_type> spec(1);
+                ncnn::vk_specialization_type spec[1] = {};
                 spec[0].u32 = 8u;
                 if (!create_pipeline(implementation.vulkan_context, gated_delta_rule_fast_shader,
                                      static_cast<int>(sizeof(gated_delta_rule_fast_shader) - 1),

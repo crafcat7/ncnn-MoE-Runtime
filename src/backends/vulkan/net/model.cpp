@@ -618,20 +618,8 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
     }
 
     const TensorData& gate = weights.at(ffn.gate_weight);
-    if (support_vulkan_expert(ffn, gate, down, optimization_flags, &up))
-    {
-        auto chain = QnkExpert_vulkan::create_separate(gate, nullptr, up, nullptr, down, nullptr,
-                                                       ffn.activation_limit, vulkan_device_index,
-                                                       ffn.activation, vulkan_runtime, optimization_flags, true);
-        if (!chain)
-            return Error{ErrorCode::InternalError, "failed to create the selected Vulkan FFN chain"};
-        ffn.vulkan_operator = operators.allocate();
-        operators.at_mutable(ffn.vulkan_operator).qnk_expert = std::move(chain);
-        return {};
-    }
-    if (gate.dtype == DType::Float8E4M3 && up.dtype == DType::Float8E4M3 && down.dtype == DType::Float8E4M3
-        && (ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu)
-        && up.shape.size() == 2 && up.shape[0] % 128 == 0)
+    const bool supported = support_vulkan_expert(ffn, gate, down, optimization_flags, &up);
+    if (supported && gate.dtype == DType::Float8E4M3)
     {
         for (TensorHandle handle : {ffn.gate_weight, ffn.up_weight, ffn.down_weight})
         {
@@ -643,6 +631,17 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
         const CompiledOperatorHandle handle = operators.allocate();
         operators.at_mutable(handle).float8 = operators.at_weight(ffn.gate_weight).float8;
         ffn.vulkan_operator = handle;
+        return {};
+    }
+    if (supported)
+    {
+        auto chain = QnkExpert_vulkan::create_separate(gate, nullptr, up, nullptr, down, nullptr,
+                                                       ffn.activation_limit, vulkan_device_index,
+                                                       ffn.activation, vulkan_runtime, optimization_flags, true);
+        if (!chain)
+            return Error{ErrorCode::InternalError, "failed to create the selected Vulkan FFN chain"};
+        ffn.vulkan_operator = operators.allocate();
+        operators.at_mutable(ffn.vulkan_operator).qnk_expert = std::move(chain);
         return {};
     }
     if (gate.dtype == DType::BFloat16 && up.dtype == DType::BFloat16
@@ -2096,9 +2095,7 @@ static bool ffn_kernel_ready(const CompiledModel& model, const CompiledLayerPlan
                && Bfloat16Linear_vulkan::int8_storage_bytes(down, alignment) != 0;
     }
     const TensorData& gate = model.weights.at(ffn.gate_weight);
-    if (gate.dtype == DType::Float8E4M3 && up.dtype == DType::Float8E4M3 && down.dtype == DType::Float8E4M3
-        && (ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu)
-        && up.shape.size() == 2 && up.shape[0] % 128 == 0)
+    if (gate.dtype == DType::Float8E4M3 && support_vulkan_expert(ffn, gate, down, model.opt.optimization_flags, &up))
         return true;
     if (quant_expert_bytes(gate, &up, down, layer.vulkan_device_index,
                            model.vulkan_runtime, model.opt.optimization_flags, nullptr, nullptr, nullptr, ffn.activation, ffn.activation_limit)

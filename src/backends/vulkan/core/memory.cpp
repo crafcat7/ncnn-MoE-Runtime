@@ -213,7 +213,14 @@ ncnn::VkBufferMemory* VkWeightAllocator::allocate_buffer_locked(size_t size, boo
     {
         (void)reclaim_empty_locked();
         const uint64_t rem = physical_limit > allocated_bytes ? physical_limit - allocated_bytes : 0;
-        if (!retain_free_blocks && cap > aligned && rem >= aligned)
+        // A graph needs the whole block. Other pools can retry at the aligned
+        // request size, but neither can fit below that minimum.
+        if (rem < (retain_free_blocks ? cap : aligned))
+        {
+            if (limit_rejections != UINT64_MAX) ++limit_rejections;
+            return nullptr;
+        }
+        if (!retain_free_blocks && cap > aligned)
         {
             const size_t step = want_small ? std::max<size_t>(alignment, 64 * 1024) : aligned;
             cap = std::max(aligned, static_cast<size_t>((rem / step) * step));

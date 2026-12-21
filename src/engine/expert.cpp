@@ -472,6 +472,23 @@ static std::string gpu_expert_error(const CompiledModel& model, uint32_t group,
            + ", Vulkan device " + std::to_string(device) + ")";
 }
 
+static ExpertDemandRequest expert_demand(const CompiledModel& model, const ExpertPlan& expert,
+                                         uint32_t group, const ExpertCacheLease& lease = {})
+{
+    const auto& weights = model.weights;
+    const TensorHandle gate_bias = ffn_gate_bias(expert);
+    const TensorHandle up = ffn_up_weight(expert);
+    return {expert.cache_key,
+            lease.gate_up ? lease.gate_up : borrow_resident_tensor(weights.at(ffn_gate_weight(expert))),
+            gate_bias == invalid_tensor_handle ? nullptr : &weights.at(gate_bias),
+            lease.down ? lease.down : borrow_resident_tensor(weights.at(expert.down_weight)),
+            expert.down_bias == invalid_tensor_handle ? nullptr : &weights.at(expert.down_bias),
+            group, expert.activation_limit, expert.activation,
+            up == invalid_tensor_handle ? nullptr : borrow_resident_tensor(weights.at(up)),
+            up == invalid_tensor_handle || expert.up_bias == invalid_tensor_handle ? nullptr : &weights.at(expert.up_bias),
+            expert.layout == ExpertLayout::InterleavedGateUpDown};
+}
+
 static bool forward_cached_dense_ffn(const CompiledModel& model,
                                      const ExpertPlan& ffn,
                                      const ActivationBuffer& input,
@@ -523,24 +540,7 @@ static bool forward_cached_dense_ffn(const CompiledModel& model,
     if (resident != ExpertStatus::NotResident)
         return false;
 
-    const TensorHandle gate = ffn_gate_weight(ffn);
-    const TensorHandle gate_bias = ffn_gate_bias(ffn);
-    ExpertDemandRequest demand{};
-    demand.key = ffn.cache_key;
-    demand.gate_up = borrow_resident_tensor(model.weights.at(gate));
-    demand.gate_up_bias = gate_bias == invalid_tensor_handle ? nullptr : &model.weights.at(gate_bias);
-    demand.down = borrow_resident_tensor(model.weights.at(ffn.down_weight));
-    demand.down_bias = ffn.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(ffn.down_bias);
-    demand.residency_group = ffn.residency_group;
-    demand.activation_limit = ffn.activation_limit;
-    demand.activation = ffn.activation;
-    demand.interleaved_gate_up_rows = ffn.layout == ExpertLayout::InterleavedGateUpDown;
-    const TensorHandle separate_up = ffn_up_weight(ffn);
-    if (separate_up != invalid_tensor_handle)
-    {
-        demand.up = borrow_resident_tensor(model.weights.at(separate_up));
-        demand.up_bias = ffn.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(ffn.up_bias);
-    }
+    auto demand = expert_demand(model, ffn, ffn.residency_group);
     auto upload = model.expert_backend->begin_demand_batch({&demand, 1});
     if (!upload)
         return false;
@@ -1264,13 +1264,37 @@ static void forward_experts(const CompiledModel& model,
     return;
 }
 
-// Executes one whole routed Expert layer from host payloads. Host placement is
-// layer-granular, so no route of this layer is admitted to the device Expert
-// cache: file-backed pairs are paged into host memory in their native block
-// encoding and computed by the CPU kernels, while model-owned native payloads
-// run directly. Combine publishes the host outputs exactly like the existing
-// CPU fallback path, so the gated-residual chain uploads them through its
-// normal host-input path instead of a device Expert Group buffer.
+// Hand ready leases to their expert slots. Keep the outstanding requests
+// and any unexamined tail in the original route order.
+static void take_ready(ExpertScratch& scratch, Span<ExpertState> slots)
+{
+    auto& pending = scratch.pending_indices;
+    auto& ready = scratch.ready_indices;
+    auto& requests = scratch.cache_requests;
+    auto& leases = scratch.cache_leases;
+    ready.clear();
+    ready.reserve(leases.size());
+    size_t left = 0;
+    for (size_t i = 0; i < pending.size(); ++i)
+    {
+        if (i < leases.size() && leases[i].gate_up && leases[i].down)
+        {
+            slots[pending[i]].lease = std::move(leases[i]);
+            ready.push_back(pending[i]);
+            continue;
+        }
+        if (left != i)
+        {
+            requests[left] = requests[i];
+            pending[left] = pending[i];
+        }
+        ++left;
+    }
+    pending.resize(left);
+    requests.resize(left);
+}
+
+// Host layers compute model-owned experts while file-backed pairs arrive.
 static Result<void> forward_moe_host_layer(const CompiledModel& model,
                                            const MoeBlockPlan& moe,
                                            LayerState& layer_state,
@@ -1332,7 +1356,7 @@ static Result<void> forward_moe_host_layer(const CompiledModel& model,
         const auto& gate = model.weights.at(primary);
         const auto& down = model.weights.at(expert.down_weight);
         // Resident BF16 maps are directly readable without a paging cache.
-        if (!ExpertCache::is_file_backed_pair(gate, down)
+        if ((!expert.cache_size.resident && !ExpertCache::is_file_backed_pair(gate, down))
             || (!model.expert_cache && is_mapped_bf16(gate) && is_mapped_bf16(down)))
         {
             resident.push_back(i);
@@ -1341,7 +1365,7 @@ static Result<void> forward_moe_host_layer(const CompiledModel& model,
         if (!model.expert_cache || expert.cache_key.empty())
             return Error{ErrorCode::InternalError, "host-placed Expert layer " + std::to_string(residency_group)
                                                        + " requires the host Expert cache for its file-backed payloads"};
-        requests.push_back({&gate, &down, residency_group, expert.cache_key, {}});
+        requests.emplace_back(&gate, &down, residency_group, expert.cache_key, ExpertVictimExecutionMetadata{}, expert.cache_size);
         pending.push_back(i);
     }
     if (!requests.empty())
@@ -1383,24 +1407,9 @@ static Result<void> forward_moe_host_layer(const CompiledModel& model,
             continue;
         }
         stalled_waves = 0;
-        ready.clear();
-        ready.reserve(pending.size());
-        size_t remaining = 0;
-        for (size_t pending_index = 0; pending_index < pending.size(); ++pending_index)
-        {
-            ExpertCacheLease& lease = leases[pending_index];
-            if (!lease.gate_up || !lease.down)
-            {
-                requests[remaining] = requests[pending_index];
-                pending[remaining++] = pending[pending_index];
-                continue;
-            }
-            ExpertState& active = slots[pending[pending_index]];
-            active.lease = std::move(lease);
-            ready.push_back(pending[pending_index]);
-        }
-        pending.resize(remaining);
-        requests.resize(remaining);
+        take_ready(scratch, slots);
+        if (ready.empty())
+            return Error{ErrorCode::InternalError, "Expert cache ready wait acquired no pairs"};
         forward_experts(model, moe, layer_state, ready, scratch, prefetch);
         for (size_t active_index : ready)
             slots[active_index].lease = {};
@@ -1478,42 +1487,6 @@ bool support_vulkan_expert(const ExpertPlan& expert,
     return supported(gate_up) && supported(down) && (!up || supported(*up));
 }
 
-static void admit_vulkan_expert(const CompiledModel& model,
-                                const ExpertPlan& expert,
-                                const ExpertCacheLease& lease,
-                                uint32_t residency_group,
-                                uint32_t token_count,
-                                ExecutionBackend backend)
-{
-    if (backend != ExecutionBackend::Vulkan
-        || !model.expert_backend
-        || !lease.gate_up
-        || !lease.down
-        || !support_vulkan_expert(expert, *lease.gate_up, *lease.down, model.opt.optimization_flags))
-    {
-        return;
-    }
-    const bool bfloat16_expert = lease.gate_up->dtype == DType::BFloat16
-                                 && lease.down->dtype == DType::BFloat16;
-    if (!uses_vulkan(model.opt.hybrid_mode)
-        && token_count < (bfloat16_expert
-                              ? vulkan_expert_gpu_admission_min_rows
-                              : vulkan_expert_gpu_victim_min_rows))
-        return;
-    const TensorHandle bias_handle = ffn_gate_bias(expert);
-    ExpertDemandRequest demand{};
-    demand.key = expert.cache_key;
-    demand.gate_up = lease.gate_up;
-    demand.gate_up_bias = bias_handle == invalid_tensor_handle ? nullptr : &model.weights.at(bias_handle);
-    demand.down = lease.down;
-    demand.down_bias = expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias);
-    demand.residency_group = residency_group;
-    demand.activation_limit = expert.activation_limit;
-    demand.activation = expert.activation;
-    demand.interleaved_gate_up_rows = expert.layout == ExpertLayout::InterleavedGateUpDown;
-    model.expert_backend->admit(demand);
-}
-
 ExpertVictimExecutionMetadata victim_metadata(const CompiledModel& model,
                                               const ExpertPlan& expert,
                                               size_t token_count)
@@ -1586,6 +1559,7 @@ static Result<void> request_experts(const CompiledModel& model,
             residency_group,
             expert.cache_key,
             {},
+            expert.cache_size,
         });
     }
     if (requests.empty())
@@ -1596,635 +1570,333 @@ static Result<void> request_experts(const CompiledModel& model,
     return {};
 }
 
-static Result<void> forward_moe_wave_impl(const CompiledModel& model,
-                                          const MoeBlockPlan& moe,
-                                          LayerState& layer_state,
-                                          SessionStatistics* stats,
-                                          ExpertScratch& scratch,
-                                          uint32_t residency_group,
-                                          ExecutionBackend backend,
-                                          bool prefetch,
-                                          SharedOverlap* overlap)
+static Result<void> forward_moe_wave(const CompiledModel& model,
+                                     const MoeBlockPlan& moe,
+                                     LayerState& layer_state,
+                                     ExpertScratch& scratch,
+                                     uint32_t residency_group,
+                                     ExecutionBackend backend,
+                                     bool prefetch,
+                                     bool time_wait,
+                                     SharedOverlap* overlap)
 {
-    const auto run_overlap = [&] {
-        if (overlap && overlap->layer)
-            run_shared_overlap(overlap);
-    };
-    // Host normalized is skipped for GPU-only layers (see fwd_attn); derive the
-    // logical activation shape from the device input when the host copy is absent.
-    const bool have_device_input = layer_state.normalized_device && !layer_state.normalized_device->empty();
-    const size_t token_rows = layer_state.normalized.rows() != 0
-                                  ? layer_state.normalized.rows()
-                                  : (have_device_input ? layer_state.normalized_device->rows() : 0);
-    const uint32_t token_columns = layer_state.normalized.columns() != 0
-                                       ? layer_state.normalized.columns()
-                                       : (have_device_input ? layer_state.normalized_device->columns() : 0);
-    // Only rank-adaptive prefetch uses the cache wait time.
-    const bool time_wait = has_flag(model.opt.flags, OptionRouterPrediction)
-                           && has_flag(model.opt.flags, OptionRankAdaptivePrefetch);
-    const bool cpu_miss = model.opt.hybrid_mode == HybridMode::HybridExperts
-                          && model.gated_residual_chain
-                          && !layer_state.require_device_execution
-                          && backend == ExecutionBackend::Vulkan
-                          && model.expert_backend != nullptr
-                          && token_rows > 0
-                          && token_rows <= 4
-                          && !moe.experts.empty()
-                          && ffn_gate_weight(moe.experts.front()) != invalid_tensor_handle
-                          && moe.experts.front().down_weight != invalid_tensor_handle
-                          && model.weights.at(ffn_gate_weight(moe.experts.front())).dtype == DType::BFloat16
-                          && model.weights.at(moe.experts.front().down_weight).dtype == DType::BFloat16
-                          && has_bf16_payload(model.weights.at(ffn_gate_weight(moe.experts.front())))
-                          && has_bf16_payload(model.weights.at(moe.experts.front().down_weight));
-    const bool device_experts = !cpu_miss && backend == ExecutionBackend::Vulkan && uses_vulkan(model.opt.hybrid_mode);
-    const bool require_gpu_execution = device_experts || model.opt.hybrid_mode == HybridMode::GpuOnly;
-    const auto gpu_error = [&, residency_group](const char* reason) {
+    const auto slots = layer_state.active_experts();
+    if (slots.empty()) return {};
+
+    const auto& opt = model.opt;
+    const auto& weights = model.weights;
+    const auto& device = model.expert_backend;
+    const auto& cache = model.expert_cache;
+    auto& input = layer_state.normalized;
+    const auto& src = layer_state.normalized_device;
+    const bool on_device = src && !src->empty();
+    const size_t rows = on_device && !input.rows() ? src->rows() : input.rows();
+    const uint32_t columns = on_device && !input.columns() ? src->columns() : input.columns();
+    const auto gpu_error = [&](const char* reason) {
         return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", reason)};
     };
-    const bool gpu_priority = device_experts && !has_flag(model.opt.flags, OptionDisableGpuExpertExecution);
-    const auto slots = layer_state.active_experts();
-    const bool direct_input = !slots.empty()
-                              && token_rows == 1
-                              && layer_state.normalized.dtype() == DType::Float32
-                              && !layer_state.normalized_device
-                              && std::all_of(slots.begin(), slots.end(),
-                                             [](const ExpertState& active) {
-                                                 return active.batch.routes.size() == 1
-                                                        && active.batch.routes.front().token_index == 0;
-                                             });
-    const bool use_backend_batch = backend == ExecutionBackend::Vulkan && model.expert_backend
-                                   && !has_flag(model.opt.flags, OptionDisableGpuExpertExecution)
-                                   && (uses_vulkan(model.opt.hybrid_mode)
-                                       || token_rows >= resolve_vulkan_expert_min_rows(query_backend_capabilities(model.opt.vulkan_device_index),
-                                                                                       model.opt.hybrid_mode));
-    if (require_gpu_execution && !use_backend_batch)
+
+    // Only short gated BF16 batches can run device misses on the CPU.
+    const bool vulkan = backend == ExecutionBackend::Vulkan;
+    const bool hybrid = uses_vulkan(opt.hybrid_mode);
+    const bool probe = vulkan && device && !has_flag(opt.flags, OptionDisableGpuExpertExecution)
+                       && (hybrid || rows >= resolve_vulkan_expert_min_rows(query_backend_capabilities(opt.vulkan_device_index), opt.hybrid_mode));
+    const auto bf16_pair = [](const TensorData& gate, const TensorData& down) {
+        return gate.dtype == DType::BFloat16 && down.dtype == DType::BFloat16
+               && has_bf16_payload(gate) && has_bf16_payload(down);
+    };
+    bool cpu_miss = false;
+    if (vulkan && device && opt.hybrid_mode == HybridMode::HybridExperts && model.gated_residual_chain
+        && !layer_state.require_device_execution && rows && rows <= 4 && !moe.experts.empty())
+    {
+        const auto& first = moe.experts.front();
+        const TensorHandle gate = ffn_gate_weight(first);
+        if (gate != invalid_tensor_handle && first.down_weight != invalid_tensor_handle)
+            cpu_miss = bf16_pair(weights.at(gate), weights.at(first.down_weight));
+    }
+    const bool gpu = (vulkan && hybrid && !cpu_miss) || opt.hybrid_mode == HybridMode::GpuOnly;
+    if (gpu && !probe)
         return gpu_error("Selected Vulkan Expert backend is unavailable");
-    if (layer_state.require_device_execution
-        && (!gpu_priority || !use_backend_batch || !have_device_input))
+    if (layer_state.require_device_execution && (!gpu || !on_device))
         return gpu_error("Vulkan routed Experts require GPU-priority execution and completed device input");
-    Result<void> device_execution_status;
-    const auto forward_cpu = [&](Span<const size_t> indices, const char* reason) {
-        if (indices.empty()) return;
-        if (require_gpu_execution || layer_state.require_device_execution)
-        {
-            device_execution_status = gpu_error(reason);
-            return;
-        }
-        if (layer_state.normalized.rows() == 0 && have_device_input
-            && !MoeCombine_vulkan::materialize(*layer_state.normalized_device, layer_state.normalized))
-        {
-            device_execution_status = gpu_error("failed to materialize normalized activations for CPU Expert fallback");
-            return;
-        }
-        forward_experts(model, moe, layer_state, indices, scratch, prefetch);
-        if (stats)
-        {
-            stats->expert_cpu_batches += indices.size();
-            if (backend == ExecutionBackend::Vulkan)
-                stats->expert_cpu_fallbacks += indices.size();
-            for (size_t index : indices)
-                stats->expert_cpu_routes += slots[index].batch.routes.size();
-        }
-    };
-    const bool device_input = use_backend_batch && (layer_state.region || have_device_input);
-    const auto can_use_device_input = [&](const ExpertState& active) {
-        if (!device_input) return false;
-        const ExpertPlan& expert = moe.experts[active.batch.expert_id];
-        const TensorHandle gate_handle = ffn_gate_weight(expert);
-        const TensorHandle separate_up = ffn_up_weight(expert);
-        if (gate_handle == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle) return false;
-        const TensorData& gate_up = model.weights.at(gate_handle);
-        const TensorData& down = model.weights.at(expert.down_weight);
-        const TensorData* up = separate_up == invalid_tensor_handle ? nullptr : &model.weights.at(separate_up);
-        return support_vulkan_expert(expert, gate_up, down, model.opt.optimization_flags, up)
-               && ((gate_up.dtype == DType::MxFp4 && down.dtype == DType::MxFp4)
-                   || (gate_up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16)
-                   || (up && gate_up.dtype == DType::Float8E4M3 && up->dtype == DType::Float8E4M3
-                       && down.dtype == DType::Float8E4M3)
-                   || gate_up.dtype == DType::Float32 || down.dtype == DType::Float32
-                   || gate_up.dtype == DType::Int4 || down.dtype == DType::Int4
-                   || is_qnk_dtype(gate_up.dtype) || is_qnk_dtype(down.dtype));
-    };
-    const bool all_device = device_input && std::all_of(slots.begin(), slots.end(), can_use_device_input);
-    if (layer_state.require_device_execution && !all_device)
-        return gpu_error("Vulkan routed Expert does not support device input for its native weight format or shape");
 
-    if (direct_input || all_device)
+    const auto materialize = [&] {
+        return input.rows() || !on_device || MoeCombine_vulkan::materialize(*src, input);
+    };
+    const bool device_input = probe && (layer_state.region || on_device);
+    const bool direct = rows == 1 && !src && input.dtype() == DType::Float32
+                        && std::all_of(slots.begin(), slots.end(), [](const ExpertState& slot) {
+                               return slot.batch.routes.size() == 1 && slot.batch.routes.front().token_index == 0;
+                           });
+    if (!device_input && !direct)
     {
-        for (ExpertState& active : slots)
-            active.input.clear();
-    }
-    else
-    {
-        if (layer_state.normalized.rows() == 0 && have_device_input
-            && !MoeCombine_vulkan::materialize(*layer_state.normalized_device, layer_state.normalized))
+        if (!materialize())
             return gpu_error("failed to materialize normalized activations for CPU Expert input");
-
-        const int64_t parallel_expert_count = static_cast<int64_t>(slots.size());
 #if defined(_OPENMP)
-        const int expert_team_size = std::min(static_cast<int>(slots.size()), static_cast<int>(cpu_linear_num_threads()));
-        uint64_t regroup_elements = 0;
-        if (expert_team_size > 1)
-        {
-            for (const ExpertState& active : slots)
-                if (!can_use_device_input(active))
-                    regroup_elements += static_cast<uint64_t>(active.batch.routes.size()) * token_columns;
-        }
-        const bool parallelize_regroup = regroup_elements >= 256 * 1024;
-#pragma omp parallel for schedule(static) num_threads(expert_team_size) if (parallelize_regroup)
+        const int threads = std::min(static_cast<int>(slots.size()), static_cast<int>(cpu_linear_num_threads()));
+        uint64_t elements = 0;
+        if (threads > 1)
+            for (const auto& slot : slots)
+                elements += static_cast<uint64_t>(slot.batch.routes.size()) * columns;
+#pragma omp parallel for schedule(static) num_threads(threads) if (elements >= 256 * 1024)
 #endif
-        for (int64_t expert_index = 0; expert_index < parallel_expert_count; ++expert_index)
+        for (int64_t i = 0; i < static_cast<int64_t>(slots.size()); ++i)
         {
-            ExpertState& active = slots[static_cast<size_t>(expert_index)];
-            if (can_use_device_input(active))
-            {
-                // clear() retains capacity but prevents stale rows from being
-                // mistaken for this pass's fallback input.
-                active.input.clear();
-                continue;
-            }
-            gather_tokens(layer_state.normalized, active.batch.routes, active.input);
+            auto& slot = slots[static_cast<size_t>(i)];
+            gather_tokens(input, slot.batch.routes, slot.input);
         }
     }
 
-    std::vector<size_t>& uncached = scratch.uncached_indices;
-    std::vector<size_t>& pending = scratch.pending_indices;
-    uncached.clear();
-    pending.clear();
-    uncached.reserve(slots.size());
-    pending.reserve(slots.size());
-    std::vector<ExpertStatus>& backend_status = scratch.backend_status;
-    uint8_t aggregated = 0;
-
-    std::vector<ExpertRequest>& backend_requests = scratch.backend_requests;
-    const auto append_request = [&](size_t index) {
-        ExpertState& active = slots[index];
-        const ExpertPlan& expert = moe.experts[active.batch.expert_id];
-        const ActivationBuffer* input = nullptr;
-        if (direct_input)
-            input = &layer_state.normalized;
-        else if (active.input.rows())
-            input = &active.input;
-        backend_requests.emplace_back(expert.cache_key, input, &active.output, expert.weight_size);
-        ExpertRequest& request = backend_requests.back();
-        request.input_rows = active.batch.routes.size();
-        request.input_columns = token_columns;
-        request.device_routes = active.batch.routes;
+    auto& status = scratch.backend_status;
+    auto& batch = scratch.backend_requests;
+    const auto append = [&](size_t index) {
+        auto& slot = slots[index];
+        const auto& expert = moe.experts[slot.batch.expert_id];
+        const auto* host = direct ? &input : slot.input.rows() ? &slot.input
+                                                               : nullptr;
+        batch.emplace_back(expert.cache_key, host, &slot.output, expert.weight_size);
+        auto& request = batch.back();
+        request.input_rows = slot.batch.routes.size();
+        request.input_columns = columns;
+        request.device_routes = slot.batch.routes;
         request.region = layer_state.region;
         request.region_index = index;
-        // A region owns both the normalized input and the reduced output.
         if (!request.region)
         {
-            request.device_input = layer_state.normalized_device;
-            if (all_device || can_use_device_input(active))
-                request.device_output = &active.device_output;
+            request.device_input = src;
+            if (on_device && !host)
+                request.device_output = &slot.device_output;
         }
     };
 
-    // Resident work completes before demand waves start. An active handle
-    // stays local so early returns still drain borrowed inputs.
+    // Keep live submissions local. Their destructors drain borrowed requests
+    // before forward_moe releases any leases on an early return.
+    uint8_t aggregated = 0;
+    size_t resident = 0;
     std::unique_ptr<ExpertSubmission> submission;
-    bool backend_reserved_work = false;
-    if (use_backend_batch)
+    if (probe)
     {
-        backend_status.assign(slots.size(), ExpertStatus::NotResident);
-        backend_requests.reserve(slots.size());
-        for (size_t active_index = 0; active_index < slots.size(); ++active_index)
+        batch.reserve(slots.size());
+        status.assign(slots.size(), ExpertStatus::NotResident);
+        for (size_t i = 0; i < slots.size(); ++i)
         {
-            ExpertState& active = slots[active_index];
-            const ExpertPlan& expert = moe.experts[active.batch.expert_id];
+            auto& slot = slots[i];
+            if (direct || device_input) slot.input.clear();
+            const auto& expert = moe.experts[slot.batch.expert_id];
             const TensorHandle gate_handle = ffn_gate_weight(expert);
             if (expert.cache_key.empty() || gate_handle == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
-                continue;
-
-            const TensorData& gate_up = model.weights.at(gate_handle);
-            const TensorData& down = model.weights.at(expert.down_weight);
-            const TensorHandle up_handle = ffn_up_weight(expert);
-            const TensorData* up = up_handle == invalid_tensor_handle ? nullptr : &model.weights.at(up_handle);
-            if (!all_device && !support_vulkan_expert(expert, gate_up, down, model.opt.optimization_flags, up))
-                continue;
-
-            // Required GPU work uploads misses through the demand path below.
-            // Only CPU fallback benefits from queuing a background upload.
-            if (!gpu_priority && !gate_up.mxfp4_file_storage && !down.mxfp4_file_storage && (!up || !up->mxfp4_file_storage)
-                && (up || !model.expert_cache
-                    || gate_up.dtype == DType::Int4 || is_qnk_dtype(gate_up.dtype)
-                    || down.dtype == DType::Int4 || is_qnk_dtype(down.dtype)
-                    || (gate_up.dtype == DType::BFloat16 && down.dtype == DType::BFloat16
-                        && has_bf16_payload(gate_up) && has_bf16_payload(down))))
             {
-                const TensorHandle bias = ffn_gate_bias(expert);
-                ExpertDemandRequest demand{};
-                demand.key = expert.cache_key;
-                demand.gate_up = borrow_resident_tensor(gate_up);
-                demand.gate_up_bias = bias == invalid_tensor_handle ? nullptr : &model.weights.at(bias);
-                demand.down = borrow_resident_tensor(down);
-                demand.down_bias = expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias);
-                demand.residency_group = residency_group;
-                demand.activation_limit = expert.activation_limit;
-                demand.activation = expert.activation;
-                demand.interleaved_gate_up_rows = expert.layout == ExpertLayout::InterleavedGateUpDown;
-                if (up)
-                {
-                    demand.up = borrow_resident_tensor(*up);
-                    demand.up_bias = expert.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.up_bias);
-                }
-                model.expert_backend->admit(demand);
+                if (gpu) return gpu_error("Vulkan Expert weights or cache key are missing");
+                continue;
             }
 
-            append_request(active_index);
-        }
+            const auto& gate = weights.at(gate_handle);
+            const auto& down = weights.at(expert.down_weight);
+            const TensorHandle up_handle = ffn_up_weight(expert);
+            const auto* up = up_handle == invalid_tensor_handle ? nullptr : &weights.at(up_handle);
+            if (!support_vulkan_expert(expert, gate, down, opt.optimization_flags, up))
+            {
+                if (gpu) return gpu_error("Vulkan Expert weights, shape or placement is unsupported");
+                continue;
+            }
+            if (device_input)
+            {
+                const bool native = (gate.dtype == DType::MxFp4 && down.dtype == DType::MxFp4)
+                                    || (gate.dtype == DType::BFloat16 && down.dtype == DType::BFloat16)
+                                    || (up && gate.dtype == DType::Float8E4M3 && up->dtype == DType::Float8E4M3
+                                        && down.dtype == DType::Float8E4M3)
+                                    || gate.dtype == DType::Float32 || down.dtype == DType::Float32
+                                    || gate.dtype == DType::Int4 || down.dtype == DType::Int4
+                                    || is_qnk_dtype(gate.dtype) || is_qnk_dtype(down.dtype);
+                if (!native)
+                {
+                    if (layer_state.require_device_execution)
+                        return gpu_error("Vulkan routed Expert does not support device input for its native weight format or shape");
+                    if (!materialize())
+                        return gpu_error("failed to materialize normalized activations for CPU Expert input");
+                    gather_tokens(input, slot.batch.routes, slot.input);
+                }
+            }
 
-        // Only a complete host batch can replace all individual outputs.
-        // The Vulkan backend publishes the flag on the caller during commit.
-        if (!device_input && token_rows > 1 && backend_requests.size() == slots.size()
-            && has_flag(model.opt.optimization_flags, OptimizationVulkanRouteAggregation))
+            // GPU-required misses upload on demand. Only CPU fallback benefits
+            // from asynchronous admission before the resident probe.
+            if (!gpu && !gate.mxfp4_file_storage && !down.mxfp4_file_storage && (!up || !up->mxfp4_file_storage)
+                && (up || !cache || gate.dtype == DType::Int4 || is_qnk_dtype(gate.dtype)
+                    || down.dtype == DType::Int4 || is_qnk_dtype(down.dtype)
+                    || (gate.dtype == DType::BFloat16 && down.dtype == DType::BFloat16)))
+                device->admit(expert_demand(model, expert, residency_group));
+            append(i);
+        }
+        if (!device_input && rows > 1 && batch.size() == slots.size()
+            && has_flag(opt.optimization_flags, OptimizationVulkanRouteAggregation))
         {
-            scratch.aggregate.reset(token_rows, model.descriptor.hidden_size, false);
-            for (auto& request : backend_requests)
+            scratch.aggregate.reset(rows, model.descriptor.hidden_size, false);
+            for (auto& request : batch)
             {
                 auto& reduction = request.route_aggregation;
                 reduction.output = &scratch.aggregate;
                 reduction.routes = request.device_routes;
-                reduction.token_count = static_cast<uint32_t>(token_rows);
+                reduction.token_count = static_cast<uint32_t>(rows);
                 reduction.completed = &aggregated;
                 reduction.require_all_requests = true;
             }
         }
-        submission = model.expert_backend->submit_batch(backend_requests, std::move(scratch.idle_submission));
-        if (submission)
+        if (!batch.empty())
         {
-            const auto planned = submission->reservations();
-            if (planned.size() != backend_requests.size())
+            submission = device->submit_batch(batch, std::move(scratch.idle_submission));
+            const auto planned = submission ? submission->reservations() : Span<const ExpertStatus>();
+            if (planned.size() != batch.size())
             {
-                submission->abort();
+                if (submission) submission->abort();
                 submission.reset();
+                for (const auto& request : batch)
+                    status[request.region_index] = ExpertStatus::Failed;
             }
             else
             {
-                // The reservation span expires when wait() returns.
-                for (size_t i = 0; i < planned.size(); ++i)
+                for (size_t i = 0; i < batch.size(); ++i)
                 {
-                    backend_status[backend_requests[i].region_index] = planned[i];
-                    backend_reserved_work |= planned[i] == ExpertStatus::Executed;
+                    status[batch[i].region_index] = planned[i];
+                    resident += planned[i] == ExpertStatus::Executed;
                 }
             }
         }
-        if (!submission)
-        {
-            scratch.aggregate.clear();
-            for (const auto& request : backend_requests)
-                backend_status[request.region_index] = ExpertStatus::Failed;
-        }
     }
 
-    const auto finalize_backend = [&]() -> Result<void> {
+    // A resident probe can miss. A demand batch must publish every reservation.
+    const auto finish = [&](bool demand) {
+        if (batch.empty()) return true;
+        auto& results = scratch.backend_results;
+        bool valid = false;
+        bool committed = false;
         if (submission)
         {
-            std::vector<ExpertStatus>& results = scratch.backend_results;
-            results.clear();
+            const auto executed = [](ExpertStatus s) { return s == ExpertStatus::Executed; };
+            valid = true;
+            if (demand)
+            {
+                const auto planned = submission->reservations();
+                valid = planned.size() == batch.size() && std::all_of(planned.begin(), planned.end(), executed);
+            }
             submission->wait(results);
-            bool valid = results.size() == backend_requests.size();
-            bool executed = false;
+            valid = valid && results.size() == batch.size();
+            bool publish = false;
             for (size_t i = 0; valid && i < results.size(); ++i)
             {
-                if (results[i] != ExpertStatus::Executed)
-                    continue;
-                valid = backend_status[backend_requests[i].region_index] == ExpertStatus::Executed;
-                executed = true;
-            }
-            const bool committed = valid && executed && submission->commit();
-            if (!committed)
-                submission->abort();
-            if (!committed || !aggregated)
-                scratch.aggregate.clear();
-            for (size_t i = 0; i < backend_requests.size(); ++i)
-            {
-                ExpertStatus& status = backend_status[backend_requests[i].region_index];
-                // Non-priority misses have already completed on the CPU.
-                if (!gpu_priority && status == ExpertStatus::NotResident)
-                    continue;
-                if (!valid || results[i] == ExpertStatus::Failed
-                    || (status == ExpertStatus::Executed && (!committed || results[i] != ExpertStatus::Executed)))
-                    status = ExpertStatus::Failed;
-            }
-            if (!submission->recycle()) submission.reset();
-        }
-
-        uncached.clear();
-        for (const auto& request : backend_requests)
-        {
-            const size_t active_index = request.region_index;
-            if (backend_status[active_index] != ExpertStatus::Failed)
-                continue;
-            if (require_gpu_execution || layer_state.require_device_execution)
-                return gpu_error("Vulkan resident Expert execution or publication failed");
-
-            ExpertState& active = slots[active_index];
-            active.device_output.reset();
-            const ExpertPlan& expert = moe.experts[active.batch.expert_id];
-            const TensorHandle primary_weight = ffn_cache_primary_weight(expert);
-            if (model.expert_cache && primary_weight != invalid_tensor_handle
-                && expert.down_weight != invalid_tensor_handle
-                && !expert.cache_key.empty()
-                && ExpertCache::is_file_backed_pair(model.weights.at(primary_weight),
-                                                    model.weights.at(expert.down_weight)))
-            {
-                const TensorData& gate_up = model.weights.at(primary_weight);
-                const TensorData& down = model.weights.at(expert.down_weight);
-                const uint64_t wait_start = time_wait ? monotonic_time_us() : 0;
-                const std::array<ExpertCachePairRequest, 1> requests{{{
-                    &gate_up,
-                    &down,
-                    residency_group,
-                    expert.cache_key,
-                    victim_metadata(model, expert, token_rows),
-                }}};
-                std::array<ExpertCacheLease, 1> leases;
-                auto lease_count = model.expert_cache->wait_acquire_ready_pairs(requests, leases, true, 1, true, false);
-                if (!lease_count) return lease_count.error();
-                bool drained = false;
-                while (lease_count.value() == 0)
+                if (executed(results[i]))
                 {
-                    if (drained)
-                        sleep_ms(1);
-                    model.expert_backend->wait_for_background_work();
-                    lease_count = model.expert_cache->wait_acquire_ready_pairs(requests, leases, true, 1, true, false);
-                    if (!lease_count) return lease_count.error();
-                    drained = true;
+                    valid = demand || executed(status[batch[i].region_index]);
+                    publish = true;
                 }
-                active.cache_wait_us += microseconds_since(wait_start);
-                if (!leases[0].gate_up)
-                    return Error{ErrorCode::InternalError, "Expert cache ready wait acquired no pair"};
-                active.lease = std::move(leases[0]);
-                forward_cpu(Span<const size_t>(&active_index, 1), "Vulkan resident Expert execution or publication failed");
-                active.lease = {};
+                else if (demand)
+                    valid = false;
             }
-            else
-            {
-                uncached.push_back(active_index);
-            }
-        }
-        if (!uncached.empty())
-            forward_cpu(uncached, "Vulkan resident Expert execution or publication failed");
-
-        return {};
-    };
-
-    std::vector<ExpertDemandRequest>& demands = scratch.wave_demands;
-    const auto prepare_demands = [&](const std::vector<size_t>& indices) {
-        demands.clear();
-        demands.reserve(indices.size());
-        for (size_t index : indices)
-        {
-            const auto& active = slots[index];
-            const auto& expert = moe.experts[active.batch.expert_id];
-            const TensorHandle gate = ffn_gate_weight(expert);
-            if (expert.cache_key.empty() || gate == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
-                return false;
-
-            auto gate_up = active.lease.gate_up ? active.lease.gate_up : borrow_resident_tensor(model.weights.at(gate));
-            auto down = active.lease.down ? active.lease.down : borrow_resident_tensor(model.weights.at(expert.down_weight));
-            const TensorHandle up = ffn_up_weight(expert);
-            auto separate = up == invalid_tensor_handle ? std::shared_ptr<const TensorData>() : borrow_resident_tensor(model.weights.at(up));
-            if (!support_vulkan_expert(expert, *gate_up, *down, model.opt.optimization_flags, separate.get()))
-                return false;
-
-            const TensorHandle bias = ffn_gate_bias(expert);
-            demands.push_back({expert.cache_key, std::move(gate_up),
-                               bias == invalid_tensor_handle ? nullptr : &model.weights.at(bias),
-                               std::move(down), expert.down_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.down_bias),
-                               residency_group, expert.activation_limit, expert.activation, std::move(separate),
-                               up == invalid_tensor_handle || expert.up_bias == invalid_tensor_handle ? nullptr : &model.weights.at(expert.up_bias),
-                               expert.layout == ExpertLayout::InterleavedGateUpDown && up == invalid_tensor_handle});
-        }
-        return true;
-    };
-
-    // The pre-staged prefix is consumed before the first cache wait.
-    std::vector<size_t>& ready_indices = scratch.ready_indices;
-    std::vector<std::shared_ptr<const void>>& prepared_pins = scratch.prepared_pins;
-    ready_indices.clear();
-    std::unique_ptr<ExpertDemandSubmission> prestaged_upload;
-    if (gpu_priority && backend_reserved_work)
-    {
-        // The resident batch can compute while a first already-ready cold
-        // prefix uploads. Do not wait for host reads here: first completion
-        // selection remains the responsibility of the normal pending loop.
-        ready_indices.reserve(8);
-        std::vector<ExpertCachePairRequest>& requests = scratch.cache_requests;
-        requests.clear();
-        requests.reserve(8);
-        for (const auto& request : backend_requests)
-        {
-            const size_t active_index = request.region_index;
-            if (backend_status[active_index] != ExpertStatus::NotResident)
-                continue;
-            const auto& expert = moe.experts[slots[active_index].batch.expert_id];
-            const TensorHandle primary = ffn_cache_primary_weight(expert);
-            if (primary == invalid_tensor_handle)
-                continue;
-            const auto& gate = model.weights.at(primary);
-            const auto& down = model.weights.at(expert.down_weight);
-            if (!ExpertCache::is_file_backed_pair(gate, down))
-                continue;
-            ready_indices.push_back(active_index);
-            if (model.expert_cache)
-                requests.push_back({&gate, &down, residency_group, expert.cache_key, victim_metadata(model, expert, token_rows)});
-            if (ready_indices.size() == 8)
-                break;
-        }
-        if (!requests.empty())
-        {
-            std::vector<ExpertCacheLease>& leases = scratch.cache_leases;
-            leases.clear();
-            leases.resize(requests.size());
-            auto ready = model.expert_cache->wait_acquire_ready_pairs(requests, leases, true, 1, false);
-            if (!ready)
-                return ready.error();
-            size_t count = 0;
-            for (size_t i = 0; i < leases.size(); ++i)
-            {
-                if (!leases[i].gate_up || !leases[i].down)
-                    continue;
-                const size_t index = ready_indices[i];
-                slots[index].lease = std::move(leases[i]);
-                ready_indices[count++] = index;
-            }
-            ready_indices.resize(count);
-        }
-        if (!ready_indices.empty())
-        {
-            if (!prepare_demands(ready_indices))
-                return gpu_error("Vulkan Expert weights, shape, cache key or placement is unsupported");
-            prestaged_upload = model.expert_backend->begin_demand_batch(demands, std::move(scratch.idle_upload));
-            // Shared computation depends only on normalized input. Start it
-            // after cold transfer work exists, while resident requests and
-            // the upload still own their independent bounded reservations.
-            if (prestaged_upload) run_overlap();
-        }
-    }
-    if (gpu_priority)
-    {
-        // Resolve failed resident reservations before classifying pending
-        // work. The first cold upload owns independent bounded host/device
-        // references and must not make those failed requests disappear.
-        auto finalized = finalize_backend();
-        if (!finalized) return finalized.error();
-        backend_requests.clear();
-    }
-
-    // Resident indices and their ready subset are both in active order.
-    size_t staged = 0;
-    for (size_t active_index = 0; active_index < slots.size(); ++active_index)
-    {
-        if (staged < ready_indices.size() && ready_indices[staged] == active_index)
-        {
-            ++staged;
-            continue;
-        }
-        if (use_backend_batch && backend_status[active_index] != ExpertStatus::NotResident)
-            continue;
-        ExpertState& active = slots[active_index];
-        const ExpertPlan& expert = moe.experts[active.batch.expert_id];
-        const TensorHandle primary_weight = ffn_cache_primary_weight(expert);
-        // Resident/upload-only Expert pairs (for example a GGUF MTP block) have
-        // no deferred file range, so they must bypass cache admission entirely.
-        const bool cacheable_pair = primary_weight != invalid_tensor_handle
-                                    && expert.down_weight != invalid_tensor_handle
-                                    && ExpertCache::is_file_backed_pair(model.weights.at(primary_weight),
-                                                                        model.weights.at(expert.down_weight));
-        if (!model.expert_cache || primary_weight == invalid_tensor_handle || expert.cache_key.empty()
-            || !cacheable_pair
-            || (cpu_miss
-                && model.weights.at(primary_weight).dtype == DType::BFloat16
-                && model.weights.at(expert.down_weight).dtype == DType::BFloat16
-                && has_bf16_payload(model.weights.at(primary_weight))
-                && has_bf16_payload(model.weights.at(expert.down_weight))))
-        {
-            uncached.push_back(active_index);
-            continue;
-        }
-        pending.push_back(active_index);
-    }
-
-    // Build each request once. Every wave compacts it alongside its slot index.
-    std::vector<ExpertCachePairRequest>& requests = scratch.cache_requests;
-    std::vector<ExpertCacheLease>& leases = scratch.cache_leases;
-    requests.clear();
-    requests.reserve(pending.size());
-    for (size_t index : pending)
-    {
-        const ExpertPlan& expert = moe.experts[slots[index].batch.expert_id];
-        requests.emplace_back(&model.weights.at(ffn_cache_primary_weight(expert)), &model.weights.at(expert.down_weight),
-                              residency_group, expert.cache_key, victim_metadata(model, expert, token_rows));
-    }
-
-    bool ready_batch_acquired = false;
-    if (!pending.empty() && !gpu_priority)
-    {
-        leases.clear();
-        leases.resize(pending.size());
-        auto ready = model.expert_cache->try_acquire_ready_pairs(requests, leases);
-        if (!ready)
-            return ready.error();
-        ready_batch_acquired = ready.value();
-        if (ready_batch_acquired)
-        {
-            for (size_t pending_index = 0; pending_index < pending.size(); ++pending_index)
-            {
-                ExpertState& active = slots[pending[pending_index]];
-                active.lease = std::move(leases[pending_index]);
-            }
-        }
-    }
-
-    // The resident batch and demand waves share one request array. Its
-    // contents stay live through wait and commit, including early returns.
-    const auto finish_current_wave = [&] {
-        if (backend_requests.empty()) return;
-        bool valid = false;
-        if (submission)
-        {
-            const auto executed = [](ExpertStatus status) { return status == ExpertStatus::Executed; };
-            const auto planned = submission->reservations();
-            valid = planned.size() == backend_requests.size()
-                    && std::all_of(planned.begin(), planned.end(), executed);
-            std::vector<ExpertStatus>& results = scratch.backend_results;
-            results.clear();
-            submission->wait(results);
-            valid = valid && results.size() == backend_requests.size()
-                    && std::all_of(results.begin(), results.end(), executed)
-                    && submission->commit();
-            if (!valid) submission->abort();
+            committed = valid && publish && submission->commit();
+            if (!committed) submission->abort();
             if (!submission->recycle()) submission.reset();
         }
-        for (const auto& request : backend_requests)
+        if (!demand && (!committed || !aggregated))
+            scratch.aggregate.clear();
+
+        bool ok = true;
+        for (size_t i = 0; i < batch.size(); ++i)
         {
-            const size_t index = request.region_index;
-            auto& active = slots[index];
-            if (valid)
-                backend_status[index] = ExpertStatus::Executed;
-            else
-                active.device_output.reset();
-            active.lease = {};
+            const size_t index = batch[i].region_index;
+            auto& result = status[index];
+            if (demand)
+                slots[index].lease = {};
+            else if (result == ExpertStatus::NotResident)
+            {
+                // CPU misses already ran in parallel with the probe.
+                if (!gpu || (valid && results[i] == ExpertStatus::NotResident)) continue;
+            }
+
+            if (committed && results[i] == ExpertStatus::Executed)
+            {
+                result = ExpertStatus::Executed;
+                continue;
+            }
+            slots[index].device_output.reset();
+            result = ExpertStatus::Failed;
+            ok = false;
         }
-        backend_requests.clear();
-        if (!valid)
-            device_execution_status = gpu_error("Vulkan demand Expert execution or publication failed");
+        batch.clear();
+        return ok;
     };
 
-    const auto forward_ready = [&](const std::vector<size_t>& indices, bool prestaged) {
-        if (indices.empty())
-            return;
-        if (!gpu_priority)
+    auto& uncached = scratch.uncached_indices;
+    auto& pending = scratch.pending_indices;
+    auto& ready = scratch.ready_indices;
+    auto& requests = scratch.cache_requests;
+    auto& leases = scratch.cache_leases;
+    const auto acquire = [&](size_t count, bool wait) -> Result<size_t> {
+        leases.resize(count);
+        auto acquired = cache->wait_acquire_ready_pairs({requests.data(), count}, leases, true, 1, wait, wait && !device);
+        if (!acquired || !acquired.value()) return acquired;
+        take_ready(scratch, slots);
+        if (ready.empty())
+            return Error{ErrorCode::InternalError, "Expert cache ready wait acquired no pairs"};
+        return acquired;
+    };
+
+    static const size_t max_upload = 32;
+    std::unique_ptr<ExpertDemandSubmission> upload;
+    const auto start_upload = [&](Span<const size_t> indices, size_t count) {
+        auto& demands = scratch.wave_demands;
+        demands.reserve(std::min(indices.size(), max_upload));
+        for (size_t index : indices.first(count))
         {
+            const auto& slot = slots[index];
+            demands.push_back(expert_demand(model, moe.experts[slot.batch.expert_id], residency_group, slot.lease));
+        }
+        upload = device->begin_demand_batch(demands, std::move(scratch.idle_upload));
+        demands.clear();
+        if (upload && overlap && overlap->layer)
+            run_shared_overlap(overlap);
+    };
+
+    const auto run = [&](Span<const size_t> indices) -> Result<void> {
+        if (!gpu)
+        {
+            if (!materialize())
+                return gpu_error("failed to materialize normalized activations for CPU Expert fallback");
+            if (vulkan && device)
+            {
+                for (size_t index : indices)
+                {
+                    const auto& slot = slots[index];
+                    const auto& lease = slot.lease;
+                    if (!lease.gate_up || !lease.down || (probe && status[index] == ExpertStatus::Failed))
+                        continue;
+                    const auto& expert = moe.experts[slot.batch.expert_id];
+                    const bool bf16 = lease.gate_up->dtype == DType::BFloat16 && lease.down->dtype == DType::BFloat16;
+                    if (!hybrid && rows < (bf16 ? vulkan_expert_gpu_admission_min_rows : vulkan_expert_gpu_victim_min_rows))
+                        continue;
+                    if (support_vulkan_expert(expert, *lease.gate_up, *lease.down, opt.optimization_flags))
+                        device->admit(expert_demand(model, expert, residency_group, lease));
+                }
+            }
+            forward_experts(model, moe, layer_state, indices, scratch, prefetch);
             for (size_t index : indices)
             {
-                ExpertState& active = slots[index];
-                active.device_output.reset();
-                admit_vulkan_expert(model, moe.experts[active.batch.expert_id], active.lease,
-                                    residency_group, static_cast<uint32_t>(token_rows), backend);
-            }
-            forward_cpu(indices, "Vulkan Expert backend execution is unavailable");
-            for (size_t index : indices)
+                slots[index].device_output.reset();
                 slots[index].lease = {};
-            return;
-        }
-
-        // Only GPU-required routes reach demand submission.
-        if (!prestaged && !prepare_demands(indices))
-        {
-            device_execution_status = gpu_error("Vulkan Expert weights, shape, cache key or placement is unsupported");
-            return;
-        }
-
-        // Demand waves bound how many missing Experts one host admission round
-        // submits. Wider waves amortize the per-token admission cost, but an
-        // over-wide wave wastes capacity when the device cache is pressured.
-        // Start from the layer geometry and adapt within this layer: grow after
-        // a full wave, shrink to the admitted prefix after a short one.
-        const size_t maximum_demand_wave_cap = 32;
-        size_t maximum_demand_wave = std::max<size_t>(8, static_cast<size_t>(moe.top_k) * 2u);
-        maximum_demand_wave = std::min(maximum_demand_wave, maximum_demand_wave_cap);
-        size_t cursor = 0;
-        while (cursor < demands.size())
-        {
-            const size_t attempt_count = std::min(demands.size() - cursor, maximum_demand_wave);
-            prepared_pins.resize(attempt_count);
-            auto upload = std::move(prestaged_upload);
-            const bool early = upload != nullptr;
-            if (!early)
-            {
-                const auto batch = Span<const ExpertDemandRequest>(demands).subspan(cursor, attempt_count);
-                upload = model.expert_backend->begin_demand_batch(batch, std::move(scratch.idle_upload));
-                if (upload)
-                    run_overlap();
             }
+            return {};
+        }
 
-            size_t prepared = upload ? upload->wait(prepared_pins) : 0;
-            if (prepared > attempt_count
-                || std::find(prepared_pins.begin(), prepared_pins.begin() + prepared, nullptr) != prepared_pins.begin() + prepared)
+        size_t limit = std::min(max_upload, std::max<size_t>(8, static_cast<size_t>(moe.top_k) * 2));
+        while (!indices.empty())
+        {
+            const size_t count = std::min(indices.size(), limit);
+            const bool retry = upload || !batch.empty();
+            if (!upload)
+                start_upload(indices, count);
+
+            // Pins protect the uploaded prefix until submit_batch takes over.
+            std::shared_ptr<const void> pins[max_upload];
+            size_t prepared = upload ? upload->wait({pins, count}) : 0;
+            if (prepared > count || std::find(pins, pins + prepared, nullptr) != pins + prepared)
             {
                 upload->abort();
                 prepared = 0;
@@ -2233,186 +1905,160 @@ static Result<void> forward_moe_wave_impl(const CompiledModel& model,
                 scratch.idle_upload = std::move(upload);
             else
                 upload.reset();
-            if (prepared)
+
+            // Overlap the next upload with compute. A full cache permits one
+            // retry after the competing resident or demand batch has drained.
+            if (!finish(true))
+                return gpu_error("Vulkan demand Expert execution or publication failed");
+            if (!prepared)
             {
-                if (prepared < attempt_count)
-                    maximum_demand_wave = std::max<size_t>(1, prepared);
-                else if (maximum_demand_wave < maximum_demand_wave_cap)
-                    maximum_demand_wave = std::min(maximum_demand_wave_cap, maximum_demand_wave + 8);
+                if (retry) continue;
+                return gpu_error("Vulkan Expert demand upload could not reserve device cache capacity or prepare native weights");
             }
-            else
-            {
-                prepared_pins.clear();
-                // An early upload may have competed with the resident batch.
-                if (early)
-                    continue;
-                if (!backend_requests.empty())
-                {
-                    finish_current_wave();
-                    if (!device_execution_status) return;
-                    continue; // Retry after both current host/device pins release.
-                }
-                device_execution_status = gpu_error("Vulkan Expert demand upload could not reserve device cache capacity or prepare native weights");
-                return;
-            }
-            // The next upload already holds its pins. Retire the previous
-            // compute wave before writing its request slots.
-            finish_current_wave();
-            if (!device_execution_status) return;
-            backend_requests.reserve(prepared);
-            for (size_t i = 0; i < prepared; ++i)
-                append_request(indices[cursor + i]);
-            submission = model.expert_backend->submit_batch(backend_requests, std::move(submission));
-            prepared_pins.clear(); // submit_batch owns the selected Entry pins.
-            cursor += prepared;
+            for (size_t index : indices.first(prepared))
+                append(index);
+            submission = device->submit_batch(batch, std::move(submission));
+            indices = indices.subspan(prepared);
+            limit = prepared < count ? prepared : std::min(max_upload, limit + 8);
         }
-        // Only the in-flight wave may pin leases across a host-cache wait.
-        demands.clear();
+        return {};
     };
 
-    forward_ready(ready_indices, true);
-    if (!device_execution_status) return device_execution_status.error();
-    forward_ready(uncached, false);
-    if (!device_execution_status) return device_execution_status.error();
-
-    if (ready_batch_acquired)
-    {
-        forward_ready(pending, false);
-        if (!device_execution_status) return device_execution_status.error();
+    const auto run_pending = [&](ExpertStatus wanted) -> Result<void> {
+        uncached.clear();
         pending.clear();
-    }
-
-    // The wait path admits only the subset that currently fits. This keeps
-    // large prefill batches from pinning more file-backed Expert pairs than
-    // the cache can hold at once.
-    while (!pending.empty())
-    {
-        ready_indices.clear();
-        ready_indices.reserve(pending.size());
-
-        leases.clear();
-        leases.resize(pending.size());
-
-        const uint64_t cache_wait_start = time_wait ? monotonic_time_us() : 0;
-        // Do not hold ready GPU work behind a slower read merely to fill a
-        // batch. Ready pairs still coalesce without delaying the first one.
-        auto acquired = model.expert_cache->wait_acquire_ready_pairs(requests, leases, true, 1, true, false);
-        if (!acquired) return acquired.error();
-        bool drained = false;
-        uint32_t stalled_attempts = 0;
-        while (acquired.value() == 0)
+        ready.clear();
+        requests.clear();
+        const size_t count = wanted == ExpertStatus::Failed ? slots.size() : slots.size() - resident;
+        if (!gpu || !cache)
+            uncached.reserve(count);
+        if (cache && !cpu_miss)
         {
-            if (gpu_priority && !backend_requests.empty())
-            {
-                finish_current_wave();
-                if (!device_execution_status) return device_execution_status.error();
-                drained = false;
-            }
-            if (!model.expert_backend)
-            {
-                acquired = model.expert_cache->wait_acquire_ready_pairs(requests, leases, true);
-                break;
-            }
-            if (require_gpu_execution && ++stalled_attempts > 2)
-                return gpu_error("Vulkan Expert host staging made no progress after draining uploads");
-            if (drained)
-                sleep_ms(1);
-            model.expert_backend->wait_for_background_work();
-            acquired = model.expert_cache->wait_acquire_ready_pairs(requests, leases, true, 1, true, false);
-            if (!acquired) return acquired.error();
-            drained = true;
+            pending.reserve(count);
+            requests.reserve(count);
         }
-        const uint64_t wait_us = microseconds_since(cache_wait_start);
-        if (!acquired)
-            return acquired.error();
 
-        size_t pending_count = 0;
-        for (size_t pending_index = 0; pending_index < pending.size(); ++pending_index)
+        for (size_t i = 0; i < slots.size(); ++i)
         {
-            ExpertCacheLease& lease = leases[pending_index];
-            if (!lease.gate_up)
+            if (probe && status[i] != wanted) continue;
+            const auto& expert = moe.experts[slots[i].batch.expert_id];
+            const TensorHandle primary = ffn_cache_primary_weight(expert);
+            if ((!cache && !(gpu && resident && ready.size() < 8)) || primary == invalid_tensor_handle
+                || expert.down_weight == invalid_tensor_handle || expert.cache_key.empty())
             {
-                requests[pending_count] = requests[pending_index];
-                pending[pending_count++] = pending[pending_index];
+                uncached.push_back(i);
                 continue;
             }
-            const size_t active_index = pending[pending_index];
-            ExpertState& active = slots[active_index];
-            active.lease = std::move(lease);
-            ready_indices.push_back(active_index);
+            const auto& gate = weights.at(primary);
+            const auto& down = weights.at(expert.down_weight);
+            if ((!expert.cache_size.resident && !ExpertCache::is_file_backed_pair(gate, down))
+                || (cpu_miss && wanted == ExpertStatus::NotResident && bf16_pair(gate, down)))
+                uncached.push_back(i);
+            else if (!cache)
+                ready.push_back(i);
+            else
+            {
+                pending.push_back(i);
+                requests.emplace_back(&gate, &down, residency_group, expert.cache_key, victim_metadata(model, expert, rows), expert.cache_size);
+            }
         }
-        if (ready_indices.empty())
-            return Error{ErrorCode::InternalError, "Expert cache ready wait acquired no pairs"};
-        slots[ready_indices.front()].cache_wait_us += wait_us;
-        pending.resize(pending_count);
-        requests.resize(pending_count);
-        forward_ready(ready_indices, false);
-        if (!device_execution_status) return device_execution_status.error();
-    }
 
-    if (gpu_priority)
+        // Start the first upload before waiting for resident results. CPU
+        // misses run alongside the probe and pin cache hits before computing.
+        bool hit = false;
+        if (gpu)
+        {
+            if (resident && !pending.empty())
+            {
+                auto acquired = acquire(std::min<size_t>(pending.size(), 8), false);
+                if (!acquired) return acquired.error();
+            }
+            if (!ready.empty()) start_upload(ready, ready.size());
+            if (!finish(false))
+                return gpu_error("Vulkan resident Expert execution or publication failed");
+        }
+        else if (!pending.empty())
+        {
+            leases.resize(pending.size());
+            auto cached = cache->try_acquire_ready_pairs(requests, leases);
+            if (!cached) return cached.error();
+            hit = cached.value();
+        }
+
+        for (const auto* group : {&ready, &uncached})
+        {
+            if (group->empty()) continue;
+            auto ret = run(*group);
+            if (!ret) return ret;
+        }
+        if (hit)
+        {
+            for (size_t i = 0; i < pending.size(); ++i)
+                slots[pending[i]].lease = std::move(leases[i]);
+            return run(pending);
+        }
+
+        unsigned stalled = 0;
+        uint64_t start = 0;
+        while (!pending.empty())
+        {
+            if (time_wait && !stalled) start = monotonic_time_us();
+            auto acquired = acquire(pending.size(), true);
+            if (!acquired) return acquired.error();
+            if (!acquired.value())
+            {
+                if (gpu && !finish(true))
+                    return gpu_error("Vulkan demand Expert execution or publication failed");
+                if (gpu && stalled == 2)
+                    return gpu_error("Vulkan Expert host staging made no progress after draining uploads");
+                if (stalled++) sleep_ms(1);
+                if (device) device->wait_for_background_work();
+                continue;
+            }
+            slots[ready.front()].cache_wait_us += microseconds_since(start);
+            stalled = 0;
+            auto ret = run(ready);
+            if (!ret) return ret;
+        }
+        return {};
+    };
+
+    const bool misses = resident != slots.size();
+    if (misses)
     {
-        finish_current_wave();
-        if (!device_execution_status) return device_execution_status.error();
+        auto ret = run_pending(ExpertStatus::NotResident);
+        if (!ret) return ret;
     }
-
-    if (require_gpu_execution
-        && (backend_status.size() != slots.size()
-            || std::any_of(backend_status.begin(), backend_status.end(), [](ExpertStatus status) {
-                   return status != ExpertStatus::Executed;
-               })))
-        return gpu_error("Vulkan Expert group completed without publishing every selected route");
+    if (!finish(gpu && misses))
+    {
+        if (gpu)
+            return gpu_error(misses ? "Vulkan demand Expert execution or publication failed"
+                                    : "Vulkan resident Expert execution or publication failed");
+        auto ret = run_pending(ExpertStatus::Failed);
+        if (!ret) return ret;
+    }
+    if (submission) scratch.idle_submission = std::move(submission);
 
     if (layer_state.region)
     {
-        // A chained wave has already consumed the aggregate on the device.
         if (!layer_state.region->finish(scratch.aggregate, layer_state.combined_device))
             return gpu_error("Vulkan resident FFN region did not publish its complete aggregate");
     }
-    else if (require_gpu_execution && !scratch.aggregate.rows())
+    else if (gpu && !scratch.aggregate.rows())
     {
-        for (const ExpertState& active : slots)
+        for (const auto& slot : slots)
         {
-            const size_t rows = active.batch.routes.size();
-            if (active.device_output && !active.device_output->empty()
-                && active.device_output->rows() == rows
-                && active.device_output->columns() == model.descriptor.hidden_size)
+            const size_t count = slot.batch.routes.size();
+            const auto& output = slot.device_output;
+            if (!output.empty() && output.rows() == count && output.columns() == model.descriptor.hidden_size)
                 continue;
             if (layer_state.require_device_execution)
                 return gpu_error("Vulkan Expert completed without publishing its device output");
-            if (active.output.rows() != rows || active.output.columns() != model.descriptor.hidden_size)
+            if (slot.output.rows() != count || slot.output.columns() != model.descriptor.hidden_size)
                 return gpu_error("Vulkan Expert backend did not publish a complete route output");
         }
     }
 
-    if (!gpu_priority)
-    {
-        auto finalized = finalize_backend();
-        if (!finalized) return finalized.error();
-    }
-
-    scratch.idle_submission = std::move(submission);
-
-    if (stats)
-    {
-        stats->expert_batches += slots.size();
-        for (size_t index = 0; index < backend_status.size(); ++index)
-            if (backend_status[index] == ExpertStatus::Executed)
-                stats->expert_gpu_routes += slots[index].batch.routes.size();
-        if (time_wait)
-        {
-            for (const ExpertState& active : slots)
-            {
-                for (const ExpertRoute& route : active.batch.routes)
-                {
-                    if (route.rank >= maximum_expert_route_ranks)
-                        continue;
-                    ++stats->routing.expert_route_rank_demands[route.rank];
-                    stats->routing.expert_route_rank_demand_queue_time_microseconds[route.rank] += active.cache_wait_us;
-                }
-            }
-        }
-    }
     return {};
 }
 
@@ -2451,21 +2097,22 @@ Result<void> forward_moe(const CompiledModel& model,
                          && (host || backend == ExecutionBackend::Vulkan)
                          && has_flag(model.opt.optimization_flags, OptimizationVulkanSharedExpertOverlap);
 
+    const bool track_ranks = !host && has_flag(model.opt.flags, OptionRouterPrediction)
+                             && has_flag(model.opt.flags, OptionRankAdaptivePrefetch);
     const bool profile_time = stats && has_flag(model.opt.flags, OptionProfileExpertTime);
     const uint64_t start = profile_time ? monotonic_time_us() : 0;
     // Submission handles drain before we release their borrowed inputs.
     const auto finish = [&](bool completed) {
         if (!completed)
         {
+            scratch.backend_requests.clear();
+            scratch.wave_demands.clear();
             for (ExpertState& active : layer_state.active_experts())
                 active.lease = {};
         }
         else if (layer_state.region)
             scratch.region = std::move(layer_state.region);
         scratch.cache_leases.clear();
-        scratch.backend_requests.clear();
-        scratch.wave_demands.clear();
-        scratch.prepared_pins.clear();
         if (profile_time)
         {
             auto& elapsed = host ? stats->expert_host_layer_microseconds : stats->expert_device_layer_microseconds;
@@ -2478,20 +2125,9 @@ Result<void> forward_moe(const CompiledModel& model,
     {
         SharedOverlap* work = overlap ? &task : nullptr;
         if (host)
-        {
             status = forward_moe_host_layer(model, moe, layer_state, scratch, residency_group, prefetch, work);
-            if (status && stats)
-            {
-                const bool device = scratch.aggregate.rows() || layer_state.combined_device;
-                auto& routes = device ? stats->expert_gpu_routes : stats->expert_cpu_routes;
-                const auto slots = layer_state.active_experts();
-                stats->expert_batches += slots.size();
-                for (const auto& slot : slots)
-                    routes += slot.batch.routes.size();
-            }
-        }
         else
-            status = forward_moe_wave_impl(model, moe, layer_state, stats, scratch, residency_group, backend, prefetch, work);
+            status = forward_moe_wave(model, moe, layer_state, scratch, residency_group, backend, prefetch, track_ranks, work);
     }
     catch (const std::exception& error)
     {
@@ -2508,6 +2144,32 @@ Result<void> forward_moe(const CompiledModel& model,
         return Error{ErrorCode::InternalError, gpu_expert_error(model, residency_group, "ExpertGroup", "Expert backend raised an unknown execution error")};
     }
     finish(static_cast<bool>(status));
+    if (status && stats)
+    {
+        const auto slots = layer_state.active_experts();
+        const auto& results = scratch.backend_status;
+        const bool aggregate = scratch.aggregate.rows() || layer_state.combined_device;
+        stats->expert_batches += slots.size();
+        for (size_t i = 0; i < slots.size(); ++i)
+        {
+            const auto& slot = slots[i];
+            const bool device = aggregate || (!results.empty() && results[i] == ExpertStatus::Executed);
+            auto& routes = device ? stats->expert_gpu_routes : stats->expert_cpu_routes;
+            routes += slot.batch.routes.size();
+            if (!device && !host)
+            {
+                ++stats->expert_cpu_batches;
+                stats->expert_cpu_fallbacks += backend == ExecutionBackend::Vulkan;
+            }
+            if (!track_ranks) continue;
+            for (const auto& route : slot.batch.routes)
+            {
+                if (route.rank >= maximum_expert_route_ranks) continue;
+                ++stats->routing.expert_route_rank_demands[route.rank];
+                stats->routing.expert_route_rank_demand_queue_time_microseconds[route.rank] += slot.cache_wait_us;
+            }
+        }
+    }
     if (!task.result) return task.result.error();
     if (!status || !task.layer) return status;
     return forward_shared_expert(model, *task.layer, layer_state);

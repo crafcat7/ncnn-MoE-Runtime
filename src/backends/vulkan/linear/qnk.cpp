@@ -90,7 +90,7 @@ static bool create_qnk_projection_pipeline(const std::shared_ptr<VulkanContext>&
                                 | (tile_code << 2u)
                                 | (permuted_input ? 2u : 0u)
                                 | (option.use_subgroup_ops ? 1u : 0u);
-    std::vector<ncnn::vk_specialization_type> specializations(5);
+    ncnn::vk_specialization_type specializations[5] = {};
     specializations[0].u32 = static_cast<uint32_t>(shader_type);
     specializations[1].u32 = permuted_input ? 1u : 0u;
     specializations[2].u32 = tile_rows;
@@ -137,7 +137,7 @@ static bool create_matrix_decode_pipeline(const std::shared_ptr<VulkanContext>& 
     ncnn::Option compile_option = option;
     compile_option.use_subgroup_ops = true;
     // Specialize on the uploaded format before create() restores the source dtype.
-    std::vector<ncnn::vk_specialization_type> specs(2);
+    ncnn::vk_specialization_type specs[2] = {};
     specs[0].u32 = type;
     specs[1].u32 = permuted ? 1u : 0u;
     return create_pipeline(context,
@@ -172,7 +172,7 @@ bool create_qnk_swiglu_pipe(const std::shared_ptr<VulkanContext>& context,
     const std::string& source = variants[(bf16_out ? 1u : 0u) | (bf16_in ? 2u : 0u)];
     if (source.empty())
         return false;
-    std::vector<ncnn::vk_specialization_type> specs(3);
+    ncnn::vk_specialization_type specs[3] = {};
     specs[0].u32 = act;
     specs[1].u32 = has_limit ? 1u : 0u;
     specs[2].u32 = packed_mode;
@@ -303,15 +303,6 @@ TensorData qnk_view(const TensorData& matrix)
 
 // --- QnkLinear_vulkan --------------------------------------------------------
 
-QnkLinear_vulkan::QnkLinear_vulkan()
-    : d(new Implementation)
-{
-}
-
-QnkLinear_vulkan::~QnkLinear_vulkan()
-{
-}
-
 uint64_t QnkLinear_vulkan::storage_bytes(const TensorData& matrix, uint64_t alignment) noexcept
 {
     const bool mxfp4 = matrix.dtype == DType::MxFp4;
@@ -336,9 +327,9 @@ uint64_t QnkLinear_vulkan::storage_bytes(const TensorData& matrix, uint64_t alig
 
     if (matrix.mxfp4_file_storage)
     {
-        const MxFp4FileStorage& file = *matrix.mxfp4_file_storage;
+        const WeightStorage& file = *matrix.mxfp4_file_storage;
         if (mxfp4 || !is_qnk_dtype(matrix.dtype) || raw != 0
-            || file.layout != MxFp4FileLayout::Separate || file.interleave_rows
+            || file.layout != WeightLayout::Separate || file.interleave_rows
             || file.blocks_path.empty() || file.blocks_size == 0
             || file.blocks_offset > std::numeric_limits<uint64_t>::max() - file.blocks_size
             || !file.scales_path.empty() || file.scales_offset != 0 || file.scales_size != 0
@@ -646,11 +637,12 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     if (!valid_bias(bias, output_columns))
         return {};
 
-    std::shared_ptr<QnkLinear_vulkan> result(new QnkLinear_vulkan);
+    auto owner = std::make_shared<Implementation>();
+    std::shared_ptr<QnkLinear_vulkan> result(owner, &owner->op);
     if (upload_batch)
         upload_batch->retain_owner(result);
 
-    Implementation& implementation = *result->d;
+    Implementation& implementation = *owner;
     implementation.dtype = matrix.dtype;
     implementation.input_columns = input_columns;
     implementation.input_group_count = input_group_count;
@@ -1351,15 +1343,6 @@ uint64_t QnkLinear_vulkan::device_bytes() const noexcept
 
 // --- QnkExpert_vulkan --------------------------------------------------------
 
-QnkExpert_vulkan::QnkExpert_vulkan()
-    : d(new Implementation)
-{
-}
-
-QnkExpert_vulkan::~QnkExpert_vulkan()
-{
-}
-
 uint32_t QnkExpert_vulkan::output_columns() const noexcept
 {
     return d->output_columns;
@@ -1461,11 +1444,12 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                         && !qnk_has_metadata(gate_up)
                         && !qnk_has_metadata(*up);
 
-    std::shared_ptr<QnkExpert_vulkan> result(new QnkExpert_vulkan);
+    auto owner = std::make_shared<Implementation>();
+    std::shared_ptr<QnkExpert_vulkan> result(owner, &owner->op);
     if (upload_batch)
         upload_batch->retain_owner(result);
 
-    Implementation& implementation = *result->d;
+    Implementation& implementation = *owner;
     implementation.device_index = vulkan_device_index;
     if (fuse_gate_up)
     {

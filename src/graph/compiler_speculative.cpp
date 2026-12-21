@@ -8,7 +8,7 @@
 namespace ncnn {
 namespace moe {
 
-static Result<void> compile_mtp_speculative_model(CompiledModel& compiled)
+static Result<void> compile_mtp_speculative_model(CompiledModel& compiled, WeightMapping& mapping)
 {
     const bool gated_residual = compiled.descriptor.hyper_connection_kind == HyperConnectionKind::GatedResidual;
     const uint32_t multiplier = compiled.descriptor.hyper_connection_multiplier;
@@ -39,53 +39,44 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled)
     if (base_layer_index >= compiled.net.layer_plans.size())
         return Error{ErrorCode::InvalidModel, "invalid Qwen MTP speculative attention configuration"};
 
+    WeightBinding w{compiled.weights, mapping, {}, {}};
     SpeculativeModelPlan& speculative = compiled.speculative;
     speculative.kind = SpeculativeModelKind::Mtp;
     speculative.block_size = compiled.descriptor.speculative_block_size;
     const uint32_t hidden_size = compiled.descriptor.hidden_size;
     const uint32_t hidden_norm_columns = gated_residual ? hidden_size * multiplier : hidden_size;
-    Result<void> status = bind_tensor(compiled.weights,
-                                      "speculative.mtp.embedding_norm.weight",
-                                      {hidden_size},
-                                      compiled.descriptor.activation_dtype,
-                                      speculative.mtp_embedding_norm_weight);
+    Result<void> status = w.tensor("speculative.mtp.embedding_norm.weight",
+                                   {hidden_size},
+                                   compiled.descriptor.activation_dtype,
+                                   speculative.mtp_embedding_norm_weight);
     if (!status)
         return status.error();
-    status = bind_tensor(compiled.weights,
-                         "speculative.mtp.hidden_norm.weight",
-                         {hidden_norm_columns},
-                         compiled.descriptor.activation_dtype,
-                         speculative.mtp_hidden_norm_weight);
+    status = w.tensor("speculative.mtp.hidden_norm.weight",
+                      {hidden_norm_columns},
+                      compiled.descriptor.activation_dtype,
+                      speculative.mtp_hidden_norm_weight);
     if (!status)
         return status.error();
     if (gated_residual)
     {
-        const TensorHandle fused_input = compiled.weights.find_handle("speculative.mtp.fused_input_projection.weight");
-        if (fused_input != invalid_tensor_handle)
+        status = w.linear("speculative.mtp.fused_input_projection.weight", {hidden_size, hidden_size * 2},
+                          speculative.mtp_fused_input_projection_weight, true);
+        if (!status)
+            return status;
+        if (speculative.mtp_fused_input_projection_weight == invalid_tensor_handle)
         {
-            status = bind_linear(compiled.weights,
-                                 "speculative.mtp.fused_input_projection.weight",
-                                 {hidden_size, hidden_size * 2},
-                                 speculative.mtp_fused_input_projection_weight);
+            status = w.linear("speculative.mtp.fc_embedding.weight",
+                              {hidden_size, hidden_size},
+                              speculative.mtp_fc_embedding_weight);
+            if (!status)
+                return status.error();
+            status = w.linear("speculative.mtp.fc_hidden.weight",
+                              {hidden_size, hidden_size},
+                              speculative.mtp_fc_hidden_weight);
             if (!status)
                 return status.error();
         }
-        else
-        {
-            status = bind_linear(compiled.weights,
-                                 "speculative.mtp.fc_embedding.weight",
-                                 {hidden_size, hidden_size},
-                                 speculative.mtp_fc_embedding_weight);
-            if (!status)
-                return status.error();
-            status = bind_linear(compiled.weights,
-                                 "speculative.mtp.fc_hidden.weight",
-                                 {hidden_size, hidden_size},
-                                 speculative.mtp_fc_hidden_weight);
-            if (!status)
-                return status.error();
-        }
-        status = compile_gated_residual_plan(compiled.weights,
+        status = compile_gated_residual_plan(w,
                                              "speculative.gated_residual.head.",
                                              compiled.descriptor,
                                              false,
@@ -95,21 +86,19 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled)
     }
     else
     {
-        status = bind_tensor(compiled.weights,
-                             "speculative.mtp.input_projection.weight",
-                             {hidden_size, hidden_size * 2},
-                             compiled.descriptor.activation_dtype,
-                             speculative.mtp_input_projection_weight);
+        status = w.tensor("speculative.mtp.input_projection.weight",
+                          {hidden_size, hidden_size * 2},
+                          compiled.descriptor.activation_dtype,
+                          speculative.mtp_input_projection_weight);
         if (!status)
             return status.error();
     }
     if (compiled.descriptor.final_norm != NormType::None)
     {
-        status = bind_tensor(compiled.weights,
-                             "speculative.final_norm.weight",
-                             {hidden_size},
-                             compiled.descriptor.activation_dtype,
-                             speculative.final_norm_weight);
+        status = w.tensor("speculative.final_norm.weight",
+                          {hidden_size},
+                          compiled.descriptor.activation_dtype,
+                          speculative.final_norm_weight);
         if (!status)
             return status.error();
     }
@@ -132,15 +121,15 @@ static Result<void> compile_mtp_speculative_model(CompiledModel& compiled)
     plan.layer_id = static_cast<uint32_t>(compiled.descriptor.layers.size());
     plan.vulkan_device_index = compiled.opt.vulkan_device_index;
     // MTP experts are materialized even when the target streams its weights.
-    return compile_layer(compiled, speculative_layer_prefix(0), draft, plan, 0);
+    return compile_layer(compiled, mapping, speculative_layer_prefix(0), draft, plan, 0);
 }
 
-Result<void> compile_speculative_model(CompiledModel& compiled, uint32_t flags)
+Result<void> compile_speculative_model(CompiledModel& compiled, WeightMapping& mapping, uint32_t flags)
 {
     if (compiled.descriptor.speculative_layer_count == 0)
         return {};
     if (compiled.descriptor.speculative_kind == SpeculativeModelKind::Mtp)
-        return compile_mtp_speculative_model(compiled);
+        return compile_mtp_speculative_model(compiled, mapping);
     if (compiled.descriptor.layers.empty()
         || compiled.descriptor.layers.back().attention.kind != AttentionKind::MultiHeadLatent
         || (compiled.descriptor.hyper_connection_multiplier > 1
@@ -153,6 +142,7 @@ Result<void> compile_speculative_model(CompiledModel& compiled, uint32_t flags)
         return Error{ErrorCode::InvalidModel, "invalid speculative model configuration"};
     }
 
+    WeightBinding w{compiled.weights, mapping, {}, {}};
     SpeculativeModelPlan& speculative = compiled.speculative;
     speculative.kind = SpeculativeModelKind::DSpark;
     const std::vector<uint32_t>& targets = compiled.descriptor.speculative_target_layer_ids;
@@ -164,54 +154,47 @@ Result<void> compile_speculative_model(CompiledModel& compiled, uint32_t flags)
     const uint32_t hidden_size = compiled.descriptor.hidden_size;
     const uint32_t multiplier = compiled.descriptor.hyper_connection_multiplier;
     const uint32_t hyper_columns = multiplier * hidden_size;
-    Result<void> status = bind_linear(compiled.weights,
-                                      "speculative.main_projection.weight",
-                                      {hidden_size, hidden_size * compiled.descriptor.speculative_layer_count},
-                                      speculative.main_projection_weight);
+    Result<void> status = w.linear("speculative.main_projection.weight",
+                                   {hidden_size, hidden_size * compiled.descriptor.speculative_layer_count},
+                                   speculative.main_projection_weight);
     if (!status)
         return status.error();
-    status = bind_tensor(compiled.weights,
-                         "speculative.main_norm.weight",
-                         {hidden_size},
-                         compiled.descriptor.activation_dtype,
-                         speculative.main_norm_weight);
+    status = w.tensor("speculative.main_norm.weight",
+                      {hidden_size},
+                      compiled.descriptor.activation_dtype,
+                      speculative.main_norm_weight);
     if (!status)
         return status.error();
-    status = bind_tensor(compiled.weights,
-                         "speculative.final_norm.weight",
-                         {hidden_size},
-                         compiled.descriptor.activation_dtype,
-                         speculative.final_norm_weight);
+    status = w.tensor("speculative.final_norm.weight",
+                      {hidden_size},
+                      compiled.descriptor.activation_dtype,
+                      speculative.final_norm_weight);
     if (!status)
         return status.error();
-    status = bind_linear(compiled.weights,
-                         "speculative.hyper.head.function",
-                         {multiplier, hyper_columns},
-                         speculative.hyper_head_function);
+    status = w.linear("speculative.hyper.head.function",
+                      {multiplier, hyper_columns},
+                      speculative.hyper_head_function);
     if (!status)
         return status.error();
-    status = bind_tensor(compiled.weights, "speculative.hyper.head.base", {multiplier}, DType::Float32, speculative.hyper_head_base);
+    status = w.tensor("speculative.hyper.head.base", {multiplier}, DType::Float32, speculative.hyper_head_base);
     if (!status)
         return status.error();
-    status = bind_tensor(compiled.weights, "speculative.hyper.head.scale", {1}, DType::Float32, speculative.hyper_head_scale);
+    status = w.tensor("speculative.hyper.head.scale", {1}, DType::Float32, speculative.hyper_head_scale);
     if (!status)
         return status.error();
-    status = bind_linear(compiled.weights,
-                         "speculative.markov.embedding.weight",
-                         {compiled.descriptor.vocabulary_size, speculative.markov_rank},
-                         speculative.markov_embedding_weight);
+    status = w.linear("speculative.markov.embedding.weight",
+                      {compiled.descriptor.vocabulary_size, speculative.markov_rank},
+                      speculative.markov_embedding_weight);
     if (!status)
         return status.error();
-    status = bind_linear(compiled.weights,
-                         "speculative.markov.head.weight",
-                         {compiled.descriptor.vocabulary_size, speculative.markov_rank},
-                         speculative.markov_head_weight);
+    status = w.linear("speculative.markov.head.weight",
+                      {compiled.descriptor.vocabulary_size, speculative.markov_rank},
+                      speculative.markov_head_weight);
     if (!status)
         return status.error();
-    status = bind_linear(compiled.weights,
-                         "speculative.confidence.weight",
-                         {1, hidden_size + speculative.markov_rank},
-                         speculative.confidence_weight);
+    status = w.linear("speculative.confidence.weight",
+                      {1, hidden_size + speculative.markov_rank},
+                      speculative.confidence_weight);
     if (!status)
         return status.error();
 
@@ -233,7 +216,7 @@ Result<void> compile_speculative_model(CompiledModel& compiled, uint32_t flags)
         CompiledLayerPlan& plan = speculative.net.layer_plans.back();
         plan.layer_id = main_layer_count + i;
         plan.vulkan_device_index = compiled.opt.vulkan_device_index;
-        status = compile_layer(compiled, speculative_layer_prefix(i), draft, plan, flags);
+        status = compile_layer(compiled, mapping, speculative_layer_prefix(i), draft, plan, flags);
         if (!status)
             return status;
     }

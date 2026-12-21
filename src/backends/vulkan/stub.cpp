@@ -281,7 +281,7 @@ bool Bfloat16Linear_vulkan::prepare_output_rms_norm(const TensorData&, float)
     return false;
 }
 
-bool Bfloat16Linear_vulkan::forward(const ActivationBuffer&, ActivationBuffer&) const
+bool Bfloat16Linear_vulkan::forward(const ActivationBuffer&, ActivationBuffer&, bool) const
 {
     return false;
 }
@@ -293,11 +293,6 @@ int Bfloat16Linear_vulkan::forward(const ncnn::VkMat&, ncnn::VkMat&, ncnn::VkCom
 
 bool Bfloat16Linear_vulkan::forward_parallel(const ActivationBuffer&, const Bfloat16Linear_vulkan&,
                                              ActivationBuffer&, ActivationBuffer&) const
-{
-    return false;
-}
-
-bool Bfloat16Linear_vulkan::forward_rms_norm_chain(const ActivationBuffer&, ActivationBuffer&) const
 {
     return false;
 }
@@ -420,24 +415,8 @@ bool Float8Linear_vulkan::forward_rms_norm_chain(const ActivationBuffer&, const 
 
 bool Float8Linear_vulkan::forward_rms_norm_chain_parallel(const ActivationBuffer&, const Float8Linear_vulkan&,
                                                           const Float8Linear_vulkan&, ActivationBuffer&,
-                                                          ActivationBuffer&, DeviceTensor_vulkan*) const
-{
-    return false;
-}
-
-bool Float8Linear_vulkan::forward_input_rms_norm_chain_parallel(const ActivationBuffer&, const Float8Linear_vulkan&,
-                                                                const Float8Linear_vulkan&, ActivationBuffer&,
-                                                                ActivationBuffer&, DeviceTensor_vulkan*) const
-{
-    return false;
-}
-
-bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const ActivationBuffer&, const Float8Linear_vulkan&,
-                                                                   const Float8Linear_vulkan&,
-                                                                   Span<const Bfloat16Linear_vulkan*>,
-                                                                   Span<ActivationBuffer*>,
-                                                                   ActivationBuffer&, ActivationBuffer&,
-                                                                   DeviceTensor_vulkan*) const
+                                                          ActivationBuffer&, DeviceTensor_vulkan*, bool,
+                                                          Span<const Bfloat16Linear_vulkan*>, Span<ActivationBuffer*>) const
 {
     return false;
 }
@@ -571,19 +550,6 @@ TensorData qnk_view(const TensorData&)
     return {};
 }
 
-class QnkLinear_vulkan::Implementation
-{
-};
-
-QnkLinear_vulkan::QnkLinear_vulkan()
-    : d(new Implementation)
-{
-}
-
-QnkLinear_vulkan::~QnkLinear_vulkan()
-{
-}
-
 uint64_t QnkLinear_vulkan::storage_bytes(const TensorData&, uint64_t) noexcept
 {
     return 0;
@@ -635,19 +601,6 @@ uint32_t QnkLinear_vulkan::output_columns() const noexcept
 uint64_t QnkLinear_vulkan::device_bytes() const noexcept
 {
     return 0;
-}
-
-class QnkExpert_vulkan::Implementation
-{
-};
-
-QnkExpert_vulkan::QnkExpert_vulkan()
-    : d(new Implementation)
-{
-}
-
-QnkExpert_vulkan::~QnkExpert_vulkan()
-{
 }
 
 std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create(const TensorData&, const TensorData*,

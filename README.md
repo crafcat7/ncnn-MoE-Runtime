@@ -86,7 +86,7 @@ Supported GGUF packages load directly.
 | --- | --- |
 | [import_quantized.py](tools/import_quantized.py) | Convert supported AWQ, GPTQ or GGUF weights to Safetensors. GGUF conversion requires `--config`. |
 | [compile_expert_artifact.py](tools/compile_expert_artifact.py) | Create an optional MXFP4 sidecar for supported BF16 routed experts. |
-| [align_safetensors.py](tools/align_safetensors.py) | If the CLI warns about unaligned payloads, write an aligned copy to `<model>-aligned` to allow memory mapping. |
+| [align_safetensors.py](tools/align_safetensors.py) | If the CLI warns about unaligned payloads, write an aligned copy to `<model>-aligned` to allow memory mapping. For stacked GPT-OSS MXFP4 with all four expert tensors of each layer in one shard, add `--pack-experts` to write a `<model>-experts` copy with one contiguous range per expert. |
 
 ## C++ API
 

@@ -193,36 +193,14 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
         rope_parameters_json = std::move(parsed_rope_parameters).value();
         rope_json = &rope_parameters_json;
     }
-    auto vocabulary_size = read_manifest_uint32(json, "vocab_size", "Qwen4 Exp ");
-    if (!vocabulary_size)
-        return vocabulary_size.error();
-    auto hidden_size = read_manifest_uint32(json, "hidden_size", "Qwen4 Exp ");
-    if (!hidden_size)
-        return hidden_size.error();
-    auto intermediate_size = read_manifest_uint32(json, "moe_intermediate_size", "Qwen4 Exp ");
-    if (!intermediate_size)
-        return intermediate_size.error();
+    MoeModelDescriptor descriptor;
+    descriptor.model_type = package.manifest.model_type;
+    auto layer_count = read_dimensions(json, descriptor, "Qwen4 Exp ", "moe_intermediate_size", "num_experts");
+    if (!layer_count)
+        return layer_count.error();
     auto shared_intermediate_size = read_manifest_uint32(json, "shared_expert_intermediate_size", "Qwen4 Exp ");
     if (!shared_intermediate_size)
         return shared_intermediate_size.error();
-    auto layer_count = read_manifest_uint32(json, "num_hidden_layers", "Qwen4 Exp ");
-    if (!layer_count)
-        return layer_count.error();
-    auto expert_count = read_manifest_uint32(json, "num_experts", "Qwen4 Exp ");
-    if (!expert_count)
-        return expert_count.error();
-    auto top_k = read_manifest_uint32(json, "num_experts_per_tok", "Qwen4 Exp ");
-    if (!top_k)
-        return top_k.error();
-    auto attention_head_count = read_manifest_uint32(json, "num_attention_heads", "Qwen4 Exp ");
-    if (!attention_head_count)
-        return attention_head_count.error();
-    auto kv_head_count = read_manifest_uint32(json, "num_key_value_heads", "Qwen4 Exp ");
-    if (!kv_head_count)
-        return kv_head_count.error();
-    auto head_dimension = read_manifest_uint32(json, "head_dim", "Qwen4 Exp ");
-    if (!head_dimension)
-        return head_dimension.error();
     auto linear_key_head_count = read_manifest_uint32(json, "linear_num_key_heads", "Qwen4 Exp ");
     if (!linear_key_head_count)
         return linear_key_head_count.error();
@@ -317,24 +295,24 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
     if (!attention_bias)
         return attention_bias.error();
 
-    auto rotary_dimension_result = get_rotary_dimension(head_dimension.value(), partial_rotary_factor.value(),
+    auto rotary_dimension_result = get_rotary_dimension(descriptor.head_dimension, partial_rotary_factor.value(),
                                                         "unsupported Qwen4 Exp architectural dimensions");
     if (!rotary_dimension_result)
         return rotary_dimension_result.error();
     const uint32_t rotary_dimension = rotary_dimension_result.value();
-    if (hidden_size.value() == 0 || intermediate_size.value() == 0
-        || intermediate_size.value() > std::numeric_limits<uint32_t>::max() / 2
-        || layer_count.value() == 0 || expert_count.value() == 0
-        || top_k.value() == 0 || top_k.value() > expert_count.value()
-        || attention_head_count.value() == 0 || kv_head_count.value() == 0
-        || head_dimension.value() == 0
+    if (descriptor.hidden_size == 0 || descriptor.intermediate_size == 0
+        || descriptor.intermediate_size > std::numeric_limits<uint32_t>::max() / 2
+        || layer_count.value() == 0 || descriptor.expert_count == 0
+        || descriptor.experts_per_token == 0 || descriptor.experts_per_token > descriptor.expert_count
+        || descriptor.attention_head_count == 0 || descriptor.kv_head_count == 0
+        || descriptor.head_dimension == 0
         || linear_key_head_count.value() == 0
         || linear_value_head_count.value() == 0
         || linear_key_head_dimension.value() == 0
         || linear_value_head_dimension.value() == 0
         || layer_types.value().size() != layer_count.value()
-        || shared_intermediate_size.value() != intermediate_size.value()
-        || attention_head_count.value() % kv_head_count.value() != 0
+        || shared_intermediate_size.value() != descriptor.intermediate_size
+        || descriptor.attention_head_count % descriptor.kv_head_count != 0
         || linear_value_head_count.value() % linear_key_head_count.value() != 0
         || linear_convolution.value() == 0
         || index_head_count.value() == 0
@@ -346,7 +324,7 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
         || activation.value() != "silu" || (activation_dtype.value() != "bfloat16" && activation_dtype.value() != "float16")
         || state_dtype.value() != "float32" || output_gate_type.value() != "sigmoid"
         || attention_bias.value() || hyper_count.value() != 4
-        || ple_embedding_dimension.value() != hidden_size.value()
+        || ple_embedding_dimension.value() != descriptor.hidden_size
         || ple_convolution.value() == 0 || embedding_shards.value() == 0
         || ple_layer_ids.value().size() != 1 || ple_layer_ids.value()[0] == 0
         || ple_layer_ids.value()[0] > layer_count.value())
@@ -360,10 +338,10 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
 
     AttentionDescriptor full_attention;
     full_attention.kind = AttentionKind::Standard;
-    full_attention.head_count = attention_head_count.value();
-    full_attention.kv_head_count = kv_head_count.value();
-    full_attention.head_dimension = head_dimension.value();
-    full_attention.value_head_dimension = head_dimension.value();
+    full_attention.head_count = descriptor.attention_head_count;
+    full_attention.kv_head_count = descriptor.kv_head_count;
+    full_attention.head_dimension = descriptor.head_dimension;
+    full_attention.value_head_dimension = descriptor.head_dimension;
     full_attention.qk_rope_head_dimension = rotary_dimension;
     full_attention.initial_context_length = maximum_context.value();
     full_attention.max_context_length = maximum_context.value();
@@ -389,9 +367,9 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
     linear_attention.flags = AttentionDescriptorSigmoidGate;
 
     MoeDescriptor moe;
-    moe.expert_count = expert_count.value();
-    moe.top_k = top_k.value();
-    moe.intermediate_size = intermediate_size.value();
+    moe.expert_count = descriptor.expert_count;
+    moe.top_k = descriptor.experts_per_token;
+    moe.intermediate_size = descriptor.intermediate_size;
     moe.shared_expert_count = 1;
     moe.score_function = RouterScoreFunction::Softmax;
     moe.normalization = RouterNormalization::SelectedExperts;
@@ -447,9 +425,9 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
                                                        package.manifest.model_type,
                                                        layer_count.value(),
                                                        mtp_layer_count,
-                                                       expert_count.value(),
-                                                       hidden_size.value(),
-                                                       intermediate_size.value());
+                                                       descriptor.expert_count,
+                                                       descriptor.hidden_size,
+                                                       descriptor.intermediate_size);
         if (!artifact_status)
             return artifact_status.error();
     }
@@ -464,18 +442,6 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
     moe.shared_expert_weight_dtype = DType::BFloat16;
     moe.flags = MoeDescriptorSharedExpertGate;
 
-    MoeModelDescriptor descriptor;
-    descriptor.model_type = package.manifest.model_type;
-    descriptor.vocabulary_size = vocabulary_size.value();
-    descriptor.hidden_size = hidden_size.value();
-    descriptor.intermediate_size = intermediate_size.value();
-    descriptor.attention_head_count = attention_head_count.value();
-    descriptor.kv_head_count = kv_head_count.value();
-    descriptor.head_dimension = head_dimension.value();
-    descriptor.expert_count = expert_count.value();
-    descriptor.experts_per_token = top_k.value();
-    descriptor.activation_dtype = DType::BFloat16;
-    descriptor.kv_cache_dtype = DType::BFloat16;
     descriptor.norm_epsilon = norm_epsilon.value();
     descriptor.norm_weight_offset = 1.0f;
     descriptor.final_norm = NormType::None;

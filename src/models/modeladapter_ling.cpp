@@ -466,13 +466,12 @@ Result<WeightMapping> LingModelAdapter::map_weights(const ModelPackage& package,
             return status.error();
 
         const LayerDescriptor& layer = descriptor.layers[layer_id];
-        static const std::pair<const char*, const char*> projections[] = {{"gate", "gate_proj"}, {"up", "up_proj"}, {"down", "down_proj"}};
         if (layer.dense.enabled())
         {
-            for (const auto& projection : projections)
+            for (const auto& projection : mlp_projections)
             {
-                status = add_tensor(mapping, archive, target + "ffn." + projection.first + ".weight",
-                                    source + "mlp." + projection.second + ".weight");
+                status = add_tensor(mapping, archive, target + "ffn." + projection.first,
+                                    source + "mlp." + projection.second);
                 if (!status)
                     return status.error();
             }
@@ -485,26 +484,16 @@ Result<WeightMapping> LingModelAdapter::map_weights(const ModelPackage& package,
             status = add_tensor(mapping, archive, target + "router.selection_bias", source + "mlp.gate.expert_bias");
             if (!status)
                 return status.error();
-            for (const auto& projection : projections)
+            for (const auto& projection : mlp_projections)
             {
-                status = add_tensor(mapping, archive, target + "shared_expert." + projection.first + ".weight",
-                                    source + "mlp.shared_experts." + projection.second + ".weight");
+                status = add_tensor(mapping, archive, target + "shared_expert." + projection.first,
+                                    source + "mlp.shared_experts." + projection.second);
                 if (!status)
                     return status.error();
             }
-            const MoeDescriptor& moe = layer.moe;
-            for (uint32_t expert_id = 0; expert_id < moe.expert_count; ++expert_id)
-            {
-                const std::string expert_source = source + "mlp.experts." + std::to_string(expert_id) + ".";
-                const std::string expert_target = expert_prefix(layer_id, expert_id);
-                for (const auto& projection : projections)
-                {
-                    status = add_tensor(mapping, archive, expert_target + projection.first + ".weight",
-                                        expert_source + projection.second + ".weight");
-                    if (!status)
-                        return status.error();
-                }
-            }
+            status = add_experts(mapping, archive, source + "mlp.experts.", target, layer.moe, descriptor.hidden_size, 0);
+            if (!status)
+                return status.error();
         }
 
         const AttentionDescriptor& attention = layer.attention;

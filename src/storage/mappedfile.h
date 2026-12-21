@@ -5,6 +5,7 @@
 #include "ncnn/moe/result.h"
 #include "ncnn/moe/types.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -37,6 +38,14 @@ class MappedFileRange final : public std::enable_shared_from_this<MappedFileRang
     };
 
 public:
+    struct Slice
+    {
+        const std::string* path;
+        uint64_t offset;
+        uint64_t size;
+        MxFp4ByteBuffer* dst;
+    };
+
     NCNN_MOE_NODISCARD static Result<std::shared_ptr<MappedFileRange>> open(const FilePath& path, uint64_t offset, uint64_t byte_count)
     {
         return map(path.string(), offset, byte_count);
@@ -44,12 +53,21 @@ public:
 
     NCNN_MOE_NODISCARD static Result<std::shared_ptr<MappedFileRange>> map(const std::string& path, uint64_t offset, uint64_t byte_count);
 
-    explicit MappedFileRange(Init);
-    ~MappedFileRange();
+    // Each slice shares the mapping until the last buffer is released.
+    NCNN_MOE_NODISCARD static Result<std::shared_ptr<MappedFileRange>> map(WeightSlice slice)
+    {
+        return map(slice.file->string(), slice.offset, slice.size);
+    }
+    NCNN_MOE_NODISCARD static bool map_bytes(const std::string& path, uint64_t offset, uint64_t size, MxFp4ByteBuffer& dst);
+    NCNN_MOE_NODISCARD static bool map_slices(const std::array<Slice, 4>& slices);
+
+    explicit MappedFileRange(Init)
+    {
+    }
 
     NCNN_MOE_NODISCARD const uint8_t* data() const noexcept
     {
-        return data_ptr;
+        return view.data(data_size);
     }
 
     NCNN_MOE_NODISCARD size_t size() const noexcept
@@ -62,19 +80,34 @@ public:
     void prefault() const noexcept;
 
 private:
+    friend class ExpertCache;
     MappedFileRange(const MappedFileRange&);
     MappedFileRange& operator=(const MappedFileRange&);
 
-    void* view = nullptr;
-    size_t view_size = 0;
-    uint8_t* data_ptr = nullptr;
+    struct View
+    {
+        View() = default;
+        ~View();
+        View(const View&) = delete;
+        View& operator=(const View&) = delete;
+
+        uint8_t* map(const std::string& path, uint64_t offset, uint64_t size);
+        uint8_t* data(size_t size) const noexcept
+        {
+            // Views end at the last payload byte. Only the start is aligned.
+            return static_cast<uint8_t*>(base) + (length - size);
+        }
+
+        void prefault(size_t size) const noexcept;
+
+        void* base = nullptr;
+        size_t length = 0;
+    };
+
+    static Result<void> map_views(const Slice* slices, size_t count, View* views);
+
+    View view;
     size_t data_size = 0;
-#if defined(_WIN32)
-    void* file_handle;
-    void* mapping_handle = nullptr;
-#else
-    int file_handle = -1;
-#endif
 };
 
 // Ask the platform to stage a mapped slice without synchronously touching

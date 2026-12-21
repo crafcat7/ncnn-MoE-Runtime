@@ -623,7 +623,7 @@ static void check_dynamic_dense_plan(const CompiledModel& model, uint64_t entry_
         const ExpertPlan& ffn = layer.dense_ffn;
         check(ffn.use_gpu_cache && !ffn.cache_key.empty() && ffn.weight_size == entry_size,
               "dense FFN was not compiled as a budgeted cache entry");
-        check(ffn.residency_group == layer.layer_id && keys.insert(ffn.cache_key).second,
+        check(ffn.residency_group == layer.layer_id && keys.emplace(ffn.cache_key.data(), ffn.cache_key.size()).second,
               "dense cache key or residency group is not unique to its layer");
         for (TensorHandle handle : {ffn.gate_weight, ffn.up_weight, ffn.down_weight})
             check(!model.weights.at(handle).bfloat16_values().empty(),

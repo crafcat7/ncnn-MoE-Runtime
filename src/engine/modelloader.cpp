@@ -207,7 +207,7 @@ Result<void> ModelLoader::resolve_gpu_devices()
     return {};
 }
 
-Result<WeightMapping> ModelLoader::load_weights(const FilePath& model_path)
+Result<WeightMapping> ModelLoader::load_weights(const FilePath& model_path, std::vector<MappedExpert>& experts)
 {
     ModelInput input;
     auto parsed = input.open(model_path, adapters, use_builtin);
@@ -233,7 +233,7 @@ Result<WeightMapping> ModelLoader::load_weights(const FilePath& model_path)
             return packing.error();
     }
 
-    auto mapped = input.map(descriptor);
+    auto mapped = input.map(descriptor, packed ? nullptr : &experts);
     if (!mapped)
         return mapped.error();
     WeightMapping& weights = mapped.value();
@@ -246,7 +246,7 @@ Result<WeightMapping> ModelLoader::load_weights(const FilePath& model_path)
                                      vulkan,
                                      available_memory_size(),
                                      packed ? nullptr : &weights,
-                                     use_vulkan_compute && has_flag(info.flags, RuntimeVulkanAttention));
+                                     use_vulkan_compute && has_flag(info.flags, RuntimeVulkanAttention), experts);
     if (!planned)
         return planned.error();
     auto& plan = model.memory_plan;
@@ -297,6 +297,8 @@ Result<WeightMapping> ModelLoader::load_weights(const FilePath& model_path)
 
     if (!on_demand)
     {
+        // Materialization can replace the entire mapping.
+        std::vector<MappedExpert>().swap(experts);
         auto ready = input.materialize(weights, descriptor);
         if (!ready)
             return ready.error();
@@ -307,8 +309,13 @@ Result<WeightMapping> ModelLoader::load_weights(const FilePath& model_path)
     return mapped;
 }
 
-Result<void> ModelLoader::compile_model(WeightMapping&& weights)
+Result<void> ModelLoader::compile_model(const FilePath& model_path)
 {
+    std::vector<MappedExpert> experts;
+    auto weights = load_weights(model_path, experts);
+    if (!weights)
+        return weights.error();
+
     // Capability selection consumes these options during compilation, before
     // any host/device Expert cache is constructed.
     model.opt.flags = opt.flags;
@@ -378,10 +385,10 @@ Result<void> ModelLoader::compile_model(WeightMapping&& weights)
         compiler_opt.flags |= BackendFileBackedExperts;
 
     auto ret = compile_model_validated(std::move(descriptor),
-                                       std::move(weights),
+                                       std::move(weights).value(),
                                        model,
                                        opt.hybrid_mode,
-                                       compiler_opt);
+                                       compiler_opt, experts);
     if (!ret)
         return ret.error();
 
@@ -633,11 +640,7 @@ Result<void> ModelLoader::load(const FilePath& model_path)
     // File payload estimates can be smaller than the aligned Vulkan banks.
     // Keep the user's quota for admission against the actual allocation sizes.
     const uint64_t bank_budget = opt.expert_gpu_cache_size;
-    auto weights = load_weights(model_path);
-    if (!weights)
-        return weights.error();
-
-    ret = compile_model(std::move(weights).value());
+    ret = compile_model(model_path);
     if (!ret)
         return ret.error();
 

@@ -251,7 +251,6 @@ struct HostOffloadPool
     std::vector<ExpertCachePairRequest> rem_reqs;
     std::vector<size_t> rem_slots;
     std::vector<ExpertCacheLease> rem_leases;
-    std::vector<ncnn::vk_specialization_type> specs{7};
     std::vector<ncnn::vk_constant_type> pass_consts{7};
     std::vector<ncnn::vk_constant_type> acc_consts{3};
 
@@ -715,7 +714,7 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
         auto& rem_reqs = pool->rem_reqs;
         auto& rem_slots = pool->rem_slots;
         auto& rem_leases = pool->rem_leases;
-        auto& specs = pool->specs;
+        ncnn::vk_specialization_type specs[7];
         auto& pass_consts = pool->pass_consts;
         auto& acc_consts = pool->acc_consts;
 
@@ -765,7 +764,8 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
                                           &model.weights.at(ep.down_weight),
                                           residency_group,
                                           ep.cache_key,
-                                          {}});
+                                          {},
+                                          ep.cache_size});
                 }
                 cache_leases.resize(cache_reqs.size());
                 size_t acquired_total = 0;

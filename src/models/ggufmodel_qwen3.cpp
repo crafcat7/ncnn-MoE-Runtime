@@ -156,8 +156,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen3_tensors(const
         return Error{ErrorCode::UnsupportedModel, "unsupported Qwen3 GGUF architecture"};
     std::unordered_map<std::string, SafetensorInfo> result;
     const auto add = [&](const std::string& name, const GgufTensorInfo& tensor) -> Result<void> {
-        auto inserted = result.emplace(name, SafetensorInfo{tensor.path, gguf_storage_dtype(tensor.ggml_type), tensor.shape,
-                                                            tensor.offset, tensor.size, tensor.ggml_type});
+        auto inserted = result.emplace(name, SafetensorInfo(tensor));
         if (!inserted.second)
             return Error{ErrorCode::InvalidModel, "duplicate Qwen3 GGUF tensor alias: " + name};
         return {};

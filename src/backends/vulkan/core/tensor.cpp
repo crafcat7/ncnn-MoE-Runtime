@@ -51,7 +51,7 @@ bool DeviceTensor_vulkan::assign_completed(const ncnn::VkMat& val, std::shared_p
     if (!ctx || val.empty() || (val.dims != 1 && val.dims != 2)
         || val.elempack != 1 || val.elemsize != sizeof(float))
     {
-        *this = DeviceTensor_vulkan();
+        reset();
         return false;
     }
 

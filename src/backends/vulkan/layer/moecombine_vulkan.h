@@ -17,10 +17,17 @@ namespace moe {
 class DeviceTensor_vulkan;
 class VulkanContext;
 
+// Inputs are borrowed until combine() or prepare() returns.
 struct MoeCombineInput_vulkan
 {
+    MoeCombineInput_vulkan(const ActivationBuffer* cpu = nullptr, const DeviceTensor_vulkan* gpu = nullptr,
+                           Span<const ExpertRoute> rows = {})
+        : host(cpu), device(gpu), routes(rows)
+    {
+    }
+
     const ActivationBuffer* host;
-    std::shared_ptr<const DeviceTensor_vulkan> device;
+    const DeviceTensor_vulkan* device;
     Span<const ExpertRoute> routes;
 };
 

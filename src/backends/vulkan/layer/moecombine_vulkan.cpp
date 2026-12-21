@@ -21,6 +21,7 @@ public:
     std::vector<MoeCombineInput_vulkan> inputs;
     std::vector<ExpertRoute> routes;
     std::vector<ActivationBuffer> host;
+    std::vector<DeviceTensor_vulkan> device;
     ActivationBuffer shared_host;
     std::shared_ptr<const DeviceTensor_vulkan> shared_device;
     size_t rows = 0;
@@ -39,6 +40,7 @@ void MoeCombinePending_vulkan::reset()
 {
     if (!d) return;
     d->inputs.clear();
+    d->device.clear();
     d->shared_device.reset();
     // Retain single-token slots without pinning an entire prefill.
     if (d->rows > 1)
@@ -436,10 +438,11 @@ bool MoeCombinePending_vulkan::prepare(Span<const MoeCombineInput_vulkan> inputs
         d->rows = rows;
         d->columns = columns;
         d->inputs.reserve(inputs.size());
+        d->device.reserve(inputs.size() - hosts);
         if (d->host.size() < hosts) d->host.resize(hosts);
         d->routes.resize(count);
 
-        // Fix both backing arrays before storing spans into them.
+        // Keep all backing arrays stable until the command retires.
         size_t offset = 0;
         size_t host = 0;
         for (const auto& input : inputs)
@@ -448,7 +451,10 @@ bool MoeCombinePending_vulkan::prepare(Span<const MoeCombineInput_vulkan> inputs
             std::copy_n(input.routes.data(), n, d->routes.data() + offset);
             const Span<const ExpertRoute> routes(d->routes.data() + offset, n);
             if (input.device && !input.device->empty())
-                d->inputs.push_back({nullptr, input.device, routes});
+            {
+                d->device.emplace_back(*input.device);
+                d->inputs.push_back({nullptr, &d->device.back(), routes});
+            }
             else
             {
                 d->host[host] = *input.host;
