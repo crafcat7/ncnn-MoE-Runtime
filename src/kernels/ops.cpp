@@ -40,7 +40,8 @@ CpuOperatorArtifacts::CpuOperatorArtifacts() noexcept
     : residency(WeightResidencyPolicy::HostOnly)
 {
     mxfp4_q8_packed.init(0);
-    qnk_packed.active.init(0);
+    qnk_native.init(0);
+    qnk_int8.init(0);
     packed.init(0);
 }
 
@@ -53,7 +54,8 @@ CpuOperatorArtifacts::CpuOperatorArtifacts(const CpuOperatorArtifacts& other) no
     : residency(other.residency)
 {
     mxfp4_q8_packed.init(0);
-    qnk_packed.active.init(0);
+    qnk_native.init(0);
+    qnk_int8.init(0);
     packed.init(0);
 }
 
@@ -71,8 +73,8 @@ CpuOperatorArtifacts::CpuOperatorArtifacts(CpuOperatorArtifacts&& other) noexcep
     : residency(other.residency)
 {
     mxfp4_q8_packed.init(other.mxfp4_q8_packed.exchange(0));
-    qnk_packed.active.init(other.qnk_packed.active.exchange(0));
-    qnk_packed.retired = std::move(other.qnk_packed.retired);
+    qnk_native.init(other.qnk_native.exchange(0));
+    qnk_int8.init(other.qnk_int8.exchange(0));
     packed.init(other.packed.exchange(0));
 }
 
@@ -82,8 +84,8 @@ CpuOperatorArtifacts& CpuOperatorArtifacts::operator=(CpuOperatorArtifacts&& oth
     {
         release_host_packs();
         mxfp4_q8_packed.store(other.mxfp4_q8_packed.exchange(0));
-        qnk_packed.active.store(other.qnk_packed.active.exchange(0));
-        qnk_packed.retired = std::move(other.qnk_packed.retired);
+        qnk_native.store(other.qnk_native.exchange(0));
+        qnk_int8.store(other.qnk_int8.exchange(0));
         packed.store(other.packed.exchange(0));
         residency = other.residency;
     }
@@ -93,10 +95,8 @@ CpuOperatorArtifacts& CpuOperatorArtifacts::operator=(CpuOperatorArtifacts&& oth
 void CpuOperatorArtifacts::release_host_packs() const noexcept
 {
     delete static_cast<const Mxfp4Q8PackedMatrix*>(mxfp4_q8_packed.exchange(0));
-    delete static_cast<const QnKPack*>(qnk_packed.active.exchange(0));
-    for (size_t i = 0; i < qnk_packed.retired.size(); ++i)
-        delete qnk_packed.retired[i];
-    qnk_packed.retired.clear();
+    delete static_cast<const CpuPack*>(qnk_native.exchange(0));
+    delete static_cast<const CpuPack*>(qnk_int8.exchange(0));
     delete static_cast<const CpuPack*>(packed.exchange(0));
 }
 
@@ -131,27 +131,16 @@ uint32_t cpu_linear_num_threads() noexcept
 int cpu_linear_team_size(uint64_t operation_count, DType dtype) noexcept
 {
 #if defined(_OPENMP)
-    if (omp_in_parallel() != 0 || cpu_openmp_thread_limit() <= 1)
+    // Keep the same workers for the large and small projections of a layer.
+    // Changing the team size on each call can recreate workers on Windows.
+    if (operation_count < 64u * 1024u || omp_in_parallel())
         return 1;
-    uint64_t min_ops = dtype == DType::Float8E4M3 ? 1024u * 1024u : 2u * 1024u * 1024u;
-    uint64_t full_ops = 8u * 1024u * 1024u;
-#if defined(__x86_64__) || defined(_M_X64)
-    if (dtype == DType::BFloat16)
-    {
-        min_ops = 128u * 1024u;
-        full_ops = 512u * 1024u;
-    }
-#endif
-    // Small low-precision teams pay off only with the short execution wait policy.
+    const int threads = static_cast<int>(cpu_linear_num_threads());
+    if (operation_count >= 512u * 1024u)
+        return threads;
     if ((dtype == DType::BFloat16 || is_qnk_dtype(dtype)) && ncnn_kmp_blocktime() == 1)
-    {
-        min_ops = 64u * 1024u;
-        full_ops = 512u * 1024u;
-    }
-    if (operation_count < min_ops)
-        return 1;
-    const int num_threads = static_cast<int>(cpu_linear_num_threads());
-    return operation_count < full_ops ? std::min(4, num_threads) : num_threads;
+        return std::min(4, threads);
+    return 1;
 
 #else
     (void)operation_count;
@@ -165,11 +154,10 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
                     std::initializer_list<ActivationBuffer*> outputs,
                     uint64_t optimization_flags,
                     std::initializer_list<const CompiledOperator*> ops,
-                    ActivationBuffer* quantized_input_scratch,
-                    QnkQ8Input* q8_input)
+                    ActivationBuffer* quantized_input_scratch)
 {
     const size_t matrix_count = matrices.size();
-    if ((matrix_count != 2 && matrix_count != 4)
+    if (matrix_count < 2 || matrix_count > 4
         || outputs.size() != matrix_count
         || (ops.size() != 0 && ops.size() != matrix_count))
     {
@@ -206,43 +194,12 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
     const DType dtype = weights[0]->dtype;
     if (is_qnk_dtype(dtype))
     {
-        // Paired QnK GEMMs share activation quantization; 4-way QKV+gate splits into two pairs via q8_input.
-        for (size_t i = 1; i < matrix_count; ++i)
+        for (const CompiledOperator* op : ops)
         {
-            if (weights[i]->dtype != dtype)
-                return false;
-        }
-        for (size_t i = 0; i < matrix_count; ++i)
-        {
-            const CompiledOperator* op = owners ? owners[i] : nullptr;
             if (has_vulkan_linear_operator(op))
                 return false;
         }
-        CpuQnkSidecar* sidecars[4] = {0, 0, 0, 0};
-        bool allow_pack = true;
-        if (owners)
-        {
-            for (size_t i = 0; i < matrix_count; ++i)
-            {
-                const CpuOperatorArtifacts* art = cpu_artifacts(owners[i]);
-                const bool owner_allows = !art || art->allows_cpu_pack();
-                allow_pack = allow_pack && owner_allows;
-                sidecars[i] = art && owner_allows ? &art->qnk_packed : 0;
-            }
-        }
-        const Span<CpuQnkSidecar* const> sidecar_span(sidecars, matrix_count);
-        const bool packed = allow_pack && has_flag(optimization_flags, OptimizationCpuPackedWeights);
-        const bool use_q8 = qnk_q8_enabled(optimization_flags) && qnk_q8_act(&dtype, 1, true);
-        if (matrix_count == 2)
-            return forward_linear_qnk(matrices, input, outputs, packed, sidecar_span, use_q8, q8_input);
-        const bool first_pair = forward_linear_qnk({weights[0], weights[1]}, input,
-                                                   {result[0], result[1]}, packed,
-                                                   sidecar_span.first(2), use_q8, q8_input);
-        if (!first_pair)
-            return false;
-        return forward_linear_qnk({weights[2], weights[3]}, input,
-                                  {result[2], result[3]}, packed,
-                                  sidecar_span.subspan(2, 2), use_q8, q8_input);
+        return forward_linear_qnk(matrices, input, outputs, optimization_flags, ops);
     }
     bool use_bfloat16 = false;
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -423,7 +380,7 @@ bool forward_linear(std::initializer_list<const TensorData*> matrices,
     return true;
 }
 
-void forward_linear(const TensorData& matrix, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op, ExecutionBackend backend, ActivationBuffer* quantized_input_scratch, QnkQ8Input* q8_input)
+void forward_linear(const TensorData& matrix, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op, ExecutionBackend backend, ActivationBuffer* quantized_input_scratch)
 {
     assert(!quantized_input_scratch
            || (quantized_input_scratch != &input
@@ -477,22 +434,27 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
     if (is_qnk_dtype(matrix.dtype))
     {
         require_dense_host_storage(matrix, "linear weight");
-        const CpuOperatorArtifacts* art = cpu_artifacts(op);
-        const bool allow_pack = !art || art->allows_cpu_pack();
-        CpuQnkSidecar* sidecars[1] = {art && allow_pack ? &art->qnk_packed : 0};
-        const Span<CpuQnkSidecar* const> sidecar_span(sidecars, 1);
-        if (forward_linear_qnk({&matrix},
-                               *linear_input,
-                               {&output},
-                               allow_pack && has_flag(optimization_flags, OptimizationCpuPackedWeights),
-                               sidecar_span,
-                               // Strictly opt-in int8 activations; see the fused
-                               // path above.
-                               qnk_q8_enabled(optimization_flags)
-                                   && qnk_q8_act(&matrix.dtype, 1, true),
-                               q8_input))
-            return;
-        throw std::runtime_error("invalid native quantized linear weight or activation shape");
+        if (input.dtype() == DType::BFloat16)
+        {
+            local_input.reset(input.rows(), input_columns, false);
+            const uint16_t* x = reinterpret_cast<const uint16_t*>(input.bytes().data());
+            float* y = local_input.row(0);
+            for (size_t i = 0; i < input.rows() * input_columns; ++i)
+                y[i] = bfloat16_to_float(x[i]);
+            linear_input = &local_input;
+        }
+        ActivationBuffer projected;
+        const bool bf16 = output.dtype() == DType::BFloat16;
+        if (!forward_linear_qnk({&matrix}, *linear_input, {bf16 ? &projected : &output}, optimization_flags, {op}))
+            throw std::runtime_error("invalid native quantized linear weight or activation shape");
+        if (bf16)
+        {
+            output.reset(input.rows(), output_columns, false);
+            for (size_t i = 0; i < input.rows(); ++i)
+                float_to_bfloat16_array(reinterpret_cast<uint16_t*>(output.mutable_row_bytes(i).data()),
+                                        projected.row(i), output_columns);
+        }
+        return;
     }
     if (!matrix.input_column_indices.empty() && matrix.dtype != DType::MxFp4)
         throw std::runtime_error("invalid quantized linear weight layout");
@@ -627,43 +589,28 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
         const uint32_t blocks_per_row = input_columns / 32;
         const int64_t full_pair_count = static_cast<int64_t>(output_columns / 2);
         const bool has_tail = (output_columns & 1u) != 0;
-        Mxfp4Q8Batch q8_input;
         const bool use_q8 = cpu_mxfp4_q8_enabled(optimization_flags)
                             && input_columns % 32 == 0;
         if (use_q8)
         {
+            static thread_local Mxfp4Q8Batch q8_input;
             mxfp4_q8_quantize_batch(mxfp_input.row(0),
                                     mxfp_input.columns(),
                                     mxfp_input.rows(),
                                     input_columns,
                                     q8_input);
-            const CpuOperatorArtifacts* art = cpu_artifacts(op);
-            if (has_flag(optimization_flags, OptimizationCpuPackedWeights)
-                && (!art || art->allows_cpu_pack())
-                && output_columns >= 4
-                && mxfp4_q8_ready())
+            const int8_t* codes = q8_input.row(0);
+            const float* input_scales = q8_input.row_scales(0);
+            const Mxfp4Q8PackedMatrix* pack = has_flag(optimization_flags, OptimizationCpuPackedWeights)
+                                                  ? mxfp4_pack(matrix, op)
+                                                  : nullptr;
+            if (pack)
             {
-                Mxfp4Q8PackedMatrix fallback_packed;
-                const Mxfp4Q8PackedMatrix*
-                    packed_weights = get_mxfp4_q8_packed_weights(matrix,
-                                                                 art ? &art->mxfp4_q8_packed : 0,
-                                                                 &fallback_packed,
-                                                                 blocks_per_row,
-                                                                 output_columns);
-                if (packed_weights)
-                {
-                    mxfp4_q8_packed_gemm(*packed_weights,
-                                         q8_input.row(0),
-                                         q8_input.columns,
-                                         q8_input.row_scales(0),
-                                         (input_columns + 31) / 32,
-                                         mxfp_input.rows(),
-                                         output.row(0),
-                                         output.columns());
-                    return;
-                }
+                mxfp4_q8_packed_gemm(*pack, codes, input_columns, input_scales, blocks_per_row,
+                                     mxfp_input.rows(), output.row(0), output.columns());
+                return;
             }
-            const uint32_t q8_stride = (input_columns + 31) / 32;
+            const uint32_t q8_stride = blocks_per_row;
 #pragma omp parallel for num_threads(linear_team_size) if (linear_team_size > 1)
             for (int64_t row_pair = 0; row_pair < full_pair_count; ++row_pair)
             {
@@ -678,9 +625,9 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
                                       second_blocks,
                                       second_scales,
                                       blocks_per_row,
-                                      q8_input.row(0),
+                                      codes,
                                       mxfp_input.columns(),
-                                      q8_input.row_scales(0),
+                                      input_scales,
                                       q8_stride,
                                       mxfp_input.rows(),
                                       output.row(0) + first_row,
@@ -695,16 +642,16 @@ void forward_linear(const TensorData& matrix, const ActivationBuffer& input, Act
                 const uint8_t* scales = matrix.mxfp4_scales.data() + static_cast<size_t>(last_row) * blocks_per_row;
                 if (mxfp_input.rows() == 1)
                 {
-                    output.row(0)[last_row] = mxfp4_q8_dot(blocks, scales, blocks_per_row, q8_input.row(0), q8_input.row_scales(0));
+                    output.row(0)[last_row] = mxfp4_q8_dot(blocks, scales, blocks_per_row, codes, input_scales);
                 }
                 else
                 {
                     mxfp4_q8_gemm_row(blocks,
                                       scales,
                                       blocks_per_row,
-                                      q8_input.row(0),
+                                      codes,
                                       mxfp_input.columns(),
-                                      q8_input.row_scales(0),
+                                      input_scales,
                                       q8_stride,
                                       mxfp_input.rows(),
                                       output.row(0) + last_row,

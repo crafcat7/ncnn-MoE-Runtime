@@ -122,10 +122,7 @@ void register_arm_macro_ops(CpuMacroOps& ops, uint64_t enabled_isa) noexcept
 #if defined(NCNN_MOE_ARM_DOTPROD_KERNEL)
     if ((enabled_isa & CpuIsaArmDotProd) != 0)
     {
-        ops.qnk_prefill_q8_0 = neon_qnk_prefill_q8_0;
-        ops.qnk_prefill_q8_0_rows8 = neon_qnk_prefill_q8_0_rows8;
         ops.qnk_prefill_q8 = neon_qnk_prefill_q8;
-        ops.qnk_prefill_q8_rows8 = neon_qnk_prefill_q8_rows8;
 #if defined(NCNN_MOE_ARM_I8MM_KERNEL)
         if ((enabled_isa & CpuIsaArmI8mm) != 0)
         {

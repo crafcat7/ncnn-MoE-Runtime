@@ -23,7 +23,7 @@ static inline float load_f16(const uint8_t* data) noexcept
 {
     uint16_t bits = 0;
     std::memcpy(&bits, data, sizeof(bits));
-    return f16_to_f32(bits);
+    return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(bits))), 0);
 }
 
 void neon_qnk_prefill_q8_0_gemm8(const uint8_t* weight_pack,

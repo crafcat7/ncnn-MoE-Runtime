@@ -765,15 +765,15 @@ static void avx512_float_gemm_tile_4x8(const float* weights,
             output[static_cast<size_t>(token) * output_stride + output_index] = results[token][output_index];
 }
 
-static void avx512_bfloat16_gemm_tile_4x8(const uint16_t* weights,
-                                          size_t weight_stride,
-                                          const float* input,
-                                          size_t input_stride,
-                                          uint32_t input_columns,
-                                          uint32_t output_count,
-                                          uint32_t token_count,
-                                          float* output,
-                                          size_t output_stride) noexcept
+static NCNN_MOE_FORCEINLINE void avx512_bf16_tile(const uint16_t* weights,
+                                                  size_t weight_stride,
+                                                  const float* input,
+                                                  size_t input_stride,
+                                                  uint32_t input_columns,
+                                                  uint32_t output_count,
+                                                  uint32_t token_count,
+                                                  float* output,
+                                                  size_t output_stride) noexcept
 {
     if (token_count == 0 || output_count == 0)
         return;
@@ -787,13 +787,12 @@ static void avx512_bfloat16_gemm_tile_4x8(const uint16_t* weights,
         __m512 input_values[4] = {};
         for (uint32_t token = 0; token < token_count; ++token)
             input_values[token] = _mm512_loadu_ps(input + static_cast<size_t>(token) * input_stride + column);
-        __m512 weight_values[8] = {};
         for (uint32_t output_index = 0; output_index < output_count; ++output_index)
         {
             const __m256i packed = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + static_cast<size_t>(output_index) * weight_stride + column));
-            weight_values[output_index] = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(packed), 16));
+            const __m512 w = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(packed), 16));
             for (uint32_t token = 0; token < token_count; ++token)
-                accumulators[token][output_index] = _mm512_fmadd_ps(input_values[token], weight_values[output_index],
+                accumulators[token][output_index] = _mm512_fmadd_ps(input_values[token], w,
                                                                     accumulators[token][output_index]);
         }
     }
@@ -819,6 +818,34 @@ static void avx512_bfloat16_gemm_tile_4x8(const uint16_t* weights,
     for (uint32_t token = 0; token < token_count; ++token)
         for (uint32_t output_index = 0; output_index < output_count; ++output_index)
             output[static_cast<size_t>(token) * output_stride + output_index] = results[token][output_index];
+}
+
+// Fixed tile sizes let the compiler keep accumulators in registers.
+static void avx512_bfloat16_gemm_tile_4x8(const uint16_t* weights,
+                                          size_t weight_stride,
+                                          const float* input,
+                                          size_t input_stride,
+                                          uint32_t input_columns,
+                                          uint32_t output_count,
+                                          uint32_t token_count,
+                                          float* output,
+                                          size_t output_stride) noexcept
+{
+    if (token_count == 1 && output_count == 8)
+    {
+        avx512_bf16_tile(weights, weight_stride, input, input_stride, input_columns,
+                         8, 1, output, output_stride);
+        return;
+    }
+    if (token_count == 4 && output_count == 8)
+    {
+        for (size_t i = 0; i < 8; i += 4)
+            avx512_bf16_tile(weights + i * weight_stride, weight_stride, input, input_stride,
+                             input_columns, 4, 4, output + i, output_stride);
+        return;
+    }
+    avx512_bf16_tile(weights, weight_stride, input, input_stride, input_columns,
+                     output_count, token_count, output, output_stride);
 }
 
 void avx512_float_gemm_4x4(const float* weights,

@@ -286,6 +286,9 @@ struct CpuMicroOps
                          float* scales,
                          int32_t* sums,
                          uint32_t columns) noexcept = nullptr;
+    void (*q8_0_gemm)(const uint8_t* weights, size_t rows, uint32_t cols,
+                      const int8_t* codes, const float* scales, size_t tokens,
+                      float* output, size_t stride) noexcept = nullptr;
     float (*qnk_q8_row)(DType dtype,
                         const uint8_t* weights,
                         size_t block_stride,

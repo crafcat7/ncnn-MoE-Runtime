@@ -13,7 +13,6 @@ namespace moe {
 
 struct CompiledOperator;
 struct Mxfp4Q8PackedMatrix;
-struct QnKPack;
 
 // Opaque base for immutable CPU packed-weight sidecars owned by CompiledOperator.
 class CpuPack
@@ -22,7 +21,6 @@ public:
     virtual ~CpuPack()
     {
     }
-    NCNN_MOE_NODISCARD virtual uint64_t bytes() const noexcept = 0;
 };
 
 // Execution products are owned by the resident model or an Expert-cache
@@ -32,13 +30,6 @@ enum class WeightResidencyPolicy : uint8_t
     HostOnly,
     DeviceOnly,
     HybridDual
-};
-
-// lock-free QnK pack sidecar retaining replaced pointers until model destruction
-struct CpuQnkSidecar
-{
-    AtomicPtr active;
-    std::vector<const QnKPack*> retired;
 };
 
 struct CpuOperatorArtifacts
@@ -51,7 +42,9 @@ struct CpuOperatorArtifacts
     CpuOperatorArtifacts& operator=(CpuOperatorArtifacts&& other) noexcept;
 
     mutable AtomicPtr mxfp4_q8_packed;
-    mutable CpuQnkSidecar qnk_packed;
+    // Publish each layout once. Decode and prefill can use different layouts.
+    mutable AtomicPtr qnk_native;
+    mutable AtomicPtr qnk_int8;
     mutable AtomicPtr packed;
     WeightResidencyPolicy residency;
 
@@ -224,22 +217,6 @@ struct CpuMacroOps
                                  size_t output_stride) noexcept = nullptr;
 
     // QnK whole-operator kernels.
-    void (*qnk_prefill_q8_0)(const uint8_t* weights,
-                             size_t rows,
-                             uint32_t columns,
-                             const int8_t* codes,
-                             const float* scales,
-                             size_t token_count,
-                             float* output,
-                             size_t output_stride) noexcept = nullptr;
-    void (*qnk_prefill_q8_0_rows8)(const uint8_t* weights,
-                                   size_t rows,
-                                   uint32_t columns,
-                                   const int8_t* codes,
-                                   const float* scales,
-                                   size_t token_count,
-                                   float* output,
-                                   size_t output_stride) noexcept = nullptr;
     void (*qnk_prefill_q8)(DType dtype,
                            const uint8_t* weights,
                            size_t rows,
@@ -250,16 +227,6 @@ struct CpuMacroOps
                            size_t token_count,
                            float* output,
                            size_t output_stride) noexcept = nullptr;
-    void (*qnk_prefill_q8_rows8)(DType dtype,
-                                 const uint8_t* weights,
-                                 size_t rows,
-                                 uint32_t columns,
-                                 const int8_t* codes,
-                                 const float* scales,
-                                 const int32_t* sums,
-                                 size_t token_count,
-                                 float* output,
-                                 size_t output_stride) noexcept = nullptr;
     void (*qnk_prefill_q8_0_gemm4)(const uint8_t* weight_pack,
                                    size_t rows,
                                    uint32_t columns,

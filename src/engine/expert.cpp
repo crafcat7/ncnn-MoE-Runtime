@@ -355,13 +355,7 @@ static void forward_expert(const CompiledModel& model,
                         && expert.gate_bias == invalid_tensor_handle
                         && expert.up_bias == invalid_tensor_handle
                         && (up_weight.dtype == DType::BFloat16 || up_weight.dtype == DType::Float8E4M3
-                            || (up_weight.dtype == model.weights.at(expert.gate_weight).dtype
-                                && qnk_q8_enabled(optimization_flags)
-                                && qnk_has_q8k(up_weight.dtype))
-#if defined(__aarch64__) || defined(_M_ARM64)
-                            || is_qnk_dtype(up_weight.dtype)
-#endif
-                                )
+                            || is_qnk_dtype(up_weight.dtype))
                         && forward_linear({&up_weight, &model.weights.at(expert.gate_weight)}, input,
                                           {&up, &workspace.gate}, optimization_flags,
                                           {operators.find_weight(expert.up_weight),
@@ -1856,7 +1850,8 @@ static Result<void> forward_moe_wave(const CompiledModel& model,
             auto ret = run(first, gpu);
             if (!ret) return ret;
         }
-        else if (gpu && !finish(false)) return gpu_error(resident_error);
+        else if (gpu && !finish(false))
+            return gpu_error(resident_error);
         if (!second.empty())
         {
             auto ret = run(second, false);

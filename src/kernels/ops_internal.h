@@ -23,9 +23,6 @@ namespace moe {
 
 struct Mxfp4Task;
 struct Mxfp4Scratch;
-struct CpuQnkSidecar;
-struct Mxfp4Q8PackedMatrix;
-struct AtomicPtr;
 struct LayerCache;
 
 // Causal depthwise convolution over cached [tap][channel] state, shared by the
@@ -54,11 +51,12 @@ inline bool dense_host_storage_available(const TensorData& tensor) noexcept
     if (tensor.dtype == DType::Float8E4M3)
         return tensor.float8_values().size() == tensor.element_count()
                && !tensor.quantization_scales.empty();
-    if (is_qnk_dtype(tensor.dtype))
-        return tensor.shape.size() == 2
-               && qnk_storage_bytes(tensor.dtype, tensor.shape[0], tensor.shape[1]) != 0
-               && tensor.qnk_values().size() == qnk_storage_bytes(tensor.dtype, tensor.shape[0], tensor.shape[1]);
-    return true;
+    if (!is_qnk_dtype(tensor.dtype))
+        return true;
+    if (tensor.shape.size() != 2)
+        return false;
+    const uint64_t bytes = qnk_storage_bytes(tensor.dtype, tensor.shape[0], tensor.shape[1]);
+    return bytes && tensor.qnk_values().size() == bytes;
 }
 
 inline void require_dense_host_storage(const TensorData& tensor,
@@ -127,12 +125,6 @@ void float8_linear_quantized_into(const TensorData& matrix,
                                   uint64_t optimization_flags);
 
 bool cpu_mxfp4_q8_enabled(uint64_t optimization_flags) noexcept;
-const Mxfp4Q8PackedMatrix*
-get_mxfp4_q8_packed_weights(const TensorData& matrix,
-                            AtomicPtr* sidecar,
-                            Mxfp4Q8PackedMatrix* fallback_storage,
-                            uint32_t block_count,
-                            size_t row_count);
 
 } // namespace moe
 } // namespace ncnn

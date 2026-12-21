@@ -26,7 +26,7 @@ static inline float load_f16(const uint8_t* data) noexcept
 {
     uint16_t bits = 0;
     std::memcpy(&bits, data, sizeof(bits));
-    return f16_to_f32(bits);
+    return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(bits))), 0);
 }
 
 static inline int8x16_t low_nibbles(uint8x16_t packed) noexcept
@@ -124,6 +124,63 @@ static float q8_0_row(const uint8_t* weights,
                                 vaddq_f32(accumulators[2], accumulators[3])));
 }
 
+static inline void unpack_q8(DType type, const uint8_t* p, size_t stride, uint32_t count,
+                             int8x16_t* lo, int8x16_t* hi, float* scale, float* offset, float* bias) noexcept
+{
+    const bool affine = type == DType::Q4_1 || type == DType::Q5_1;
+    const bool q5 = type == DType::Q5_0 || type == DType::Q5_1;
+    const size_t start = affine ? 4 : 2;
+    const float zero = affine || type == DType::IQ4NL ? 0.0f : (q5 ? 16.0f : 8.0f);
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const uint8_t* block = p + i * stride;
+        scale[i] = load_f16(block);
+        offset[i] = affine ? load_f16(block + 2) : 0.0f;
+        bias[i] = zero;
+        const uint8x16_t packed = vld1q_u8(block + start + (q5 ? 4 : 0));
+        lo[i] = low_nibbles(packed);
+        hi[i] = high_nibbles(packed);
+    }
+    if (q5)
+    {
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const uint8_t* high = p + i * stride + start;
+            lo[i] = vorrq_s8(lo[i], vreinterpretq_s8_u8(q5_high_bits(high, 0)));
+            hi[i] = vorrq_s8(hi[i], vreinterpretq_s8_u8(q5_high_bits(high, 1)));
+        }
+    }
+    if (type == DType::IQ4NL)
+    {
+        const int8x16_t table = vld1q_s8(kIq4NlTable);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            lo[i] = vqtbl1q_s8(table, vreinterpretq_u8_s8(lo[i]));
+            hi[i] = vqtbl1q_s8(table, vreinterpretq_u8_s8(hi[i]));
+        }
+    }
+}
+
+static inline float q8_row(DType type, const uint8_t* weights, size_t block_stride, uint32_t block_count,
+                           const int8_t* input, const float* input_scales, const int32_t* input_sums) noexcept
+{
+    float result = 0.0f;
+    for (uint32_t block = 0; block < block_count; ++block)
+    {
+        const uint8_t* encoded = weights + static_cast<std::size_t>(block) * block_stride;
+        const int8_t* block_input = input + static_cast<std::size_t>(block) * 32;
+        int8x16_t first, second;
+        float weight_scale, additive, code_bias;
+        unpack_q8(type, encoded, 0, 1, &first, &second, &weight_scale, &additive, &code_bias);
+        const int32_t integer_dot = dot32(first, second, block_input);
+        const float input_scale = input_scales[block];
+        result += weight_scale * input_scale * static_cast<float>(integer_dot)
+                  + (additive - weight_scale * code_bias) * input_scale
+                        * static_cast<float>(input_sums[block]);
+    }
+    return result;
+}
+
 float neon_qnk_q8_row(DType dtype,
                       const uint8_t* weights,
                       std::size_t block_stride,
@@ -136,79 +193,25 @@ float neon_qnk_q8_row(DType dtype,
         return 0.0f;
     if (dtype == DType::Q8_0)
         return q8_0_row(weights, block_stride, block_count, input, input_scales);
-    const int8x16_t table = vld1q_s8(kIq4NlTable);
-    float result = 0.0f;
-    for (uint32_t block = 0; block < block_count; ++block)
+    switch (dtype)
     {
-        const uint8_t* encoded = weights + static_cast<std::size_t>(block) * block_stride;
-        const int8_t* block_input = input + static_cast<std::size_t>(block) * 32;
-        int8x16_t first = vdupq_n_s8(0);
-        int8x16_t second = vdupq_n_s8(0);
-        float weight_scale = 0.0f;
-        float additive = 0.0f;
-        float code_bias = 0.0f;
-        switch (dtype)
-        {
-        case DType::Q4_0:
-        case DType::Q4_1:
-        {
-            const bool affine = dtype == DType::Q4_1;
-            const uint8x16_t packed = vld1q_u8(encoded + (affine ? 4 : 2));
-            first = low_nibbles(packed);
-            second = high_nibbles(packed);
-            weight_scale = load_f16(encoded);
-            additive = affine ? load_f16(encoded + 2) : 0.0f;
-            code_bias = affine ? 0.0f : 8.0f;
-            break;
-        }
-        case DType::Q5_0:
-        case DType::Q5_1:
-        {
-            const bool affine = dtype == DType::Q5_1;
-            const uint8_t* high = encoded + (affine ? 4 : 2);
-            const uint8x16_t packed = vld1q_u8(encoded + (affine ? 8 : 6));
-            first = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(packed, vdupq_n_u8(0x0f)),
-                                                 q5_high_bits(high, 0)));
-            second = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(packed, 4),
-                                                  q5_high_bits(high, 1)));
-            weight_scale = load_f16(encoded);
-            additive = affine ? load_f16(encoded + 2) : 0.0f;
-            code_bias = affine ? 0.0f : 16.0f;
-            break;
-        }
-        case DType::Q8_0:
-            first = vld1q_s8(reinterpret_cast<const int8_t*>(encoded + 2));
-            second = vld1q_s8(reinterpret_cast<const int8_t*>(encoded + 18));
-            weight_scale = load_f16(encoded);
-            break;
-        case DType::IQ4NL:
-        {
-            const uint8x16_t packed = vld1q_u8(encoded + 2);
-            first = vqtbl1q_s8(table, vandq_u8(packed, vdupq_n_u8(0x0f)));
-            second = vqtbl1q_s8(table, vshrq_n_u8(packed, 4));
-            weight_scale = load_f16(encoded);
-            break;
-        }
-        default:
-            return 0.0f;
-        }
-        const int32_t integer_dot = dot32(first, second, block_input);
-        const float input_scale = input_scales[block];
-        result += weight_scale * input_scale * static_cast<float>(integer_dot)
-                  + (additive - weight_scale * code_bias) * input_scale
-                        * static_cast<float>(input_sums[block]);
+    case DType::Q4_0: return q8_row(DType::Q4_0, weights, block_stride, block_count, input, input_scales, input_sums);
+    case DType::Q4_1: return q8_row(DType::Q4_1, weights, block_stride, block_count, input, input_scales, input_sums);
+    case DType::Q5_0: return q8_row(DType::Q5_0, weights, block_stride, block_count, input, input_scales, input_sums);
+    case DType::Q5_1: return q8_row(DType::Q5_1, weights, block_stride, block_count, input, input_scales, input_sums);
+    case DType::IQ4NL: return q8_row(DType::IQ4NL, weights, block_stride, block_count, input, input_scales, input_sums);
+    default: return 0.0f;
     }
-    return result;
 }
 
-void neon_qnk_prefill_q8_0_rows8(const uint8_t* __restrict weights,
-                                 std::size_t rows,
-                                 uint32_t columns,
-                                 const int8_t* __restrict activation_codes,
-                                 const float* __restrict activation_scales,
-                                 std::size_t token_count,
-                                 float* __restrict output,
-                                 std::size_t output_stride) noexcept
+static void prefill_q8_0_rows8(const uint8_t* __restrict weights,
+                               std::size_t rows,
+                               uint32_t columns,
+                               const int8_t* __restrict activation_codes,
+                               const float* __restrict activation_scales,
+                               std::size_t token_count,
+                               float* __restrict output,
+                               std::size_t output_stride) noexcept
 {
     if (!weights || !activation_codes || !activation_scales || !output
         || rows == 0 || token_count == 0 || columns == 0 || columns % 32 != 0
@@ -218,7 +221,7 @@ void neon_qnk_prefill_q8_0_rows8(const uint8_t* __restrict weights,
     const std::size_t row_tiles = rows / 8;
     const uint64_t operation_count = static_cast<uint64_t>(rows) * columns * token_count;
     const int team_size = static_cast<int>(std::min<std::size_t>(row_tiles, static_cast<std::size_t>(cpu_linear_team_size(operation_count, DType::Q8_0))));
-#pragma omp parallel for schedule(dynamic, 1) num_threads(team_size) if (team_size > 1)
+#pragma omp parallel for schedule(static) num_threads(team_size) if (team_size > 1)
     for (int64_t tile_index = 0; tile_index < static_cast<int64_t>(row_tiles); ++tile_index)
     {
         const std::size_t first_row = static_cast<std::size_t>(tile_index) * 8;
@@ -325,14 +328,14 @@ void neon_qnk_prefill_q8_0_rows8(const uint8_t* __restrict weights,
     }
 }
 
-void neon_qnk_prefill_q8_0(const uint8_t* weights,
-                           std::size_t rows,
-                           uint32_t columns,
-                           const int8_t* activation_codes,
-                           const float* activation_scales,
-                           std::size_t token_count,
-                           float* output,
-                           std::size_t output_stride) noexcept
+static void prefill_q8_0(const uint8_t* weights,
+                         std::size_t rows,
+                         uint32_t columns,
+                         const int8_t* activation_codes,
+                         const float* activation_scales,
+                         std::size_t token_count,
+                         float* output,
+                         std::size_t output_stride) noexcept
 {
     if (!weights || !activation_codes || !activation_scales || !output
         || rows == 0 || token_count == 0 || columns == 0 || columns % 32 != 0)
@@ -433,27 +436,20 @@ void neon_qnk_prefill_q8_0(const uint8_t* weights,
     }
 }
 
-void neon_qnk_prefill_q8_rows8(DType dtype,
-                               const uint8_t* weights,
-                               std::size_t rows,
-                               uint32_t columns,
-                               const int8_t* activation_codes,
-                               const float* activation_scales,
-                               const int32_t* activation_sums,
-                               std::size_t token_count,
-                               float* output,
-                               std::size_t output_stride) noexcept
+static void prefill_q8_rows8(DType dtype, const uint8_t* weights, size_t rows, uint32_t columns,
+                             const int8_t* activation_codes, const float* activation_scales,
+                             const int32_t* activation_sums, size_t token_count,
+                             float* output, size_t output_stride) noexcept
 {
     if (!weights || !activation_codes || !activation_scales || !activation_sums || !output
         || rows == 0 || rows % 8 != 0 || token_count == 0 || columns == 0 || columns % 32 != 0)
         return;
-    const int8x16_t table = vld1q_s8(kIq4NlTable);
     const uint32_t block_count = columns / 32;
     const std::size_t block_bytes = qnk_block_bytes(dtype);
     const std::size_t row_tiles = rows / 8;
     const uint64_t operation_count = static_cast<uint64_t>(rows) * columns * token_count;
     const int team_size = static_cast<int>(std::min<std::size_t>(row_tiles, static_cast<std::size_t>(cpu_linear_team_size(operation_count, dtype))));
-#pragma omp parallel for schedule(dynamic, 1) num_threads(team_size) if (team_size > 1)
+#pragma omp parallel for schedule(static) num_threads(team_size) if (team_size > 1)
     for (int64_t tile_index = 0; tile_index < static_cast<int64_t>(row_tiles); ++tile_index)
     {
         const std::size_t first_row = static_cast<std::size_t>(tile_index) * 8;
@@ -464,58 +460,9 @@ void neon_qnk_prefill_q8_rows8(DType dtype,
             float weight_scale[8];
             float weight_additive[8];
             float weight_bias[8];
-            for (uint32_t row = 0; row < 8; ++row)
-            {
-                const uint8_t* encoded = weights
-                                         + ((first_row + row) * static_cast<std::size_t>(block_count) + block) * block_bytes;
-                switch (dtype)
-                {
-                case DType::Q4_0:
-                case DType::Q4_1:
-                {
-                    const bool affine = dtype == DType::Q4_1;
-                    const uint8x16_t packed = vld1q_u8(encoded + (affine ? 4 : 2));
-                    weight_low[row] = low_nibbles(packed);
-                    weight_high[row] = high_nibbles(packed);
-                    weight_scale[row] = load_f16(encoded);
-                    weight_additive[row] = affine ? load_f16(encoded + 2) : 0.0f;
-                    weight_bias[row] = affine ? 0.0f : 8.0f;
-                    break;
-                }
-                case DType::Q5_0:
-                case DType::Q5_1:
-                {
-                    const bool affine = dtype == DType::Q5_1;
-                    const uint8_t* high = encoded + (affine ? 4 : 2);
-                    const uint8x16_t packed = vld1q_u8(encoded + (affine ? 8 : 6));
-                    weight_low[row] = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(packed, vdupq_n_u8(0x0f)),
-                                                                   q5_high_bits(high, 0)));
-                    weight_high[row] = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(packed, 4),
-                                                                    q5_high_bits(high, 1)));
-                    weight_scale[row] = load_f16(encoded);
-                    weight_additive[row] = affine ? load_f16(encoded + 2) : 0.0f;
-                    weight_bias[row] = affine ? 0.0f : 16.0f;
-                    break;
-                }
-                case DType::IQ4NL:
-                {
-                    const uint8x16_t packed = vld1q_u8(encoded + 2);
-                    weight_low[row] = vqtbl1q_s8(table, vandq_u8(packed, vdupq_n_u8(0x0f)));
-                    weight_high[row] = vqtbl1q_s8(table, vshrq_n_u8(packed, 4));
-                    weight_scale[row] = load_f16(encoded);
-                    weight_additive[row] = 0.0f;
-                    weight_bias[row] = 0.0f;
-                    break;
-                }
-                default:
-                    weight_low[row] = vdupq_n_s8(0);
-                    weight_high[row] = vdupq_n_s8(0);
-                    weight_scale[row] = 0.0f;
-                    weight_additive[row] = 0.0f;
-                    weight_bias[row] = 0.0f;
-                    break;
-                }
-            }
+            const uint8_t* p = weights + (first_row * block_count + block) * block_bytes;
+            unpack_q8(dtype, p, block_count * block_bytes, 8, weight_low, weight_high,
+                      weight_scale, weight_additive, weight_bias);
             for (std::size_t first_token = 0; first_token < token_count; first_token += 4)
             {
                 const uint32_t token_count_tile = static_cast<uint32_t>(std::min<std::size_t>(4, token_count - first_token));
@@ -618,21 +565,14 @@ void neon_qnk_prefill_q8_rows8(DType dtype,
     }
 }
 
-void neon_qnk_prefill_q8(DType dtype,
-                         const uint8_t* weights,
-                         std::size_t rows,
-                         uint32_t columns,
-                         const int8_t* activation_codes,
-                         const float* activation_scales,
-                         const int32_t* activation_sums,
-                         std::size_t token_count,
-                         float* output,
-                         std::size_t output_stride) noexcept
+static void prefill_q8(DType dtype, const uint8_t* weights, size_t rows, uint32_t columns,
+                       const int8_t* activation_codes, const float* activation_scales,
+                       const int32_t* activation_sums, size_t token_count,
+                       float* output, size_t output_stride) noexcept
 {
     if (!weights || !activation_codes || !activation_scales || !activation_sums || !output
         || rows == 0 || token_count == 0 || columns == 0 || columns % 32 != 0)
         return;
-    const int8x16_t table = vld1q_s8(kIq4NlTable);
     const uint32_t block_count = columns / 32;
     const std::size_t block_bytes = qnk_block_bytes(dtype);
     const std::size_t row_tiles = (rows + 3) / 4;
@@ -650,58 +590,9 @@ void neon_qnk_prefill_q8(DType dtype,
             float weight_scale[4];
             float weight_additive[4];
             float weight_bias[4];
-            for (uint32_t row = 0; row < row_count; ++row)
-            {
-                const uint8_t* encoded = weights
-                                         + ((first_row + row) * static_cast<std::size_t>(block_count) + block) * block_bytes;
-                switch (dtype)
-                {
-                case DType::Q4_0:
-                case DType::Q4_1:
-                {
-                    const bool affine = dtype == DType::Q4_1;
-                    const uint8x16_t packed = vld1q_u8(encoded + (affine ? 4 : 2));
-                    weight_low[row] = low_nibbles(packed);
-                    weight_high[row] = high_nibbles(packed);
-                    weight_scale[row] = load_f16(encoded);
-                    weight_additive[row] = affine ? load_f16(encoded + 2) : 0.0f;
-                    weight_bias[row] = affine ? 0.0f : 8.0f;
-                    break;
-                }
-                case DType::Q5_0:
-                case DType::Q5_1:
-                {
-                    const bool affine = dtype == DType::Q5_1;
-                    const uint8_t* high = encoded + (affine ? 4 : 2);
-                    const uint8x16_t packed = vld1q_u8(encoded + (affine ? 8 : 6));
-                    weight_low[row] = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(packed, vdupq_n_u8(0x0f)),
-                                                                   q5_high_bits(high, 0)));
-                    weight_high[row] = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(packed, 4),
-                                                                    q5_high_bits(high, 1)));
-                    weight_scale[row] = load_f16(encoded);
-                    weight_additive[row] = affine ? load_f16(encoded + 2) : 0.0f;
-                    weight_bias[row] = affine ? 0.0f : 16.0f;
-                    break;
-                }
-                case DType::IQ4NL:
-                {
-                    const uint8x16_t packed = vld1q_u8(encoded + 2);
-                    weight_low[row] = vqtbl1q_s8(table, vandq_u8(packed, vdupq_n_u8(0x0f)));
-                    weight_high[row] = vqtbl1q_s8(table, vshrq_n_u8(packed, 4));
-                    weight_scale[row] = load_f16(encoded);
-                    weight_additive[row] = 0.0f;
-                    weight_bias[row] = 0.0f;
-                    break;
-                }
-                default:
-                    weight_low[row] = vdupq_n_s8(0);
-                    weight_high[row] = vdupq_n_s8(0);
-                    weight_scale[row] = 0.0f;
-                    weight_additive[row] = 0.0f;
-                    weight_bias[row] = 0.0f;
-                    break;
-                }
-            }
+            const uint8_t* p = weights + (first_row * block_count + block) * block_bytes;
+            unpack_q8(dtype, p, block_count * block_bytes, row_count, weight_low, weight_high,
+                      weight_scale, weight_additive, weight_bias);
             for (std::size_t first_token = 0; first_token < token_count; first_token += 4)
             {
                 const uint32_t token_count_tile = static_cast<uint32_t>(std::min<std::size_t>(4, token_count - first_token));
@@ -768,6 +659,29 @@ void neon_qnk_prefill_q8(DType dtype,
             }
         }
     }
+}
+
+void neon_qnk_prefill_q8(DType dtype,
+                         const uint8_t* weights,
+                         std::size_t rows,
+                         uint32_t columns,
+                         const int8_t* activation_codes,
+                         const float* activation_scales,
+                         const int32_t* activation_sums,
+                         std::size_t token_count,
+                         float* output,
+                         std::size_t output_stride) noexcept
+{
+    if (dtype == DType::Q8_0)
+    {
+        const auto gemm = rows % 8 ? prefill_q8_0 : prefill_q8_0_rows8;
+        gemm(weights, rows, columns, activation_codes, activation_scales, token_count, output, output_stride);
+        return;
+    }
+
+    const auto gemm = rows % 8 ? prefill_q8 : prefill_q8_rows8;
+    gemm(dtype, weights, rows, columns, activation_codes, activation_scales, activation_sums,
+         token_count, output, output_stride);
 }
 
 } // namespace moe

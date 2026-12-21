@@ -266,6 +266,13 @@ void avx2_qnk_q8_quant(const float* source,
                        float* scales,
                        int32_t* sums,
                        uint32_t columns) noexcept;
+void avx2_q8_0_gemm(const uint8_t* weights, size_t rows, uint32_t cols,
+                    const int8_t* codes, const float* scales, size_t tokens,
+                    float* output, size_t stride) noexcept;
+void avx512_q8_0_gemm(const uint8_t* weights, size_t rows, uint32_t cols,
+                      const int8_t* codes, const float* scales, size_t tokens,
+                      float* output, size_t stride) noexcept;
+
 float avx2_qnk_q8_row(DType dtype,
                       const uint8_t* weights,
                       size_t block_stride,
@@ -293,6 +300,10 @@ float avx2_qnk_q8k_row(DType dtype,
                        const uint8_t* q8_blocks) noexcept;
 float avx512_qnk_dot_block(DType dtype, const uint8_t* block, const float* input) noexcept;
 bool avx512_qnk_dequantize_block_256(DType dtype, const uint8_t* block, float* output) noexcept;
+void avx512_qnk_q8_row_multi(DType dtype, const uint8_t* weights, size_t block_stride,
+                             uint32_t block_count, const int8_t* const* input_rows,
+                             const float* input_scales, const int32_t* input_sums,
+                             size_t token_count, float* output, size_t output_stride) noexcept;
 void avx512_qnk_q8k_quantize(const float* source, uint8_t* output, uint32_t columns) noexcept;
 // VNNI counterpart; falls back to the AVX2 kernel for unknown dtypes.
 float avx512_qnk_q8k_row(DType dtype,

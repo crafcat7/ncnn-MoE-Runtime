@@ -126,7 +126,7 @@ bool QsaAttentionWork_vulkan::commit()
     record_standard_cache_transaction_rows(cache, rows);
     // The device is authoritative; there is no duplicate CPU prefix.
     cache.keys.clear();
-    cache.bf16.clear();
+    cache.bf16.reset();
     cache.qsa.reset();
 
     auto& counters = cache.qsa_device_state->context->runtime_state();

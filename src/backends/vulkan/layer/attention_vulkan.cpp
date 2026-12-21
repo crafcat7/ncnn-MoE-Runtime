@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -656,7 +657,7 @@ static bool fill_promotion_stage(ncnn::VkMat& key_staging, ncnn::VkMat& value_st
 
     const size_t capacity_elements = static_cast<size_t>(cache.capacity_tokens) * columns;
     const bool bfloat16 = cache.dtype == DType::BFloat16;
-    if ((bfloat16 && cache.bf16.size() / 2 < capacity_elements)
+    if ((bfloat16 && !cache.bf16)
         || (!bfloat16 && cache.keys.size() / 2 < capacity_elements)
         || !create_staging(key_staging, static_cast<int>(config.head_dimension),
                            static_cast<int>(cache.token_count), static_cast<int>(config.kv_head_count),
@@ -669,15 +670,17 @@ static bool fill_promotion_stage(ncnn::VkMat& key_staging, ncnn::VkMat& value_st
     ncnn::Mat key_mapped = key_staging.mapped();
     ncnn::Mat value_mapped = value_staging.mapped();
 
+    const size_t step = cache.head_width ? cache.head_width : columns;
+    const size_t pitch = cache.head_width ? cache.capacity_tokens * step : config.head_dimension;
     for (uint32_t head = 0; head < config.kv_head_count; ++head)
     {
         ncnn::Mat key_channel = key_mapped.channel(static_cast<int>(head));
         ncnn::Mat value_channel = value_mapped.channel(static_cast<int>(head));
-        const size_t head_offset = static_cast<size_t>(head) * config.head_dimension;
+        const size_t head_offset = static_cast<size_t>(head) * pitch;
         for (uint64_t token = 0; token < cache.token_count; ++token)
         {
             const uint64_t slot = (cache.first_slot + token) % cache.capacity_tokens;
-            const size_t source_offset = static_cast<size_t>(slot) * columns + head_offset;
+            const size_t source_offset = static_cast<size_t>(slot) * step + head_offset;
             float* key_row = key_channel.row<float>(static_cast<int>(token));
             float* value_row = value_channel.row<float>(static_cast<int>(token));
             if (bfloat16)
@@ -2148,12 +2151,13 @@ bool AttentionWork_vulkan::commit() noexcept
         return false;
     auto& cache = *d->cache;
     std::vector<float>{}.swap(cache.keys);
-    std::vector<uint16_t>{}.swap(cache.bf16);
+    cache.bf16.reset();
     cache.start_position = d->previous_start + d->dropped_tokens;
     cache.token_count = d->retained_tokens;
     cache.first_slot = d->next_first_slot;
     cache.capacity_tokens = d->retained_tokens == 0 ? 0 : d->ring_capacity;
     cache.columns = d->columns;
+    cache.head_width = 0;
     cache.dtype = d->dtype;
     if (d->retained_tokens == 0)
         cache.vulkan_attention_cache.reset();
@@ -3064,10 +3068,10 @@ bool Attention_vulkan::materialize_device_cache(LayerCache& cache) const
             const size_t element_count = static_cast<size_t>(cache.token_count) * columns;
             if (cache.dtype == DType::BFloat16)
             {
-                if (element_count > cache.bf16.max_size() / 2)
+                if (element_count > std::numeric_limits<std::ptrdiff_t>::max() / (2 * sizeof(uint16_t)))
                     break;
-                std::vector<uint16_t> keys(2 * element_count);
-                uint16_t* values = keys.data() + element_count;
+                std::unique_ptr<uint16_t[]> keys(new uint16_t[2 * element_count]);
+                uint16_t* values = keys.get() + element_count;
                 for (uint32_t head = 0; head < config.kv_head_count; ++head)
                 {
                     const ncnn::Mat key_channel = key_mapped.channel(head);
@@ -3076,7 +3080,7 @@ bool Attention_vulkan::materialize_device_cache(LayerCache& cache) const
                     const ncnn::Mat value_float_channel = value_float_source->channel(head);
                     for (uint64_t token = 0; token < cache.token_count; ++token)
                     {
-                        uint16_t* key_destination = keys.data() + static_cast<size_t>(token) * columns
+                        uint16_t* key_destination = keys.get() + static_cast<size_t>(token) * columns
                                                     + static_cast<size_t>(head) * config.head_dimension;
                         uint16_t* value_destination = values + static_cast<size_t>(token) * columns
                                                       + static_cast<size_t>(head) * config.head_dimension;
@@ -3100,6 +3104,7 @@ bool Attention_vulkan::materialize_device_cache(LayerCache& cache) const
                     }
                 }
                 cache.bf16 = std::move(keys);
+                cache.head_width = 0;
                 std::vector<float>{}.swap(cache.keys);
             }
             else if (cache.dtype == DType::Float32)
@@ -3123,7 +3128,7 @@ bool Attention_vulkan::materialize_device_cache(LayerCache& cache) const
                     }
                 }
                 cache.keys = std::move(keys);
-                std::vector<uint16_t>{}.swap(cache.bf16);
+                cache.bf16.reset();
             }
             else
             {
@@ -3593,6 +3598,7 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const Attention
                 cache.first_slot = work.next_first_slot;
                 cache.capacity_tokens = work.retained_tokens == 0 ? 0 : cache.capacity_tokens;
                 cache.columns = config.kv_head_count * config.head_dimension;
+                cache.head_width = 0;
                 cache.dtype = config.kv_cache_dtype;
                 cache.vulkan_attention_cache = work.retained_tokens == 0 ? nullptr : work.next_cache;
                 cache.device_allocated_size = work.allocated_cache_size;

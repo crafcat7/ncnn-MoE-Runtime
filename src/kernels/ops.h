@@ -18,7 +18,6 @@ namespace ncnn {
 namespace moe {
 
 struct CompiledOperator;
-struct QnkQ8Input;
 
 struct Mxfp4Task
 {
@@ -38,10 +37,6 @@ struct Mxfp4Scratch
 {
     std::vector<ActivationBuffer> activated;
     std::vector<ActivationBuffer> linear;
-    // Temporary full gate/up output used when the immutable MXFP4 weights
-    // have a persistent 4/8-row Q8 packed sidecar.  The sidecar itself lives
-    // on the compiled operator owner; these buffers are reused by the
-    // caller's scratch.
     std::vector<ActivationBuffer> packed_gate_up;
     std::vector<Mxfp4Q8Batch> q8_inputs;
     std::vector<size_t> q8_input_owner;
@@ -50,13 +45,10 @@ struct Mxfp4Scratch
     std::vector<ActivationBuffer> unique_output;
     std::vector<std::vector<uint32_t>> unique_row_maps;
     std::vector<Mxfp4Task> effective_tasks;
-    std::vector<uint32_t> physical_input_rows;
     std::vector<uint32_t> representatives;
     std::vector<uint64_t> representative_hashes;
-    std::vector<uint8_t> q8_down_enabled;
-    std::vector<uint8_t> q8_gate_packed;
-    std::vector<const Mxfp4Q8PackedMatrix*> q8_down_packed;
-    std::vector<Mxfp4Q8PackedMatrix> q8_down_fallback;
+    std::vector<const Mxfp4Q8PackedMatrix*> gate_pack;
+    std::vector<const Mxfp4Q8PackedMatrix*> down_pack;
 };
 
 NCNN_MOE_NODISCARD float scaled_silu(float value,
@@ -72,14 +64,13 @@ void forward_embedding(const TensorData& embedding, Span<const int32_t> input_id
 NCNN_MOE_NODISCARD ActivationBuffer forward_linear(const TensorData& matrix, const ActivationBuffer& input, uint64_t optimization_flags, const CompiledOperator* op = nullptr, ExecutionBackend backend = ExecutionBackend::Cpu);
 // A quantized input scratch, when supplied, must not alias input or output.
 // Float32 scratch also holds gathered inputs for quantized column permutations.
-void forward_linear(const TensorData& matrix, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op = nullptr, ExecutionBackend backend = ExecutionBackend::Cpu, ActivationBuffer* quantized_input_scratch = nullptr, QnkQ8Input* q8_input = nullptr);
+void forward_linear(const TensorData& matrix, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op = nullptr, ExecutionBackend backend = ExecutionBackend::Cpu, ActivationBuffer* quantized_input_scratch = nullptr);
 NCNN_MOE_NODISCARD bool forward_linear(std::initializer_list<const TensorData*> matrices,
                                        const ActivationBuffer& input,
                                        std::initializer_list<ActivationBuffer*> outputs,
                                        uint64_t optimization_flags,
                                        std::initializer_list<const CompiledOperator*> ops = {},
-                                       ActivationBuffer* quantized_input_scratch = nullptr,
-                                       QnkQ8Input* q8_input = nullptr);
+                                       ActivationBuffer* quantized_input_scratch = nullptr);
 NCNN_MOE_NODISCARD bool forward_linear_rms_norm_float8(const TensorData& matrix,
                                                        const ActivationBuffer& input,
                                                        const TensorData& norm_weight,
@@ -89,7 +80,7 @@ NCNN_MOE_NODISCARD bool forward_linear_rms_norm_float8(const TensorData& matrix,
                                                        const CompiledOperator* op = nullptr,
                                                        ActivationBuffer* quantized_input_scratch = nullptr);
 NCNN_MOE_NODISCARD ActivationBuffer forward_linear(const TensorData& matrix, const TensorData& bias, const ActivationBuffer& input, uint64_t optimization_flags, const CompiledOperator* op = nullptr, ExecutionBackend backend = ExecutionBackend::Cpu);
-void forward_linear(const TensorData& matrix, const TensorData& bias, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op = nullptr, ExecutionBackend backend = ExecutionBackend::Cpu, ActivationBuffer* quantized_input_scratch = nullptr, QnkQ8Input* q8_input = nullptr);
+void forward_linear(const TensorData& matrix, const TensorData& bias, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, const CompiledOperator* op = nullptr, ExecutionBackend backend = ExecutionBackend::Cpu, ActivationBuffer* quantized_input_scratch = nullptr);
 NCNN_MOE_NODISCARD bool forward_gate_up_float8(const TensorData& gate, const TensorData& up, const ActivationBuffer& input,
                                                ExpertActivation activation, float activation_limit, ActivationBuffer& output, uint64_t optimization_flags,
                                                const CompiledOperator* gate_executable = nullptr,

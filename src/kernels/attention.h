@@ -4,7 +4,6 @@
 #include "activationbuffer.h"
 
 #include "graph/layerplan.h"
-#include "kernels/qnk.h"
 #include "ncnn/moe/result.h"
 #include "storage/weightstore.h"
 #include "ncnn/moe/compat.h"
@@ -98,7 +97,6 @@ struct AttentionScratch
     float rope_cache_factor = 0.0f;
     float rope_cache_ntk_alpha = 0.0f;
     float rope_cache_ntk_beta = 0.0f;
-    QnkQ8Input q8;
 
     std::unique_ptr<QsaScratch> qsa;
     std::unique_ptr<LatentScratch> mla;

@@ -1111,13 +1111,5 @@ float qnk_dot_block(DType dtype, const uint8_t* block, const float* input) noexc
     return float_dot(decoded, input, block_size);
 }
 
-void qnk_q8k_quantize(const float* source, uint8_t* output, uint32_t columns) noexcept
-{
-    if (!source || !output || columns == 0 || columns % qnk_block_elements != 0)
-        return;
-    if (cpu_micro_ops().qnk_q8k_quantize != nullptr)
-        cpu_micro_ops().qnk_q8k_quantize(source, output, columns);
-}
-
 } // namespace moe
 } // namespace ncnn

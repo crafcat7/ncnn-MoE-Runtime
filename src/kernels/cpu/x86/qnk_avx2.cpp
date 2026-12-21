@@ -25,16 +25,11 @@
         const int8_t* block_input = input + static_cast<size_t>(block) * 32;                          \
         QnKQ8BlockCodes codes;                                                                        \
         DECODE_EXPR;                                                                                  \
-        __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input));                  \
-        __m128i i1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input + 16));             \
+        const __m256i w = _mm256_set_m128i(codes.second, codes.first);                                \
+        __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block_input));                \
         if (SIGNED)                                                                                   \
-        {                                                                                             \
-            i0 = _mm_sign_epi8(i0, codes.sign_first);                                                 \
-            i1 = _mm_sign_epi8(i1, codes.sign_second);                                                \
-        }                                                                                             \
-        const __m128i p0 = _mm_maddubs_epi16(codes.first, i0);                                        \
-        const __m128i p1 = _mm_maddubs_epi16(codes.second, i1);                                       \
-        const __m256i isum = _mm256_set_m128i(_mm_madd_epi16(p1, unit), _mm_madd_epi16(p0, unit));    \
+            x = _mm256_sign_epi8(x, _mm256_set_m128i(codes.sign_second, codes.sign_first));           \
+        const __m256i isum = _mm256_madd_epi16(_mm256_maddubs_epi16(w, x), _mm256_set1_epi16(1));     \
         const float iscale = input_scales[block];                                                     \
         accumulator = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum), _mm256_set1_ps(codes.scale * iscale), \
                                       accumulator);                                                   \
@@ -55,16 +50,11 @@
         for (size_t token = 0; token < token_count; ++token)                                                  \
         {                                                                                                     \
             const int8_t* block_input = input_rows[token] + static_cast<size_t>(block) * 32;                  \
-            __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input));                      \
-            __m128i i1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block_input + 16));                 \
+            const __m256i w = _mm256_set_m128i(codes.second, codes.first);                                    \
+            __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block_input));                    \
             if (SIGNED)                                                                                       \
-            {                                                                                                 \
-                i0 = _mm_sign_epi8(i0, codes.sign_first);                                                     \
-                i1 = _mm_sign_epi8(i1, codes.sign_second);                                                    \
-            }                                                                                                 \
-            const __m128i p0 = _mm_maddubs_epi16(codes.first, i0);                                            \
-            const __m128i p1 = _mm_maddubs_epi16(codes.second, i1);                                           \
-            const __m256i isum = _mm256_set_m128i(_mm_madd_epi16(p1, unit), _mm_madd_epi16(p0, unit));        \
+                x = _mm256_sign_epi8(x, _mm256_set_m128i(codes.sign_second, codes.sign_first));               \
+            const __m256i isum = _mm256_madd_epi16(_mm256_maddubs_epi16(w, x), _mm256_set1_epi16(1));         \
             const float iscale = input_scales[token * block_count + block];                                   \
             accumulators[token] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum),                                   \
                                                   _mm256_set1_ps(codes.scale * iscale),                       \
@@ -798,7 +788,6 @@ float avx2_qnk_q8_row(DType dtype,
         return avx2_nvfp4_q8_row(weights, block_stride, block_count, input, input_scales);
 
     const __m128i iq4_table = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iq4_nl_values));
-    const __m128i unit = _mm_set1_epi16(1);
     __m256 accumulator = _mm256_setzero_ps();
     float correction = 0.0f;
 
@@ -831,7 +820,6 @@ void avx2_qnk_q8_row_multi(DType dtype,
         return;
     }
     const __m128i iq4_table = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iq4_nl_values));
-    const __m128i unit = _mm_set1_epi16(1);
     __m256 accumulators[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
                               _mm256_setzero_ps(), _mm256_setzero_ps()};
     float corrections[4] = {};
@@ -1934,6 +1922,68 @@ float avx2_qnk_q8k_row(DType dtype,
     case DType::IQ3XXS: NCNN_MOE_Q8K_LOOP(dot_iq3xxs_q8k);
     case DType::IQ3S: NCNN_MOE_Q8K_LOOP(dot_iq3s_q8k);
     default: return 0.0f;
+    }
+}
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx2,fma,f16c"))), apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC target("avx2,fma,f16c")
+#endif
+
+void avx2_q8_0_gemm(const uint8_t* weights, size_t rows, uint32_t cols,
+                    const int8_t* codes, const float* scales, size_t tokens,
+                    float* output, size_t stride) noexcept
+{
+    const size_t blocks = cols / 32;
+    for (size_t r = 0; r < rows; ++r)
+    {
+        const uint8_t* row = weights + r * blocks * 34;
+        size_t t = 0;
+        for (; t + 4 <= tokens; t += 4)
+        {
+            __m256 sum[4] = {};
+            for (size_t b = 0; b < blocks; ++b)
+            {
+                const uint8_t* p = row + b * 34;
+                const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 2));
+                const __m256i mag = _mm256_abs_epi8(w);
+                const float d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(qnk_x86_load_u16(p))));
+                for (size_t j = 0; j < 4; ++j)
+                {
+                    const size_t k = (t + j) * blocks + b;
+                    const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + k * 32));
+                    const __m256i pairs = _mm256_maddubs_epi16(mag, _mm256_sign_epi8(x, w));
+                    const __m256i dot = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+                    sum[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(d * scales[k]), sum[j]);
+                }
+            }
+            for (size_t j = 0; j < 4; ++j)
+                output[(t + j) * stride + r] = horizontal_sum(sum[j]);
+        }
+        for (; t < tokens; ++t)
+        {
+            __m256 sum = _mm256_setzero_ps();
+            for (size_t b = 0; b < blocks; ++b)
+            {
+                const uint8_t* p = row + b * 34;
+                const size_t k = t * blocks + b;
+                const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 2));
+                const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(codes + k * 32));
+                const __m256i pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w));
+                const __m256i dot = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+                const float d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(qnk_x86_load_u16(p))));
+                sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(d * scales[k]), sum);
+            }
+            output[t * stride + r] = horizontal_sum(sum);
+        }
     }
 }
 

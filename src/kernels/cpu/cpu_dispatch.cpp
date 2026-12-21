@@ -1,6 +1,7 @@
 #include "kernels/cpu/cpu_ops.h"
 
 #include "engine/cpu.h"
+#include "kernels/ops.h"
 #include "kernels/cpu/ncnn/ncnn_macro.h"
 #include "ncnn/moe/runtime.h"
 
@@ -24,11 +25,9 @@ struct CpuDispatchState
 static int row_team_size(size_t rows) noexcept
 {
 #if defined(_OPENMP)
-    if (omp_in_parallel() != 0)
+    if (rows < 2 || omp_in_parallel())
         return 1;
-    const int64_t n = static_cast<int64_t>(rows);
-    const int64_t limit = static_cast<int64_t>(cpu_openmp_thread_limit());
-    return static_cast<int>(std::min(std::max<int64_t>(1, n), std::max<int64_t>(1, limit)));
+    return static_cast<int>(std::min<size_t>(rows, cpu_linear_num_threads()));
 #else
     (void)rows;
     return 1;

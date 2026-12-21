@@ -1,6 +1,5 @@
 #include "attention.h"
 #include "attention_internal.h"
-#include "qnk.h"
 
 #include "engine/cpu.h"
 #include "fastmath.h"
@@ -22,6 +21,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -205,37 +205,49 @@ static uint64_t next_capacity(uint64_t current, uint64_t required)
 static void resize_cache(LayerCache& cache, uint64_t capacity)
 {
     const bool bf16 = cache.dtype == DType::BFloat16;
-    const size_t limit = bf16 ? cache.bf16.max_size() : cache.keys.max_size();
+    const size_t limit = bf16 ? std::numeric_limits<std::ptrdiff_t>::max() / sizeof(uint16_t) : cache.keys.max_size();
     if (!cache.columns || capacity > limit / 2 / cache.columns)
         throw std::length_error("KV cache size overflows");
 
-    const size_t count = static_cast<size_t>(capacity) * cache.columns;
-    const auto copy_planes = [&](void* dst, const void* src, size_t element_size) {
-        if (!cache.token_count)
-            return;
-        const size_t row_bytes = cache.columns * element_size;
-        const size_t offset = static_cast<size_t>(cache.first_slot) * row_bytes;
-        const size_t size = static_cast<size_t>(cache.token_count) * row_bytes;
-        const size_t stride = static_cast<size_t>(cache.capacity_tokens) * row_bytes;
-        const size_t first = std::min(size, stride - offset);
-        for (size_t plane = 0; plane < 2; ++plane)
-        {
-            const unsigned char* from = static_cast<const unsigned char*>(src) + plane * stride;
-            unsigned char* to = static_cast<unsigned char*>(dst) + plane * count * element_size;
-            std::memcpy(to, from + offset, first);
-            std::memcpy(to + first, from, size - first);
-        }
-    };
+    const size_t count = 2 * static_cast<size_t>(capacity) * cache.columns;
+    const size_t width = cache.head_width ? cache.head_width : cache.columns;
+    const size_t planes = 2 * (cache.columns / width);
+    const size_t offset = static_cast<size_t>(cache.first_slot) * width;
+    const size_t size = static_cast<size_t>(cache.token_count) * width;
+    const size_t stride = static_cast<size_t>(cache.capacity_tokens) * width;
+    const size_t first = std::min(size, stride - offset);
     if (bf16)
     {
-        std::vector<uint16_t> next(2 * count);
-        copy_planes(next.data(), cache.bf16.data(), sizeof(uint16_t));
+        // Copy live KV heads independently. Leave spare pages untouched.
+        std::unique_ptr<uint16_t[]> next(new uint16_t[count]);
+        if (size)
+        {
+#if defined(_OPENMP)
+            const int threads = static_cast<int>(std::min<size_t>(planes, cpu_linear_team_size(size * planes, cache.dtype)));
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+#endif
+            for (int64_t p = 0; p < static_cast<int64_t>(planes); ++p)
+            {
+                const uint16_t* src = cache.bf16.get() + p * stride;
+                uint16_t* dst = next.get() + p * static_cast<size_t>(capacity) * width;
+                std::copy_n(src + offset, first, dst);
+                std::copy_n(src, size - first, dst + first);
+            }
+        }
         cache.bf16.swap(next);
     }
     else
     {
-        std::vector<float> next(2 * count);
-        copy_planes(next.data(), cache.keys.data(), sizeof(float));
+        std::vector<float> next;
+        next.reserve(count);
+        for (size_t plane = 0; size && plane < planes; ++plane)
+        {
+            const float* src = cache.keys.data() + plane * stride;
+            next.insert(next.end(), src + offset, src + offset + first);
+            next.insert(next.end(), src, src + (size - first));
+            next.resize((plane + 1) * static_cast<size_t>(capacity) * width);
+        }
+        next.resize(count);
         cache.keys.swap(next);
     }
     cache.first_slot = 0;
@@ -253,20 +265,28 @@ static void append_cache(LayerCache& cache, const ActivationBuffer& key, const A
 
     const size_t columns = cache.columns;
     const size_t stride = static_cast<size_t>(cache.capacity_tokens) * columns;
-    size_t offset = static_cast<size_t>(cache_slot(cache, cache.token_count)) * columns;
+    const size_t slot = static_cast<size_t>(cache_slot(cache, cache.token_count));
     if (cache.dtype == DType::BFloat16)
     {
-        for (size_t i = 0; i < key.rows(); ++i)
+        const uint32_t width = cache.head_width ? cache.head_width : cache.columns;
+        const size_t pitch = static_cast<size_t>(cache.capacity_tokens) * width;
+        for (size_t col = 0; col < columns; col += width)
         {
-            float_to_bfloat16_array(cache.bf16.data() + offset, key.row(i), cache.columns);
-            float_to_bfloat16_array(cache.bf16.data() + stride + offset, value.row(i), cache.columns);
-            offset += columns;
-            if (offset == stride)
-                offset = 0;
+            uint16_t* dst = cache.bf16.get() + col * cache.capacity_tokens;
+            size_t offset = slot * width;
+            for (size_t i = 0; i < key.rows(); ++i)
+            {
+                float_to_bfloat16_array(dst + offset, key.row(i) + col, width);
+                float_to_bfloat16_array(dst + stride + offset, value.row(i) + col, width);
+                offset += width;
+                if (offset == pitch)
+                    offset = 0;
+            }
         }
     }
     else
     {
+        const size_t offset = slot * columns;
         const size_t size = key.rows() * columns;
         const size_t first = std::min(size, stride - offset);
         float* keys = cache.keys.data();
@@ -300,7 +320,7 @@ static void trim_sliding_cache(LayerCache& cache, const AttentionBlockPlan& plan
         resize_cache(cache, target_capacity);
 }
 
-static void attention_linear_into(const WeightStore& weights, const CompiledOperatorTable& operators, TensorHandle matrix, TensorHandle bias, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, ExecutionBackend backend, ActivationBuffer* quantized_input, QnkQ8Input* q8_input)
+static void attention_linear_into(const WeightStore& weights, const CompiledOperatorTable& operators, TensorHandle matrix, TensorHandle bias, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, ExecutionBackend backend, ActivationBuffer* quantized_input)
 {
     const TensorData& weight = weights.at(matrix);
     const bool needs_input_scratch = !weight.input_column_indices.empty()
@@ -312,11 +332,11 @@ static void attention_linear_into(const WeightStore& weights, const CompiledOper
                                     : nullptr;
     if (bias == invalid_tensor_handle)
     {
-        forward_linear(weight, input, output, optimization_flags, operators.find_weight(matrix), backend, scratch, q8_input);
+        forward_linear(weight, input, output, optimization_flags, operators.find_weight(matrix), backend, scratch);
     }
     else
     {
-        forward_linear(weight, weights.at(bias), input, output, optimization_flags, operators.find_weight(matrix), backend, scratch, q8_input);
+        forward_linear(weight, weights.at(bias), input, output, optimization_flags, operators.find_weight(matrix), backend, scratch);
     }
 }
 
@@ -424,7 +444,7 @@ static Result<void> project_and_append_qsa_keys(const WeightStore& weights,
     ActivationBuffer& query_key = scratch.qsa->query_key;
     attention_linear_into(weights, operators, plan.qsa_query_key_weight,
                           invalid_tensor_handle, normalized, query_key,
-                          optimization_flags, ExecutionBackend::Cpu, quantized_input, nullptr);
+                          optimization_flags, ExecutionBackend::Cpu, quantized_input);
     const uint32_t query_columns = plan.index_head_count * plan.index_head_dimension;
     const uint32_t ratio = plan.compression_ratio;
     const uint32_t rope_dimension = plan.rope_head_dimension == 0
@@ -707,8 +727,8 @@ Result<void> append_attention_context(const WeightStore& weights,
                                  operators.find_weight(plan.value_weight)},
                                 quantized_input))
     {
-        attention_linear_into(weights, operators, plan.key_weight, plan.key_bias, *normalized, key, optimization_flags, backend, quantized_input, nullptr);
-        attention_linear_into(weights, operators, plan.value_weight, plan.value_bias, *normalized, value, optimization_flags, backend, quantized_input, nullptr);
+        attention_linear_into(weights, operators, plan.key_weight, plan.key_bias, *normalized, key, optimization_flags, backend, quantized_input);
+        attention_linear_into(weights, operators, plan.value_weight, plan.value_bias, *normalized, value, optimization_flags, backend, quantized_input);
     }
 
     if (has_flag(plan.flags, AttentionBlockQueryKeyNorm))
@@ -818,24 +838,6 @@ Result<void> forward_attention(const WeightStore& weights,
     ActivationBuffer& fused_qkv = scratch.fused_qkv;
     const CompiledOperator& fused_qkv_gate_operator = operators.at(plan.fused_qkv_gate_bfloat16_operator);
     const CompiledOperator& fused_qkv_operator = operators.at(plan.fused_qkv_operator);
-    // Reuse AttentionScratch::q8 across layers to avoid per-layer heap allocations.
-    QnkQ8Input& q8 = scratch.q8;
-    q8.source = nullptr;
-    q8.rows = 0;
-    q8.columns = 0;
-    if (hidden.rows() > 0 && backend == ExecutionBackend::Cpu && qnk_q8_enabled(optimization_flags))
-    {
-        const DType qkv_dtypes[3] = {weights.at(plan.query_weight).dtype,
-                                     weights.at(plan.key_weight).dtype,
-                                     weights.at(plan.value_weight).dtype};
-        const bool all_q8 = qnk_q8_act(qkv_dtypes, 3, true);
-        const bool all_k = qnk_has_q8k(qkv_dtypes[0]) && qnk_has_q8k(qkv_dtypes[1]) && qnk_has_q8k(qkv_dtypes[2]);
-        const bool all_q8_0 = qnk_q8_0_activation_dtype(qkv_dtypes[0])
-                              && qnk_q8_0_activation_dtype(qkv_dtypes[1])
-                              && qnk_q8_0_activation_dtype(qkv_dtypes[2]);
-        if (all_q8 && (all_k || all_q8_0))
-            qnk_quantize_input(*normalized, q8, all_k);
-    }
     bool gate_ready = backend == ExecutionBackend::Vulkan
                       && fused_qkv_gate_operator.dense
                       && fused_qkv_gate_operator.dense->forward(*normalized, fused_qkv);
@@ -871,11 +873,12 @@ Result<void> forward_attention(const WeightStore& weights,
     }
     else
     {
-        gate_ready = backend == ExecutionBackend::Cpu
-                     && has_flag(plan.flags, AttentionBlockOutputGate)
-                     && plan.query_bias == invalid_tensor_handle
-                     && plan.key_bias == invalid_tensor_handle
-                     && plan.value_bias == invalid_tensor_handle
+        const bool cpu = backend == ExecutionBackend::Cpu;
+        const bool gate = has_flag(plan.flags, AttentionBlockOutputGate);
+        const bool qkv = cpu && plan.query_bias == invalid_tensor_handle
+                         && plan.key_bias == invalid_tensor_handle
+                         && plan.value_bias == invalid_tensor_handle;
+        gate_ready = qkv && gate
                      && forward_linear({&weights.at(plan.query_weight),
                                         &weights.at(plan.key_weight),
                                         &weights.at(plan.value_weight),
@@ -887,11 +890,20 @@ Result<void> forward_attention(const WeightStore& weights,
                                         operators.find_weight(plan.key_weight),
                                         operators.find_weight(plan.value_weight),
                                         operators.find_weight(plan.output_gate_weight)},
-                                       quantized_input, &q8);
-        if (!gate_ready)
+                                       quantized_input);
+        const bool ready = gate_ready
+                           || (qkv && !gate
+                               && forward_linear({&weights.at(plan.query_weight),
+                                                  &weights.at(plan.key_weight),
+                                                  &weights.at(plan.value_weight)},
+                                                 *normalized, {&query, &key, &value}, optimization_flags,
+                                                 {operators.find_weight(plan.query_weight),
+                                                  operators.find_weight(plan.key_weight),
+                                                  operators.find_weight(plan.value_weight)},
+                                                 quantized_input));
+        if (!ready)
         {
-            gate_ready = backend == ExecutionBackend::Cpu
-                         && has_flag(plan.flags, AttentionBlockOutputGate)
+            gate_ready = cpu && gate
                          && plan.query_bias == invalid_tensor_handle
                          && forward_linear({&weights.at(plan.query_weight),
                                             &weights.at(plan.output_gate_weight)},
@@ -899,9 +911,9 @@ Result<void> forward_attention(const WeightStore& weights,
                                            {&query, &scratch.gate}, optimization_flags,
                                            {operators.find_weight(plan.query_weight),
                                             operators.find_weight(plan.output_gate_weight)},
-                                           quantized_input, &q8);
+                                           quantized_input);
             if (!gate_ready)
-                attention_linear_into(weights, operators, plan.query_weight, plan.query_bias, *normalized, query, optimization_flags, backend, quantized_input, &q8);
+                attention_linear_into(weights, operators, plan.query_weight, plan.query_bias, *normalized, query, optimization_flags, backend, quantized_input);
             if (backend != ExecutionBackend::Cpu
                 || plan.key_bias != invalid_tensor_handle
                 || plan.value_bias != invalid_tensor_handle
@@ -914,8 +926,8 @@ Result<void> forward_attention(const WeightStore& weights,
                                     operators.find_weight(plan.value_weight)},
                                    quantized_input))
             {
-                attention_linear_into(weights, operators, plan.key_weight, plan.key_bias, *normalized, key, optimization_flags, backend, quantized_input, &q8);
-                attention_linear_into(weights, operators, plan.value_weight, plan.value_bias, *normalized, value, optimization_flags, backend, quantized_input, &q8);
+                attention_linear_into(weights, operators, plan.key_weight, plan.key_bias, *normalized, key, optimization_flags, backend, quantized_input);
+                attention_linear_into(weights, operators, plan.value_weight, plan.value_bias, *normalized, value, optimization_flags, backend, quantized_input);
             }
         }
     }
@@ -1019,7 +1031,13 @@ Result<void> forward_attention(const WeightStore& weights,
     }
 
     if (cache.token_count == 0)
+    {
         cache.start_position = position_offset;
+        const bool by_head = backend == ExecutionBackend::Cpu && cache.dtype == DType::BFloat16
+                             && has_flag(optimization_flags, OptimizationCpuBf16DirectAttention)
+                             && !has_flag(plan.flags, AttentionBlockQsa) && plan.kv_head_count > 1;
+        cache.head_width = by_head ? plan.head_dimension : 0;
+    }
     append_cache(cache, key, value);
     if (has_flag(plan.flags, AttentionBlockQsa))
     {
@@ -1046,7 +1064,7 @@ Result<void> forward_attention(const WeightStore& weights,
                                   *normalized,
                                   scratch.gate,
                                   optimization_flags,
-                                  backend, quantized_input, &q8);
+                                  backend, quantized_input);
         }
         for (size_t token_index = 0; token_index < scratch.attention.rows(); ++token_index)
         {
@@ -1076,7 +1094,7 @@ Result<void> forward_attention(const WeightStore& weights,
                           scratch.attention,
                           projected,
                           optimization_flags,
-                          backend, quantized_input, nullptr);
+                          backend, quantized_input);
     if (has_flag(plan.flags, AttentionBlockPostNorm))
     {
         forward_rms_norm(projected,

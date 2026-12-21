@@ -104,22 +104,6 @@ float neon_qnk_q8_row(DType dtype,
                       const int8_t* input,
                       const float* input_scales,
                       const int32_t* input_sums) noexcept;
-void neon_qnk_prefill_q8_0(const uint8_t* weights,
-                           size_t rows,
-                           uint32_t columns,
-                           const int8_t* codes,
-                           const float* scales,
-                           size_t token_count,
-                           float* output,
-                           size_t output_stride) noexcept;
-void neon_qnk_prefill_q8_0_rows8(const uint8_t* __restrict weights,
-                                 size_t rows,
-                                 uint32_t columns,
-                                 const int8_t* __restrict codes,
-                                 const float* __restrict scales,
-                                 size_t token_count,
-                                 float* __restrict output,
-                                 size_t output_stride) noexcept;
 void neon_qnk_prefill_q8(DType dtype,
                          const uint8_t* weights,
                          size_t rows,
@@ -130,16 +114,6 @@ void neon_qnk_prefill_q8(DType dtype,
                          size_t token_count,
                          float* output,
                          size_t output_stride) noexcept;
-void neon_qnk_prefill_q8_rows8(DType dtype,
-                               const uint8_t* weights,
-                               size_t rows,
-                               uint32_t columns,
-                               const int8_t* codes,
-                               const float* scales,
-                               const int32_t* sums,
-                               size_t token_count,
-                               float* output,
-                               size_t output_stride) noexcept;
 #endif
 
 #if defined(NCNN_MOE_ARM_I8MM_KERNEL)

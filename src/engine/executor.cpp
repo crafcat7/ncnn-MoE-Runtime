@@ -395,10 +395,7 @@ struct Forward
             scratch.cache_requests.clear();
             scratch.decode_tasks.clear();
             if (scratch.kernels)
-            {
                 scratch.kernels->effective_tasks.clear();
-                std::fill(scratch.kernels->q8_down_packed.begin(), scratch.kernels->q8_down_packed.end(), nullptr);
-            }
             batch->rows.clear();
             batch->gated_delta_entries.clear();
             batch->gated_delta_device_entries.clear();
