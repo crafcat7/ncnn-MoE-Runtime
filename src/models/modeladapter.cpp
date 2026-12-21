@@ -70,7 +70,88 @@ Result<std::shared_ptr<const SafetensorsArchive>> BuiltinAdapter::open_weights(c
     return open_index(package, input);
 }
 
-Result<MoeModelDescriptor> ModelInput::open(const FilePath& model_path, const std::vector<ModelAdapter*>& adapters, bool use_builtin)
+static VisArch model_mmproj_arch(StringView model_type) noexcept
+{
+    if (model_type == "qwen3_5" || model_type == "qwen3_5_moe"
+        || model_type == "qwen4_exp" || model_type == "qwen4_moe")
+        return VisArch::Qwen;
+    if (model_type == "deepseek_v4")
+        return VisArch::DeepSeek;
+    return VisArch::None;
+}
+
+static Result<void> attach_mmproj(ModelInput& input,
+                                  MoeModelDescriptor& desc,
+                                  const FilePath& model_path,
+                                  const FilePath& ext_mm)
+{
+    const VisArch arch = model_mmproj_arch(desc.model_type);
+    if (arch == VisArch::None)
+    {
+        if (!ext_mm.empty())
+            return Error{ErrorCode::UnsupportedModel, "model does not support mmproj: " + desc.model_type};
+        return {};
+    }
+
+    FilePath mm;
+    if (!ext_mm.empty())
+    {
+        if (!fs_absolute(ext_mm, &mm) || mm.empty() || (!fs_is_regular_file(mm) && !fs_is_directory(mm)))
+            return Error{ErrorCode::IoError, "cannot resolve mmproj path: " + ext_mm.string()};
+    }
+    else if (input.gguf && !desc.mm_cfg)
+    {
+        auto found = discover_mmproj_gguf(model_path);
+        if (found)
+            mm = std::move(*found);
+    }
+    if (mm.empty())
+        return {};
+
+    if (fs_is_regular_file(mm) && has_gguf_source(mm))
+    {
+        auto ar = GgufArchive::open(mm);
+        if (!ar)
+            return ar.error();
+        auto cfg = gguf_mmproj_config(ar.value(), arch, desc.hidden_size, input.package.manifest.raw_json);
+        if (!cfg)
+            return cfg.error();
+        MmCfg c = std::move(cfg).value();
+        if (desc.mm_cfg)
+        {
+            if (c.img_tok < 0) c.img_tok = desc.mm_cfg->img_tok;
+            if (c.vid_tok < 0) c.vid_tok = desc.mm_cfg->vid_tok;
+            if (c.vis_start < 0) c.vis_start = desc.mm_cfg->vis_start;
+            if (c.vis_end < 0) c.vis_end = desc.mm_cfg->vis_end;
+        }
+        desc.mm_info = c.to_info();
+        desc.mm_cfg = std::make_shared<MmCfg>(std::move(c));
+        input.mmproj_path = std::move(mm);
+        return {};
+    }
+
+    const FilePath cp = fs_is_directory(mm) ? mm / "config.json" : mm;
+    if (!fs_is_regular_file(cp))
+        return Error{ErrorCode::InvalidArgument, "mmproj directory requires config.json: " + mm.string()};
+    auto json = read_text_file(cp);
+    if (!json)
+        return json.error();
+    const bool had = desc.mm_cfg != nullptr;
+    auto st = arch == VisArch::DeepSeek
+                  ? parse_deepseek_vision_config(json.value(), desc)
+                  : parse_qwen_vision_config(json.value(), desc, "mmproj ");
+    if (!st)
+        return st.error();
+    if (!desc.mm_cfg || (!had && !desc.mm_cfg->vit.enabled()))
+        return Error{ErrorCode::InvalidModel, "mmproj config.json has no vision_config: " + cp.string()};
+    input.mmproj_path = fs_is_directory(mm) ? mm : mm.parent_path();
+    return {};
+}
+
+Result<MoeModelDescriptor> ModelInput::open(const FilePath& model_path,
+                                            const std::vector<ModelAdapter*>& adapters,
+                                            bool use_builtin,
+                                            const FilePath& mmproj)
 {
     if (model_path.empty())
         return Error{ErrorCode::InvalidArgument, "model path cannot be empty"};
@@ -112,6 +193,7 @@ Result<MoeModelDescriptor> ModelInput::open(const FilePath& model_path, const st
         return type.error();
     package.manifest.model_type = std::move(type).value();
 
+    Result<MoeModelDescriptor> parsed = Error{ErrorCode::UnsupportedModel, "no adapter registered for model_type: " + package.manifest.model_type};
     if (use_builtin)
     {
         BuiltinAdapter* selected = nullptr;
@@ -138,18 +220,27 @@ Result<MoeModelDescriptor> ModelInput::open(const FilePath& model_path, const st
             builtin.reset(selected);
             selected->input = this;
             adapter = selected;
-            return adapter->parse_model(package);
+            parsed = adapter->parse_model(package);
         }
     }
-    for (const auto* candidate : adapters)
+    if (!adapter)
     {
-        if (candidate && candidate->can_load(package.manifest))
+        for (const auto* candidate : adapters)
         {
-            adapter = candidate;
-            return adapter->parse_model(package);
+            if (candidate && candidate->can_load(package.manifest))
+            {
+                adapter = candidate;
+                parsed = adapter->parse_model(package);
+                break;
+            }
         }
     }
-    return Error{ErrorCode::UnsupportedModel, "no adapter registered for model_type: " + package.manifest.model_type};
+    if (!parsed)
+        return parsed;
+    auto mm_st = attach_mmproj(*this, parsed.value(), path, mmproj);
+    if (!mm_st)
+        return mm_st.error();
+    return parsed;
 }
 
 Result<bool> ModelInput::native_weights(const MoeModelDescriptor& descriptor, bool packed, bool check_experts)

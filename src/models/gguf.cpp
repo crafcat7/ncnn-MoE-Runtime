@@ -421,6 +421,34 @@ static bool gguf_extension(const FilePath& path)
     return extension == ".gguf";
 }
 
+static bool is_mmproj_name(const FilePath& path)
+{
+    if (!gguf_extension(path))
+        return false;
+    std::string name = path.filename().string();
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name.find("mmproj") != std::string::npos;
+}
+
+Optional<FilePath> discover_mmproj_gguf(const FilePath& path)
+{
+    const FilePath dir = fs_is_directory(path) ? path : path.parent_path();
+    if (dir.empty() || !fs_is_directory(dir))
+        return nullopt;
+    std::vector<FilePath> entries;
+    if (!fs_list_directory(dir, &entries))
+        return nullopt;
+    std::vector<FilePath> found;
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        if (fs_is_regular_file(entries[i]) && is_mmproj_name(entries[i]))
+            found.push_back(entries[i]);
+    }
+    if (found.size() != 1)
+        return nullopt;
+    return found.front();
+}
+
 static bool gguf_split(StringView name, uint32_t& count,
                        StringView* prefix = nullptr, uint32_t* index = nullptr)
 {
@@ -475,11 +503,18 @@ static Result<FilePath> discover_gguf(const FilePath& path)
     if (!fs_list_directory(path, &entries))
         return Error{ErrorCode::IoError, "cannot enumerate GGUF source: " + path.string()};
     std::vector<FilePath> candidates;
+    std::vector<FilePath> all_gguf;
     for (size_t i = 0; i < entries.size(); ++i)
     {
         if (fs_is_regular_file(entries[i]) && gguf_extension(entries[i]))
-            candidates.push_back(entries[i]);
+        {
+            all_gguf.push_back(entries[i]);
+            if (!is_mmproj_name(entries[i]))
+                candidates.push_back(entries[i]);
+        }
     }
+    if (candidates.empty())
+        candidates = std::move(all_gguf);
     if (candidates.empty())
         return Error{ErrorCode::InvalidModel, "model directory contains no GGUF files: " + path.string()};
     std::sort(candidates.begin(), candidates.end());

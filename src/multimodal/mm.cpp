@@ -315,16 +315,54 @@ Result<void> MmEngine::load_cb(const SafetensorsArchive& archive)
 
 // Loads a table of required tensors into their destination fields.
 static Result<void> load_tensors(const SafetensorsArchive& archive,
-                                 Span<const std::pair<std::string, TensorData*>> items)
+                                 Span<const std::pair<std::string, TensorData*>> items,
+                                 bool allow_quant = false)
 {
     for (const auto& item : items)
     {
-        auto tensor = load_mm_req(archive, item.first);
+        auto tensor = load_mm_req(archive, item.first, allow_quant);
         if (!tensor)
             return tensor.error();
         *item.second = std::move(tensor).value();
     }
     return {};
+}
+
+static Result<TensorData> interleave_qwen_patch(const TensorData& w0, const TensorData& w1, const VitCfg& v)
+{
+    if (w0.dtype != w1.dtype || (w0.dtype != DType::BFloat16 && w0.dtype != DType::Float32))
+        return Error{ErrorCode::InvalidModel, "mmproj temporal patch weights must match BF16/F32 dtype"};
+    const size_t p2 = static_cast<size_t>(v.patch) * v.patch;
+    const size_t n = static_cast<size_t>(v.dim) * 3 * p2;
+    if (w0.element_count() != n || w1.element_count() != n)
+        return Error{ErrorCode::InvalidModel, "mmproj temporal patch weight size mismatch"};
+
+    TensorData out;
+    out.dtype = w0.dtype;
+    out.shape = {v.dim, v.patch_cols()};
+    const bool f32 = w0.dtype == DType::Float32;
+    const size_t p2b = p2 * (f32 ? sizeof(float) : sizeof(uint16_t));
+    if (f32)
+        out.float32_data.resize(n * 2);
+    else
+        out.bfloat16_data.resize(n * 2);
+    const uint8_t* p0 = f32 ? reinterpret_cast<const uint8_t*>(w0.float32_values().data())
+                            : reinterpret_cast<const uint8_t*>(w0.bfloat16_values().data());
+    const uint8_t* p1 = f32 ? reinterpret_cast<const uint8_t*>(w1.float32_values().data())
+                            : reinterpret_cast<const uint8_t*>(w1.bfloat16_values().data());
+    uint8_t* dst = f32 ? reinterpret_cast<uint8_t*>(out.float32_data.data())
+                       : reinterpret_cast<uint8_t*>(out.bfloat16_data.data());
+    for (uint32_t o = 0; o < v.dim; ++o)
+    {
+        for (uint32_t c = 0; c < 3; ++c)
+        {
+            const size_t src = (static_cast<size_t>(o) * 3 + c) * p2b;
+            const size_t d = (static_cast<size_t>(o) * 6 + c * 2) * p2b;
+            std::memcpy(dst + d, p0 + src, p2b);
+            std::memcpy(dst + d + p2b, p1 + src, p2b);
+        }
+    }
+    return out;
 }
 
 // Loads one L24SQ encoder or decoder block stack; both share tensor names and
@@ -398,21 +436,34 @@ Result<void> MmEngine::load_qwen_enc(const SafetensorsArchive& archive)
     auto pos = load_mm_req(archive, "model.visual.pos_embed.weight");
     if (!pw || !pb || !pos)
         return Error{ErrorCode::InvalidModel, "missing Qwen vision patch/pos weights"};
-    if (pw.value().shape.size() != 5 || pw.value().shape[0] != v.dim)
+    if ((pw.value().shape.size() != 2 && pw.value().shape.size() != 4 && pw.value().shape.size() != 5) || pw.value().shape[0] != v.dim)
         return Error{ErrorCode::InvalidModel, "unexpected Qwen patch weight shape"};
-    uint64_t cols = 1;
-    for (size_t dim = 1; dim < pw.value().shape.size(); ++dim)
-        cols *= pw.value().shape[dim];
-    if (cols != v.patch_cols())
-        return Error{ErrorCode::InvalidModel, "Qwen patch column count mismatch"};
-    pw.value().shape = {v.dim, static_cast<uint32_t>(cols)};
+    TensorData pw1 = load_mm_opt(archive, "model.visual.patch_embed.proj.weight.1");
+    if (!pw1.shape.empty())
+    {
+        if (v.tp != 2)
+            return Error{ErrorCode::InvalidModel, "unexpected temporal patch slice for Qwen vision"};
+        auto merged_pw = interleave_qwen_patch(pw.value(), pw1, v);
+        if (!merged_pw)
+            return merged_pw.error();
+        m_patch_w = std::move(merged_pw).value();
+    }
+    else
+    {
+        uint64_t cols = 1;
+        for (size_t dim = 1; dim < pw.value().shape.size(); ++dim)
+            cols *= pw.value().shape[dim];
+        if (cols != v.patch_cols())
+            return Error{ErrorCode::InvalidModel, "Qwen patch column count mismatch"};
+        pw.value().shape = {v.dim, static_cast<uint32_t>(cols)};
+        m_patch_w = std::move(pw).value();
+    }
     auto st = expect_shape(pb.value(), {v.dim}, "patch_embed.proj.bias");
     if (!st)
         return st.error();
     st = expect_shape(pos.value(), {v.pos_sz, v.dim}, "pos_embed.weight");
     if (!st)
         return st.error();
-    m_patch_w = std::move(pw).value();
     m_patch_b = std::move(pb).value();
     unpack_f32(pos.value(), m_pos_f32);
 
@@ -424,35 +475,45 @@ Result<void> MmEngine::load_qwen_enc(const SafetensorsArchive& archive)
     {
         const std::string base = "model.visual.blocks." + std::to_string(index) + ".";
         VitBlk& block = m_vit_blocks[index];
-        const std::pair<std::string, TensorData*> items[] = {
+        const std::pair<std::string, TensorData*> dense[] = {
             {base + "norm1.weight", &block.n1_w},
             {base + "norm1.bias", &block.n1_b},
             {base + "norm2.weight", &block.n2_w},
             {base + "norm2.bias", &block.n2_b},
-            {base + "attn.qkv.weight", &block.qkv_w},
             {base + "attn.qkv.bias", &block.qkv_b},
-            {base + "attn.proj.weight", &block.o_w},
             {base + "attn.proj.bias", &block.o_b},
-            {base + "mlp.linear_fc1.weight", &block.fc1_w},
             {base + "mlp.linear_fc1.bias", &block.fc1_b},
-            {base + "mlp.linear_fc2.weight", &block.fc2_w},
             {base + "mlp.linear_fc2.bias", &block.fc2_b},
         };
-        auto loaded = load_tensors(archive, items);
+        auto loaded = load_tensors(archive, dense, false);
+        if (!loaded)
+            return loaded.error();
+        const std::pair<std::string, TensorData*> linear[] = {
+            {base + "attn.qkv.weight", &block.qkv_w},
+            {base + "attn.proj.weight", &block.o_w},
+            {base + "mlp.linear_fc1.weight", &block.fc1_w},
+            {base + "mlp.linear_fc2.weight", &block.fc2_w},
+        };
+        loaded = load_tensors(archive, linear, true);
         if (!loaded)
             return loaded.error();
     }
 
     const uint32_t merge_cols = v.dim * v.merge * v.merge;
-    const std::pair<std::string, TensorData*> merger[] = {
+    const std::pair<std::string, TensorData*> merger_dense[] = {
         {"model.visual.merger.norm.weight", &m_post_nw},
         {"model.visual.merger.norm.bias", &m_post_nb},
-        {"model.visual.merger.linear_fc1.weight", &m_mfc1_w},
         {"model.visual.merger.linear_fc1.bias", &m_mfc1_b},
-        {"model.visual.merger.linear_fc2.weight", &m_mfc2_w},
         {"model.visual.merger.linear_fc2.bias", &m_mfc2_b},
     };
-    auto loaded = load_tensors(archive, merger);
+    auto loaded = load_tensors(archive, merger_dense, false);
+    if (!loaded)
+        return loaded.error();
+    const std::pair<std::string, TensorData*> merger_linear[] = {
+        {"model.visual.merger.linear_fc1.weight", &m_mfc1_w},
+        {"model.visual.merger.linear_fc2.weight", &m_mfc2_w},
+    };
+    loaded = load_tensors(archive, merger_linear, true);
     if (!loaded)
         return loaded.error();
     st = expect_shape(m_mfc1_w, {merge_cols, merge_cols}, "merger.linear_fc1.weight");
@@ -547,16 +608,21 @@ Result<void> MmEngine::load_deepseek_enc(const SafetensorsArchive& archive)
     {
         const std::string base = "model.vision.blocks." + std::to_string(index) + ".";
         VitBlk& block = m_vit_blocks[index];
-        const std::pair<std::string, TensorData*> items[] = {
+        const std::pair<std::string, TensorData*> dense[] = {
             {base + "norm1.weight", &block.n1_w},
             {base + "norm2.weight", &block.n2_w},
+        };
+        auto loaded = load_tensors(archive, dense, false);
+        if (!loaded)
+            return loaded.error();
+        const std::pair<std::string, TensorData*> linear[] = {
             {base + "attn.qkv.weight", &block.qkv_w},
             {base + "attn.proj.weight", &block.o_w},
             {base + "mlp.gate_proj.weight", &block.gate_w},
             {base + "mlp.up_proj.weight", &block.up_w},
             {base + "mlp.down_proj.weight", &block.fc2_w},
         };
-        auto loaded = load_tensors(archive, items);
+        loaded = load_tensors(archive, linear, true);
         if (!loaded)
             return loaded.error();
         block.n1_b = load_mm_opt(archive, base + "norm1.bias");
@@ -575,7 +641,7 @@ Result<void> MmEngine::load_deepseek_enc(const SafetensorsArchive& archive)
         {"model.aligner.w1.weight", &m_mfc1_w},
         {"model.aligner.w2.weight", &m_mfc2_w},
     };
-    auto loaded = load_tensors(archive, aligner);
+    auto loaded = load_tensors(archive, aligner, true);
     if (!loaded)
         return loaded.error();
     m_mfc1_b = load_mm_opt(archive, "model.aligner.w1.bias");
@@ -839,13 +905,13 @@ Result<VisOut> MmEngine::enc_qwen(Span<const float> patches, uint32_t grid_t, ui
             }
         }
 
+        const uint32_t merge_unit = m * m;
+        const size_t merged_rows = rows / merge_unit;
         auto vit_st = vit_fwd(m_vit_spec, m_vit_blocks, hs, cos_tbl, sin_tbl, {}, per_frame, m_opt);
         if (!vit_st)
             return vit_st.error();
 
         ActivationBuffer merged_norm = forward_layer_norm(hs, m_post_nw, m_post_nb, v.eps);
-        const uint32_t merge_unit = m * m;
-        const size_t merged_rows = rows / merge_unit;
         ActivationBuffer grouped(merged_rows, hidden * merge_unit);
         for (size_t row = 0; row < merged_rows; ++row)
         {

@@ -63,6 +63,7 @@ struct GgufMetadataValue
 };
 
 NCNN_MOE_NODISCARD Optional<DType> gguf_dtype(uint32_t type) noexcept;
+NCNN_MOE_NODISCARD Optional<FilePath> discover_mmproj_gguf(const FilePath& path);
 
 struct GgufTensorInfo
 {

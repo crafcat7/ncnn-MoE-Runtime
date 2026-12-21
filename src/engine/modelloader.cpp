@@ -210,7 +210,8 @@ Result<void> ModelLoader::resolve_gpu_devices()
 Result<WeightMapping> ModelLoader::load_weights(const FilePath& model_path, std::vector<MappedExpert>& experts)
 {
     ModelInput input;
-    auto parsed = input.open(model_path, adapters, use_builtin);
+    auto parsed = input.open(model_path, adapters, use_builtin,
+                             opt.mmproj_path.empty() ? FilePath{} : FilePath(opt.mmproj_path));
     if (!parsed)
         return parsed.error();
     descriptor = std::move(parsed).value();
@@ -305,7 +306,7 @@ Result<WeightMapping> ModelLoader::load_weights(const FilePath& model_path, std:
     }
     model.tokenizer = input.tokenizer(descriptor.vocabulary_size);
     if (descriptor.mm_cfg)
-        model.mm_root = input.package.root;
+        model.mm_root = input.mmproj_path.empty() ? input.package.root : input.mmproj_path;
     return mapped;
 }
 

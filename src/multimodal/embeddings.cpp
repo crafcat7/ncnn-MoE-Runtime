@@ -5,6 +5,7 @@
 #include "kernels/bfloat16.h"
 #include "kernels/ops.h"
 #include "kernels/ops_internal.h"
+#include "kernels/qnk.h"
 #include "kernels/vector.h"
 #include "models/safetensors.h"
 #include "ncnn/moe/model.h"
@@ -16,13 +17,14 @@ namespace ncnn {
 namespace moe {
 
 #if NCNN_MOE_WITH_VISION || NCNN_MOE_WITH_AUDIO
-Result<TensorData> load_mm_req(const SafetensorsArchive& archive, const std::string& name)
+Result<TensorData> load_mm_req(const SafetensorsArchive& archive, const std::string& name, bool allow_quant)
 {
     auto loaded = archive.load_tensor(name);
     if (!loaded)
         return Error{ErrorCode::InvalidModel, "missing multimodal tensor: " + name};
     TensorData t = std::move(loaded).value();
-    if (t.dtype != DType::BFloat16 && t.dtype != DType::Float32)
+    if (t.dtype != DType::BFloat16 && t.dtype != DType::Float32
+        && !(allow_quant && is_qnk_dtype(t.dtype)))
         return Error{ErrorCode::InvalidModel, "multimodal tensor requires BF16/F32 storage: " + name};
     return std::move(t);
 }

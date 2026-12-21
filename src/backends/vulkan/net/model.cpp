@@ -327,7 +327,8 @@ void release_host_copies(CompiledModel& compiled)
     // FP8 Shared Experts keep their CPU fallback despite resident Vulkan projections.
     std::vector<TensorHandle> shared_fallback_handles;
     const auto retain_shared = [&](const CompiledLayerPlan& layer) {
-        if (has_flag(layer.attention.flags, AttentionBlockMrope))
+        if (has_flag(layer.attention.flags, AttentionBlockMrope)
+            && !has_flag(layer.attention.flags, AttentionBlockQsa))
         {
             const AttentionBlockPlan& attention = layer.attention;
             const TensorHandle mrope_handles[] = {
@@ -383,7 +384,8 @@ void release_host_copies(CompiledModel& compiled)
 
     const auto release_fused_layer_handles = [&compiled](CompiledLayerPlan& layer) {
         AttentionBlockPlan& attention = layer.attention;
-        const bool keep_mrope_host = has_flag(attention.flags, AttentionBlockMrope);
+        const bool keep_mrope_host = has_flag(attention.flags, AttentionBlockMrope)
+                                     && !has_flag(attention.flags, AttentionBlockQsa);
         const bool qkv_fused = attention.fused_qkv_operator != invalid_compiled_operator_handle
                                || attention.fused_qkv_gate_bfloat16_operator != invalid_compiled_operator_handle;
         if (qkv_fused && !keep_mrope_host)
