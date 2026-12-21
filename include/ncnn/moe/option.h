@@ -4,6 +4,7 @@
 #include "ncnn/moe/types.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 // Model loading option flags are kept in this public header. Retired bit 6 is
@@ -204,6 +205,8 @@ struct LoadOption
     std::vector<uint32_t> vulkan_device_indices;
     uint32_t flags;
     uint64_t optimization_flags;
+    // Optional companion vision projector (.gguf file or safetensors directory).
+    std::string mmproj_path;
 };
 
 // load-time placement and capability option

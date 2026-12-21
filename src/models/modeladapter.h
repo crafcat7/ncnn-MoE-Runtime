@@ -27,10 +27,14 @@ struct ModelInput
     ModelPackage package;
     std::unique_ptr<ModelAdapter> builtin;
     const ModelAdapter* adapter = nullptr;
+    FilePath mmproj_path;
     std::shared_ptr<GgufArchive> gguf;
     std::shared_ptr<const SafetensorsArchive> index;
 
-    NCNN_MOE_NODISCARD Result<MoeModelDescriptor> open(const FilePath& path, const std::vector<ModelAdapter*>& adapters, bool use_builtin);
+    NCNN_MOE_NODISCARD Result<MoeModelDescriptor> open(const FilePath& path,
+                                                       const std::vector<ModelAdapter*>& adapters,
+                                                       bool use_builtin,
+                                                       const FilePath& mmproj = {});
     NCNN_MOE_NODISCARD Result<bool> native_weights(const MoeModelDescriptor& descriptor, bool packed, bool check_experts);
     NCNN_MOE_NODISCARD Result<WeightMapping> map(MoeModelDescriptor& descriptor, std::vector<MappedExpert>* experts = nullptr);
     NCNN_MOE_NODISCARD Result<void> materialize(WeightMapping& weights, const MoeModelDescriptor& descriptor);
@@ -142,6 +146,9 @@ NCNN_MOE_NODISCARD Result<void> parse_mrope_config(const std::string& rope_json,
 NCNN_MOE_NODISCARD Result<void> parse_qwen_vision_config(const std::string& root_json,
                                                          MoeModelDescriptor& descriptor,
                                                          const char* prefix);
+
+NCNN_MOE_NODISCARD Result<void> parse_deepseek_vision_config(const std::string& root_json,
+                                                             MoeModelDescriptor& descriptor);
 
 } // namespace moe
 } // namespace ncnn

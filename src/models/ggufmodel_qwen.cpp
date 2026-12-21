@@ -311,6 +311,19 @@ Result<std::string> gguf_qwen_manifest(const GgufArchive& archive)
     if (!status)
         return status.error();
     rope.add_double("partial_rotary_factor", static_cast<double>(config.rope_dimension) / config.head_dimension);
+    if (archive.find_metadata(prefix + "rope.dimension_sections"))
+    {
+        auto sections = qwen_gguf_integers(archive, prefix + "rope.dimension_sections");
+        if (!sections || sections.value().size() < 3)
+            return Error{ErrorCode::InvalidModel, "invalid Qwen GGUF rope.dimension_sections"};
+        const int64_t s0 = sections.value()[0];
+        const int64_t s1 = sections.value()[1];
+        const int64_t s2 = sections.value()[2];
+        if (s0 <= 0 || s1 <= 0 || s2 <= 0 || (s0 + s1 + s2) * 2 != config.rope_dimension)
+            return Error{ErrorCode::InvalidModel, "unsupported Qwen GGUF rope.dimension_sections"};
+        rope.add_raw("mrope_section", "[" + std::to_string(s0) + "," + std::to_string(s1) + "," + std::to_string(s2) + "]");
+        rope.add_bool("mrope_interleaved", true);
+    }
     text.add_raw("rope_parameters", rope.finish());
     std::string layers = "[";
     for (bool recurrent : config.recurrent)
@@ -378,6 +391,47 @@ Result<std::string> gguf_qwen_manifest(const GgufArchive& archive)
     JsonObject manifest;
     manifest.add_string("model_type", config.model_type);
     manifest.add_raw("text_config", text.finish());
+    static const char* const v_tok[4] = {"<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>"};
+    static const char* const v_key[4] = {"vision_start_token_id", "vision_end_token_id", "image_token_id", "video_token_id"};
+    int64_t v_id[4] = {-1, -1, -1, -1};
+    if (const auto* f = archive.find_metadata(prefix + "ple.image_token_id"))
+    {
+        const auto v = f->unsigned_integer();
+        if (v && *v <= INT32_MAX)
+            v_id[2] = static_cast<int64_t>(*v);
+    }
+    const auto* tf = archive.find_metadata("tokenizer.ggml.tokens");
+    const auto* toks = tf ? tf->array() : nullptr;
+    if (toks && !toks->empty())
+    {
+        const size_t n = toks->size();
+        const size_t tail = n > 1024 ? n - 1024 : 0;
+        const auto scan = [&](size_t begin, size_t end) {
+            for (size_t i = end; i > begin; --i)
+            {
+                const std::string* s = (*toks)[i - 1].string();
+                if (!s)
+                    continue;
+                int found = 0;
+                for (int k = 0; k < 4; ++k)
+                {
+                    if (v_id[k] < 0 && *s == v_tok[k])
+                        v_id[k] = static_cast<int64_t>(i - 1);
+                    found += v_id[k] >= 0;
+                }
+                if (found == 4)
+                    return true;
+            }
+            return false;
+        };
+        if (!scan(tail, n) && tail > 0)
+            scan(0, tail);
+    }
+    for (int k = 0; k < 4; ++k)
+    {
+        if (v_id[k] >= 0)
+            manifest.add_uint(v_key[k], static_cast<uint64_t>(v_id[k]));
+    }
     return manifest.finish();
 }
 

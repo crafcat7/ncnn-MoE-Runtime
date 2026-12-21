@@ -372,7 +372,8 @@ static Result<const GgufModelEntry*> gguf_model_entry(const GgufArchive& archive
         {"qwen35", gguf_qwen_manifest, gguf_qwen_tensors},
         {"qwen35moe", gguf_qwen_manifest, gguf_qwen_tensors},
         {"qwen4exp", gguf_qwen_manifest, gguf_qwen_tensors},
-        {"qwen4moe", gguf_qwen_manifest, gguf_qwen_tensors}};
+        {"qwen4moe", gguf_qwen_manifest, gguf_qwen_tensors},
+        {"clip", nullptr, nullptr}};
     const auto* architecture = archive.find_metadata("general.architecture");
     if (!architecture || !architecture->string())
         return Error{ErrorCode::InvalidModel, "GGUF model architecture is missing"};
@@ -389,11 +390,314 @@ static Result<const GgufModelEntry*> gguf_model_entry(const GgufArchive& archive
     return Error{ErrorCode::UnsupportedModel, "unsupported GGUF model architecture: " + *architecture->string()};
 }
 
+static uint32_t mmproj_u32(const GgufArchive& archive, const char* key, uint32_t def) noexcept
+{
+    const auto* field = archive.find_metadata(key);
+    const auto val = field ? field->unsigned_integer() : nullopt;
+    if (!val || *val > UINT32_MAX)
+        return def;
+    return static_cast<uint32_t>(*val);
+}
+
+static float mmproj_f32(const GgufArchive& archive, const char* key, float def) noexcept
+{
+    const auto* field = archive.find_metadata(key);
+    const auto val = field ? field->number() : nullopt;
+    if (!val || !std::isfinite(*val))
+        return def;
+    return static_cast<float>(*val);
+}
+
+static void mmproj_rgb(const GgufArchive& archive, const char* key, float out[3]) noexcept
+{
+    const auto* field = archive.find_metadata(key);
+    const auto* arr = field ? field->array() : nullptr;
+    if (!arr || arr->size() != 3)
+        return;
+    for (size_t i = 0; i < 3; ++i)
+    {
+        const auto val = (*arr)[i].number();
+        if (!val || !std::isfinite(*val))
+            return;
+    }
+    for (size_t i = 0; i < 3; ++i)
+        out[i] = static_cast<float>(*(*arr)[i].number());
+}
+
+static Result<VisArch> mmproj_vis_arch(const GgufArchive& archive)
+{
+    if (const auto* pt = archive.find_metadata("clip.projector_type"))
+    {
+        if (pt->string())
+        {
+            std::string lower = *pt->string();
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (str_starts_with(lower.data(), lower.size(), "qwen"))
+                return VisArch::Qwen;
+            if (str_starts_with(lower.data(), lower.size(), "deepseek"))
+                return VisArch::DeepSeek;
+            return Error{ErrorCode::UnsupportedModel, "unsupported mmproj projector_type: " + *pt->string()};
+        }
+    }
+    if (archive.find("v.blk.0.ffn_gate.weight") != nullptr
+        && archive.find("v.position_embd.weight") == nullptr)
+        return VisArch::DeepSeek;
+    return VisArch::Qwen;
+}
+
+Result<MmCfg> gguf_mmproj_config(const GgufArchive& archive,
+                                 VisArch expected_arch,
+                                 uint32_t text_hidden,
+                                 StringView manifest_json)
+{
+    const auto* arch = archive.find_metadata("general.architecture");
+    if (!arch || !arch->string() || *arch->string() != "clip")
+        return Error{ErrorCode::UnsupportedModel, "mmproj GGUF requires general.architecture=clip"};
+    const auto* has_vis = archive.find_metadata("clip.has_vision_encoder");
+    if (has_vis && has_vis->boolean() == false)
+        return Error{ErrorCode::UnsupportedModel, "mmproj GGUF has no vision encoder"};
+    auto proj_arch = mmproj_vis_arch(archive);
+    if (!proj_arch)
+        return proj_arch.error();
+    if (proj_arch.value() != expected_arch)
+        return Error{ErrorCode::UnsupportedModel, "mmproj vision architecture does not match main model"};
+
+    VitCfg v;
+    v.arch = expected_arch;
+    v.depth = mmproj_u32(archive, "clip.vision.block_count", 0);
+    v.dim = mmproj_u32(archive, "clip.vision.embedding_length", 0);
+    v.nh = mmproj_u32(archive, "clip.vision.attention.head_count", 0);
+    v.kv_nh = v.nh;
+    v.inter = mmproj_u32(archive, "clip.vision.feed_forward_length", 0);
+    v.patch = mmproj_u32(archive, "clip.vision.patch_size", 0);
+    v.out_dim = mmproj_u32(archive, "clip.vision.projection_dim", text_hidden);
+    v.eps = mmproj_f32(archive, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+    v.theta = mmproj_f32(archive, "clip.vision.rope.freq_base", 10000.0f);
+    if (v.nh != 0)
+        v.hd = v.dim / v.nh;
+
+    MmCfg cfg;
+    cfg.vis_mode = VisMode::Continuous;
+    if (expected_arch == VisArch::DeepSeek)
+    {
+        v.merge = mmproj_u32(archive, "clip.vision.spatial_merge_size",
+                             mmproj_u32(archive, "clip.vision.downsample_ratio", 3));
+        v.tp = 1;
+        v.pos_sz = 0;
+        cfg.in_mods = MmModImage;
+        cfg.uses_mrope = false;
+    }
+    else
+    {
+        v.merge = mmproj_u32(archive, "clip.vision.spatial_merge_size", 2);
+        v.tp = mmproj_u32(archive, "clip.vision.temporal_patch_size",
+                          archive.find("v.patch_embd.weight.1") != nullptr ? 2u : 1u);
+        if (const auto* pos = archive.find("v.position_embd.weight"))
+        {
+            if (!pos->shape.empty())
+                v.pos_sz = pos->shape[0];
+        }
+        if (v.pos_sz == 0)
+            return Error{ErrorCode::InvalidModel, "unsupported mmproj GGUF vision dimensions"};
+        cfg.in_mods = MmModImage | MmModVideo;
+        cfg.uses_mrope = true;
+        cfg.min_px = mmproj_u32(archive, "clip.vision.image_min_pixels", 65536u);
+        cfg.max_px = mmproj_u32(archive, "clip.vision.image_max_pixels", 16777216u);
+    }
+
+    if (v.depth == 0 || v.dim == 0 || v.nh == 0 || v.dim % v.nh != 0
+        || v.inter == 0 || v.patch == 0 || v.tp == 0 || v.merge == 0
+        || v.out_dim != text_hidden)
+    {
+        return Error{ErrorCode::InvalidModel, "unsupported mmproj GGUF vision dimensions"};
+    }
+
+    cfg.vit = v;
+    mmproj_rgb(archive, "clip.vision.image_mean", cfg.mean);
+    mmproj_rgb(archive, "clip.vision.image_std", cfg.std);
+
+    if (expected_arch == VisArch::Qwen)
+    {
+        const auto img_id = json_integer(manifest_json, "image_token_id");
+        if (img_id && *img_id >= 0)
+            cfg.img_tok = static_cast<int32_t>(*img_id);
+        const auto vid_id = json_integer(manifest_json, "video_token_id");
+        if (vid_id && *vid_id >= 0)
+            cfg.vid_tok = static_cast<int32_t>(*vid_id);
+        const auto start_id = json_integer(manifest_json, "vision_start_token_id");
+        if (start_id && *start_id >= 0)
+            cfg.vis_start = static_cast<int32_t>(*start_id);
+        const auto end_id = json_integer(manifest_json, "vision_end_token_id");
+        if (end_id && *end_id >= 0)
+            cfg.vis_end = static_cast<int32_t>(*end_id);
+    }
+    return cfg;
+}
+
+static bool map_mmproj_block_tensor(const std::string& name,
+                                    const char* blk_prefix,
+                                    bool ds,
+                                    std::string& target)
+{
+    static const char* const k_prefix = "v.blk.";
+    if (!str_starts_with(name.data(), name.size(), k_prefix))
+        return false;
+    const size_t dot = name.find('.', 6);
+    if (dot == std::string::npos)
+        return false;
+    const StringView idx(name.data() + 6, dot - 6);
+    if (idx.empty())
+        return false;
+    for (char c : idx)
+    {
+        if (c < '0' || c > '9')
+            return false;
+    }
+    const StringView role(name.data() + dot + 1, name.size() - dot - 1);
+    static const std::pair<const char*, const char*> k_qwen_blk[] = {
+        {"ln1.weight", ".norm1.weight"},
+        {"ln1.bias", ".norm1.bias"},
+        {"ln2.weight", ".norm2.weight"},
+        {"ln2.bias", ".norm2.bias"},
+        {"attn_qkv.weight", ".attn.qkv.weight"},
+        {"attn_qkv.bias", ".attn.qkv.bias"},
+        {"attn_out.weight", ".attn.proj.weight"},
+        {"attn_out.bias", ".attn.proj.bias"},
+        {"ffn_up.weight", ".mlp.linear_fc1.weight"},
+        {"ffn_up.bias", ".mlp.linear_fc1.bias"},
+        {"ffn_down.weight", ".mlp.linear_fc2.weight"},
+        {"ffn_down.bias", ".mlp.linear_fc2.bias"}};
+    static const std::pair<const char*, const char*> k_ds_blk[] = {
+        {"ln1.weight", ".norm1.weight"},
+        {"ln1.bias", ".norm1.bias"},
+        {"ln2.weight", ".norm2.weight"},
+        {"ln2.bias", ".norm2.bias"},
+        {"attn_qkv.weight", ".attn.qkv.weight"},
+        {"attn_qkv.bias", ".attn.qkv.bias"},
+        {"attn_out.weight", ".attn.proj.weight"},
+        {"attn_out.bias", ".attn.proj.bias"},
+        {"ffn_gate.weight", ".mlp.gate_proj.weight"},
+        {"ffn_up.weight", ".mlp.up_proj.weight"},
+        {"ffn_down.weight", ".mlp.down_proj.weight"}};
+    const std::pair<const char*, const char*>* table = ds ? k_ds_blk : k_qwen_blk;
+    const size_t count = ds ? (sizeof(k_ds_blk) / sizeof(k_ds_blk[0]))
+                            : (sizeof(k_qwen_blk) / sizeof(k_qwen_blk[0]));
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (role == table[i].first)
+        {
+            target = std::string(blk_prefix) + std::string(idx) + table[i].second;
+            return true;
+        }
+    }
+    return false;
+}
+
+static Result<void> concat_mmproj_qkv(std::unordered_map<std::string, SafetensorInfo>& out,
+                                      const GgufArchive& archive,
+                                      const char* blk_prefix,
+                                      uint32_t layer,
+                                      const char* src_suffix,
+                                      const char* dst_suffix)
+{
+    const std::string base = "v.blk." + std::to_string(layer) + ".";
+    const GgufTensorInfo* q = archive.find(base + "attn_q" + src_suffix);
+    const GgufTensorInfo* k = archive.find(base + "attn_k" + src_suffix);
+    const GgufTensorInfo* v = archive.find(base + "attn_v" + src_suffix);
+    if (!q || !k || !v)
+        return {};
+    if (q->shape.empty() || q->shape.size() != k->shape.size() || q->shape.size() != v->shape.size())
+        return Error{ErrorCode::InvalidModel, "mmproj split Q/K/V rank mismatch at layer " + std::to_string(layer)};
+    for (size_t d = 1; d < q->shape.size(); ++d)
+    {
+        if (k->shape[d] != q->shape[d] || v->shape[d] != q->shape[d])
+            return Error{ErrorCode::InvalidModel, "mmproj split Q/K/V shape mismatch at layer " + std::to_string(layer)};
+    }
+    auto transform = std::make_shared<GgufTensorTransform>();
+    transform->sources.emplace_back(*q);
+    transform->sources.emplace_back(*k);
+    transform->sources.emplace_back(*v);
+    std::vector<uint32_t> shape = q->shape;
+    shape[0] = q->shape[0] + k->shape[0] + v->shape[0];
+    SafetensorInfo fused(*q, std::move(shape), q->offset, q->size + k->size + v->size);
+    fused.transform = std::move(transform);
+    out.emplace(std::string(blk_prefix) + std::to_string(layer) + dst_suffix, std::move(fused));
+    return {};
+}
+
+static Result<std::unordered_map<std::string, SafetensorInfo>> gguf_mmproj_tensors(const GgufArchive& archive)
+{
+    auto proj_arch = mmproj_vis_arch(archive);
+    if (!proj_arch)
+        return proj_arch.error();
+    const bool ds = proj_arch.value() == VisArch::DeepSeek;
+    const char* blk_prefix = ds ? "model.vision.blocks." : "model.visual.blocks.";
+    static const std::pair<const char*, const char*> k_qwen_root[] = {
+        {"v.patch_embd.weight", "model.visual.patch_embed.proj.weight"},
+        {"v.patch_embd.weight.1", "model.visual.patch_embed.proj.weight.1"},
+        {"v.patch_embd.bias", "model.visual.patch_embed.proj.bias"},
+        {"v.position_embd.weight", "model.visual.pos_embed.weight"},
+        {"v.post_ln.weight", "model.visual.merger.norm.weight"},
+        {"v.post_ln.bias", "model.visual.merger.norm.bias"},
+        {"mm.0.weight", "model.visual.merger.linear_fc1.weight"},
+        {"mm.0.bias", "model.visual.merger.linear_fc1.bias"},
+        {"mm.2.weight", "model.visual.merger.linear_fc2.weight"},
+        {"mm.2.bias", "model.visual.merger.linear_fc2.bias"}};
+    static const std::pair<const char*, const char*> k_ds_root[] = {
+        {"v.patch_embd.weight", "model.vision.patch_embed.proj.weight"},
+        {"v.patch_embd.bias", "model.vision.patch_embed.proj.bias"},
+        {"v.post_ln.weight", "model.vision.norm.weight"},
+        {"v.post_ln.bias", "model.vision.norm.bias"},
+        {"mm.0.weight", "model.aligner.w1.weight"},
+        {"mm.0.bias", "model.aligner.w1.bias"},
+        {"mm.2.weight", "model.aligner.w2.weight"},
+        {"mm.2.bias", "model.aligner.w2.bias"}};
+    const std::pair<const char*, const char*>* root_map = ds ? k_ds_root : k_qwen_root;
+    const size_t root_count = ds ? (sizeof(k_ds_root) / sizeof(k_ds_root[0]))
+                                 : (sizeof(k_qwen_root) / sizeof(k_qwen_root[0]));
+    std::unordered_map<std::string, SafetensorInfo> result;
+    for (const auto& entry : archive.tensor_infos())
+    {
+        const std::string& name = entry.first;
+        std::string target;
+        for (size_t i = 0; i < root_count; ++i)
+        {
+            if (name == root_map[i].first)
+            {
+                target = root_map[i].second;
+                break;
+            }
+        }
+        if (target.empty() && !map_mmproj_block_tensor(name, blk_prefix, ds, target))
+            continue;
+        result.emplace(std::move(target), SafetensorInfo(entry.second));
+    }
+
+    const uint32_t depth = mmproj_u32(archive, "clip.vision.block_count", 0);
+    for (uint32_t i = 0; i < depth; ++i)
+    {
+        const std::string qkv_w = std::string(blk_prefix) + std::to_string(i) + ".attn.qkv.weight";
+        if (result.find(qkv_w) == result.end())
+        {
+            auto st = concat_mmproj_qkv(result, archive, blk_prefix, i, ".weight", ".attn.qkv.weight");
+            if (!st)
+                return st.error();
+            st = concat_mmproj_qkv(result, archive, blk_prefix, i, ".bias", ".attn.qkv.bias");
+            if (!st)
+                return st.error();
+        }
+    }
+    return result;
+}
+
 Result<std::string> gguf_model_manifest(const GgufArchive& archive)
 {
     auto entry = gguf_model_entry(archive);
     if (!entry)
         return entry.error();
+    if (!entry.value()->manifest)
+        return Error{ErrorCode::UnsupportedModel, std::string("unsupported GGUF model architecture: ") + entry.value()->architecture};
     return entry.value()->manifest(archive);
 }
 
@@ -402,6 +706,8 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_model_tensors(const
     auto entry = gguf_model_entry(archive);
     if (!entry)
         return entry.error();
+    if (!entry.value()->tensors)
+        return gguf_mmproj_tensors(archive);
     return entry.value()->tensors(archive);
 }
 

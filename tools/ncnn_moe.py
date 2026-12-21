@@ -68,6 +68,7 @@ def _add_worker_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--io-threads", type=int, help="Expert async I/O worker threads")
     parser.add_argument("--expert-io-mode", choices=("auto", "mmap", "direct", "buffered"),
                         help="Expert weight read path: mmap page cache or explicit reads")
+    parser.add_argument("--mmproj", help="Optional multimodal projector (.gguf file or safetensors directory)")
     parser.add_argument("--verbose", action="store_true", help="Show worker stderr logs")
 
 

@@ -2,6 +2,8 @@
 #include "testutil.h"
 
 #include "kernels/activationbuffer.h"
+#include "models/gguf.h"
+#include "models/ggufmodel.h"
 #include "models/modeladapter.h"
 #include "multimodal/mm.h"
 #include "ncnn/moe/compat.h"
@@ -15,7 +17,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -613,6 +614,358 @@ static int test_mm_vit_forward()
     return 0;
 }
 
+static std::vector<MmTensorSpec> make_qwen_vit_specs(uint32_t dim, uint32_t inter, uint32_t patch,
+                                                     uint32_t tp, uint32_t merge, uint32_t out_dim, uint32_t pos_sz)
+{
+    const uint32_t mc = dim * merge * merge;
+    return {
+        make_mm_spec("model.visual.patch_embed.proj.weight", {dim, 3, tp, patch, patch},
+                     static_cast<size_t>(dim) * 3 * tp * patch * patch, 0.01f, 0.002f),
+        make_mm_const_spec("model.visual.patch_embed.proj.bias", {dim}, dim, 0.01f),
+        make_mm_spec("model.visual.pos_embed.weight", {pos_sz, dim}, static_cast<size_t>(pos_sz) * dim, 0.0f, 0.001f),
+        make_mm_const_spec("model.visual.blocks.0.norm1.weight", {dim}, dim, 1.0f),
+        make_mm_const_spec("model.visual.blocks.0.norm1.bias", {dim}, dim, 0.0f),
+        make_mm_spec("model.visual.blocks.0.attn.qkv.weight", {3 * dim, dim}, static_cast<size_t>(3 * dim) * dim, -0.02f, 0.0015f),
+        make_mm_const_spec("model.visual.blocks.0.attn.qkv.bias", {3 * dim}, 3 * dim, 0.0f),
+        make_mm_spec("model.visual.blocks.0.attn.proj.weight", {dim, dim}, static_cast<size_t>(dim) * dim, -0.01f, 0.0012f),
+        make_mm_const_spec("model.visual.blocks.0.attn.proj.bias", {dim}, dim, 0.0f),
+        make_mm_const_spec("model.visual.blocks.0.norm2.weight", {dim}, dim, 1.0f),
+        make_mm_const_spec("model.visual.blocks.0.norm2.bias", {dim}, dim, 0.0f),
+        make_mm_spec("model.visual.blocks.0.mlp.linear_fc1.weight", {inter, dim}, static_cast<size_t>(inter) * dim, -0.015f, 0.001f),
+        make_mm_const_spec("model.visual.blocks.0.mlp.linear_fc1.bias", {inter}, inter, 0.0f),
+        make_mm_spec("model.visual.blocks.0.mlp.linear_fc2.weight", {dim, inter}, static_cast<size_t>(dim) * inter, 0.01f, 0.001f),
+        make_mm_const_spec("model.visual.blocks.0.mlp.linear_fc2.bias", {dim}, dim, 0.0f),
+        make_mm_const_spec("model.visual.merger.norm.weight", {dim}, dim, 1.0f),
+        make_mm_const_spec("model.visual.merger.norm.bias", {dim}, dim, 0.0f),
+        make_mm_spec("model.visual.merger.linear_fc1.weight", {mc, mc}, static_cast<size_t>(mc) * mc, 0.005f, 0.0005f),
+        make_mm_const_spec("model.visual.merger.linear_fc1.bias", {mc}, mc, 0.0f),
+        make_mm_spec("model.visual.merger.linear_fc2.weight", {out_dim, mc}, static_cast<size_t>(out_dim) * mc, -0.005f, 0.0005f),
+        make_mm_const_spec("model.visual.merger.linear_fc2.bias", {out_dim}, out_dim, 0.0f)};
+}
+
+struct MmGgufKv
+{
+    std::string key;
+    uint32_t type = 0;
+    std::vector<uint8_t> val;
+};
+
+struct MmGgufTen
+{
+    std::string name;
+    std::vector<uint32_t> dims;
+    uint32_t type = 0;
+    std::vector<uint8_t> data;
+};
+
+static void mm_put_int(std::vector<uint8_t>& out, uint64_t v, int nbytes)
+{
+    for (int i = 0; i < nbytes; ++i)
+        out.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xffu));
+}
+
+static void mm_put_str(std::vector<uint8_t>& out, const std::string& s)
+{
+    mm_put_int(out, s.size(), 8);
+    out.insert(out.end(), s.begin(), s.end());
+}
+
+static MmGgufKv mm_kv_u32(const char* k, uint32_t v)
+{
+    MmGgufKv kv{k, 4, {}};
+    mm_put_int(kv.val, v, 4);
+    return kv;
+}
+
+static MmGgufKv mm_kv_f32(const char* k, float v)
+{
+    uint32_t b = 0;
+    memcpy(&b, &v, sizeof(b));
+    MmGgufKv kv{k, 6, {}};
+    mm_put_int(kv.val, b, 4);
+    return kv;
+}
+
+static MmGgufKv mm_kv_str(const char* k, const char* s)
+{
+    MmGgufKv kv{k, 8, {}};
+    mm_put_str(kv.val, s);
+    return kv;
+}
+
+static MmGgufKv mm_kv_bool(const char* k, bool v)
+{
+    return {k, 7, {v ? uint8_t(1) : uint8_t(0)}};
+}
+
+static MmGgufKv mm_kv_i32s(const char* k, const std::vector<int32_t>& vs)
+{
+    MmGgufKv kv{k, 9, {}};
+    mm_put_int(kv.val, 5, 4);
+    mm_put_int(kv.val, vs.size(), 8);
+    for (size_t i = 0; i < vs.size(); ++i)
+        mm_put_int(kv.val, static_cast<uint32_t>(vs[i]), 4);
+    return kv;
+}
+
+static MmGgufKv mm_kv_strs(const char* k, const std::vector<std::string>& vs)
+{
+    MmGgufKv kv{k, 9, {}};
+    mm_put_int(kv.val, 8, 4);
+    mm_put_int(kv.val, vs.size(), 8);
+    for (size_t i = 0; i < vs.size(); ++i)
+        mm_put_str(kv.val, vs[i]);
+    return kv;
+}
+
+static MmGgufTen mm_ten_f32(const char* name, std::vector<uint32_t> dims, float base, float step)
+{
+    size_t n = 1;
+    for (size_t i = 0; i < dims.size(); ++i)
+        n *= dims[i];
+    const std::vector<float> vals = fill_pattern(n, base, step);
+    MmGgufTen t{name, dims, 0, std::vector<uint8_t>(n * sizeof(float))};
+    memcpy(t.data.data(), vals.data(), t.data.size());
+    return t;
+}
+
+static MmGgufTen mm_ten_q8(const char* name, uint32_t cols, uint32_t rows, int8_t val)
+{
+    const size_t nblk = static_cast<size_t>(rows) * (cols / 32);
+    MmGgufTen t{name, {cols, rows}, 8, std::vector<uint8_t>(nblk * 34, 0)};
+    for (size_t b = 0; b < nblk; ++b)
+    {
+        uint8_t* p = t.data.data() + b * 34;
+        p[0] = 0x1Fu;
+        p[1] = 0x21u;
+        for (int k = 0; k < 32; ++k)
+            p[2 + k] = static_cast<uint8_t>(static_cast<int8_t>(val + (k & 3)));
+    }
+    return t;
+}
+
+static bool write_mm_gguf(const std::string& path,
+                          const std::vector<MmGgufKv>& kvs,
+                          const std::vector<MmGgufTen>& tens)
+{
+    std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+    mm_put_int(buf, 3, 4);
+    mm_put_int(buf, tens.size(), 8);
+    mm_put_int(buf, kvs.size(), 8);
+    for (size_t i = 0; i < kvs.size(); ++i)
+    {
+        mm_put_str(buf, kvs[i].key);
+        mm_put_int(buf, kvs[i].type, 4);
+        buf.insert(buf.end(), kvs[i].val.begin(), kvs[i].val.end());
+    }
+    uint64_t off = 0;
+    for (size_t i = 0; i < tens.size(); ++i)
+    {
+        off = (off + 31u) & ~uint64_t(31u);
+        mm_put_str(buf, tens[i].name);
+        mm_put_int(buf, tens[i].dims.size(), 4);
+        for (size_t d = 0; d < tens[i].dims.size(); ++d)
+            mm_put_int(buf, tens[i].dims[d], 8);
+        mm_put_int(buf, tens[i].type, 4);
+        mm_put_int(buf, off, 8);
+        off += tens[i].data.size();
+    }
+    while (buf.size() % 32 != 0)
+        buf.push_back(0);
+    const size_t base = buf.size();
+    off = 0;
+    for (size_t i = 0; i < tens.size(); ++i)
+    {
+        off = (off + 31u) & ~uint64_t(31u);
+        buf.resize(base + static_cast<size_t>(off), 0);
+        buf.insert(buf.end(), tens[i].data.begin(), tens[i].data.end());
+        off += tens[i].data.size();
+    }
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f)
+        return false;
+    const bool ok = fwrite(buf.data(), 1, buf.size(), f) == buf.size();
+    fclose(f);
+    return ok;
+}
+
+static int test_qwen4_mmproj()
+{
+    MmTempPkg pkg;
+    TEST_CHECK(pkg.init("ncnn_moe_qwen4_mmproj"));
+    const std::string text_dir = pkg.dir + "/text";
+    const std::string vis_dir = pkg.dir + "/vis";
+    TEST_CHECK(fs_create_directories(text_dir) && fs_create_directories(vis_dir));
+
+    const uint32_t dim = 32, nh = 2, inter = 64, patch = 4, merge = 2, out_dim = 64, pos_sz = 16;
+    const uint32_t mc = dim * merge * merge;
+    const std::vector<MmGgufKv> text_kv = {
+        mm_kv_str("general.architecture", "qwen4exp"),
+        mm_kv_u32("split.count", 1), mm_kv_u32("split.no", 0), mm_kv_u32("split.tensors.count", 3),
+        mm_kv_u32("qwen4exp.block_count", 1), mm_kv_u32("qwen4exp.context_length", 128),
+        mm_kv_u32("qwen4exp.embedding_length", out_dim),
+        mm_kv_u32("qwen4exp.expert_feed_forward_length", 128),
+        mm_kv_u32("qwen4exp.expert_shared_feed_forward_length", 128),
+        mm_kv_u32("qwen4exp.expert_count", 2), mm_kv_u32("qwen4exp.expert_used_count", 1),
+        mm_kv_u32("qwen4exp.attention.head_count", 2), mm_kv_u32("qwen4exp.attention.head_count_kv", 1),
+        mm_kv_u32("qwen4exp.attention.key_length", 64), mm_kv_u32("qwen4exp.rope.dimension_count", 64),
+        mm_kv_i32s("qwen4exp.rope.dimension_sections", {11, 11, 10, 0}),
+        mm_kv_f32("qwen4exp.rope.freq_base", 10000.0f),
+        mm_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f),
+        mm_kv_u32("qwen4exp.ssm.group_count", 1), mm_kv_u32("qwen4exp.ssm.time_step_rank", 1),
+        mm_kv_u32("qwen4exp.ssm.state_size", 16), mm_kv_u32("qwen4exp.ssm.inner_size", 16),
+        mm_kv_u32("qwen4exp.ssm.conv_kernel", 4),
+        mm_kv_u32("qwen4exp.hyper_connection.count", 2), mm_kv_u32("qwen4exp.hyper_connection.low_rank", 8),
+        mm_kv_u32("qwen4exp.attention.indexer.head_count", 1),
+        mm_kv_u32("qwen4exp.attention.indexer.key_length", 16),
+        mm_kv_u32("qwen4exp.attention.indexer.top_k", 4),
+        mm_kv_i32s("qwen4exp.attention.compress_ratios", {4}),
+        mm_kv_i32s("qwen4exp.ple.layers", {0}), mm_kv_u32("qwen4exp.ple.ngram_size", 2),
+        mm_kv_u32("qwen4exp.ple.heads_per_ngram", 1), mm_kv_u32("qwen4exp.ple.conv_kernel", 2),
+        mm_kv_i32s("qwen4exp.ple.head_vocab_sizes", {16}),
+        mm_kv_u32("qwen4exp.ple.eos_token_id", 0), mm_kv_u32("qwen4exp.ple.image_token_id", 3),
+        mm_kv_strs("tokenizer.ggml.tokens", {"<eos>", "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>"})};
+    const std::vector<MmGgufTen> text_tens = {
+        mm_ten_f32("token_embd.weight", {out_dim, 5}, 0.0f, 0.01f),
+        mm_ten_f32("blk.0.attn_q.weight", {out_dim, 128}, 0.0f, 0.01f),
+        mm_ten_f32("per_layer_token_embd.weight", {16, out_dim}, 0.0f, 0.01f)};
+
+    const std::vector<MmGgufKv> mm_kv = {
+        mm_kv_str("general.architecture", "clip"), mm_kv_bool("clip.has_vision_encoder", true),
+        mm_kv_u32("clip.vision.block_count", 1), mm_kv_u32("clip.vision.embedding_length", dim),
+        mm_kv_u32("clip.vision.attention.head_count", nh), mm_kv_u32("clip.vision.feed_forward_length", inter),
+        mm_kv_u32("clip.vision.patch_size", patch), mm_kv_u32("clip.vision.spatial_merge_size", merge),
+        mm_kv_u32("clip.vision.projection_dim", out_dim),
+        mm_kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f),
+        mm_kv_u32("clip.vision.image_min_pixels", 64), mm_kv_u32("clip.vision.image_max_pixels", 1024)};
+    const std::vector<MmGgufTen> mm_tens = {
+        mm_ten_f32("v.patch_embd.weight", {patch, patch, 3, dim}, 0.01f, 0.002f),
+        mm_ten_f32("v.patch_embd.weight.1", {patch, patch, 3, dim}, -0.01f, 0.003f),
+        mm_ten_f32("v.patch_embd.bias", {dim}, 0.0f, 0.001f),
+        mm_ten_f32("v.position_embd.weight", {dim, pos_sz}, 0.0f, 0.002f),
+        mm_ten_f32("v.blk.0.ln1.weight", {dim}, 1.0f, 0.0f), mm_ten_f32("v.blk.0.ln1.bias", {dim}, 0.0f, 0.0f),
+        mm_ten_q8("v.blk.0.attn_qkv.weight", dim, dim * 3, 1), mm_ten_f32("v.blk.0.attn_qkv.bias", {dim * 3}, 0.0f, 0.001f),
+        mm_ten_q8("v.blk.0.attn_out.weight", dim, dim, 1), mm_ten_f32("v.blk.0.attn_out.bias", {dim}, 0.0f, 0.001f),
+        mm_ten_f32("v.blk.0.ln2.weight", {dim}, 1.0f, 0.0f), mm_ten_f32("v.blk.0.ln2.bias", {dim}, 0.0f, 0.0f),
+        mm_ten_q8("v.blk.0.ffn_up.weight", dim, inter, 1), mm_ten_f32("v.blk.0.ffn_up.bias", {inter}, 0.0f, 0.0f),
+        mm_ten_q8("v.blk.0.ffn_down.weight", inter, dim, -1), mm_ten_f32("v.blk.0.ffn_down.bias", {dim}, 0.0f, 0.0f),
+        mm_ten_f32("v.post_ln.weight", {dim}, 1.0f, 0.0f), mm_ten_f32("v.post_ln.bias", {dim}, 0.0f, 0.0f),
+        mm_ten_q8("mm.0.weight", mc, mc, 1), mm_ten_f32("mm.0.bias", {mc}, 0.0f, 0.0f),
+        mm_ten_q8("mm.2.weight", mc, out_dim, 1), mm_ten_f32("mm.2.bias", {out_dim}, 0.0f, 0.0f)};
+    TEST_CHECK(write_mm_gguf(text_dir + "/qwen4-00001-of-00001.gguf", text_kv, text_tens));
+    TEST_CHECK(write_mm_gguf(text_dir + "/mmproj-test-Q8_0.gguf", mm_kv, mm_tens));
+
+    // Auto-discovery ignores companion mmproj*.gguf; manifest emits mRoPE and vision tokens.
+    auto main_ar = GgufArchive::open(FilePath(text_dir));
+    auto found_mm = discover_mmproj_gguf(FilePath(text_dir));
+    TEST_CHECK(static_cast<bool>(main_ar) && static_cast<bool>(found_mm));
+    auto manifest = gguf_model_manifest(main_ar.value());
+    TEST_CHECK(static_cast<bool>(manifest));
+    TEST_CHECK(manifest.value().find("\"mrope_section\":[11,11,10]") != std::string::npos);
+    TEST_CHECK(manifest.value().find("\"mrope_interleaved\":true") != std::string::npos);
+    TEST_CHECK(manifest.value().find("\"vision_start_token_id\":1") != std::string::npos);
+    TEST_CHECK(manifest.value().find("\"image_token_id\":3") != std::string::npos);
+    TEST_CHECK(manifest.value().find("\"video_token_id\":4") != std::string::npos);
+
+    auto mm_ar = GgufArchive::open(*found_mm);
+    TEST_CHECK(static_cast<bool>(mm_ar));
+    auto mm_cfg = gguf_mmproj_config(mm_ar.value(), VisArch::Qwen, out_dim, manifest.value());
+    TEST_CHECK(static_cast<bool>(mm_cfg) && mm_cfg.value().vit.tp == 2 && mm_cfg.value().img_tok == 3);
+    TEST_CHECK(!gguf_mmproj_config(mm_ar.value(), VisArch::DeepSeek, out_dim, manifest.value()));
+    auto bmp = write_bmp(8, 8, std::vector<uint8_t>(8 * 8 * 3, 128));
+    TEST_CHECK(static_cast<bool>(bmp));
+    MmEngine gguf_eng(mm_cfg.value(), *found_mm, 0);
+    auto v0 = gguf_eng.enc_bmp(bmp.value());
+    TEST_CHECK(static_cast<bool>(v0) && v0.value().emb.size() == static_cast<size_t>(v0.value().n_tok) * out_dim);
+    for (size_t i = 0; i < v0.value().emb.size(); ++i)
+        TEST_CHECK(isfinite(v0.value().emb[i]));
+
+    // Cross-format safetensors vision_config overlay onto GGUF text hidden size.
+    const char* vis_cfg = "{\"image_token_id\":3,\"video_token_id\":4,\"vision_start_token_id\":1,"
+                          "\"vision_end_token_id\":2,\"vision_config\":{\"depth\":1,\"hidden_size\":32,"
+                          "\"num_heads\":2,\"intermediate_size\":64,\"patch_size\":4,\"temporal_patch_size\":2,"
+                          "\"spatial_merge_size\":2,\"out_hidden_size\":64,\"num_position_embeddings\":16}}";
+    TEST_CHECK(write_text_file(vis_dir + "/config.json", vis_cfg));
+    TEST_CHECK(write_f32_safetensors_file(vis_dir + "/model.safetensors",
+                                          make_qwen_vit_specs(dim, inter, patch, 2, merge, out_dim, pos_sz)));
+    MoeModelDescriptor desc;
+    desc.hidden_size = out_dim;
+    TEST_CHECK(static_cast<bool>(parse_qwen_vision_config(vis_cfg, desc, "mmproj ")));
+    TEST_CHECK(desc.mm_cfg != nullptr && desc.mm_cfg->vit.enabled() && desc.mm_cfg->img_tok == 3);
+    MmEngine st_eng(*desc.mm_cfg, FilePath(vis_dir), 0);
+    auto v1 = st_eng.enc_bmp(bmp.value());
+    TEST_CHECK(static_cast<bool>(v1) && v1.value().emb.size() == static_cast<size_t>(v1.value().n_tok) * out_dim);
+
+    // DeepSeek-V4 mmproj GGUF (SwiGLU + aligner, no position_embd) and safetensors config.
+    const std::vector<MmGgufKv> ds_kv = {
+        mm_kv_str("general.architecture", "clip"),
+        mm_kv_str("clip.projector_type", "deepseek"),
+        mm_kv_bool("clip.has_vision_encoder", true),
+        mm_kv_u32("clip.vision.block_count", 1), mm_kv_u32("clip.vision.embedding_length", dim),
+        mm_kv_u32("clip.vision.attention.head_count", nh), mm_kv_u32("clip.vision.feed_forward_length", inter),
+        mm_kv_u32("clip.vision.patch_size", patch), mm_kv_u32("clip.vision.spatial_merge_size", merge),
+        mm_kv_u32("clip.vision.projection_dim", out_dim),
+        mm_kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f)};
+    const std::vector<MmGgufTen> ds_tens = {
+        mm_ten_f32("v.patch_embd.weight", {patch, patch, 3, dim}, 0.01f, 0.002f),
+        mm_ten_f32("v.blk.0.ln1.weight", {dim}, 1.0f, 0.0f),
+        mm_ten_q8("v.blk.0.attn_qkv.weight", dim, dim * 3, 1),
+        mm_ten_q8("v.blk.0.attn_out.weight", dim, dim, 1),
+        mm_ten_f32("v.blk.0.ln2.weight", {dim}, 1.0f, 0.0f),
+        mm_ten_q8("v.blk.0.ffn_gate.weight", dim, inter, 1),
+        mm_ten_q8("v.blk.0.ffn_up.weight", dim, inter, 1),
+        mm_ten_q8("v.blk.0.ffn_down.weight", inter, dim, -1),
+        mm_ten_f32("v.post_ln.weight", {dim}, 1.0f, 0.0f),
+        mm_ten_q8("mm.0.weight", mc, mc, 1),
+        mm_ten_q8("mm.2.weight", mc, out_dim, 1)};
+    const std::string ds_mm_path = pkg.dir + "/mmproj-ds-Q8_0.gguf";
+    TEST_CHECK(write_mm_gguf(ds_mm_path, ds_kv, ds_tens));
+    auto ds_ar = GgufArchive::open(FilePath(ds_mm_path));
+    TEST_CHECK(static_cast<bool>(ds_ar));
+    auto ds_cfg = gguf_mmproj_config(ds_ar.value(), VisArch::DeepSeek, out_dim, {});
+    TEST_CHECK(static_cast<bool>(ds_cfg) && ds_cfg.value().vit.arch == VisArch::DeepSeek && !ds_cfg.value().uses_mrope);
+    TEST_CHECK(!gguf_mmproj_config(ds_ar.value(), VisArch::Qwen, out_dim, {}));
+    MmEngine ds_eng(ds_cfg.value(), FilePath(ds_mm_path), 0);
+    auto v2 = ds_eng.enc_bmp(bmp.value());
+    TEST_CHECK(static_cast<bool>(v2) && v2.value().emb.size() == static_cast<size_t>(v2.value().n_tok) * out_dim);
+    for (size_t i = 0; i < v2.value().emb.size(); ++i)
+        TEST_CHECK(isfinite(v2.value().emb[i]));
+
+    MoeModelDescriptor ds_desc;
+    ds_desc.hidden_size = out_dim;
+    const char* ds_vis_cfg = "{\"vision_config\":{\"depth\":1,\"hidden_size\":32,\"num_heads\":2,"
+                             "\"intermediate_size\":64,\"patch_size\":4,\"downsample_ratio\":2}}";
+    TEST_CHECK(static_cast<bool>(parse_deepseek_vision_config(ds_vis_cfg, ds_desc)));
+    TEST_CHECK(ds_desc.mm_cfg != nullptr && ds_desc.mm_cfg->vit.arch == VisArch::DeepSeek);
+
+    // Unknown projector_type and pure-text qwen3 GGUF reject mmproj cleanly.
+    const std::vector<MmGgufKv> bad_kv = {
+        mm_kv_str("general.architecture", "clip"),
+        mm_kv_str("clip.projector_type", "llava")};
+    const std::string bad_mm_path = pkg.dir + "/mmproj-llava.gguf";
+    TEST_CHECK(write_mm_gguf(bad_mm_path, bad_kv, {}));
+    auto bad_ar = GgufArchive::open(FilePath(bad_mm_path));
+    TEST_CHECK(static_cast<bool>(bad_ar));
+    TEST_CHECK(!gguf_mmproj_config(bad_ar.value(), VisArch::Qwen, out_dim, {}));
+
+    const std::vector<MmGgufKv> q3_kv = {
+        mm_kv_str("general.architecture", "qwen3"),
+        mm_kv_u32("qwen3.block_count", 1), mm_kv_u32("qwen3.context_length", 128),
+        mm_kv_u32("qwen3.embedding_length", out_dim), mm_kv_u32("qwen3.attention.head_count", 2),
+        mm_kv_u32("qwen3.attention.head_count_kv", 1), mm_kv_u32("qwen3.feed_forward_length", 128),
+        mm_kv_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6f), mm_kv_f32("qwen3.rope.freq_base", 10000.0f),
+        mm_kv_strs("tokenizer.ggml.tokens", {"<eos>", "hi"})};
+    const std::vector<MmGgufTen> q3_tens = {
+        mm_ten_f32("token_embd.weight", {out_dim, 2}, 0.0f, 0.01f)};
+    const std::string q3_path = pkg.dir + "/qwen3.gguf";
+    TEST_CHECK(write_mm_gguf(q3_path, q3_kv, q3_tens));
+    ModelInput q3_in;
+    TEST_CHECK(!q3_in.open(FilePath(q3_path), {}, true, *found_mm));
+
+    pkg.cleanup();
+    return 0;
+}
+
 } // namespace moe
 } // namespace ncnn
 
@@ -625,5 +978,6 @@ int main()
            || ncnn::moe::test_mm_bmp_discrete_roundtrip()
            || ncnn::moe::test_mm_audio_conformer()
            || ncnn::moe::test_mm_multispan_prefill()
-           || ncnn::moe::test_mm_vit_forward();
+           || ncnn::moe::test_mm_vit_forward()
+           || ncnn::moe::test_qwen4_mmproj();
 }

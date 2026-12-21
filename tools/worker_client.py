@@ -47,6 +47,7 @@ RUNTIME_SETTINGS = (
     "expert_memory",
     "io_threads",
     "expert_io_mode",
+    "mmproj",
 )
 
 
@@ -180,7 +181,9 @@ def model_weight_files(model: Path) -> list[Path]:
     safetensors = sorted(path for path in files if path.suffix == ".safetensors")
     if safetensors:
         return safetensors
-    return sorted(path for path in files if path.suffix.lower() == ".gguf")
+    gguf_files = sorted(path for path in files if path.suffix.lower() == ".gguf")
+    main_gguf = [path for path in gguf_files if "mmproj" not in path.name.lower()]
+    return main_gguf if main_gguf else gguf_files
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -378,9 +381,9 @@ def runtime_args_from_settings(settings: dict[str, Any]) -> list[str]:
     for key, flag in (("memory_mb", "--memory-mb"), ("expert_cache_mb", "--expert-cache-mb"),
                       ("gpu_cache_mb", "--gpu-cache-mb"), ("expert_host_layers", "--expert-host-layers"),
                       ("expert_memory", "--expert-memory"), ("io_threads", "--io-threads"),
-                      ("expert_io_mode", "--expert-io-mode")):
+                      ("expert_io_mode", "--expert-io-mode"), ("mmproj", "--mmproj")):
         value = settings.get(key)
-        if value is not None and value != 0 and value != "auto":
+        if value is not None and value != 0 and value != "auto" and value != "":
             args += [flag, str(value)]
     return args
 

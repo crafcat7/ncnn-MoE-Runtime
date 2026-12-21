@@ -107,7 +107,7 @@ struct ConformerBlk
 };
 
 // Shared internal tensor/math helpers across ViT, Audio, and MmEngine.
-NCNN_MOE_NODISCARD Result<TensorData> load_mm_req(const SafetensorsArchive& archive, const std::string& name);
+NCNN_MOE_NODISCARD Result<TensorData> load_mm_req(const SafetensorsArchive& archive, const std::string& name, bool allow_quant = false);
 NCNN_MOE_NODISCARD TensorData load_mm_opt(const SafetensorsArchive& archive, const std::string& name);
 void unpack_f32(const TensorData& tensor, std::vector<float>& dst);
 void mm_linear(const TensorData& w, const TensorData& b, const ActivationBuffer& in, ActivationBuffer& out, uint64_t opt_flags);

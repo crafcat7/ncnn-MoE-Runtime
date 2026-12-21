@@ -833,6 +833,8 @@ static Option parse_options(int argc, char** argv, int first_argument)
             result.optimization_flags |= OptimizationVulkanPackedSubmission;
         else if (argument == "--packed-ffn")
             result.optimization_flags |= OptimizationVulkanPackedFfn;
+        else if (argument == "--mmproj")
+            result.mmproj_path = std::string(require_value(argc, argv, index, "--mmproj"));
         else
             throw std::invalid_argument("unknown worker option: " + argument);
     }
@@ -2685,7 +2687,8 @@ static void print_usage(const char* executable)
               << "  --io-threads N\n"
               << "  --no-dense-decode-f16\n"
               << "  --packed-ffn\n"
-              << "  --packed-submission\n";
+              << "  --packed-submission\n"
+              << "  --mmproj PATH\n";
 }
 
 static void print_json_error(StringView code, StringView message)
