@@ -9,6 +9,7 @@
 #include "kernels/vulkan/mxfp4_indexed.comp.hex.h"
 #include "kernels/vulkan/mxfp4_route_aggregation.comp.hex.h"
 #include "kernels/vulkan/qnk_expert_grouped.comp.hex.h"
+#include "kernels/vulkan/qnk_expert_iq.comp.hex.h"
 #include "ncnn/moe/compat.h"
 
 #include <command.h>
@@ -846,7 +847,7 @@ bool VulkanExpertBackend::record_grouped(WorkItem& work, Span<const Selection> s
     const auto& grids = context->iq_grids();
     auto& bindings = work.bindings;
     auto& constants = work.constants;
-    static const std::vector<unsigned char> readonly = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1};
+    static const unsigned char readonly[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1};
     for (size_t begin = 0; begin < selected.size(); begin += grouped_expert_slots)
     {
         const uint32_t count = static_cast<uint32_t>(std::min<size_t>(grouped_expert_slots, selected.size() - begin));
@@ -907,6 +908,148 @@ bool VulkanExpertBackend::record_grouped(WorkItem& work, Span<const Selection> s
                 return false;
         }
     }
+    return true;
+}
+
+// Validate both passes before recording. Leave dispatches at zero to use the
+// phased path when a batch has incompatible weights or cannot save a dispatch.
+bool VulkanExpertBackend::record_iq(WorkItem& work, Span<const Selection> selected, const ncnn::VkMat& input,
+                                    const ncnn::VkMat& output, VkTransferSlot& slot, uint64_t& dispatches)
+{
+    const auto& first = *selected.front().entry->qnk_operation->d;
+    const auto& context = first.vulkan_context;
+    const auto& info = context->device()->info;
+    const auto& limits = info.physicalDeviceProperties().limits;
+    const uint32_t width = first.intermediate_columns;
+    if (!first.gate_up->d->iq_type || !first.down->d->iq_type || !supports_workgroup(info, 128, 4096)
+        || input.buffer_capacity() > limits.maxStorageBufferRange || output.buffer_capacity() > limits.maxStorageBufferRange
+        || static_cast<uint64_t>(input.h) * width * sizeof(float) > limits.maxStorageBufferRange)
+        return true;
+
+    const bool small = info.max_shared_memory_size() < 8192;
+    auto& groups = work.iq_groups;
+    work.iq_slices.resize(2 * selected.size());
+    IqSlice* slice = work.iq_slices.data();
+    size_t tile_count = 0;
+
+    // Gate groups precede every down group. Each pass can have different
+    // weight buffers, native IQ types and preferred row tiles.
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const size_t begin = groups.size();
+        uint32_t row = 0;
+        for (const Selection& selection : selected)
+        {
+            const auto& expert = *selection.entry->qnk_operation->d;
+            if (expert.up || expert.activation != ExpertActivation::Silu
+                || expert.intermediate_columns != width || expert.swiglu_pipe[1])
+                return true;
+
+            const auto& op = *(pass ? expert.down : expert.gate_up)->d;
+            const auto& storage = op.storage;
+            if (!op.iq_type || storage.allocator != selection.entry->weight_allocator.get())
+                return true;
+
+            const uint32_t count = static_cast<uint32_t>(work.requests[selection.request_index].rows());
+            const uint32_t rows = small || count < op.tile8_min_rows ? 4u : 8u;
+            const uint32_t layout = pass ? 0u : (expert.interleave_gate_up_rows ? 2u : 1u);
+            const uint32_t type = op.iq_type;
+            auto it = std::find_if(groups.begin() + begin, groups.end(), [&](const IqGroup& g) {
+                return g.window.buffer == storage.buffer() && g.type == type && g.layout == layout && g.rows == rows;
+            });
+            const size_t offset = storage.buffer_offset();
+            if (it == groups.end())
+            {
+                groups.emplace_back();
+                it = groups.end() - 1;
+                it->window.buffer = storage.buffer();
+                it->window.memory = storage.data->memory;
+                it->window.offset = offset;
+                it->type = type;
+                it->layout = layout;
+                it->rows = rows;
+                it->block_bytes = op.block_size;
+            }
+            it->window.offset = std::min(it->window.offset, offset);
+            it->end = std::max(it->end, offset + storage.buffer_capacity());
+            *slice++ = {static_cast<size_t>(it - groups.begin()), offset, op.bias.buffer_offset(), row, row + count};
+            const uint32_t tiles = (count + rows - 1u) / rows;
+            it->tiles += tiles;
+            tile_count += tiles;
+            row += count;
+        }
+    }
+
+    if (groups.size() >= selected.size() * 2 || tile_count > limits.maxStorageBufferRange / 16u)
+        return true;
+    const int subgroup = supports_subgroup_32(info, 128) ? 32 : 0;
+    uint32_t base = 0;
+    for (IqGroup& g : groups)
+    {
+        g.cursor = base;
+        base += g.tiles;
+        g.window.capacity = g.end - g.window.offset;
+        if (g.window.capacity > limits.maxStorageBufferRange || g.window.capacity % 16)
+            return true;
+        ncnn::vk_specialization_type spec[3];
+        spec[0].u32 = g.type;
+        spec[1].u32 = g.rows;
+        spec[2].u32 = g.layout;
+        const uint64_t key = (g.type << 8u) | (g.rows << 2u) | g.layout;
+        if (!create_pipeline(context, qnk_expert_iq_shader, sizeof(qnk_expert_iq_shader) - 1,
+                             first.option, 0, key, 128, g.pipeline, spec, subgroup))
+            return true;
+    }
+
+    if (!prepare_staging_batch(slot.expert_slots, 1, static_cast<uint32_t>(tile_count * 4), slot.staging_allocator))
+        return true;
+    ncnn::VkMat hidden(static_cast<int>(width), input.h, sizeof(float), context->blob_allocator());
+    ncnn::VkMat table;
+    table.create_like(slot.expert_slots, first.option.blob_vkallocator);
+    if (hidden.empty() || table.empty())
+        return true;
+
+    // A flat table lets each group address its tiles in one dispatch.
+    uint32_t* tiles = static_cast<uint32_t*>(slot.expert_slots.mapped_ptr());
+    for (const IqSlice& s : work.iq_slices)
+    {
+        IqGroup& g = groups[s.group];
+        const uint32_t weight = static_cast<uint32_t>(s.weight - g.window.offset);
+        const uint32_t bias = static_cast<uint32_t>((s.bias - g.window.offset) / 4u);
+        for (uint32_t row = s.first; row < s.end; row += g.rows)
+        {
+            uint32_t* tile = tiles + 4u * g.cursor++;
+            tile[0] = row;
+            tile[1] = s.end;
+            tile[2] = weight;
+            tile[3] = bias;
+        }
+    }
+
+    // The selected experts pin the weight windows through submit or reset.
+    auto& cmd = *slot.command;
+    if (!record_mapped_upload(slot.expert_slots, table, cmd, first.option))
+        return false;
+    work.storage.push_back(hidden);
+    work.storage.push_back(table);
+    for (IqGroup& g : groups)
+    {
+        const auto& src = g.layout ? input : hidden;
+        const auto& dst = g.layout ? hidden : output;
+        ncnn::VkMat weights(static_cast<int>(g.window.capacity / 4u), &g.window, sizeof(uint32_t),
+                            selected.front().entry->weight_allocator.get());
+        rearm_read(weights);
+        ncnn::vk_constant_type constants[5];
+        constants[0].u32 = src.w / 256;
+        constants[1].u32 = g.block_bytes;
+        constants[2].u32 = dst.w;
+        constants[3].u32 = g.cursor - g.tiles;
+        constants[4].u32 = g.tiles;
+        const uint32_t columns = dst.w / (g.layout ? 4u : 8u);
+        record_dispatch(cmd, g.pipeline, {src, weights, table, dst, context->iq_grids()},
+                        {1, 1, 1, 0, 1}, constants, columns, std::min(g.tiles, info.max_workgroup_count_y()));
+    }
+    dispatches = 1 + groups.size(); // Include the input gather.
     return true;
 }
 
@@ -978,8 +1121,7 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
     size_t total_rows = 0;
     uint64_t dispatches = 0;
     uint64_t int4_dispatches = 0;
-    auto& input_rows = work.input_rows;
-    input_rows.clear();
+    size_t plain_qnk = 0;
 
     for (const Selection& selection : selected)
     {
@@ -1013,16 +1155,10 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
             || request.rows() > static_cast<size_t>(std::numeric_limits<int>::max()) - total_rows)
             return false;
 
-        for (const ExpertRoute& route : request.device_routes)
-        {
-            if (route.token_index >= available_rows)
-                return false;
-            input_rows.push_back(route.token_index);
-        }
-
         total_rows += request.rows();
         if (qnk)
         {
+            plain_qnk += !qnk->d->router_gate;
             dispatches += (qnk->d->up ? 4u : 3u) + (qnk->d->router_gate ? 2u : 0u);
             int4_dispatches += qnk->d->gate_up->dtype() == DType::Int4 ? 1u : 0u;
             int4_dispatches += qnk->d->down->dtype() == DType::Int4 ? 1u : 0u;
@@ -1039,15 +1175,35 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
         }
     }
 
+    const bool phased_qnk = selected.size() > 1 && plain_qnk == selected.size();
     const bool shared_single_row = available_rows == 1 && total_rows == selected.size();
-    dispatches += !shared_single_row;
-
     VkTransferLease transfer_lease = context->acquire_transfer_slot();
     VkTransferSlot& slot = transfer_lease.slot();
-    if (!shared_single_row
-        && !fill_staging_values(input_rows.data(), input_rows.size(), sizeof(uint32_t),
-                                slot.upload, slot.staging_allocator))
-        return false;
+    if (shared_single_row)
+    {
+        for (const Selection& selection : selected)
+        {
+            if (requests[selection.request_index].device_routes[0].token_index != 0)
+                return false;
+        }
+    }
+    else
+    {
+        // Write the gather indices directly into the mapped upload buffer.
+        if (!prepare_staging_batch(slot.upload, 1, static_cast<uint32_t>(total_rows), slot.staging_allocator))
+            return false;
+        uint32_t* rows = static_cast<uint32_t*>(slot.upload.mapped_ptr());
+        for (const Selection& selection : selected)
+        {
+            for (const ExpertRoute& route : requests[selection.request_index].device_routes)
+            {
+                if (route.token_index >= available_rows)
+                    return false;
+                *rows++ = route.token_index;
+            }
+        }
+        ++dispatches;
+    }
 
     Mutex& command_mutex = context->command_mutex();
     command_mutex.lock();
@@ -1106,26 +1262,34 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
                                 static_cast<int>(std::min(total_rows, size_t(65535))), static_cast<int>((total_rows + 65534) / 65535));
             }
 
-            const bool phased_qnk = selected.size() > 1
-                                    && std::all_of(selected.begin(), selected.end(), [](const Selection& selection) {
-                                           return selection.entry->qnk_operation != nullptr
-                                                  && !selection.entry->qnk_operation->has_router_gate();
-                                       });
-
             // Prefill waves write every routed Expert into one contiguous output
             // buffer so the deferred MoeCombine can consume them as a single
             // dispatch instead of one dispatch per active Expert.
             ncnn::VkMat wave_output_storage;
-            if (phased_qnk && !shared_single_row && !region && total_rows != 0)
+            if (phased_qnk && !shared_single_row && !region)
             {
                 wave_output_storage.create(static_cast<int>(output_columns), static_cast<int>(total_rows),
                                            sizeof(float), context->blob_allocator());
                 if (wave_output_storage.empty())
                     return false;
+
+                size_t first_row = 0;
+                for (size_t i = 0; i < selected.size(); ++i)
+                {
+                    const auto& request = requests[selected[i].request_index];
+                    auto& result = outputs[i];
+                    result.index = request.region_index;
+                    result.routes = request.device_routes;
+                    result.value = row_view(wave_output_storage, first_row, request.rows());
+                    first_row += request.rows();
+                }
             }
 
             uint64_t grouped = 0;
             if (shared_single_row && phased_qnk && !record_grouped(work, selected, input_gpu, slot, grouped))
+                return false;
+            if (!wave_output_storage.empty() && has_flag(optimization_flags, OptimizationVulkanIndexedExperts)
+                && !record_iq(work, selected, input_gpu, wave_output_storage, slot, grouped))
                 return false;
 
             size_t offset = 0;
@@ -1153,13 +1317,13 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
                                                                   request.rows(), cmd, option, context,
                                                                   workspace, selected.size());
                         auto& result = outputs[chunk_start + local];
-                        result.index = request.region_index;
-                        result.routes = request.device_routes;
                         if (wave_output_storage.empty())
+                        {
+                            result.index = request.region_index;
+                            result.routes = request.device_routes;
                             result.value.create(static_cast<int>(output_columns), static_cast<int>(request.rows()),
                                                 sizeof(float), context->blob_allocator());
-                        else
-                            result.value = row_view(wave_output_storage, offset, request.rows());
+                        }
                         if (input_view.empty() || result.value.empty())
                             return false;
                         chunk_inputs.push_back(input_view);
@@ -1276,6 +1440,7 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
     }();
     work.views.clear();
     work.phases.clear();
+    work.iq_groups.clear();
     outputs.clear();
     bindings.clear();
     workspace.clear();

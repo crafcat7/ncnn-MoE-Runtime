@@ -5,6 +5,7 @@
 #include "backends/vulkan/core/transfer.h"
 #include "kernels/activationbuffer.h"
 #include "kernels/iq_quants.h"
+#include "kernels/vulkan/pack_half_probe.comp.hex.h"
 #include "ncnn/moe/platform.h"
 #include "ncnn/moe/compat.h"
 
@@ -18,6 +19,50 @@
 
 namespace ncnn {
 namespace moe {
+
+// ncnn's minimal Vulkan headers omit these vendor property structures.
+struct ShaderSmProperties
+{
+    VkStructureType sType;
+    void* pNext;
+    uint32_t shaderSMCount;
+    uint32_t shaderWarpsPerSM;
+};
+
+struct ShaderCoreProperties
+{
+    VkStructureType sType;
+    void* pNext;
+    VkFlags shaderCoreFeatures;
+    uint32_t activeComputeUnitCount;
+};
+
+static uint32_t query_parallelism(const ncnn::GpuInfo& info)
+{
+    ShaderSmProperties sm = {static_cast<VkStructureType>(1000154001), nullptr, 0, 0};
+    ShaderCoreProperties cores = {static_cast<VkStructureType>(1000227000), nullptr, 0, 0};
+    VkPhysicalDeviceProperties2 props{};
+    props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    for (const auto& ext : info.deviceExtensionProperties())
+    {
+        if (std::strcmp(ext.extensionName, "VK_NV_shader_sm_builtins") == 0)
+        {
+            sm.pNext = props.pNext;
+            props.pNext = &sm;
+        }
+        else if (std::strcmp(ext.extensionName, "VK_AMD_shader_core_properties2") == 0)
+        {
+            cores.pNext = props.pNext;
+            props.pNext = &cores;
+        }
+    }
+    if (props.pNext && ncnn::vkGetPhysicalDeviceProperties2KHR)
+        ncnn::vkGetPhysicalDeviceProperties2KHR(info.physicalDevice(), &props);
+
+    // Use a conservative scheduling target if the driver reports no count.
+    const uint32_t count = std::max(sm.shaderSMCount, cores.activeComputeUnitCount);
+    return count ? count : 32;
+}
 
 struct VulkanContext::RetiredCallbackNode
 {
@@ -675,6 +720,7 @@ void VkTransferLease::release() noexcept
 
 VulkanContext::VulkanContext(ncnn::VulkanDevice* device, VulkanRuntimePtr _runtime, uint64_t opt_flags)
     : vkdev(device),
+      parallelism(query_parallelism(device->info)),
       vulkan_runtime(std::move(_runtime)),
       flags(opt_flags)
 {
@@ -808,8 +854,10 @@ void VulkanContext::load_iq_grids() noexcept
         opt.staging_vkallocator = staging_alloc;
 
         ncnn::VkMat uploaded;
-        ncnn::VkTransfer transfer(vkdev);
-        transfer.record_upload(host, uploaded, opt, false);
+        // The pool uses concurrent buffers when queue families differ.
+        // A compute-queue copy needs no ownership release or acquire.
+        ncnn::VkCompute transfer(vkdev);
+        transfer.record_clone(host, uploaded, opt);
         if (uploaded.empty() || transfer.submit_and_wait() != 0)
         {
             uploaded.release();
@@ -824,7 +872,44 @@ void VulkanContext::load_iq_grids() noexcept
     }
 }
 
-ncnn::VkMat VulkanContext::cm2_scratch(int w, int h, size_t elemsize)
+bool VulkanContext::support_pack_half_rne()
+{
+    if (pack_half_rne >= 0)
+        return pack_half_rne != 0;
+
+    // Float16 arithmetic support alone does not guarantee how packHalf2x16 rounds.
+    pack_half_rne = 0;
+    const int count = 128;
+    if (!supports_workgroup(vkdev->info, count))
+        return false;
+    const ncnn::Option opt = make_vk_opt(*this);
+    const auto code = shader_binary(pack_half_probe_shader, sizeof(pack_half_probe_shader) - 1, opt, 0);
+    if (!code || code->empty())
+        return false;
+    ncnn::Pipeline pipeline(vkdev);
+    pipeline.set_local_size_xyz(count, 1, 1);
+    if (pipeline.create(code->data(), code->size() * sizeof(uint32_t), {}) != 0)
+        return false;
+
+    ncnn::VkMat result(count, sizeof(uint32_t), blob_allocator());
+    if (result.empty())
+        return false;
+    ncnn::Mat host;
+    ncnn::VkCompute cmd(vkdev);
+    record_pipeline(cmd, &pipeline, {result}, {0}, {}, count);
+    cmd.record_clone(result, host, opt);
+    if (submit_wait(cmd, vkdev) != 0 || host.empty())
+        return false;
+    for (int i = 0; i < count; ++i)
+    {
+        if (static_cast<const uint32_t*>(host.data)[i] != 1)
+            return false;
+    }
+    pack_half_rne = 1;
+    return true;
+}
+
+ncnn::VkMat VulkanContext::cm2_scratch(ncnn::VkCompute& command, int w, int h, size_t elemsize)
 {
     const uint64_t elements = h > 0 ? static_cast<uint64_t>(w) * static_cast<uint64_t>(h)
                                     : static_cast<uint64_t>(w);
@@ -837,12 +922,15 @@ ncnn::VkMat VulkanContext::cm2_scratch(int w, int h, size_t elemsize)
 
     if (cm2_scratch_buffer.empty() || cm2_scratch_buffer.buffer_capacity() < bytes)
     {
-        cm2_scratch_buffer.release();
-        cm2_scratch_buffer.create(static_cast<int>(bytes), sizeof(uint8_t), 1, kv_alloc.get());
-        if (cm2_scratch_buffer.empty())
+        ncnn::VkMat next(static_cast<int>(bytes), sizeof(uint8_t), 1, kv_alloc.get());
+        if (next.empty())
             return {};
+        cm2_scratch_buffer = next;
     }
 
+    // A later projection can grow the scratch before this command is submitted.
+    // Descriptors reference the original allocation until the fence signals.
+    command.retain_buffer(cm2_scratch_buffer);
     ncnn::VkMat view = cm2_scratch_buffer;
     view.dims = h > 0 ? 2 : 1;
     view.w = w;

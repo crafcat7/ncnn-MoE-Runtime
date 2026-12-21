@@ -342,7 +342,7 @@ static void test_expert_bank_budget(const FilePath& root, const GpuInfo& gpu)
     if (!gpu.compute_queue_count || !gpu.heap_available)
         return;
     // The packed BF16 streaming kernel requires a 32-lane subgroup.
-    if (ncnn::get_gpu_device(gpu.device_index)->info.subgroup_size() != 32)
+    if (!supports_subgroup_32(ncnn::get_gpu_device(gpu.device_index)->info, 32))
     {
         std::cout << "SKIP BF16 Expert bank transition on " << gpu.device_name << " (requires subgroup size 32)\n";
         return;

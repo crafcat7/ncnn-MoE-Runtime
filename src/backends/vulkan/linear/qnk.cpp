@@ -12,6 +12,7 @@
 #include "kernels/vulkan/qnk_decode_bf16.comp.hex.h"
 #include "kernels/vulkan/qnk_decode_q8.comp.hex.h"
 #include "kernels/vulkan/ggml_q8_0_matmul.comp.hex.h"
+#include "kernels/vulkan/qnk_expert_gemm.comp.hex.h"
 #include "kernels/vulkan/qnk_matrix_decode_f16.comp.hex.h"
 #include "kernels/vulkan/qnk_projection.comp.hex.h"
 #include "kernels/vulkan/qnk_swiglu.comp.hex.h"
@@ -104,7 +105,7 @@ static bool create_qnk_projection_pipeline(const std::shared_ptr<VulkanContext>&
                            pipeline_key,
                            128,
                            destination,
-                           specializations);
+                           specializations, supports_subgroup_32(context->device()->info, 128) ? 32 : 0);
 }
 
 static bool create_decode_pipeline(const std::shared_ptr<VulkanContext>& context,
@@ -116,7 +117,7 @@ static bool create_decode_pipeline(const std::shared_ptr<VulkanContext>& context
 {
     ncnn::VulkanDevice* device = context->device();
     const uint32_t required_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-    if (device->info.subgroup_size() != 32
+    if (!supports_subgroup_32(device->info, 128)
         || (device->info.support_subgroup_ops() & required_ops) != required_ops)
     {
         return false;
@@ -125,8 +126,8 @@ static bool create_decode_pipeline(const std::shared_ptr<VulkanContext>& context
     ncnn::Option compile_option = option;
     compile_option.use_subgroup_ops = true;
     if (defines)
-        return create_pipeline_prefixed(context, shader, shader_size, defines, compile_option, 0, variant, 128, destination);
-    return create_pipeline(context, shader, shader_size, compile_option, 0, 0, 128, destination);
+        return create_pipeline_prefixed(context, shader, shader_size, defines, compile_option, 0, variant, 128, destination, {}, 32);
+    return create_pipeline(context, shader, shader_size, compile_option, 0, 0, 128, destination, {}, 32);
 }
 
 static bool create_matrix_decode_pipeline(const std::shared_ptr<VulkanContext>& context,
@@ -137,16 +138,17 @@ static bool create_matrix_decode_pipeline(const std::shared_ptr<VulkanContext>& 
     ncnn::Option compile_option = option;
     compile_option.use_subgroup_ops = true;
     // Specialize on the uploaded format before create() restores the source dtype.
-    ncnn::vk_specialization_type specs[2] = {};
+    ncnn::vk_specialization_type specs[3] = {};
     specs[0].u32 = type;
     specs[1].u32 = permuted ? 1u : 0u;
+    specs[2].u32 = context->support_pack_half_rne() ? 1u : 0u;
     return create_pipeline(context,
                            qnk_matrix_decode_f16_shader,
                            static_cast<int>(sizeof(qnk_matrix_decode_f16_shader) - 1),
                            compile_option,
                            0,
-                           type * 2u + specs[1].u32,
-                           32,
+                           type * 4u + specs[1].u32 * 2u + specs[2].u32,
+                           128,
                            destination,
                            specs);
 }
@@ -834,6 +836,13 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                                                   implementation.columns_offset != 0,
                                                                   implementation.input_group_count);
     const uint32_t smem_tile = qnk_smem_tile_for(matrix.dtype, implementation.output_level, 8u);
+    const bool iq = implementation.output_level == 1
+                    && (matrix.dtype == DType::IQ2S || matrix.dtype == DType::IQ3S || matrix.dtype == DType::IQ3XXS);
+    // Keep four-row tiles when each core would otherwise get fewer than four groups.
+    if (iq && device->info.subgroup_size() == 32
+        && (output_columns + 7u) / 8u < implementation.vulkan_context->device_parallelism() * 4u)
+        implementation.tile8_min_rows = 17;
+
     bool pipelines_ready = false;
     {
         Mutex& command_mutex = implementation.vulkan_context->command_mutex();
@@ -864,9 +873,34 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                                         implementation.decode_matrix_f16_pipeline);
                 }
             }
-            if (matrix.dtype == DType::Q8_0 && decode_type && input_group_count == 1 && input_columns % 32 == 0
-                && matrix.quantization_scales.empty() && matrix.quantization_zero_points.empty()
-                && matrix.quantization_group_indices.empty() && !matrix.quantization_group_size)
+            const bool plain_blocks = input_group_count == 1 && matrix.quantization_scales.empty()
+                                      && matrix.quantization_zero_points.empty()
+                                      && matrix.quantization_group_indices.empty() && !matrix.quantization_group_size;
+            const int format = qnk_prefill_type(matrix.dtype);
+            if (format >= 0 && plain_blocks && allow_decode_prefill && !fp32_tile
+                && !implementation.decode_matrix_f16_pipeline && device->info.support_fp16_arithmetic()
+                && has_flag(implementation.optimization_flags, OptimizationVulkanDenseDecodeF16)
+                && input_columns % 256 == 0 && output_columns % 2 == 0 && !implementation.columns_offset)
+            {
+                // Reuse the bank decoder without materializing an FP16 matrix.
+                const auto& ctx = implementation.vulkan_context;
+                ncnn::vk_specialization_type spec[1] = {};
+                spec[0].u32 = static_cast<uint32_t>(format);
+                // Bank variants always include a nonzero workgroup size in the high bits.
+                const uint64_t key = spec[0].u32;
+                if (supports_workgroup(device->info, 128, qnk_prefill_shared_bytes(64)))
+                    (void)create_pipeline_prefixed(ctx, qnk_expert_gemm_shader, sizeof(qnk_expert_gemm_shader) - 1,
+                                                   "#define NCNN_QNK_DENSE\n", implementation.option, 0, key, 128,
+                                                   implementation.block_gemm, spec);
+                if (((output_columns + 63) / 64 < ctx->device_parallelism() || !implementation.block_gemm)
+                    && supports_workgroup(device->info, 128, qnk_prefill_shared_bytes(32)))
+                    (void)create_pipeline_prefixed(ctx, qnk_expert_gemm_shader, sizeof(qnk_expert_gemm_shader) - 1,
+                                                   "#define NCNN_QNK_DENSE\n#define BN 32u\n#define WN 16u\n",
+                                                   implementation.option, 0, key + 4, 128, implementation.block_gemm_small, spec);
+                // Below one 64x32 tile per compute unit the row kernel is faster.
+                implementation.block_min_outputs = static_cast<uint64_t>(ctx->device_parallelism()) * 64 * 32;
+            }
+            if (matrix.dtype == DType::Q8_0 && decode_type && plain_blocks && input_columns % 32 == 0)
             {
                 const std::vector<uint32_t>& map = matrix.input_column_indices;
 
@@ -888,18 +922,21 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                             && extra->input_column_indices == map
                                             && extra->quantization_scales.empty() && extra->quantization_zero_points.empty()
                                             && extra->quantization_group_indices.empty() && !extra->quantization_group_size);
-                if (!bias && compatible && device->info.subgroup_size() == 32 && device->info.support_fp16_arithmetic())
+                if (!bias && compatible && !fp32_tile && device->info.support_fp16_arithmetic())
                 {
+                    // The warp index in this shader is logical. All 128 threads
+                    // synchronize with workgroup barriers, independent of subgroup size.
                     ncnn::Option gemm_opt = opt;
                     gemm_opt.use_subgroup_ops = false;
-                    if (output_columns <= 512
-                        && create_pipeline_prefixed(ctx, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
-                                                    "#define BM 32u\n#define WM 16u\n", gemm_opt, 0, 32, 128,
-                                                    implementation.q8_gemm_pipe))
-                        implementation.q8_gemm_tile_m = 32;
-                    else
+                    if (supports_workgroup(device->info, 128, 128 * 17 * 4))
                         (void)create_pipeline(ctx, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
-                                              gemm_opt, 0, 64, 128, implementation.q8_gemm_pipe);
+                                              gemm_opt, 0, 64, 128, implementation.block_gemm);
+                    if ((output_columns <= 512 || (output_columns + 63) / 64 < ctx->device_parallelism()
+                         || !implementation.block_gemm)
+                        && supports_workgroup(device->info, 128, 96 * 17 * 4))
+                        (void)create_pipeline_prefixed(ctx, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
+                                                       "#define BM 32u\n#define WM 16u\n", gemm_opt, 0, 32, 128,
+                                                       implementation.block_gemm_small);
                 }
             }
             if (matrix.dtype == DType::BFloat16 && implementation.columns_offset == 0
@@ -1013,6 +1050,16 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     };
     implementation.quantized = storage_view(0, storage_size);
     implementation.bias = storage_view(bias_offset, bias_size);
+
+    // Check the immutable layout once. Grouped IQ reads native blocks and
+    // aligned bias from a window spanning several pinned allocations.
+    const auto& storage = implementation.storage;
+    if (iq && !implementation.group_size && input_columns % 256 == 0 && output_columns % 8 == 0
+        && output_columns / 8 <= device->info.max_workgroup_count_x()
+        && !storage.offset && storage.buffer_offset() % storage_alignment == 0
+        && storage_size <= storage.buffer_capacity() && storage.buffer_capacity() <= storage.data->capacity)
+        implementation.iq_type = static_cast<uint8_t>(qnk_shader_type(matrix.dtype));
+
     if (implementation.columns_offset != 0)
         implementation.columns = storage_view(implementation.columns_offset,
                                               matrix.input_column_indices.size() * sizeof(uint32_t));
@@ -1078,8 +1125,9 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
         }
     }
 
-    // Q8_0 tile GEMM requires contiguous input and no residual epilogue.
-    if (rows >= 64u && op.q8_gemm_pipe && !bf16_out && res == nullptr
+    // Block GEMM requires contiguous input and no residual epilogue.
+    if (rows >= 64u && (op.block_gemm || op.block_gemm_small) && !bf16_out && res == nullptr
+        && static_cast<uint64_t>(rows) * op.output_columns >= op.block_min_outputs
         && input.dims == 2 && input.elemsize == sizeof(float) && input.elempack == 1
         && input.w == static_cast<int>(op.input_columns)
         && static_cast<uint64_t>(input.cstep) == static_cast<uint64_t>(input.w) * static_cast<uint64_t>(input.h)
@@ -1097,11 +1145,18 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
         constants[5].u32 = stride;
         constants[6].u32 = offset;
         constants[7].u32 = op.columns_offset != 0 ? 1u : 0u;
-        const uint32_t tile_m = op.q8_gemm_tile_m;
-        const uint32_t m_tiles = (op.output_columns + tile_m - 1u) / tile_m;
-        record_dispatch(command, op.q8_gemm_pipe,
-                        {op.quantized, input, output, op.columns_offset ? op.columns : op.quantized},
-                        {1, 1, 0, 1}, constants, m_tiles, (rows + 63u) / 64u);
+        const uint32_t n_tiles = (rows + 63u) / 64u;
+        const uint32_t m_tiles = (op.output_columns + 63u) / 64u;
+        const bool q8 = qnk_storage_type(op.dtype) == DType::Q8_0;
+        const bool small = op.block_gemm_small
+                           && (!op.block_gemm || (q8 && op.output_columns <= 512)
+                               || static_cast<uint64_t>(n_tiles) * m_tiles < op.vulkan_context->device_parallelism());
+        // Q8 halves the output tile, Qn_K halves the token tile.
+        record_dispatch(command, small ? op.block_gemm_small : op.block_gemm,
+                        {op.quantized, input, output, op.columns_offset ? op.columns : op.bias},
+                        {0, 1, 0, 0}, constants,
+                        small && q8 ? (op.output_columns + 31u) / 32u : m_tiles,
+                        small && !q8 ? (rows + 31u) / 32u : n_tiles);
         return;
     }
     // Decode rows into the shared F16 scratch and consume each chunk in command order.
@@ -1133,7 +1188,7 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
             constants[5].u32 = op.columns_offset;
             record_dispatch(command, op.decode_matrix_f16_pipeline,
                             {op.quantized, decoded}, {0, 0}, constants,
-                            op.input_columns / 256u, chunk_rows);
+                            (op.input_columns / 256u + 3u) / 4u, chunk_rows);
 
             // Each chunk reads its slice of the f32 bias segment.
             ncnn::VkMat chunk_bias = op.bias;
@@ -1218,7 +1273,7 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
     constants[12].u32 = offset;
     constants[13].u32 = op.input_group_count;
 
-    const uint32_t tile_rows = rows >= 8u ? 8u : (rows > 1u ? 4u : 1u);
+    const uint32_t tile_rows = rows >= op.tile8_min_rows ? 8u : (rows > 1u ? 4u : 1u);
     const auto& pipeline = tile_rows == 1 ? op.pipeline : tile_rows == 4 ? op.prefill_pipeline
                                                                          : op.prefill_pipeline_8;
     // Vocabulary-sized projections can exceed the guaranteed 65535 workgroups

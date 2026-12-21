@@ -4,6 +4,7 @@
 #include "backends/vulkan/core/memory.h"
 #include "backends/vulkan/core/tensor.h"
 #include "backends/vulkan/core/transfer.h"
+#include "backends/vulkan/linear/qnk_layout.h"
 #include "graph/router.h"
 #include "kernels/int4.h"
 #include "kernels/ops.h"
@@ -404,7 +405,9 @@ static bool bank_storage_layout(ExpertBankPlan_vulkan& plan)
     const uint64_t down_bank = plan.down_stride * plan.expert_count;
     if (plan.down_weights + down_bank + tail > maximum)
         return false;
-    plan.storage_size = bank_aligned(plan.down_weights + down_bank + tail, plan.alignment);
+    // VkMat rounds even a 1D byte buffer to a 16-byte cstep. Include this
+    // padding when probing the physical limit on devices with smaller alignment.
+    plan.storage_size = bank_aligned(plan.down_weights + down_bank + tail, std::max<uint64_t>(16, plan.alignment));
     return plan.storage_size != 0 && plan.storage_size <= maximum;
 }
 
@@ -641,18 +644,6 @@ static bool create_bank_pipeline(const std::shared_ptr<VulkanContext>& context, 
                            static_cast<int>(group_size), output, specs, 0, 1, 1, true);
 }
 
-static int prefill_type(DType dtype)
-{
-    switch (dtype)
-    {
-    case DType::Q4K: return 0;
-    case DType::Q5K: return 1;
-    case DType::Q6K: return 2;
-    case DType::IQ4XS: return 3;
-    default: return -1;
-    }
-}
-
 Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(Span<const ExpertBankWeights_vulkan> experts,
                                                       const std::shared_ptr<VulkanContext>& context)
 {
@@ -744,12 +735,13 @@ Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const Exper
                                  sizeof(expertbank_combine_shader) - 1, 128, weight_format, 0u, false, impl.combine))
         return Error{ErrorCode::InternalError, "selected full-resident Expert bank pipeline preparation failed"};
 
-    const int gate = prefill_type(plan.dtype);
-    const int down = prefill_type(plan.down_dtype);
+    const int gate = qnk_prefill_type(plan.dtype);
+    const int down = qnk_prefill_type(plan.down_dtype);
     if (gate >= 0 && down >= 0 && plan.activation == ExpertActivation::Silu
         && (plan.layout == ExpertLayout::GateUpDown || plan.layout == ExpertLayout::InterleavedGateUpDown)
         && plan.input_columns % 256 == 0 && plan.intermediate_columns % 256 == 0
-        && plan.output_columns % 2 == 0 && context->device()->info.support_fp16_arithmetic())
+        && plan.output_columns % 2 == 0 && context->device()->info.support_fp16_arithmetic()
+        && supports_workgroup(context->device()->info, 128, qnk_prefill_shared_bytes(64)))
     {
         for (int i = 0; i < 2; ++i)
         {

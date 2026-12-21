@@ -72,11 +72,6 @@ static uint64_t native_expert_storage_bytes(const TensorData& gate_up, const Ten
                                             const TensorData& down, const VulkanContext& context,
                                             uint64_t optimization_flags)
 {
-    const auto quantized = [](DType dtype) { return dtype == DType::Int4 || dtype == DType::MxFp4 || is_qnk_dtype(dtype); };
-    if (!up && !quantized(gate_up.dtype) && !quantized(down.dtype)
-        && gate_up.dtype != DType::Float32 && down.dtype != DType::Float32)
-        return 0;
-
     const uint64_t alignment = std::max<uint64_t>(4, context.device()->info.buffer_offset_alignment());
     const uint64_t maximum_range = context.device()->info.physicalDeviceProperties().limits.maxStorageBufferRange;
     const uint32_t projection_lanes = std::max<uint32_t>(32, context.device()->info.subgroup_size());
@@ -261,7 +256,7 @@ static uint64_t exec_expert_bytes(const TensorData& gate_up, const TensorData* u
                                      || activation == ExpertActivation::GeluTanh
                                      || activation == ExpertActivation::GptOssSwiGlu
                                      || up_down)
-                                 && context.device()->info.subgroup_size() == 32
+                                 && supports_subgroup_32(context.device()->info, 32)
                                  && (up_down || gate_up.shape[0] % 2 == 0)
                                  && gate_up.shape[1] % 4 == 0
                                  && expected_down_in % 4 == 0
@@ -2206,6 +2201,7 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
                     + inputs.capacity() * sizeof(const ActivationBuffer*)
                     + outputs.capacity() * sizeof(ActivationBuffer*)
                     + input_rows.capacity() * sizeof(uint32_t)
+                    + iq_groups.capacity() * sizeof(IqGroup) + iq_slices.capacity() * sizeof(IqSlice)
                     + (storage.capacity() + views.capacity() + bindings.capacity()) * sizeof(ncnn::VkMat)
                     + phases.capacity() * sizeof(QnkExpert_vulkan::PhaseScratch)
                     + results.capacity() * sizeof(ResidentFfnRegion_vulkan::Output)

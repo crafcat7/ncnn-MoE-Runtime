@@ -1,11 +1,11 @@
 #version 450
 
-// Decode 256 weights per workgroup into the F16 GEMM scratch buffer.
-// The specialization IDs match qnk_projection.comp.
+// Four independent 32-lane spans decode up to 1024 weights per workgroup.
 layout(constant_id = 0) const uint weight_type = 0;
 layout(constant_id = 1) const uint permuted_input = 0;
+layout(constant_id = 2) const uint native_pack = 0;
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer quantized_blob
 {
@@ -13,7 +13,7 @@ layout(binding = 0) readonly buffer quantized_blob
 };
 layout(binding = 1) writeonly buffer output_blob
 {
-    uint output_words[];
+    uvec4 output_words[];
 };
 
 layout(push_constant) uniform parameter
@@ -188,22 +188,21 @@ void qnk_decode_q6_row(uint base, uint lane, out vec4 low, out vec4 high)
 
 #include "f32_to_f16.glsl"
 
-void store_f16(uint base_value, vec4 low, vec4 high)
+uint pack_f16(vec2 v)
 {
-    const uint word_base = (base_value >> 1u);
-    output_words[word_base + 0u] = f32_to_f16_rne(low.x) | (f32_to_f16_rne(low.y) << 16u);
-    output_words[word_base + 1u] = f32_to_f16_rne(low.z) | (f32_to_f16_rne(low.w) << 16u);
-    output_words[word_base + 2u] = f32_to_f16_rne(high.x) | (f32_to_f16_rne(high.y) << 16u);
-    output_words[word_base + 3u] = f32_to_f16_rne(high.z) | (f32_to_f16_rne(high.w) << 16u);
+    // Preserve the sign and canonical NaN payload of the software conversion.
+    if (native_pack != 0u && !any(isnan(v)))
+        return packHalf2x16(v);
+    return f32_to_f16_rne(v.x) | (f32_to_f16_rne(v.y) << 16u);
 }
 
 void main()
 {
-    const uint lane = gl_LocalInvocationID.x;
-    const uint span = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint span = gl_GlobalInvocationID.x >> 5u;
     const uint local_row = gl_WorkGroupID.y;
     const uint row = p.row_offset + local_row;
-    if (row >= p.output_columns)
+    if (span >= p.input_columns / 256u || row >= p.output_columns)
         return;
 
     const uint value_base = span * 256u + lane * 8u;
@@ -236,5 +235,6 @@ void main()
     uint dest_base = local_row * p.input_columns + value_base;
     if (permuted_input != 0u)
         dest_base = local_row * p.input_columns + qnk_u32(p.columns_offset + value_base * 4u);
-    store_f16(dest_base, low, high);
+    output_words[dest_base >> 3u] = uvec4(pack_f16(low.xy), pack_f16(low.zw),
+                                          pack_f16(high.xy), pack_f16(high.zw));
 }

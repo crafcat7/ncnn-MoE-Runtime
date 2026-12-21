@@ -30,6 +30,7 @@ layout(constant_id = 2) const uint APPLY_ROUTER_GATE = 0u;
 // Gated experts store either packed [gate block, up block] rows or interleaved
 // [gate, up, gate, up, ...] rows (GPT-OSS/DeepSeek fused gate_up).
 layout(constant_id = 3) const uint INTERLEAVED = 0u;
+layout(constant_id = 4) const uint OUTPUT_TILE = 1u;
 
 layout(push_constant) uniform parameter
 {
@@ -92,10 +93,8 @@ uint up_element(uint input_row, uint up_row, uint col)
     return INTERLEAVED != 0u ? input_row + col * 2u + 1u : up_row + col;
 }
 
-float eval_quad(uint input_row, uint up_row, uint weight_row, uint col)
+vec4 activate_quad(uint input_row, uint up_row, uint col)
 {
-    const uint w0 = packed_words[(weight_row + col) >> 1];
-    const uint w1 = packed_words[(weight_row + col + 2) >> 1];
     const float g0 = buffer_ld1(input_data, gate_element(input_row, up_row, col));
     const float g1 = buffer_ld1(input_data, gate_element(input_row, up_row, col + 1));
     const float g2 = buffer_ld1(input_data, gate_element(input_row, up_row, col + 2));
@@ -122,49 +121,51 @@ float eval_quad(uint input_row, uint up_row, uint weight_row, uint col)
         v2 = gated_product(g2, u2);
         v3 = gated_product(g3, u3);
     }
-    return decode_bfloat16(w0 & 65535) * v0
-           + decode_bfloat16(w0 >> 16) * v1
-           + decode_bfloat16(w1 & 65535) * v2
-           + decode_bfloat16(w1 >> 16) * v3;
+    return vec4(v0, v1, v2, v3);
+}
+
+float eval_quad(uint base, vec4 v)
+{
+    const uint w0 = packed_words[base >> 1];
+    const uint w1 = packed_words[(base >> 1) + 1];
+    return decode_bfloat16(w0 & 65535) * v.x
+           + decode_bfloat16(w0 >> 16) * v.y
+           + decode_bfloat16(w1 & 65535) * v.z
+           + decode_bfloat16(w1 >> 16) * v.w;
 }
 
 #if !(ncnn_subgroup_basic && ncnn_subgroup_arithmetic)
-shared float partial_sum[32];
+shared vec4 partial_sum[32];
 #endif
 
 void main()
 {
-    const uint output_column = gl_WorkGroupID.x;
+    const uint output_column = gl_WorkGroupID.x * OUTPUT_TILE;
     const uint token = gl_WorkGroupID.y;
     const uint lane = gl_LocalInvocationID.x;
-    const bool valid = output_column < p.output_columns && token < p.token_count;
-    float sum = 0.0;
-    if (valid)
+    const uint input_row = token * p.fused_columns;
+    const uint up_row = input_row + p.intermediate_columns;
+    const uint count = min(OUTPUT_TILE, p.output_columns - output_column);
+    // Clamp tail loads so only the specialization controls the inner loop.
+    const uvec4 rows = min(output_column + uvec4(0, 1, 2, 3), uvec4(p.output_columns - 1u));
+    const uvec4 base = rows * p.intermediate_columns;
+    vec4 sum = vec4(0.0);
+    for (uint col = lane * 4u; col < p.intermediate_columns; col += 128u)
     {
-        const uint input_row = token * p.fused_columns;
-        const uint up_row = input_row + p.intermediate_columns;
-        const uint weight_row = output_column * p.intermediate_columns;
-        const uint full_blocks = p.intermediate_columns / 128u;
-        for (uint block = 0; block < full_blocks; ++block)
-            sum += eval_quad(input_row, up_row, weight_row, block * 128u + lane * 4u);
-        const uint tail = full_blocks * 128u + lane * 4u;
-        if (tail < p.intermediate_columns)
-            sum += eval_quad(input_row, up_row, weight_row, tail);
+        const vec4 v = activate_quad(input_row, up_row, col);
+        sum.x += eval_quad(base.x + col, v);
+        if (OUTPUT_TILE == 4u)
+        {
+            sum.y += eval_quad(base.y + col, v);
+            sum.z += eval_quad(base.z + col, v);
+            sum.w += eval_quad(base.w + col, v);
+        }
     }
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-    const float reduced_sum = subgroupAdd(sum);
-    if (valid && lane == 0)
-    {
-        float result = reduced_sum + buffer_ld1(bias_data, output_column);
-        if (APPLY_ROUTER_GATE != 0u)
-        {
-            // The router gate follows the fused projection; UpDown keeps a single row.
-            const uint gate_offset = token * p.fused_columns
-                                     + (ACTIVATION == 2u ? p.intermediate_columns : p.intermediate_columns * 2u);
-            result *= sigmoid(buffer_ld1(input_data, gate_offset));
-        }
-        buffer_st1(output_data, token * p.output_columns + output_column, result);
-    }
+    if (OUTPUT_TILE == 1u)
+        sum.x = subgroupAdd(sum.x);
+    else
+        sum = subgroupAdd(sum);
 #else
     partial_sum[lane] = sum;
     barrier();
@@ -174,17 +175,18 @@ void main()
             partial_sum[lane] += partial_sum[lane + stride];
         barrier();
     }
-    if (valid && lane == 0)
-    {
-        float result = partial_sum[0] + buffer_ld1(bias_data, output_column);
-        if (APPLY_ROUTER_GATE != 0u)
-        {
-            // The router gate follows the fused projection; UpDown keeps a single row.
-            const uint gate_offset = token * p.fused_columns
-                                     + (ACTIVATION == 2u ? p.intermediate_columns : p.intermediate_columns * 2u);
-            result *= sigmoid(buffer_ld1(input_data, gate_offset));
-        }
-        buffer_st1(output_data, token * p.output_columns + output_column, result);
-    }
+    sum = partial_sum[0];
 #endif
+    if (lane == 0)
+    {
+        // The router gate follows the bias. UpDown keeps a single row.
+        const uint gate_offset = input_row + (ACTIVATION == 2u ? p.intermediate_columns : p.intermediate_columns * 2u);
+        const float gate = APPLY_ROUTER_GATE != 0u ? sigmoid(buffer_ld1(input_data, gate_offset)) : 1.0;
+        for (uint i = 0; i < count; ++i)
+        {
+            const uint dst = output_column + i;
+            const float result = (sum[i] + buffer_ld1(bias_data, dst)) * gate;
+            buffer_st1(output_data, token * p.output_columns + dst, result);
+        }
+    }
 }

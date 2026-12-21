@@ -268,6 +268,28 @@ private:
         std::shared_ptr<Entry> entry;
     };
 
+    struct IqGroup
+    {
+        ncnn::VkBufferMemory window{};
+        std::shared_ptr<ncnn::Pipeline> pipeline;
+        size_t end = 0;
+        uint32_t type = 0;
+        uint32_t layout = 0;
+        uint32_t rows = 0;
+        uint32_t block_bytes = 0;
+        uint32_t tiles = 0;
+        uint32_t cursor = 0;
+    };
+
+    struct IqSlice
+    {
+        size_t group;
+        size_t weight;
+        size_t bias;
+        uint32_t first;
+        uint32_t end;
+    };
+
     struct WorkItem
     {
         // Keep caller destinations separate until the entire submission can commit.
@@ -293,6 +315,8 @@ private:
         std::vector<const ActivationBuffer*> inputs;
         std::vector<ActivationBuffer*> outputs;
         std::vector<uint32_t> input_rows;
+        std::vector<IqGroup> iq_groups;
+        std::vector<IqSlice> iq_slices;
         std::vector<ncnn::VkMat> storage;
         std::vector<ncnn::VkMat> views;
         std::vector<QnkExpert_vulkan::PhaseScratch> phases;
@@ -408,6 +432,8 @@ private:
     bool forward_batch(WorkItem& work, Span<const Selection> selected);
     bool forward_host_batch(WorkItem& work, Span<const Selection> selected);
     bool forward_device_batch(WorkItem& work, Span<const Selection> selected);
+    bool record_iq(WorkItem& work, Span<const Selection> selected, const ncnn::VkMat& input,
+                   const ncnn::VkMat& output, VkTransferSlot& slot, uint64_t& dispatches);
     bool record_grouped(WorkItem& work, Span<const Selection> selected, const ncnn::VkMat& input,
                         VkTransferSlot& slot, uint64_t& dispatches);
 

@@ -4,77 +4,9 @@
 #include "kernels/vulkan/attention_gqa_reduce.comp.hex.h"
 
 #include <algorithm>
-#include <cstring>
-#include <vector>
 
 namespace ncnn {
 namespace moe {
-
-struct ShaderSmProperties
-{
-    ShaderSmProperties()
-        : sType(static_cast<VkStructureType>(1000154001)), pNext(0), shaderSMCount(0), shaderWarpsPerSM(0)
-    {
-    }
-
-    VkStructureType sType;
-    void* pNext;
-    uint32_t shaderSMCount;
-    uint32_t shaderWarpsPerSM;
-};
-
-struct ShaderCoreProperties
-{
-    ShaderCoreProperties()
-        : sType(static_cast<VkStructureType>(1000227000)), pNext(0), shaderCoreFeatures(0), activeComputeUnitCount(0)
-    {
-    }
-
-    VkStructureType sType;
-    void* pNext;
-    VkFlags shaderCoreFeatures;
-    uint32_t activeComputeUnitCount;
-};
-
-static bool has_extension(const ncnn::GpuInfo& info, const char* name)
-{
-    const std::vector<VkExtensionProperties>& extensions = info.deviceExtensionProperties();
-    for (size_t i = 0; i < extensions.size(); ++i)
-    {
-        if (std::strcmp(extensions[i].extensionName, name) == 0)
-            return true;
-    }
-    return false;
-}
-
-uint32_t query_attention_device_parallelism(const ncnn::GpuInfo& info)
-{
-    ShaderSmProperties sm;
-    ShaderCoreProperties cores;
-
-    VkPhysicalDeviceProperties2 properties{};
-    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-    if (has_extension(info, "VK_NV_shader_sm_builtins"))
-    {
-        sm.pNext = properties.pNext;
-        properties.pNext = &sm;
-    }
-    if (has_extension(info, "VK_AMD_shader_core_properties2"))
-    {
-        cores.pNext = properties.pNext;
-        properties.pNext = &cores;
-    }
-    if (properties.pNext && ncnn::vkGetPhysicalDeviceProperties2KHR)
-        ncnn::vkGetPhysicalDeviceProperties2KHR(info.physicalDevice(), &properties);
-
-    if (sm.shaderSMCount != 0)
-        return sm.shaderSMCount;
-    if (cores.activeComputeUnitCount != 0)
-        return cores.activeComputeUnitCount;
-
-    // Fallback scheduling target when core-count properties are unavailable.
-    return 32;
-}
 
 static bool supports_matrix_shape(const ncnn::GpuInfo& info, uint32_t m, uint32_t n, uint32_t k)
 {
@@ -92,10 +24,11 @@ static bool supports_matrix_shape(const ncnn::GpuInfo& info, uint32_t m, uint32_
     return false;
 }
 
-AttentionDecodeCapabilities query_attention_decode_capabilities(const ncnn::GpuInfo& info)
+AttentionDecodeCapabilities query_attention_decode_capabilities(const VulkanContext& context)
 {
+    const auto& info = context.device()->info;
     AttentionDecodeCapabilities capabilities;
-    capabilities.device_parallelism = query_attention_device_parallelism(info);
+    capabilities.device_parallelism = context.device_parallelism();
     capabilities.max_workgroups_x = info.max_workgroup_count_x();
     capabilities.max_workgroups_y = info.max_workgroup_count_y();
     capabilities.max_workgroups_z = info.max_workgroup_count_z();

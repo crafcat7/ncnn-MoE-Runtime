@@ -25,7 +25,8 @@ endif()
 string(REGEX REPLACE "\n +" "\n" comp_data "${comp_data}")
 string(REGEX REPLACE "//[^\n]*" "" comp_data "${comp_data}")
 string(REGEX REPLACE "[ \t]+" " " comp_data "${comp_data}")
-string(REGEX REPLACE " *([,;{}=]) *" "\\1" comp_data "${comp_data}")
+# Keep spaces around + and - to avoid forming ++ or -- across operands.
+string(REGEX REPLACE " *([,;{}=?*/%:^<>!&|]) *" "\\1" comp_data "${comp_data}")
 string(REGEX REPLACE "\n[\n]+" "\n" comp_data "${comp_data}")
 
 get_filename_component(shader_header_directory "${SHADER_COMP_HEADER}" DIRECTORY)

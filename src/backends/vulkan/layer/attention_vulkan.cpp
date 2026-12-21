@@ -44,6 +44,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -453,9 +454,9 @@ public:
     std::shared_ptr<ncnn::Pipeline> gqa_share_pipeline;
     // Subgroup-scope cooperative-matrix decode (16-row tensor tiles).
     std::shared_ptr<ncnn::Pipeline> subgroup_pipeline;
-    uint32_t device_parallelism = 0;
     // Multi-row flash attention with fp16 shared K/V tiles.
     std::shared_ptr<ncnn::Pipeline> flash_pipeline;
+    uint32_t flash_rows = 0;
     // Workgroup-scope NV cooperative_matrix2 flash prefill (0: fp32 out, 1: bf16 out).
     std::shared_ptr<ncnn::Pipeline> cm2_pipe[2];
     std::shared_ptr<ncnn::Pipeline> cm2_merge[2];
@@ -484,7 +485,6 @@ public:
     std::array<DenseProjection, 5> projections_q8;
     std::shared_ptr<QnkLinear_vulkan> fused_qkv_q8;
     bool q8 = false;
-    bool flash_ok = false;
     AttentionConfig_vulkan config;
     bool query_key_norm = false;
     bool output_gate = false;
@@ -706,19 +706,47 @@ static uint64_t pipeline_opt_variant(const ncnn::Option& opt) noexcept
     return static_cast<uint64_t>(activation_variant(opt) + (opt.use_subgroup_ops ? 3u : 0u));
 }
 
-static const char* prefill_defines(uint32_t head_dimension) noexcept
+static uint32_t create_flash_pipeline(const std::shared_ptr<VulkanContext>& context,
+                                      const ncnn::Option& option, uint32_t dim,
+                                      std::shared_ptr<ncnn::Pipeline>& pipeline)
 {
-    switch (head_dimension)
+    const ncnn::GpuInfo& info = context->device()->info;
+    const uint32_t ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    if ((dim != 64 && dim != 128 && dim != 256) || (info.support_subgroup_ops() & ops) != ops)
+        return 0;
+
+    const uint32_t threads = supports_subgroup_32(info, 256) ? 256 : 128;
+    if (!supports_subgroup_32(info, threads))
+        return 0;
+    const uint32_t subgroups = threads / 32;
+    uint32_t rows = subgroups * (512 / dim);
+    uint32_t keys = dim == 64 ? 64 : 32;
+    // Q/K/V use packed half pairs. Small tiles can exchange scores
+    // directly within a subgroup instead of staging them in shared memory.
+    const bool shuffle = (info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+    while (true)
     {
-    case 64u:
-        return "#define ATTN_D 64u\n#define ATTN_M 64u\n#define ATTN_N 64u\n#define ATTN_ROWS 8u\n";
-    case 128u:
-        return "#define ATTN_D 128u\n#define ATTN_M 32u\n#define ATTN_N 32u\n#define ATTN_ROWS 4u\n";
-    case 256u:
-        return "#define ATTN_D 256u\n#define ATTN_M 16u\n#define ATTN_N 32u\n#define ATTN_ROWS 2u\n";
-    default:
-        return nullptr;
+        const uint32_t scores = shuffle && keys <= 16 ? 0 : subgroups * keys * 4;
+        if ((rows + 2 * keys) * dim * 2 + scores <= info.max_shared_memory_size())
+            break;
+        if (keys > 8 && keys >= rows)
+            keys /= 2;
+        else if (rows > subgroups)
+            rows /= 2;
+        else
+            return 0;
     }
+    char defines[160];
+    std::snprintf(defines, sizeof(defines),
+                  "#define ATTN_D %uu\n#define ATTN_M %uu\n#define ATTN_N %uu\n#define ATTN_THREADS %uu\n%s",
+                  dim, rows, keys, threads, shuffle && keys <= 16 ? "#define ATTN_SHUFFLE\n" : "");
+    const uint64_t variant = pipeline_opt_variant(option) | (static_cast<uint64_t>(dim) << 8)
+                             | (static_cast<uint64_t>(rows) << 24) | (static_cast<uint64_t>(keys) << 32)
+                             | (static_cast<uint64_t>(threads) << 40);
+    if (!create_pipeline_prefixed(context, attn_prefill_shader, sizeof(attn_prefill_shader) - 1,
+                                  defines, option, 0, variant, threads, pipeline, {}, 32))
+        return 0;
+    return rows;
 }
 
 static const char* gqa_defines(uint32_t head_dimension) noexcept
@@ -1148,7 +1176,8 @@ static bool record_attention_output_gate(const ncnn::Pipeline* pipeline,
 
 // Multi-row flash attention. K/V tiles stage in fp16 shared memory and output
 // is written directly in token-major (query_columns, rows) layout.
-static bool record_flash(const ncnn::Pipeline* pipeline, const ncnn::VkMat& query,
+static bool record_flash(const ncnn::Pipeline* pipeline, uint32_t query_tile,
+                         const ncnn::VkMat& query,
                          const ncnn::VkMat& key, const ncnn::VkMat& value,
                          const ncnn::VkMat& sinks,
                          const AttentionConfig_vulkan& config,
@@ -1158,7 +1187,6 @@ static bool record_flash(const ncnn::Pipeline* pipeline, const ncnn::VkMat& quer
                          ncnn::VkAllocator* allocator)
 {
     const uint64_t head_dimension = config.head_dimension;
-    const uint32_t query_tile = head_dimension == 256u ? 16u : (head_dimension == 128u ? 32u : 64u);
     const uint64_t query_columns = static_cast<uint64_t>(config.head_count) * head_dimension;
 
     output.create(static_cast<int>(query_columns), static_cast<int>(query_count), sizeof(float), 1, allocator);
@@ -1181,7 +1209,8 @@ static bool record_flash(const ncnn::Pipeline* pipeline, const ncnn::VkMat& quer
     constants[12].u32 = has_flag(config.flags, AttentionSink) ? 1u : 0u;
 
     record_pipeline(command, pipeline, {query, key, value, output, sinks}, {}, constants,
-                    static_cast<int>((query_count + query_tile - 1u) / query_tile) * 256, static_cast<int>(config.head_count));
+                    static_cast<int>((query_count + query_tile - 1u) / query_tile * pipeline->local_size_x()),
+                    static_cast<int>(config.head_count));
     return true;
 }
 
@@ -1236,7 +1265,7 @@ static bool record_prefill_cm2(const ncnn::Pipeline* pipeline,
                                           * config.head_count
                                           * query_count
                                           * (config.head_dimension + 2u);
-        partial = context->cm2_scratch(static_cast<int>(partial_elements), 0, sizeof(float));
+        partial = context->cm2_scratch(command, static_cast<int>(partial_elements), 0, sizeof(float));
         if (partial.empty())
         {
             split_count = 1u;
@@ -1645,7 +1674,6 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
     ncnn::VulkanDevice* vkdev = implementation.vulkan_context->device();
     implementation.option = make_vk_opt(*implementation.vulkan_context);
     implementation.option.use_cooperative_matrix = vkdev->info.support_cooperative_matrix();
-    implementation.device_parallelism = query_attention_device_parallelism(vkdev->info);
     implementation.kv_option = implementation.option;
     const DType kv_dtype = config.kv_dtype;
     if (vulkan_kv_size(kv_dtype, vkdev->info.device_index()) == UINT64_MAX)
@@ -1657,7 +1685,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
     if (has_flag(config.optimization_flags, OptimizationVulkanDecodeSdpa)
         && has_flag(config.optimization_flags, OptimizationVulkanBfloat16CoopMatrix))
     {
-        implementation.decode_capabilities = query_attention_decode_capabilities(vkdev->info);
+        implementation.decode_capabilities = query_attention_decode_capabilities(*implementation.vulkan_context);
         AttentionDecodePlan plan;
         const AttentionDecodeShape shape{config.head_count, config.kv_head_count, config.head_dimension, 1,
                                          config.kv_cache_dtype == DType::BFloat16, kv_dtype == DType::BFloat16};
@@ -1973,23 +2001,9 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
         }
     }
 
-    const char* flash_defs = prefill_defines(config.head_dimension);
-    if (flash_defs != nullptr)
-    {
-        const uint32_t arith_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-        if (vkdev->info.subgroup_size() == 32
-            && (vkdev->info.support_subgroup_ops() & arith_ops) == arith_ops)
-        {
-            const uint64_t pipe_variant = subgroup_variant | (static_cast<uint64_t>(config.head_dimension) << 8);
-            if (!create_pipeline_prefixed(implementation.vulkan_context, attn_prefill_shader,
-                                          static_cast<int>(sizeof(attn_prefill_shader) - 1),
-                                          flash_defs, subgroup_option, 0, pipe_variant, 256,
-                                          implementation.flash_pipeline))
-                implementation.flash_pipeline.reset();
-        }
-    }
-    implementation.flash_ok = implementation.flash_pipeline != nullptr
-                              && config.sliding_window < std::numeric_limits<uint32_t>::max();
+    if (config.sliding_window < std::numeric_limits<uint32_t>::max())
+        implementation.flash_rows = create_flash_pipeline(implementation.vulkan_context, subgroup_option,
+                                                          config.head_dimension, implementation.flash_pipeline);
 
     ncnn::Mat query_norm_model;
     ncnn::Mat key_norm_model;
@@ -2222,7 +2236,7 @@ bool Attention_vulkan::decode_workspace_bytes(uint32_t context_tokens, uint64_t&
 
 bool Attention_vulkan::flash_ok() const noexcept
 {
-    return d && d->flash_ok;
+    return d && d->flash_rows != 0;
 }
 
 bool Attention_vulkan::Implementation::record_sdpa(const AttentionCache_vulkan& ring, uint64_t first, uint64_t capacity,
@@ -2284,6 +2298,7 @@ bool Attention_vulkan::record_decode(const ncnn::VkMat& query, const ncnn::VkMat
     const AttentionConfig_vulkan& config = implementation.config;
     ncnn::VkAllocator* allocator = implementation.option.blob_vkallocator;
 
+    const uint64_t parallelism = implementation.vulkan_context->device_parallelism();
     const auto record_matrix_decode = [&]() -> bool {
         if (!implementation.decode_matrix)
             return false;
@@ -2311,7 +2326,7 @@ bool Attention_vulkan::record_decode(const ncnn::VkMat& query, const ncnn::VkMat
     if (implementation.subgroup_pipeline)
     {
         const AttnSplitRange subgroup_range = compute_split_range(destination_count, 4096u,
-                                                                  std::max<uint64_t>(1, implementation.device_parallelism) * 8u,
+                                                                  parallelism * 8u,
                                                                   config.kv_head_count, 1024u, 16u, true);
         if (subgroup_range.splits != 0)
         {
@@ -2330,7 +2345,7 @@ bool Attention_vulkan::record_decode(const ncnn::VkMat& query, const ncnn::VkMat
     {
         const uint32_t ratio = config.kv_head_count == 0 ? 0 : config.head_count / config.kv_head_count;
         const AttnSplitRange share_range = compute_split_range(destination_count, 4096u,
-                                                               std::max<uint64_t>(1, implementation.device_parallelism) * 16u,
+                                                               parallelism * 16u,
                                                                config.kv_head_count, share_split_max, 4u, true);
         if (share_range.splits != 0 && ratio >= 2)
         {
@@ -2347,7 +2362,7 @@ bool Attention_vulkan::record_decode(const ncnn::VkMat& query, const ncnn::VkMat
     const uint64_t head_blocks = (config.head_count + 7u) / 8u;
     const uint64_t gqa_scale = head_blocks == 1u ? 2u : 4u;
     const AttnSplitRange gqa_range = compute_split_range(destination_count, split_min_tokens,
-                                                         std::max<uint64_t>(1, implementation.device_parallelism) * gqa_scale,
+                                                         parallelism * gqa_scale,
                                                          head_blocks, 256u, 8u, false);
     if (gqa_range.splits != 0
         && record_split_decode(implementation.gqa_vector_pipeline
@@ -2437,7 +2452,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
         cache.vulkan_attention_promotion_disabled = true;
 
     const bool use_decode_sdpa = token_count == 1 && implementation.can_decode(cache, position_offset, destination_count);
-    const bool flash = implementation.flash_ok
+    const bool flash = implementation.flash_rows != 0
                        && !use_decode_sdpa
                        && token_count > 1
                        && position_offset == cache.start_position + cache.token_count;
@@ -2688,7 +2703,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
             flash_recorded = record_prefill_cm2(implementation.cm2_pipe[idx].get(),
                                                 implementation.cm2_merge[idx].get(),
                                                 implementation.cm2_br, implementation.cm2_bc,
-                                                implementation.device_parallelism,
+                                                implementation.vulkan_context->device_parallelism(),
                                                 implementation.vulkan_context.get(),
                                                 query_rope, combined_key, combined_value,
                                                 implementation.attention_sinks, config,
@@ -2698,7 +2713,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
         }
         if (!flash_recorded && flash)
         {
-            flash_recorded = record_flash(implementation.flash_pipeline.get(),
+            flash_recorded = record_flash(implementation.flash_pipeline.get(), implementation.flash_rows,
                                           query_rope, combined_key, combined_value,
                                           implementation.attention_sinks, config,
                                           token_count, actual_token_count, position_offset,

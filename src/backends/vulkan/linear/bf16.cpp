@@ -180,23 +180,28 @@ static bool ensure_bf16_swiglu_down_pipe(const Bfloat16Linear_vulkan::Implementa
     compile_opt.use_fp16_packed = false;
     compile_opt.use_fp16_arithmetic = false;
     compile_opt.use_bf16_packed = false;
-    ncnn::vk_specialization_type specs[4] = {};
+    ncnn::vk_specialization_type specs[5] = {};
     specs[0].u32 = act_code;
     specs[1].u32 = has_limit ? 1u : 0u;
     specs[2].u32 = router_gate ? 1u : 0u;
     specs[3].u32 = interleaved ? 1u : 0u;
+    specs[4].u32 = 1;
     if (!create_pipeline(op.vulkan_context, bfloat16_swiglu_down_shader,
                          static_cast<int>(sizeof(bfloat16_swiglu_down_shader) - 1),
                          compile_opt, shader_var, pipe_var, 32, op.swiglu_down_pipeline, specs, 32))
     {
         return false;
     }
+    specs[4].u32 = 4;
+    (void)create_pipeline(op.vulkan_context, bfloat16_swiglu_down_shader,
+                          static_cast<int>(sizeof(bfloat16_swiglu_down_shader) - 1),
+                          compile_opt, shader_var, pipe_var | 0x10000u, 32, op.swiglu_down_prefill, specs, 32);
     op.swiglu_down_key = key;
     return true;
 }
 
 static bool supports_gemm_cm2_shape(const ncnn::GpuInfo& info, uint32_t wg,
-                                    uint32_t bm, uint32_t bn, uint32_t bk) noexcept
+                                    uint32_t bm, uint32_t bn, uint32_t bk, bool bf16_out) noexcept
 {
     if (!info.support_VK_KHR_cooperative_matrix() || !info.support_bf16_storage()
         || !info.support_VK_KHR_shader_bfloat16() || !info.support_bf16_cooperative_matrix()
@@ -222,20 +227,27 @@ static bool supports_gemm_cm2_shape(const ncnn::GpuInfo& info, uint32_t wg,
         return false;
     }
 
+    // The optional BF16 store converts the FP32 accumulator to a second
+    // accumulator type. BF16 input operands alone do not enable that type.
+    bool multiply = false;
+    bool store = !bf16_out;
     for (const auto& property : info.queryCooperativeMatrixFlexibleDimensionsSubPropertiesNV())
     {
-        if (property.scope == VK_SCOPE_WORKGROUP_KHR
-            && property.workgroupInvocations == wg
-            && property.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR
+        if (property.scope != VK_SCOPE_WORKGROUP_KHR || property.workgroupInvocations != wg
+            || !property.MGranularity || !property.NGranularity
+            || bm % property.MGranularity || bn % property.NGranularity)
+            continue;
+
+        if (property.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR
             && property.BType == VK_COMPONENT_TYPE_BFLOAT16_KHR
             && property.CType == VK_COMPONENT_TYPE_FLOAT32_KHR
             && property.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR
-            && property.MGranularity != 0 && property.NGranularity != 0 && property.KGranularity != 0
-            && bm % property.MGranularity == 0 && bn % property.NGranularity == 0
-            && bk % property.KGranularity == 0)
-        {
+            && property.KGranularity && bk % property.KGranularity == 0)
+            multiply = true;
+        if (property.CType == VK_COMPONENT_TYPE_BFLOAT16_KHR || property.ResultType == VK_COMPONENT_TYPE_BFLOAT16_KHR)
+            store = true;
+        if (multiply && store)
             return true;
-        }
     }
     return false;
 }
@@ -411,7 +423,7 @@ static bool prepare_int8_fused_bfloat16_upload(const std::vector<const TensorDat
     return true;
 }
 
-static void record_swiglu_down(const ncnn::Pipeline* pipeline,
+static void record_swiglu_down(const Bfloat16Linear_vulkan::Implementation& first,
                                const ncnn::VkMat& fused,
                                const Bfloat16Linear_vulkan::Implementation& down,
                                const ncnn::VkMat& output,
@@ -428,8 +440,11 @@ static void record_swiglu_down(const ncnn::Pipeline* pipeline,
     constants[3].u32 = rows;
     constants[4].f = activation_limit;
 
-    record_pipeline(command, pipeline, {fused, down.packed, down.bias, output}, {1, 1, 1, 0}, constants,
-                    static_cast<int>(down.output_columns * 32), static_cast<int>(rows));
+    // A single row needs the parallelism of one workgroup per output.
+    const bool tiled = rows >= 8 && first.swiglu_down_prefill;
+    const auto& pipeline = tiled ? first.swiglu_down_prefill : first.swiglu_down_pipeline;
+    const uint32_t groups = tiled ? (down.output_columns + 3) / 4 : down.output_columns;
+    record_dispatch(command, pipeline, {fused, down.packed, down.bias, output}, {1, 1, 1, 0}, constants, groups, rows);
 }
 
 // --- Shared CM2, cooperative matrix & tile GEMM ------------------------------
@@ -474,9 +489,9 @@ bool create_cm2_gemm(const std::shared_ptr<VulkanContext>& context,
     for (size_t index = 0; index < 4; ++index)
     {
         Bf16Cm2Geometry item = geometries[index];
-        if (!supports_gemm_cm2_shape(device->info, item.wg, item.bm, item.bn, item.bk))
+        if (!supports_gemm_cm2_shape(device->info, item.wg, item.bm, item.bn, item.bk, bf16_out))
         {
-            if (supports_gemm_cm2_shape(device->info, item.wg, item.bm, item.bn, 32u))
+            if (supports_gemm_cm2_shape(device->info, item.wg, item.bm, item.bn, 32u, bf16_out))
                 item.bk = 32u;
             else
                 continue;
@@ -586,7 +601,7 @@ bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
         const uint64_t pair_count = (static_cast<uint64_t>(shape.rows) * shape.k) >> 1;
         if (pair_count == 0 || pair_count > static_cast<uint64_t>(std::numeric_limits<int>::max()))
             return false;
-        converted = context->cm2_scratch(static_cast<int>(shape.k), static_cast<int>(shape.rows), sizeof(uint16_t));
+        converted = context->cm2_scratch(command, static_cast<int>(shape.k), static_cast<int>(shape.rows), sizeof(uint16_t));
         if (converted.empty())
             return false;
 
@@ -688,6 +703,8 @@ bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
                       const ncnn::Option& option,
                       TileGemm (&pipes)[2], bool fp32)
 {
+    const ncnn::GpuInfo& info = context->device()->info;
+    fp32 = fp32 || !info.support_fp16_arithmetic();
     static const char* const defines[] = {
         "#define TILE_M 64u\n",
         "#define TILE_M 32u\n",
@@ -704,8 +721,12 @@ bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
         tile.bm = 64u >> i;
         tile.bn = 64;
         tile.wg = tile.bm * 4;
+        tile.min_groups = 4 * context->device_parallelism();
+        const uint32_t shared_bytes = (tile.bm + tile.bn) * 12 * (fp32 ? 8 : 4);
+        if (!supports_workgroup(info, tile.wg, shared_bytes))
+            continue;
         (void)create_pipeline_prefixed(context, bfloat16_tile_shader, sizeof(bfloat16_tile_shader) - 1,
-                                       defines[variant], opt, 0, variant, tile.wg, tile.pipeline, {}, 32);
+                                       defines[variant], opt, 0, variant, tile.wg, tile.pipeline);
     }
     return pipes[0].pipeline || pipes[1].pipeline;
 }
@@ -738,13 +759,10 @@ bool record_tile_gemm(const TileGemm (&pipes)[2],
         return false;
     }
 
-    // Take the first geometry whose grid still fills the device. 160 workgroups
-    // is four waves on the 40-core class of device this runtime targets; the
-    // 32x64 geometry doubles the count for narrow output tiles, which otherwise
-    // idle most of their last wave.
-    const uint64_t minimum_workgroups = 160;
+    // Prefer four workgroups per compute unit, then the smaller tile.
     const TileGemm* selected = nullptr;
-    const TileGemm* fallback = nullptr;
+    uint32_t groups_x = 0;
+    uint32_t groups_y = 0;
     for (const TileGemm& candidate : pipes)
     {
         if (!candidate.pipeline || candidate.bm == 0 || candidate.bn == 0)
@@ -758,20 +776,15 @@ bool record_tile_gemm(const TileGemm (&pipes)[2],
         const uint64_t tiles = cols * rows;
         if (tiles * candidate.wg > static_cast<uint64_t>(std::numeric_limits<int>::max()))
             continue;
-        fallback = &candidate;
-        if (tiles >= minimum_workgroups)
-        {
-            selected = &candidate;
+        selected = &candidate;
+        groups_x = static_cast<uint32_t>(cols);
+        groups_y = static_cast<uint32_t>(rows);
+        if (tiles >= candidate.min_groups)
             break;
-        }
     }
-    if (!selected)
-        selected = fallback;
     if (!selected)
         return false;
 
-    const uint64_t cols = (shape.n + selected->bn - 1) / selected->bn;
-    const uint64_t rows = (shape.rows + selected->bm - 1) / selected->bm;
     ncnn::vk_constant_type constants[9];
     constants[0].u32 = shape.k;
     constants[1].u32 = shape.n;
@@ -784,7 +797,7 @@ bool record_tile_gemm(const TileGemm (&pipes)[2],
     constants[8].u32 = shape.groups > 1 ? group_columns : 0u;
 
     record_dispatch(command, selected->pipeline, {in, w, bias, row_scale, col_scale, out},
-                    {1, 0, 0, 1, 1, 0}, constants, static_cast<uint32_t>(cols), static_cast<uint32_t>(rows));
+                    {1, 0, 0, 1, 1, 0}, constants, groups_x, groups_y);
     return true;
 }
 
@@ -800,7 +813,10 @@ bool create_coop_gemm(const std::shared_ptr<VulkanContext>& context,
     if (!context || context->blob_allocator()->sealed())
         return false;
     ncnn::VulkanDevice* device = context->device();
-    if (!device->info.support_cooperative_matrix()
+    // Avoid a second, converted copy of every weight on wave64 integrated
+    // GPUs. The packed BF16 tile consumes the native storage directly.
+    if (!device->info.support_cooperative_matrix() || !device->info.support_fp16_storage()
+        || (device->info.type() == 1 && device->info.subgroup_size() == 64)
         || weights.size() != static_cast<size_t>(input_columns) * output_columns
         || (!bias.empty() && bias.size() != output_columns))
     {
@@ -1041,7 +1057,7 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
         return {};
 
     ncnn::VulkanDevice* device = implementation.vulkan_context->device();
-    if (device->info.subgroup_size() != 32)
+    if (!supports_subgroup_32(device->info, 32))
         return {};
 
     implementation.option = make_vk_opt(*implementation.vulkan_context);
@@ -1110,13 +1126,15 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
             (void)create_tile_gemm(implementation.vulkan_context,
                                    implementation.option,
                                    implementation.tile_gemm);
-            (void)create_pipeline(implementation.vulkan_context,
-                                  bfloat16_row_rms_shader,
-                                  static_cast<int>(sizeof(bfloat16_row_rms_shader) - 1),
-                                  implementation.option,
-                                  0, 0, 256,
-                                  implementation.row_rms_scale_pipeline,
-                                  {}, 32);
+            if (supports_workgroup(device->info, 256, 256 * sizeof(float)))
+            {
+                (void)create_pipeline(implementation.vulkan_context,
+                                      bfloat16_row_rms_shader,
+                                      static_cast<int>(sizeof(bfloat16_row_rms_shader) - 1),
+                                      implementation.option,
+                                      0, 0, 256,
+                                      implementation.row_rms_scale_pipeline);
+            }
             if (has_flag(implementation.optimization_flags,
                          OptimizationVulkanBfloat16CoopMatrix))
             {
@@ -2145,7 +2163,7 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
 
         first.record_projection(input_gpu, fused_gpu,
                                 static_cast<uint32_t>(input.rows()), command);
-        record_swiglu_down(first.swiglu_down_pipeline.get(), fused_gpu, down, output_gpu,
+        record_swiglu_down(first, fused_gpu, down, output_gpu,
                            intermediate_columns, first.output_columns,
                            static_cast<uint32_t>(input.rows()),
                            clamped_limit, command);
@@ -2200,27 +2218,28 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
                              : activation == ExpertActivation::GeluTanh   ? 3u
                                                                           : 1u;
     const uint32_t qnk_mode = apply_router_gate ? 3u : 1u;
-    const uint32_t qnk_key = qnk_act | (has_limit ? 8u : 0u) | (qnk_mode << 4);
-    // CM2 prefill fuses the gated epilogue, which UpDown does not have.
-    const bool use_cm2_prefill = input.h >= 16
-                                 && down.cm2_ok
-                                 && !up_down
-                                 && activation_variant(first.option) == 0
-                                 && (!apply_router_gate || !down.has_nonzero_bias)
-                                 && ((first.swiglu_pipe && first.swiglu_pipe_key == qnk_key)
-                                     || create_qnk_swiglu_pipe(first.vulkan_context,
-                                                               first.option,
-                                                               first.swiglu_pipe,
-                                                               true, false,
-                                                               qnk_act, has_limit, qnk_mode));
-    if (use_cm2_prefill)
+    const bool cm2 = down.cm2_ok;
+    const uint32_t qnk_key = qnk_act | (has_limit ? 8u : 0u) | (qnk_mode << 4) | (cm2 ? 64u : 0u);
+    // Evaluate each gate once and reuse it across the down projection.
+    const bool use_gemm_prefill = input.h >= 16
+                                  && (cm2 || down.tile_gemm[0].pipeline || down.tile_gemm[1].pipeline)
+                                  && !up_down
+                                  && activation_variant(first.option) == 0
+                                  && (!apply_router_gate || !down.has_nonzero_bias)
+                                  && ((first.swiglu_pipe && first.swiglu_pipe_key == qnk_key)
+                                      || create_qnk_swiglu_pipe(first.vulkan_context,
+                                                                first.option,
+                                                                first.swiglu_pipe,
+                                                                cm2, false,
+                                                                qnk_act, has_limit, qnk_mode));
+    if (use_gemm_prefill)
     {
         first.swiglu_pipe_key = qnk_key;
         workspace.reserve(workspace.size() + 3);
         ncnn::VkMat fused(static_cast<int>(first.output_columns), input.h,
                           sizeof(float), first.vulkan_context->blob_allocator());
         ncnn::VkMat activated(static_cast<int>(intermediate_columns), input.h,
-                              sizeof(uint16_t), 1, first.vulkan_context->blob_allocator());
+                              cm2 ? sizeof(uint16_t) : sizeof(float), 1, first.vulkan_context->blob_allocator());
         ncnn::VkMat result(static_cast<int>(down.output_columns), input.h,
                            sizeof(float), first.vulkan_context->blob_allocator());
         if (fused.empty() || activated.empty() || result.empty())
@@ -2237,13 +2256,17 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
         constants[2].f = clamped_limit;
 
         record_pipeline(command, first.swiglu_pipe.get(), {fused, activated, fused}, {1, 0, 1},
-                        constants, static_cast<int>(intermediate_columns >> 1), input.h);
+                        constants, static_cast<int>(cm2 ? intermediate_columns >> 1 : intermediate_columns), input.h);
 
-        if (!record_cm2_gemm(down.gemm_cm2, activated, down.packed, down.bias,
-                             down.has_nonzero_bias, result,
-                             {static_cast<uint32_t>(input.h), down.input_columns,
-                              down.output_columns, down.output_columns, 0, 1},
-                             first.vulkan_context.get(), command, res, res_fused))
+        if (!cm2)
+        {
+            down.record_projection(activated, result, static_cast<uint32_t>(input.h), command);
+        }
+        else if (!record_cm2_gemm(down.gemm_cm2, activated, down.packed, down.bias,
+                                  down.has_nonzero_bias, result,
+                                  {static_cast<uint32_t>(input.h), down.input_columns,
+                                   down.output_columns, down.output_columns, 0, 1},
+                                  first.vulkan_context.get(), command, res, res_fused))
         {
             return false;
         }
@@ -2267,7 +2290,7 @@ bool Bfloat16Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
     workspace.push_back(result);
 
     first.record_projection(input, fused, static_cast<uint32_t>(input.h), command);
-    record_swiglu_down(first.swiglu_down_pipeline.get(), fused, down, result,
+    record_swiglu_down(first, fused, down, result,
                        intermediate_columns, first.output_columns,
                        static_cast<uint32_t>(input.h),
                        clamped_limit, command);
@@ -2490,7 +2513,7 @@ bool Bfloat16Expert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output
                                  || expert.activation == ExpertActivation::GptOssSwiGlu)
                                     ? expert.activation_limit
                                     : 0.0f;
-    record_swiglu_down(gate.swiglu_down_pipeline.get(), fused, down, output,
+    record_swiglu_down(gate, fused, down, output,
                        expert.intermediate_columns, gate.output_columns,
                        static_cast<uint32_t>(input.h),
                        clamped_limit, command);
@@ -2612,7 +2635,7 @@ bool Bfloat16Expert_vulkan::forward_batch(Span<const Bfloat16Expert_vulkan*> exp
                                          || expert.activation == ExpertActivation::GptOssSwiGlu)
                                             ? expert.activation_limit
                                             : 0.0f;
-            record_swiglu_down(gate.swiglu_down_pipeline.get(), fused_gpu, down, output_view,
+            record_swiglu_down(gate, fused_gpu, down, output_view,
                                expert.intermediate_columns, gate.output_columns,
                                static_cast<uint32_t>(rows),
                                clamped_limit, command);

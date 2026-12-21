@@ -238,7 +238,7 @@ bool bf16_projection_supported(const CompiledModel& compiled,
     if (Bfloat16Linear_vulkan::storage_bytes(matrix, alignment) == 0)
         return false;
     auto context = VulkanContext::acquire(device_index, compiled.vulkan_runtime, compiled.opt.optimization_flags);
-    if (!context || context->device()->info.subgroup_size() != 32)
+    if (!context || !supports_subgroup_32(context->device()->info, 32))
         return false;
     const uint64_t bytes = (matrix.element_count() + 1) / 2 * sizeof(uint32_t);
     return bytes <= context->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange;
@@ -255,7 +255,7 @@ NCNN_MOE_NODISCARD static bool int8_projection_supported(const CompiledModel& co
     if (Bfloat16Linear_vulkan::int8_storage_bytes(matrix, alignment) == 0)
         return false;
     auto context = VulkanContext::acquire(device_index, compiled.vulkan_runtime, compiled.opt.optimization_flags);
-    if (!context || context->device()->info.subgroup_size() != 32)
+    if (!context || !supports_subgroup_32(context->device()->info, 32))
         return false;
     const uint64_t bytes = (matrix.element_count() + 1) / 2 * sizeof(uint32_t);
     return bytes <= context->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange;
@@ -417,7 +417,7 @@ bool attn_bf16_fusion(const CompiledModel& compiled,
     if (int8_projection)
     {
         auto context = VulkanContext::acquire(device_index, compiled.vulkan_runtime, compiled.opt.optimization_flags);
-        if (!context || context->device()->info.subgroup_size() != 32)
+        if (!context || !supports_subgroup_32(context->device()->info, 32))
             return false;
         // The real device copy is allocated at the buffer-offset alignment, not
         // at the coarse alignment callers use for capability probes.

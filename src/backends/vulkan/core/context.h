@@ -64,6 +64,27 @@ NCNN_MOE_NODISCARD inline DType kv_device_dtype(DType dtype, uint32_t device_ind
 
 #if NCNN_MOE_WITH_VULKAN
 
+NCNN_MOE_NODISCARD inline bool supports_workgroup(const ncnn::GpuInfo& info, uint32_t threads,
+                                                  uint32_t shared_bytes = 0) noexcept
+{
+    return threads <= info.max_workgroup_invocations() && threads <= info.max_workgroup_size_x()
+           && shared_bytes <= info.max_shared_memory_size();
+}
+
+// ncnn rounds the workgroup up to a subgroup multiple. Pass 32 explicitly
+// when creating a pipeline that depends on this width.
+NCNN_MOE_NODISCARD inline bool supports_subgroup_32(const ncnn::GpuInfo& info, uint32_t threads) noexcept
+{
+    if (!supports_workgroup(info, threads))
+        return false;
+    if (info.subgroup_size() == 32)
+        return true;
+    return info.support_subgroup_size_control()
+           && (info.querySubgroupSizeControlProperties().requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)
+           && info.min_subgroup_size() <= 32 && info.max_subgroup_size() >= 32
+           && threads / 32 <= info.max_compute_workgroup_subgroups();
+}
+
 class ActivationBuffer;
 class VkKvAllocator;
 class VkTransferPool;
@@ -239,6 +260,9 @@ public:
 
     NCNN_MOE_NODISCARD ncnn::VulkanDevice* device() const noexcept
     { return vkdev; }
+
+    NCNN_MOE_NODISCARD uint32_t device_parallelism() const noexcept
+    { return parallelism; }
     NCNN_MOE_NODISCARD VkGraphAllocator* blob_allocator() const noexcept
     { return graph_allocator.get(); }
     NCNN_MOE_NODISCARD ncnn::VkAllocator* state_allocator() const noexcept;
@@ -263,9 +287,11 @@ public:
         return dtype == DType::Float32 && size <= 64 * 1024 && vkdev && vkdev->info.type() > 0;
     }
 
+    // Probe once under command_mutex() before enabling native half packing.
+    NCNN_MOE_NODISCARD bool support_pack_half_rne();
     // Persistent device-local scratch reused under command_mutex().
     // h == 0 yields a 1D view of w elements; h > 0 yields a 2D (w, h) view.
-    NCNN_MOE_NODISCARD ncnn::VkMat cm2_scratch(int w, int h, size_t elemsize);
+    NCNN_MOE_NODISCARD ncnn::VkMat cm2_scratch(ncnn::VkCompute& command, int w, int h, size_t elemsize);
     // persistent 12 MiB weight scratch for prefill decode to avoid mid-session reallocation
     NCNN_MOE_NODISCARD ncnn::VkMat bf16_weight_scratch(uint64_t bytes);
     // fixed capacity shared with projection chunking
@@ -350,6 +376,7 @@ private:
     std::vector<std::unique_ptr<ncnn::VkCompute>> ordered_commands;
 
     ncnn::VulkanDevice* vkdev = nullptr;
+    uint32_t parallelism;
     VulkanRuntimePtr vulkan_runtime;
     uint64_t flags = OptimizationDefaultFlags;
     std::unique_ptr<VkGraphAllocator> graph_allocator;
@@ -358,6 +385,7 @@ private:
     // Growable device-local pool for long-lived KV rings and CM2 scratch.
     std::unique_ptr<VkKvAllocator> kv_alloc;
     ncnn::VkMat cm2_scratch_buffer;
+    int pack_half_rne = -1;
     ncnn::VkMat bf16_weight_scratch_buffer;
     // Dedicated device allocator for the decoded-weight scratch: sharing the KV
     // pool with it changed KV ring placement and slowed subsequent decode.
