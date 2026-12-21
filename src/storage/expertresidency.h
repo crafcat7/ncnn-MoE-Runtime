@@ -33,7 +33,28 @@ private:
     NCNN_MOE_NODISCARD std::shared_ptr<const void> register_copy(StringView key, bool device) noexcept;
     std::shared_ptr<State> state;
 
-    friend struct ResidencyRegistration;
+    friend class ResidencyRegistration;
+};
+
+// Cache entries own their registration directly. Only independently shared
+// registrations need a separate control block.
+class ResidencyRegistration
+{
+public:
+    explicit ResidencyRegistration(bool device);
+    ~ResidencyRegistration();
+
+    bool bind(const ExpertResidencyCoordinator& coordinator, StringView name) noexcept;
+    void reset() noexcept;
+
+private:
+    ResidencyRegistration(const ResidencyRegistration&);
+    ResidencyRegistration& operator=(const ResidencyRegistration&);
+
+    std::shared_ptr<ExpertResidencyCoordinator::State> owner;
+    StringView key;
+    uint32_t shard_index = 0;
+    const bool device;
 };
 
 } // namespace moe

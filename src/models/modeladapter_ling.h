@@ -1,12 +1,12 @@
 #ifndef NCNN_MOE_MODELS_MODELADAPTER_LING_H
 #define NCNN_MOE_MODELS_MODELADAPTER_LING_H
 
-#include "ncnn/moe/modeladapter.h"
+#include "modeladapter.h"
 
 namespace ncnn {
 namespace moe {
 
-class LingModelAdapter final : public ModelAdapter
+class LingModelAdapter final : public BuiltinAdapter
 {
 public:
     NCNN_MOE_NODISCARD bool can_load(const ModelManifest& manifest) const override;

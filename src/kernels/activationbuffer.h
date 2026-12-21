@@ -91,7 +91,7 @@ public:
             throw std::invalid_argument("unsupported activation storage type");
         if (columns != 0 && rows > data.max_size() / columns / element_size)
             throw std::length_error("activation buffer is too large");
-        if (external_owner)
+        if (external_data)
         {
             // Resizing a published view creates ordinary owned storage; it
             // never overwrites a still-leased device download destination.
@@ -172,6 +172,20 @@ public:
                + index * column_count;
     }
 
+    // Borrows rows until the source is resized or released. Resizing the
+    // view detaches it. A mapped row keeps its download lease.
+    NCNN_MOE_NODISCARD ActivationBuffer row_view(size_t index, size_t count = 1)
+    {
+        assert(index < row_count && count <= row_count - index);
+        ActivationBuffer view;
+        view.row_count = count;
+        view.column_count = column_count;
+        view.type = type;
+        view.external_owner = external_owner;
+        view.external_data = mutable_row_bytes(index).data();
+        return view;
+    }
+
     NCNN_MOE_NODISCARD Span<const uint8_t> row_bytes(size_t index) const noexcept
     {
         assert(index < row_count);
@@ -209,9 +223,9 @@ public:
 
 private:
     NCNN_MOE_NODISCARD uint8_t* storage_data() noexcept
-    { return external_owner ? external_data : data.data(); }
+    { return external_data ? external_data : data.data(); }
     NCNN_MOE_NODISCARD const uint8_t* storage_data() const noexcept
-    { return external_owner ? external_data : data.data(); }
+    { return external_data ? external_data : data.data(); }
     NCNN_MOE_NODISCARD static size_t element_size_for(DType dtype) noexcept
     {
         switch (dtype)

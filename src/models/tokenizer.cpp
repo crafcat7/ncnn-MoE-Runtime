@@ -1231,14 +1231,14 @@ Tokenizer& Tokenizer::operator=(Tokenizer&& other) noexcept
     return *this;
 }
 
-bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size)
+bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size, const GgufArchive* gguf)
 {
     Tokenizer loaded;
     try
     {
         const FilePath path(model_directory);
         bool ok = false;
-        bool gguf_source = fs_is_regular_file(path);
+        bool gguf_source = gguf || fs_is_regular_file(path);
         if (!gguf_source && fs_is_directory(path))
         {
             // A multi-shard GGUF package is addressed by its directory; the
@@ -1256,8 +1256,13 @@ bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size)
                 }
             }
         }
-        if (gguf_source)
-            ok = loaded.load_gguf_impl(model_directory, vocabulary_size);
+        if (gguf)
+            ok = loaded.load_gguf_impl(*gguf, vocabulary_size);
+        else if (gguf_source)
+        {
+            auto opened = GgufArchive::open(path);
+            ok = opened && loaded.load_gguf_impl(opened.value(), vocabulary_size);
+        }
         else if (fs_is_regular_file(path / "tokenizer.json"))
             ok = loaded.load_impl(model_directory, model_directory, vocabulary_size);
         else if (fs_is_regular_file(path / "tiktoken.model")
@@ -1276,12 +1281,8 @@ bool Tokenizer::load(const std::string& model_directory, size_t vocabulary_size)
     return true;
 }
 
-bool Tokenizer::load_gguf_impl(const std::string& model_path, size_t vocabulary_size)
+bool Tokenizer::load_gguf_impl(const GgufArchive& archive, size_t vocabulary_size)
 {
-    auto opened = GgufArchive::open(model_path);
-    if (!opened)
-        return false;
-    const GgufArchive& archive = opened.value();
     const auto string_value = [&](const char* key) -> const std::string* {
         const auto* item = archive.find_metadata(key);
         return item ? item->string() : nullptr;
@@ -1642,6 +1643,20 @@ bool Tokenizer::add_added_token(std::vector<AddedTokenNode>& trie, StringView co
     terminal.token_id = id;
     terminal.terminal = true;
     return true;
+}
+
+static bool read_vocab_entry(StringView json, size_t& position, std::string& piece, uint32_t& id)
+{
+    if (!parse_json_string(json, position, &piece))
+        return false;
+    position = skip_space(json, position);
+    if (position >= json.size() || json[position++] != ':')
+        return false;
+    position = skip_space(json, position);
+    const size_t begin = position;
+    while (position < json.size() && json[position] != ',' && json[position] != '}' && !is_space(json[position]))
+        ++position;
+    return parse_u32(json.data() + begin, json.data() + position, &id);
 }
 
 bool Tokenizer::load_impl(const std::string& model_directory, const std::string& asset_directory, size_t vocabulary_size)
@@ -2206,17 +2221,8 @@ bool Tokenizer::load_impl(const std::string& model_directory, const std::string&
                 return false;
             break;
         }
-        if (!parse_json_string(vocab_json, position, &piece))
-            return false;
-        position = skip_space(vocab_json, position);
-        if (position >= vocab_json.size() || vocab_json[position++] != ':')
-            return false;
-        position = skip_space(vocab_json, position);
-        const size_t begin = position;
-        while (position < vocab_json.size() && vocab_json[position] != ',' && vocab_json[position] != '}' && !is_space(vocab_json[position]))
-            ++position;
         uint32_t id = 0;
-        if (!parse_u32(vocab_json.data() + begin, vocab_json.data() + position, &id)
+        if (!read_vocab_entry(vocab_json, position, piece, id)
             || id >= base_ids.size() || base_ids[id] || !vocab.emplace(piece, id).second)
             return false;
         base_ids[id] = true;
@@ -3282,17 +3288,8 @@ bool Tokenizer::load_sentencepiece(StringView tokenizer, StringView config, Stri
                 ++position;
                 break;
             }
-            if (!parse_json_string(vocab_json, position, &piece))
-                return false;
-            position = skip_space(vocab_json, position);
-            if (position >= vocab_json.size() || vocab_json[position++] != ':')
-                return false;
-            position = skip_space(vocab_json, position);
-            const size_t begin = position;
-            while (position < vocab_json.size() && vocab_json[position] != ',' && vocab_json[position] != '}' && !is_space(vocab_json[position]))
-                ++position;
             uint32_t id = 0;
-            if (!parse_u32(vocab_json.data() + begin, vocab_json.data() + position, &id) || id >= total_vocabulary)
+            if (!read_vocab_entry(vocab_json, position, piece, id) || id >= total_vocabulary)
                 return false;
             if (!vocab.emplace(piece, id).second)
                 return false;

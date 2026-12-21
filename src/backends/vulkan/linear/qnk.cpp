@@ -90,7 +90,7 @@ static bool create_qnk_projection_pipeline(const std::shared_ptr<VulkanContext>&
                                 | (tile_code << 2u)
                                 | (permuted_input ? 2u : 0u)
                                 | (option.use_subgroup_ops ? 1u : 0u);
-    std::vector<ncnn::vk_specialization_type> specializations(5);
+    ncnn::vk_specialization_type specializations[5] = {};
     specializations[0].u32 = static_cast<uint32_t>(shader_type);
     specializations[1].u32 = permuted_input ? 1u : 0u;
     specializations[2].u32 = tile_rows;
@@ -137,7 +137,7 @@ static bool create_matrix_decode_pipeline(const std::shared_ptr<VulkanContext>& 
     ncnn::Option compile_option = option;
     compile_option.use_subgroup_ops = true;
     // Specialize on the uploaded format before create() restores the source dtype.
-    std::vector<ncnn::vk_specialization_type> specs(2);
+    ncnn::vk_specialization_type specs[2] = {};
     specs[0].u32 = type;
     specs[1].u32 = permuted ? 1u : 0u;
     return create_pipeline(context,
@@ -172,7 +172,7 @@ bool create_qnk_swiglu_pipe(const std::shared_ptr<VulkanContext>& context,
     const std::string& source = variants[(bf16_out ? 1u : 0u) | (bf16_in ? 2u : 0u)];
     if (source.empty())
         return false;
-    std::vector<ncnn::vk_specialization_type> specs(3);
+    ncnn::vk_specialization_type specs[3] = {};
     specs[0].u32 = act;
     specs[1].u32 = has_limit ? 1u : 0u;
     specs[2].u32 = packed_mode;
@@ -303,15 +303,6 @@ TensorData qnk_view(const TensorData& matrix)
 
 // --- QnkLinear_vulkan --------------------------------------------------------
 
-QnkLinear_vulkan::QnkLinear_vulkan()
-    : d(new Implementation)
-{
-}
-
-QnkLinear_vulkan::~QnkLinear_vulkan()
-{
-}
-
 uint64_t QnkLinear_vulkan::storage_bytes(const TensorData& matrix, uint64_t alignment) noexcept
 {
     const bool mxfp4 = matrix.dtype == DType::MxFp4;
@@ -336,9 +327,9 @@ uint64_t QnkLinear_vulkan::storage_bytes(const TensorData& matrix, uint64_t alig
 
     if (matrix.mxfp4_file_storage)
     {
-        const MxFp4FileStorage& file = *matrix.mxfp4_file_storage;
+        const WeightStorage& file = *matrix.mxfp4_file_storage;
         if (mxfp4 || !is_qnk_dtype(matrix.dtype) || raw != 0
-            || file.layout != MxFp4FileLayout::Separate || file.interleave_rows
+            || file.layout != WeightLayout::Separate || file.interleave_rows
             || file.blocks_path.empty() || file.blocks_size == 0
             || file.blocks_offset > std::numeric_limits<uint64_t>::max() - file.blocks_size
             || !file.scales_path.empty() || file.scales_offset != 0 || file.scales_size != 0
@@ -646,11 +637,12 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     if (!valid_bias(bias, output_columns))
         return {};
 
-    std::shared_ptr<QnkLinear_vulkan> result(new QnkLinear_vulkan);
+    auto owner = std::make_shared<Implementation>();
+    std::shared_ptr<QnkLinear_vulkan> result(owner, &owner->op);
     if (upload_batch)
         upload_batch->retain_owner(result);
 
-    Implementation& implementation = *result->d;
+    Implementation& implementation = *owner;
     implementation.dtype = matrix.dtype;
     implementation.input_columns = input_columns;
     implementation.input_group_count = input_group_count;
@@ -1037,124 +1029,118 @@ bool QnkLinear_vulkan::record_forward(const ncnn::VkMat& input, ncnn::VkMat& out
     return true;
 }
 
-void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output,
-                              ncnn::VkCompute& command, uint32_t output_column_offset) const
-{
-    static thread_local std::vector<ncnn::VkMat> bindings;
-    static thread_local std::vector<ncnn::vk_constant_type> constants;
-    try
-    {
-        record(input, output, command, output_column_offset, bindings, constants);
-    }
-    catch (...)
-    {
-        bindings.clear();
-        throw;
-    }
-    bindings.clear();
-}
-
 bool QnkLinear_vulkan::use_cm2() const noexcept
 {
     return d->cm2_ok;
 }
 
-void QnkLinear_vulkan::record(const ncnn::VkMat& input,
-                              ncnn::VkMat& output,
-                              ncnn::VkCompute& command,
-                              uint32_t output_column_offset,
-                              std::vector<ncnn::VkMat>& bindings,
-                              std::vector<ncnn::vk_constant_type>& constants,
-                              const ncnn::VkMat* res,
-                              bool* res_fused,
-                              bool bf16_out) const
+void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncnn::VkCompute& command,
+                              uint32_t offset, const ncnn::VkMat* res, bool* res_fused, bool bf16_out) const
 {
     if (res_fused)
         *res_fused = false;
 
-    const Implementation& implementation = *d;
+    const Implementation& op = *d;
+    const uint32_t stride = static_cast<uint32_t>(output.w);
     const uint32_t rows = input.dims == 1 ? 1u : static_cast<uint32_t>(input.h);
-    // Large Q8_0 projections use the ported ggml-vulkan tile GEMM when the
-    // layout is contiguous, un-biased and has no residual epilogue.
-    if (implementation.q8_gemm_pipe && !bf16_out && res == nullptr && rows >= 64u
+
+    if (rows == 1 && op.decode_pipe && input.elemsize == sizeof(float)
+        && input.elempack == 1 && input.w == static_cast<int>(op.input_columns)
+        && output.elemsize == sizeof(float) && output.elempack == 1
+        && offset <= stride && op.output_columns <= stride - offset)
+    {
+        const bool split = op.q8_split_pipe && (!res || res->empty());
+        const uint32_t groups = split ? op.output_columns : (op.output_columns + 3) / 4;
+        if ((split || offset == 0) && groups <= op.vulkan_context->device()->info.max_workgroup_count_x())
+        {
+            const bool add = res && !res->empty() && res->elempack == 1 && res->elemsize == sizeof(float)
+                             && res->w == output.w && (res->dims == 1 || res->h == 1);
+            ncnn::vk_constant_type constants[4];
+            constants[0].u32 = op.input_columns;
+            constants[1].u32 = op.output_columns;
+            constants[2].u32 = offset;
+            constants[3].u32 = add;
+            if (split)
+                record_dispatch(command, op.q8_split_pipe,
+                                {input, op.quantized, op.bias, output},
+                                {1, 0, 0, 0}, constants, groups);
+            else if (op.columns_offset)
+                record_dispatch(command, op.decode_pipe,
+                                {input, op.quantized, op.bias, output, add ? *res : op.bias, op.columns},
+                                {1, 0, 0, 0, add, 0}, constants, groups);
+            else
+                record_dispatch(command, op.decode_pipe,
+                                {input, op.quantized, op.bias, output, add ? *res : op.bias},
+                                {1, 0, 0, 0, add}, constants, groups);
+            if (res_fused)
+                *res_fused = add;
+            return;
+        }
+    }
+
+    // Q8_0 tile GEMM requires contiguous input and no residual epilogue.
+    if (rows >= 64u && op.q8_gemm_pipe && !bf16_out && res == nullptr
         && input.dims == 2 && input.elemsize == sizeof(float) && input.elempack == 1
-        && input.w == static_cast<int>(implementation.input_columns)
+        && input.w == static_cast<int>(op.input_columns)
         && static_cast<uint64_t>(input.cstep) == static_cast<uint64_t>(input.w) * static_cast<uint64_t>(input.h)
         && (input.offset & 15u) == 0u
         && output.dims == 2 && output.elemsize == sizeof(float) && output.elempack == 1
         && output.h == static_cast<int>(rows)
-        && output_column_offset <= static_cast<uint32_t>(output.w)
-        && implementation.output_columns <= static_cast<uint32_t>(output.w) - output_column_offset)
+        && offset <= stride && op.output_columns <= stride - offset)
     {
-        constants.resize(8);
-        constants[0].u32 = implementation.output_columns;   // M: weight rows
-        constants[1].u32 = rows;                            // N: tokens
-        constants[2].u32 = implementation.input_columns;    // K
-        constants[3].u32 = implementation.input_columns;    // stride_a
-        constants[4].u32 = implementation.input_columns;    // stride_b
-        constants[5].u32 = static_cast<uint32_t>(output.w); // stride_d
-        constants[6].u32 = output_column_offset;
-        constants[7].u32 = implementation.columns_offset != 0 ? 1u : 0u;
-        bindings.resize(4);
-        bindings[0] = implementation.quantized;
-        bindings[1] = input;
-        bindings[2] = output;
-        bindings[3] = implementation.columns_offset != 0 ? implementation.columns : implementation.quantized;
-        static const std::vector<unsigned char> gemm_ro = {1, 1, 0, 1};
-        const uint32_t tile_m = implementation.q8_gemm_tile_m;
-        const uint32_t m_tiles = (implementation.output_columns + tile_m - 1u) / tile_m;
-        record_dispatch(command, implementation.q8_gemm_pipe, bindings, gemm_ro, constants,
-                        m_tiles, (rows + 63u) / 64u);
+        ncnn::vk_constant_type constants[8];
+        constants[0].u32 = op.output_columns;
+        constants[1].u32 = rows;
+        constants[2].u32 = op.input_columns;
+        constants[3].u32 = op.input_columns;
+        constants[4].u32 = op.input_columns;
+        constants[5].u32 = stride;
+        constants[6].u32 = offset;
+        constants[7].u32 = op.columns_offset != 0 ? 1u : 0u;
+        const uint32_t tile_m = op.q8_gemm_tile_m;
+        const uint32_t m_tiles = (op.output_columns + tile_m - 1u) / tile_m;
+        record_dispatch(command, op.q8_gemm_pipe,
+                        {op.quantized, input, output, op.columns_offset ? op.columns : op.quantized},
+                        {1, 1, 0, 1}, constants, m_tiles, (rows + 63u) / 64u);
         return;
     }
     // Decode rows into the shared F16 scratch and consume each chunk in command order.
-    const bool decode_prefill_eligible = !bf16_out && rows >= 64u
-                                         && implementation.decode_matrix_f16_pipeline
-                                         && output.elemsize == sizeof(float) && output.elempack == 1
-                                         && implementation.output_columns <= 65535u;
-    if (decode_prefill_eligible)
+    if (rows >= 64u && !bf16_out && op.decode_matrix_f16_pipeline
+        && input.elemsize == sizeof(float) && output.elemsize == sizeof(float)
+        && output.elempack == 1 && op.output_columns <= 65535u)
     {
-        const uint64_t scratch_words = implementation.vulkan_context->bf16_weight_scratch_capacity()
-                                       / sizeof(uint32_t);
-        const uint64_t chunk_capacity = scratch_words * 2u / implementation.input_columns;
-        const uint32_t rows_per_chunk = static_cast<uint32_t>(std::min<uint64_t>(implementation.output_columns,
-                                                                                 chunk_capacity));
+        const uint64_t chunk_capacity = op.vulkan_context->bf16_weight_scratch_capacity() / sizeof(uint16_t) / op.input_columns;
+        const uint32_t rows_per_chunk = static_cast<uint32_t>(std::min<uint64_t>(op.output_columns, chunk_capacity));
         bool decoded_ok = rows_per_chunk != 0;
-        for (uint32_t chunk_start = 0; decoded_ok && chunk_start < implementation.output_columns;
+        for (uint32_t chunk_start = 0; decoded_ok && chunk_start < op.output_columns;
              chunk_start += rows_per_chunk)
         {
-            const uint32_t chunk_rows = std::min(rows_per_chunk, implementation.output_columns - chunk_start);
-            const uint64_t chunk_bytes = static_cast<uint64_t>(chunk_rows) * implementation.input_columns
+            const uint32_t chunk_rows = std::min(rows_per_chunk, op.output_columns - chunk_start);
+            const uint64_t chunk_bytes = static_cast<uint64_t>(chunk_rows) * op.input_columns
                                          * sizeof(uint16_t);
-            ncnn::VkMat decoded = implementation.vulkan_context->bf16_weight_scratch(chunk_bytes);
+            ncnn::VkMat decoded = op.vulkan_context->bf16_weight_scratch(chunk_bytes);
             if (decoded.empty())
             {
                 decoded_ok = false;
                 break;
             }
-            constants.resize(6);
-            constants[0].u32 = implementation.input_columns;
-            constants[1].u32 = implementation.output_columns;
-            constants[2].u32 = implementation.block_count;
-            constants[3].u32 = implementation.block_size;
+            ncnn::vk_constant_type constants[6];
+            constants[0].u32 = op.input_columns;
+            constants[1].u32 = op.output_columns;
+            constants[2].u32 = op.block_count;
+            constants[3].u32 = op.block_size;
             constants[4].u32 = chunk_start;
-            constants[5].u32 = implementation.columns_offset;
-            record_dispatch(command, implementation.decode_matrix_f16_pipeline,
-                            {implementation.quantized, decoded}, {0, 0}, constants,
-                            implementation.input_columns / 256u, chunk_rows);
+            constants[5].u32 = op.columns_offset;
+            record_dispatch(command, op.decode_matrix_f16_pipeline,
+                            {op.quantized, decoded}, {0, 0}, constants,
+                            op.input_columns / 256u, chunk_rows);
 
             // Each chunk reads its slice of the f32 bias segment.
-            ncnn::VkMat chunk_bias = implementation.bias;
+            ncnn::VkMat chunk_bias = op.bias;
             chunk_bias.offset += static_cast<size_t>(chunk_start) * sizeof(float);
-            const TileShape shape{rows,
-                                  implementation.input_columns,
-                                  chunk_rows,
-                                  static_cast<uint32_t>(output.w),
-                                  output_column_offset + chunk_start,
-                                  1};
-            if (!record_f16_cm2_gemm(implementation.gemm_f16, input, decoded, chunk_bias, true,
-                                     output, shape, implementation.vulkan_context.get(), command,
-                                     bindings, constants, res, res_fused))
+            const TileShape shape{rows, op.input_columns, chunk_rows, stride, offset + chunk_start, 1};
+            if (!record_cm2_gemm(op.gemm_f16, input, decoded, chunk_bias, true,
+                                 output, shape, op.vulkan_context.get(), command, res, res_fused))
             {
                 decoded_ok = false;
                 break;
@@ -1167,111 +1153,31 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input,
         if (res_fused)
             *res_fused = false;
     }
-    if (rows >= 8u && implementation.cm2_ok && !implementation.decode_matrix_f16_pipeline)
+    if (rows >= 8u && op.cm2_ok && !op.decode_matrix_f16_pipeline
+        && (!bf16_out || (op.cm2_bf16_ok && output.elemsize == sizeof(uint16_t))))
     {
-        const TileShape shape{rows,
-                              implementation.input_columns,
-                              implementation.output_columns,
-                              static_cast<uint32_t>(output.w),
-                              output_column_offset,
-                              1};
-        if (bf16_out && implementation.cm2_bf16_ok && output.elemsize == sizeof(uint16_t)
-            && record_cm2_gemm(implementation.gemm_cm2_bf16, input, implementation.quantized,
-                               implementation.bias, implementation.has_nonzero_bias,
-                               output, shape, implementation.vulkan_context.get(), command,
-                               bindings, constants, nullptr, nullptr, true))
-        {
+        const TileShape shape{rows, op.input_columns, op.output_columns, stride, offset, 1};
+        const auto& pipes = bf16_out ? op.gemm_cm2_bf16 : op.gemm_cm2;
+        if (record_cm2_gemm(pipes, input, op.quantized, op.bias, op.has_nonzero_bias, output,
+                            shape, op.vulkan_context.get(), command, res, res_fused, bf16_out))
             return;
-        }
-        if (!bf16_out
-            && record_cm2_gemm(implementation.gemm_cm2, input, implementation.quantized,
-                               implementation.bias, implementation.has_nonzero_bias,
-                               output, shape, implementation.vulkan_context.get(), command,
-                               bindings, constants, res, res_fused))
-        {
-            return;
-        }
     }
 
-    if (rows == 1 && implementation.decode_pipe && input.elemsize == sizeof(float)
-        && input.elempack == 1 && input.w == static_cast<int>(implementation.input_columns)
+    if (rows >= 32 && op.coop_gemm && op.block_count == 0
+        && op.input_group_count == 1 && offset == 0
         && output.elemsize == sizeof(float) && output.elempack == 1
-        && output_column_offset <= static_cast<uint32_t>(output.w)
-        && implementation.output_columns <= static_cast<uint32_t>(output.w) - output_column_offset)
-    {
-        const bool split = implementation.q8_split_pipe && (!res || res->empty());
-        const uint32_t groups = split ? implementation.output_columns : (implementation.output_columns + 3) / 4;
-        if ((split || output_column_offset == 0) && groups <= implementation.vulkan_context->device()->info.max_workgroup_count_x())
-        {
-            const bool add = res && !res->empty() && res->elempack == 1 && res->elemsize == sizeof(float)
-                             && res->w == output.w && (res->dims == 1 || res->h == 1);
-            const bool permuted = implementation.columns_offset != 0;
-            bindings.resize(split ? 4 : (permuted ? 6 : 5));
-            bindings[0] = input;
-            bindings[1] = implementation.quantized;
-            bindings[2] = implementation.bias;
-            bindings[3] = output;
-            if (!split)
-                bindings[4] = add ? *res : implementation.bias;
-            if (permuted)
-                bindings[5] = implementation.columns;
-            constants.resize(4);
-            constants[0].u32 = implementation.input_columns;
-            constants[1].u32 = implementation.output_columns;
-            constants[2].u32 = output_column_offset;
-            constants[3].u32 = add;
-            static const std::vector<unsigned char> split_ro = {1, 0, 0, 0};
-            static const std::vector<unsigned char> decode_ro[2][2] = {
-                {{1, 0, 0, 0, 0}, {1, 0, 0, 0, 1}},
-                {{1, 0, 0, 0, 0, 0}, {1, 0, 0, 0, 1, 0}}};
-            record_dispatch(command, split ? implementation.q8_split_pipe : implementation.decode_pipe,
-                            bindings, split ? split_ro : decode_ro[permuted][add], constants, groups);
-            if (res_fused)
-                *res_fused = add;
-            return;
-        }
-    }
-
-    bindings.resize(5);
-    bindings[0] = input;
-    bindings[1] = implementation.quantized;
-    bindings[2] = implementation.bias;
-    bindings[3] = output;
-    // The projection shader declares the IQ codebook binding unconditionally;
-    // eager context init provides it without queue-lease deadlocks.
-    const ncnn::VkMat& iq_grids = implementation.vulkan_context->iq_grids();
-    bindings[4] = iq_grids.empty() ? implementation.quantized : iq_grids;
-    constants.resize(14);
-    constants[0].u32 = implementation.input_columns;
-    constants[1].u32 = implementation.output_columns;
-    constants[2].u32 = implementation.block_count;
-    constants[3].u32 = rows;
-    constants[4].u32 = implementation.block_size;
-    constants[5].u32 = implementation.group_size;
-    constants[6].u32 = implementation.group_count;
-    constants[7].u32 = implementation.scales_offset;
-    constants[8].u32 = implementation.zeros_offset;
-    constants[9].u32 = implementation.groups_offset;
-    constants[10].u32 = implementation.columns_offset;
-    constants[11].u32 = static_cast<uint32_t>(output.w);
-    constants[12].u32 = output_column_offset;
-    constants[13].u32 = implementation.input_group_count;
-
-    if (implementation.coop_gemm && implementation.block_count == 0
-        && implementation.input_group_count == 1 && output_column_offset == 0
-        && output.elemsize == sizeof(float) && output.elempack == 1
-        && static_cast<uint32_t>(output.w) == implementation.output_columns
+        && stride == op.output_columns
         && input.elemsize == sizeof(float) && input.elempack == 1
-        && input.dims == 2 && input.h >= 32)
+        && input.dims == 2)
     {
-        const auto& gemm_option = implementation.coop_opt;
-        ncnn::VulkanDevice* device = implementation.vulkan_context->device();
+        const auto& gemm_option = op.coop_opt;
+        ncnn::VulkanDevice* device = op.vulkan_context->device();
         ncnn::VkMat input_fp16;
         std::vector<ncnn::VkMat> tops(1);
         ncnn::VkMat projected;
         device->convert_packing(input, input_fp16, 1, 2, command, gemm_option);
         if (!input_fp16.empty()
-            && implementation.coop_gemm->forward({input_fp16}, tops, command, gemm_option) == 0
+            && op.coop_gemm->forward({input_fp16}, tops, command, gemm_option) == 0
             && !tops[0].empty())
         {
             device->convert_packing(tops[0], projected, 1, 1, command, gemm_option);
@@ -1283,42 +1189,50 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input,
         }
     }
 
-    if ((implementation.tile_gemm[0].pipeline || implementation.tile_gemm[1].pipeline)
-        && activation_variant(implementation.option) == 0
-        && implementation.block_count == 0
-        && implementation.block_size == static_cast<uint64_t>(implementation.input_columns) * sizeof(uint16_t))
+    if (rows >= 8 && (op.tile_gemm[0].pipeline || op.tile_gemm[1].pipeline)
+        && activation_variant(op.option) == 0
+        && op.block_count == 0
+        && op.block_size == static_cast<uint64_t>(op.input_columns) * sizeof(uint16_t))
     {
-        const TileShape shape{rows,
-                              implementation.input_columns,
-                              implementation.output_columns,
-                              static_cast<uint32_t>(output.w),
-                              output_column_offset,
-                              implementation.input_group_count};
-        if (record_tile_gemm(implementation.tile_gemm, input, implementation.quantized,
-                             implementation.bias, ncnn::VkMat(), ncnn::VkMat(), output, shape, command))
+        const TileShape shape{rows, op.input_columns, op.output_columns, stride, offset, op.input_group_count};
+        if (record_tile_gemm(op.tile_gemm, input, op.quantized,
+                             op.bias, ncnn::VkMat(), ncnn::VkMat(), output, shape, command))
         {
             return;
         }
     }
 
+    ncnn::vk_constant_type constants[14];
+    constants[0].u32 = op.input_columns;
+    constants[1].u32 = op.output_columns;
+    constants[2].u32 = op.block_count;
+    constants[3].u32 = rows;
+    constants[4].u32 = op.block_size;
+    constants[5].u32 = op.group_size;
+    constants[6].u32 = op.group_count;
+    constants[7].u32 = op.scales_offset;
+    constants[8].u32 = op.zeros_offset;
+    constants[9].u32 = op.groups_offset;
+    constants[10].u32 = op.columns_offset;
+    constants[11].u32 = stride;
+    constants[12].u32 = offset;
+    constants[13].u32 = op.input_group_count;
+
     const uint32_t tile_rows = rows >= 8u ? 8u : (rows > 1u ? 4u : 1u);
-    const std::shared_ptr<ncnn::Pipeline>* pipeline = &implementation.pipeline;
-    if (tile_rows == 4u)
-        pipeline = &implementation.prefill_pipeline;
-    else if (tile_rows == 8u)
-        pipeline = &implementation.prefill_pipeline_8;
-    ncnn::VkMat dispatcher;
+    const auto& pipeline = tile_rows == 1 ? op.pipeline : tile_rows == 4 ? op.prefill_pipeline
+                                                                         : op.prefill_pipeline_8;
     // Vocabulary-sized projections can exceed the guaranteed 65535 workgroups
     // along X. Tile over Z independently of the native block encoding.
-    const uint32_t columns_per_group = implementation.output_level == 0u ? 4u : 8u;
-    const uint32_t output_groups = (implementation.output_columns + columns_per_group - 1u) / columns_per_group;
-    const uint32_t column_groups = std::min(output_groups,
-                                            std::min(65535u, implementation.vulkan_context->device()->info.max_workgroup_count_x()));
-    dispatcher.w = static_cast<int>(column_groups * (*pipeline)->local_size_x());
-    dispatcher.h = static_cast<int>((constants[3].u32 + tile_rows - 1) / tile_rows);
-    dispatcher.c = static_cast<int>((output_groups + column_groups - 1) / column_groups);
-    static const std::vector<unsigned char> projection_ro = {1, 0, 0, 0, 1};
-    command.record_pipeline_readonly((*pipeline).get(), bindings, projection_ro, constants, dispatcher);
+    const uint32_t columns_per_group = op.output_level == 0u ? 4u : 8u;
+    const uint32_t output_groups = (op.output_columns + columns_per_group - 1u) / columns_per_group;
+    const uint32_t max_groups = std::min(65535u, op.vulkan_context->device()->info.max_workgroup_count_x());
+    const uint32_t column_groups = std::min(output_groups, max_groups);
+    // The shader always declares the IQ codebook binding.
+    const auto& grids = op.vulkan_context->iq_grids();
+    record_dispatch(command, pipeline,
+                    {input, op.quantized, op.bias, output, grids.empty() ? op.quantized : grids},
+                    {1, 0, 0, 0, 1}, constants, column_groups, (rows + tile_rows - 1) / tile_rows,
+                    (output_groups + column_groups - 1) / column_groups);
 }
 
 const std::shared_ptr<VulkanContext>& QnkLinear_vulkan::context() const noexcept
@@ -1429,15 +1343,6 @@ uint64_t QnkLinear_vulkan::device_bytes() const noexcept
 
 // --- QnkExpert_vulkan --------------------------------------------------------
 
-QnkExpert_vulkan::QnkExpert_vulkan()
-    : d(new Implementation)
-{
-}
-
-QnkExpert_vulkan::~QnkExpert_vulkan()
-{
-}
-
 uint32_t QnkExpert_vulkan::output_columns() const noexcept
 {
     return d->output_columns;
@@ -1539,11 +1444,12 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                         && !qnk_has_metadata(gate_up)
                         && !qnk_has_metadata(*up);
 
-    std::shared_ptr<QnkExpert_vulkan> result(new QnkExpert_vulkan);
+    auto owner = std::make_shared<Implementation>();
+    std::shared_ptr<QnkExpert_vulkan> result(owner, &owner->op);
     if (upload_batch)
         upload_batch->retain_owner(result);
 
-    Implementation& implementation = *result->d;
+    Implementation& implementation = *owner;
     implementation.device_index = vulkan_device_index;
     if (fuse_gate_up)
     {
@@ -1863,8 +1769,6 @@ bool QnkExpert_vulkan::use_cm2() const noexcept
 
 bool QnkExpert_vulkan::record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps,
                                       ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
-                                      std::vector<ncnn::VkMat>& bindings,
-                                      std::vector<ncnn::vk_constant_type>& constants,
                                       VkFfnWorkspace* packed) const
 {
     const Implementation& implementation = *d;
@@ -1890,19 +1794,13 @@ bool QnkExpert_vulkan::record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps
     if (ps.rows == 1 && implementation.q8_gate_up_pipe && input.dims == 2
         && input.w == static_cast<int>(gate.input_columns) && input.elemsize == sizeof(float) && input.elempack == 1)
     {
-        bindings.resize(4);
-        bindings[0] = input;
-        bindings[1] = gate.quantized;
-        bindings[2] = gate.bias;
-        bindings[3] = ps.intermediate_gpu;
-        constants.resize(4);
+        ncnn::vk_constant_type constants[4];
         constants[0].u32 = gate.input_columns;
         constants[1].u32 = implementation.intermediate_columns;
         constants[2].u32 = 0;
         constants[3].u32 = 0;
-        static const std::vector<unsigned char> gate_up_ro = {1, 0, 0, 0};
-        record_dispatch(command, implementation.q8_gate_up_pipe, bindings, gate_up_ro, constants,
-                        (implementation.intermediate_columns + 3) / 4);
+        record_dispatch(command, implementation.q8_gate_up_pipe, {input, gate.quantized, gate.bias, ps.intermediate_gpu},
+                        {1, 0, 0, 0}, constants, (implementation.intermediate_columns + 3) / 4);
         ps.gate_gpu.release();
         return true;
     }
@@ -1923,44 +1821,32 @@ bool QnkExpert_vulkan::record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps
         }
     }
 
-    implementation.gate_up->record(input, ps.gate_gpu, command, 0, bindings, constants, nullptr, nullptr, ps.use_bf16_gate_up);
+    implementation.gate_up->record(input, ps.gate_gpu, command, 0, nullptr, nullptr, ps.use_bf16_gate_up);
     if (implementation.up)
-        implementation.up->record(input, ps.up_gpu, command, 0, bindings, constants, nullptr, nullptr, ps.use_bf16_gate_up);
+        implementation.up->record(input, ps.up_gpu, command, 0, nullptr, nullptr, ps.use_bf16_gate_up);
     return true;
 }
 
-void QnkExpert_vulkan::record_swiglu(const PhaseScratch& ps, ncnn::VkCompute& command,
-                                     std::vector<ncnn::VkMat>& bindings,
-                                     std::vector<ncnn::vk_constant_type>& constants) const
+void QnkExpert_vulkan::record_swiglu(const PhaseScratch& ps, ncnn::VkCompute& command) const
 {
     if (ps.gate_gpu.empty())
         return;
     const Implementation& implementation = *d;
-    bindings.resize(3);
-    bindings[0] = ps.gate_gpu;
-    bindings[1] = ps.intermediate_gpu;
-    bindings[2] = implementation.up ? ps.up_gpu : ps.gate_gpu;
-    constants.resize(3);
+    ncnn::vk_constant_type constants[3];
     constants[0].u32 = implementation.intermediate_columns;
     constants[1].u32 = ps.rows;
     constants[2].f = implementation.activation_limit;
 
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(ps.use_bf16_inter ? (implementation.intermediate_columns >> 1u)
-                                                      : implementation.intermediate_columns);
-    dispatcher.h = static_cast<int>(ps.rows);
-    dispatcher.c = 1;
+    const uint32_t width = ps.use_bf16_inter ? implementation.intermediate_columns >> 1u : implementation.intermediate_columns;
     const size_t swiglu_idx = ps.use_bf16_gate_up ? 2u : (ps.use_bf16_inter ? 1u : 0u);
-    static const std::vector<unsigned char> swiglu_ro = {1, 0, 1};
-    command.record_pipeline_readonly(implementation.swiglu_pipe[swiglu_idx].get(),
-                                     bindings, swiglu_ro, constants, dispatcher);
+    record_pipeline(command, implementation.swiglu_pipe[swiglu_idx].get(),
+                    {ps.gate_gpu, ps.intermediate_gpu, implementation.up ? ps.up_gpu : ps.gate_gpu},
+                    {1, 0, 1}, constants, static_cast<int>(width), static_cast<int>(ps.rows));
 }
 
 bool QnkExpert_vulkan::record_down(const ncnn::VkMat& input, const PhaseScratch& ps,
                                    ncnn::VkMat& output, ncnn::VkCompute& command,
                                    std::vector<ncnn::VkMat>& workspace,
-                                   std::vector<ncnn::VkMat>& bindings,
-                                   std::vector<ncnn::vk_constant_type>& constants,
                                    const ncnn::VkMat* res,
                                    bool* res_fused,
                                    const ncnn::VkMat* precomputed_router_logits) const
@@ -1971,7 +1857,7 @@ bool QnkExpert_vulkan::record_down(const ncnn::VkMat& input, const PhaseScratch&
     const Implementation& implementation = *d;
     if (!implementation.router_gate)
     {
-        implementation.down->record(ps.intermediate_gpu, output, command, 0, bindings, constants, res, res_fused);
+        implementation.down->record(ps.intermediate_gpu, output, command, 0, res, res_fused);
         return true;
     }
 
@@ -1990,7 +1876,7 @@ bool QnkExpert_vulkan::record_down(const ncnn::VkMat& input, const PhaseScratch&
         if (logits.empty())
             return false;
         workspace.push_back(logits);
-        implementation.router_gate->record(input, logits, command, 0, bindings, constants);
+        implementation.router_gate->record(input, logits, command);
     }
 
     const QnkLinear_vulkan::Implementation& down = *implementation.down->d;
@@ -1998,19 +1884,14 @@ bool QnkExpert_vulkan::record_down(const ncnn::VkMat& input, const PhaseScratch&
         && output.elemsize == sizeof(float) && output.elempack == 1
         && output.w == static_cast<int>(down.output_columns) && (output.dims == 1 || output.h == 1))
     {
-        bindings.resize(5);
-        bindings[0] = ps.intermediate_gpu;
-        bindings[1] = down.quantized;
-        bindings[2] = down.bias;
-        bindings[3] = output;
-        bindings[4] = logits;
-        constants.resize(4);
+        ncnn::vk_constant_type constants[4];
         constants[0].u32 = down.input_columns;
         constants[1].u32 = down.output_columns;
         constants[2].u32 = 0;
         constants[3].u32 = 0;
-        static const std::vector<unsigned char> gated_ro = {1, 0, 0, 0, 1};
-        record_dispatch(command, implementation.q8_gated_pipe, bindings, gated_ro, constants, (down.output_columns + 3) / 4);
+        record_dispatch(command, implementation.q8_gated_pipe,
+                        {ps.intermediate_gpu, down.quantized, down.bias, output, logits},
+                        {1, 0, 0, 0, 1}, constants, (down.output_columns + 3) / 4);
         return true;
     }
 
@@ -2018,38 +1899,28 @@ bool QnkExpert_vulkan::record_down(const ncnn::VkMat& input, const PhaseScratch&
     if (unscaled.empty())
         return false;
     workspace.push_back(unscaled);
-    implementation.down->record(ps.intermediate_gpu, unscaled, command, 0, bindings, constants);
-    bindings.resize(3);
-    bindings[0] = unscaled;
-    bindings[1] = output;
-    bindings[2] = logits;
-    constants.resize(3);
+    implementation.down->record(ps.intermediate_gpu, unscaled, command);
+    ncnn::vk_constant_type constants[3];
     constants[0].u32 = down.output_columns;
     constants[1].u32 = ps.rows;
     constants[2].f = 0.f;
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(down.output_columns);
-    dispatcher.h = rows;
-    dispatcher.c = 1;
-    command.record_pipeline(implementation.router_gate_pipe.get(), bindings, constants, dispatcher);
+    record_pipeline(command, implementation.router_gate_pipe.get(), {unscaled, output, logits},
+                    {}, constants, static_cast<int>(down.output_columns), rows);
     return true;
 }
 
 bool QnkExpert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output,
                               ncnn::VkCompute& command,
                               std::vector<ncnn::VkMat>& workspace,
-                              std::vector<ncnn::VkMat>& bindings,
-                              std::vector<ncnn::vk_constant_type>& constants,
                               const ncnn::VkMat* res,
                               bool* res_fused,
                               const ncnn::VkMat* router_logits, VkFfnWorkspace* packed) const
 {
     PhaseScratch ps;
-    if (!record_gate_up(input, ps, command, workspace, bindings, constants, packed))
+    if (!record_gate_up(input, ps, command, workspace, packed))
         return false;
-    record_swiglu(ps, command, bindings, constants);
-    return record_down(input, ps, output, command, workspace, bindings, constants, res, res_fused,
-                       router_logits);
+    record_swiglu(ps, command);
+    return record_down(input, ps, output, command, workspace, res, res_fused, router_logits);
 }
 
 bool QnkExpert_vulkan::forward_batch(Span<const QnkExpert_vulkan*> experts,
@@ -2167,10 +2038,6 @@ bool QnkExpert_vulkan::forward_batch(Span<const QnkExpert_vulkan*> experts,
         workspace.reserve(experts.size() * workspace_count);
 
         std::vector<ncnn::VkMat> aligned_inputs;
-        std::vector<ncnn::VkMat> bindings;
-        bindings.reserve(4);
-        std::vector<ncnn::vk_constant_type> constants;
-        constants.reserve(15);
 
         row_offset = 0;
         for (size_t index = 0; index < experts.size(); ++index)
@@ -2193,7 +2060,7 @@ bool QnkExpert_vulkan::forward_batch(Span<const QnkExpert_vulkan*> experts,
                 workspace.push_back(aligned_output);
             }
 
-            if (!experts[index]->record(input_view, output_view, command, workspace, bindings, constants))
+            if (!experts[index]->record(input_view, output_view, command, workspace))
                 return false;
             if (align_output_rows)
             {
@@ -2221,10 +2088,6 @@ bool QnkExpert_vulkan::forward_batch(Span<const QnkExpert_vulkan*> experts,
             return false;
         }
 
-        bindings.clear();
-        constants.clear();
-        workspace.clear();
-        aligned_inputs.clear();
         return true;
     }();
     command_mutex.unlock();
@@ -2296,11 +2159,7 @@ bool QnkExpert_vulkan::forward(const ActivationBuffer& input, ActivationBuffer& 
 
         std::vector<ncnn::VkMat> workspace;
         workspace.reserve(implementation.up ? 3u : 2u);
-        std::vector<ncnn::VkMat> bindings;
-        bindings.reserve(4);
-        std::vector<ncnn::vk_constant_type> constants;
-        constants.reserve(15);
-        if (!record(input_gpu, output_gpu, command, workspace, bindings, constants))
+        if (!record(input_gpu, output_gpu, command, workspace))
             return false;
 
         if ((!direct_host_output
@@ -2365,9 +2224,7 @@ bool QnkExpert_vulkan::forward_device(const DeviceTensor_vulkan& input, DeviceTe
             return false;
 
         std::vector<ncnn::VkMat> workspace;
-        std::vector<ncnn::VkMat> bindings;
-        std::vector<ncnn::vk_constant_type> constants;
-        if (!record(input_gpu, output_gpu, command, workspace, bindings, constants)
+        if (!record(input_gpu, output_gpu, command, workspace)
             || submit_wait(command, implementation.vulkan_context->device()) != 0)
         {
             return false;

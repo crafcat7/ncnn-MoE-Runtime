@@ -128,10 +128,15 @@ void add_bias_inplace(ActivationBuffer& destination, const TensorData& bias)
 void add_batch_inplace(ActivationBuffer& destination, const ActivationBuffer& source)
 {
     assert(destination.rows() == source.rows() && destination.columns() == source.columns());
-    const size_t rows = destination.rows();
-    const uint32_t cols = destination.columns();
-    for (size_t r = 0; r < rows; ++r)
-        float_scaled_add(destination.row(r), source.row(r), 1.0f, cols);
+    // Keep contiguous rows in one SIMD call. Leave room for the vector
+    // loop's final index increment on very large buffers.
+    const size_t count = destination.values().size();
+    for (size_t i = 0; i < count;)
+    {
+        const uint32_t n = static_cast<uint32_t>(std::min<size_t>(count - i, INT32_MAX));
+        float_scaled_add(destination.row(0) + i, source.row(0) + i, 1.0f, n);
+        i += n;
+    }
 }
 
 } // namespace moe

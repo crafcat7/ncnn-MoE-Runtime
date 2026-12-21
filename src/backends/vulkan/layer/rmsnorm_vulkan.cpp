@@ -76,7 +76,7 @@ std::shared_ptr<RmsNorm_vulkan> RmsNorm_vulkan::create(const TensorData& weight,
     const uint64_t shader_variant = compile_opt.use_subgroup_ops ? 1 : 0;
     const uint64_t pipe_variant = shader_variant | (static_cast<uint64_t>(workgroup_size) << 1)
                                   | (static_cast<uint64_t>(aligned4) << 16);
-    std::vector<ncnn::vk_specialization_type> specs(2);
+    ncnn::vk_specialization_type specs[2] = {};
     specs[0].u32 = compile_opt.use_subgroup_ops ? 1u : 0u;
     specs[1].u32 = aligned4;
 

@@ -55,6 +55,9 @@ public:
     bool submit_and_wait();
 
 private:
+    friend class VkWeightBatch;
+    bool recycle() noexcept;
+
     struct Impl;
     std::unique_ptr<Impl> d;
 };
@@ -65,9 +68,9 @@ class VkWeightBatch
 {
 public:
     explicit VkWeightBatch(const std::shared_ptr<VulkanContext>& ctx,
-                           ncnn::VkAllocator* borrowed_staging = nullptr,
-                           ncnn::Mat* borrowed_scratch = nullptr);
+                           ncnn::VkAllocator* borrowed_staging = nullptr);
     ~VkWeightBatch();
+    void reset() noexcept;
 
     NCNN_MOE_NODISCARD bool record(const ncnn::Mat& src, ncnn::VkMat& dst,
                                    const ncnn::Option& opt, ncnn::VkAllocator* weight_alloc);
@@ -92,7 +95,6 @@ private:
     // Declared before cmd so allocator outlives VkTransfer's retained staging buffers.
     std::unique_ptr<ncnn::VkWeightStagingAllocator> staging_allocator;
     ncnn::VkAllocator* borrowed_staging_allocator = nullptr;
-    ncnn::Mat* borrowed_upload_scratch = nullptr;
     ncnn::Mat upload_scratch;
     std::vector<std::shared_ptr<const void>> retained_owners;
     Mutex* command_lock_ptr = 0;

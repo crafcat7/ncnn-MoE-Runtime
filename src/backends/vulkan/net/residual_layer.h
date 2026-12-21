@@ -63,10 +63,9 @@ public:
     NCNN_MOE_NODISCARD VkWorkspaceUsage submission_usage() const noexcept;
 #endif
     NCNN_MOE_NODISCARD bool active() const noexcept;
-    NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_input() const noexcept;
-    NCNN_MOE_NODISCARD const std::shared_ptr<const DeviceTensor_vulkan>& device_shared() const noexcept;
+    NCNN_MOE_NODISCARD std::shared_ptr<const DeviceTensor_vulkan> device_input() const noexcept;
+    NCNN_MOE_NODISCARD std::shared_ptr<const DeviceTensor_vulkan> device_shared() const noexcept;
     NCNN_MOE_NODISCARD bool combined() const noexcept;
-    NCNN_MOE_NODISCARD const ActivationBuffer& host_input() const noexcept;
 
 private:
     friend class GatedResidualLayer_vulkan;
@@ -86,6 +85,7 @@ public:
     NCNN_MOE_NODISCARD static std::shared_ptr<GatedResidualLayer_vulkan> create_head(const CompiledModel& model,
                                                                                      const struct GatedResidualPlan* head = nullptr);
 
+    // An optional host input receives the normalized rows after the fence.
     // A resident bank leaves the combined FFN output in the workspace. Otherwise
     // the caller runs the experts and supplies their outputs to defer_combine().
     NCNN_MOE_NODISCARD bool forward(const ActivationBuffer& initial_hidden,
@@ -97,7 +97,7 @@ public:
                                     GatedResidualWorkspace_vulkan& workspace,
                                     std::string& error,
                                     Span<const int64_t> mrope_positions = {},
-                                    bool download_normalized = false,
+                                    ActivationBuffer* host_input = nullptr,
                                     bool attn_only = false,
                                     const ExpertBank_vulkan* bank = nullptr) const;
 

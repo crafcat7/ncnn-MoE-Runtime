@@ -65,16 +65,23 @@ public:
         const uint32_t id = find_best_fit(bytes, from_end);
         if (!id) return 0;
         const size_t size = static_cast<size_t>(align_graph_size(bytes, alignment));
+        // A small allocation may first need a whole page of its own.
+        const bool pack = size < page_size && spans[id].size > page_size;
+        const bool cut = spans[id].size > size;
         if (spans.size() + 2 > spans.capacity())
         {
-            if (spans.size() > UINT32_MAX - 2) return 0;
-            spans.reserve(spans.size() * 2);
+            // Reserve before unlinking. Each split reuses a spare span first.
+            size_t slots = spans.capacity() - spans.size();
+            if (spare) slots += spans[spare].next ? 2 : 1;
+            if (slots < static_cast<size_t>(pack) + cut)
+            {
+                if (spans.size() > UINT32_MAX - 2) return 0;
+                spans.reserve(spans.size() * 2);
+            }
         }
         remove(id);
-        // Carve off a single page before packing small buffers into it.
-        // A partially occupied page is never advertised as a whole page.
-        if (size < page_size && spans[id].size > page_size) split(id, page_size, from_end);
-        if (spans[id].size > size) split(id, size, from_end);
+        if (pack) split(id, page_size, from_end);
+        if (cut) split(id, size, from_end);
         return id;
     }
 

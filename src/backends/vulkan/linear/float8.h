@@ -45,21 +45,10 @@ public:
                                                             const Float8Linear_vulkan& parallel,
                                                             ActivationBuffer& output,
                                                             ActivationBuffer& parallel_output,
-                                                            DeviceTensor_vulkan* retained_output = nullptr) const;
-    NCNN_MOE_NODISCARD bool forward_input_rms_norm_chain_parallel(const ActivationBuffer& input,
-                                                                  const Float8Linear_vulkan& next,
-                                                                  const Float8Linear_vulkan& parallel,
-                                                                  ActivationBuffer& output,
-                                                                  ActivationBuffer& parallel_output,
-                                                                  DeviceTensor_vulkan* retained_output = nullptr) const;
-    NCNN_MOE_NODISCARD bool forward_rms_norm_chain_parallel_bfloat16(const ActivationBuffer& input,
-                                                                     const Float8Linear_vulkan& next,
-                                                                     const Float8Linear_vulkan& parallel,
-                                                                     Span<const Bfloat16Linear_vulkan*> extra_operators,
-                                                                     Span<ActivationBuffer*> extra_outputs,
-                                                                     ActivationBuffer& output,
-                                                                     ActivationBuffer& parallel_output,
-                                                                     DeviceTensor_vulkan* retained_output = nullptr) const;
+                                                            DeviceTensor_vulkan* retained_output = nullptr,
+                                                            bool normalize_input = false,
+                                                            Span<const Bfloat16Linear_vulkan*> extra_operators = {},
+                                                            Span<ActivationBuffer*> extra_outputs = {}) const;
     NCNN_MOE_NODISCARD bool forward_swiglu_chain(const ActivationBuffer& input,
                                                  const Float8Linear_vulkan& up,
                                                  const Float8Linear_vulkan& down,
@@ -149,14 +138,6 @@ private:
 
     NCNN_MOE_NODISCARD bool prepare_rms_norm_weight(const TensorData& weight, uint32_t expected_columns,
                                                     float epsilon, ncnn::VkMat& destination);
-    NCNN_MOE_NODISCARD bool forward_rms_norm_chain_parallel_impl(const ActivationBuffer& input,
-                                                                 const Float8Linear_vulkan& next,
-                                                                 const Float8Linear_vulkan& parallel,
-                                                                 ActivationBuffer& output,
-                                                                 ActivationBuffer& parallel_output,
-                                                                 bool normalize_input,
-                                                                 DeviceTensor_vulkan* retained_output) const;
-
     Float8Linear_vulkan();
     std::unique_ptr<Implementation> d;
 };

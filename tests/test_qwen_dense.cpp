@@ -105,9 +105,10 @@ static void check_budget_admission(const MoeModelDescriptor& descriptor, const W
         if (budget == 0)
         {
             check(static_cast<bool>(compiled), compiled ? "" : compiled.error().message);
-            check(std::any_of(model.net.layers.begin(), model.net.layers.end(), [](const Layer& node) {
-                      return node.backend == ExecutionBackend::Vulkan;
-                  }),
+            check(model.net.head_backend == ExecutionBackend::Vulkan
+                      || std::any_of(model.net.layer_plans.begin(), model.net.layer_plans.end(), [](const CompiledLayerPlan& layer) {
+                             return layer.attention_backend == ExecutionBackend::Vulkan || layer.dense_backend == ExecutionBackend::Vulkan;
+                         }),
                   "automatic live-heap planning did not place supported dense work on Vulkan");
             continue;
         }
@@ -622,7 +623,7 @@ static void check_dynamic_dense_plan(const CompiledModel& model, uint64_t entry_
         const ExpertPlan& ffn = layer.dense_ffn;
         check(ffn.use_gpu_cache && !ffn.cache_key.empty() && ffn.weight_size == entry_size,
               "dense FFN was not compiled as a budgeted cache entry");
-        check(ffn.residency_group == layer.layer_id && keys.insert(ffn.cache_key).second,
+        check(ffn.residency_group == layer.layer_id && keys.emplace(ffn.cache_key.data(), ffn.cache_key.size()).second,
               "dense cache key or residency group is not unique to its layer");
         for (TensorHandle handle : {ffn.gate_weight, ffn.up_weight, ffn.down_weight})
             check(!model.weights.at(handle).bfloat16_values().empty(),
@@ -1392,16 +1393,15 @@ static void run_dense_package(const FilePath& root, bool tied, bool quantized = 
         size_t vulkan_ffn_count = 0;
         size_t cached_ffn_count = 0;
         size_t static_ffn_count = 0;
-        size_t dense_ffn_nodes = 0;
-        for (const Layer& node : compiled.net.layers)
+        size_t dense_ffn_count = 0;
+        for (const CompiledLayerPlan& layer : compiled.net.layer_plans)
         {
-            if (node.kind != LayerKind::DenseFfn)
+            if (layer.dense_ffn.down_weight == invalid_tensor_handle)
                 continue;
-            ++dense_ffn_nodes;
-            if (node.backend == ExecutionBackend::Cpu)
+            ++dense_ffn_count;
+            if (layer.dense_backend == ExecutionBackend::Cpu)
                 continue;
-            check(node.backend == ExecutionBackend::Vulkan, "dense FFN selected an unsupported backend");
-            const CompiledLayerPlan& layer = compiled.net.layer_plans[node.plan_index];
+            check(layer.dense_backend == ExecutionBackend::Vulkan, "dense FFN selected an unsupported backend");
             if (layer.dense_ffn.use_gpu_cache)
             {
                 check(static_cast<bool>(compiled.expert_backend), "cached dense Vulkan FFN lacks an Expert backend");
@@ -1416,7 +1416,7 @@ static void run_dense_package(const FilePath& root, bool tied, bool quantized = 
             check(layer.vulkan_device_index == compiled.opt.vulkan_device_index, "dense FFN has the wrong Vulkan device");
             ++vulkan_ffn_count;
         }
-        check(dense_ffn_nodes == compiled.descriptor.layers.size(), "dense FFN missing from schedule");
+        check(dense_ffn_count == compiled.descriptor.layers.size(), "dense FFN missing from layer plan");
         Session hybrid_session;
         check(runtime.create_session(&hybrid_model, &hybrid_session) == NCNN_MOE_OK, "cannot create hybrid dense session");
         Prefill hybrid_prefill = hybrid_session.create_prefill();

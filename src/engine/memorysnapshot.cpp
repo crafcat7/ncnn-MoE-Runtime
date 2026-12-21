@@ -2,9 +2,10 @@
 
 #include "graphresources.h"
 #include "session_private.h"
+#include "expertbackend.h"
+#include "storage/expertcache.h"
 
 #if NCNN_MOE_WITH_VULKAN
-#include "expertbackend.h"
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/kv_alloc.h"
 #include "backends/vulkan/core/tensor.h"
@@ -16,7 +17,10 @@
 #endif
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
+#include <cstring>
+#include <type_traits>
 
 namespace ncnn {
 namespace moe {
@@ -98,81 +102,84 @@ Result<MemorySnapshot> MemorySnapshot::capture(const CompiledModel& model, const
     result.peak_snapshot_bytes = budget.peak_bytes;
     budget.mutex.unlock();
 #endif
-    const auto& workspace = state.execution_state.shared_expert_workspace;
     result.host_hidden_bytes = state.hidden.allocated_bytes();
     result.host_logits_bytes = state.logits.allocated_bytes();
-    result.host_ffn_bytes = workspace.projection.allocated_bytes() + workspace.gate.allocated_bytes()
-                            + workspace.quantized_input.allocated_bytes();
+    if (state.execution_state.shared)
+    {
+        const ExpertWorkspace& workspace = *state.execution_state.shared;
+        result.host_ffn_bytes = workspace.projection.allocated_bytes() + workspace.gate.allocated_bytes()
+                                + workspace.quantized_input.allocated_bytes();
+    }
 
-    // The compiled graphs already own the object list. Walk them only on a stats request.
     result.objects.reserve((model.net.layer_plans.size() + model.speculative.net.layer_plans.size()) * 2);
     for (const Net* graph : {&model.net, &model.speculative.net})
     {
         const bool draft = graph == &model.speculative.net;
         const auto& caches = draft ? state.speculative_layers : state.layers;
-        for (const Layer& node : graph->layers)
+        for (size_t index = 0; index < graph->layer_plans.size(); ++index)
         {
-            if (node.plan_index >= graph->layer_plans.size())
-                continue;
-            const auto& layer = graph->layer_plans[node.plan_index];
+            const auto& layer = graph->layer_plans[index];
             const auto& attention = layer.attention;
-            LayerMemoryUsage usage;
-            MemoryRole& role = usage.id.role;
-            if (node.kind == LayerKind::DenseFfn)
-                role = MemoryRole::DenseFfn;
-            else if (node.kind != LayerKind::Attention)
-                continue;
-            else if (attention.kind == AttentionKind::GatedDeltaNet || attention.kind == AttentionKind::Mamba2)
-                role = MemoryRole::Recurrent;
-            else if (attention.kind != AttentionKind::Standard)
-                continue;
-            else if (has_flag(attention.flags, AttentionBlockQsa))
-                role = MemoryRole::Qsa;
-            else
-                role = attention.sliding_window ? MemoryRole::SlidingKv : MemoryRole::Kv;
-
-            usage.id.draft = draft;
-            usage.id.layer_index = draft ? node.plan_index : layer.layer_id;
-            usage.backend = node.backend;
-            usage.device_index = layer.vulkan_device_index;
-            if (role != MemoryRole::DenseFfn && usage.id.layer_index < caches.size())
+            for (bool dense : {false, true})
             {
-                const auto& cache = caches[usage.id.layer_index];
-                get_layer_usage(cache, usage);
-#if NCNN_MOE_WITH_VULKAN
-                if (role == MemoryRole::Qsa && cache.qsa_device_state)
+                LayerMemoryUsage usage;
+                MemoryRole& role = usage.id.role;
+                if (dense)
                 {
-                    const auto& qsa = *cache.qsa_device_state;
-                    QsaCacheLayout cache_layout;
-                    QsaSnapshotLayout layout;
-                    if (!cache_layout.init(layer.attention, qsa.capacity)
-                        || !layout.init(cache_layout, cache.token_count, qsa.pooled_blocks, 1))
-                        return Error{ErrorCode::InternalError, "inconsistent QSA cache extent"};
-                    usage.snapshot_payload_bytes = layout.padded_bytes;
+                    if (layer.dense_ffn.down_weight == invalid_tensor_handle)
+                        continue;
+                    role = MemoryRole::DenseFfn;
+                }
+                else if (attention.kind == AttentionKind::GatedDeltaNet || attention.kind == AttentionKind::Mamba2)
+                    role = MemoryRole::Recurrent;
+                else if (attention.kind != AttentionKind::Standard)
+                    continue;
+                else if (has_flag(attention.flags, AttentionBlockQsa))
+                    role = MemoryRole::Qsa;
+                else
+                    role = attention.sliding_window ? MemoryRole::SlidingKv : MemoryRole::Kv;
+
+                usage.id.draft = draft;
+                usage.id.layer_index = static_cast<uint32_t>(index);
+                usage.backend = dense ? layer.dense_backend : layer.attention_backend;
+                usage.device_index = layer.vulkan_device_index;
+                if (role != MemoryRole::DenseFfn && usage.id.layer_index < caches.size())
+                {
+                    const auto& cache = caches[usage.id.layer_index];
+                    get_layer_usage(cache, usage);
+#if NCNN_MOE_WITH_VULKAN
+                    if (role == MemoryRole::Qsa && cache.qsa_device_state)
+                    {
+                        const auto& qsa = *cache.qsa_device_state;
+                        QsaCacheLayout cache_layout;
+                        QsaSnapshotLayout layout;
+                        if (!cache_layout.init(layer.attention, qsa.capacity)
+                            || !layout.init(cache_layout, cache.token_count, qsa.pooled_blocks, 1))
+                            return Error{ErrorCode::InternalError, "inconsistent QSA cache extent"};
+                        usage.snapshot_payload_bytes = layout.padded_bytes;
+                    }
+#endif
+                }
+#if NCNN_MOE_WITH_VULKAN
+                if (usage.backend == ExecutionBackend::Vulkan && result.prefill_rows != 0)
+                {
+                    auto bytes = vulkan_layer_bytes(model, layer, dense, result.prefill_rows, result.context_tokens, result.sessions);
+                    if (!bytes)
+                        return bytes.error();
+                    if (bytes.value() == UINT64_MAX)
+                        return Error{ErrorCode::InvalidArgument, "memory inventory size overflows"};
+                    usage.planned_bytes = bytes.value();
                 }
 #endif
+                result.objects.push_back(usage);
             }
-#if NCNN_MOE_WITH_VULKAN
-            if (node.backend == ExecutionBackend::Vulkan && result.prefill_rows != 0)
-            {
-                auto bytes = vulkan_layer_bytes(model, *graph, node, result.prefill_rows, result.context_tokens, result.sessions);
-                if (!bytes)
-                    return bytes.error();
-                if (bytes.value() == UINT64_MAX)
-                    return Error{ErrorCode::InvalidArgument, "memory inventory size overflows"};
-                usage.planned_bytes = bytes.value();
-            }
-#endif
-            result.objects.push_back(usage);
         }
     }
 #if NCNN_MOE_WITH_VULKAN
     result.submission = model.gated_residual_chain ? state.gated_residual_layer.submission_usage() : state.gpu_segment.submission_usage();
-    if (const auto* output = state.gpu_segment.host_output())
-    {
-        result.host_output_bytes = output->allocated_bytes();
-        result.borrowed_output_slots = output->borrowed_slots();
-    }
+    const auto& output = state.gpu_segment.host_output();
+    result.host_output_bytes = output.allocated_bytes();
+    result.borrowed_output_slots = output.borrowed_slots();
     for (auto& device : result.devices)
     {
         for (const auto& object : result.objects)
@@ -278,19 +285,12 @@ Result<QsaCacheSnapshot> MemorySnapshot::capture_qsa(Session& session, MemoryId 
         const auto& graph = id.draft ? model.speculative.net : model.net;
         const auto& caches = id.draft ? owner.state->speculative_layers : owner.state->layers;
         Result<QsaCacheSnapshot> result = Error{ErrorCode::InvalidArgument, "missing QSA layer"};
-        if (model.graph_resources && id.role == MemoryRole::Qsa && id.layer_index < caches.size())
+        const uint32_t index = id.layer_index;
+        if (model.graph_resources && id.role == MemoryRole::Qsa && index < caches.size() && index < graph.layer_plans.size())
         {
-            for (const Layer& node : graph.layers)
-            {
-                if (node.kind != LayerKind::Attention || node.plan_index >= graph.layer_plans.size())
-                    continue;
-                const auto& layer = graph.layer_plans[node.plan_index];
-                const uint32_t index = id.draft ? node.plan_index : layer.layer_id;
-                if (index != id.layer_index || !has_flag(layer.attention.flags, AttentionBlockQsa))
-                    continue;
-                result = QsaCacheSnapshot::capture(caches[index], layer.attention, id, model.graph_resources->snapshot_budget, alignment, limit);
-                break;
-            }
+            const auto& attention = graph.layer_plans[index].attention;
+            if (has_flag(attention.flags, AttentionBlockQsa))
+                result = QsaCacheSnapshot::capture(caches[index], attention, id, model.graph_resources->snapshot_budget, alignment, limit);
         }
         owner.release_busy();
         return result;
@@ -321,6 +321,239 @@ Result<MemorySnapshot> MemorySnapshot::capture(Session& session)
         owner.release_busy();
         throw;
     }
+}
+
+static uint64_t counter_delta(uint64_t current, uint64_t baseline) noexcept
+{
+    return current >= baseline ? current - baseline : 0;
+}
+
+static RuntimeMetricCounters metric_counters(const SessionStatistics& stats,
+                                             const RuntimeMetricCounters* baseline)
+{
+    const RuntimeMetricCounters empty;
+    const RuntimeMetricCounters& start = baseline == 0 ? empty : *baseline;
+    RuntimeMetricCounters result;
+    result.prefill_tokens = counter_delta(stats.prefill_tokens, start.prefill_tokens);
+    result.decode_tokens = counter_delta(stats.decode_tokens, start.decode_tokens);
+    result.expert_assignments = counter_delta(stats.expert_assignments, start.expert_assignments);
+    result.expert_batches = counter_delta(stats.expert_batches, start.expert_batches);
+    result.expert_cpu_batches = counter_delta(stats.expert_cpu_batches, start.expert_cpu_batches);
+    result.expert_cpu_routes = counter_delta(stats.expert_cpu_routes, start.expert_cpu_routes);
+    result.expert_gpu_routes = counter_delta(stats.expert_gpu_routes, start.expert_gpu_routes);
+    result.expert_cpu_fallbacks = counter_delta(stats.expert_cpu_fallbacks, start.expert_cpu_fallbacks);
+    result.expert_host_layer_microseconds = counter_delta(stats.expert_host_layer_microseconds,
+                                                          start.expert_host_layer_microseconds);
+    result.expert_device_layer_microseconds = counter_delta(stats.expert_device_layer_microseconds,
+                                                            start.expert_device_layer_microseconds);
+    result.attention_microseconds = counter_delta(stats.attention_microseconds, start.attention_microseconds);
+    result.gated_delta_microseconds = counter_delta(stats.gated_delta_microseconds, start.gated_delta_microseconds);
+    result.attention_dispatches = counter_delta(stats.attention_dispatches, start.attention_dispatches);
+    result.gated_delta_dispatches = counter_delta(stats.gated_delta_dispatches, start.gated_delta_dispatches);
+    result.expert_dispatches = counter_delta(stats.expert_dispatches, start.expert_dispatches);
+    result.other_dispatches = counter_delta(stats.other_dispatches, start.other_dispatches);
+    result.router_microseconds = counter_delta(stats.router_microseconds, start.router_microseconds);
+    result.dense_ffn_microseconds = counter_delta(stats.dense_ffn_microseconds, start.dense_ffn_microseconds);
+    result.combine_microseconds = counter_delta(stats.combine_microseconds, start.combine_microseconds);
+    result.speculative_proposals = counter_delta(stats.speculative_proposals, start.speculative_proposals);
+    result.speculative_draft_tokens = counter_delta(stats.speculative_draft_tokens, start.speculative_draft_tokens);
+    result.speculative_accepted_tokens = counter_delta(stats.speculative_accepted_tokens, start.speculative_accepted_tokens);
+    result.expert_cache_hits = counter_delta(stats.expert_cache_hits, start.expert_cache_hits);
+    result.expert_cache_misses = counter_delta(stats.expert_cache_misses, start.expert_cache_misses);
+    result.expert_io_bytes = counter_delta(stats.expert_cache_bytes_read, start.expert_io_bytes);
+    result.expert_cache_resident_size = stats.expert_cache_resident_size;
+    result.expert_gpu_cache_hits = counter_delta(stats.expert_gpu_cache_hits, start.expert_gpu_cache_hits);
+    result.expert_gpu_cache_misses = counter_delta(stats.expert_gpu_cache_misses, start.expert_gpu_cache_misses);
+    result.expert_gpu_cache_stores = counter_delta(stats.expert_gpu_cache_stores, start.expert_gpu_cache_stores);
+    result.expert_gpu_cache_evictions = counter_delta(stats.expert_gpu_cache_evictions, start.expert_gpu_cache_evictions);
+    result.expert_gpu_cache_resident_size = stats.expert_gpu_cache_resident_size;
+    result.expert_gpu_cache_pending_size = stats.expert_gpu_cache_pending_size;
+    result.expert_gpu_executions = counter_delta(stats.expert_gpu_executions, start.expert_gpu_executions);
+    result.expert_gpu_execution_failures = counter_delta(stats.expert_gpu_execution_failures, start.expert_gpu_execution_failures);
+    result.gpu_submit_count = counter_delta(stats.vulkan_compute_submissions, start.gpu_submit_count);
+    result.vulkan_linear_dispatches = counter_delta(stats.vulkan_linear_dispatches, start.vulkan_linear_dispatches);
+    result.vulkan_int4_dispatches = counter_delta(stats.vulkan_int4_dispatches, start.vulkan_int4_dispatches);
+    result.vulkan_attention_blocks = counter_delta(stats.vulkan_attention_blocks, start.vulkan_attention_blocks);
+    result.vulkan_batch_uploads = counter_delta(stats.vulkan_batch_uploads, start.vulkan_batch_uploads);
+    result.vulkan_batch_downloads = counter_delta(stats.vulkan_batch_downloads, start.vulkan_batch_downloads);
+    result.vulkan_attention_qkv_rope_fusions = counter_delta(stats.vulkan_attention_qkv_rope_fusions,
+                                                             start.vulkan_attention_qkv_rope_fusions);
+    result.vulkan_attention_device_rope_fusions = counter_delta(stats.vulkan_attention_device_rope_fusions,
+                                                                start.vulkan_attention_device_rope_fusions);
+    result.vulkan_attention_qkv_ring_fusions = counter_delta(stats.vulkan_attention_qkv_ring_fusions,
+                                                             start.vulkan_attention_qkv_ring_fusions);
+    result.vulkan_attention_cpu_fallbacks = counter_delta(stats.vulkan_attention_cpu_fallbacks,
+                                                          start.vulkan_attention_cpu_fallbacks);
+    result.vulkan_recurrent_submissions = counter_delta(stats.vulkan_recurrent_submissions,
+                                                        start.vulkan_recurrent_submissions);
+    result.kv_cache_logical_size = stats.kv_cache_logical_size;
+    result.kv_cache_allocated_size = stats.kv_cache_allocated_size;
+    return result;
+}
+
+static void apply_cache_stats(SessionStatistics& stats, const ExpertCacheStatistics& cache)
+{
+    stats.expert_cache_hits = cache.hits;
+    stats.expert_cache_misses = cache.misses;
+    stats.expert_cache_bytes_read = cache.bytes_read;
+    stats.expert_cache_resident_size = cache.resident_size;
+}
+
+static void apply_backend_stats(SessionStatistics& stats, const ExpertBackendStatistics& backend)
+{
+    stats.expert_gpu_cache_hits = backend.hits;
+    stats.expert_gpu_cache_misses = backend.misses;
+    stats.expert_gpu_cache_stores = backend.stores;
+    stats.expert_gpu_cache_evictions = backend.evictions;
+    stats.expert_gpu_cache_resident_size = backend.resident_size;
+    stats.expert_gpu_cache_pending_size = backend.pending_size;
+    stats.expert_gpu_executions = backend.executions;
+    stats.expert_gpu_execution_failures = backend.execution_failures;
+}
+
+SessionStatistics SessionPrivate::snapshot_stats(SessionMetrics* metrics) const
+{
+    stats_mutex.lock();
+    SessionStatistics result = published;
+    const auto model = compiled;
+    const bool valid = metrics_valid;
+    if (metrics && valid)
+        metrics->generation = metrics_base;
+    stats_mutex.unlock();
+
+    if (model && model->expert_cache)
+        apply_cache_stats(result, model->expert_cache->statistics());
+    if (model && model->expert_backend)
+        apply_backend_stats(result, model->expert_backend->statistics());
+    if (metrics)
+    {
+        metrics->cumulative = metric_counters(result, 0);
+        const RuntimeMetricCounters& base = valid ? metrics->generation : metrics->cumulative;
+        metrics->generation = metric_counters(result, &base);
+        metrics->gpu_available = model && uses_vulkan(model->opt.hybrid_mode);
+    }
+    return result;
+}
+
+void SessionPrivate::commit_execution(uint64_t prefill_tokens, uint64_t decode_tokens)
+{
+    stats.prefill_tokens += prefill_tokens;
+    stats.decode_tokens += decode_tokens;
+    token_count += prefill_tokens + decode_tokens;
+    atomic_token_count.store(token_count);
+    uint64_t kv_cache_logical_size = 0;
+    uint64_t kv_cache_allocated_size = 0;
+    for (const LayerCache& layer : state->layers)
+    {
+        kv_cache_logical_size += layer.logical_bytes();
+        kv_cache_allocated_size += layer.allocated_bytes();
+    }
+    stats.kv_cache_logical_size = kv_cache_logical_size;
+    stats.kv_cache_allocated_size = kv_cache_allocated_size;
+    stats_mutex.lock();
+    // Only profiling writes layer_profile. Both snapshots start zeroed.
+    if (compiled && has_flag(compiled->opt.flags, OptionProfileExpertTime))
+        published = stats;
+    else
+    {
+        static_assert(std::is_standard_layout<SessionStatistics>::value && std::is_trivially_copyable<SessionStatistics>::value,
+                      "statistics must have a byte-copyable layout");
+        const size_t first = offsetof(SessionStatistics, layer_profile);
+        const size_t last = first + sizeof(stats.layer_profile);
+        auto* dst = reinterpret_cast<unsigned char*>(&published);
+        const auto* src = reinterpret_cast<const unsigned char*>(&stats);
+        std::memcpy(dst, src, first);
+        std::memcpy(dst + last, src + last, sizeof(stats) - last);
+    }
+    metrics_valid = generation_active.load() != 0;
+    stats_mutex.unlock();
+    state->execution_failed = false;
+}
+
+void SessionPrivate::begin_generation(uint64_t input_tokens)
+{
+    generation_input_tokens.store(input_tokens);
+    generation_output_tokens.store(0);
+    generation_elapsed_us.store(0);
+    generation_first_token_us.store(0);
+    generation_start_us.store(monotonic_time_us());
+    generation_active.store(1);
+    const SessionStatistics snapshot = snapshot_stats();
+    stats_mutex.lock();
+    metrics_base = metric_counters(snapshot, 0);
+    metrics_valid = true;
+    stats_mutex.unlock();
+}
+
+void SessionPrivate::finish_generation() noexcept
+{
+    if (generation_active.load() == 0)
+        return;
+    const uint64_t end_us = monotonic_time_us();
+    const uint64_t start_us = generation_start_us.load();
+    generation_elapsed_us.store(end_us >= start_us ? end_us - start_us : 0);
+    generation_active.store(0);
+}
+
+SessionStatistics Session::statistics() const
+{
+    return d->snapshot_stats();
+}
+
+SessionMetrics Session::metrics() const
+{
+    SessionMetrics result;
+    d->snapshot_stats(&result);
+    const bool active = d->generation_active.load() != 0;
+    const uint64_t input_tokens = d->generation_input_tokens.load();
+    const uint64_t output_tokens = d->generation_output_tokens.load();
+    const uint64_t start_us = d->generation_start_us.load();
+    const uint64_t first_token_us = d->generation_first_token_us.load();
+    uint64_t elapsed_us = d->generation_elapsed_us.load();
+    if (active)
+    {
+        const uint64_t now_us = monotonic_time_us();
+        elapsed_us = now_us >= start_us ? now_us - start_us : 0;
+    }
+
+    result.timing.active = active;
+    result.timing.input_tokens = input_tokens;
+    result.timing.output_tokens = output_tokens;
+    result.timing.elapsed_microseconds = elapsed_us;
+
+    uint64_t ttft_us = 0;
+    if (output_tokens != 0 && first_token_us >= start_us)
+    {
+        ttft_us = first_token_us - start_us;
+        result.timing.has_prompt_elapsed = true;
+        result.timing.prompt_elapsed_microseconds = ttft_us;
+        result.timing.has_ttft = true;
+        result.timing.ttft_microseconds = ttft_us;
+        if (input_tokens != 0 && ttft_us != 0)
+        {
+            result.timing.has_prompt_tokens_per_second = true;
+            result.timing.prompt_tokens_per_second = static_cast<double>(input_tokens) * 1000000.0
+                                                     / static_cast<double>(ttft_us);
+        }
+    }
+
+    if (output_tokens != 0 && elapsed_us >= ttft_us)
+    {
+        const uint64_t decode_elapsed_us = elapsed_us - ttft_us;
+        result.timing.has_generation_elapsed = true;
+        result.timing.generation_elapsed_microseconds = decode_elapsed_us;
+        if (output_tokens > 1 && decode_elapsed_us != 0)
+        {
+            const uint64_t decode_tokens = output_tokens - 1;
+            result.timing.has_tpot = true;
+            result.timing.tpot_microseconds = static_cast<double>(decode_elapsed_us) / static_cast<double>(decode_tokens);
+            result.timing.has_generation_tokens_per_second = true;
+            result.timing.generation_tokens_per_second = static_cast<double>(decode_tokens) * 1000000.0 / static_cast<double>(decode_elapsed_us);
+            result.timing.has_decode_tokens_per_second = true;
+            result.timing.decode_tokens_per_second = result.timing.generation_tokens_per_second;
+        }
+    }
+    return result;
 }
 
 } // namespace moe

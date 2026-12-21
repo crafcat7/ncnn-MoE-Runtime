@@ -20,6 +20,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -183,7 +184,8 @@ static void configure_cache(LayerCache& cache, uint32_t columns, DType dtype)
     if (cache.columns == columns && cache.dtype == dtype)
         return;
 
-    cache = {};
+    if (cache.columns != 0)
+        cache = {};
     cache.columns = columns;
     cache.dtype = dtype;
 }
@@ -200,106 +202,84 @@ static uint64_t next_capacity(uint64_t current, uint64_t required)
     return capacity;
 }
 
-static void resize_cache(LayerCache& cache, uint64_t required_tokens)
+static void resize_cache(LayerCache& cache, uint64_t capacity)
 {
-    if (required_tokens <= cache.capacity_tokens)
-        return;
+    const bool bf16 = cache.dtype == DType::BFloat16;
+    const size_t limit = bf16 ? cache.bf16.max_size() : cache.keys.max_size();
+    if (!cache.columns || capacity > limit / 2 / cache.columns)
+        throw std::length_error("KV cache size overflows");
 
-    const uint64_t new_capacity = next_capacity(cache.capacity_tokens, required_tokens);
-    const size_t element_count = static_cast<size_t>(new_capacity) * cache.columns;
-    if (cache.dtype == DType::BFloat16)
-    {
-        std::vector<uint16_t> keys(element_count);
-        std::vector<uint16_t> values(element_count);
-        for (uint64_t token_index = 0; token_index < cache.token_count; ++token_index)
+    const size_t count = static_cast<size_t>(capacity) * cache.columns;
+    const auto copy_planes = [&](void* dst, const void* src, size_t element_size) {
+        if (!cache.token_count)
+            return;
+        const size_t row_bytes = cache.columns * element_size;
+        const size_t offset = static_cast<size_t>(cache.first_slot) * row_bytes;
+        const size_t size = static_cast<size_t>(cache.token_count) * row_bytes;
+        const size_t stride = static_cast<size_t>(cache.capacity_tokens) * row_bytes;
+        const size_t first = std::min(size, stride - offset);
+        for (size_t plane = 0; plane < 2; ++plane)
         {
-            const uint64_t old_slot = cache_slot(cache, token_index);
-            std::copy_n(cache.bfloat16_keys.data() + old_slot * cache.columns, cache.columns, keys.data() + token_index * cache.columns);
-            std::copy_n(cache.bfloat16_values.data() + old_slot * cache.columns, cache.columns, values.data() + token_index * cache.columns);
+            const unsigned char* from = static_cast<const unsigned char*>(src) + plane * stride;
+            unsigned char* to = static_cast<unsigned char*>(dst) + plane * count * element_size;
+            std::memcpy(to, from + offset, first);
+            std::memcpy(to + first, from, size - first);
         }
-        cache.bfloat16_keys = std::move(keys);
-        cache.bfloat16_values = std::move(values);
+    };
+    if (bf16)
+    {
+        std::vector<uint16_t> next(2 * count);
+        copy_planes(next.data(), cache.bf16.data(), sizeof(uint16_t));
+        cache.bf16.swap(next);
     }
     else
     {
-        std::vector<float> keys(element_count);
-        std::vector<float> values(element_count);
-        for (uint64_t token_index = 0; token_index < cache.token_count; ++token_index)
-        {
-            const uint64_t old_slot = cache_slot(cache, token_index);
-            std::copy_n(cache.keys.data() + old_slot * cache.columns, cache.columns, keys.data() + token_index * cache.columns);
-            std::copy_n(cache.values.data() + old_slot * cache.columns, cache.columns, values.data() + token_index * cache.columns);
-        }
-        cache.keys = std::move(keys);
-        cache.values = std::move(values);
+        std::vector<float> next(2 * count);
+        copy_planes(next.data(), cache.keys.data(), sizeof(float));
+        cache.keys.swap(next);
     }
     cache.first_slot = 0;
-    cache.capacity_tokens = new_capacity;
+    cache.capacity_tokens = capacity;
 }
 
-static void compact_cache(LayerCache& cache, uint64_t target_capacity)
+static void append_cache(LayerCache& cache, const ActivationBuffer& key, const ActivationBuffer& value)
 {
-    if (target_capacity >= cache.capacity_tokens)
+    assert(key.columns() == cache.columns && value.columns() == cache.columns);
+    if (!key.rows())
         return;
+    const uint64_t required = cache.token_count + key.rows();
+    if (required > cache.capacity_tokens)
+        resize_cache(cache, next_capacity(cache.capacity_tokens, required));
 
-    const uint64_t previous_capacity = cache.capacity_tokens;
-    cache.capacity_tokens = 0;
+    const size_t columns = cache.columns;
+    const size_t stride = static_cast<size_t>(cache.capacity_tokens) * columns;
+    size_t offset = static_cast<size_t>(cache_slot(cache, cache.token_count)) * columns;
     if (cache.dtype == DType::BFloat16)
     {
-        std::vector<uint16_t> old_keys = std::move(cache.bfloat16_keys);
-        std::vector<uint16_t> old_values = std::move(cache.bfloat16_values);
-        cache.bfloat16_keys.assign(static_cast<size_t>(target_capacity) * cache.columns, 0);
-        cache.bfloat16_values.assign(static_cast<size_t>(target_capacity) * cache.columns, 0);
-        for (uint64_t token_index = 0; token_index < cache.token_count; ++token_index)
+        for (size_t i = 0; i < key.rows(); ++i)
         {
-            const uint64_t old_slot = (cache.first_slot + token_index) % previous_capacity;
-            std::copy_n(old_keys.data() + old_slot * cache.columns, cache.columns, cache.bfloat16_keys.data() + token_index * cache.columns);
-            std::copy_n(old_values.data() + old_slot * cache.columns, cache.columns, cache.bfloat16_values.data() + token_index * cache.columns);
+            float_to_bfloat16_array(cache.bf16.data() + offset, key.row(i), cache.columns);
+            float_to_bfloat16_array(cache.bf16.data() + stride + offset, value.row(i), cache.columns);
+            offset += columns;
+            if (offset == stride)
+                offset = 0;
         }
     }
     else
     {
-        std::vector<float> old_keys = std::move(cache.keys);
-        std::vector<float> old_values = std::move(cache.values);
-        cache.keys.assign(static_cast<size_t>(target_capacity) * cache.columns, 0.0f);
-        cache.values.assign(static_cast<size_t>(target_capacity) * cache.columns, 0.0f);
-        for (uint64_t token_index = 0; token_index < cache.token_count; ++token_index)
+        const size_t size = key.rows() * columns;
+        const size_t first = std::min(size, stride - offset);
+        float* keys = cache.keys.data();
+        float* values = keys + stride;
+        std::copy_n(key.row(0), first, keys + offset);
+        std::copy_n(value.row(0), first, values + offset);
+        if (first < size)
         {
-            const uint64_t old_slot = (cache.first_slot + token_index) % previous_capacity;
-            std::copy_n(old_keys.data() + old_slot * cache.columns, cache.columns, cache.keys.data() + token_index * cache.columns);
-            std::copy_n(old_values.data() + old_slot * cache.columns, cache.columns, cache.values.data() + token_index * cache.columns);
+            std::copy_n(key.row(0) + first, size - first, keys);
+            std::copy_n(value.row(0) + first, size - first, values);
         }
     }
-    cache.first_slot = 0;
-    cache.capacity_tokens = target_capacity;
-}
-
-static void append_cache(LayerCache& cache, DType dtype, const ActivationBuffer& key, const ActivationBuffer& value)
-{
-    assert(key.columns() == value.columns());
-    configure_cache(cache, key.columns(), dtype);
-    resize_cache(cache, cache.token_count + key.rows());
-    for (size_t token_index = 0; token_index < key.rows(); ++token_index)
-    {
-        const uint64_t slot = cache_slot(cache, cache.token_count);
-        if (cache.dtype == DType::BFloat16)
-        {
-            uint16_t* key_destination = cache.bfloat16_keys.data() + slot * cache.columns;
-            uint16_t* value_destination = cache.bfloat16_values.data() + slot * cache.columns;
-            float_to_bfloat16_array(key_destination,
-                                    key.row(token_index),
-                                    cache.columns);
-            float_to_bfloat16_array(value_destination,
-                                    value.row(token_index),
-                                    cache.columns);
-        }
-        else
-        {
-            std::copy_n(key.row(token_index), cache.columns, cache.keys.data() + slot * cache.columns);
-            std::copy_n(value.row(token_index), cache.columns, cache.values.data() + slot * cache.columns);
-        }
-        ++cache.token_count;
-    }
+    cache.token_count = required;
     record_standard_cache_transaction_rows(cache, key.rows());
 }
 
@@ -317,7 +297,7 @@ static void trim_sliding_cache(LayerCache& cache, const AttentionBlockPlan& plan
     cache.token_count = retained_tokens;
     const uint64_t target_capacity = std::max<uint64_t>(16, retained_tokens * 2);
     if (cache.capacity_tokens > target_capacity * 4)
-        compact_cache(cache, target_capacity);
+        resize_cache(cache, target_capacity);
 }
 
 static void attention_linear_into(const WeightStore& weights, const CompiledOperatorTable& operators, TensorHandle matrix, TensorHandle bias, const ActivationBuffer& input, ActivationBuffer& output, uint64_t optimization_flags, ExecutionBackend backend, ActivationBuffer* quantized_input, QnkQ8Input* q8_input)
@@ -407,10 +387,6 @@ static Result<void> project_and_append_qsa_keys(const WeightStore& weights,
 {
     if (!has_flag(plan.flags, AttentionBlockQsa))
         return {};
-    if (has_flag(plan.flags, AttentionBlockQsa) && cache.transaction.active)
-    {
-        // QSA transaction state is recorded at append_cache() after updating tail/block keys.
-    }
     if (plan.compression_ratio == 0 || plan.index_head_dimension == 0)
         return Error{ErrorCode::InvalidModel, "invalid QSA key cache dimensions"};
     const size_t key_dimension = plan.index_head_dimension;
@@ -425,8 +401,10 @@ static Result<void> project_and_append_qsa_keys(const WeightStore& weights,
     {
         return Error{ErrorCode::InvalidModel, "QSA key cache size overflows"};
     }
-    if (cache.qsa_block_keys.size() != static_cast<size_t>(complete_blocks) * key_dimension
-        || cache.qsa_index_key_tail.size() != static_cast<size_t>(tail_tokens) * key_dimension)
+    if (!cache.qsa)
+        cache.qsa.reset(new QsaCache);
+    if (cache.qsa->block_keys.size() != static_cast<size_t>(complete_blocks) * key_dimension
+        || cache.qsa->index_key_tail.size() != static_cast<size_t>(tail_tokens) * key_dimension)
     {
         return Error{ErrorCode::InternalError, "QSA key cache is out of sync"};
     }
@@ -439,11 +417,15 @@ static Result<void> project_and_append_qsa_keys(const WeightStore& weights,
     {
         return Error{ErrorCode::InternalError, "QSA key cache position is out of sync"};
     }
+    if (!scratch.qsa)
+        scratch.qsa.reset(new QsaScratch);
+    // The query heads precede the index key. Normalize that prefix in place
+    // after appending the keys, keeping the original projection row stride.
+    ActivationBuffer& query_key = scratch.qsa->query_key;
     attention_linear_into(weights, operators, plan.qsa_query_key_weight,
-                          invalid_tensor_handle, normalized, scratch.qsa_query_key,
+                          invalid_tensor_handle, normalized, query_key,
                           optimization_flags, ExecutionBackend::Cpu, quantized_input, nullptr);
     const uint32_t query_columns = plan.index_head_count * plan.index_head_dimension;
-    scratch.qsa_query.reset(normalized.rows(), query_columns, false);
     const uint32_t ratio = plan.compression_ratio;
     const uint32_t rope_dimension = plan.rope_head_dimension == 0
                                         ? plan.index_head_dimension
@@ -453,21 +435,20 @@ static Result<void> project_and_append_qsa_keys(const WeightStore& weights,
     const uint64_t appended_block_count = appended_token_count / ratio;
     if (appended_block_count > std::numeric_limits<size_t>::max() / key_dimension)
         return Error{ErrorCode::InvalidModel, "QSA block cache size overflows"};
-    cache.qsa_index_key_tail.reserve(tail_block_size);
+    cache.qsa->index_key_tail.reserve(tail_block_size);
     for (size_t row_index = 0; row_index < normalized.rows(); ++row_index)
     {
-        const float* source = scratch.qsa_query_key.row(row_index);
-        std::copy_n(source, query_columns, scratch.qsa_query.row(row_index));
+        const float* source = query_key.row(row_index);
         const float* index_key = source + query_columns;
-        if (cache.qsa_index_key_tail.size() == tail_block_size)
+        if (cache.qsa->index_key_tail.size() == tail_block_size)
         {
-            const size_t block_index = cache.qsa_block_keys.size() / key_dimension;
-            const size_t block_offset = cache.qsa_block_keys.size();
-            cache.qsa_block_keys.resize(block_offset + key_dimension, 0.0f);
-            float* pooled = cache.qsa_block_keys.data() + block_offset;
-            for (size_t token = 0; token < cache.qsa_index_key_tail.size() / key_dimension; ++token)
+            const size_t block_index = cache.qsa->block_keys.size() / key_dimension;
+            const size_t block_offset = cache.qsa->block_keys.size();
+            cache.qsa->block_keys.resize(block_offset + key_dimension, 0.0f);
+            float* pooled = cache.qsa->block_keys.data() + block_offset;
+            for (size_t token = 0; token < cache.qsa->index_key_tail.size() / key_dimension; ++token)
             {
-                const uint16_t* raw = cache.qsa_index_key_tail.data() + token * key_dimension;
+                const uint16_t* raw = cache.qsa->index_key_tail.data() + token * key_dimension;
                 for (size_t column = 0; column < key_dimension; ++column)
                     pooled[column] += bfloat16_to_float(raw[column]);
             }
@@ -494,13 +475,13 @@ static Result<void> project_and_append_qsa_keys(const WeightStore& weights,
                        rope_dimension,
                        cache_start_position + static_cast<uint64_t>(block_index) * ratio,
                        plan);
-            cache.qsa_index_key_tail.clear();
+            cache.qsa->index_key_tail.clear();
         }
         else
         {
-            const size_t tail_offset = cache.qsa_index_key_tail.size();
-            cache.qsa_index_key_tail.resize(tail_offset + key_dimension);
-            float_to_bfloat16_array(cache.qsa_index_key_tail.data() + tail_offset,
+            const size_t tail_offset = cache.qsa->index_key_tail.size();
+            cache.qsa->index_key_tail.resize(tail_offset + key_dimension);
+            float_to_bfloat16_array(cache.qsa->index_key_tail.data() + tail_offset,
                                     index_key,
                                     plan.index_head_dimension);
         }
@@ -511,40 +492,32 @@ static Result<void> project_and_append_qsa_keys(const WeightStore& weights,
 static Result<void> prepare_qsa_selection(const WeightStore& weights,
                                           const AttentionBlockPlan& plan,
                                           uint64_t position_offset,
-                                          LayerCache& cache,
-                                          AttentionScratch& scratch)
+                                          const LayerCache& cache,
+                                          QsaScratch& qsa)
 {
-    if (!has_flag(plan.flags, AttentionBlockQsa))
-    {
-        scratch.qsa_selected_offsets.clear();
-        scratch.qsa_selected_indices.clear();
-        return {};
-    }
-    if (plan.compression_ratio == 0 || plan.index_head_dimension == 0)
-        return Error{ErrorCode::InvalidModel, "invalid QSA key cache dimensions"};
     const uint64_t stored_complete_blocks = cache.token_count / plan.compression_ratio;
     const uint64_t tail_tokens = cache.token_count % plan.compression_ratio;
     if (stored_complete_blocks > std::numeric_limits<size_t>::max() / plan.index_head_dimension
         || tail_tokens > std::numeric_limits<size_t>::max() / plan.index_head_dimension
-        || cache.qsa_block_keys.size()
+        || cache.qsa->block_keys.size()
                != static_cast<size_t>(stored_complete_blocks) * plan.index_head_dimension
-        || cache.qsa_index_key_tail.size()
+        || cache.qsa->index_key_tail.size()
                != static_cast<size_t>(tail_tokens) * plan.index_head_dimension)
     {
         return Error{ErrorCode::InternalError, "QSA key cache is out of sync after append"};
     }
-    apply_head_rms_norm(scratch.qsa_query, plan.index_head_count,
+    apply_head_rms_norm(qsa.query_key, plan.index_head_count,
                         plan.index_head_dimension,
                         weights.at(plan.qsa_query_norm_weight), plan.norm_epsilon,
                         plan.norm_weight_offset);
     const uint32_t rope_dimension = plan.rope_head_dimension == 0
                                         ? plan.index_head_dimension
                                         : plan.rope_head_dimension;
-    for (size_t row_index = 0; row_index < scratch.qsa_query.rows(); ++row_index)
+    for (size_t row_index = 0; row_index < qsa.query_key.rows(); ++row_index)
     {
         for (uint32_t head = 0; head < plan.index_head_count; ++head)
         {
-            apply_rope(scratch.qsa_query.row(row_index)
+            apply_rope(qsa.query_key.row(row_index)
                            + static_cast<size_t>(head) * plan.index_head_dimension,
                        rope_dimension, position_offset + row_index, plan);
         }
@@ -555,20 +528,20 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
     const uint64_t maximum_selected_per_query = static_cast<uint64_t>(plan.index_top_k) * plan.compression_ratio
                                                 + plan.compression_ratio - 1;
     if (maximum_selected_per_query > std::numeric_limits<size_t>::max()
-        || (scratch.qsa_query.rows() != 0
+        || (qsa.query_key.rows() != 0
             && maximum_selected_per_query
                    > std::numeric_limits<size_t>::max()
-                         / scratch.qsa_query.rows()))
+                         / qsa.query_key.rows()))
     {
         return Error{ErrorCode::InvalidModel, "QSA selection storage size overflows"};
     }
-    scratch.qsa_selected_offsets.assign(scratch.qsa_query.rows() + 1, 0);
-    scratch.qsa_selected_indices.clear();
-    scratch.qsa_selected_indices.reserve(scratch.qsa_query.rows()
-                                         * static_cast<size_t>(maximum_selected_per_query));
+    qsa.offsets.assign(qsa.query_key.rows() + 1, 0);
+    qsa.indices.clear();
+    qsa.indices.reserve(qsa.query_key.rows()
+                        * static_cast<size_t>(maximum_selected_per_query));
     const float scale = 1.0f / std::sqrt(static_cast<float>(plan.index_head_dimension));
-    std::vector<std::pair<float, uint32_t>>& scores = scratch.index_scores;
-    for (size_t query_index = 0; query_index < scratch.qsa_query.rows(); ++query_index)
+    std::vector<std::pair<float, uint32_t>>& scores = qsa.scores;
+    for (size_t query_index = 0; query_index < qsa.query_key.rows(); ++query_index)
     {
         const uint64_t query_position = position_offset + query_index;
         const uint64_t visible_count = query_position < cache.start_position
@@ -579,12 +552,12 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
         scores.clear();
         for (uint32_t block = 0; block < complete_blocks; ++block)
         {
-            const float* pooled = cache.qsa_block_keys.data()
+            const float* pooled = cache.qsa->block_keys.data()
                                   + static_cast<size_t>(block) * plan.index_head_dimension;
             float score = 0.0f;
             for (uint32_t head = 0; head < plan.index_head_count; ++head)
             {
-                const float* query = scratch.qsa_query.row(query_index)
+                const float* query = qsa.query_key.row(query_index)
                                      + static_cast<size_t>(head) * plan.index_head_dimension;
                 score += std::max(0.0f,
                                   float_dot(query, pooled,
@@ -599,7 +572,7 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
                                   return left.first > right.first;
                               return left.second < right.second;
                           });
-        const size_t selection_begin = scratch.qsa_selected_indices.size();
+        const size_t selection_begin = qsa.indices.size();
         for (size_t index = 0; index < selected_count; ++index)
         {
             const uint64_t first_token = static_cast<uint64_t>(scores[index].second)
@@ -607,20 +580,55 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
             for (uint32_t token = 0;
                  token < plan.compression_ratio; ++token)
             {
-                scratch.qsa_selected_indices.push_back(static_cast<uint32_t>(first_token + token));
+                qsa.indices.push_back(static_cast<uint32_t>(first_token + token));
             }
         }
         for (uint64_t token = complete_blocks * plan.compression_ratio;
              token < visible_count; ++token)
         {
-            scratch.qsa_selected_indices.push_back(static_cast<uint32_t>(token));
+            qsa.indices.push_back(static_cast<uint32_t>(token));
         }
-        std::sort(scratch.qsa_selected_indices.begin() + selection_begin,
-                  scratch.qsa_selected_indices.end());
-        scratch.qsa_selected_offsets[query_index + 1] = scratch.qsa_selected_indices.size();
+        std::sort(qsa.indices.begin() + selection_begin,
+                  qsa.indices.end());
+        qsa.offsets[query_index + 1] = qsa.indices.size();
     }
     scores.clear();
     return {};
+}
+
+static Result<void> prepare_attention(const WeightStore& weights, const CompiledOperatorTable& operators,
+                                      const AttentionBlockPlan& plan, uint64_t position_offset,
+                                      LayerCache& cache, AttentionScratch& scratch, const ActivationBuffer& hidden,
+                                      const ActivationBuffer*& normalized, ActivationBuffer*& quantized_input,
+                                      uint64_t optimization_flags)
+{
+    configure_cache(cache, plan.kv_head_count * plan.head_dimension,
+                    plan.kv_cache_dtype);
+    quantized_input = scratch.quantized_input.dtype() == DType::Float32
+                              && &scratch.quantized_input != &hidden
+                          ? &scratch.quantized_input
+                          : nullptr;
+    normalized = &hidden;
+    if (plan.pre_attention_norm_bias != invalid_tensor_handle)
+    {
+        forward_layer_norm(hidden,
+                           weights.at(plan.pre_attention_norm_weight),
+                           weights.at(plan.pre_attention_norm_bias),
+                           plan.norm_epsilon,
+                           scratch.normalized);
+        normalized = &scratch.normalized;
+    }
+    else if (plan.pre_attention_norm_weight != invalid_tensor_handle)
+    {
+        forward_rms_norm(hidden,
+                         weights.at(plan.pre_attention_norm_weight),
+                         plan.norm_epsilon,
+                         scratch.normalized,
+                         plan.norm_weight_offset);
+        normalized = &scratch.normalized;
+    }
+    return project_and_append_qsa_keys(weights, operators, plan, position_offset,
+                                       *normalized, cache, scratch, quantized_input, optimization_flags);
 }
 
 Result<void> append_attention_context(const WeightStore& weights,
@@ -658,36 +666,12 @@ Result<void> append_attention_context(const WeightStore& weights,
             "state cache transaction does not support sliding Attention"};
     }
 
-    configure_cache(cache, plan.kv_head_count * plan.head_dimension,
-                    plan.kv_cache_dtype);
-    ActivationBuffer* quantized_input = scratch.quantized_input.dtype() == DType::Float32
-                                                && &scratch.quantized_input != &hidden
-                                            ? &scratch.quantized_input
-                                            : nullptr;
-    const ActivationBuffer* normalized = &hidden;
-    if (plan.pre_attention_norm_bias != invalid_tensor_handle)
-    {
-        forward_layer_norm(hidden,
-                           weights.at(plan.pre_attention_norm_weight),
-                           weights.at(plan.pre_attention_norm_bias),
-                           plan.norm_epsilon,
-                           scratch.normalized);
-        normalized = &scratch.normalized;
-    }
-    else if (plan.pre_attention_norm_weight != invalid_tensor_handle)
-    {
-        forward_rms_norm(hidden,
-                         weights.at(plan.pre_attention_norm_weight),
-                         plan.norm_epsilon,
-                         scratch.normalized,
-                         plan.norm_weight_offset);
-        normalized = &scratch.normalized;
-    }
-    auto qsa_status = project_and_append_qsa_keys(weights, operators, plan, position_offset,
-                                                  *normalized, cache, scratch, quantized_input,
-                                                  optimization_flags);
-    if (!qsa_status)
-        return qsa_status.error();
+    const ActivationBuffer* normalized;
+    ActivationBuffer* quantized_input;
+    auto status = prepare_attention(weights, operators, plan, position_offset, cache, scratch,
+                                    hidden, normalized, quantized_input, optimization_flags);
+    if (!status)
+        return status;
     ActivationBuffer& key = scratch.key;
     ActivationBuffer& value = scratch.value;
     ActivationBuffer& fused_qkv = scratch.fused_qkv;
@@ -760,52 +744,9 @@ Result<void> append_attention_context(const WeightStore& weights,
 
     if (cache.token_count == 0)
         cache.start_position = position_offset;
-    append_cache(cache, plan.kv_cache_dtype, key, value);
+    append_cache(cache, key, value);
     trim_sliding_cache(cache, plan);
     return {};
-}
-
-Result<bool> forward_attention_batch(const CompiledOperatorTable& operators,
-                                     const AttentionBlockPlan& plan,
-                                     ExecutionBackend backend,
-                                     Span<AttentionBatchEntry> entries,
-                                     uint64_t optimization_flags)
-{
-    const CompiledOperator& attention_operator = operators.at(plan.vulkan_attention_operator);
-    if (backend != ExecutionBackend::Vulkan
-        || entries.size() < 2
-        || !has_flag(optimization_flags, OptimizationVulkanAttentionBatch)
-        || !attention_operator.attention)
-        return false;
-
-    std::vector<AttentionBatchEntry_vulkan> device_entries;
-    device_entries.reserve(entries.size());
-    for (AttentionBatchEntry& entry : entries)
-    {
-        if (!entry.cache || !entry.scratch || !entry.hidden || !entry.output)
-        {
-            return Error{
-                ErrorCode::InvalidArgument,
-                "Attention batch entry is incomplete"};
-        }
-        if (entry.cache->transaction.active || entry.cache->token_count == 0)
-            return false;
-        device_entries.push_back({entry.position_offset,
-                                  entry.cache,
-                                  entry.hidden,
-                                  entry.output});
-    }
-
-    const AttentionBatchResult_vulkan result = attention_operator.attention->forward_batch(device_entries);
-    if (result == AttentionBatchResult_vulkan::Executed)
-        return true;
-    if (result == AttentionBatchResult_vulkan::Failed)
-    {
-        return Error{
-            ErrorCode::InternalError,
-            "Vulkan Attention batch failed after device KV state became authoritative"};
-    }
-    return false;
 }
 
 Result<void> forward_attention(const WeightStore& weights,
@@ -832,9 +773,6 @@ Result<void> forward_attention(const WeightStore& weights,
             ErrorCode::UnsupportedModel,
             "state cache transaction does not support sliding Attention"};
     }
-    if (cache.transaction.active && has_flag(plan.flags, AttentionBlockQsa))
-        (void)plan;
-
     const CompiledOperator& attention_operator = operators.at(plan.vulkan_attention_operator);
     if (backend == ExecutionBackend::Vulkan
         && plan.kind == AttentionKind::Standard
@@ -868,36 +806,12 @@ Result<void> forward_attention(const WeightStore& weights,
             "Vulkan Attention execution failed"};
     }
 
-    configure_cache(cache, plan.kv_head_count * plan.head_dimension,
-                    plan.kv_cache_dtype);
-    ActivationBuffer* quantized_input = scratch.quantized_input.dtype() == DType::Float32
-                                                && &scratch.quantized_input != &hidden
-                                            ? &scratch.quantized_input
-                                            : nullptr;
-    const ActivationBuffer* normalized = &hidden;
-    if (plan.pre_attention_norm_bias != invalid_tensor_handle)
-    {
-        forward_layer_norm(hidden,
-                           weights.at(plan.pre_attention_norm_weight),
-                           weights.at(plan.pre_attention_norm_bias),
-                           plan.norm_epsilon,
-                           scratch.normalized);
-        normalized = &scratch.normalized;
-    }
-    else if (plan.pre_attention_norm_weight != invalid_tensor_handle)
-    {
-        forward_rms_norm(hidden,
-                         weights.at(plan.pre_attention_norm_weight),
-                         plan.norm_epsilon,
-                         scratch.normalized,
-                         plan.norm_weight_offset);
-        normalized = &scratch.normalized;
-    }
-    auto qsa_status = project_and_append_qsa_keys(weights, operators, plan, position_offset,
-                                                  *normalized, cache, scratch, quantized_input,
-                                                  optimization_flags);
-    if (!qsa_status)
-        return qsa_status.error();
+    const ActivationBuffer* normalized;
+    ActivationBuffer* quantized_input;
+    auto status = prepare_attention(weights, operators, plan, position_offset, cache, scratch,
+                                    hidden, normalized, quantized_input, optimization_flags);
+    if (!status)
+        return status;
     ActivationBuffer& query = scratch.query;
     ActivationBuffer& key = scratch.key;
     ActivationBuffer& value = scratch.value;
@@ -1106,10 +1020,13 @@ Result<void> forward_attention(const WeightStore& weights,
 
     if (cache.token_count == 0)
         cache.start_position = position_offset;
-    append_cache(cache, plan.kv_cache_dtype, key, value);
-    qsa_status = prepare_qsa_selection(weights, plan, position_offset, cache, scratch);
-    if (!qsa_status)
-        return qsa_status.error();
+    append_cache(cache, key, value);
+    if (has_flag(plan.flags, AttentionBlockQsa))
+    {
+        status = prepare_qsa_selection(weights, plan, position_offset, cache, *scratch.qsa);
+        if (!status)
+            return status.error();
+    }
     sdpa_into(plan,
               plan.sinks == invalid_tensor_handle ? nullptr : &weights.at(plan.sinks),
               position_offset,
@@ -1117,8 +1034,6 @@ Result<void> forward_attention(const WeightStore& weights,
               cache,
               scratch.attention,
               scratch,
-              scratch.qsa_selected_offsets,
-              scratch.qsa_selected_indices,
               optimization_flags);
     if (has_flag(plan.flags, AttentionBlockOutputGate))
     {

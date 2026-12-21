@@ -73,30 +73,48 @@ void forward_embedding_row(const TensorData& embedding, uint32_t row_index, floa
             throw std::runtime_error("invalid quantized embedding layout");
         const uint8_t* row = embedding.qnk_values().data() + static_cast<size_t>(row_index) * row_bytes;
         std::array<float, qnk_block_elements> decoded;
-        for (uint32_t column = 0; column < hidden_size; column += qnk_block_size(embedding.dtype))
+        const uint32_t block_size = qnk_block_size(embedding.dtype);
+        const size_t block_bytes = qnk_block_bytes(embedding.dtype);
+        for (uint32_t column = 0; column < hidden_size; column += block_size, row += block_bytes)
         {
             float* block = remap ? decoded.data() : destination + column;
-            qnk_dequantize_block(embedding.dtype, row + (column / qnk_block_size(embedding.dtype)) * qnk_block_bytes(embedding.dtype), block);
+            qnk_dequantize_block(embedding.dtype, row, block);
             if (remap)
             {
-                for (uint32_t lane = 0; lane < qnk_block_size(embedding.dtype); ++lane)
+                for (uint32_t lane = 0; lane < block_size; ++lane)
                     destination[embedding.input_column_indices[column + lane]] = block[lane];
             }
         }
         return;
     }
     const size_t offset = static_cast<size_t>(row_index) * hidden_size;
-    const uint32_t input_blocks = hidden_size / 128 + (hidden_size % 128 != 0);
-    for (uint32_t column = 0; column < hidden_size; ++column)
+    if (embedding.dtype == DType::Float32)
     {
-        if (embedding.dtype == DType::Int8)
-            destination[column] = embedding.int8_values()[offset + column] * embedding.quantization_scales[row_index];
-        else if (embedding.dtype == DType::Float8E4M3)
-            destination[column] = tensor_value(embedding, offset + column)
-                                  * embedding.quantization_scales[static_cast<size_t>(row_index / embedding.float8_scale_row_size) * input_blocks + column / 128];
-        else
-            destination[column] = tensor_value(embedding, offset + column);
+        std::copy_n(embedding.float32_values().data() + offset, hidden_size, destination);
+        return;
     }
+    if (embedding.dtype == DType::BFloat16)
+    {
+        const uint16_t* src = embedding.bfloat16_values().data() + offset;
+        for (uint32_t i = 0; i < hidden_size; ++i)
+            destination[i] = bfloat16_to_float(src[i]);
+        return;
+    }
+    if (embedding.dtype == DType::Int8)
+    {
+        const int8_t* src = embedding.int8_values().data() + offset;
+        const float scale = embedding.quantization_scales[row_index];
+        for (uint32_t i = 0; i < hidden_size; ++i)
+            destination[i] = src[i] * scale;
+        return;
+    }
+    if (embedding.dtype != DType::Float8E4M3)
+        throw std::runtime_error("unsupported embedding dtype");
+    const uint8_t* src = embedding.float8_values().data() + offset;
+    const size_t blocks = hidden_size / 128 + (hidden_size % 128 != 0);
+    const float* scales = embedding.quantization_scales.data() + (row_index / embedding.float8_scale_row_size) * blocks;
+    for (uint32_t i = 0; i < hidden_size; ++i)
+        destination[i] = float8_e4m3_to_float(src[i]) * scales[i / 128];
 }
 
 void forward_embedding(const TensorData& embedding, Span<const int32_t> input_ids, ActivationBuffer& output, float scale)
@@ -119,6 +137,8 @@ void forward_embedding(const TensorData& embedding, Span<const int32_t> input_id
     if (scale != 1.0f)
         for (uint32_t column = 0; column < embedding.shape[1]; ++column)
             output.row(0)[column] *= scale;
+    if (rows == 1)
+        return;
     const uint32_t columns = embedding.shape[1];
     // Only the plain float/bf16 tables and the native QnK block decoders are
     // guaranteed not to raise from a row decode; the first row has already
@@ -127,7 +147,7 @@ void forward_embedding(const TensorData& embedding, Span<const int32_t> input_id
     // normal error instead of terminating inside the parallel region.
     const bool parallel_safe = embedding.dtype == DType::Float32 || embedding.dtype == DType::BFloat16
                                || is_qnk_dtype(embedding.dtype);
-    const int threads = (parallel_safe && rows > 1)
+    const int threads = parallel_safe
                             ? static_cast<int>(std::min<size_t>(rows, static_cast<size_t>(cpu_linear_num_threads())))
                             : 1;
 #if defined(_OPENMP)
@@ -141,19 +161,6 @@ void forward_embedding(const TensorData& embedding, Span<const int32_t> input_id
             for (uint32_t column = 0; column < columns; ++column)
                 row[column] *= scale;
     }
-}
-
-void overwrite_embedding_rows(ActivationBuffer& output, size_t row_begin, Span<const float> values)
-{
-    if (output.dtype() != DType::Float32)
-        throw std::runtime_error("embedding overrides require float32 activation storage");
-    const uint32_t columns = output.columns();
-    if (columns == 0 || values.size() % columns != 0)
-        throw std::runtime_error("embedding override values do not match the hidden size");
-    const size_t rows = values.size() / columns;
-    if (row_begin > output.rows() || rows > output.rows() - row_begin)
-        throw std::runtime_error("embedding override rows are out of range");
-    std::copy_n(values.data(), values.size(), output.row(row_begin));
 }
 
 } // namespace moe

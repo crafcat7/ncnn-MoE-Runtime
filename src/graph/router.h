@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace ncnn {
@@ -58,10 +59,18 @@ struct ExpertDispatchPlan
     std::vector<std::vector<ExpertRoute>> route_scratch;
     std::vector<float> scores;
     std::vector<RouteCandidate> selected;
+    std::vector<std::pair<float, uint32_t>> group_scores;
     size_t assignment_count = 0;
 
     // Publish complete batches in expert order and retain scratch capacity.
     void publish(uint32_t expert_count, size_t assignments);
+
+    // Single-token decode only needs the selected experts and their final weights.
+    static const uint32_t single_top_k = 16;
+    void publish(Span<RouteCandidate> row);
+
+private:
+    void resize_batches(size_t count);
 };
 
 // Input rows are token-major. Published batches are ordered by Expert id and

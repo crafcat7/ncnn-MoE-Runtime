@@ -325,13 +325,8 @@ static int test_qsa_layout()
 
 static void add_attention(Net& graph, AttentionKind kind)
 {
-    Layer node;
-    node.id = static_cast<uint32_t>(graph.layers.size());
-    node.kind = LayerKind::Attention;
-    node.plan_index = static_cast<uint32_t>(graph.layer_plans.size());
-    graph.layers.push_back(node);
     CompiledLayerPlan layer;
-    layer.layer_id = node.plan_index;
+    layer.layer_id = static_cast<uint32_t>(graph.layer_plans.size());
     layer.attention.kind = kind;
     layer.attention.kv_head_count = 1;
     layer.attention.head_dimension = 4;
@@ -499,17 +494,17 @@ static int test_sdpa_budget()
     const auto packed = [&](bool direct_ring) {
         return Attention_vulkan::scratch_elements(config, 3, 5, 1, sizeof(float), direct_ring, false, VkWorkspaceMode::Packed, 16);
     };
-    TEST_CHECK(packed(true) == std::vector<uint64_t>({64, 16, 12, 12}));
+    TEST_CHECK(packed(true) == std::vector<uint64_t>({64, 16, 12}));
     TEST_CHECK(packed(false) == packed(true)); // append reads fixed K/V
     config.flags = AttentionSink;
-    TEST_CHECK(packed(false) == std::vector<uint64_t>({80, 80, 12, 12}));
+    TEST_CHECK(packed(false) == std::vector<uint64_t>({80, 80, 12}));
     config.head_count = 1;
     config.head_dimension = 3;
-    TEST_CHECK(packed(false) == std::vector<uint64_t>({20, 20, 3, 3, 9})); // padded reshape
+    TEST_CHECK(packed(false) == std::vector<uint64_t>({20, 20, 3, 9})); // padded reshape
     // Independent Q and SDPA output each use 12 words. A nine-element
     // FP16 channel rounds to 16 elements, so each K/V needs eight words.
     const auto split_sdpa = Attention_vulkan::scratch_elements(config, 3, 5, 1, 2, false, false, VkWorkspaceMode::Split, 16);
-    TEST_CHECK(split_sdpa == std::vector<uint64_t>({12, 12, 8, 8, 20, 20, 20, 20, 12, 3072, 27, 3072, 3, 3, 9}));
+    TEST_CHECK(split_sdpa == std::vector<uint64_t>({12, 12, 8, 8, 20, 20, 20, 20, 12, 3072, 27, 3072, 3, 9}));
     config.head_dimension = config.kv_head_count = UINT32_MAX;
     TEST_CHECK(Attention_vulkan::sdpa_slot_rows(config, UINT32_MAX, 16) == UINT64_MAX);
     return 0;
@@ -967,10 +962,10 @@ static int test_pools(uint32_t device)
     // Build the two state layouts using the actual device KV allocator.
     add_attention(model.net, AttentionKind::Standard);
     add_attention(model.net, AttentionKind::Standard);
-    for (auto& node : model.net.layers)
+    for (auto& layer : model.net.layer_plans)
     {
-        node.backend = ExecutionBackend::Vulkan;
-        model.net.layer_plans[node.plan_index].vulkan_device_index = device;
+        layer.attention_backend = ExecutionBackend::Vulkan;
+        layer.vulkan_device_index = device;
     }
     model.net.layer_plans[0].attention.sliding_window = 8;
     auto& attention = model.net.layer_plans[1].attention;

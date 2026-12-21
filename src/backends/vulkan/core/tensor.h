@@ -29,11 +29,27 @@ struct CommandGraphState_vulkan
 class DeviceTensor_vulkan
 {
 public:
-    DeviceTensor_vulkan();
-    ~DeviceTensor_vulkan();
+    DeviceTensor_vulkan() = default;
 
+    // Retain the same storage and completion state for a deferred command.
+    explicit DeviceTensor_vulkan(const DeviceTensor_vulkan&) = default;
+#if NCNN_MOE_WITH_VULKAN
     DeviceTensor_vulkan(DeviceTensor_vulkan&&) noexcept;
     DeviceTensor_vulkan& operator=(DeviceTensor_vulkan&&) noexcept;
+#else
+    DeviceTensor_vulkan(DeviceTensor_vulkan&&) noexcept = default;
+    DeviceTensor_vulkan& operator=(DeviceTensor_vulkan&&) noexcept = default;
+#endif
+
+    void reset() noexcept
+    {
+#if NCNN_MOE_WITH_VULKAN
+        mat.release();
+        owner.reset();
+        graph.reset();
+        h = w = 0;
+#endif
+    }
 
     NCNN_MOE_NODISCARD bool empty() const noexcept;
     NCNN_MOE_NODISCARD size_t rows() const noexcept;
@@ -43,7 +59,7 @@ public:
     NCNN_MOE_NODISCARD bool assign_completed(const ncnn::VkMat& val, std::shared_ptr<VulkanContext> ctx);
     void assign_pending(const ncnn::VkMat& val, size_t rows, uint32_t cols,
                         std::shared_ptr<VulkanContext> ctx,
-                        std::shared_ptr<CommandGraphState_vulkan> graph);
+                        std::shared_ptr<CommandGraphState_vulkan> state);
 
     NCNN_MOE_NODISCARD const ncnn::VkMat* value() const noexcept;
     NCNN_MOE_NODISCARD const ncnn::VkMat& raw_value() const noexcept;
@@ -60,11 +76,16 @@ public:
 #endif
 
 private:
-    DeviceTensor_vulkan(const DeviceTensor_vulkan&);
     DeviceTensor_vulkan& operator=(const DeviceTensor_vulkan&);
 
-    class Impl;
-    std::unique_ptr<Impl> d;
+#if NCNN_MOE_WITH_VULKAN
+    // Release the view before its allocator. A null graph denotes a completed tensor.
+    std::shared_ptr<VulkanContext> owner;
+    std::shared_ptr<CommandGraphState_vulkan> graph;
+    ncnn::VkMat mat;
+    size_t h = 0;
+    uint32_t w = 0;
+#endif
 };
 
 #if NCNN_MOE_WITH_VULKAN
@@ -164,8 +185,6 @@ public:
     NCNN_MOE_NODISCARD ncnn::VkCompute* next();
     NCNN_MOE_NODISCARD int submit();
     NCNN_MOE_NODISCARD int reset() noexcept;
-    NCNN_MOE_NODISCARD size_t submission_count() const noexcept
-    { return submitted; }
 
 private:
     VulkanContext& context;
@@ -180,17 +199,13 @@ private:
 class VkHostOutput
 {
 public:
-    VkHostOutput();
-    ~VkHostOutput();
+    VkHostOutput() = default;
 
     NCNN_MOE_NODISCARD bool prepare(const std::shared_ptr<VulkanContext>& ctx,
                                     size_t rows, uint32_t cols, uint64_t slot_limit,
                                     ncnn::VkMat& dst, ActivationBuffer& pending);
-    NCNN_MOE_NODISCARD static bool complete(ncnn::VkMat& dst, const ActivationBuffer& pending);
     NCNN_MOE_NODISCARD uint64_t allocated_bytes() const noexcept;
     NCNN_MOE_NODISCARD uint32_t borrowed_slots() const noexcept;
-    NCNN_MOE_NODISCARD uint64_t planned_capacity() const noexcept
-    { return slot_capacity; }
 
 private:
     VkHostOutput(const VkHostOutput&);
@@ -198,7 +213,6 @@ private:
 
     struct Storage;
     std::array<std::shared_ptr<Storage>, 2> slots;
-    uint64_t slot_capacity = 0;
 };
 
 #endif // NCNN_MOE_WITH_VULKAN

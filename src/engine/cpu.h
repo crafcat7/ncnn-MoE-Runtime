@@ -5,7 +5,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <string>
 #include <thread>
 
@@ -44,19 +43,16 @@ NCNN_MOE_NODISCARD uint64_t available_memory_size() noexcept;
 
 typedef void (*CpuTaskFunc)(void* userdata);
 
-struct CpuTaskItem
-{
-    CpuTaskFunc fn;
-    void* userdata;
-};
-
+// A caller owns at most one outstanding callback. wait() releases the slot
+// before the caller reuses the input or reads the result.
 class CpuTaskWorker
 {
 public:
-    explicit CpuTaskWorker(size_t maximum_outstanding_tasks);
+    CpuTaskWorker() = default;
     ~CpuTaskWorker();
 
-    NCNN_MOE_NODISCARD bool try_submit(CpuTaskFunc fn, void* userdata);
+    NCNN_MOE_NODISCARD bool try_submit(CpuTaskFunc fn, void* userdata) noexcept;
+    void wait() noexcept;
 
 private:
     CpuTaskWorker(const CpuTaskWorker&);
@@ -64,12 +60,12 @@ private:
 
     void worker_loop();
 
-    const size_t task_limit;
     Mutex mutex;
-    ConditionVariable task_ready;
-    std::deque<CpuTaskItem> tasks;
+    ConditionVariable ready;
+    ConditionVariable finished;
     std::thread worker;
-    size_t outstanding_tasks = 0;
+    CpuTaskFunc task = nullptr;
+    void* data = nullptr;
     bool stop = false;
 };
 

@@ -305,14 +305,12 @@ class RecurrentWork_vulkan::Implementation
 public:
     LayerCache* cache = nullptr;
     std::shared_ptr<RecurrentState_vulkan> state;
-    ncnn::VkMat input;
     ncnn::VkMat fused;
     // Destination of the token-parallel convolution, which cannot run in place.
     ncnn::VkMat conv_out;
     ncnn::VkMat row_scale;
     ncnn::VkMat recurrent_output;
     ncnn::VkMat rec_bf16;
-    ncnn::VkMat projected;
     size_t rows = 0;
     uint32_t dispatches = 0;
     uint32_t int4_ops = 0;
@@ -322,7 +320,6 @@ public:
     // Batch verification window recording: live state is left untouched.
     bool window_mode = false;
     bool recorded = false;
-    bool failed = false;
     bool completed = false;
 
     void cleanup() noexcept
@@ -352,6 +349,8 @@ RecurrentWork_vulkan::RecurrentWork_vulkan()
 {
 }
 
+RecurrentWork_vulkan::RecurrentWork_vulkan(RecurrentWork_vulkan&&) noexcept = default;
+
 RecurrentWork_vulkan::~RecurrentWork_vulkan()
 {
 }
@@ -359,13 +358,11 @@ RecurrentWork_vulkan::~RecurrentWork_vulkan()
 void RecurrentWork_vulkan::release_scratch() noexcept
 {
     Implementation& impl = *d;
-    impl.input.release();
     impl.fused.release();
     impl.conv_out.release();
     impl.row_scale.release();
     impl.recurrent_output.release();
     impl.rec_bf16.release();
-    impl.projected.release();
     storage.clear();
 }
 
@@ -376,15 +373,11 @@ void RecurrentWork_vulkan::reset() noexcept
     impl.cache = nullptr;
     impl.state.reset();
     release_scratch();
-    impl.rows = 0;
-    impl.dispatches = 0;
     impl.int4_ops = 0;
-    impl.previous_state_allocated_size = 0;
     impl.created_state = false;
     impl.owns_recording = false;
     impl.window_mode = false;
     impl.recorded = false;
-    impl.failed = false;
     impl.completed = false;
 }
 
@@ -393,7 +386,7 @@ void RecurrentWork_vulkan::mark_submit_failed() noexcept
     if (!d->state || d->completed)
         return;
 
-    d->failed = true;
+    d->recorded = false;
     // A failed verification window only wrote scratch and output buffers, so the
     // live recurrent state is still authoritative.
     if (d->window_mode)
@@ -414,47 +407,34 @@ void RecurrentWork_vulkan::mark_submit_failed() noexcept
 
 bool RecurrentWork_vulkan::commit() noexcept
 {
-    if (!d->recorded || d->failed || d->completed || !d->cache
+    if (!d->recorded || d->completed || !d->cache
         || d->cache->recurrent_device_state != d->state)
     {
         return false;
     }
 
     auto& state = *d->state->d;
-    if (d->window_mode)
+    auto& cache = *d->cache;
+    cache.recurrent.reset();
+    // A verification window writes scratch. Publish its geometry but leave
+    // the live row count and transaction bookkeeping unchanged.
+    if (!d->window_mode)
     {
-        // The window only initialized the device state (if it was new) and ran
-        // against scratch copies: publish the geometry, not the window rows.
-        state.initialized = true;
-        state.recording_pending = false;
-        state.cpu_state_pending = false;
-        state.cpu_convolution = ncnn::VkMat();
-        state.cpu_recurrent = ncnn::VkMat();
-        state.zero_convolution = ncnn::VkMat();
-        state.zero_recurrent = ncnn::VkMat();
-        d->cache->recurrent_convolution.clear();
-        d->cache->recurrent_state.clear();
-        d->cache->device_allocated_size -= std::min(d->cache->device_allocated_size, d->previous_state_allocated_size);
-        d->cache->device_allocated_size += d->state->allocated_bytes();
-        VulkanRuntimeState& runtime = state.vulkan_context->runtime_state();
-        runtime.dispatches += d->dispatches;
-        runtime.int4_dispatches += d->int4_ops;
-        ++runtime.recurrent_fusions;
-        ++runtime.recurrent_submissions;
-        d->completed = true;
-        return true;
-    }
-    if (state.transaction_initial_pending)
-    {
-        state.transaction_initial_pending = false;
-        state.transaction_initial_recorded = true;
-    }
-    if (state.transaction_row_pending)
-    {
-        ++state.recorded_rows;
-        state.transaction_row_pending = false;
-        state.transaction_row_submitted = false;
-        state.transaction_requires_restore = false;
+        if (state.transaction_initial_pending)
+        {
+            state.transaction_initial_pending = false;
+            state.transaction_initial_recorded = true;
+        }
+        if (state.transaction_row_pending)
+        {
+            ++state.recorded_rows;
+            state.transaction_row_pending = false;
+            state.transaction_row_submitted = false;
+            state.transaction_requires_restore = false;
+        }
+        // The device already owns the per-row snapshots.
+        if (cache.transaction.active) cache.transaction.recorded_rows += d->rows;
+        cache.recurrent_tokens += d->rows;
     }
     state.initialized = true;
     state.recording_pending = false;
@@ -464,13 +444,8 @@ bool RecurrentWork_vulkan::commit() noexcept
     state.zero_convolution = ncnn::VkMat();
     state.zero_recurrent = ncnn::VkMat();
 
-    d->cache->recurrent_convolution.clear();
-    d->cache->recurrent_state.clear();
-    for (size_t row = 0; row < d->rows; ++row)
-        record_recurrent_cache_row(*d->cache);
-    d->cache->recurrent_tokens += d->rows;
-    d->cache->device_allocated_size -= std::min(d->cache->device_allocated_size, d->previous_state_allocated_size);
-    d->cache->device_allocated_size += d->state->allocated_bytes();
+    cache.device_allocated_size -= std::min(cache.device_allocated_size, d->previous_state_allocated_size);
+    cache.device_allocated_size += d->state->allocated_bytes();
 
     VulkanRuntimeState& runtime = state.vulkan_context->runtime_state();
     runtime.dispatches += d->dispatches;
@@ -580,8 +555,6 @@ public:
     std::shared_ptr<ncnn::Pipeline> norm_bf16;
     std::vector<ncnn::vk_constant_type> constants;
     uint32_t projection_dispatches = 2;
-    std::vector<ncnn::VkMat> proj_bindings;
-    std::vector<ncnn::vk_constant_type> proj_constants;
     ncnn::VkMat convolution_weight;
     ncnn::VkMat time_bias;
     ncnn::VkMat decay_log;
@@ -733,8 +706,7 @@ bool RecurrentState_vulkan::begin_transaction(size_t expected_rows) noexcept
     return true;
 }
 
-bool RecurrentState_vulkan::prepare_cpu_state(const std::vector<float>& convolution,
-                                              const std::vector<float>& recurrent)
+bool RecurrentState_vulkan::prepare_cpu_state(const RecurrentSnapshot& state)
 {
     Implementation& implementation = *d;
     const uint64_t expected_convolution = static_cast<uint64_t>(implementation.convolution_size)
@@ -746,8 +718,8 @@ bool RecurrentState_vulkan::prepare_cpu_state(const std::vector<float>& convolut
     if (implementation.initialized
         || expected_convolution == 0 || expected_convolution > max_elements
         || expected_recurrent == 0 || expected_recurrent > max_elements
-        || convolution.size() != expected_convolution
-        || recurrent.size() != expected_recurrent)
+        || state.convolution_size != expected_convolution
+        || state.data.size() != expected_convolution + expected_recurrent)
     {
         return false;
     }
@@ -771,9 +743,9 @@ bool RecurrentState_vulkan::prepare_cpu_state(const std::vector<float>& convolut
     for (uint32_t channel = 0; channel < convolution_columns; ++channel)
     {
         for (uint32_t tap = 0; tap < kernel_size; ++tap)
-            destination[static_cast<size_t>(channel) * kernel_size + tap] = convolution[static_cast<size_t>(tap) * convolution_columns + channel];
+            destination[static_cast<size_t>(channel) * kernel_size + tap] = state.data[static_cast<size_t>(tap) * convolution_columns + channel];
     }
-    std::copy(recurrent.begin(), recurrent.end(), static_cast<float*>(implementation.cpu_recurrent.mapped_ptr()));
+    std::copy(state.data.begin() + state.convolution_size, state.data.end(), static_cast<float*>(implementation.cpu_recurrent.mapped_ptr()));
     (void)bind_host_in(implementation.cpu_convolution);
     (void)bind_host_in(implementation.cpu_recurrent);
     implementation.cpu_state_pending = true;
@@ -979,8 +951,8 @@ bool RecurrentState_vulkan::prepare_recording(const std::shared_ptr<VulkanContex
     pending.window_mode = window_mode;
     state.recording_pending = true;
     if (pending.created_state
-        && (!cache.recurrent_convolution.empty() || !cache.recurrent_state.empty())
-        && !pending.state->prepare_cpu_state(cache.recurrent_convolution, cache.recurrent_state))
+        && cache.recurrent
+        && !pending.state->prepare_cpu_state(cache.recurrent->state))
     {
         return false;
     }
@@ -1130,8 +1102,6 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
     {
         implementation.projections = std::unique_ptr<GatedDeltaProjectionSet_vulkan>(new GatedDeltaProjectionSet_vulkan(*projections));
         implementation.projection_dispatches = projections->output.float8 ? 3 : 1;
-        implementation.proj_bindings.reserve(6);
-        implementation.proj_constants.reserve(15);
         uint64_t columns = 0;
         for (const DenseProjection& projection : implementation.projections->inputs)
         {
@@ -1245,7 +1215,7 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
             {
                 ncnn::Option fast_opt = implementation.opt;
                 fast_opt.use_subgroup_ops = true;
-                std::vector<ncnn::vk_specialization_type> spec(1);
+                ncnn::vk_specialization_type spec[1] = {};
                 spec[0].u32 = 8u;
                 if (!create_pipeline(implementation.vulkan_context, gated_delta_rule_fast_shader,
                                      static_cast<int>(sizeof(gated_delta_rule_fast_shader) - 1),
@@ -1338,16 +1308,10 @@ bool GatedDeltaNet_vulkan::record_input_projection(const ncnn::VkMat& input, ncn
         uint32_t column_offset = 0;
         for (const DenseProjection& projection : implementation.projections->inputs)
         {
-            if (!projection.record_slice(input, output, command, column_offset,
-                                         implementation.fused_columns, float8_workspace,
-                                         implementation.proj_bindings, implementation.proj_constants))
-            {
-                implementation.proj_bindings.clear();
+            if (!projection.record_slice(input, output, command, column_offset, float8_workspace))
                 return false;
-            }
             column_offset += projection.output_columns();
         }
-        implementation.proj_bindings.clear();
         return true;
     }
     if (normalize)
@@ -1456,7 +1420,7 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
         if (token_count >= 8 && apply_input_rms_norm) pending.row_scale = scratch->view(VkWorkspace::RowScale);
         pending.fused = scratch->view(VkWorkspace::Fused);
         pending.recurrent_output = scratch->view(VkWorkspace::Attended);
-        pending.projected = scratch->view(VkWorkspace::Branch);
+        projected = scratch->view(VkWorkspace::Branch);
     }
     uint32_t fused, parallel_columns, recurrent;
     get_workspace_columns(token_count, fused, parallel_columns, recurrent);
@@ -1464,8 +1428,8 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
                          sizeof(float), implementation.vulkan_context->blob_allocator());
     pending.recurrent_output.create(static_cast<int>(recurrent), static_cast<int>(token_count),
                                     sizeof(float), implementation.vulkan_context->blob_allocator());
-    pending.projected.create(static_cast<int>(implementation.output_columns), static_cast<int>(token_count),
-                             sizeof(float), implementation.vulkan_context->blob_allocator());
+    projected.create(static_cast<int>(implementation.output_columns), static_cast<int>(token_count),
+                     sizeof(float), implementation.vulkan_context->blob_allocator());
 
     const bool par_conv = parallel_columns != 0;
     const uint32_t conv_stride = par_conv ? parallel_columns : fused;
@@ -1476,13 +1440,12 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
         pending.conv_out.create(static_cast<int>(conv_stride), static_cast<int>(token_count),
                                 sizeof(float), implementation.vulkan_context->blob_allocator());
     }
-    if (pending.fused.empty() || pending.recurrent_output.empty() || pending.projected.empty()
+    if (pending.fused.empty() || pending.recurrent_output.empty() || projected.empty()
         || (par_conv && pending.conv_out.empty()))
     {
         return false;
     }
 
-    pending.input = input;
     // Retain both projections' FP8 buffers until the submission fence.
     if (!record_input_projection(input, pending.fused, command, apply_input_rms_norm && has_input_rms_norm(),
                                  &pending.row_scale, work.storage))
@@ -1590,12 +1553,11 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
     }
 
     if (!record_output_projection(use_norm_bf16 ? pending.rec_bf16 : pending.recurrent_output,
-                                  pending.projected, command, work.storage))
+                                  projected, command, work.storage))
         return false;
     const uint32_t dispatches = implementation.projection_dispatches + 3 + !use_fused_conv + (par_conv && !window_mode);
     if (!RecurrentState_vulkan::finish_recording(command, work, dispatches))
         return false;
-    projected = pending.projected;
     pending.int4_ops = implementation.int4_ops;
     return true;
 }
@@ -1741,8 +1703,6 @@ GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entr
             bool created_device_state = false;
             if (!cache.recurrent_device_state)
             {
-                const bool has_cpu_state = !cache.recurrent_convolution.empty()
-                                           || !cache.recurrent_state.empty();
                 cache.recurrent_device_state = RecurrentState_vulkan::create(implementation.vulkan_context,
                                                                              implementation.convolution_size,
                                                                              implementation.convolution_kernel_size,
@@ -1756,9 +1716,8 @@ GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entr
                     return GatedDeltaBatchResult_vulkan::Failed;
                 }
                 created_device_state = true;
-                if (has_cpu_state
-                    && !cache.recurrent_device_state->prepare_cpu_state(cache.recurrent_convolution,
-                                                                        cache.recurrent_state))
+                if (cache.recurrent
+                    && !cache.recurrent_device_state->prepare_cpu_state(cache.recurrent->state))
                 {
                     cache.recurrent_device_state.reset();
                     rollback_created_recurrent_states(created_state_caches);
@@ -1985,8 +1944,7 @@ GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entr
         {
             LayerCache& cache = *entries[entry_index].cache;
             std::copy_n(combined_projected.row(entry_index), output_columns, entries[entry_index].projected->row(0));
-            cache.recurrent_convolution.clear();
-            cache.recurrent_state.clear();
+            cache.recurrent.reset();
             cache.recurrent_tokens += 1;
             cache.device_allocated_size = states[entry_index]->allocated_bytes();
         }

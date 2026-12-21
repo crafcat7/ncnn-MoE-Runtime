@@ -5,8 +5,118 @@
 #include "backends/vulkan/net/residual_layer.h"
 #include "ncnn/moe/compat.h"
 
+#include <stdexcept>
+
 namespace ncnn {
 namespace moe {
+
+// CPU copies must roll back independently. Device handles retain the
+// original backend ownership rules.
+LayerCache::LayerCache(const LayerCache& other)
+    : keys(other.keys),
+      bf16(other.bf16),
+      vulkan_attention_cache(other.vulkan_attention_cache),
+      start_position(other.start_position),
+      token_count(other.token_count),
+      first_slot(other.first_slot),
+      capacity_tokens(other.capacity_tokens),
+      reserved_tokens(other.reserved_tokens),
+      columns(other.columns),
+      dtype(other.dtype),
+      vulkan_attention_promotion_disabled(other.vulkan_attention_promotion_disabled),
+      vulkan_attention_state_unknown(other.vulkan_attention_state_unknown),
+      latent_cache(other.latent_cache),
+      latent_active(other.latent_active),
+      device_allocated_size(other.device_allocated_size),
+      recurrent_tokens(other.recurrent_tokens),
+      latent_token_count(other.latent_token_count),
+      recurrent_device_state(other.recurrent_device_state),
+      latent_device_state(other.latent_device_state),
+      qsa_device_state(other.qsa_device_state),
+      ple_device_state(other.ple_device_state),
+      ple_token_history(other.ple_token_history),
+      mla(other.mla ? new LatentCache(*other.mla) : nullptr),
+      recurrent(other.recurrent ? new RecurrentCache(*other.recurrent) : nullptr),
+      qsa(other.qsa ? new QsaCache(*other.qsa) : nullptr),
+      ple(other.ple ? new PleCache(*other.ple) : nullptr),
+      transaction(other.transaction)
+{
+}
+
+LayerCache& LayerCache::operator=(const LayerCache& other)
+{
+    if (this != &other)
+        *this = LayerCache(other);
+    return *this;
+}
+
+uint64_t LatentCache::allocated_bytes() const noexcept
+{
+    uint64_t bytes = (window.capacity() + compressed.capacity() + index_compressed.capacity()
+                      + pending_values.capacity() + pending_scores.capacity()
+                      + previous_values.capacity() + previous_scores.capacity()
+                      + index_pending_values.capacity() + index_pending_scores.capacity()
+                      + index_previous_values.capacity() + index_previous_scores.capacity())
+                     * sizeof(float);
+    bytes += undo.capacity() * sizeof(LatentCacheUndo);
+    for (const LatentCacheUndo& row : undo)
+        bytes += (row.latent_window.values.capacity() + row.compressor_pending_values.values.capacity()
+                  + row.compressor_pending_scores.values.capacity() + row.compressor_previous_values.values.capacity()
+                  + row.compressor_previous_scores.values.capacity() + row.index_compressor_pending_values.values.capacity()
+                  + row.index_compressor_pending_scores.values.capacity() + row.index_compressor_previous_values.values.capacity()
+                  + row.index_compressor_previous_scores.values.capacity())
+                 * sizeof(float);
+    return bytes;
+}
+
+uint64_t LayerCache::allocated_bytes() const noexcept
+{
+    uint64_t bytes = device_allocated_size + keys.capacity() * sizeof(float) + bf16.capacity() * sizeof(uint16_t)
+                     + ple_token_history.capacity() * sizeof(int32_t);
+    if (mla)
+        bytes += sizeof(LatentCache) + mla->allocated_bytes();
+    if (recurrent)
+    {
+        bytes += sizeof(RecurrentCache) + recurrent->rows.capacity() * sizeof(RecurrentSnapshot)
+                 + (recurrent->taps.capacity() + recurrent->state.data.capacity()) * sizeof(float);
+        for (const RecurrentSnapshot& row : recurrent->rows)
+            bytes += row.data.capacity() * sizeof(float);
+    }
+    if (qsa)
+    {
+        bytes += sizeof(QsaCache) + qsa->rows.capacity() * sizeof(QsaSnapshot)
+                 + qsa->block_keys.capacity() * sizeof(float) + qsa->index_key_tail.capacity() * sizeof(uint16_t);
+        for (const QsaSnapshot& row : qsa->rows)
+            bytes += row.index_key_tail.capacity() * sizeof(uint16_t);
+    }
+    if (ple)
+    {
+        bytes += sizeof(PleCache) + ple->rows.capacity() * sizeof(PleSnapshot) + ple->convolution.capacity() * sizeof(float);
+        for (const PleSnapshot& row : ple->rows)
+            bytes += row.token_history.capacity() * sizeof(int32_t) + row.convolution_state.capacity() * sizeof(float);
+    }
+    return bytes;
+}
+
+uint64_t LayerCache::logical_bytes() const noexcept
+{
+    uint64_t extra = ple_token_history.size() * sizeof(int32_t);
+    if (ple)
+        extra += ple->convolution.size() * sizeof(float);
+    if (qsa)
+        extra += qsa->block_keys.size() * sizeof(float) + qsa->index_key_tail.size() * sizeof(uint16_t);
+    if (latent_cache)
+    {
+        const uint64_t compressed = mla ? mla->compressed.size() + mla->index_compressed.size() : 0;
+        return (std::min(latent_token_count, capacity_tokens) * columns + compressed) * sizeof(float) + extra;
+    }
+    if (recurrent && !recurrent->state.data.empty())
+        return recurrent->state.data.size() * sizeof(float) + extra;
+    if (recurrent_device_state || qsa_device_state || ple_device_state)
+        return device_allocated_size + extra;
+    const uint64_t element_size = dtype == DType::BFloat16 ? sizeof(uint16_t) : sizeof(float);
+    return token_count * columns * element_size * 2 + extra;
+}
 
 static void refresh_gdn_size(LayerCache& cache) noexcept
 {
@@ -15,37 +125,6 @@ static void refresh_gdn_size(LayerCache& cache) noexcept
         cache.device_allocated_size += cache.qsa_device_state->allocated_bytes();
     if (cache.ple_device_state)
         cache.device_allocated_size += cache.ple_device_state->allocated_bytes();
-}
-
-static void capture_gdn(const LayerCache& cache,
-                        RecurrentSnapshot& snapshot)
-{
-    snapshot.recurrent_convolution = cache.recurrent_convolution;
-    snapshot.recurrent_state = cache.recurrent_state;
-}
-
-static void restore_gdn(LayerCache& cache,
-                        RecurrentSnapshot& snapshot) noexcept
-{
-    cache.recurrent_convolution.swap(snapshot.recurrent_convolution);
-    cache.recurrent_state.swap(snapshot.recurrent_state);
-}
-
-static void clear_transaction(LayerCacheTransaction& transaction) noexcept
-{
-    transaction.active = false;
-    transaction.window = false;
-    transaction.expected_rows = 0;
-    transaction.recorded_rows = 0;
-    transaction.ple_done = 0;
-    transaction.initial.recurrent_convolution.clear();
-    transaction.initial.recurrent_state.clear();
-    transaction.rows.clear();
-    transaction.initial_qsa = {};
-    transaction.qsa_rows.clear();
-    transaction.initial_ple = {};
-    transaction.ple_rows.clear();
-    transaction.had_ple_device = false;
 }
 
 static void rollback_qsa_cache(LayerCache& cache, size_t committed_rows, bool allow_host_rows)
@@ -62,49 +141,37 @@ static void rollback_qsa_cache(LayerCache& cache, size_t committed_rows, bool al
             cache.qsa_device_state->rollback(static_cast<uint32_t>(transaction.initial_token_count + committed_rows));
         return;
     }
-    if (!allow_host_rows)
+    if (!cache.qsa || !allow_host_rows || (committed_rows && committed_rows == transaction.recorded_rows))
         return;
-    if (committed_rows == 0)
+    if (cache.qsa->rows.empty())
     {
-        cache.qsa_block_keys.resize(std::min(cache.qsa_block_keys.size(), transaction.initial_qsa.block_keys_size));
-        cache.qsa_index_key_tail = std::move(transaction.initial_qsa.index_key_tail);
+        cache.qsa->block_keys.clear();
+        cache.qsa->index_key_tail.clear();
+        return;
     }
-    else if (committed_rows < transaction.recorded_rows)
-    {
-        QsaSnapshot& snapshot = transaction.qsa_rows[committed_rows - 1];
-        cache.qsa_block_keys.resize(std::min(cache.qsa_block_keys.size(), snapshot.block_keys_size));
-        cache.qsa_index_key_tail = std::move(snapshot.index_key_tail);
-    }
+    QsaSnapshot& snapshot = cache.qsa->rows[committed_rows];
+    cache.qsa->block_keys.resize(std::min(cache.qsa->block_keys.size(), snapshot.block_keys_size));
+    cache.qsa->index_key_tail.swap(snapshot.index_key_tail);
 }
 
 static void restore_ple_snapshot(LayerCache& cache, size_t committed_rows)
 {
     LayerCacheTransaction& transaction = cache.transaction;
-    if (committed_rows == 0 && transaction.initial_ple.valid)
+    if (!cache.ple || (committed_rows && committed_rows >= transaction.ple_done))
+        return;
+    if (cache.ple->rows.empty())
     {
-        cache.ple_token_history = std::move(transaction.initial_ple.token_history);
-        cache.ple_first_slot = transaction.initial_ple.first_slot;
+        cache.ple_token_history.clear();
+        cache.ple->first_slot = 0;
         if (!cache.ple_device_state)
-            cache.ple_convolution_state = std::move(transaction.initial_ple.convolution_state);
+            cache.ple->convolution.clear();
+        return;
     }
-    else if (committed_rows < transaction.ple_done && committed_rows > 0)
-    {
-        PleSnapshot& snapshot = transaction.ple_rows[committed_rows - 1];
-        cache.ple_token_history = std::move(snapshot.token_history);
-        cache.ple_first_slot = snapshot.first_slot;
-        if (!cache.ple_device_state)
-            cache.ple_convolution_state = std::move(snapshot.convolution_state);
-    }
-}
-
-static bool has_gated_delta_state(const LayerCache& cache) noexcept
-{
-    const LayerCacheTransaction& transaction = cache.transaction;
-    return cache.recurrent_device_state
-           || !transaction.initial.recurrent_convolution.empty()
-           || !transaction.initial.recurrent_state.empty()
-           || !cache.recurrent_convolution.empty()
-           || !cache.recurrent_state.empty();
+    PleSnapshot& snapshot = cache.ple->rows[committed_rows];
+    cache.ple_token_history.swap(snapshot.token_history);
+    cache.ple->first_slot = snapshot.first_slot;
+    if (!cache.ple_device_state)
+        cache.ple->convolution.swap(snapshot.convolution_state);
 }
 
 Result<void> begin_state_cache_transaction(Span<LayerCache> caches,
@@ -126,16 +193,14 @@ Result<void> begin_state_cache_transaction(Span<LayerCache> caches,
             // mirror means this cache runs on the CPU fallback, which has no
             // window replay path.
             if (!cache.recurrent_device_state
-                && (!cache.recurrent_convolution.empty()
-                    || !cache.recurrent_state.empty()))
+                && cache.recurrent)
             {
                 return Error{
                     ErrorCode::UnsupportedModel,
                     "state cache verification window requires Vulkan recurrent state"};
             }
             if (!cache.qsa_device_state
-                && (!cache.qsa_block_keys.empty()
-                    || !cache.qsa_index_key_tail.empty()))
+                && cache.qsa)
             {
                 return Error{
                     ErrorCode::UnsupportedModel,
@@ -153,8 +218,7 @@ Result<void> begin_state_cache_transaction(Span<LayerCache> caches,
             continue;
         }
         if (!cache.recurrent_device_state
-            && cache.recurrent_convolution.empty()
-            && cache.recurrent_state.empty()
+            && !cache.recurrent
             && cache.first_slot != 0)
         {
             return Error{
@@ -224,37 +288,37 @@ Result<void> begin_state_cache_transaction(Span<LayerCache> caches,
             transaction.recorded_rows = 0;
             transaction.ple_done = 0;
             transaction.window = window;
-            transaction.initial.recurrent_convolution.clear();
-            transaction.initial.recurrent_state.clear();
-            transaction.rows.clear();
-            if (!window
-                && (!cache.recurrent_convolution.empty()
-                    || !cache.recurrent_state.empty()))
+            const size_t rows = std::max<size_t>(expected_rows, 1);
+            if (cache.recurrent && !window)
             {
-                capture_gdn(cache,
-                            transaction.initial);
-                transaction.rows.resize(expected_rows > 0 ? expected_rows - 1 : 0);
+                cache.recurrent->rows.resize(rows);
+                cache.recurrent->rows[0] = cache.recurrent->state;
             }
-            transaction.initial_qsa.block_keys_size = cache.qsa_block_keys.size();
-            transaction.initial_qsa.index_key_tail = cache.qsa_index_key_tail;
-            transaction.initial_qsa.valid = true;
-            transaction.qsa_rows.clear();
-            if (!window)
-                transaction.qsa_rows.resize(expected_rows > 0 ? expected_rows - 1 : 0);
-            transaction.initial_ple.token_history = cache.ple_token_history;
-            transaction.initial_ple.convolution_state = cache.ple_convolution_state;
-            transaction.initial_ple.first_slot = cache.ple_first_slot;
-            transaction.initial_ple.valid = true;
+            if (cache.qsa && !window && !cache.qsa_device_state)
+            {
+                QsaCache& qsa = *cache.qsa;
+                qsa.rows.resize(rows);
+                for (QsaSnapshot& snapshot : qsa.rows)
+                    snapshot.valid = false;
+                qsa.rows[0].block_keys_size = qsa.block_keys.size();
+                qsa.rows[0].index_key_tail = qsa.index_key_tail;
+            }
             transaction.had_ple_device = static_cast<bool>(cache.ple_device_state);
-            transaction.ple_rows.clear();
-            transaction.ple_rows.resize(expected_rows > 0 ? expected_rows - 1 : 0);
+            if (cache.ple)
+            {
+                cache.ple->rows.resize(rows);
+                PleSnapshot& initial = cache.ple->rows[0];
+                initial.token_history = cache.ple_token_history;
+                initial.convolution_state = cache.ple->convolution;
+                initial.first_slot = cache.ple->first_slot;
+            }
             transaction.active = true;
         }
     }
     catch (...)
     {
         for (LayerCache& cache : caches)
-            clear_transaction(cache.transaction);
+            cache.transaction = {};
         abort_device_transactions(caches.size());
         return Error{
             ErrorCode::InternalError,
@@ -267,11 +331,15 @@ void reset_recurrent_cache(LayerCache& cache,
                            size_t convolution_elements,
                            size_t state_elements)
 {
-    if (cache.recurrent_convolution.size() == convolution_elements
-        && cache.recurrent_state.size() == state_elements)
+    if (!cache.recurrent)
+        cache.recurrent.reset(new RecurrentCache);
+    RecurrentSnapshot& state = cache.recurrent->state;
+    if (state.convolution_size == convolution_elements && state.data.size() - state.convolution_size == state_elements)
         return;
-    cache.recurrent_convolution.assign(convolution_elements, 0.0f);
-    cache.recurrent_state.assign(state_elements, 0.0f);
+    if (convolution_elements > state.data.max_size() || state_elements > state.data.max_size() - convolution_elements)
+        throw std::length_error("recurrent cache is too large");
+    state.data.assign(convolution_elements + state_elements, 0.f);
+    state.convolution_size = convolution_elements;
     cache.recurrent_tokens = 0;
 }
 
@@ -284,15 +352,15 @@ void record_standard_cache_transaction_rows(LayerCache& cache,
     transaction.recorded_rows += rows;
     if (rows == 1
         && !cache.qsa_device_state
-        && (!cache.qsa_block_keys.empty() || !cache.qsa_index_key_tail.empty())
+        && cache.qsa
         && transaction.recorded_rows < transaction.expected_rows)
     {
-        const size_t index = transaction.recorded_rows - 1;
-        if (transaction.qsa_rows.size() <= index)
-            transaction.qsa_rows.resize(index + 1);
-        transaction.qsa_rows[index].block_keys_size = cache.qsa_block_keys.size();
-        transaction.qsa_rows[index].index_key_tail = cache.qsa_index_key_tail;
-        transaction.qsa_rows[index].valid = true;
+        const size_t index = transaction.recorded_rows;
+        if (cache.qsa->rows.size() <= index)
+            cache.qsa->rows.resize(transaction.expected_rows);
+        cache.qsa->rows[index].block_keys_size = cache.qsa->block_keys.size();
+        cache.qsa->rows[index].index_key_tail = cache.qsa->index_key_tail;
+        cache.qsa->rows[index].valid = true;
     }
 }
 
@@ -304,15 +372,14 @@ void record_ple_cache_row(LayerCache& cache)
     ++transaction.ple_done;
     if (transaction.ple_done < transaction.expected_rows)
     {
-        const size_t index = transaction.ple_done - 1;
-        if (transaction.ple_rows.size() <= index)
-            transaction.ple_rows.resize(index + 1);
-        PleSnapshot& snapshot = transaction.ple_rows[index];
+        const size_t index = transaction.ple_done;
+        if (cache.ple->rows.size() <= index)
+            cache.ple->rows.resize(transaction.expected_rows);
+        PleSnapshot& snapshot = cache.ple->rows[index];
         snapshot.token_history = cache.ple_token_history;
         if (!cache.ple_device_state)
-            snapshot.convolution_state = cache.ple_convolution_state;
-        snapshot.first_slot = cache.ple_first_slot;
-        snapshot.valid = true;
+            snapshot.convolution_state = cache.ple->convolution;
+        snapshot.first_slot = cache.ple->first_slot;
     }
 }
 
@@ -326,13 +393,12 @@ void record_ple_window_row(LayerCache& cache,
     ++transaction.ple_done;
     if (transaction.ple_done < transaction.expected_rows)
     {
-        const size_t index = transaction.ple_done - 1;
-        if (transaction.ple_rows.size() <= index)
-            transaction.ple_rows.resize(index + 1);
-        PleSnapshot& snapshot = transaction.ple_rows[index];
+        const size_t index = transaction.ple_done;
+        if (cache.ple->rows.size() <= index)
+            cache.ple->rows.resize(transaction.expected_rows);
+        PleSnapshot& snapshot = cache.ple->rows[index];
         snapshot.token_history.assign(history_after_row.begin(), history_after_row.end());
         snapshot.first_slot = first_slot;
-        snapshot.valid = true;
     }
 }
 
@@ -343,12 +409,12 @@ void record_recurrent_cache_row(LayerCache& cache)
         return;
     ++transaction.recorded_rows;
     if (transaction.recorded_rows < transaction.expected_rows
-        && !cache.recurrent_device_state)
+        && cache.recurrent && !cache.recurrent_device_state)
     {
-        const size_t index = transaction.recorded_rows - 1;
-        if (transaction.rows.size() <= index)
-            transaction.rows.resize(index + 1);
-        capture_gdn(cache, transaction.rows[index]);
+        const size_t index = transaction.recorded_rows;
+        if (cache.recurrent->rows.size() <= index)
+            cache.recurrent->rows.resize(transaction.expected_rows);
+        cache.recurrent->rows[index] = cache.recurrent->state;
     }
 }
 
@@ -384,30 +450,27 @@ static Result<void> finish_transaction_impl(Span<LayerCache> caches,
                 ErrorCode::InternalError,
                 "state cache transaction row count is inconsistent"};
         }
-        if ((!cache.recurrent_convolution.empty() || !cache.recurrent_state.empty())
+        if (cache.recurrent
             && committed_rows != transaction.recorded_rows
             && committed_rows > 0
-            && transaction.rows.size() < committed_rows)
+            && cache.recurrent->rows.size() <= committed_rows)
         {
             return Error{
                 ErrorCode::InternalError,
                 "state cache transaction is missing a committed row"};
         }
         if (!cache.qsa_device_state
-            && (!cache.qsa_block_keys.empty() || !cache.qsa_index_key_tail.empty()
-                || transaction.initial_qsa.block_keys_size != 0
-                || !transaction.initial_qsa.index_key_tail.empty())
+            && cache.qsa
             && committed_rows != transaction.recorded_rows
             && committed_rows > 0
-            && (transaction.qsa_rows.size() < committed_rows
-                || !transaction.qsa_rows[committed_rows - 1].valid))
+            && (cache.qsa->rows.size() <= committed_rows
+                || !cache.qsa->rows[committed_rows].valid))
         {
             return Error{
                 ErrorCode::InternalError,
                 "state cache QSA transaction is missing a committed row"};
         }
-        if (cache.ple_device_state || !transaction.initial_ple.convolution_state.empty()
-            || !cache.ple_convolution_state.empty())
+        if (cache.ple_device_state || (cache.ple && !cache.ple->convolution.empty()))
         {
             if (committed_rows > transaction.ple_done
                 || (committed_rows != 0 && transaction.ple_done != transaction.expected_rows))
@@ -419,8 +482,7 @@ static Result<void> finish_transaction_impl(Span<LayerCache> caches,
             if (!cache.ple_device_state
                 && committed_rows != transaction.ple_done
                 && committed_rows > 0
-                && (transaction.ple_rows.size() < committed_rows
-                    || !transaction.ple_rows[committed_rows - 1].valid))
+                && cache.ple->rows.size() <= committed_rows)
             {
                 return Error{
                     ErrorCode::InternalError,
@@ -428,8 +490,7 @@ static Result<void> finish_transaction_impl(Span<LayerCache> caches,
             }
         }
         if (!cache.recurrent_device_state
-            && cache.recurrent_convolution.empty()
-            && cache.recurrent_state.empty()
+            && !cache.recurrent
             && (cache.first_slot != 0 || transaction.initial_first_slot != 0))
         {
             return Error{
@@ -483,14 +544,16 @@ static Result<void> finish_transaction_impl(Span<LayerCache> caches,
         LayerCacheTransaction& transaction = cache.transaction;
         if (!transaction.active)
             continue;
-        if (has_gated_delta_state(cache))
+        if (cache.recurrent_device_state || cache.recurrent)
         {
-            if (!window_mode && !cache.recurrent_device_state)
+            if (!window_mode && !cache.recurrent_device_state
+                && (!committed_rows || committed_rows < transaction.recorded_rows))
             {
-                if (committed_rows == 0)
-                    restore_gdn(cache, transaction.initial);
-                else if (committed_rows < transaction.recorded_rows)
-                    restore_gdn(cache, transaction.rows[committed_rows - 1]);
+                auto& rows = cache.recurrent->rows;
+                if (rows.empty() || rows[committed_rows].data.empty())
+                    cache.recurrent.reset();
+                else
+                    std::swap(cache.recurrent->state, rows[committed_rows]);
             }
             cache.recurrent_tokens = transaction.initial_recurrent_tokens + committed_rows;
         }
@@ -511,7 +574,7 @@ static Result<void> finish_transaction_impl(Span<LayerCache> caches,
         restore_ple_snapshot(cache, committed_rows);
         if (cache.recurrent_device_state || cache.qsa_device_state || cache.ple_device_state)
             refresh_gdn_size(cache);
-        clear_transaction(transaction);
+        transaction = {};
     }
     return {};
 }

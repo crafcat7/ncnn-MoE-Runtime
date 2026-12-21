@@ -1,12 +1,12 @@
 #ifndef NCNN_MOE_MODELS_MODELADAPTER_PHIMOE_H
 #define NCNN_MOE_MODELS_MODELADAPTER_PHIMOE_H
 
-#include "ncnn/moe/modeladapter.h"
+#include "modeladapter.h"
 
 namespace ncnn {
 namespace moe {
 
-class PhiMoeModelAdapter final : public ModelAdapter
+class PhiMoeModelAdapter final : public BuiltinAdapter
 {
 public:
     NCNN_MOE_NODISCARD bool can_load(const ModelManifest& manifest) const override;

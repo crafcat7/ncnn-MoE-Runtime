@@ -26,8 +26,6 @@ NCNN_MOE_NODISCARD inline bool key_visible(uint64_t key_position, uint64_t query
 
 void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t position_offset, const ActivationBuffer& query,
                const LayerCache& cache, ActivationBuffer& output, AttentionScratch& scratch,
-               Span<const size_t> selected_offsets,
-               Span<const uint32_t> selected_indices,
                uint64_t optimization_flags);
 
 } // namespace moe

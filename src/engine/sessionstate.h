@@ -1,6 +1,8 @@
 #ifndef NCNN_MOE_SESSIONSTATE_H
 #define NCNN_MOE_SESSIONSTATE_H
 
+#include "backends/vulkan/core/tensor.h"
+#include "backends/vulkan/layer/attention_vulkan.h"
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
 #include "backends/vulkan/net/latent_layer.h"
 #include "backends/vulkan/layer/moecombine_vulkan.h"
@@ -39,6 +41,7 @@ struct ExpertWorkspace
     ActivationBuffer projection;
     ActivationBuffer gate;
     ActivationBuffer quantized_input;
+    std::vector<ExpertStatus> results;
 };
 
 struct ExpertState
@@ -46,7 +49,7 @@ struct ExpertState
     ExpertBatch batch;
     ActivationBuffer input;
     ActivationBuffer output;
-    std::shared_ptr<DeviceTensor_vulkan> device_output;
+    DeviceTensor_vulkan device_output;
     ExpertCacheLease lease;
     uint64_t cache_wait_us = 0;
 
@@ -56,8 +59,6 @@ struct ExpertState
         batch.expert_id = next_batch.expert_id;
         batch.routes.swap(next_batch.routes);
         next_batch.routes.clear();
-        lease = {};
-        device_output.reset();
         cache_wait_us = 0;
     }
 };
@@ -65,22 +66,17 @@ struct ExpertState
 struct LayerState
 {
     ActivationBuffer normalized;
-    // Lazy: allocated on first use, only for layers with their own router RMSNorm.
-    ActivationBuffer router_normalized;
     std::shared_ptr<ResidentFfnRegion_vulkan> region;
     std::shared_ptr<const DeviceTensor_vulkan> normalized_device;
     std::shared_ptr<const DeviceTensor_vulkan> combined_device;
-    bool gpu_segment = false;
     ActivationBuffer router_logits;
-    HyperConnectionMix ffn_hyper_mix;
     ActivationBuffer shared_expert_output;
     std::shared_ptr<const DeviceTensor_vulkan> shared_expert_device_output;
-    ExpertWorkspace shared_expert_workspace;
+    std::unique_ptr<ExpertWorkspace> shared;
     ExpertDispatchPlan dispatch_plan;
     // Keep inactive slots too, so changing route counts does not free buffers.
     std::vector<ExpertState> expert_slots;
     size_t active_expert_count = 0;
-    bool experts_executed = false;
     bool require_device_execution = false;
 
     void resize_experts(size_t count)
@@ -102,20 +98,17 @@ struct LayerState
 
     void reset()
     {
-        // Router overwrites normalized/router_logits scratch before reuse.
         // Empty shared output means Shared Expert has not run for this pass.
         shared_expert_output.clear();
         shared_expert_device_output.reset();
         normalized_device.reset();
         combined_device.reset();
-        gpu_segment = false;
         region.reset();
-        for (ExpertState& active : expert_slots)
+        for (ExpertState& active : active_experts())
         {
             active.lease = {};
             active.device_output.reset();
         }
-        experts_executed = false;
         require_device_execution = false;
     }
 };
@@ -123,103 +116,143 @@ struct LayerState
 struct ExpertScratch
 {
     std::vector<ExpertWorkspace> expert_workspaces;
-    Mxfp4Scratch kernels;
+    std::unique_ptr<Mxfp4Scratch> kernels;
     std::vector<Mxfp4Task> decode_tasks;
-    std::vector<size_t> uncached_indices;
     std::vector<size_t> pending_indices;
     std::vector<size_t> ready_indices;
     std::vector<ExpertCachePairRequest> cache_requests;
     std::vector<ExpertCacheLease> cache_leases;
     std::vector<ExpertStatus> backend_status;
-    std::vector<uint8_t> backend_aggregated;
     std::vector<ExpertRequest> backend_requests;
+    std::unique_ptr<ExpertSubmission> idle_submission;
+    std::unique_ptr<ExpertDemandSubmission> idle_upload;
+    // Recycle only regions whose last wave has finished and published.
+    std::shared_ptr<ResidentFfnRegion_vulkan> region;
     // Final arrays are consumed synchronously before the next wait. Pending
     // submissions keep their own reservations and never borrow this storage.
     std::vector<ExpertStatus> backend_results;
-    // Retain wave capacity across calls and release owners after execution.
-    std::vector<size_t> prestaged_indices;
-    std::vector<ExpertRequest> current_wave_requests;
+    // The upload takes ownership of the requested weights at submission.
     std::vector<ExpertDemandRequest> wave_demands;
-    std::vector<std::shared_ptr<const void>> prepared_pins;
     std::vector<MoeCombineInput_vulkan> combine_inputs;
     std::vector<ExpertRoute> identity_routes;
-    bool backend_aggregated_output_valid = false;
-    ActivationBuffer backend_aggregated_output;
-    ActivationBuffer staged_merged;
-    ActivationBuffer staged_output;
-    std::vector<uint32_t> explicit_expert_ids;
-    // Per-Expert/per-Session dedup bitmap for staged route accounting.
-    std::vector<uint8_t> expert_seen;
-    // Canonical staged logits published by the final-stage handlers.
-    bool staged_logits_ready = false;
-    bool staged_logits_full_rows = false;
-    // Full-bank routing spans are borrowed only through forward_resident.
-    std::vector<std::vector<uint32_t>> bank_ids;
-    std::vector<ExpertDispatchOptions> bank_options;
+    // Nonempty only when the backend published all routed rows.
+    ActivationBuffer aggregate;
+
+    void prepare_queues(size_t count, bool reserve_cache)
+    {
+        ready_indices.clear();
+        pending_indices.clear();
+        cache_requests.clear();
+        ready_indices.reserve(count);
+        if (!reserve_cache) return;
+        pending_indices.reserve(count);
+        cache_requests.reserve(count);
+    }
 };
 
-// Storage owned by one scheduler worker for one in-flight staged batch.  Shared
-// staged-batch scratch is reused here instead of borrowing a SessionState.
-struct BatchWorkspace
+// A session and a staged batch each own their forward buffers. KV and
+// recurrent caches always belong to the individual sessions.
+struct ForwardWorkspace
 {
-    ExpertScratch expert;
-    GpuSegmentWorkspace_vulkan gpu_segment;
-    LatentLayerWorkspace_vulkan latent_layer;
-    ExpertDispatchPlan latent_routes;
-    // Scratch that belongs to the in-flight staged batch rather than a
-    // SessionState or an individual Expert execution.
-    LayerState staged_state;
-    ActivationBuffer staged_router_logits;
-    std::vector<int32_t> staged_input_ids;
-    std::vector<GatedDeltaBatchEntry> gated_delta_entries;
-    std::vector<GatedDeltaBatchEntry_vulkan> gated_delta_device_entries;
-    std::vector<uint64_t> staged_attention_positions;
-    std::vector<LayerCache*> staged_attention_caches;
-    std::vector<AttentionBatchEntry> attention_batch_entries;
-    AttentionScratch attention;
-    HyperConnectionScratch hyper_connection;
-};
-
-class SessionState
-{
-public:
-    std::vector<LayerCache> layers;
-    std::vector<LayerCache> speculative_layers;
-    // The schedule finishes each layer's Combine before starting the next layer.
     LayerState execution_state;
     ExpertScratch expert_scratch;
-    HyperConnectionScratch hyper_connection_scratch;
     AttentionScratch attention_scratch;
     LatentLayerWorkspace_vulkan latent_layer;
-    GatedResidualWorkspace_vulkan gated_residual_layer;
     GpuSegmentWorkspace_vulkan gpu_segment;
     std::vector<uint64_t> attention_positions;
     std::vector<LayerCache*> attention_caches;
-    GatedDeltaScratch gated_delta_scratch;
-    Mamba2Scratch mamba2_scratch;
-    std::unique_ptr<CpuTaskWorker> router_prediction_worker;
     ActivationBuffer hidden;
-    ActivationBuffer final_norm;
-    // Reusable single-session LM-head storage.  Keep this separate from the
-    // staged Expert scratch used by graph and batch execution so a logits row
-    // remains valid until the next model execution.
     ActivationBuffer logits;
-    ActivationBuffer lm_head_input;
-    ActivationBuffer speculative_main_hidden;
-    ActivationBuffer mtp_pending_target_hidden;
-    // Reused MTP draft scratch so speculative steps do not allocate per token.
-    ActivationBuffer mtp_draft_input;
-    ActivationBuffer mtp_prev_hidden;
-    ActivationBuffer mtp_aligned_hidden;
-    std::vector<int32_t> mtp_aligned_ids;
-    std::vector<int32_t> speculative_input_ids;
-    std::vector<int32_t> speculative_direct_alignment_ids;
-    uint64_t speculative_main_hidden_position = 0;
-    uint64_t mtp_pending_target_position = 0;
+    ActivationBuffer staged_merged;
+    ActivationBuffer staged_output;
+    std::vector<uint32_t> explicit_expert_ids;
+    std::vector<uint8_t> vision_mask;
+    // Full-bank routing spans are borrowed only through forward_resident.
+    std::vector<std::vector<uint32_t>> bank_ids;
+    std::vector<ExpertDispatchOptions> bank_options;
+
+    // Attention finishes its mix before the FFN starts the next one.
+    HyperConnectionScratch& hc()
+    {
+        if (!hyper_scratch)
+            hyper_scratch.reset(new HyperConnectionScratch);
+        return *hyper_scratch;
+    }
+
+private:
+    std::unique_ptr<HyperConnectionScratch> hyper_scratch;
+};
+
+struct BatchWorkspace : ForwardWorkspace
+{
+    std::vector<int32_t> input_ids;
+    std::vector<ActivationBuffer> rows;
+    std::vector<GatedDeltaBatchEntry> gated_delta_entries;
+    std::vector<GatedDeltaBatchEntry_vulkan> gated_delta_device_entries;
+    std::vector<AttentionBatchEntry_vulkan> attention_entries;
+};
+
+struct CompiledModel;
+struct CompiledLayerPlan;
+
+struct RouterHistory
+{
+    uint32_t top_k = 0;
+    uint32_t width = 0;
+    uint64_t decisions = 0;
+    uint64_t last_adjustment = 0;
+};
+
+// A session can have one outstanding prediction. Its input and route plan
+// stay separate from the layer that is currently executing.
+struct RouterPrediction
+{
+    const CompiledModel* model = nullptr;
+    const CompiledLayerPlan* target = nullptr;
+    uint32_t width = 0;
+    ActivationBuffer input;
+    ActivationBuffer logits;
+    ExpertDispatchPlan plan;
+    std::vector<RouterHistory> history;
+    std::vector<uint32_t> ids;
+    // The caller resolves the current layer while the worker predicts the next.
+    std::vector<uint32_t> predicted;
+    std::vector<StringView> demanded;
+    Result<void> result;
+    std::unique_ptr<CpuTaskWorker> worker;
+};
+
+// Only draft execution and verification need these rows. The input token IDs
+// are borrowed from the prompt or the verified prefix for the current call.
+struct DraftState
+{
+    ActivationBuffer hidden;
+    ActivationBuffer pending;
+    ActivationBuffer input;
+    ActivationBuffer previous;
+    uint64_t position = 0;
+    uint64_t pending_position = 0;
+    bool enabled = false;
+};
+
+class SessionState : public ForwardWorkspace
+{
+public:
+    bool prepare(const CompiledModel& model, size_t rows, uint64_t position, uint64_t reserve, size_t resident);
+
+    std::vector<LayerCache> layers;
+    std::vector<LayerCache> speculative_layers;
+    GatedResidualWorkspace_vulkan gated_residual_layer;
+    std::unique_ptr<GatedDeltaScratch> gated_delta;
+    std::unique_ptr<Mamba2Scratch> mamba2;
+    std::unique_ptr<RouterPrediction> prediction;
+    DraftState draft;
     uint64_t planned_context = 0;
-    bool use_speculative_context = true;
     // Conservative marker armed before execution and cleared after commit/reset.
     bool execution_failed = false;
+
+private:
+    void prepare_draft(const CompiledModel& model, size_t rows, uint64_t position, uint64_t context);
 };
 
 } // namespace moe

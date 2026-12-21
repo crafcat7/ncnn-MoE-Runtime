@@ -381,11 +381,6 @@ Result<std::string> gguf_qwen_manifest(const GgufArchive& archive)
     return manifest.finish();
 }
 
-static SafetensorInfo qwen_gguf_info(const GgufTensorInfo& tensor)
-{
-    return SafetensorInfo{tensor.path, gguf_storage_dtype(tensor.ggml_type), tensor.shape, tensor.offset, tensor.size, tensor.ggml_type};
-}
-
 static std::vector<uint32_t> qwen_grouped_rows(uint32_t keys, uint32_t heads, uint32_t dimension, uint32_t prefix = 0)
 {
     const uint32_t repetitions = heads / keys;
@@ -550,7 +545,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
             return Error{ErrorCode::InvalidModel, "invalid Qwen GGUF fused projection slice: " + target};
         }
         const uint64_t row_bytes = tensor.size / tensor.shape[0];
-        SafetensorInfo info = qwen_gguf_info(tensor);
+        SafetensorInfo info(tensor);
         info.shape = {row_count, tensor.shape[1]};
         info.offset += static_cast<uint64_t>(first_row) * row_bytes;
         info.size = static_cast<uint64_t>(row_count) * row_bytes;
@@ -601,7 +596,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
                 const uint64_t expert_size = tensor.size / config.experts;
                 for (uint32_t index = 0; index < config.experts; ++index)
                 {
-                    SafetensorInfo info = qwen_gguf_info(tensor);
+                    SafetensorInfo info(tensor);
                     info.offset += static_cast<uint64_t>(index) * expert_size;
                     info.size = expert_size;
                     info.shape.erase(info.shape.begin());
@@ -635,12 +630,12 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
                 const auto* query = archive.find(base + "q_proj.weight");
                 const auto* key = archive.find(base + "k_proj.weight");
                 if (!query || !key || query->shape.size() != 2 || key->shape.size() != 2
-                    || query->shape[1] != key->shape[1] || query->ggml_type != key->ggml_type
+                    || query->shape[1] != key->shape[1] || query->dtype != key->dtype
                     || query->shape[0] > UINT32_MAX - key->shape[0])
                     return Error{ErrorCode::InvalidModel, "invalid Qwen4 GGUF indexer projection pair"};
-                SafetensorInfo info = qwen_gguf_info(*query);
+                SafetensorInfo info(*query);
                 auto transform = std::make_shared<GgufTensorTransform>();
-                transform->sources = {info, qwen_gguf_info(*key)};
+                transform->sources = {info, SafetensorInfo(*key)};
                 info.shape[0] += key->shape[0];
                 info.size += key->size;
                 info.transform = std::move(transform);
@@ -707,7 +702,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
                                 : qwen_tensor_name(name, extended, number, suffix);
         if (!target)
             return target.error();
-        SafetensorInfo info = qwen_gguf_info(tensor);
+        SafetensorInfo info(tensor);
         GgufTensorTransform transform;
         const std::string& canonical = target.value();
         if (str_ends_with(canonical, ".mlp.shared_expert_gate.weight"))
@@ -764,7 +759,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
         if (transform.value_transform != GgufValueTransform::None || !transform.row_indices.empty()
             || !transform.column_indices.empty() || !transform.input_column_indices.empty())
         {
-            transform.sources.push_back(qwen_gguf_info(tensor));
+            transform.sources.push_back(SafetensorInfo(tensor));
             info.transform = std::make_shared<GgufTensorTransform>(std::move(transform));
         }
         auto status = add(canonical, std::move(info));
@@ -773,7 +768,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
     }
     if (!archive.find("output.weight"))
     {
-        auto status = add("lm_head.weight", qwen_gguf_info(*archive.find("token_embd.weight")));
+        auto status = add("lm_head.weight", SafetensorInfo(*archive.find("token_embd.weight")));
         if (!status)
             return status.error();
     }
@@ -810,7 +805,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
             if (!status)
                 return status.error();
         }
-        auto status = add(prefix + "ngram_embedding.shard_0.weight", qwen_gguf_info(*table));
+        auto status = add(prefix + "ngram_embedding.shard_0.weight", SafetensorInfo(*table));
         if (!status)
             return status.error();
     }

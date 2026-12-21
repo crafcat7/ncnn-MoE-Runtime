@@ -1,12 +1,12 @@
 #ifndef NCNN_MOE_MODELS_MODELADAPTER_DEEPSEEKV4_H
 #define NCNN_MOE_MODELS_MODELADAPTER_DEEPSEEKV4_H
 
-#include "ncnn/moe/modeladapter.h"
+#include "modeladapter.h"
 
 namespace ncnn {
 namespace moe {
 
-class DeepSeekV4ModelAdapter final : public ModelAdapter
+class DeepSeekV4ModelAdapter final : public BuiltinAdapter
 {
 public:
     NCNN_MOE_NODISCARD bool can_load(const ModelManifest& manifest) const override;

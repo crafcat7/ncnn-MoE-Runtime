@@ -139,7 +139,6 @@ bool AttentionDecodeVulkan::create(const std::shared_ptr<VulkanContext>& request
                                    const AttentionDecodePlan& plan)
 {
     context = requested_context;
-    pipeline_plan = plan;
 
     ncnn::Option compile_opt = option;
     compile_opt.vulkan_device_index = context->device()->info.device_index();
@@ -156,7 +155,7 @@ bool AttentionDecodeVulkan::create(const std::shared_ptr<VulkanContext>& request
                              | (static_cast<uint64_t>(plan.workgroup_size) << 40)
                              | (static_cast<uint64_t>(plan.shape.kv_storage_bfloat16) << 56);
 
-    std::vector<ncnn::vk_specialization_type> specs(4);
+    ncnn::vk_specialization_type specs[4] = {};
     specs[0].u32 = plan.query_tile;
     specs[1].u32 = plan.kv_tile;
     specs[2].u32 = plan.shape.head_dimension;
@@ -186,18 +185,16 @@ bool AttentionDecodeVulkan::record(const AttentionDecodePlan& plan,
                                    ncnn::VkMat& output,
                                    ncnn::VkCompute& command,
                                    ncnn::VkAllocator* allocator,
-                                   std::vector<ncnn::VkMat>& workspace) const
+                                   ncnn::VkMat& partial) const
 {
     const auto& shape = plan.shape;
-    ncnn::VkMat partial;
     partial.create(static_cast<int>(plan.scratch_elements), sizeof(float), 1, allocator);
     output.create(static_cast<int>(static_cast<uint64_t>(shape.query_heads) * shape.head_dimension),
                   1, sizeof(float), 1, allocator);
     if (partial.empty() || output.empty())
         return false;
-    workspace.push_back(partial);
 
-    std::vector<ncnn::vk_constant_type> constants(11);
+    auto& constants = attention_constants(11);
     constants[0].u32 = shape.head_dimension;
     constants[1].u32 = shape.kv_tokens;
     constants[2].u32 = shape.query_heads;
@@ -210,21 +207,14 @@ bool AttentionDecodeVulkan::record(const AttentionDecodePlan& plan,
     constants[9].u32 = plan.split_count;
     constants[10].u32 = plan.split_tokens;
 
-    ncnn::VkMat dispatch;
-    dispatch.w = static_cast<int>(plan.split_count * plan.workgroup_size);
-    dispatch.h = static_cast<int>(plan.query_groups);
-    dispatch.c = static_cast<int>(shape.kv_heads);
-    command.record_pipeline_readonly(matrix_pipeline.get(), {query, key, value, sinks, partial},
-                                     {1, 1, 1, 1, 0}, constants, dispatch);
+    record_dispatch(command, matrix_pipeline, {query, key, value, sinks, partial}, {1, 1, 1, 1, 0},
+                    constants, plan.split_count, plan.query_groups, shape.kv_heads);
 
     constants.resize(3);
     constants[0].u32 = shape.head_dimension;
     constants[1].u32 = shape.query_heads;
     constants[2].u32 = plan.split_count;
-    dispatch.w = static_cast<int>(shape.query_heads * 128);
-    dispatch.h = 1;
-    dispatch.c = 1;
-    command.record_pipeline_readonly(reduce_pipeline.get(), {partial, output}, {1, 0}, constants, dispatch);
+    record_dispatch(command, reduce_pipeline, {partial, output}, {1, 0}, constants, shape.query_heads);
     return true;
 }
 

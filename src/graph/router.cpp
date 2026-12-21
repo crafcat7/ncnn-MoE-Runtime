@@ -134,6 +134,53 @@ static void select_group_topk_routes(const float* scores, Span<const float> sele
     }
 }
 
+void ExpertDispatchPlan::resize_batches(size_t batch_count)
+{
+    // Keep useful buffers from output slots that disappear after compaction.
+    for (size_t index = batch_count; index < batches.size(); ++index)
+    {
+        ExpertBatch& batch = batches[index];
+        if (batch.expert_id < route_scratch.size()
+            && batch.routes.capacity() > route_scratch[batch.expert_id].capacity())
+            batch.routes.swap(route_scratch[batch.expert_id]);
+    }
+    batches.resize(batch_count);
+}
+
+void ExpertDispatchPlan::publish(Span<RouteCandidate> row)
+{
+    // Stable insertion sort preserves rank order for repeated expert ids.
+    for (size_t i = 1; i < row.size(); ++i)
+    {
+        const RouteCandidate route = row[i];
+        size_t j = i;
+        while (j && route.expert_id < row[j - 1].expert_id)
+        {
+            row[j] = row[j - 1];
+            --j;
+        }
+        row[j] = route;
+    }
+
+    resize_batches(row.size());
+    size_t count = 0;
+    for (size_t i = 0; i < row.size();)
+    {
+        ExpertBatch& batch = batches[count++];
+        batch.expert_id = row[i].expert_id;
+        if (!batch.routes.capacity() && batch.expert_id < route_scratch.size())
+            batch.routes.swap(route_scratch[batch.expert_id]);
+        batch.routes.clear();
+        do
+        {
+            batch.routes.push_back({0, row[i].rank, row[i].score});
+            ++i;
+        } while (i < row.size() && row[i].expert_id == batch.expert_id);
+    }
+    batches.resize(count);
+    assignment_count = row.size();
+}
+
 void ExpertDispatchPlan::publish(uint32_t expert_count, size_t assignments)
 {
     size_t batch_count = 0;
@@ -151,15 +198,7 @@ void ExpertDispatchPlan::publish(uint32_t expert_count, size_t assignments)
         batch.expert_id = expert_id;
         batch.routes.swap(routes);
     }
-    // Keep useful buffers from output slots that disappear after compaction.
-    for (size_t index = batch_count; index < batches.size(); ++index)
-    {
-        ExpertBatch& batch = batches[index];
-        if (batch.expert_id < route_scratch.size()
-            && batch.routes.capacity() > route_scratch[batch.expert_id].capacity())
-            batch.routes.swap(route_scratch[batch.expert_id]);
-    }
-    batches.resize(batch_count);
+    resize_batches(batch_count);
     assignment_count = assignments;
 }
 
@@ -222,7 +261,6 @@ static Result<void> dispatch_experts_general(Span<const float> router_logits,
         scores.reserve(options.expert_count);
     std::vector<RouteCandidate>& selected = result.selected;
     selected.reserve(static_cast<size_t>(options.top_k) + 1);
-    std::vector<std::pair<float, uint32_t>> group_scores;
 
     // Stage by Expert id so a late routing error leaves the published plan intact.
     if (result.route_scratch.size() < options.expert_count)
@@ -242,8 +280,6 @@ static Result<void> dispatch_experts_general(Span<const float> router_logits,
             for (uint32_t i = 0; i < options.expert_count; ++i)
             {
                 const float v = logits[i];
-                if (!std::isfinite(v))
-                    return Error{ErrorCode::InvalidArgument, "router logits must be finite"};
                 if (v > max0)
                 {
                     max1 = max0;
@@ -291,7 +327,7 @@ static Result<void> dispatch_experts_general(Span<const float> router_logits,
             if (!use_explicit)
             {
                 if (options.group_count != 0)
-                    select_group_topk_routes(scores.data(), active_bias, options, group_scores, selected);
+                    select_group_topk_routes(scores.data(), active_bias, options, result.group_scores, selected);
                 else
                     select_topk_routes(scores.data(), active_bias, options.expert_count, options.top_k, selected);
             }
@@ -340,9 +376,8 @@ Result<void> forward_router(Span<const float> router_logits,
 {
     if (options.score_function == RouterScoreFunction::SparseMixer)
         return dispatch_experts_general(router_logits, token_count, options, result);
-    static const uint32_t stack_top_k = 16;
     if (token_count != 1
-        || options.top_k > stack_top_k
+        || options.top_k > ExpertDispatchPlan::single_top_k
         || options.group_count != 0
         || !options.token_is_vision.empty())
     {
@@ -372,7 +407,7 @@ Result<void> forward_router(Span<const float> router_logits,
                               && renormalize
                               && options.selection_bias.empty()
                               && options.explicit_expert_ids.empty();
-    std::array<RouteCandidate, stack_top_k> selected{};
+    std::array<RouteCandidate, ExpertDispatchPlan::single_top_k> selected{};
     uint32_t selected_count = 0;
     float maximum = -std::numeric_limits<float>::infinity();
     if (!softmax_topk)
@@ -473,45 +508,14 @@ Result<void> forward_router(Span<const float> router_logits,
             return Error{ErrorCode::InvalidModel, "selected router weights have a non-positive sum"};
     }
     for (uint32_t index = 0; index < selected_count; ++index)
-        selected[index].rank = index;
-    for (uint32_t index = 1; index < selected_count; ++index)
     {
-        const RouteCandidate candidate = selected[index];
-        uint32_t insertion = index;
-        while (insertion > 0 && candidate.expert_id < selected[insertion - 1].expert_id)
-        {
-            selected[insertion] = selected[insertion - 1];
-            --insertion;
-        }
-        selected[insertion] = candidate;
-    }
-
-    result.assignment_count = selected_count;
-    for (size_t index = selected_count; index < result.batches.size(); ++index)
-    {
-        ExpertBatch& batch = result.batches[index];
-        if (batch.expert_id < result.route_scratch.size()
-            && batch.routes.capacity() > result.route_scratch[batch.expert_id].capacity())
-            batch.routes.swap(result.route_scratch[batch.expert_id]);
-    }
-    result.batches.resize(selected_count);
-    for (uint32_t index = 0; index < selected_count; ++index)
-    {
-        ExpertBatch& batch = result.batches[index];
-        batch.expert_id = selected[index].expert_id;
-        if (batch.routes.capacity() == 0 && batch.expert_id < result.route_scratch.size())
-            batch.routes.swap(result.route_scratch[batch.expert_id]);
-        batch.routes.resize(1);
-        float weight = (renormalize ? selected[index].score / denominator : selected[index].score)
-                       * options.routed_scaling_factor;
+        RouteCandidate& route = selected[index];
+        route.rank = index;
+        route.score = (renormalize ? route.score / denominator : route.score) * options.routed_scaling_factor;
         if (!options.expert_scale.empty())
-            weight *= options.expert_scale[selected[index].expert_id];
-        batch.routes.front() = {
-            0,
-            selected[index].rank,
-            weight,
-        };
+            route.score *= options.expert_scale[route.expert_id];
     }
+    result.publish({selected.data(), selected_count});
     return {};
 }
 

@@ -4,16 +4,14 @@
 
 #include "graph/layerplan.h"
 #include "kernels/cpu/cpu_macro_ops.h"
-#include "kernels/mxfp4.h"
 #include "kernels/qnk.h"
-#include "kernels/int4.h"
-#include "storage/expertcache.h"
+#include "storage/weightstore.h"
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <map>
-#include <set>
 #include <string>
 #include <utility>
 
@@ -37,21 +35,6 @@ std::map<uint32_t, GpuResourceRequest> ModelGraphMemoryPlan::requests(uint32_t s
         requests[device.device_index].session_state_size = device.peak_size;
     return requests;
 }
-
-// Tracks mapped storage footprint and retention across shared host owners.
-struct MappedOwner
-{
-    uint64_t bytes = 0;
-    bool retained = false;
-};
-
-// Aggregates total, raw, and metadata bytes belonging to one routed expert.
-struct MappedExpertSize
-{
-    uint64_t total = 0;
-    uint64_t raw = 0;
-    uint64_t metadata = 0;
-};
 
 Result<uint64_t> plan_host_output_slot_size(uint64_t rows, uint32_t columns)
 {
@@ -915,47 +898,14 @@ static Result<uint64_t> packed_matrix_storage_size(uint64_t rows,
                                                    DType dtype,
                                                    const char* name)
 {
-    if (dtype == DType::MxFp4)
-    {
-        if (rows < 4)
-            return uint64_t{0};
-        if (rows > std::numeric_limits<size_t>::max()
-            || columns == 0
-            || columns > std::numeric_limits<uint32_t>::max()
-            || columns % 32 != 0)
-        {
-            return Error{ErrorCode::InvalidModel, std::string(name) + " has invalid MXFP4 dimensions"};
-        }
-        const uint64_t size = mxfp4_q8_packed_storage_bytes(static_cast<size_t>(rows),
-                                                            static_cast<uint32_t>(columns / 32));
-        if (size == 0)
-            return Error{ErrorCode::InvalidModel, std::string(name) + " packed byte estimate overflows"};
-        return size;
-    }
-    if (is_qnk_dtype(dtype))
-    {
-        if (rows > std::numeric_limits<size_t>::max()
-            || columns > std::numeric_limits<uint32_t>::max())
-        {
-            return Error{ErrorCode::InvalidModel, std::string(name) + " has invalid Qn_K dimensions"};
-        }
-        const uint64_t size = qnk_packed_storage_bytes(dtype,
-                                                       static_cast<size_t>(rows),
-                                                       static_cast<uint32_t>(columns));
-        if (size == 0)
-            return Error{ErrorCode::InvalidModel, std::string(name) + " has invalid Qn_K dimensions"};
-        return size;
-    }
-    if (dtype == DType::Float32)
-    {
-        if (cpu_macro_ops().f32_linear == nullptr || columns < 64 || rows == 0)
-            return uint64_t{0};
-        auto elements = checked_multiply(rows, columns, name);
-        if (!elements)
-            return elements.error();
-        return checked_multiply(elements.value(), sizeof(float), name);
-    }
-    return uint64_t{0};
+    if (dtype != DType::Float32)
+        return packed_quant_size(dtype, rows, columns, name);
+    if (cpu_macro_ops().f32_linear == nullptr || columns < 64 || rows == 0)
+        return uint64_t{0};
+    auto elements = checked_multiply(rows, columns, name);
+    if (!elements)
+        return elements.error();
+    return checked_multiply(elements.value(), sizeof(float), name);
 }
 
 static Result<uint64_t> packed_expert_pair_size(const MoeModelDescriptor& descriptor,
@@ -979,22 +929,36 @@ static Result<uint64_t> packed_expert_pair_size(const MoeModelDescriptor& descri
     return checked_add(gate_up.value(), down.value(), "packed expert pair");
 }
 
-// Canonical Expert tensor names carry their main-layer index as
-// "layers.<n>.". Speculative/MTP payloads use the "mtp." prefix and always
-// stay on the device side, so they report an out-of-range index.
-static uint32_t expert_tensor_layer_index(StringView name) noexcept
+// Noncanonical names still form separate groups. Only main layers can be
+// placed on the host, including when a custom adapter adds auxiliary weights.
+static MappedExpert* expert_slot(StringView name, size_t marker, size_t end,
+                                 const MoeModelDescriptor& descriptor, Span<MappedExpert*> rows,
+                                 uint32_t& layer) noexcept
 {
-    static const size_t prefix_len = 7;
-    if (!str_starts_with(name.data(), name.size(), "layers.", prefix_len))
-        return std::numeric_limits<uint32_t>::max();
-    const StringView rest = name.substr(prefix_len);
-    const size_t dot = rest.find('.');
-    if (dot == StringView::npos || dot == 0)
-        return std::numeric_limits<uint32_t>::max();
-    uint32_t layer_index = 0;
-    if (!parse_u32(rest.data(), rest.data() + dot, &layer_index))
-        return std::numeric_limits<uint32_t>::max();
-    return layer_index;
+    layer = UINT32_MAX;
+    const bool draft = str_starts_with(name.data(), name.size(), "speculative.", 12);
+    const size_t start = draft ? 12 : 0;
+    if (!str_starts_with(name.data() + start, name.size() - start, "layers.", 7))
+        return nullptr;
+
+    const size_t begin = start + 7;
+    const size_t dot = name.find('.', begin);
+    uint32_t index = 0;
+    if (dot == StringView::npos || !parse_u32(name.data() + begin, name.data() + dot, &index))
+        return nullptr;
+    if (!draft)
+        layer = index;
+
+    uint32_t id = 0;
+    const size_t first = marker + 9;
+    if (rows.empty() || dot != marker || (dot > begin + 1 && name[begin] == '0')
+        || (end > first + 1 && name[first] == '0')
+        || !parse_u32(name.data() + first, name.data() + end, &id)
+        || id >= descriptor.expert_count
+        || index >= (draft ? descriptor.speculative_layer_count : descriptor.layers.size()))
+        return nullptr;
+    const size_t row = draft ? descriptor.layers.size() + index : index;
+    return row < rows.size() && rows[row] ? rows[row] + id : nullptr;
 }
 
 static bool mapped_ple_embedding_shard(const std::string& name, const TensorData& tensor,
@@ -1051,71 +1015,59 @@ static Result<uint64_t> gr_release_size(const MoeModelDescriptor& descriptor,
     }
     // The strict continuous chain rejects FP8 rather than retaining a CPU
     // execution path. Do not predict its release for that unsupported case.
+    size_t mapped_count = 0;
     for (const auto& entry : weights)
     {
         if (entry.second.dtype == DType::Float8E4M3)
             return uint64_t{0};
+        mapped_count += entry.second.mapped_data != nullptr;
     }
 
-    std::set<std::string> released_names;
-    const auto add = [&](const std::string& name) {
-        const auto found = weights.find(name);
-        if (found != weights.end()
-            && (found->second.dtype == DType::Float32 || found->second.dtype == DType::BFloat16
-                || found->second.dtype == DType::Q8_0))
-            released_names.insert(name);
+    std::vector<const TensorData*> released_weights;
+    released_weights.reserve(1 + descriptor.layers.size() * 8);
+    std::string prefix;
+    std::string key;
+    const auto find = [&](const char* suffix) -> const TensorData* {
+        const auto it = weights.find(key.assign(prefix).append(suffix));
+        return it == weights.end() ? nullptr : &it->second;
+    };
+    const auto add = [&](const char* suffix) {
+        const TensorData* t = find(suffix);
+        if (t && (t->dtype == DType::Float32 || t->dtype == DType::BFloat16 || t->dtype == DType::Q8_0))
+            released_weights.push_back(t);
     };
     add("lm_head.weight");
     for (size_t index = 0; index < descriptor.layers.size(); ++index)
     {
         const LayerDescriptor& layer = descriptor.layers[index];
-        const std::string prefix = "layers." + std::to_string(index) + ".";
+        prefix.assign("layers.").append(std::to_string(index)).append(".");
         if (layer.attention.kind == AttentionKind::GatedDeltaNet)
         {
             for (const char* name : {"attention.delta.qkv.weight", "attention.delta.z.weight",
                                      "attention.delta.beta.weight", "attention.delta.alpha.weight",
                                      "attention.output.weight"})
-                add(prefix + name);
+                add(name);
         }
         else
         {
             // QSA owns its projections internally, so their host copies stay.
-            // Its public attention operator releases only these two norms.
-            add(prefix + "attention.query_norm.weight");
-            add(prefix + "attention.key_norm.weight");
+            add("attention.query_norm.weight");
+            add("attention.key_norm.weight");
         }
-        if (layer.moe.shared_expert_count != 0)
+        if (layer.moe.shared_expert_count)
         {
-            const std::string shared = prefix + "shared_expert.";
-            const auto gate = weights.find(shared + "gate.weight");
-            const auto up = weights.find(shared + "up.weight");
-            const auto down = weights.find(shared + "down.weight");
-            if (gate != weights.end() && up != weights.end() && down != weights.end()
-                && gate->second.dtype == DType::Q8_0 && up->second.dtype == DType::Q8_0
-                && down->second.dtype == DType::Q8_0)
-            {
-                add(shared + "gate.weight");
-                add(shared + "up.weight");
-                add(shared + "down.weight");
-            }
+            const TensorData* gate = find("shared_expert.gate.weight");
+            const TensorData* up = find("shared_expert.up.weight");
+            const TensorData* down = find("shared_expert.down.weight");
+            if (gate && up && down && gate->dtype == DType::Q8_0 && up->dtype == DType::Q8_0 && down->dtype == DType::Q8_0)
+                released_weights.insert(released_weights.end(), {gate, up, down});
         }
     }
 
-    std::map<std::shared_ptr<const uint8_t>, MappedOwner, std::owner_less<std::shared_ptr<const uint8_t>>> owners;
     uint64_t released = 0;
-    for (const auto& entry : weights)
+    for (const TensorData* weight : released_weights)
     {
-        const std::string& name = entry.first;
-        const TensorData& tensor = entry.second;
-        const bool release = released_names.find(name) != released_names.end();
-        if (tensor.mapped_data)
-        {
-            auto& owner = owners[tensor.mapped_data];
-            owner.bytes = std::max(owner.bytes, tensor.mapped_size);
-            owner.retained = owner.retained || !release;
-        }
-        if (!release)
-            continue;
+        const TensorData& tensor = *weight;
         // Match release_storage, not logical tensor dimensions:
         // auxiliary metadata and native non-Q8 blocks are never reclaimed.
         const uint64_t count = tensor.dtype == DType::Float32    ? tensor.float32_data.size()
@@ -1132,151 +1084,129 @@ static Result<uint64_t> gr_release_size(const MoeModelDescriptor& descriptor,
             return total.error();
         released = total.value();
     }
-    for (const auto& entry : owners)
+    if (!mapped_count)
+        return released;
+
+    // A tied embedding or any surviving alias retains the complete owner.
+    std::vector<const TensorData*> mapped;
+    mapped.reserve(mapped_count);
+    for (const auto& entry : weights)
+        if (entry.second.mapped_data)
+            mapped.push_back(&entry.second);
+
+    const std::less<const TensorData*> less;
+    std::sort(released_weights.begin(), released_weights.end(), less);
+    std::sort(mapped.begin(), mapped.end(), [](const TensorData* a, const TensorData* b) {
+        return a->mapped_data.owner_before(b->mapped_data);
+    });
+    for (size_t i = 0; i < mapped.size();)
     {
-        const MappedOwner& state = entry.second;
-        if (!state.retained)
+        const auto& owner = mapped[i]->mapped_data;
+        uint64_t bytes = 0;
+        bool retained = false;
+        do
         {
-            // A tied embedding or any other surviving alias retains the
-            // complete owner, exactly as final host-release accounting does.
-            auto total = checked_add(released, state.bytes, "resident gated residual mapped dense release");
-            if (!total)
-                return total.error();
-            released = total.value();
-        }
+            const TensorData* tensor = mapped[i++];
+            bytes = std::max(bytes, tensor->mapped_size);
+            retained = retained || !std::binary_search(released_weights.begin(), released_weights.end(), tensor, less);
+        } while (i < mapped.size() && !owner.owner_before(mapped[i]->mapped_data));
+        if (retained)
+            continue;
+        auto total = checked_add(released, bytes, "resident gated residual mapped dense release");
+        if (!total)
+            return total.error();
+        released = total.value();
     }
     return released;
 }
 
-static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeModelDescriptor& descriptor,
+static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeModelDescriptor& descriptor, Span<MappedExpert> experts,
                                         ModelMemoryPlan& plan, uint64_t& expert_fixed_size,
                                         uint64_t& max_cache_pair_size)
 {
     const uint32_t expert_host_layers = plan.expert_host_layers;
-    // WeightMapping owns these names for the lifetime of this local aggregation.
-    std::map<StringView, MappedExpertSize> expert_sizes;
+    for (MappedExpert& expert : experts)
+    {
+        expert.total = expert.resident = 0;
+        expert.count = 0;
+    }
+    std::vector<MappedExpert*> rows;
+    if (!experts.empty())
+    {
+        rows.resize(descriptor.layers.size() + descriptor.speculative_layer_count);
+        for (size_t i = 0; i < rows.size(); ++i)
+        {
+            if (i < descriptor.layers.size() && !descriptor.layers[i].moe.expert_count)
+                continue;
+            if (experts.size() < descriptor.expert_count)
+                break;
+            rows[i] = experts.data();
+            experts = experts.subspan(descriptor.expert_count);
+        }
+    }
+    // Only auxiliary prefixes and standalone plans without an index need a tree.
+    Optional<std::map<StringView, MappedExpert>> other;
     for (const auto& entry : weights)
     {
         const std::string& name = entry.first;
         const TensorData& tensor = entry.second;
-        uint64_t bytes = tensor.dtype == DType::Int4
-                             ? int4_storage_bytes(tensor)
-                             : tensor.mapped_size
-                                   + tensor.float32_data.size() * sizeof(float)
-                                   + tensor.bfloat16_data.size() * sizeof(uint16_t)
-                                   + tensor.int64_data.size() * sizeof(int64_t)
-                                   + tensor.int8_data.size()
-                                   + tensor.quantized_data.size()
-                                   + tensor.quantization_scales.size() * sizeof(float)
-                                   + tensor.input_column_indices.size() * sizeof(uint32_t)
-                                   + tensor.mxfp4_blocks.size() + tensor.mxfp4_scales.size();
+        uint64_t file_size = 0;
+        auto stored = tensor_storage_size(tensor, &file_size);
+        if (!stored)
+            return stored.error();
+        uint64_t bytes = stored.value();
         // PLE accesses mapped table rows on demand. Its immutable file pages
         // are reclaimable rather than fixed resident storage. Keep every owned
         // allocation and metadata byte, including when a mapped view coexists.
         const bool paged_ple = mapped_ple_embedding_shard(name, tensor, descriptor) && tensor.mapped_size <= bytes;
         if (paged_ple)
             bytes -= tensor.mapped_size;
-        uint64_t file_size = 0;
-        if (is_deferred_f32_bf16(tensor))
-        {
-            file_size = tensor.element_count() * sizeof(uint16_t);
-            auto total = checked_add(bytes, file_size, "mapped Expert storage");
-            if (!total)
-                return total.error();
-            bytes = total.value();
-        }
-        else if (tensor.mxfp4_file_storage)
-        {
-            const auto& storage = *tensor.mxfp4_file_storage;
-            auto stored = checked_add(storage.blocks_size, storage.secondary_blocks_size, "mapped Expert blocks");
-            if (!stored)
-                return stored.error();
-            stored = checked_add(stored.value(), storage.scales_size, "mapped Expert scales");
-            if (!stored)
-                return stored.error();
-            stored = checked_add(stored.value(), storage.secondary_scales_size, "mapped Expert scales");
-            if (!stored)
-                return stored.error();
-            file_size = stored.value();
-            auto total = checked_add(bytes, file_size, "mapped Expert storage");
-            if (!total)
-                return total.error();
-            bytes = total.value();
-        }
         const size_t marker = name.find(".experts.");
         if (marker != std::string::npos)
         {
             const size_t end = name.find('.', marker + 9);
             if (end == std::string::npos)
                 return Error{ErrorCode::InvalidModel, "invalid canonical Expert tensor name: " + name};
-            MappedExpertSize& expert_size = expert_sizes[StringView(name.data(), end)];
-            auto total = checked_add(expert_size.total, bytes, "mapped Expert weights");
+            uint32_t layer;
+            MappedExpert* expert = expert_slot(name, marker, end, descriptor, rows, layer);
+            if (!expert)
+            {
+                if (!other)
+                    other.emplace();
+                expert = &(*other)[StringView(name.data(), end)];
+            }
+
+            // All per-expert and placement sums are subsets of this checked total.
+            auto total = checked_add(plan.estimated_expert_size, bytes, "mapped Expert weights");
             if (!total)
                 return total.error();
-            expert_size.total = total.value();
-            // Host-placed Experts stay pageable mmap payload and never enter the
-            // GPU Expert cache working set that the device budget must cover.
-            if (expert_tensor_layer_index(name) < expert_host_layers)
-            {
-                auto host_total = checked_add(plan.estimated_host_expert_size, bytes, "host Expert weights");
-                if (!host_total)
-                    return host_total.error();
-                plan.estimated_host_expert_size = host_total.value();
-            }
+            plan.estimated_expert_size = total.value();
+            if (layer < expert_host_layers)
+                plan.estimated_host_expert_size += bytes;
             else
-            {
-                auto gpu_total = checked_add(plan.estimated_gpu_expert_size, bytes, "GPU Expert weights");
-                if (!gpu_total)
-                    return gpu_total.error();
-                plan.estimated_gpu_expert_size = gpu_total.value();
-            }
-            const bool deferred_bf16 = is_deferred_f32_bf16(tensor);
-            const bool mapped_bfloat16 = str_ends_with(name, ".weight")
-                                         && tensor.dtype == DType::BFloat16 && tensor.mapped_data;
-            if (tensor.dtype == DType::MxFp4 || is_qnk_dtype(tensor.dtype) || mapped_bfloat16 || deferred_bf16)
-            {
-                if (tensor.input_column_indices.size()
-                    > std::numeric_limits<uint64_t>::max() / sizeof(uint32_t))
-                {
-                    return Error{ErrorCode::InvalidModel, "Qn_K column-map byte count overflows"};
-                }
-                const uint64_t metadata = static_cast<uint64_t>(tensor.input_column_indices.size())
-                                          * sizeof(uint32_t);
-                auto fixed_metadata = checked_add(expert_fixed_size, metadata,
-                                                  "fixed Qn_K Expert metadata");
-                if (!fixed_metadata)
-                    return fixed_metadata.error();
-                expert_fixed_size = fixed_metadata.value();
-                auto expert_total = checked_add(expert_size.metadata, metadata,
-                                                "Qn_K Expert metadata");
-                if (!expert_total)
-                    return expert_total.error();
-                expert_size.metadata = expert_total.value();
+                plan.estimated_gpu_expert_size += bytes;
 
-                if (metadata > bytes)
-                    return Error{ErrorCode::InvalidModel, "Expert metadata exceeds its storage"};
-                const uint64_t raw_size = mapped_bfloat16
-                                              ? tensor.mapped_size
-                                              : (deferred_bf16 || tensor.mxfp4_file_storage ? file_size : bytes - metadata);
-                if (raw_size > bytes - metadata)
-                    return Error{ErrorCode::InvalidModel, "Expert pageable storage exceeds its byte count"};
-                auto owned = checked_add(expert_fixed_size, bytes - metadata - raw_size,
-                                         "retained Expert allocations");
-                if (!owned)
-                    return owned.error();
-                expert_fixed_size = owned.value();
-                auto raw = checked_add(expert_size.raw, raw_size, "native Expert blocks");
-                if (!raw)
-                    return raw.error();
-                expert_size.raw = raw.value();
-            }
-            else
+            ++expert->count;
+            expert->total += bytes;
+            plan.expert_pair_size = std::max(plan.expert_pair_size, expert->total);
+            const bool mapped = str_ends_with(name, ".weight") && is_mapped_bf16(tensor);
+            if (tensor.dtype != DType::MxFp4 && !is_qnk_dtype(tensor.dtype)
+                && !mapped && !(tensor.dtype == DType::BFloat16 && file_size))
             {
-                auto resident = checked_add(expert_fixed_size, bytes, "fixed Expert storage");
-                if (!resident)
-                    return resident.error();
-                expert_fixed_size = resident.value();
+                expert_fixed_size += bytes;
+                continue;
             }
+
+            const uint64_t metadata = static_cast<uint64_t>(tensor.input_column_indices.size()) * sizeof(uint32_t);
+            if (metadata > bytes)
+                return Error{ErrorCode::InvalidModel, "Expert metadata exceeds its storage"};
+            const uint64_t raw = mapped ? tensor.mapped_size : (file_size ? file_size : bytes - metadata);
+            if (raw > bytes - metadata)
+                return Error{ErrorCode::InvalidModel, "Expert pageable storage exceeds its byte count"};
+            // Column maps stay fixed and are also needed with the cached pair.
+            expert_fixed_size += bytes - raw;
+            expert->resident += raw + metadata;
+            max_cache_pair_size = std::max(max_cache_pair_size, expert->resident);
         }
         else
         {
@@ -1288,25 +1218,6 @@ static Result<void> mapped_weight_sizes(const WeightMapping& weights, const MoeM
             if (!paged_ple)
                 plan.estimated_mapped_dense_size += std::min(tensor.mapped_size, bytes);
         }
-    }
-    for (const auto& entry : expert_sizes)
-    {
-        const MappedExpertSize& expert_size = entry.second;
-        auto total = checked_add(plan.estimated_expert_size, expert_size.total, "mapped Expert weights");
-        if (!total)
-            return total.error();
-        plan.estimated_expert_size = total.value();
-        plan.expert_pair_size = std::max(plan.expert_pair_size, expert_size.total);
-
-        auto resident_metadata = checked_multiply(expert_size.metadata, 2,
-                                                  "resident Qn_K Expert metadata");
-        if (!resident_metadata)
-            return resident_metadata.error();
-        auto resident_pair = checked_add(expert_size.raw, resident_metadata.value(),
-                                         "resident Qn_K Expert pair");
-        if (!resident_pair)
-            return resident_pair.error();
-        max_cache_pair_size = std::max(max_cache_pair_size, resident_pair.value());
     }
     plan.expert_pair_resident_size = plan.expert_pair_size;
     plan.estimated_expert_resident_size = plan.estimated_expert_size;
@@ -1401,7 +1312,7 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& descriptor, 
                                           bool use_vulkan_dense,
                                           uint64_t available_memory_size,
                                           const WeightMapping* weights,
-                                          bool use_vulkan_attention)
+                                          bool use_vulkan_attention, Span<MappedExpert> experts)
 {
     const bool reserve_cpu_packed_weights = has_flag(opt.optimization_flags, OptimizationCpuPackedWeights);
     if (opt.expert_memory_mode != ExpertMemoryMode::Auto
@@ -1443,7 +1354,7 @@ Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescriptor& descriptor, 
     {
         if (reserve_cpu_packed_weights)
             return Error{ErrorCode::UnsupportedModel, "native imported weights require OptimizationCpuPackedWeights to be clear"};
-        auto sizes = mapped_weight_sizes(*weights, descriptor, plan,
+        auto sizes = mapped_weight_sizes(*weights, descriptor, experts, plan,
                                          expert_fixed_size,
                                          max_cache_pair_size);
         if (!sizes)

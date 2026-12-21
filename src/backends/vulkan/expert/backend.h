@@ -3,10 +3,14 @@
 
 #include "engine/expertbackend.h"
 #include "backends/vulkan/vulkan.h"
+#include "backends/vulkan/expert/ffn_region.h"
 #include "storage/expertcache_victim.h"
+#include "storage/expertresidency.h"
 #include "ncnn/moe/compat.h"
 
 #if NCNN_MOE_WITH_VULKAN
+#include "backends/vulkan/core/tensor.h"
+#include "backends/vulkan/linear/qnk.h"
 #include <mat.h>
 
 #include <array>
@@ -33,8 +37,8 @@ namespace moe {
 
 #if NCNN_MOE_WITH_VULKAN
 class VulkanContext;
+struct VkTransferSlot;
 class Mxfp4Expert_vulkan;
-class QnkExpert_vulkan;
 class Bfloat16Expert_vulkan;
 class Float8Expert_vulkan;
 class VkWeightBatch;
@@ -79,7 +83,7 @@ private:
     {
         std::shared_ptr<ncnn::VkBlobAllocator> weight_allocator;
         ncnn::VkMat data;
-        std::shared_ptr<const void> residency_token;
+        ResidencyRegistration residency_token{true};
         std::shared_ptr<Mxfp4Expert_vulkan> operation;
         uint64_t size = 0;
         // MXFP4 keeps separate block/scale segments so the device operation can
@@ -197,10 +201,16 @@ public:
     size_t prepare_demand_batch(Span<const ExpertDemandRequest> requests,
                                 Span<std::shared_ptr<const void>> pins) override;
 
-    std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(Span<const ExpertDemandRequest> requests) override;
+    std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(Span<const ExpertDemandRequest> requests,
+                                                               std::unique_ptr<ExpertDemandSubmission> idle = {}) override;
     void set_residency_coordinator(std::shared_ptr<ExpertResidencyCoordinator> coordinator) override;
 
-    std::unique_ptr<ExpertSubmission> submit_batch(Span<const ExpertRequest> requests) override;
+    std::unique_ptr<ExpertSubmission> submit_batch(Span<const ExpertRequest> requests) override
+    {
+        return submit_batch(requests, {});
+    }
+    std::unique_ptr<ExpertSubmission> submit_batch(Span<const ExpertRequest> requests,
+                                                   std::unique_ptr<ExpertSubmission> idle) override;
 
     void wait_for_background_work() override;
 
@@ -220,15 +230,26 @@ public:
 private:
     static uint64_t reclaim_vram_callback(uint64_t target, void* userdata);
     uint64_t reclaim_vram(uint64_t target);
-    enum class ArcList
+    struct Entry;
+
+    // The key stays in the same node across resident and ghost lists.
+    struct ArcNode
     {
-        Recent,
-        Frequent
+        explicit ArcNode(const std::string& name)
+            : key(name)
+        {
+        }
+
+        std::string key;
+        std::shared_ptr<Entry> entry;
+        uint64_t size = 0;
+        bool frequent = false;
     };
+    typedef std::list<ArcNode> ArcList;
 
     struct Entry
     {
-        std::string key;
+        std::string source_key;
         // Submissions may outlive the backend; release operators before their allocator.
         std::shared_ptr<ncnn::VkBlobAllocator> weight_allocator;
         std::shared_ptr<Mxfp4Expert_vulkan> operation;
@@ -236,11 +257,9 @@ private:
         std::shared_ptr<Bfloat16Expert_vulkan> bfloat16_operation;
         std::shared_ptr<Float8Expert_vulkan> float8_operation;
         std::shared_ptr<const void> device_source_pin;
-        std::shared_ptr<const void> residency_token;
-        uint64_t size = 0;
+        ResidencyRegistration residency_token{true};
         uint32_t residency_group = 0;
-        ArcList list = ArcList::Recent;
-        std::list<std::string>::iterator position;
+        ArcList::iterator position;
     };
 
     struct Selection
@@ -251,12 +270,21 @@ private:
 
     struct WorkItem
     {
-        std::vector<ExpertRequest> client_requests;
+        // Keep caller destinations separate until the entire submission can commit.
+        struct Target
+        {
+            ActivationBuffer* output;
+            DeviceTensor_vulkan* device_output;
+            ActivationBuffer* aggregate;
+            uint8_t* completed;
+            ActivationBuffer host;
+            DeviceTensor_vulkan device;
+            uint8_t routed;
+        };
+
         std::vector<ExpertRequest> requests;
-        std::vector<ActivationBuffer> private_outputs;
-        std::vector<std::shared_ptr<DeviceTensor_vulkan>> private_device_outputs;
+        std::vector<Target> targets;
         ActivationBuffer private_aggregation;
-        std::vector<uint8_t> private_route_completed;
         std::vector<Selection> selected;
         std::vector<Selection> dispatch;
         std::vector<const Bfloat16Expert_vulkan*> bfloat16_experts;
@@ -264,6 +292,13 @@ private:
         std::vector<const QnkExpert_vulkan*> qnk_experts;
         std::vector<const ActivationBuffer*> inputs;
         std::vector<ActivationBuffer*> outputs;
+        std::vector<uint32_t> input_rows;
+        std::vector<ncnn::VkMat> storage;
+        std::vector<ncnn::VkMat> views;
+        std::vector<QnkExpert_vulkan::PhaseScratch> phases;
+        std::vector<ncnn::VkMat> bindings;
+        std::vector<ResidentFfnRegion_vulkan::Output> results;
+        std::vector<ncnn::vk_constant_type> constants;
         std::vector<ExpertStatus> planned;
         std::vector<ExpertStatus> final;
         Mutex mutex;
@@ -274,13 +309,9 @@ private:
         void clear_references() noexcept;
     };
 
-    std::shared_ptr<WorkItem> acquire_work_item();
-
     class Submission final : public ExpertSubmission
     {
     public:
-        explicit Submission(std::shared_ptr<WorkItem> _work);
-
         ~Submission() override;
 
         Span<const ExpertStatus> reservations() const noexcept override;
@@ -291,38 +322,16 @@ private:
         bool commit() override;
 
         void abort() noexcept override;
+        bool recycle() noexcept override;
+
+        std::shared_ptr<WorkItem> work;
 
     private:
         void wait_completion();
 
-        std::shared_ptr<WorkItem> work;
         bool waited = false;
         bool committed = false;
         bool aborted = false;
-    };
-
-    struct DemandWork
-    {
-        std::vector<std::string> keys;
-        std::vector<TensorData> biases;
-        std::vector<ExpertDemandRequest> requests;
-        std::vector<std::shared_ptr<const void>> pins;
-        Mutex mutex;
-        ConditionVariable completed;
-        size_t prefix = 0;
-        bool done = false;
-        bool aborted = false;
-    };
-    class DemandSubmission final : public ExpertDemandSubmission
-    {
-    public:
-        explicit DemandSubmission(std::shared_ptr<DemandWork> work);
-        ~DemandSubmission() override;
-        size_t wait(Span<std::shared_ptr<const void>> pins) override;
-        void abort() noexcept override;
-
-    private:
-        std::shared_ptr<DemandWork> work;
     };
 
     struct PendingAdmission
@@ -330,10 +339,10 @@ private:
         std::string key;
         std::shared_ptr<const TensorData> gate_up;
         std::shared_ptr<const TensorData> down;
-        std::shared_ptr<const TensorData> gate_up_bias;
-        std::shared_ptr<const TensorData> down_bias;
+        std::unique_ptr<TensorData> gate_up_bias;
+        std::unique_ptr<TensorData> down_bias;
         std::shared_ptr<const TensorData> up;
-        std::shared_ptr<const TensorData> up_bias;
+        std::unique_ptr<TensorData> up_bias;
         float activation_limit = 0.0f;
         ExpertActivation activation = ExpertActivation::GptOssSwiGlu;
         bool interleaved_gate_up_rows = false;
@@ -341,14 +350,33 @@ private:
         uint64_t size = 0;
     };
 
-    bool make_admission(const ExpertDemandRequest& request, PendingAdmission& admission) const;
-    void enqueue_admission(PendingAdmission admission);
-    bool prepare_admission(PendingAdmission admission, std::shared_ptr<const void>& pin);
-    std::shared_ptr<Entry> create_entry(const PendingAdmission& admission, VkWeightBatch* upload_batch);
-    bool install_entry_locked(std::shared_ptr<Entry>& entry);
+    class DemandSubmission final : public ExpertDemandSubmission
+    {
+    public:
+        ~DemandSubmission() override;
+        size_t wait(Span<std::shared_ptr<const void>> pins) override;
+        void abort() noexcept override;
+        bool recycle() noexcept override;
 
-    typedef std::list<ExpertKeySize> GhostList;
-    typedef std::unordered_map<std::string, GhostList::iterator> GhostIndex;
+        std::vector<PendingAdmission> candidates;
+        std::vector<std::shared_ptr<const void>> pins;
+        Mutex mutex;
+        ConditionVariable completed;
+        size_t prefix = 0;
+        bool done = true;
+        bool aborted = false;
+        bool idle = true;
+    };
+
+    bool make_admission(const ExpertDemandRequest& request, PendingAdmission& admission) const;
+    size_t make_candidates(Span<const ExpertDemandRequest> requests, std::vector<PendingAdmission>& candidates) const;
+    size_t prepare_batch(Span<const PendingAdmission> candidates, Span<std::shared_ptr<const void>> pins,
+                         bool retry_single = true);
+    void enqueue_admission(PendingAdmission admission);
+    void recycle_entries();
+    std::shared_ptr<Entry> create_entry(const PendingAdmission& admission);
+    bool install_entry_locked(const PendingAdmission& admission, const std::shared_ptr<Entry>& entry);
+    std::shared_ptr<Entry> find_entry_locked(StringView key) const;
 
     static bool route_aggregation_enabled(Span<const ExpertRequest> requests,
                                           Span<const Selection> selected,
@@ -363,12 +391,6 @@ private:
                                       ActivationBuffer* aggregated_output,
                                       uint32_t aggregated_token_count);
 
-    static bool build_ra_meta(Span<const ExpertRequest> requests,
-                              Span<const Selection> selected,
-                              std::vector<uint32_t>& offsets,
-                              std::vector<uint32_t>& rows,
-                              std::vector<float>& weights);
-
     static uint64_t mxfp4_bytes(const TensorData& tensor);
 
     static uint64_t qnk_bytes(const TensorData& tensor);
@@ -377,44 +399,23 @@ private:
 
     static uint64_t tensor_bytes(const TensorData* tensor);
 
-    void touch_locked(Entry& entry, bool repeated);
-
-    static void erase_ghost_entry(GhostIndex& index, GhostList& list, uint64_t& size, const std::string& key);
-
-    void erase_ghost_locked(const std::string& key);
-
-    void add_ghost_locked(const Entry& entry);
-
-    static void trim_ghost_front(GhostIndex& index, GhostList& list, uint64_t& size);
-
-    void trim_ghosts_locked();
-
     uint64_t arc_delta(uint64_t required, uint64_t numerator, uint64_t denominator) const;
 
-    bool consume_ghost_locked(const std::string& key, uint64_t required, bool& promote, bool& from_frequent);
-
-    std::shared_ptr<Entry> find_victim_locked(const std::list<std::string>& list, uint32_t residency_group);
+    Entry* find_victim_locked(const ArcList& list, uint32_t residency_group);
 
     bool evict_one_locked(bool incoming_from_frequent, uint32_t incoming_group, uint64_t required);
 
-    bool forward_batch(Span<const ExpertRequest> requests, Span<const Selection> selected);
-
-    bool forward_bfloat16_batch(WorkItem& work, Span<const ExpertRequest> requests,
-                                Span<const Selection> selected);
-
-    bool forward_float8_batch(WorkItem& work, Span<const ExpertRequest> requests,
-                              Span<const Selection> selected);
-
-    bool forward_qnk_batch(WorkItem& work, Span<const ExpertRequest> requests,
-                           Span<const Selection> selected);
-    bool forward_device_batch(Span<const ExpertRequest> requests,
-                              Span<const Selection> selected);
+    bool forward_batch(WorkItem& work, Span<const Selection> selected);
+    bool forward_host_batch(WorkItem& work, Span<const Selection> selected);
+    bool forward_device_batch(WorkItem& work, Span<const Selection> selected);
+    bool record_grouped(WorkItem& work, Span<const Selection> selected, const ncnn::VkMat& input,
+                        VkTransferSlot& slot, uint64_t& dispatches);
 
     void execute_work_item(const std::shared_ptr<WorkItem>& work);
 
     void execution_loop();
 
-    void finish_admission_locked();
+    bool pending_locked(StringView key) const;
 
     void worker_loop();
     void demand_loop();
@@ -429,7 +430,10 @@ private:
     std::shared_ptr<ncnn::VkBlobAllocator> expert_weight_allocator;
     std::unique_ptr<VkStagingAllocator> admission_staging_allocator;
     uint64_t reclaim_id = 0;
-    ncnn::Mat admission_upload_scratch;
+    // All admissions share one batch under admission_mutex.
+    std::unique_ptr<VkWeightBatch> upload;
+    std::vector<std::shared_ptr<Entry>> spare_entries;
+    std::vector<std::shared_ptr<Entry>> retired;
     std::shared_ptr<ncnn::Pipeline> indexed_pipeline;
     std::shared_ptr<ncnn::Pipeline> input_gather_pipeline;
     std::shared_ptr<ncnn::Pipeline> route_aggregation_pipeline;
@@ -447,27 +451,28 @@ private:
     bool stopping = false;
     uint32_t foreground_depth = 0;
     uint32_t admission_drain_waiters = 0;
-    std::deque<PendingAdmission> pending;
+    typedef std::list<PendingAdmission> PendingList;
+    PendingList pending;
+    std::unordered_map<StringView, PendingList::iterator, StringViewHash> pending_keys;
+    // One upload owns the keys for the duration of admission_mutex.
+    std::vector<StringView> active_keys;
     // Only the pool's final owner may recycle a submission's private storage.
-    std::vector<std::shared_ptr<WorkItem>> execution_scratch;
+    std::array<std::shared_ptr<WorkItem>, 4> execution_scratch;
     std::deque<std::shared_ptr<WorkItem>> execution_pending;
-    std::deque<std::shared_ptr<DemandWork>> demand_pending;
+    // The caller owns the handle. Its destructor drains a queued upload.
+    std::deque<DemandSubmission*> demand_pending;
     uint32_t demand_active = 0;
     std::shared_ptr<ExpertResidencyCoordinator> residency_coordinator;
-    std::unordered_set<std::string> pending_keys;
     uint64_t pending_size = 0;
-    uint32_t active_admissions = 0;
-    std::unordered_map<std::string, std::shared_ptr<Entry>> entries;
+    ArcList recent;
+    ArcList frequent;
+    ArcList recent_ghost;
+    ArcList frequent_ghost;
+    std::unordered_map<StringView, ArcList::iterator, StringViewHash> entries;
     std::vector<std::shared_ptr<Entry>> retired_entries;
-    std::list<std::string> recent;
-    std::list<std::string> frequent;
     uint64_t recent_size = 0;
     uint64_t frequent_size = 0;
     uint64_t recent_target_size = 0;
-    GhostList recent_ghost;
-    GhostList frequent_ghost;
-    GhostIndex recent_ghost_index;
-    GhostIndex frequent_ghost_index;
     uint64_t recent_ghost_size = 0;
     uint64_t frequent_ghost_size = 0;
     std::vector<uint64_t> residency_group_sizes;

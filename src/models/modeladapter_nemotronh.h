@@ -1,12 +1,12 @@
 #ifndef NCNN_MOE_MODELS_MODELADAPTER_NEMOTRONH_H
 #define NCNN_MOE_MODELS_MODELADAPTER_NEMOTRONH_H
 
-#include "ncnn/moe/modeladapter.h"
+#include "modeladapter.h"
 
 namespace ncnn {
 namespace moe {
 
-class NemotronHModelAdapter final : public ModelAdapter
+class NemotronHModelAdapter final : public BuiltinAdapter
 {
 public:
     NCNN_MOE_NODISCARD bool can_load(const ModelManifest& manifest) const override;

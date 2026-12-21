@@ -1,4 +1,5 @@
 #include "gguf.h"
+#include "kernels/qnk.h"
 #include "ncnn/moe/platform.h"
 #include "ncnn/moe/compat.h"
 
@@ -261,50 +262,50 @@ struct ParsedGguf
     std::vector<std::pair<std::string, GgufTensorInfo>> tensors;
 };
 
-static Result<std::pair<DType, std::pair<uint64_t, uint64_t>>> tensor_encoding(uint64_t type)
+Optional<DType> gguf_dtype(uint32_t type) noexcept
 {
-    typedef std::pair<DType, std::pair<uint64_t, uint64_t>> Encoding;
     switch (type)
     {
-    case 0: return Encoding{DType::Float32, {1, 4}};
-    case 1: return Encoding{DType::Float16, {1, 2}};
-    case 2: return Encoding{DType::Q4_0, {32, 18}};
-    case 3: return Encoding{DType::Q4_1, {32, 20}};
-    case 6: return Encoding{DType::Q5_0, {32, 22}};
-    case 7: return Encoding{DType::Q5_1, {32, 24}};
-    case 8: return Encoding{DType::Q8_0, {32, 34}};
-    case 10: return Encoding{DType::Q2K, {256, 84}};
-    case 11: return Encoding{DType::Q3K, {256, 110}};
-    case 12: return Encoding{DType::Q4K, {256, 144}};
-    case 13: return Encoding{DType::Q5K, {256, 176}};
-    case 14: return Encoding{DType::Q6K, {256, 210}};
-    case 15: return Encoding{DType::Q8K, {256, 292}};
-    case 16: return Encoding{DType::IQ2XXS, {256, 66}};
-    case 17: return Encoding{DType::IQ2XS, {256, 74}};
-    case 18: return Encoding{DType::IQ3XXS, {256, 98}};
-    case 19: return Encoding{DType::IQ1S, {256, 50}};
-    case 21: return Encoding{DType::IQ3S, {256, 110}};
-    case 22: return Encoding{DType::IQ2S, {256, 82}};
-    case 29: return Encoding{DType::IQ1M, {256, 56}};
-    case 34: return Encoding{DType::TQ1_0, {256, 54}};
-    case 35: return Encoding{DType::TQ2_0, {256, 66}};
-    case 41: return Encoding{DType::Q1_0, {128, 18}};
-    case 42: return Encoding{DType::Q2_0, {64, 18}};
-    case 20: return Encoding{DType::IQ4NL, {32, 18}};
-    case 23: return Encoding{DType::IQ4XS, {256, 136}};
-    case 26: return Encoding{DType::Int32, {1, 4}};
-    case 30: return Encoding{DType::BFloat16, {1, 2}};
-    case 39: return Encoding{DType::MxFp4, {32, 17}};
-    case 40: return Encoding{DType::NvFp4, {64, 36}};
-    default: return Error{ErrorCode::UnsupportedModel, "unsupported GGUF tensor type: " + std::to_string(type)};
+    case 0: return DType::Float32;
+    case 1: return DType::Float16;
+    case 2: return DType::Q4_0;
+    case 3: return DType::Q4_1;
+    case 6: return DType::Q5_0;
+    case 7: return DType::Q5_1;
+    case 8: return DType::Q8_0;
+    case 10: return DType::Q2K;
+    case 11: return DType::Q3K;
+    case 12: return DType::Q4K;
+    case 13: return DType::Q5K;
+    case 14: return DType::Q6K;
+    case 15: return DType::Q8K;
+    case 16: return DType::IQ2XXS;
+    case 17: return DType::IQ2XS;
+    case 18: return DType::IQ3XXS;
+    case 19: return DType::IQ1S;
+    case 20: return DType::IQ4NL;
+    case 21: return DType::IQ3S;
+    case 22: return DType::IQ2S;
+    case 23: return DType::IQ4XS;
+    case 26: return DType::Int32;
+    case 29: return DType::IQ1M;
+    case 30: return DType::BFloat16;
+    case 34: return DType::TQ1_0;
+    case 35: return DType::TQ2_0;
+    case 39: return DType::MxFp4;
+    case 40: return DType::NvFp4;
+    case 41: return DType::Q1_0;
+    case 42: return DType::Q2_0;
+    default: return {};
     }
 }
 
-static Result<ParsedGguf> parse_gguf(const FilePath& path)
+static Result<ParsedGguf> parse_gguf(const FilePath& path, uint32_t file_id)
 {
     uint64_t file_size = 0;
     if (!fs_file_size(path, &file_size))
         return Error{ErrorCode::IoError, "cannot inspect GGUF file: " + path.string()};
+    const WeightFile file(path, file_id);
     GgufReader reader(path, file_size);
     std::array<char, 4> magic{};
     uint64_t version = 0;
@@ -344,7 +345,7 @@ static Result<ParsedGguf> parse_gguf(const FilePath& path)
     for (uint64_t i = 0; i < tensor_count; ++i)
     {
         GgufTensorInfo tensor;
-        tensor.path = path;
+        tensor.path = file;
         std::string name;
         uint64_t dimensions = 0;
         if (!reader.read_string(name, 1024) || !reader.read_unsigned(dimensions, 4))
@@ -352,7 +353,6 @@ static Result<ParsedGguf> parse_gguf(const FilePath& path)
         if (name.empty() || name.find('\0') != std::string::npos || dimensions == 0 || dimensions > 4)
             return Error{ErrorCode::InvalidModel, "invalid GGUF tensor name or dimension count: " + path.string()};
         uint64_t elements = 1;
-        uint64_t contiguous_dimension = 0;
         for (uint64_t dimension = 0; dimension < dimensions; ++dimension)
         {
             uint64_t extent = 0;
@@ -361,25 +361,29 @@ static Result<ParsedGguf> parse_gguf(const FilePath& path)
             if (extent == 0 || extent > std::numeric_limits<uint32_t>::max() || elements > std::numeric_limits<uint64_t>::max() / extent)
                 return Error{ErrorCode::InvalidModel, "invalid GGUF tensor shape: " + name};
             elements *= extent;
-            if (dimension == 0)
-                contiguous_dimension = extent;
             tensor.shape.push_back(static_cast<uint32_t>(extent));
         }
         std::reverse(tensor.shape.begin(), tensor.shape.end());
         uint64_t type = 0;
         if (!reader.read_unsigned(type, 4) || !reader.read_unsigned(tensor.offset, 8))
             return reader.error();
-        auto encoding = tensor_encoding(type);
-        if (!encoding)
-            return encoding.error();
-        tensor.dtype = encoding.value().first;
-        tensor.ggml_type = static_cast<uint32_t>(type);
-        const uint32_t block_size = encoding.value().second.first;
-        const size_t block_bytes = encoding.value().second.second;
-        if (contiguous_dimension % block_size != 0 || elements / block_size > std::numeric_limits<uint64_t>::max() / block_bytes
-            || tensor.offset % alignment != 0)
+        const auto dtype = gguf_dtype(static_cast<uint32_t>(type));
+        if (!dtype)
+            return Error{ErrorCode::UnsupportedModel, "unsupported GGUF tensor type: " + std::to_string(type)};
+        tensor.dtype = *dtype;
+        if (is_qnk_dtype(*dtype) || *dtype == DType::MxFp4)
+        {
+            const uint32_t columns = tensor.shape.back();
+            tensor.size = block_storage_bytes(*dtype, elements / columns, columns);
+        }
+        else
+        {
+            const uint32_t bytes = *dtype == DType::Float32 || *dtype == DType::Int32 ? 4 : 2;
+            if (elements <= std::numeric_limits<uint64_t>::max() / bytes)
+                tensor.size = elements * bytes;
+        }
+        if (!tensor.size || tensor.offset % alignment != 0)
             return Error{ErrorCode::InvalidModel, "invalid GGUF quantized shape or tensor offset: " + name};
-        tensor.size = elements / block_size * block_bytes;
         parsed.tensors.emplace_back(std::move(name), std::move(tensor));
     }
     const uint64_t padding = reader.offset() % alignment == 0 ? 0 : alignment - reader.offset() % alignment;
@@ -510,7 +514,11 @@ Result<GgufArchive> GgufArchive::open(const FilePath& root_or_file)
     auto discovered = discover_gguf(absolute);
     if (!discovered)
         return discovered.error();
-    auto initial = parse_gguf(discovered.value());
+    uint32_t split_count = 0;
+    uint32_t split_index = 0;
+    const std::string filename = discovered.value().filename().string();
+    const bool numbered = gguf_split(filename, split_count, nullptr, &split_index);
+    auto initial = parse_gguf(discovered.value(), numbered && split_index ? split_index - 1 : 0);
     if (!initial)
         return initial.error();
     const auto count_value = metadata_integer(initial.value(), "split.count");
@@ -519,10 +527,6 @@ Result<GgufArchive> GgufArchive::open(const FilePath& root_or_file)
     const uint64_t count = count_value.value_or(1);
     if (count == 0 || count > 99999)
         return Error{ErrorCode::InvalidModel, "invalid GGUF split.count"};
-    const std::string filename = discovered.value().filename().string();
-    uint32_t split_index = 0;
-    uint32_t split_count = 0;
-    const bool numbered = gguf_split(filename, split_count, nullptr, &split_index);
     uint64_t selected_index = 0;
     if (numbered)
     {
@@ -551,7 +555,7 @@ Result<GgufArchive> GgufArchive::open(const FilePath& root_or_file)
             shard_name.replace(filename.size() - 19, 5, std::string(5 - number.size(), '0') + number);
             path = path.parent_path() / shard_name;
         }
-        auto shard = index == selected_index ? std::move(initial) : parse_gguf(path);
+        auto shard = index == selected_index ? std::move(initial) : parse_gguf(path, static_cast<uint32_t>(index));
         if (!shard)
             return shard.error();
         const ParsedGguf& parsed = shard.value();

@@ -1,4 +1,5 @@
 #include "expertbackend.h"
+#include "backends/vulkan/core/tensor.h"
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>
@@ -153,7 +154,8 @@ private:
     bool aborted = false;
 };
 
-std::unique_ptr<ExpertDemandSubmission> ExpertBackend::begin_demand_batch(Span<const ExpertDemandRequest> requests)
+std::unique_ptr<ExpertDemandSubmission> ExpertBackend::begin_demand_batch(Span<const ExpertDemandRequest> requests,
+                                                                          std::unique_ptr<ExpertDemandSubmission>)
 {
     std::vector<std::shared_ptr<const void>> pins(requests.size());
     size_t prepared = prepare_demand_batch(requests, pins);
@@ -208,7 +210,8 @@ public:
     size_t prepare_demand_batch(Span<const ExpertDemandRequest> requests,
                                 Span<std::shared_ptr<const void>> pins) override;
 
-    std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(Span<const ExpertDemandRequest> requests) override;
+    std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(Span<const ExpertDemandRequest> requests,
+                                                               std::unique_ptr<ExpertDemandSubmission> idle = {}) override;
 
     void set_residency_coordinator(std::shared_ptr<ExpertResidencyCoordinator> coordinator) override;
 
@@ -373,7 +376,8 @@ size_t MultiDeviceExpertBackend::prepare_demand_batch(Span<const ExpertDemandReq
     return prepared;
 }
 
-std::unique_ptr<ExpertDemandSubmission> MultiDeviceExpertBackend::begin_demand_batch(Span<const ExpertDemandRequest> requests)
+std::unique_ptr<ExpertDemandSubmission> MultiDeviceExpertBackend::begin_demand_batch(Span<const ExpertDemandRequest> requests,
+                                                                                     std::unique_ptr<ExpertDemandSubmission>)
 {
     auto work = std::unique_ptr<MultiDeviceExpertDemandSubmission>(new MultiDeviceExpertDemandSubmission(requests.size()));
     if (backends.empty()) return work;

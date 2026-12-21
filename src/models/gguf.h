@@ -62,11 +62,12 @@ struct GgufMetadataValue
     bool operator!=(const GgufMetadataValue& other) const;
 };
 
+NCNN_MOE_NODISCARD Optional<DType> gguf_dtype(uint32_t type) noexcept;
+
 struct GgufTensorInfo
 {
-    FilePath path;
+    WeightFile path;
     DType dtype = DType::Float32;
-    uint32_t ggml_type = 0;
     // GGUF stores the contiguous dimension first; runtime shapes reverse it.
     std::vector<uint32_t> shape;
     uint64_t offset = 0;

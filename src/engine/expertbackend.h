@@ -99,8 +99,8 @@ struct ExpertRequest
     std::shared_ptr<const DeviceTensor_vulkan> device_input;
     Span<const ExpertRoute> device_routes;
     // Optional completed FP32 output, published only by successful commit().
-    // Unsupported backends return a host output and publish an empty pointer.
-    std::shared_ptr<DeviceTensor_vulkan>* device_output = nullptr;
+    // Unsupported backends return a host output and clear the device view.
+    DeviceTensor_vulkan* device_output = nullptr;
     // Explicit logical shape permits device execution without allocating a
     // gathered host tensor. Legacy callers can continue providing input only.
     size_t input_rows = 0;
@@ -167,6 +167,12 @@ public:
     // Idempotent cancellation prevents later pin publication. The submission
     // must drain any in-flight upload before releasing its request ownership.
     virtual void abort() noexcept = 0;
+
+    // After wait(), drop the duplicate pins before reusing the handle.
+    virtual bool recycle() noexcept
+    {
+        return false;
+    }
 };
 
 class ExpertSubmission
@@ -199,6 +205,13 @@ public:
 
     // abort() makes the submission non-publishable and is idempotent.
     virtual void abort() noexcept = 0;
+
+    // After wait and commit or abort, release all borrowed inputs. A recycled
+    // handle can only be passed back to the backend or destroyed.
+    virtual bool recycle() noexcept
+    {
+        return false;
+    }
 };
 
 class ExpertBackend
@@ -243,7 +256,8 @@ public:
     // Begin one bounded upload wave without requiring the caller to wait for
     // it before submitting independent resident work. The default preserves
     // synchronous backends; asynchronous backends copy the request ownership.
-    NCNN_MOE_NODISCARD virtual std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(Span<const ExpertDemandRequest> requests);
+    NCNN_MOE_NODISCARD virtual std::unique_ptr<ExpertDemandSubmission> begin_demand_batch(Span<const ExpertDemandRequest> requests,
+                                                                                          std::unique_ptr<ExpertDemandSubmission> idle = {});
 
     virtual void set_residency_coordinator(std::shared_ptr<ExpertResidencyCoordinator> coordinator)
     {
@@ -251,6 +265,14 @@ public:
     }
 
     NCNN_MOE_NODISCARD virtual std::unique_ptr<ExpertSubmission> submit_batch(Span<const ExpertRequest> requests) = 0;
+
+    // A completed handle carries no input leases. Backends that cannot reuse
+    // it return a fresh submission with the same publication guarantees.
+    NCNN_MOE_NODISCARD virtual std::unique_ptr<ExpertSubmission> submit_batch(Span<const ExpertRequest> requests,
+                                                                              std::unique_ptr<ExpertSubmission> /*idle*/)
+    {
+        return submit_batch(requests);
+    }
 
     // Suspend background device-weight admission while the foreground
     // executor owns the Vulkan submission path. The cache may continue to

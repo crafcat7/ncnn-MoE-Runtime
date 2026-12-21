@@ -60,8 +60,7 @@ static int test_reserve_graph()
     TEST_CHECK(slot_size && slot_size.value() == 64 && !allocated && resources.generation == 1);
 #if NCNN_MOE_WITH_VULKAN
     // Force the first planning allocation to fail before touching the arena.
-    model.net.layers.resize(1);
-    model.net.order.push_back(0);
+    model.net.layer_plans.resize(1);
     bool failed = false;
     try
     {

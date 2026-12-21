@@ -140,6 +140,15 @@ NCNN_MOE_NODISCARD inline bool make_attention_decode_plan(const AttentionDecodeC
 NCNN_MOE_NODISCARD AttentionDecodeCapabilities query_attention_decode_capabilities(const ncnn::GpuInfo& info);
 NCNN_MOE_NODISCARD uint32_t query_attention_device_parallelism(const ncnn::GpuInfo& info);
 
+// ncnn copies push constants during recording. Keep only their host storage
+// across dispatches. Each caller writes every word before recording.
+inline std::vector<ncnn::vk_constant_type>& attention_constants(size_t count)
+{
+    static thread_local std::vector<ncnn::vk_constant_type> values;
+    values.resize(count);
+    return values;
+}
+
 class AttentionDecodeVulkan
 {
 public:
@@ -147,7 +156,7 @@ public:
                                    const ncnn::Option& option,
                                    const AttentionDecodePlan& plan);
 
-    // Caller owns command submission and retains workspace through completion.
+    // The caller retains the partial result until both dispatches finish.
     NCNN_MOE_NODISCARD bool record(const AttentionDecodePlan& plan,
                                    const ncnn::VkMat& query,
                                    const ncnn::VkMat& key,
@@ -158,13 +167,12 @@ public:
                                    ncnn::VkMat& output,
                                    ncnn::VkCompute& command,
                                    ncnn::VkAllocator* allocator,
-                                   std::vector<ncnn::VkMat>& workspace) const;
+                                   ncnn::VkMat& partial) const;
 
 private:
     std::shared_ptr<VulkanContext> context;
     std::shared_ptr<ncnn::Pipeline> matrix_pipeline;
     std::shared_ptr<ncnn::Pipeline> reduce_pipeline;
-    AttentionDecodePlan pipeline_plan;
 };
 
 #endif // NCNN_MOE_WITH_VULKAN

@@ -26,7 +26,7 @@ std::shared_ptr<ncnn::Pipeline> residual_pipeline(const std::shared_ptr<VulkanCo
     const auto& limits = context->device()->info.physicalDeviceProperties().limits;
     if (limits.maxPerStageDescriptorStorageBuffers < 7 || limits.maxDescriptorSetStorageBuffers < 7)
         return {};
-    std::vector<ncnn::vk_specialization_type> specs(1);
+    ncnn::vk_specialization_type specs[1] = {};
     specs[0].u32 = ple_encoding;
     std::shared_ptr<ncnn::Pipeline> pipe;
     (void)create_pipeline(context, residual_ple_shader,

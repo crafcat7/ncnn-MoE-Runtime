@@ -26,6 +26,7 @@ class RecurrentWork_vulkan;
 class Mamba2_vulkan;
 class VulkanContext;
 struct LayerCache;
+struct RecurrentSnapshot;
 struct TensorData;
 
 struct GatedDeltaBatchEntry_vulkan
@@ -60,8 +61,7 @@ public:
                                                        size_t recorded_rows) noexcept;
     void complete_transaction() noexcept;
     NCNN_MOE_NODISCARD bool has_active_transaction() const noexcept;
-    NCNN_MOE_NODISCARD bool prepare_cpu_state(const std::vector<float>& convolution,
-                                              const std::vector<float>& recurrent);
+    NCNN_MOE_NODISCARD bool prepare_cpu_state(const RecurrentSnapshot& state);
     NCNN_MOE_NODISCARD bool download(std::vector<float>& convolution,
                                      std::vector<float>& recurrent) const;
     NCNN_MOE_NODISCARD uint64_t allocated_bytes() const noexcept;
@@ -100,6 +100,7 @@ class RecurrentWork_vulkan
 {
 public:
     RecurrentWork_vulkan();
+    RecurrentWork_vulkan(RecurrentWork_vulkan&& other) noexcept;
     ~RecurrentWork_vulkan();
     // Publish recurrent state and logical token counts only after a successful wait.
     NCNN_MOE_NODISCARD bool commit() noexcept;
@@ -113,8 +114,6 @@ public:
 #endif
 
 private:
-    RecurrentWork_vulkan(const RecurrentWork_vulkan&);
-    RecurrentWork_vulkan& operator=(const RecurrentWork_vulkan&);
     friend class GatedDeltaNet_vulkan;
     friend class RecurrentState_vulkan;
     friend class Mamba2_vulkan;
@@ -224,7 +223,7 @@ public:
 #if NCNN_MOE_WITH_VULKAN
     void get_workspace_columns(size_t rows, uint32_t& fused, uint32_t& conv, uint32_t& recurrent) const noexcept;
     NCNN_MOE_NODISCARD bool needs_bf16_staging() const noexcept;
-    // The caller holds the context command lock and retains work through submit/wait.
+    // The caller holds the context command lock and retains input, output and work through the fence.
     // Discarding an unsubmitted recording leaves logical cache metadata unchanged.
     // window_mode leaves the live conv/recurrent state untouched for a batch
     // verification window, keeps the input rows for replay_window() and skips the

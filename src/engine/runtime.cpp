@@ -8,19 +8,10 @@
 #include "kernels/float8.h"
 #include "kernels/mxfp4.h"
 #include "kernels/ops.h"
+#include "model_private.h"
 #include "modelloader.h"
 #include "session_private.h"
-#include "models/modeladapter_deepseekv4.h"
-#include "models/modeladapter_gemma4.h"
-#include "models/modeladapter_gptoss.h"
-#include "models/modeladapter_ling.h"
-#include "models/modeladapter_nemotronh.h"
-#include "models/modeladapter_phimoe.h"
-#include "models/modeladapter_qwen3.h"
-#include "models/modeladapter_qwen3_5.h"
-#include "models/modeladapter_qwen4exp.h"
 #include "models/tokenizer.h"
-#include "multimodal/mm.h"
 #include "ncnn/moe/compat.h"
 #include "storage/expertcache.h"
 
@@ -34,25 +25,8 @@
 #include <omp.h>
 #endif
 
-#define NCNN_MOE_RUNTIME_ERROR_CAPACITY 160
-
 namespace ncnn {
 namespace moe {
-
-// compiled model state owned by Model
-class ModelPrivate
-{
-public:
-    ModelPrivate()
-    {
-        error_message[0] = '\0';
-    }
-
-    void set_error(const char* message) const;
-
-    std::shared_ptr<const CompiledModel> compiled;
-    mutable char error_message[NCNN_MOE_RUNTIME_ERROR_CAPACITY];
-};
 
 // adapter registry, hardware info, and error buffer owned by Runtime
 class RuntimePrivate
@@ -66,52 +40,25 @@ public:
     void set_error(const char* message);
 
     std::vector<ModelAdapter*> adapters;
+    bool use_builtin = true;
     RuntimeInfo runtime_info;
     char error_message[NCNN_MOE_RUNTIME_ERROR_CAPACITY];
 };
 
-static void copy_runtime_error(char* dst, size_t capacity, const char* message)
-{
-    if (!dst || capacity == 0)
-        return;
-    if (!message)
-    {
-        dst[0] = '\0';
-        return;
-    }
-    size_t len = std::strlen(message);
-    if (len >= capacity)
-        len = capacity - 1;
-    std::memcpy(dst, message, len);
-    dst[len] = '\0';
-}
-
-static int map_error_code(ErrorCode code)
-{
-    switch (code)
-    {
-    case ErrorCode::InvalidArgument:
-        return NCNN_MOE_ERR_INVALID_ARG;
-    case ErrorCode::IoError:
-        return NCNN_MOE_ERR_IO;
-    case ErrorCode::InvalidModel:
-        return NCNN_MOE_ERR_INVALID_MODEL;
-    case ErrorCode::UnsupportedModel:
-        return NCNN_MOE_ERR_UNSUPPORTED;
-    case ErrorCode::InternalError:
-    default:
-        return NCNN_MOE_ERR_INTERNAL;
-    }
-}
-
 void ModelPrivate::set_error(const char* message) const
 {
-    copy_runtime_error(error_message, sizeof(error_message), message);
+    copy_session_error(error_message, sizeof(error_message), message);
+}
+
+int ModelPrivate::set_error(const Error& error) const
+{
+    set_error(error.message.c_str());
+    return error_to_status_code(error.code);
 }
 
 void RuntimePrivate::set_error(const char* message)
 {
-    copy_runtime_error(error_message, sizeof(error_message), message);
+    copy_session_error(error_message, sizeof(error_message), message);
 }
 
 Model::Model()
@@ -134,6 +81,7 @@ void Model::clear()
 {
     if (d)
     {
+        d->mm.reset();
         d->compiled.reset();
         d->error_message[0] = '\0';
     }
@@ -315,116 +263,6 @@ int Model::decode_token(int32_t token_id, std::string* pending, std::string* out
     }
 }
 
-int Model::encode_bmp(const uint8_t* bmp_data, size_t bmp_size, VisOut* out) const
-{
-    if (!out || (!bmp_data && bmp_size > 0))
-    {
-        if (d)
-            d->set_error("invalid encode_bmp arguments");
-        return NCNN_MOE_ERR_INVALID_ARG;
-    }
-    if (empty() || !d->compiled->mm)
-    {
-        if (d)
-            d->set_error("model does not enable multimodal encoding");
-        return NCNN_MOE_ERR_UNSUPPORTED;
-    }
-    Result<VisOut> ret = d->compiled->mm->enc_bmp(Span<const uint8_t>(bmp_data, bmp_size));
-    if (!ret)
-    {
-        d->set_error(ret.error().message.c_str());
-        return map_error_code(ret.error().code);
-    }
-    *out = std::move(ret).value();
-    d->error_message[0] = '\0';
-    return NCNN_MOE_OK;
-}
-
-int Model::encode_bmp_frames(const uint8_t* const* frames, const size_t* frame_sizes, size_t frame_count, VisOut* out) const
-{
-    if (!out || (frame_count > 0 && (!frames || !frame_sizes)))
-    {
-        if (d)
-            d->set_error("invalid encode_bmp_frames arguments");
-        return NCNN_MOE_ERR_INVALID_ARG;
-    }
-    if (empty() || !d->compiled->mm)
-    {
-        if (d)
-            d->set_error("model does not enable multimodal encoding");
-        return NCNN_MOE_ERR_UNSUPPORTED;
-    }
-    std::vector<Span<const uint8_t>> spans(frame_count);
-    for (size_t i = 0; i < frame_count; ++i)
-    {
-        if (!frames[i] && frame_sizes[i] > 0)
-        {
-            d->set_error("frame pointer cannot be null");
-            return NCNN_MOE_ERR_INVALID_ARG;
-        }
-        spans[i] = Span<const uint8_t>(frames[i], frame_sizes[i]);
-    }
-    Result<VisOut> ret = d->compiled->mm->enc_bmp_frames(spans);
-    if (!ret)
-    {
-        d->set_error(ret.error().message.c_str());
-        return map_error_code(ret.error().code);
-    }
-    *out = std::move(ret).value();
-    d->error_message[0] = '\0';
-    return NCNN_MOE_OK;
-}
-
-int Model::decode_bmp(const int32_t* codes, size_t code_count, uint32_t h, uint32_t w, std::vector<uint8_t>* out_bmp) const
-{
-    if (!out_bmp || (!codes && code_count > 0))
-    {
-        if (d)
-            d->set_error("invalid decode_bmp arguments");
-        return NCNN_MOE_ERR_INVALID_ARG;
-    }
-    if (empty() || !d->compiled->mm)
-    {
-        if (d)
-            d->set_error("model does not enable multimodal decoding");
-        return NCNN_MOE_ERR_UNSUPPORTED;
-    }
-    Result<std::vector<uint8_t>> ret = d->compiled->mm->dec_bmp(Span<const int32_t>(codes, code_count), h, w);
-    if (!ret)
-    {
-        d->set_error(ret.error().message.c_str());
-        return map_error_code(ret.error().code);
-    }
-    *out_bmp = std::move(ret).value();
-    d->error_message[0] = '\0';
-    return NCNN_MOE_OK;
-}
-
-int Model::encode_wav(const uint8_t* wav_data, size_t wav_size, AudOut* out) const
-{
-    if (!out || (!wav_data && wav_size > 0))
-    {
-        if (d)
-            d->set_error("invalid encode_wav arguments");
-        return NCNN_MOE_ERR_INVALID_ARG;
-    }
-    if (empty() || !d->compiled->mm)
-    {
-        if (d)
-            d->set_error("model does not enable audio encoding");
-        return NCNN_MOE_ERR_UNSUPPORTED;
-    }
-    Result<AudOut> ret = d->compiled->mm->enc_wav(Span<const uint8_t>(wav_data, wav_size));
-    if (!ret)
-    {
-        d->set_error(ret.error().message.c_str());
-        return map_error_code(ret.error().code);
-    }
-    *out = std::move(ret).value();
-    d->error_message[0] = '\0';
-    return NCNN_MOE_OK;
-}
-
 const CompiledModel& model_compiled(const Model& model) noexcept
 {
     return *model.d->compiled;
@@ -469,15 +307,6 @@ Runtime::Runtime()
     if (d->runtime_info.gpu_infos.size() > 1)
         d->runtime_info.flags |= RuntimeVulkanMultiDevice;
 #endif
-    register_adapter(new GptOssModelAdapter());
-    register_adapter(new DeepSeekV4ModelAdapter());
-    register_adapter(new Gemma4ModelAdapter());
-    register_adapter(new Qwen3Adapter());
-    register_adapter(new Qwen3_5MoeModelAdapter());
-    register_adapter(new Qwen4ExpModelAdapter());
-    register_adapter(new PhiMoeModelAdapter());
-    register_adapter(new LingModelAdapter());
-    register_adapter(new NemotronHModelAdapter());
 }
 
 Runtime::~Runtime()
@@ -493,6 +322,7 @@ void Runtime::clear()
     for (size_t i = 0; i < d->adapters.size(); ++i)
         delete d->adapters[i];
     d->adapters.clear();
+    d->use_builtin = false;
     d->error_message[0] = '\0';
 }
 
@@ -516,12 +346,12 @@ int Runtime::load_model(const char* model_path, Model* out_model, const LoadOpti
     }
     out_model->clear();
     std::shared_ptr<CompiledModel> compiled_model(new CompiledModel());
-    ModelLoader loader(d->runtime_info, d->adapters, opt, *compiled_model);
+    ModelLoader loader(d->runtime_info, d->adapters, opt, *compiled_model, d->use_builtin);
     Result<void> ret = loader.load(FilePath(model_path));
     if (!ret)
     {
         d->set_error(ret.error().message.c_str());
-        return map_error_code(ret.error().code);
+        return error_to_status_code(ret.error().code);
     }
     out_model->d->compiled = std::move(compiled_model);
     d->error_message[0] = '\0';

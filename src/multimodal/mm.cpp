@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -24,79 +25,6 @@
 
 namespace ncnn {
 namespace moe {
-
-Result<TensorData> load_mm_req(const SafetensorsArchive& archive, const std::string& name)
-{
-    auto loaded = archive.load_tensor(name);
-    if (!loaded)
-        return Error{ErrorCode::InvalidModel, "missing multimodal tensor: " + name};
-    TensorData t = std::move(loaded).value();
-    if (t.dtype != DType::BFloat16 && t.dtype != DType::Float32)
-        return Error{ErrorCode::InvalidModel, "multimodal tensor requires BF16/F32 storage: " + name};
-    return std::move(t);
-}
-
-TensorData load_mm_opt(const SafetensorsArchive& archive, const std::string& name)
-{
-    auto loaded = load_mm_req(archive, name);
-    if (!loaded)
-        return {};
-    return std::move(loaded).value();
-}
-
-void unpack_f32(const TensorData& tensor, std::vector<float>& dst)
-{
-    if (tensor.shape.empty())
-    {
-        dst.clear();
-        return;
-    }
-    const size_t n = tensor.element_count();
-    dst.resize(n);
-    if (tensor.dtype == DType::Float32)
-    {
-        std::memcpy(dst.data(), tensor.float32_values().data(), n * sizeof(float));
-        return;
-    }
-    const auto vals = tensor.bfloat16_values();
-    for (size_t i = 0; i < n; ++i)
-        dst[i] = bfloat16_to_float(vals[i]);
-}
-
-void mm_linear(const TensorData& w, const TensorData& b, const ActivationBuffer& in, ActivationBuffer& out, uint64_t opt_flags)
-{
-    if (!b.shape.empty())
-        forward_linear(w, b, in, out, opt_flags);
-    else
-        forward_linear(w, in, out, opt_flags);
-}
-
-ActivationBuffer mm_linear_alloc(const TensorData& w, const TensorData& b, const ActivationBuffer& in, uint64_t opt_flags)
-{
-    if (!b.shape.empty())
-        return forward_linear(w, b, in, opt_flags);
-    return forward_linear(w, in, opt_flags);
-}
-
-void mm_norm(VitNorm kind, const TensorData& w, const TensorData& b, float eps, const ActivationBuffer& in, ActivationBuffer& out)
-{
-    if (kind == VitNorm::Rms && b.shape.empty())
-    {
-        if (!w.shape.empty())
-        {
-            forward_rms_norm(in, w, eps, out, 0.0f);
-            return;
-        }
-        out.reset(in.rows(), in.columns(), false);
-        if (in.rows() == 0)
-            return;
-        std::memcpy(out.row(0), in.row(0), in.values().size() * sizeof(float));
-        for (size_t row = 0; row < out.rows(); ++row)
-            float_rms_scale_inplace(out.row(row), eps, out.columns());
-        return;
-    }
-    forward_layer_norm(in, w, b, eps, out);
-}
 
 static Result<void> expect_shape(const TensorData& t, std::initializer_list<uint32_t> expected, const char* name)
 {
@@ -362,11 +290,6 @@ static Result<std::pair<uint32_t, uint32_t>> gemma4_target_dims(uint32_t h,
             break;
     }
     return std::make_pair(th, tw);
-}
-
-MmEngine::MmEngine(MmCfg cfg, FilePath root, uint64_t opt_flags)
-    : m_cfg(std::move(cfg)), m_root(std::move(root)), m_opt(opt_flags)
-{
 }
 
 Result<void> MmEngine::load_cb(const SafetensorsArchive& archive)
@@ -1592,16 +1515,6 @@ Result<std::vector<uint8_t>> MmEngine::dec_bmp_locked(Span<const int32_t> codes,
     {
         return Error{ErrorCode::InternalError, std::string("L24SQ decode failed: ") + error.what()};
     }
-}
-
-Result<AudOut> MmEngine::enc_wav(Span<const uint8_t> wav)
-{
-    uint32_t frames = 0;
-    const uint32_t bins = m_cfg.aud.mel_bins;
-    auto mel = wav_to_mel(wav, bins, frames);
-    if (!mel)
-        return mel.error();
-    return enc_mel(mel.value(), frames, bins);
 }
 
 } // namespace moe

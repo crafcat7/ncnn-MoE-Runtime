@@ -3,7 +3,6 @@
 #include "backends/vulkan/layer/mamba2_vulkan.h"
 #include "fastmath.h"
 #include "graph/compiledoperator.h"
-#include "graph/graph.h"
 #include "kernels/ops.h"
 #include "ncnn/moe/platform.h"
 #include "ops_internal.h"
@@ -52,7 +51,7 @@ static void mamba_step(const float* parameters,
                        uint32_t d_inner,
                        uint32_t conv_dim,
                        const float* in_row,
-                       std::vector<float>& recurrent,
+                       float* recurrent,
                        float* output) noexcept
 {
     const uint32_t head_count = plan.head_count;
@@ -83,7 +82,7 @@ static void mamba_step(const float* parameters,
         const float* x_head = x_all + static_cast<size_t>(head) * head_dim;
         const float* b_group = b_all + static_cast<size_t>(group) * state_size;
         const float* c_group = c_all + static_cast<size_t>(group) * state_size;
-        float* state = recurrent.data() + static_cast<size_t>(head) * head_dim * state_size;
+        float* state = recurrent + static_cast<size_t>(head) * head_dim * state_size;
         float* out = output + static_cast<size_t>(head) * head_dim;
 
         for (uint32_t p = 0; p < head_dim; ++p)
@@ -212,7 +211,7 @@ Result<void> forward_mamba2(const WeightStore& weights,
                        d_inner,
                        conv_dim,
                        scratch.in_proj.row(token),
-                       cache.recurrent_state,
+                       cache.recurrent->state.data.data() + cache.recurrent->state.convolution_size,
                        scratch.y_norm.row(token));
         record_recurrent_cache_row(cache);
     }

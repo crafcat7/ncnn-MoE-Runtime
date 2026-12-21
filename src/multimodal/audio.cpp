@@ -658,5 +658,15 @@ Result<AudOut> MmEngine::enc_mel_locked(Span<const float> mel, uint32_t frames, 
     }
 }
 
+Result<AudOut> MmEngine::enc_wav(Span<const uint8_t> wav)
+{
+    uint32_t frames = 0;
+    const uint32_t bins = m_cfg.aud.mel_bins;
+    auto mel = wav_to_mel(wav, bins, frames);
+    if (!mel)
+        return mel.error();
+    return enc_mel(mel.value(), frames, bins);
+}
+
 } // namespace moe
 } // namespace ncnn

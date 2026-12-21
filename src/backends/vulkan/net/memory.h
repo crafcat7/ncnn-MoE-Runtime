@@ -21,9 +21,8 @@ struct AttentionConfig_vulkan;
 struct CompiledLayerPlan;
 struct CompiledModel;
 struct CompiledOperator;
+struct VkWorkspacePlan;
 struct CompilerOption;
-struct Net;
-struct Layer;
 
 // One model-wide ledger shared by persistent preparation and Expert caching.
 // Shape-specific operators supply requests; policy is independent of family.
@@ -144,18 +143,20 @@ NCNN_MOE_NODISCARD uint64_t dense_pending_size(const CompiledModel& compiled,
 // Measure the already scheduled placement for representative prefill and
 // decode execution. Persistent KV/recurrent state is reported separately from
 // reusable graph buffers. Zero context_tokens uses prefill_rows.
+// The loader can reuse decode_plan across trials for the same unpublished model.
 NCNN_MOE_NODISCARD Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compiled,
                                                                         uint32_t prefill_rows,
                                                                         uint32_t sequence_count = 1,
                                                                         uint32_t context_tokens = 0,
                                                                         uint32_t submission_rows_override = 0,
-                                                                        PrefillMode prefill = PrefillMode::LastLogits);
+                                                                        PrefillMode prefill = PrefillMode::LastLogits,
+                                                                        VkWorkspacePlan* decode_plan = nullptr);
 
 #if NCNN_MOE_WITH_VULKAN
 // Diagnostic per-layer demand, excluding shared growth margins. Contiguous
 // KV has a sizing estimate here even though it reserves no graph storage.
-NCNN_MOE_NODISCARD Result<uint64_t> vulkan_layer_bytes(const CompiledModel& model, const Net& graph,
-                                                       const Layer& node, uint32_t rows, uint32_t context_tokens,
+NCNN_MOE_NODISCARD Result<uint64_t> vulkan_layer_bytes(const CompiledModel& model, const CompiledLayerPlan& layer,
+                                                       bool dense, uint32_t rows, uint32_t context_tokens,
                                                        uint32_t sequence_count);
 #endif
 

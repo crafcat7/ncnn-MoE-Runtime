@@ -29,40 +29,22 @@
 namespace ncnn {
 namespace moe {
 
-static LatentVectorUndo capture_vector_undo(const std::vector<float>& values,
-                                            size_t expected_size,
-                                            size_t offset,
-                                            size_t count)
+static void capture_vector_undo(LatentVectorUndo& undo, const std::vector<float>& values,
+                                size_t expected_size = 0, size_t offset = 0, size_t count = 0)
 {
-    LatentVectorUndo undo;
     undo.original_size = values.size();
-    undo.captured = true;
     if (values.size() != expected_size)
     {
+        undo.offset = 0;
         undo.values = values;
-        return undo;
+        return;
     }
     undo.offset = offset;
-    const size_t available = offset < values.size() ? values.size() - offset : 0;
-    const size_t copied = std::min(count, available);
-    undo.values.assign(values.begin() + std::min(offset, values.size()),
-                       values.begin() + std::min(offset + copied, values.size()));
-    return undo;
-}
-
-static LatentVectorUndo capture_whole_vector_undo(const std::vector<float>& values)
-{
-    LatentVectorUndo undo;
-    undo.original_size = values.size();
-    undo.values = values;
-    undo.captured = true;
-    return undo;
+    undo.values.assign(values.begin() + offset, values.begin() + offset + count);
 }
 
 static void restore_vector_undo(std::vector<float>& values, const LatentVectorUndo& undo)
 {
-    if (!undo.captured)
-        return;
     values.resize(undo.original_size);
     if (!undo.values.empty())
     {
@@ -74,18 +56,24 @@ static void restore_vector_undo(std::vector<float>& values, const LatentVectorUn
 
 void record_latent_cache_transaction_row(LayerCache& cache, const AttentionBlockPlan& plan, uint64_t position)
 {
-    if (!cache.transaction.latent_active)
+    if (!cache.latent_active)
         return;
 
-    LatentCacheUndo undo;
+    LatentCache& mla = *cache.mla;
+    if (mla.recorded == mla.undo.size())
+        mla.undo.emplace_back();
+    LatentCacheUndo& undo = mla.undo[mla.recorded];
+    undo.compressed = plan.compression_ratio != 0;
+    undo.indexed = plan.compression_ratio == 4;
+    undo.previous = undo.indexed && position % 4 == 3;
     undo.latent_token_count = cache.latent_token_count;
-    undo.latent_compressed_size = cache.latent_compressed.size();
-    undo.latent_index_compressed_size = cache.latent_index_compressed.size();
+    undo.latent_compressed_size = mla.compressed.size();
+    undo.latent_index_compressed_size = mla.index_compressed.size();
     const size_t window_size = static_cast<size_t>(plan.sliding_window) * plan.head_dimension;
     const size_t window_offset = static_cast<size_t>(position % plan.sliding_window) * plan.head_dimension;
-    undo.latent_window = capture_vector_undo(cache.latent_window, window_size, window_offset, plan.head_dimension);
+    capture_vector_undo(undo.latent_window, mla.window, window_size, window_offset, plan.head_dimension);
 
-    if (plan.compression_ratio != 0)
+    if (undo.compressed)
     {
         const uint32_t ratio = plan.compression_ratio;
         const uint32_t projection_multiplier = ratio == 4 ? 2 : 1;
@@ -93,48 +81,49 @@ void record_latent_cache_transaction_row(LayerCache& cache, const AttentionBlock
         const size_t pending_columns = static_cast<size_t>(projection_multiplier) * plan.head_dimension;
         const size_t pending_size = static_cast<size_t>(ratio) * pending_columns;
         const size_t pending_offset = slot * pending_columns;
-        undo.compressor_pending_values = capture_vector_undo(cache.compressor_pending_values, pending_size, pending_offset, pending_columns);
-        undo.compressor_pending_scores = capture_vector_undo(cache.compressor_pending_scores, pending_size, pending_offset, pending_columns);
-        if (ratio == 4 && slot + 1 == ratio)
-        {
-            undo.compressor_previous_values = capture_whole_vector_undo(cache.compressor_previous_values);
-            undo.compressor_previous_scores = capture_whole_vector_undo(cache.compressor_previous_scores);
-        }
-        if (ratio == 4)
+        capture_vector_undo(undo.compressor_pending_values, mla.pending_values, pending_size, pending_offset, pending_columns);
+        capture_vector_undo(undo.compressor_pending_scores, mla.pending_scores, pending_size, pending_offset, pending_columns);
+        if (undo.indexed)
         {
             const size_t index_pending_columns = static_cast<size_t>(projection_multiplier) * plan.index_head_dimension;
             const size_t index_pending_size = static_cast<size_t>(ratio) * index_pending_columns;
             const size_t index_pending_offset = slot * index_pending_columns;
-            undo.index_compressor_pending_values = capture_vector_undo(cache.index_compressor_pending_values, index_pending_size, index_pending_offset, index_pending_columns);
-            undo.index_compressor_pending_scores = capture_vector_undo(cache.index_compressor_pending_scores, index_pending_size, index_pending_offset, index_pending_columns);
-            if (slot + 1 == ratio)
+            capture_vector_undo(undo.index_compressor_pending_values, mla.index_pending_values, index_pending_size, index_pending_offset, index_pending_columns);
+            capture_vector_undo(undo.index_compressor_pending_scores, mla.index_pending_scores, index_pending_size, index_pending_offset, index_pending_columns);
+            if (undo.previous)
             {
-                undo.index_compressor_previous_values = capture_whole_vector_undo(cache.index_compressor_previous_values);
-                undo.index_compressor_previous_scores = capture_whole_vector_undo(cache.index_compressor_previous_scores);
+                capture_vector_undo(undo.compressor_previous_values, mla.previous_values);
+                capture_vector_undo(undo.compressor_previous_scores, mla.previous_scores);
+                capture_vector_undo(undo.index_compressor_previous_values, mla.index_previous_values);
+                capture_vector_undo(undo.index_compressor_previous_scores, mla.index_previous_scores);
             }
         }
     }
-    cache.transaction.latent_undo.push_back(std::move(undo));
+    ++mla.recorded;
 }
 
 static void restore_latent_cache_undo(LayerCache& cache, const LatentCacheUndo& undo)
 {
-    restore_vector_undo(cache.latent_window, undo.latent_window);
-    cache.latent_compressed.resize(undo.latent_compressed_size);
-    cache.latent_index_compressed.resize(undo.latent_index_compressed_size);
-    restore_vector_undo(cache.compressor_pending_values, undo.compressor_pending_values);
-    restore_vector_undo(cache.compressor_pending_scores, undo.compressor_pending_scores);
-    if (undo.compressor_previous_values.captured)
+    LatentCache& mla = *cache.mla;
+    restore_vector_undo(mla.window, undo.latent_window);
+    mla.compressed.resize(undo.latent_compressed_size);
+    mla.index_compressed.resize(undo.latent_index_compressed_size);
+    if (undo.compressed)
     {
-        restore_vector_undo(cache.compressor_previous_values, undo.compressor_previous_values);
-        restore_vector_undo(cache.compressor_previous_scores, undo.compressor_previous_scores);
+        restore_vector_undo(mla.pending_values, undo.compressor_pending_values);
+        restore_vector_undo(mla.pending_scores, undo.compressor_pending_scores);
     }
-    restore_vector_undo(cache.index_compressor_pending_values, undo.index_compressor_pending_values);
-    restore_vector_undo(cache.index_compressor_pending_scores, undo.index_compressor_pending_scores);
-    if (undo.index_compressor_previous_values.captured)
+    if (undo.indexed)
     {
-        restore_vector_undo(cache.index_compressor_previous_values, undo.index_compressor_previous_values);
-        restore_vector_undo(cache.index_compressor_previous_scores, undo.index_compressor_previous_scores);
+        restore_vector_undo(mla.index_pending_values, undo.index_compressor_pending_values);
+        restore_vector_undo(mla.index_pending_scores, undo.index_compressor_pending_scores);
+    }
+    if (undo.previous)
+    {
+        restore_vector_undo(mla.previous_values, undo.compressor_previous_values);
+        restore_vector_undo(mla.previous_scores, undo.compressor_previous_scores);
+        restore_vector_undo(mla.index_previous_values, undo.index_compressor_previous_values);
+        restore_vector_undo(mla.index_previous_scores, undo.index_compressor_previous_scores);
     }
     cache.latent_token_count = undo.latent_token_count;
     cache.latent_device_state.reset();
@@ -145,8 +134,9 @@ void begin_latent_cache_transaction(Span<LayerCache> caches)
 {
     for (LayerCache& cache : caches)
     {
-        cache.transaction.latent_undo.clear();
-        cache.transaction.latent_active = true;
+        if (cache.mla)
+            cache.mla->recorded = 0;
+        cache.latent_active = true;
     }
 }
 
@@ -154,8 +144,8 @@ Result<void> finish_latent_cache_transaction(Span<LayerCache> caches, size_t com
 {
     for (const LayerCache& cache : caches)
     {
-        if (cache.transaction.latent_active && !cache.transaction.latent_undo.empty()
-            && cache.transaction.latent_undo.size() < committed_rows)
+        if (cache.latent_active && cache.mla && cache.mla->recorded
+            && cache.mla->recorded < committed_rows)
         {
             return Error{
                 ErrorCode::InternalError,
@@ -164,15 +154,16 @@ Result<void> finish_latent_cache_transaction(Span<LayerCache> caches, size_t com
     }
     for (LayerCache& cache : caches)
     {
-        if (!cache.transaction.latent_active)
+        if (!cache.latent_active)
             continue;
-        while (cache.transaction.latent_undo.size() > committed_rows)
+        if (cache.mla)
         {
-            restore_latent_cache_undo(cache, cache.transaction.latent_undo.back());
-            cache.transaction.latent_undo.pop_back();
+            LatentCache& mla = *cache.mla;
+            while (mla.recorded > committed_rows)
+                restore_latent_cache_undo(cache, mla.undo[--mla.recorded]);
+            mla.recorded = 0;
         }
-        cache.transaction.latent_undo.clear();
-        cache.transaction.latent_active = false;
+        cache.latent_active = false;
     }
     return {};
 }
@@ -362,7 +353,7 @@ static void append_compressed_value(const WeightStore& weights,
                                     const float* projected_values_override = nullptr,
                                     const float* projected_scores_override = nullptr)
 {
-    const ActivationBuffer& input = scratch.latent_token_input;
+    const ActivationBuffer& input = scratch.mla->token_input;
     const uint32_t ratio = plan.compression_ratio;
     const uint32_t dimension = indexer ? plan.index_head_dimension : plan.head_dimension;
     const TensorHandle value_handle = indexer ? plan.indexer_compressor_key_value_weight : plan.compressor_key_value_weight;
@@ -371,11 +362,11 @@ static void append_compressed_value(const WeightStore& weights,
     const TensorHandle norm_handle = indexer ? plan.indexer_compressor_norm_weight : plan.compressor_norm_weight;
     const uint32_t projection_multiplier = ratio == 4 ? 2 : 1;
     ActivationBuffer& compressor_values = indexer
-                                              ? scratch.latent_index_compressor_values
-                                              : scratch.latent_compressor_values;
+                                              ? scratch.mla->index_compressor_values
+                                              : scratch.mla->compressor_values;
     ActivationBuffer& compressor_scores = indexer
-                                              ? scratch.latent_index_compressor_scores
-                                              : scratch.latent_compressor_scores;
+                                              ? scratch.mla->index_compressor_scores
+                                              : scratch.mla->compressor_scores;
     const bool has_projected_pair = projected_values_override && projected_scores_override;
     if (!has_projected_pair)
     {
@@ -408,11 +399,11 @@ static void append_compressed_value(const WeightStore& weights,
         }
     }
 
-    std::vector<float>& pending_values = indexer ? cache.index_compressor_pending_values : cache.compressor_pending_values;
-    std::vector<float>& pending_scores = indexer ? cache.index_compressor_pending_scores : cache.compressor_pending_scores;
-    std::vector<float>& previous_values = indexer ? cache.index_compressor_previous_values : cache.compressor_previous_values;
-    std::vector<float>& previous_scores = indexer ? cache.index_compressor_previous_scores : cache.compressor_previous_scores;
-    std::vector<float>& compressed = indexer ? cache.latent_index_compressed : cache.latent_compressed;
+    std::vector<float>& pending_values = indexer ? cache.mla->index_pending_values : cache.mla->pending_values;
+    std::vector<float>& pending_scores = indexer ? cache.mla->index_pending_scores : cache.mla->pending_scores;
+    std::vector<float>& previous_values = indexer ? cache.mla->index_previous_values : cache.mla->previous_values;
+    std::vector<float>& previous_scores = indexer ? cache.mla->index_previous_scores : cache.mla->previous_scores;
+    std::vector<float>& compressed = indexer ? cache.mla->index_compressed : cache.mla->compressed;
     if (pending_values.size() != static_cast<size_t>(ratio) * projection_multiplier * dimension)
     {
         pending_values.assign(static_cast<size_t>(ratio) * projection_multiplier * dimension, 0.0f);
@@ -435,14 +426,14 @@ static void append_compressed_value(const WeightStore& weights,
     if (slot + 1 != ratio)
         return;
 
-    std::vector<float>& pooled = scratch.latent_compressor_pooled;
+    std::vector<float>& pooled = scratch.mla->compressor_pooled;
     if (pooled.size() < dimension)
         pooled.resize(dimension);
     std::fill_n(pooled.data(), dimension, 0.0f);
     const bool overlap = ratio == 4;
     const bool has_previous = overlap && !previous_values.empty();
     const uint32_t candidate_count = ratio + (has_previous ? ratio : 0);
-    std::vector<float>& exponentials = scratch.latent_compressor_exponentials;
+    std::vector<float>& exponentials = scratch.mla->compressor_exponentials;
     exponentials.resize(candidate_count);
     for (uint32_t column = 0; column < dimension; ++column)
     {
@@ -513,16 +504,17 @@ static bool select_compressed_indices(const WeightStore& weights,
                                       uint64_t position,
                                       LayerCache& cache,
                                       AttentionScratch& scratch,
+                                      std::vector<uint32_t>& selected_indices,
                                       uint64_t optimization_flags)
 {
-    const ActivationBuffer& normalized = scratch.latent_token_input;
-    const ActivationBuffer& query_rank = scratch.latent_token_rank;
-    const uint32_t compressed_count = static_cast<uint32_t>(cache.latent_compressed.size() / plan.head_dimension);
-    cache.latent_selected_indices.clear();
+    const ActivationBuffer& normalized = scratch.mla->token_input;
+    const ActivationBuffer& query_rank = scratch.mla->token_rank;
+    const uint32_t compressed_count = static_cast<uint32_t>(cache.mla->compressed.size() / plan.head_dimension);
+    selected_indices.clear();
     if (plan.compression_ratio != 4 || compressed_count <= plan.index_top_k)
         return false;
 
-    ActivationBuffer& query = scratch.latent_index_query;
+    ActivationBuffer& query = scratch.mla->index_query;
     forward_linear(weights.at(plan.indexer_query_weight), query_rank, query, optimization_flags,
                    operators.find_weight(plan.indexer_query_weight), backend,
                    &scratch.quantized_input);
@@ -533,16 +525,16 @@ static bool select_compressed_indices(const WeightStore& weights,
         hadamard_rotate(values, plan.index_head_dimension);
         quantize_float4_e2m1_inplace(values, plan.index_head_dimension, 32);
     }
-    ActivationBuffer& projected_weights = scratch.latent_index_projected_weights;
+    ActivationBuffer& projected_weights = scratch.mla->index_projected_weights;
     forward_linear(weights.at(plan.indexer_weights_weight), normalized, projected_weights,
                    optimization_flags, operators.find_weight(plan.indexer_weights_weight),
                    backend, &scratch.quantized_input);
     const float index_scale = 1.0f / std::sqrt(static_cast<float>(plan.index_head_dimension * plan.index_head_count));
-    std::vector<std::pair<float, uint32_t>>& scored = scratch.index_scores;
+    std::vector<std::pair<float, uint32_t>>& scored = scratch.mla->scores;
     scored.resize(compressed_count);
     for (uint32_t compressed_index = 0; compressed_index < compressed_count; ++compressed_index)
     {
-        const float* key = cache.latent_index_compressed.data() + static_cast<size_t>(compressed_index) * plan.index_head_dimension;
+        const float* key = cache.mla->index_compressed.data() + static_cast<size_t>(compressed_index) * plan.index_head_dimension;
         float score = 0.0f;
         for (uint32_t head = 0; head < plan.index_head_count; ++head)
         {
@@ -562,7 +554,6 @@ static bool select_compressed_indices(const WeightStore& weights,
         std::nth_element(scored.begin(), scored.begin() + selected_count, scored.end(), scored_index_precedes);
         std::sort(scored.begin(), scored.begin() + selected_count, scored_index_precedes);
     }
-    std::vector<uint32_t>& selected_indices = cache.latent_selected_indices;
     selected_indices.resize(selected_count);
     for (uint32_t index = 0; index < selected_count; ++index)
         selected_indices[index] = scored[index].second;
@@ -882,19 +873,19 @@ static Result<void> latent_value_batch(const WeightStore& weights,
     {
         const uint64_t position = positions[row];
         LayerCache& cache = *caches[row];
-        if (cache.latent_window.size() < static_cast<size_t>(position + 1) * width)
+        if (cache.mla->window.size() < static_cast<size_t>(position + 1) * width)
         {
             uint64_t capacity = std::max<uint64_t>(cache.capacity_tokens, 16);
             while (capacity <= position)
                 capacity *= 2;
-            cache.latent_window.resize(static_cast<size_t>(capacity) * width);
+            cache.mla->window.resize(static_cast<size_t>(capacity) * width);
             cache.capacity_tokens = capacity;
         }
         cache.columns = width;
         cache.latent_cache = true;
         if (cache.latent_token_count < position + 1)
         {
-            float* stored = cache.latent_window.data() + static_cast<size_t>(position) * width;
+            float* stored = cache.mla->window.data() + static_cast<size_t>(position) * width;
             std::copy_n(key_value.row(row), width, stored);
             normalize_vector(stored, lora, weights.at(plan.key_value_norm_weight), plan.norm_epsilon);
             apply_rope(stored + lora, rope, position, plan, false);
@@ -917,7 +908,7 @@ static Result<void> latent_value_batch(const WeightStore& weights,
 
         LayerCache& cache = *caches[row];
         const uint32_t candidate_count = static_cast<uint32_t>(position + 1);
-        const float* candidate = cache.latent_window.data();
+        const float* candidate = cache.mla->window.data();
         float* latent = latent_output.row(row) + static_cast<size_t>(head) * lora;
         float maximum = float_dot(absorbed_head, candidate, width) * scale;
         std::copy_n(candidate, lora, latent);
@@ -949,7 +940,7 @@ static Result<void> latent_value_batch(const WeightStore& weights,
     }
 
     ActivationBuffer& projected = (&output == &input || &output == &attention_output)
-                                      ? scratch.latent_token_input
+                                      ? scratch.mla->token_input
                                       : output;
     forward_linear(weights.at(plan.output_b_weight), attention_output, projected,
                    optimization_flags, operators.find_weight(plan.output_b_weight));
@@ -1013,19 +1004,19 @@ static Result<void> forward_latent_value_vulkan(const WeightStore& weights,
         float* absorbed = query.row(row);
         for (uint32_t head = 0; head < heads; ++head)
             apply_rope(absorbed + static_cast<size_t>(head) * width + lora, rope, position, plan, false);
-        if (cache.latent_window.size() < static_cast<size_t>(position + 1) * width)
+        if (cache.mla->window.size() < static_cast<size_t>(position + 1) * width)
         {
             uint64_t capacity = std::max<uint64_t>(cache.capacity_tokens, 16);
             while (capacity <= position)
                 capacity *= 2;
-            cache.latent_window.resize(static_cast<size_t>(capacity) * width);
+            cache.mla->window.resize(static_cast<size_t>(capacity) * width);
             cache.capacity_tokens = capacity;
         }
         cache.columns = width;
         cache.latent_cache = true;
         if (cache.latent_token_count < position + 1)
         {
-            std::copy_n(kv, width, cache.latent_window.data() + static_cast<size_t>(position) * width);
+            std::copy_n(kv, width, cache.mla->window.data() + static_cast<size_t>(position) * width);
             cache.latent_token_count = position + 1;
         }
     }
@@ -1051,6 +1042,15 @@ Result<void> forward_latent_batch(const WeightStore& weights,
         || input.rows() != caches.size()
         || (plan.sliding_window == 0 && !has_flag(plan.flags, AttentionBlockLatentValue)))
         return Error{ErrorCode::InvalidArgument, "invalid latent attention execution plan"};
+    for (LayerCache* cache : caches)
+    {
+        if (!cache)
+            return Error{ErrorCode::InvalidArgument, "latent attention cache cannot be null"};
+        if (!cache->mla)
+            cache->mla.reset(new LatentCache);
+    }
+    if (!scratch.mla)
+        scratch.mla.reset(new LatentScratch);
     if (has_flag(plan.flags, AttentionBlockLatentValue))
     {
         if (backend == ExecutionBackend::Vulkan
@@ -1062,11 +1062,6 @@ Result<void> forward_latent_batch(const WeightStore& weights,
         return latent_value_batch(weights, operators, plan, ExecutionBackend::Cpu,
                                   positions, caches, scratch, input, output,
                                   optimization_flags);
-    }
-    for (const LayerCache* cache : caches)
-    {
-        if (!cache)
-            return Error{ErrorCode::InvalidArgument, "latent attention cache cannot be null"};
     }
     assert(&input != &output);
     if (&input == &output)
@@ -1146,7 +1141,7 @@ Result<void> forward_latent_batch(const WeightStore& weights,
     const TensorData& query_b = weights.at(plan.query_b_weight);
     const CompiledOperator& query_a_operator = operators.at_weight(plan.query_a_weight);
     const CompiledOperator& query_b_operator = operators.at_weight(plan.query_b_weight);
-    std::vector<std::pair<const LayerCache*, uint32_t>>& projected_compressed_counts = scratch.latent_projected_compressed_counts;
+    std::vector<std::pair<const LayerCache*, uint32_t>>& projected_compressed_counts = scratch.mla->projected_compressed_counts;
     projected_compressed_counts.clear();
     projected_compressed_counts.reserve(caches.size());
     uint32_t maximum_projected_compressed_count = 0;
@@ -1162,7 +1157,7 @@ Result<void> forward_latent_batch(const WeightStore& weights,
         {
             const uint32_t current_count = plan.head_dimension == 0
                                                ? 0u
-                                               : static_cast<uint32_t>(cache->latent_compressed.size()
+                                               : static_cast<uint32_t>(cache->mla->compressed.size()
                                                                        / plan.head_dimension);
             projected_compressed_counts.push_back({cache, current_count});
             projected = projected_compressed_counts.end() - 1;
@@ -1176,10 +1171,10 @@ Result<void> forward_latent_batch(const WeightStore& weights,
     }
     const bool query_rank_not_required = plan.compression_ratio != 4 || maximum_projected_compressed_count <= plan.index_top_k;
     const TensorData& key_value_weight = weights.at(plan.key_value_weight);
-    ActivationBuffer& compressor_values = scratch.latent_compressor_values;
-    ActivationBuffer& compressor_scores = scratch.latent_compressor_scores;
-    ActivationBuffer& index_compressor_values = scratch.latent_index_compressor_values;
-    ActivationBuffer& index_compressor_scores = scratch.latent_index_compressor_scores;
+    ActivationBuffer& compressor_values = scratch.mla->compressor_values;
+    ActivationBuffer& compressor_scores = scratch.mla->compressor_scores;
+    ActivationBuffer& index_compressor_values = scratch.mla->index_compressor_values;
+    ActivationBuffer& index_compressor_scores = scratch.mla->index_compressor_scores;
     std::array<const Bfloat16Linear_vulkan*, 4> fused_compressor_operators{};
     std::array<ActivationBuffer*, 4> fused_compressor_outputs{};
     size_t fused_compressor_count = 0;
@@ -1276,15 +1271,15 @@ Result<void> forward_latent_batch(const WeightStore& weights,
         {
             if (fused_compressor_count != 0)
             {
-                chained_query = query_a_operator.float8->forward_rms_norm_chain_parallel_bfloat16(normalized,
-                                                                                                  *query_b_operator.float8,
-                                                                                                  *key_value_operator.float8,
-                                                                                                  Span<const Bfloat16Linear_vulkan*>(fused_compressor_operators.data(),
-                                                                                                                                     fused_compressor_count),
-                                                                                                  Span<ActivationBuffer*>(fused_compressor_outputs.data(),
-                                                                                                                          fused_compressor_count),
-                                                                                                  query,
-                                                                                                  key_value, retained_query_output);
+                chained_query = query_a_operator.float8->forward_rms_norm_chain_parallel(normalized,
+                                                                                         *query_b_operator.float8,
+                                                                                         *key_value_operator.float8,
+                                                                                         query,
+                                                                                         key_value,
+                                                                                         retained_query_output,
+                                                                                         false,
+                                                                                         {fused_compressor_operators.data(), fused_compressor_count},
+                                                                                         {fused_compressor_outputs.data(), fused_compressor_count});
                 key_value_ready = chained_query;
                 compressor_ready = chained_query;
             }
@@ -1294,11 +1289,13 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                     && has_flag(optimization_flags,
                                 OptimizationVulkanLatentInputRmsNorm))
                 {
-                    chained_query = query_a_operator.float8->forward_input_rms_norm_chain_parallel(input,
-                                                                                                   *query_b_operator.float8,
-                                                                                                   *key_value_operator.float8,
-                                                                                                   query,
-                                                                                                   key_value, retained_query_output);
+                    chained_query = query_a_operator.float8->forward_rms_norm_chain_parallel(input,
+                                                                                             *query_b_operator.float8,
+                                                                                             *key_value_operator.float8,
+                                                                                             query,
+                                                                                             key_value,
+                                                                                             retained_query_output,
+                                                                                             true);
                     key_value_ready = chained_query;
                     if (!chained_query)
                         return Error{ErrorCode::InternalError, "Vulkan latent attention input-normalized query chain failed"};
@@ -1430,17 +1427,17 @@ Result<void> forward_latent_batch(const WeightStore& weights,
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(plan.head_dimension));
     const bool use_vector_latent_softmax = latent_softmax_vec(optimization_flags);
 
-    std::vector<LatentAttentionRowContext>& row_contexts = scratch.latent_row_contexts;
-    row_contexts.resize(input.rows());
+    std::vector<LatentAttentionRowContext>& row_contexts = scratch.mla->row_contexts;
+    row_contexts.resize(independent_caches ? input.rows() : 1);
 
-    auto prepare_attention_row = [&](size_t row_index) {
+    auto prepare_attention_row = [&](size_t row_index, LatentAttentionRowContext& context) {
         {
             LayerCache& cache = *caches[row_index];
             const uint64_t position = positions[row_index];
             const size_t window_elements = static_cast<size_t>(plan.sliding_window)
                                            * plan.head_dimension;
-            if (cache.latent_window.size() != window_elements)
-                cache.latent_window.assign(window_elements, 0.0f);
+            if (cache.mla->window.size() != window_elements)
+                cache.mla->window.assign(window_elements, 0.0f);
             cache.columns = plan.head_dimension;
             cache.capacity_tokens = plan.sliding_window;
             cache.latent_cache = true;
@@ -1450,18 +1447,18 @@ Result<void> forward_latent_batch(const WeightStore& weights,
             prepare_rope_coefficients(plan.rope_head_dimension,
                                       position,
                                       plan,
-                                      cache.latent_rope_cosines,
-                                      cache.latent_rope_sines);
+                                      context.rope_cosines,
+                                      context.rope_sines);
             apply_prepared_rope(key + plan.head_dimension - plan.rope_head_dimension,
                                 plan.rope_head_dimension,
-                                cache.latent_rope_cosines,
-                                cache.latent_rope_sines,
+                                context.rope_cosines,
+                                context.rope_sines,
                                 false);
             quantize_float8_e4m3_inplace(key, plan.head_dimension - plan.rope_head_dimension, 64, true, optimization_flags);
-            std::copy_n(key, plan.head_dimension, cache.latent_window.data() + static_cast<size_t>(position % plan.sliding_window) * plan.head_dimension);
+            std::copy_n(key, plan.head_dimension, cache.mla->window.data() + static_cast<size_t>(position % plan.sliding_window) * plan.head_dimension);
 
-            ActivationBuffer& token_input = scratch.latent_token_input;
-            ActivationBuffer& token_rank = scratch.latent_token_rank;
+            ActivationBuffer& token_input = scratch.mla->token_input;
+            ActivationBuffer& token_rank = scratch.mla->token_rank;
             if (plan.compression_ratio != 0)
             {
                 token_input.reset(1, normalized.columns(), false);
@@ -1512,8 +1509,7 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                                             fused_scores);
                 }
             }
-            LatentAttentionRowContext& context = row_contexts[row_index];
-            context.compressed_count = static_cast<uint32_t>(cache.latent_compressed.size() / plan.head_dimension);
+            context.compressed_count = static_cast<uint32_t>(cache.mla->compressed.size() / plan.head_dimension);
             context.selected_compressed_indices = select_compressed_indices(weights,
                                                                             operators,
                                                                             plan,
@@ -1521,34 +1517,22 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                                                                             position,
                                                                             cache,
                                                                             scratch,
+                                                                            context.compressed_indices,
                                                                             optimization_flags);
-            if (context.selected_compressed_indices)
-                context.compressed_indices = cache.latent_selected_indices;
-            else
-                context.compressed_indices = {};
             context.window_begin = position + 1 > plan.sliding_window ? position + 1 - plan.sliding_window : 0;
             context.window_count = static_cast<uint32_t>(position + 1 - context.window_begin);
             const uint32_t selected_count = context.selected_compressed_indices ? static_cast<uint32_t>(context.compressed_indices.size()) : context.compressed_count;
             const uint32_t candidate_count = context.window_count + selected_count;
             const bool vector_softmax_for_row = use_vector_latent_softmax
                                                 && candidate_count >= vector_latent_softmax_min_candidates;
-            if (!vector_softmax_for_row)
-            {
-                cache.latent_attention_logits.clear();
-                context.logits = {};
-            }
-            else
-            {
-                cache.latent_attention_logits.resize(static_cast<size_t>(plan.head_count) * candidate_count);
-                context.logits = cache.latent_attention_logits;
-            }
+            if (vector_softmax_for_row)
+                context.logits.resize(static_cast<size_t>(plan.head_count) * candidate_count);
         }
     };
 
-    auto execute_attention_head = [&](size_t row_index, uint32_t head) {
+    auto execute_attention_head = [&](size_t row_index, uint32_t head, LatentAttentionRowContext& context) {
         LayerCache& cache = *caches[row_index];
         const uint64_t position = positions[row_index];
-        LatentAttentionRowContext& context = row_contexts[row_index];
         const uint32_t selected_count = context.selected_compressed_indices ? static_cast<uint32_t>(context.compressed_indices.size()) : context.compressed_count;
         const uint32_t candidate_count = context.window_count + selected_count;
         float* query_head = query.row(row_index) + static_cast<size_t>(head) * plan.head_dimension;
@@ -1556,8 +1540,8 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                   plan.head_dimension,
                   plan.rope_head_dimension,
                   plan.norm_epsilon,
-                  cache.latent_rope_cosines,
-                  cache.latent_rope_sines);
+                  context.rope_cosines,
+                  context.rope_sines);
         float* output_head = attention_output.row(row_index)
                              + static_cast<size_t>(head) * plan.head_dimension;
         const bool use_vector_softmax = use_vector_latent_softmax
@@ -1576,7 +1560,7 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                 if (candidate < context.window_count)
                 {
                     const uint64_t candidate_position = context.window_begin + candidate;
-                    candidate_key = cache.latent_window.data()
+                    candidate_key = cache.mla->window.data()
                                     + static_cast<size_t>(candidate_position
                                                           % plan.sliding_window)
                                           * plan.head_dimension;
@@ -1587,7 +1571,7 @@ Result<void> forward_latent_batch(const WeightStore& weights,
                     const uint32_t compressed_index = context.selected_compressed_indices
                                                           ? context.compressed_indices[compressed_offset]
                                                           : compressed_offset;
-                    candidate_key = cache.latent_compressed.data()
+                    candidate_key = cache.mla->compressed.data()
                                     + static_cast<size_t>(compressed_index)
                                           * plan.head_dimension;
                 }
@@ -1610,8 +1594,8 @@ Result<void> forward_latent_batch(const WeightStore& weights,
             apply_prepared_rope(output_head + plan.head_dimension
                                     - plan.rope_head_dimension,
                                 plan.rope_head_dimension,
-                                cache.latent_rope_cosines,
-                                cache.latent_rope_sines,
+                                context.rope_cosines,
+                                context.rope_sines,
                                 true);
             return;
         }
@@ -1624,13 +1608,13 @@ Result<void> forward_latent_batch(const WeightStore& weights,
             if (candidate < context.window_count)
             {
                 const uint64_t candidate_position = context.window_begin + candidate;
-                candidate_key = cache.latent_window.data() + static_cast<size_t>(candidate_position % plan.sliding_window) * plan.head_dimension;
+                candidate_key = cache.mla->window.data() + static_cast<size_t>(candidate_position % plan.sliding_window) * plan.head_dimension;
             }
             else
             {
                 const uint32_t compressed_offset = candidate - context.window_count;
                 const uint32_t compressed_index = context.selected_compressed_indices ? context.compressed_indices[compressed_offset] : compressed_offset;
-                candidate_key = cache.latent_compressed.data() + static_cast<size_t>(compressed_index) * plan.head_dimension;
+                candidate_key = cache.mla->compressed.data() + static_cast<size_t>(compressed_index) * plan.head_dimension;
             }
             const float dot = float_dot(query_head, candidate_key, plan.head_dimension);
             logits[candidate] = dot * softmax_scale;
@@ -1654,21 +1638,21 @@ Result<void> forward_latent_batch(const WeightStore& weights,
             if (candidate < context.window_count)
             {
                 const uint64_t candidate_position = context.window_begin + candidate;
-                candidate_key = cache.latent_window.data() + static_cast<size_t>(candidate_position % plan.sliding_window) * plan.head_dimension;
+                candidate_key = cache.mla->window.data() + static_cast<size_t>(candidate_position % plan.sliding_window) * plan.head_dimension;
             }
             else
             {
                 const uint32_t compressed_offset = candidate - context.window_count;
                 const uint32_t compressed_index = context.selected_compressed_indices ? context.compressed_indices[compressed_offset] : compressed_offset;
-                candidate_key = cache.latent_compressed.data() + static_cast<size_t>(compressed_index) * plan.head_dimension;
+                candidate_key = cache.mla->compressed.data() + static_cast<size_t>(compressed_index) * plan.head_dimension;
             }
             const float probability = logits[candidate] / denominator;
             float_scaled_add(output_head, candidate_key, probability, plan.head_dimension);
         }
         apply_prepared_rope(output_head + plan.head_dimension - plan.rope_head_dimension,
                             plan.rope_head_dimension,
-                            cache.latent_rope_cosines,
-                            cache.latent_rope_sines,
+                            context.rope_cosines,
+                            context.rope_sines,
                             true);
     };
 
@@ -1676,15 +1660,15 @@ Result<void> forward_latent_batch(const WeightStore& weights,
     {
         for (size_t row_index = 0; row_index < input.rows(); ++row_index)
         {
-            prepare_attention_row(row_index);
+            prepare_attention_row(row_index, row_contexts[0]);
             for (uint32_t head = 0; head < plan.head_count; ++head)
-                execute_attention_head(row_index, head);
+                execute_attention_head(row_index, head, row_contexts[0]);
         }
     }
     else
     {
         for (size_t row_index = 0; row_index < input.rows(); ++row_index)
-            prepare_attention_row(row_index);
+            prepare_attention_row(row_index, row_contexts[row_index]);
         if (use_vulkan_core)
         {
             const DeviceTensor_vulkan* device_query = retained_query.empty() ? nullptr : &retained_query;
@@ -1701,7 +1685,7 @@ Result<void> forward_latent_batch(const WeightStore& weights,
         {
             const size_t row_index = static_cast<size_t>(task) / plan.head_count;
             const uint32_t head = static_cast<uint32_t>(task % plan.head_count);
-            execute_attention_head(row_index, head);
+            execute_attention_head(row_index, head, row_contexts[row_index]);
         }
     }
 
@@ -1727,12 +1711,14 @@ Result<void> forward_latent_attention(const WeightStore& weights,
         return forward_latent_batch(weights, operators, plan, backend, positions, caches,
                                     scratch, input, output, optimization_flags);
     }
-    scratch.latent_positions.resize(input.rows());
-    scratch.latent_caches.assign(input.rows(), &cache);
+    if (!scratch.mla)
+        scratch.mla.reset(new LatentScratch);
+    scratch.mla->positions.resize(input.rows());
+    scratch.mla->caches.assign(input.rows(), &cache);
     for (size_t row = 0; row < input.rows(); ++row)
-        scratch.latent_positions[row] = position_offset + row;
+        scratch.mla->positions[row] = position_offset + row;
     return forward_latent_batch(weights, operators, plan, backend,
-                                scratch.latent_positions, scratch.latent_caches,
+                                scratch.mla->positions, scratch.mla->caches,
                                 scratch, input, output, optimization_flags);
 }
 
@@ -1762,8 +1748,10 @@ Result<void> append_dspark_attention_context(const WeightStore& weights,
     forward_rms_norm(key_value, weights.at(plan.key_value_norm_weight), plan.norm_epsilon,
                      key_value, 0.0f);
     const size_t window_elements = static_cast<size_t>(plan.sliding_window) * plan.head_dimension;
-    if (cache.latent_window.size() != window_elements)
-        cache.latent_window.assign(window_elements, 0.0f);
+    if (!cache.mla)
+        cache.mla.reset(new LatentCache);
+    if (cache.mla->window.size() != window_elements)
+        cache.mla->window.assign(window_elements, 0.0f);
     cache.columns = plan.head_dimension;
     cache.capacity_tokens = plan.sliding_window;
     cache.latent_cache = true;
@@ -1774,7 +1762,7 @@ Result<void> append_dspark_attention_context(const WeightStore& weights,
         float* key = key_value.row(row);
         apply_rope(key + plan.head_dimension - plan.rope_head_dimension, plan.rope_head_dimension, position, plan, false);
         quantize_float8_e4m3_inplace(key, plan.head_dimension - plan.rope_head_dimension, 64, true, optimization_flags);
-        std::copy_n(key, plan.head_dimension, cache.latent_window.data() + static_cast<size_t>(position % plan.sliding_window) * plan.head_dimension);
+        std::copy_n(key, plan.head_dimension, cache.mla->window.data() + static_cast<size_t>(position % plan.sliding_window) * plan.head_dimension);
         cache.latent_token_count = position + 1;
     }
     return {};
@@ -1796,7 +1784,7 @@ Result<void> forward_dspark_attention(const WeightStore& weights,
         || plan.sliding_window == 0
         || input.rows() == 0
         || input.columns() != weights.at(plan.pre_attention_norm_weight).shape[0]
-        || cache.latent_window.size() != static_cast<size_t>(plan.sliding_window) * plan.head_dimension)
+        || !cache.mla || cache.mla->window.size() != static_cast<size_t>(plan.sliding_window) * plan.head_dimension)
     {
         return Error{ErrorCode::InvalidArgument, "invalid DSpark attention execution"};
     }
@@ -1827,11 +1815,13 @@ Result<void> forward_dspark_attention(const WeightStore& weights,
             if (has_flag(optimization_flags,
                          OptimizationVulkanLatentInputRmsNorm))
             {
-                chained_query = query_a_operator.float8->forward_input_rms_norm_chain_parallel(input,
-                                                                                               *query_b_operator.float8,
-                                                                                               *key_value_operator.float8,
-                                                                                               query,
-                                                                                               key_value);
+                chained_query = query_a_operator.float8->forward_rms_norm_chain_parallel(input,
+                                                                                         *query_b_operator.float8,
+                                                                                         *key_value_operator.float8,
+                                                                                         query,
+                                                                                         key_value,
+                                                                                         nullptr,
+                                                                                         true);
                 key_value_ready = chained_query;
                 if (!chained_query)
                     return Error{ErrorCode::InternalError, "Vulkan DSpark input-normalized query chain failed"};
@@ -1939,7 +1929,7 @@ Result<void> forward_dspark_attention(const WeightStore& weights,
             for (uint32_t candidate = 0; candidate < candidate_count; ++candidate)
             {
                 const float* key = candidate < window_count
-                                       ? cache.latent_window.data()
+                                       ? cache.mla->window.data()
                                              + static_cast<size_t>((window_begin + candidate)
                                                                    % plan.sliding_window)
                                                    * plan.head_dimension
@@ -1965,7 +1955,7 @@ Result<void> forward_dspark_attention(const WeightStore& weights,
             for (uint32_t candidate = 0; candidate < candidate_count; ++candidate)
             {
                 const float* key = candidate < window_count
-                                       ? cache.latent_window.data()
+                                       ? cache.mla->window.data()
                                              + static_cast<size_t>((window_begin + candidate)
                                                                    % plan.sliding_window)
                                                    * plan.head_dimension

@@ -81,6 +81,7 @@ struct ModelMemoryPlan
 };
 
 struct LoadOption;
+struct MappedExpert;
 
 // Capacity of one contiguous FP32 output slot, including host-buffer padding.
 // Shared by graph planning and standalone Vulkan graph execution clients.
@@ -92,7 +93,7 @@ NCNN_MOE_NODISCARD Result<ModelMemoryPlan> plan_model_memory(const MoeModelDescr
                                                              bool use_vulkan_dense = false,
                                                              uint64_t available_memory_size = 0,
                                                              const WeightMapping* weights = nullptr,
-                                                             bool use_vulkan_attention = false);
+                                                             bool use_vulkan_attention = false, Span<MappedExpert> experts = {});
 
 // Settle the initial cache credit after optional Vulkan operators are created.
 NCNN_MOE_NODISCARD Result<void> finalize_model_memory_plan(ModelMemoryPlan& plan, const LoadOption& opt,

@@ -246,27 +246,6 @@ static Result<void> prepare_lm_head_operator(CompiledModel& compiled, bool allow
     return {};
 }
 
-bool support_vulkan_experts(const WeightStore& weights,
-                            const MoeBlockPlan& moe,
-                            uint64_t optimization_flags) noexcept
-{
-    if (moe.experts.empty())
-        return false;
-    for (const ExpertPlan& expert : moe.experts)
-    {
-        const TensorHandle gate = ffn_gate_weight(expert);
-        const TensorHandle separate_up = ffn_up_weight(expert);
-        if (gate == invalid_tensor_handle || expert.down_weight == invalid_tensor_handle)
-            return false;
-        const TensorData* up = separate_up == invalid_tensor_handle ? nullptr : &weights.at(separate_up);
-        if (!support_vulkan_expert(expert, weights.at(gate), weights.at(expert.down_weight), optimization_flags, up))
-            return false;
-    }
-    // A scheduled ExpertGroup promises device execution for every routable
-    // Expert; one supported bank cannot make a mixed unsupported group GPU.
-    return true;
-}
-
 bool support_vulkan_attention(const CompiledOperatorTable& operators,
                               const AttentionBlockPlan& attention) noexcept
 {
@@ -489,14 +468,8 @@ void release_host_copies(CompiledModel& compiled)
     // device head owns the weights. A tied embedding keeps the shared mapping
     if (compiled.lm_head_weight != invalid_tensor_handle
         && compiled.lm_head_weight != compiled.token_embedding
-        && std::any_of(compiled.net.layers.begin(), compiled.net.layers.end(), [](const Layer& node) {
-               return node.kind == LayerKind::LmHead && node.backend == ExecutionBackend::Vulkan;
-           }))
-    {
-        const CompiledOperator& head = compiled.operators.at_weight(compiled.lm_head_weight);
-        if (head.has_dense())
-            release_dense(compiled, compiled.lm_head_weight);
-    }
+        && compiled.net.head_backend == ExecutionBackend::Vulkan)
+        release_dense(compiled, compiled.lm_head_weight);
 
     const MappedOwners retained_owners = mapped_owners();
     for (const auto& owner : previous_owners)
@@ -624,20 +597,8 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
     }
 
     const TensorData& gate = weights.at(ffn.gate_weight);
-    if (support_vulkan_expert(ffn, gate, down, optimization_flags, &up))
-    {
-        auto chain = QnkExpert_vulkan::create_separate(gate, nullptr, up, nullptr, down, nullptr,
-                                                       ffn.activation_limit, vulkan_device_index,
-                                                       ffn.activation, vulkan_runtime, optimization_flags, true);
-        if (!chain)
-            return Error{ErrorCode::InternalError, "failed to create the selected Vulkan FFN chain"};
-        ffn.vulkan_operator = operators.allocate();
-        operators.at_mutable(ffn.vulkan_operator).qnk_expert = std::move(chain);
-        return {};
-    }
-    if (gate.dtype == DType::Float8E4M3 && up.dtype == DType::Float8E4M3 && down.dtype == DType::Float8E4M3
-        && (ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu)
-        && up.shape.size() == 2 && up.shape[0] % 128 == 0)
+    const bool supported = support_vulkan_expert(ffn, gate, down, optimization_flags, &up);
+    if (supported && gate.dtype == DType::Float8E4M3)
     {
         for (TensorHandle handle : {ffn.gate_weight, ffn.up_weight, ffn.down_weight})
         {
@@ -649,6 +610,17 @@ static Result<void> prepare_ffn_operators(WeightStore& weights,
         const CompiledOperatorHandle handle = operators.allocate();
         operators.at_mutable(handle).float8 = operators.at_weight(ffn.gate_weight).float8;
         ffn.vulkan_operator = handle;
+        return {};
+    }
+    if (supported)
+    {
+        auto chain = QnkExpert_vulkan::create_separate(gate, nullptr, up, nullptr, down, nullptr,
+                                                       ffn.activation_limit, vulkan_device_index,
+                                                       ffn.activation, vulkan_runtime, optimization_flags, true);
+        if (!chain)
+            return Error{ErrorCode::InternalError, "failed to create the selected Vulkan FFN chain"};
+        ffn.vulkan_operator = operators.allocate();
+        operators.at_mutable(ffn.vulkan_operator).qnk_expert = std::move(chain);
         return {};
     }
     if (gate.dtype == DType::BFloat16 && up.dtype == DType::BFloat16
@@ -2102,9 +2074,7 @@ static bool ffn_kernel_ready(const CompiledModel& model, const CompiledLayerPlan
                && Bfloat16Linear_vulkan::int8_storage_bytes(down, alignment) != 0;
     }
     const TensorData& gate = model.weights.at(ffn.gate_weight);
-    if (gate.dtype == DType::Float8E4M3 && up.dtype == DType::Float8E4M3 && down.dtype == DType::Float8E4M3
-        && (ffn.activation == ExpertActivation::Silu || ffn.activation == ExpertActivation::DeepSeekSwiGlu)
-        && up.shape.size() == 2 && up.shape[0] % 128 == 0)
+    if (gate.dtype == DType::Float8E4M3 && support_vulkan_expert(ffn, gate, down, model.opt.optimization_flags, &up))
         return true;
     if (quant_expert_bytes(gate, &up, down, layer.vulkan_device_index,
                            model.vulkan_runtime, model.opt.optimization_flags, nullptr, nullptr, nullptr, ffn.activation, ffn.activation_limit)
@@ -2428,7 +2398,9 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             const auto& layer = compiled.net.layer_plans[index];
             if (layer.dense_ffn.down_weight != invalid_tensor_handle)
                 continue;
-            if (!GpuSegment_vulkan::supports(compiled, layer)
+            // A host-placed group must receive the normalized rows on the CPU.
+            if (is_host_expert_layer(compiled, layer.moe, layer.layer_id)
+                || !GpuSegment_vulkan::supports(compiled, layer)
                 || !support_vulkan_experts(compiled.weights, layer.moe, compiled.opt.optimization_flags))
                 continue;
             const uint32_t segment_device = layer.vulkan_device_index;

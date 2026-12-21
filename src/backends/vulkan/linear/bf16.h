@@ -57,7 +57,7 @@ public:
     NCNN_MOE_NODISCARD bool prepare_input_rms_norm(const TensorData& weight, float epsilon, float weight_offset = 0.0f);
     NCNN_MOE_NODISCARD bool prepare_output_rms_norm(const TensorData& weight, float epsilon);
 
-    NCNN_MOE_NODISCARD bool forward(const ActivationBuffer& input, ActivationBuffer& output) const;
+    NCNN_MOE_NODISCARD bool forward(const ActivationBuffer& input, ActivationBuffer& output, bool rms_norm = false) const;
     // Records a device projection; caller holds context lock and retains operands until completion.
     NCNN_MOE_NODISCARD int forward(const ncnn::VkMat& input, ncnn::VkMat& output,
                                    ncnn::VkCompute& cmd, const ncnn::Option& opt) const;
@@ -65,7 +65,6 @@ public:
                                              const Bfloat16Linear_vulkan& parallel_operator,
                                              ActivationBuffer& output,
                                              ActivationBuffer& parallel_output) const;
-    NCNN_MOE_NODISCARD bool forward_rms_norm_chain(const ActivationBuffer& input, ActivationBuffer& output) const;
     NCNN_MOE_NODISCARD bool forward_swiglu_chain(const ActivationBuffer& input,
                                                  const Bfloat16Linear_vulkan& down_operator,
                                                  uint32_t intermediate_columns,
@@ -192,9 +191,7 @@ private:
                                                  Span<const ActivationBuffer*> inputs,
                                                  Span<ActivationBuffer*> outputs);
     NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input, ncnn::VkMat& output,
-                                   ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
-                                   std::vector<ncnn::VkMat>& bindings,
-                                   std::vector<ncnn::vk_constant_type>& constants) const;
+                                   ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace) const;
     NCNN_MOE_NODISCARD uint32_t output_columns() const noexcept;
 
     class Implementation;

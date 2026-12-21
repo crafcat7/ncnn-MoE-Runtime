@@ -16,15 +16,12 @@
 #include "backends/vulkan/linear/linear.h"
 #include "backends/vulkan/net/workspaceplan.h"
 #include "graph/compiledmodel.h"
-#include "graph/memoryplan.h"
 #include "graph/submissionbudget.h"
 #include "kernels/statecache.h"
 #include "ncnn/moe/platform.h"
 #include "ncnn/moe/compat.h"
 
-#include <layer.h>
-#include <layer_type.h>
-#include <paramdict.h>
+#include <layer_shader_type.h>
 
 #include <algorithm>
 #include <limits>
@@ -39,55 +36,61 @@ namespace moe {
 struct LayerWork
 {
     double attention_per_row = 0;
-    double expert_per_route = 0;
     double ffn_per_row = 0;
-    double attention = 0;
-    double ffn = 0;
+    double route_per_row = 0;
+    uint32_t expert_count = 0;
+    uint32_t bank_end = 0;
 };
 
-static std::shared_ptr<ncnn::Layer> segment_add(const std::shared_ptr<VulkanContext>& context,
-                                                const ncnn::Option& option)
+// All segment residuals are unpacked FP32 matrices. The context owns the
+// cached pipeline for the lifetime of its segments and pending recordings.
+static const ncnn::Pipeline* segment_add(VulkanContext& context)
 {
-    auto result = own_vk_layer(context, ncnn::create_layer_vulkan(ncnn::LayerType::BinaryOp), option);
-    if (!result) return {};
+    static const char key[] = "binaryop";
+    auto pipe = context.find_pipeline(key, 0);
+    if (pipe) return pipe.get();
 
-    Mutex& command_mutex = context->command_mutex();
-    command_mutex.lock();
-    result->vkdev = context->device();
-    ncnn::ParamDict parameters;
-    parameters.set(0, 0);
-    const bool ready = result->load_param(parameters) == 0 && result->create_pipeline(option) == 0;
-    command_mutex.unlock();
-    if (!ready) return {};
-    return result;
+    // Keep ncnn's ADD defaults and dynamic shapes. A decode row only spans x.
+    pipe = std::make_shared<ncnn::Pipeline>(context.device());
+    pipe->set_optimal_local_size_xyz(128, 1, 1);
+    const std::vector<ncnn::vk_specialization_type> specs(3 + 15);
+    if (pipe->create(ncnn::LayerShaderType::binaryop, make_vk_opt(context), specs) != 0)
+        return nullptr;
+    return context.cache_pipeline(key, 0, std::move(pipe)).get();
 }
 
-static bool record_add(const std::shared_ptr<ncnn::Layer>& add,
+static bool record_add(const ncnn::Pipeline* add,
                        const ncnn::VkMat& left,
                        const ncnn::VkMat& right,
                        ncnn::VkMat& output,
                        ncnn::VkCompute& command,
                        const ncnn::Option& option,
-                       FfnRecordStatistics_vulkan& statistics, const ncnn::VkMat& destination = {})
+                       FfnRecordStatistics_vulkan& statistics,
+                       ncnn::VkMat dst = {})
 {
-    static thread_local std::vector<ncnn::VkMat> inputs, outputs;
-    int ret;
-    try
+    if (left.dims != 2 || right.dims != 2 || left.w != right.w || left.h != right.h
+        || left.elempack != 1 || right.elempack != 1
+        || left.elemsize != sizeof(float) || right.elemsize != sizeof(float))
+        return false;
+
+    // The shared expert sum can alias left. Keep both inputs until recorded.
+    dst.create(left.w, left.h, sizeof(float), 1, option.blob_vkallocator);
+    if (dst.empty()) return false;
+
+    // BinaryOp takes five shape constants per binding, including the output.
+    static thread_local std::vector<ncnn::vk_constant_type> constants(15);
+    const ncnn::VkMat* mats[] = {&left, &right, &dst};
+    for (int i = 0; i < 3; ++i)
     {
-        inputs.assign({left, right});
-        outputs.assign(1, destination);
-        ret = add->forward(inputs, outputs, command, option);
-        if (!ret) output = outputs[0];
+        const auto& m = *mats[i];
+        constants[i * 5].i = m.dims;
+        constants[i * 5 + 1].i = m.w;
+        constants[i * 5 + 2].i = m.h * m.d;
+        constants[i * 5 + 3].i = m.c;
+        constants[i * 5 + 4].i = static_cast<int>(m.cstep);
     }
-    catch (...)
-    {
-        inputs.clear();
-        outputs.clear();
-        throw;
-    }
-    inputs.clear();
-    outputs.clear();
-    if (ret || output.empty()) return false;
+    record_pipeline(command, add, {left, right, dst}, {1, 1, 0}, constants, dst.w, dst.h);
+    output = dst;
     ++statistics.dispatches;
     return true;
 }
@@ -107,48 +110,6 @@ static bool segment_norm_supported(const CompiledModel& model, TensorHandle weig
     return segment_float_vector(model, weight, columns)
            && (bias == invalid_tensor_handle || segment_float_vector(model, bias, columns));
 }
-
-class GpuSegmentWorkspace_vulkan::Implementation
-{
-public:
-    VkWorkspaceUsage submission;
-    std::shared_ptr<const DeviceTensor_vulkan> normalized;
-    std::shared_ptr<VkHostOutput> host_output;
-    uint64_t host_output_slot_size = 0;
-    std::shared_ptr<VulkanContext> context;
-    ncnn::Option option;
-    std::shared_ptr<ncnn::Layer> add;
-    std::shared_ptr<SharedFfn_vulkan> shared;
-    std::shared_ptr<const DeviceTensor_vulkan> residual;
-    std::shared_ptr<const DeviceTensor_vulkan> combined;
-    bool dense_ready = false;
-
-    bool record_hidden(ncnn::VkMat& output, ncnn::VkCompute& command,
-                       std::vector<ncnn::VkMat>& storage, FfnRecordStatistics_vulkan& statistics,
-                       const ncnn::VkMat* recorded_combined = nullptr) const
-    {
-        const auto* aggregate = recorded_combined
-                                    ? recorded_combined
-                                    : (combined ? combined->value() : nullptr);
-        residual->prepare_read();
-        // A just-recorded aggregate already carries its producer's access
-        // state. Only completed operands need cross-command rearming.
-        if (!recorded_combined) combined->prepare_read();
-        ncnn::VkMat sum = *aggregate;
-        if (shared)
-        {
-            normalized->prepare_read();
-            ncnn::VkMat shared_output;
-            if (!shared->record(*normalized->value(), shared_output, command, storage, statistics)) return false;
-            storage.push_back(shared_output);
-            if (!record_add(add, sum, shared_output, sum, command, option, statistics)) return false;
-            storage.push_back(sum);
-        }
-        if (!record_add(add, *residual->value(), sum, output, command, option, statistics)) return false;
-        storage.push_back(output);
-        return true;
-    }
-};
 
 class GpuSegment_vulkan::Implementation
 {
@@ -172,11 +133,62 @@ public:
     std::shared_ptr<Router_vulkan> router;
     std::shared_ptr<SharedFfn_vulkan> shared;
     std::shared_ptr<SharedFfn_vulkan> dense;
-    std::shared_ptr<ncnn::Layer> add;
+    const ncnn::Pipeline* add = nullptr;
     DenseProjection lm_head;
     uint32_t hidden = 0;
     bool add_norm = false;
     bool head = false;
+};
+
+class GpuSegmentWorkspace_vulkan::Implementation
+{
+public:
+    // A continuation keeps only its operands and the layer that produced them.
+    struct Input
+    {
+        std::shared_ptr<GpuSegment_vulkan::Implementation> layer;
+        std::shared_ptr<DeviceTensor_vulkan> normalized;
+        ncnn::VkMat residual;
+        std::shared_ptr<const DeviceTensor_vulkan> combined;
+        bool dense_ready = false;
+
+        bool record_hidden(ncnn::VkMat& output, ncnn::VkCompute& command,
+                           std::vector<ncnn::VkMat>& storage, FfnRecordStatistics_vulkan& statistics,
+                           const ncnn::VkMat* recorded_combined = nullptr) const
+        {
+            rearm_read(residual);
+            if (!recorded_combined)
+            {
+                if (dense_ready)
+                {
+                    output = residual;
+                    return true;
+                }
+                if (!combined) return false;
+                combined->prepare_read();
+                recorded_combined = combined->value();
+            }
+            ncnn::VkMat sum = *recorded_combined;
+            const auto& shared = layer->shared;
+            if (shared)
+            {
+                normalized->prepare_read();
+                ncnn::VkMat shared_output;
+                if (!shared->record(*normalized->value(), shared_output, command, storage, statistics)) return false;
+                storage.push_back(shared_output);
+                if (!record_add(layer->add, sum, shared_output, sum, command, layer->option, statistics)) return false;
+                storage.push_back(sum);
+            }
+            if (!record_add(layer->add, residual, sum, output, command, layer->option, statistics)) return false;
+            storage.push_back(output);
+            return true;
+        }
+    };
+
+    Input current;
+    VkWorkspaceUsage submission;
+    VkHostOutput output;
+    uint64_t host_output_slot_size = 0;
 };
 
 GpuSegmentWorkspace_vulkan::GpuSegmentWorkspace_vulkan()
@@ -186,19 +198,6 @@ GpuSegmentWorkspace_vulkan::GpuSegmentWorkspace_vulkan()
 
 GpuSegmentWorkspace_vulkan::~GpuSegmentWorkspace_vulkan()
 {
-}
-
-void GpuSegmentWorkspace_vulkan::reset()
-{
-    // Published host outputs retain their slots across resets.
-    if (!d->context) return;
-    d->normalized.reset();
-    d->residual.reset();
-    d->combined.reset();
-    d->dense_ready = false;
-    d->shared.reset();
-    d->add.reset();
-    d->context.reset();
 }
 
 VkWorkspaceUsage GpuSegmentWorkspace_vulkan::submission_usage() const noexcept
@@ -211,29 +210,19 @@ void GpuSegmentWorkspace_vulkan::reserve_host_output(uint64_t slot_capacity) noe
     d->host_output_slot_size = std::max(d->host_output_slot_size, slot_capacity);
 }
 
-const VkHostOutput* GpuSegmentWorkspace_vulkan::host_output() const noexcept
+const VkHostOutput& GpuSegmentWorkspace_vulkan::host_output() const noexcept
 {
-    return d->host_output.get();
+    return d->output;
 }
 
 bool GpuSegmentWorkspace_vulkan::active() const noexcept
 {
-    return d->context && d->normalized && d->residual;
+    return d->current.layer && !d->current.residual.empty();
 }
 
-uint64_t GpuSegmentWorkspace_vulkan::allocated_bytes() const noexcept
+std::shared_ptr<const DeviceTensor_vulkan> GpuSegmentWorkspace_vulkan::device_input() const noexcept
 {
-    uint64_t bytes = d->host_output ? d->host_output->allocated_bytes() : 0;
-    for (const auto& value : {d->normalized, d->residual, d->combined})
-    {
-        if (value && !value->empty()) bytes += value->value()->total() * value->value()->elemsize;
-    }
-    return bytes;
-}
-
-const std::shared_ptr<const DeviceTensor_vulkan>& GpuSegmentWorkspace_vulkan::device_input() const noexcept
-{
-    return d->normalized;
+    return active() ? d->current.normalized : nullptr;
 }
 
 GpuSegment_vulkan::GpuSegment_vulkan()
@@ -424,7 +413,7 @@ std::shared_ptr<GpuSegment_vulkan> GpuSegment_vulkan::create(const CompiledModel
         if (layer.moe.has_shared_expert) impl.shared = SharedFfn_vulkan::create(model, layer.moe);
     }
 
-    impl.add = segment_add(impl.context, impl.option);
+    impl.add = segment_add(*impl.context);
     if ((!impl.ffn_norm && !impl.layer_norm) || !impl.add
         || (dense ? !impl.dense || impl.dense->context() != impl.context
                   : !impl.router || impl.router->context() != impl.context)
@@ -460,106 +449,8 @@ std::shared_ptr<GpuSegment_vulkan> GpuSegment_vulkan::create_head(const Compiled
                                                model.descriptor.norm_weight_offset, impl.context, impl.option);
     }
 
-    impl.add = segment_add(impl.context, impl.option);
-    if ((!impl.ffn_norm && !impl.layer_norm) || !impl.add) return {};
+    if (!impl.ffn_norm && !impl.layer_norm) return {};
     return result;
-}
-
-Result<uint32_t> GpuSegment_vulkan::continuation_target(const CompiledModel& model, uint32_t expert_node_id,
-                                                        uint32_t& fence_id)
-{
-    fence_id = invalid_layer_id;
-    if (expert_node_id >= model.net.layers.size()) return invalid_layer_id;
-
-    const auto& source = model.net.layers[expert_node_id];
-    if (source.kind != LayerKind::ExpertGroup || source.backend != ExecutionBackend::Vulkan
-        || source.plan_index >= model.net.layer_plans.size()
-        || source.plan_index >= model.gpu_segments.size() || !model.gpu_segments[source.plan_index])
-        return invalid_layer_id;
-
-    const auto& source_layer = model.net.layer_plans[source.plan_index];
-    const auto& context = model.gpu_segments[source.plan_index]->context();
-    if (!context) return invalid_layer_id;
-
-    auto next = std::find(model.net.order.begin(), model.net.order.end(), expert_node_id);
-    if (next == model.net.order.end()) return invalid_layer_id;
-
-    bool combined = false;
-    uint32_t target_id = invalid_layer_id;
-    bool head = false;
-    while (++next != model.net.order.end())
-    {
-        const LayerId candidate_id = *next;
-        if (candidate_id >= model.net.layers.size()) return invalid_layer_id;
-        const auto& candidate = model.net.layers[candidate_id];
-        if (!combined && candidate.plan_index == source.plan_index
-            && candidate.backend == ExecutionBackend::Vulkan && candidate.kind == LayerKind::SharedExpertGroup)
-            continue;
-        if (!combined && candidate.plan_index == source.plan_index
-            && candidate.backend == ExecutionBackend::Vulkan && candidate.kind == LayerKind::Combine)
-        {
-            combined = true;
-            continue;
-        }
-        if (!combined || candidate.backend != ExecutionBackend::Vulkan) return invalid_layer_id;
-        if (candidate.kind == LayerKind::Attention
-            && candidate.plan_index < model.net.layer_plans.size()
-            && candidate.plan_index < model.gpu_segments.size()
-            && candidate.plan_index != source.plan_index
-            && model.net.layer_plans[candidate.plan_index].vulkan_device_index == source_layer.vulkan_device_index
-            && model.gpu_segments[candidate.plan_index]
-            && model.gpu_segments[candidate.plan_index]->context() == context)
-        {
-            target_id = candidate_id;
-            break;
-        }
-        if (candidate.kind == LayerKind::FinalNorm && model.gpu_head && model.gpu_head->context() == context)
-        {
-            target_id = candidate_id;
-            head = true;
-            break;
-        }
-        // All other nodes are explicit boundaries. Follow actual schedule
-        // order rather than assuming that layer ids are consecutive.
-        return invalid_layer_id;
-    }
-    if (target_id == invalid_layer_id) return invalid_layer_id;
-
-    uint32_t resolved_fence = invalid_layer_id;
-    auto fence = next;
-    while (++fence != model.net.order.end())
-    {
-        const LayerId candidate_id = *fence;
-        if (candidate_id >= model.net.layers.size())
-            return Error{ErrorCode::InvalidModel, "GPU continuation memory target has an invalid scheduled fence"};
-        const auto& candidate = model.net.layers[candidate_id];
-        if ((head && candidate.kind == LayerKind::LmHead)
-            || (!head && candidate.kind == LayerKind::Router
-                && candidate.plan_index == model.net.layers[target_id].plan_index))
-        {
-            resolved_fence = candidate_id;
-            break;
-        }
-        // Match the memory planner's existing stop points. In particular, do
-        // not search beyond another layer's Expert/Attention/FFN boundary.
-        if (candidate.kind == LayerKind::ExpertGroup || candidate.kind == LayerKind::Attention
-            || candidate.kind == LayerKind::DenseFfn || candidate.kind == LayerKind::TokenEmbedding)
-            break;
-    }
-    if (resolved_fence == invalid_layer_id || model.net.layers[resolved_fence].backend != ExecutionBackend::Vulkan)
-        return Error{ErrorCode::InvalidModel, "GPU continuation memory target has no selected Router or LM head fence"};
-
-    const auto device_index = [&](const Layer& node) {
-        return node.plan_index < model.net.layer_plans.size()
-                   ? model.net.layer_plans[node.plan_index].vulkan_device_index
-                   : model.opt.vulkan_device_index;
-    };
-    const uint32_t device = device_index(source);
-    if (device_index(model.net.layers[target_id]) != device || device_index(model.net.layers[resolved_fence]) != device)
-        return Error{ErrorCode::InvalidModel, "GPU continuation memory submission crosses a device boundary"};
-
-    fence_id = resolved_fence;
-    return target_id;
 }
 
 class GpuSegmentContinuation_vulkan::Implementation
@@ -567,71 +458,155 @@ class GpuSegmentContinuation_vulkan::Implementation
 public:
     std::shared_ptr<GpuSegment_vulkan::Implementation> target;
     std::string error;
-    bool recorded = false, attempted = false, completed = false, published = false, failed = false;
-    GpuSegmentWorkspace_vulkan::Implementation previous;
-    // Only a deferred continuation outlives the caller's input spans.
-    std::vector<uint64_t> saved_positions;
-    std::vector<LayerCache*> saved_caches;
+    GpuSegmentWorkspace_vulkan::Implementation::Input previous;
+    // Forward holds these rows and route inputs until publication or abort.
+    Span<const uint64_t> row_positions;
+    Span<LayerCache* const> row_caches;
     ExpertDispatchOptions options;
-    std::vector<float> selection_bias;
-    std::vector<uint32_t> explicit_ids;
     const ActivationBuffer* initial_hidden = nullptr;
     std::vector<ncnn::VkMat> storage;
-    std::vector<std::unique_ptr<AttentionWork_vulkan>> attention_work;
-    size_t attention_work_used = 0;
-    std::vector<std::unique_ptr<RecurrentWork_vulkan>> recurrent_work;
-    std::vector<std::unique_ptr<LatentValueWork_vulkan>> mla_work;
-    std::vector<std::unique_ptr<QsaAttentionWork_vulkan>> qsa_work;
+    // One layer records a single kind of work, one slot per contiguous cache.
+    std::vector<AttentionWork_vulkan> attention_work;
+    std::vector<RecurrentWork_vulkan> recurrent_work;
+    std::vector<LatentValueWork_vulkan> mla_work;
+    std::vector<QsaAttentionWork_vulkan> qsa_work;
+    size_t used = 0;
     RouterWorkspace_vulkan router_work;
     FfnRecordStatistics_vulkan ffn_statistics;
     VkFfnWorkspace dense_workspace;
-    std::shared_ptr<VkHostOutput> host_output;
-    uint64_t host_output_slot_size = 0;
     ActivationBuffer pending_logits;
-    // Mapped views are destroyed before their lease and dedicated allocator.
-    ncnn::VkMat upload, input, normalized_attention, branch, residual, normalized, output, selected_staging;
-    ncnn::VkMat dense_output;
-    size_t output_rows = 0;
-    bool uploaded = false, standalone = false, produce_logits = false, last_row_only = false, fused_head = false;
+    // Keep upload and route readback private to this recording until publication.
+    ncnn::VkMat upload, selected_staging;
+    ncnn::VkMat input, normalized_attention, branch, residual, normalized, output, logits_staging;
 
-    Span<std::unique_ptr<AttentionWork_vulkan>> active_attention_work() noexcept
+    const char* commit(uint32_t dispatches)
     {
-        return {attention_work.data(), attention_work_used};
+        if (target->attention)
+        {
+            for (size_t i = 0; i < used; ++i)
+                if (!attention_work[i].commit()) return "Standard Attention cache publication failed";
+        }
+        else if (target->mla)
+        {
+            for (size_t i = 0; i < used; ++i)
+                if (!mla_work[i].commit()) return "Expanded-value latent attention cache publication failed";
+        }
+        else if (target->qsa)
+        {
+            for (size_t i = 0; i < used; ++i)
+                if (!qsa_work[i].commit()) return "QSA cache publication failed";
+        }
+        else
+        {
+            for (size_t i = 0; i < used; ++i)
+                if (!recurrent_work[i].commit()) return "Recurrent state publication failed";
+        }
+        auto& counters = target->context->runtime_state();
+        counters.dispatches += ffn_statistics.dispatches + dispatches;
+        counters.int4_dispatches += ffn_statistics.int4_dispatches;
+        counters.shared_expert_swiglu_fusions += ffn_statistics.shared_expert_swiglu_fusions;
+        return nullptr;
     }
 
-    // Called only after command retirement and publication/failure handling.
-    // Keep empty metadata capacity; no allocation or Session owner is deferred.
+    void abort_caches() noexcept
+    {
+        if (!used) return;
+        if (target->qsa || target->mla)
+        {
+            // A failed submission can leave device writes in flight.
+            for (auto* cache : row_caches) cache->vulkan_attention_state_unknown = true;
+            return;
+        }
+        for (size_t i = 0; i < used; ++i)
+        {
+            if (target->attention)
+                attention_work[i].mark_submit_failed();
+            else
+                recurrent_work[i].mark_submit_failed();
+        }
+    }
+
+    // A split FFN only needs the residual, its norm and unpublished cache state.
+    void release_attention() noexcept
+    {
+        for (size_t i = 0; i < used; ++i)
+        {
+            if (target->attention)
+                attention_work[i].release_scratch();
+            else if (target->qsa)
+                qsa_work[i].release_scratch();
+            else if (!target->mla)
+                recurrent_work[i].release_scratch();
+        }
+        storage.clear();
+        input.release();
+        normalized_attention.release();
+        branch.release();
+        rearm_read(residual);
+        rearm_read(normalized);
+    }
+
+    // Release operands after the fence and cache publication or abort.
     void retire() noexcept
     {
-        for (auto& work : active_attention_work()) work->retire();
-        attention_work_used = 0;
-        recurrent_work.clear();
-        mla_work.clear();
-        qsa_work.clear();
+        if (used)
+        {
+            if (target->attention)
+                while (used) attention_work[--used].reset();
+            else if (target->mla)
+                while (used) mla_work[--used].reset();
+            else if (target->qsa)
+                while (used) qsa_work[--used].reset();
+            else
+                while (used) recurrent_work[--used].reset();
+        }
         storage.clear();
         router_work.clear();
-        for (auto* value : {&upload, &input, &normalized_attention, &branch,
-                            &residual, &normalized, &output, &selected_staging, &dense_output})
+        for (auto* value : {&input, &normalized_attention, &branch,
+                            &residual, &normalized, &output, &logits_staging})
             value->release();
+        // Return oversized prompt buffers to the shared allocator after the fence.
+        for (auto* slot : {&upload, &selected_staging})
+            if (slot->data && slot->data->capacity > 64u * 1024 * 1024)
+                slot->release();
         pending_logits.clear();
-        host_output.reset();
-        host_output_slot_size = 0;
         options = {};
+        previous = {};
+        row_positions = {};
+        row_caches = {};
         initial_hidden = nullptr;
         ffn_statistics = {};
         dense_workspace.submission = nullptr;
-        output_rows = 0;
-        uploaded = standalone = produce_logits = last_row_only = fused_head = false;
-        recorded = attempted = completed = published = failed = false;
         error.clear();
         // In particular, a head-owned pool must not retain its own target.
         target.reset();
     }
 
+    bool record_dense(ncnn::VkCompute& command, VkFfnWorkspace* packed = nullptr)
+    {
+        auto* scratch = dense_workspace.submission;
+        ncnn::VkMat ffn;
+        bool fused = false;
+        if (!target->dense->record(normalized, ffn, command, storage, ffn_statistics,
+                                   &residual, &fused, nullptr, packed))
+        {
+            error = "cannot record Vulkan dense FFN";
+            return false;
+        }
+        if (fused)
+            output = ffn;
+        else if (!record_add(target->add, residual, ffn, output, command, target->option, ffn_statistics,
+                             scratch ? scratch->view(VkWorkspace::Sum) : ncnn::VkMat{}))
+        {
+            error = "cannot record Vulkan dense FFN residual";
+            return false;
+        }
+        return true;
+    }
+
     // A resident chain records its FFN separately and consumes routes on device.
-    bool record_layer(const ncnn::VkMat* combined, ncnn::VkCompute& command,
-                      Span<const uint64_t> positions, Span<LayerCache* const> caches,
-                      size_t resident_rows = 0, const ncnn::VkMat* recorded_hidden = nullptr)
+    bool record_layer(ncnn::VkCompute& command, Span<const uint64_t> positions,
+                      Span<LayerCache* const> caches, size_t resident_rows = 0)
     {
         const size_t rows = resident_rows ? resident_rows : positions.size();
         const auto* d = target.get();
@@ -640,17 +615,40 @@ public:
             error = reason;
             return false;
         };
-        uploaded = !previous.context && !recorded_hidden;
-        if (recorded_hidden)
-            input = *recorded_hidden;
-        else if (previous.context)
+        // A resident prefill can describe all rows with a single cache and position.
+        size_t groups = 1;
+        for (size_t i = 1; i < caches.size(); ++i)
         {
-            if (!previous.record_hidden(input, command, storage, ffn_statistics, combined))
-                return fail("cannot record prior Vulkan FFN residual");
+            if (caches[i] == caches[i - 1] && positions[i] == positions[i - 1] + 1) continue;
+            if (std::find(caches.begin(), caches.begin() + i, caches[i]) != caches.begin() + i)
+                return fail("interleaved rows of one cache require contiguous Vulkan recording");
+            ++groups;
         }
-        else if (!fill_staging_upload(*initial_hidden, upload, d->context->staging_allocator())
-                 || !record_mapped_upload(upload, input, command, d->option))
-            return fail("cannot upload initial Vulkan hidden");
+
+        if (input.empty())
+        {
+            // Only the first layer uploads hidden rows. Its retired FP32 slots
+            // can change height without a round trip through the staging pool.
+            if (upload.h != static_cast<int>(rows) && upload.data)
+            {
+                for (auto* slot : {&upload, &selected_staging})
+                {
+                    const uint64_t bytes = align_up(static_cast<uint64_t>(slot->w) * rows * sizeof(float), 16);
+                    if (!slot->refcount || bytes > slot->data->capacity || NCNN_XADD(slot->refcount, 0) != 1)
+                        continue;
+
+                    slot->h = static_cast<int>(rows);
+                    slot->cstep = static_cast<size_t>(bytes / sizeof(float));
+#if NCNN_BATCH
+                    slot->nstep = slot->cstep;
+#endif
+                }
+            }
+            if (!fill_staging_upload(*initial_hidden, upload, d->context->staging_allocator()))
+                return fail("cannot stage initial Vulkan hidden");
+            command.record_clone(upload, input, d->option);
+            if (input.empty()) return fail("cannot upload initial Vulkan hidden");
+        }
 
         if (d->attention_norm)
         {
@@ -664,8 +662,7 @@ public:
             normalized_attention = input;
         }
 
-        const bool single_cache = std::all_of(caches.begin() + 1, caches.end(), [&](LayerCache* cache) { return cache == caches.front(); });
-        if (!single_cache)
+        if (groups > 1)
         {
             branch.create(d->hidden, static_cast<int>(rows), sizeof(float), d->context->blob_allocator());
             if (branch.empty()) return fail("cannot allocate Vulkan Attention branch");
@@ -675,73 +672,56 @@ public:
         // kernels; independent Session rows are all recorded into this command.
         for (size_t first = 0; first < rows;)
         {
-            size_t count = caches.size() == 1 ? rows : 1;
-            while (first + count < rows && caches[first + count] == caches[first]
-                   && positions[first + count] == positions[first] + count)
-                ++count;
-            for (size_t prior = 0; prior < first; ++prior)
+            size_t count = groups == 1 ? rows : 1;
+            while (first + count < rows && caches[first + count] == caches[first]) ++count;
+            ncnn::VkMat view;
+            if (groups > 1)
             {
-                if (caches[prior] == caches[first])
-                    return fail("interleaved rows of one cache require contiguous Vulkan recording");
+                view = aligned_row_view(normalized_attention, first, count, command, d->option, d->context, storage);
+                if (view.empty()) return fail("cannot bind Vulkan Session rows");
             }
-
-            ncnn::VkMat source = normalized_attention;
-            if (first != 0 || count != rows)
-            {
-                // Clone the view so every storage binding meets the device's
-                // offset alignment, including small synthetic hidden widths.
-                const ncnn::VkMat view = row_view(normalized_attention, first, count);
-                if (view.empty()) return fail("invalid Vulkan Session row view");
-                source = view;
-                if (source.buffer_offset() % std::max<size_t>(4, d->context->device()->info.buffer_offset_alignment()) != 0)
-                {
-                    ncnn::VkMat aligned;
-                    command.record_clone(view, aligned, d->option);
-                    if (aligned.empty()) return fail("cannot allocate aligned Vulkan Session row view");
-                    storage.push_back(aligned);
-                    source = aligned;
-                }
-            }
+            const auto& source = groups == 1 ? normalized_attention : view;
 
             ncnn::VkMat attn_output;
             if (d->attention)
             {
-                if (attention_work_used == attention_work.size())
-                    attention_work.push_back(std::unique_ptr<AttentionWork_vulkan>(new AttentionWork_vulkan()));
-                auto& work = *attention_work[attention_work_used++];
+                if (attention_work.size() < groups) attention_work.resize(groups);
+                auto& work = attention_work[used++];
                 if (!d->attention->record_forward(positions[first], *caches[first], source, attn_output, command, work, false, scratch))
                     return fail("Standard Attention device recording failed");
             }
-            else if (d->delta)
+            else if (d->delta || d->mamba2)
             {
-                recurrent_work.push_back(std::unique_ptr<RecurrentWork_vulkan>(new RecurrentWork_vulkan()));
-                if (positions[first] != caches[first]->recurrent_tokens
-                    || !d->delta->record_forward(source, *caches[first], count, attn_output, command,
-                                                 *recurrent_work.back(), d->delta->has_input_rms_norm(), false, scratch))
-                    return fail("GatedDeltaNet device recording failed");
-            }
-            else if (d->mamba2)
-            {
-                recurrent_work.push_back(std::unique_ptr<RecurrentWork_vulkan>(new RecurrentWork_vulkan()));
-                if (positions[first] != caches[first]->recurrent_tokens
-                    || !d->mamba2->record_forward(source, *caches[first], count, attn_output, command, *recurrent_work.back(), d->mamba2->has_input_rms_norm()))
+                if (positions[first] != caches[first]->recurrent_tokens)
+                    return fail("unexpected Vulkan recurrent position");
+                if (recurrent_work.size() < groups) recurrent_work.resize(groups);
+                auto& work = recurrent_work[used++];
+                if (d->delta)
+                {
+                    if (!d->delta->record_forward(source, *caches[first], count, attn_output, command,
+                                                  work, d->delta->has_input_rms_norm(), false, scratch))
+                        return fail("GatedDeltaNet device recording failed");
+                }
+                else if (!d->mamba2->record_forward(source, *caches[first], count, attn_output, command, work, d->mamba2->has_input_rms_norm()))
                     return fail("Mamba2 device recording failed");
             }
             else if (d->mla)
             {
-                mla_work.push_back(std::unique_ptr<LatentValueWork_vulkan>(new LatentValueWork_vulkan()));
+                if (mla_work.size() < groups) mla_work.resize(groups);
+                auto& work = mla_work[used++];
                 if (!d->mla->record_value_forward(source, positions[first], *caches[first], count,
-                                                  attn_output, command, *mla_work.back(), storage))
+                                                  attn_output, command, work, storage))
                     return fail("expanded-value latent attention device recording failed");
             }
             else
             {
-                qsa_work.push_back(std::unique_ptr<QsaAttentionWork_vulkan>(new QsaAttentionWork_vulkan()));
-                if (!d->qsa->record_forward(source, *caches[first], positions[first], attn_output, command, *qsa_work.back()))
+                if (qsa_work.size() < groups) qsa_work.resize(groups);
+                auto& work = qsa_work[used++];
+                if (!d->qsa->record_forward(source, *caches[first], positions[first], attn_output, command, work))
                     return fail("QSA device recording failed");
             }
 
-            if (first == 0 && count == rows)
+            if (groups == 1)
             {
                 branch = attn_output;
             }
@@ -749,10 +729,7 @@ public:
             {
                 storage.push_back(attn_output);
                 ncnn::VkMat destination = row_view(branch, first, count);
-                const auto buffer = destination.buffer();
-                const auto offset = destination.buffer_offset();
-                command.record_clone(row_view(attn_output, 0, count), destination, d->option);
-                if (destination.empty() || destination.buffer() != buffer || destination.buffer_offset() != offset)
+                if (!record_row_copy(row_view(attn_output, 0, count), destination, command, d->option))
                     return fail("cannot copy Vulkan Attention Session output into its planned row range");
             }
             first += count;
@@ -779,27 +756,7 @@ public:
             if (!norm_recorded) return fail("cannot record Vulkan FFN norm");
         }
 
-        if (d->dense && resident_rows) return true;
-        if (d->dense)
-        {
-            ncnn::VkMat ffn_output;
-            bool residual_fused = false;
-            if (!d->dense->record(normalized, ffn_output, command, storage, ffn_statistics,
-                                  &residual, &residual_fused))
-                return fail("cannot record Vulkan dense FFN");
-            storage.push_back(ffn_output);
-            if (residual_fused)
-            {
-                dense_output = ffn_output;
-            }
-            else
-            {
-                if (!record_add(d->add, residual, ffn_output, dense_output, command, d->option, ffn_statistics))
-                    return fail("cannot record Vulkan dense FFN residual");
-                storage.push_back(dense_output);
-            }
-            return true;
-        }
+        if (d->dense) return resident_rows || record_dense(command);
 
         if (!d->router->record(normalized, options, router_work, command))
             return fail("cannot record Vulkan router");
@@ -814,165 +771,200 @@ public:
         return true;
     }
 
-    bool record_head(const ncnn::VkMat* combined, ncnn::VkCompute& command,
-                     const ncnn::VkMat* recorded_hidden = nullptr, VkWorkspace* scratch = nullptr)
+    bool prepare_logits(GpuSegmentWorkspace_vulkan::Implementation& workspace, size_t rows, std::string& message)
+    {
+        const uint32_t cols = target->lm_head.output_columns();
+        // Direct compiler clients have no admitted host allocation.
+        const uint64_t limit = workspace.host_output_slot_size ? workspace.host_output_slot_size : UINT64_MAX;
+        if (!workspace.output.prepare(target->context, rows, cols, limit, logits_staging, pending_logits))
+        {
+            message = "cannot prepare Vulkan logits download";
+            return false;
+        }
+        return true;
+    }
+
+    // Publish only after the fence and all cache commits have succeeded.
+    void publish_logits(ActivationBuffer& logits)
+    {
+        logits_staging.allocator->invalidate(logits_staging.data);
+        logits_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+        logits_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+        logits.swap(pending_logits);
+    }
+
+    bool record_head(ncnn::VkCompute& command, VkWorkspace* scratch = nullptr)
     {
         const auto* d = target.get();
-        if (recorded_hidden)
-            input = *recorded_hidden;
-        else if (!previous.record_hidden(input, command, storage, ffn_statistics, combined))
+        if (logits_staging.empty()) return true;
+
+        if (logits_staging.h == 1 && input.h > 1)
         {
-            error = "cannot record final Vulkan FFN residual";
+            input = aligned_row_view(input, input.h - 1, 1, command, d->option, d->context, storage);
+            if (input.empty())
+            {
+                error = "cannot bind final Vulkan hidden row";
+                return false;
+            }
+        }
+
+        if (scratch) output = scratch->view(VkWorkspace::Logits);
+        bool recorded_projection = false;
+        const bool fused_head = d->lm_head.bfloat16 && d->lm_head.bfloat16->has_rms_norm_chain();
+        if (fused_head)
+        {
+            recorded_projection = d->lm_head.bfloat16->record_rms_norm_chain(input, output, command);
+        }
+        else
+        {
+            if (scratch) normalized = scratch->view(VkWorkspace::HeadNorm);
+            const bool norm_recorded = d->layer_norm
+                                           ? d->layer_norm->record(input, normalized, command)
+                                           : d->ffn_norm->record(input, normalized, command);
+            if (!norm_recorded)
+            {
+                error = "cannot record final Vulkan normalization";
+                return false;
+            }
+            recorded_projection = d->lm_head.record(normalized, output, command, d->option, storage);
+        }
+        if (!recorded_projection || output.empty())
+        {
+            error = "cannot record resident Vulkan LM projection";
             return false;
         }
 
-        output_rows = static_cast<size_t>(input.h);
-        if (produce_logits)
+        if (output.elempack != 1)
         {
-            if (last_row_only && output_rows > 1)
+            ncnn::VkMat unpacked;
+            d->context->device()->convert_packing(output, unpacked, 1, command, d->option);
+            if (unpacked.empty())
             {
-                const ncnn::VkMat view = row_view(input, output_rows - 1, 1);
-                if (view.empty())
-                {
-                    error = "invalid final Vulkan hidden row";
-                    return false;
-                }
-                input = view;
-                if (view.buffer_offset() % std::max<size_t>(4, d->context->device()->info.buffer_offset_alignment()) != 0)
-                {
-                    ncnn::VkMat aligned;
-                    command.record_clone(view, aligned, d->option);
-                    if (aligned.empty())
-                    {
-                        error = "cannot align final Vulkan hidden row";
-                        return false;
-                    }
-                    storage.push_back(aligned);
-                    input = aligned;
-                }
-                output_rows = 1;
-            }
-
-            if (scratch) output = scratch->view(VkWorkspace::Logits);
-            bool recorded_projection = false;
-            fused_head = d->lm_head.bfloat16 && d->lm_head.bfloat16->has_rms_norm_chain();
-            if (fused_head)
-            {
-                recorded_projection = d->lm_head.bfloat16->record_rms_norm_chain(input, output, command);
-            }
-            else
-            {
-                if (scratch) normalized = scratch->view(VkWorkspace::HeadNorm);
-                const bool norm_recorded = d->layer_norm
-                                               ? d->layer_norm->record(input, normalized, command)
-                                               : d->ffn_norm->record(input, normalized, command);
-                if (!norm_recorded)
-                {
-                    error = "cannot record final Vulkan normalization";
-                    return false;
-                }
-                recorded_projection = d->lm_head.record(normalized, output, command, d->option, storage);
-            }
-            if (!recorded_projection || output.empty())
-            {
-                error = "cannot record resident Vulkan LM projection";
+                error = "cannot unpack Vulkan logits";
                 return false;
             }
+            storage.push_back(output);
+            output = unpacked;
+        }
 
-            if (output.elempack != 1)
-            {
-                ncnn::VkMat unpacked;
-                d->context->device()->convert_packing(output, unpacked, 1, command, d->option);
-                if (unpacked.empty())
-                {
-                    error = "cannot unpack Vulkan logits";
-                    return false;
-                }
-                storage.push_back(output);
-                output = unpacked;
-            }
+        // Transfer-only slots require the unpacked FP32 head selected at load.
+        if (output.dims != 2 || output.w != logits_staging.w || output.h != logits_staging.h
+#if NCNN_BATCH
+            || output.n != 1
+#endif
+            || output.elemsize != sizeof(float) || output.elempack != 1)
+        {
+            error = "invalid Vulkan logits shape";
+            return false;
+        }
+        ncnn::Option option = d->option;
+        option.blob_vkallocator = logits_staging.allocator;
+        command.record_clone(output, logits_staging, option);
+        ffn_statistics.dispatches += fused_head ? 1 : 2;
+        ffn_statistics.int4_dispatches += d->lm_head.qnk && d->lm_head.qnk->dtype() == DType::Int4;
+        return true;
+    }
 
-            if (!host_output) host_output = std::make_shared<VkHostOutput>();
-            // Direct compiler clients plan their requested output explicitly;
-            // Runtime workspaces receive the model's admitted shape bound.
-            if (host_output_slot_size == 0)
+    bool record_work(ncnn::VkCompute& command, const ncnn::VkMat* combined, VkTransferSlot* slot = nullptr)
+    {
+        if (previous.layer && !previous.record_hidden(input, command, storage, ffn_statistics, combined))
+        {
+            error = "cannot record Vulkan FFN residual";
+            return false;
+        }
+        if (!slot)
+            return target->head ? record_head(command) : record_layer(command, row_positions, row_caches);
+
+        if (!prepare_staging_batch(slot->download, input.h, input.w, slot->staging_allocator)
+            || !record_staging_download(input, input.h, input.w, slot->download, command, target->context->device(), target->option))
+        {
+            error = "cannot record Vulkan hidden download";
+            return false;
+        }
+        return true;
+    }
+
+    // The lease and command lock cover both the fence and publication.
+    bool submit(VkTransferSlot& slot, bool download, std::string& message)
+    {
+        auto& command = *slot.command;
+        if (slot.command_used && command.reset() != 0)
+        {
+            message = "cannot reset Vulkan segment command";
+            return false;
+        }
+        slot.command_used = true;
+        if (!record_work(command, nullptr, download ? &slot : nullptr))
+        {
+            message = error;
+            if (command.reset() == 0) retire();
+            return false;
+        }
+        if (submit_wait(command, target->context->device()) != 0)
+        {
+            (void)command.reset();
+            abort_caches();
+            message = "Vulkan segment submit or fence wait failed";
+            return false;
+        }
+        return true;
+    }
+
+    bool publish_layer(ExpertDispatchPlan& routes, ExpertDispatchPlan& next_routes, GpuSegmentWorkspace_vulkan& workspace)
+    {
+        if (!target->dense)
+        {
+            const auto decoded_result = Router_vulkan::decode_selected(selected_staging, options, next_routes);
+            if (!decoded_result)
             {
-                const auto planned = plan_host_output_slot_size(output_rows, output.w);
-                if (!planned)
-                {
-                    error = planned.error().message;
-                    return false;
-                }
-                host_output_slot_size = std::max(planned.value(), host_output->planned_capacity());
-            }
-            if (!host_output->prepare(d->context, output_rows, output.w, host_output_slot_size, selected_staging, pending_logits)
-                || !record_staging_download(output, output_rows, output.w, selected_staging, command, d->context->device(), d->option))
-            {
-                error = "cannot record Vulkan logits download";
+                error = decoded_result.error().message;
                 return false;
             }
         }
+
+        DeviceTensor_vulkan next;
+        const auto& hidden = target->dense ? output : residual;
+        if (!next.assign_completed(target->dense ? output : normalized, target->context)
+            || hidden.empty() || hidden.elempack != 1 || hidden.elemsize != sizeof(float)
+            || hidden.w != static_cast<int>(next.columns()) || hidden.h != static_cast<int>(next.rows()))
+        {
+            error = "cannot publish completed Vulkan segment activations";
+            return false;
+        }
+
+        // The previous command has retired. Other readers still own their views.
+        auto& current = workspace.d->current;
+        previous.normalized.reset();
+        std::shared_ptr<DeviceTensor_vulkan> replacement;
+        if (current.normalized.use_count() != 1) replacement = std::make_shared<DeviceTensor_vulkan>();
+
+        if (const char* reason = commit(3))
+        {
+            error = reason;
+            return false;
+        }
+        if (replacement) current.normalized = std::move(replacement);
+        *current.normalized = std::move(next);
+        current.layer = target;
+        current.residual = hidden;
+        current.combined.reset();
+        current.dense_ready = target->dense != nullptr;
+        if (target->dense)
+        {
+            routes.batches.clear();
+            routes.assignment_count = 0;
+        }
+        else
+            std::swap(routes, next_routes);
 
         return true;
     }
 
-    bool record_work(const ncnn::VkMat* combined, ncnn::VkCompute& command)
+    bool same_workspace(const GpuSegmentWorkspace_vulkan::Implementation::Input& current) const noexcept
     {
-        if (recorded || failed || !target || !target->context) return false;
-        const bool ok = target->head ? record_head(combined, command)
-                                     : record_layer(combined, command, saved_positions, saved_caches);
-        if (!ok)
-        {
-            failed = true;
-            return false;
-        }
-        recorded = true;
-        return true;
-    }
-
-    bool run_standalone(GpuSegmentContinuation_vulkan& owner,
-                        const std::shared_ptr<VulkanContext>& ctx,
-                        const char* reset_error,
-                        const char* submit_error,
-                        std::string& out_error)
-    {
-        VkTransferLease lease = ctx->acquire_transfer_slot();
-        VkTransferSlot& slot = lease.slot();
-        Mutex& command_mutex = ctx->command_mutex();
-        command_mutex.lock();
-        const bool ok = [&]() -> bool {
-            if (slot.command_used && slot.command->reset() != 0)
-            {
-                out_error = reset_error;
-                return false;
-            }
-            slot.command_used = true;
-            ncnn::VkCompute& command = *slot.command;
-            if (!record_work(nullptr, command))
-            {
-                (void)command.reset();
-                out_error = error;
-                return false;
-            }
-            owner.mark_submit_attempted();
-            if (submit_wait(command, ctx->device()) != 0)
-            {
-                (void)command.reset();
-                owner.abort();
-                out_error = submit_error;
-                return false;
-            }
-            owner.mark_completed();
-            return true;
-        }();
-        command_mutex.unlock();
-        return ok;
-    }
-
-    bool same_workspace(const GpuSegmentWorkspace_vulkan::Implementation& current) const noexcept
-    {
-        return current.context == previous.context && current.normalized == previous.normalized
-               && current.residual == previous.residual && current.combined == previous.combined;
+        return current.layer == previous.layer && current.normalized == previous.normalized
+               && current.residual.data == previous.residual.data && current.residual.offset == previous.residual.offset
+               && current.combined == previous.combined;
     }
 };
 
@@ -984,19 +976,31 @@ public:
     typedef GpuSegmentContinuation_vulkan::Implementation Recording;
     std::vector<std::unique_ptr<Recording>> slots;
     Span<std::unique_ptr<Recording>> work;
-    std::vector<ncnn::VkMat> bank_storage;
+    VkWorkspace fixed;
+    ncnn::VkMat validation;
+    ncnn::Mat checked;
     std::vector<LayerWork> layer_work;
     double head_work_per_row = 0;
+    double work_per_row = 0;
+    size_t empty_stages = 0;
+    const CompiledModel* loaded = nullptr;
     const CompiledModel* owner = nullptr;
-    VkWorkspacePlan plans[2]; // Last decode and prefill shapes, under the command mutex.
+    VkWorkspacePlan decode;
+    VkWorkspacePlan prefill;
 
-    void prepare(const CompiledModel& model)
+    bool prepare(const CompiledModel& model, size_t limit)
     {
-        if (owner == &model && layer_work.size() == model.net.layer_plans.size()) return;
-        for (auto& plan : plans) plan = {};
-        // A model copy can share this head while using another graph.
-        // Publish its costs only after all weight shapes have been read.
-        std::vector<LayerWork> prepared(model.net.layer_plans.size());
+        // Copies can replace operators or banks while keeping their layout.
+        // Only the loaded model can skip the compatibility checks.
+        const bool same = owner == &model && layer_work.size() == limit;
+        if (same && owner == loaded) return true;
+
+        owner = nullptr;
+        layer_work.resize(limit);
+        const auto& context = model.gpu_head->context();
+        work_per_row = 0;
+        empty_stages = 0;
+        uint32_t bank_end = 0;
         const auto projection_work = [&](TensorHandle handle) -> double {
             if (handle == invalid_tensor_handle) return 0;
             const auto& shape = model.weights.at(handle).shape;
@@ -1006,56 +1010,105 @@ public:
             return projection_work(expert.gate_weight) + projection_work(expert.up_weight)
                    + projection_work(expert.gate_up_weight) + projection_work(expert.down_weight);
         };
-        for (size_t layer = 0; layer < prepared.size(); ++layer)
+        for (size_t layer = 0; layer < limit; ++layer)
         {
+            const auto& segment = model.gpu_segments[layer];
+            if (!segment || segment->context() != context) return false;
+            const auto& target = *segment->d;
+            const auto* bank = model.gpu_expert_banks.empty() ? nullptr : model.gpu_expert_banks[layer].get();
             const auto& plan = model.net.layer_plans[layer];
             const auto& a = plan.attention;
-            auto& coefficients = prepared[layer];
+            auto& cost = layer_work[layer];
+            cost = {};
             for (auto handle : {a.query_weight, a.key_weight, a.value_weight, a.output_weight, a.output_gate_weight,
                                 a.delta_qkv_weight, a.delta_z_weight, a.delta_beta_weight, a.delta_alpha_weight,
                                 a.query_a_weight, a.query_b_weight, a.key_value_weight, a.output_a_weight, a.output_b_weight,
                                 a.qsa_query_key_weight, plan.moe.router_weight})
-                coefficients.attention_per_row += projection_work(handle);
+                cost.attention_per_row += projection_work(handle);
             if (plan.dense_ffn.down_weight != invalid_tensor_handle)
             {
-                coefficients.ffn_per_row = expert_work(plan.dense_ffn);
+                if (!target.dense || (!target.attention && !target.delta && !target.qsa) || bank)
+                    return false;
+                cost.ffn_per_row = expert_work(plan.dense_ffn);
             }
             else
             {
-                // Tail layers beyond a partial bank are not part of the
-                // recorded prefix and keep streaming through the normal path.
-                if (layer < model.gpu_expert_banks.size() && model.gpu_expert_banks[layer])
-                {
-                    const auto& bank = model.gpu_expert_banks[layer]->description();
-                    coefficients.expert_per_route = 2.0 * bank.intermediate_columns
-                                                    * (2.0 * bank.input_columns + bank.output_columns);
-                }
+                if (target.dense || !bank || bank->context() != context) return false;
+                const auto& desc = bank->description();
+                if (!desc.expert_count || desc.expert_count != plan.moe.experts.size()) return false;
+                cost.expert_count = desc.expert_count;
+                cost.route_per_row = 2.0 * desc.intermediate_columns * (2.0 * desc.input_columns + desc.output_columns);
                 if (plan.moe.has_shared_expert)
-                    coefficients.ffn_per_row = expert_work(plan.moe.shared_expert);
+                    cost.ffn_per_row = expert_work(plan.moe.shared_expert);
+                bank_end = static_cast<uint32_t>(layer + 1);
             }
+            cost.bank_end = bank_end;
+            work_per_row += cost.attention_per_row + cost.ffn_per_row;
+            // The submission budget counts a stage without projections as one.
+            empty_stages += cost.attention_per_row == 0;
+            empty_stages += !bank && cost.ffn_per_row == 0;
         }
-        const double prepared_head_work = projection_work(model.lm_head_weight);
-        layer_work = std::move(prepared);
-        head_work_per_row = prepared_head_work;
+        head_work_per_row = projection_work(model.lm_head_weight);
+        if (!same) decode.rows = prefill.rows = 0;
         owner = &model;
+        return true;
     }
 
-    Recording& acquire()
+    size_t bind(const CompiledModel& model, const ActivationBuffer& input, uint32_t logits_rows,
+                size_t limit, bool packed)
     {
-        const size_t index = work.size();
-        if (index == slots.size())
-            slots.push_back(std::unique_ptr<Recording>(new Recording()));
-        work = {slots.data(), index + 1};
-        return *work.back();
+        const uint32_t rows = static_cast<uint32_t>(input.rows());
+        size_t chunk = std::min(limit, static_cast<size_t>(std::max(1u, model.submission_rows() / rows)));
+        if (packed)
+        {
+            auto& plan = rows == 1 && logits_rows == 1 ? decode : prefill;
+            if (plan.rows != rows || plan.logits_rows != logits_rows)
+                plan.create(model, rows, logits_rows);
+
+            if (plan.bytes && !plan.bind(fixed, model.gpu_head->context()->blob_allocator(), input.bytes().size()))
+                chunk = 1;
+        }
+
+        // A short final chunk already has space for the head.
+        const size_t count = chunk + (logits_rows && limit % chunk == 0);
+        if (slots.size() < count)
+        {
+            slots.reserve(count);
+            while (slots.size() < count)
+                slots.emplace_back(new Recording());
+        }
+        return chunk;
+    }
+
+    Recording& acquire(const std::shared_ptr<GpuSegment_vulkan::Implementation>& target,
+                       const ncnn::VkMat& input, VkWorkspace* scratch, size_t layer)
+    {
+        work = {slots.data(), work.size() + 1};
+        auto& current = *work.back();
+        current.target = target;
+        current.input = input;
+        current.dense_workspace.submission = scratch;
+        if (scratch) scratch->set_layer(layer);
+        return current;
     }
 
     void retire() noexcept
     {
         for (auto& pending : work) pending->retire();
         work = {};
-        bank_storage.clear();
     }
 };
+
+bool GpuSegment_vulkan::prepare_resident(const CompiledModel& model, VkWorkspacePlan&& plan)
+{
+    // The model is still private to the loader. No command owns the slices.
+    auto& pool = d->resident_workspace;
+    pool.reset(new Implementation::ResidentWorkspace);
+    pool->loaded = &model;
+    if (!pool->prepare(model, model.resident_bank_layers)) return false;
+    pool->decode = std::move(plan);
+    return true;
+}
 
 GpuSegment_vulkan::Implementation::Implementation()
 {
@@ -1063,366 +1116,283 @@ GpuSegment_vulkan::Implementation::Implementation()
 
 GpuSegment_vulkan::Implementation::~Implementation()
 {
+    if (!resident_workspace) return;
+    Mutex& lock = context->command_mutex();
+    lock.lock();
+    resident_workspace.reset();
+    lock.unlock();
 }
 
-GpuSegmentContinuation_vulkan::GpuSegmentContinuation_vulkan()
-    : d(new Implementation)
+GpuSegmentContinuation_vulkan::GpuSegmentContinuation_vulkan(const std::shared_ptr<VulkanContext>& context)
+    : owner(context), d(new Implementation)
 {
 }
 
 GpuSegmentContinuation_vulkan::~GpuSegmentContinuation_vulkan()
 {
     abort();
-    if (d->target && d->target->context)
-    {
-        // Pipeline owners must outlive the allocator lock: their deleters
-        // acquire it themselves. Raw recorded operands are freed under it.
-        const auto target = d->target;
-        const auto add = d->previous.add;
-        const auto shared = d->previous.shared;
-        Mutex& command_mutex = target->context->command_mutex();
-        command_mutex.lock();
-        d.reset();
-        command_mutex.unlock();
-    }
+    // Keep pipeline owners alive until the allocator lock is released.
+    const auto target = d->target;
+    const auto layer = d->previous.layer;
+    Mutex& lock = owner->command_mutex();
+    lock.lock();
+    d.reset();
+    lock.unlock();
 }
 
 const std::shared_ptr<VulkanContext>& GpuSegmentContinuation_vulkan::context() const noexcept
 {
-    return d->target->context;
+    return owner;
 }
 
 void GpuSegmentContinuation_vulkan::mark_submit_attempted() noexcept
 {
-    if (d->recorded && !d->failed && !d->published) d->attempted = true;
+    if (status == Recorded) status = Submitted;
 }
 
-void GpuSegmentContinuation_vulkan::mark_completed() noexcept
+bool GpuSegmentContinuation_vulkan::mark_completed() noexcept
 {
-    if (d->attempted && !d->failed && !d->published) d->completed = true;
+    if (status != Submitted) return false;
+    status = Completed;
+    return true;
 }
 
 void GpuSegmentContinuation_vulkan::abort() noexcept
 {
-    if (!d || d->published || (d->failed && !d->attempted)) return;
-    if (d->attempted)
-    {
-        for (auto& work : d->active_attention_work()) work->mark_submit_failed();
-        for (auto& work : d->recurrent_work) work->mark_submit_failed();
-        for (auto& work : d->mla_work) work->abort();
-        // QSA can append into a shared allocation before metadata publication.
-        // A submitted, discarded transaction cannot leave it reusable as old KV.
-        if (!d->qsa_work.empty())
-        {
-            for (auto* cache : d->saved_caches) cache->vulkan_attention_state_unknown = true;
-        }
-    }
-    d->failed = true;
+    if (!d->target || status == Failed) return;
+    if (status == Submitted || status == Completed) d->abort_caches();
+    status = Failed;
 }
 
 bool GpuSegmentContinuation_vulkan::record(const ncnn::VkMat& combined, ncnn::VkCompute& command, const ncnn::Option& option)
 {
-    if (!d->previous.context || d->previous.combined || combined.empty()
-        || activation_variant(option) != 0)
+    if (status != Ready || !d->previous.layer || d->previous.combined || combined.empty() || activation_variant(option) != 0)
         return false;
-    return d->record_work(&combined, command);
+    status = d->record_work(command, &combined) ? Recorded : Failed;
+    return status == Recorded;
+}
+
+void GpuSegmentWorkspace_vulkan::reset()
+{
+    // Discard failed recordings. A successful fence already retired its views.
+    if (recording && recording->d->target)
+        recording.reset();
+    auto& current = d->current;
+    if (!current.layer) return;
+    if (current.normalized.use_count() == 1)
+        *current.normalized = DeviceTensor_vulkan();
+    else
+        current.normalized.reset();
+    current.residual.release();
+    current.combined.reset();
+    current.dense_ready = false;
+    current.layer.reset();
+}
+
+GpuSegmentContinuation_vulkan& GpuSegment_vulkan::begin(GpuSegmentWorkspace_vulkan& workspace,
+                                                        const std::shared_ptr<Implementation>& target)
+{
+    // A submitted wave may still own the old transaction on an error path.
+    auto& recording = workspace.recording;
+    if (recording.use_count() != 1 || recording->d->target || recording->owner != target->context)
+        recording = std::make_shared<GpuSegmentContinuation_vulkan>(target->context);
+    recording->status = GpuSegmentContinuation_vulkan::Ready;
+    auto& work = *recording->d;
+    work.target = target;
+    work.previous = workspace.d->current;
+    return *recording;
 }
 
 std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_continuation(Span<const uint64_t> positions,
                                                                                        Span<LayerCache* const> caches,
                                                                                        const ExpertDispatchOptions& options,
-                                                                                       const GpuSegmentWorkspace_vulkan& workspace,
+                                                                                       GpuSegmentWorkspace_vulkan& workspace,
                                                                                        std::string& error) const
 {
-    if (d->head || !workspace.active() || workspace.d->combined || workspace.d->context != d->context
-        || positions.empty() || positions.size() != caches.size() || positions.size() != workspace.d->residual->rows())
+    const auto& current = workspace.d->current;
+    if (d->head || !workspace.active() || current.combined || current.layer->context != d->context
+        || positions.empty() || positions.size() != caches.size() || positions.size() != static_cast<size_t>(current.residual.h))
     {
         error = "invalid Vulkan continuation inputs";
         return {};
     }
 
-    auto result = std::shared_ptr<GpuSegmentContinuation_vulkan>(new GpuSegmentContinuation_vulkan);
-    auto& work = *result->d;
-    work.target = d;
-    work.previous = *workspace.d;
-    work.saved_positions.assign(positions.begin(), positions.end());
-    work.saved_caches.assign(caches.begin(), caches.end());
+    auto& work = *begin(workspace, d).d;
+    work.row_positions = positions;
+    work.row_caches = caches;
     work.options = options;
-    work.selection_bias.assign(options.selection_bias.begin(), options.selection_bias.end());
-    work.explicit_ids.assign(options.explicit_expert_ids.begin(), options.explicit_expert_ids.end());
-    work.options.selection_bias = work.selection_bias;
-    work.options.explicit_expert_ids = work.explicit_ids;
-    return result;
+    return workspace.recording;
 }
 
 std::shared_ptr<GpuSegmentContinuation_vulkan> GpuSegment_vulkan::prepare_head_continuation(bool produce_logits, bool last_row_only,
-                                                                                            const GpuSegmentWorkspace_vulkan& workspace,
+                                                                                            GpuSegmentWorkspace_vulkan& workspace,
                                                                                             std::string& error) const
 {
-    if (!d->head || !workspace.active() || workspace.d->combined || workspace.d->context != d->context)
+    const auto& current = workspace.d->current;
+    if (!d->head || !workspace.active() || current.combined || current.layer->context != d->context)
     {
         error = "invalid Vulkan head continuation inputs";
         return {};
     }
 
-    auto result = std::shared_ptr<GpuSegmentContinuation_vulkan>(new GpuSegmentContinuation_vulkan);
-    result->d->target = d;
-    if (!workspace.d->host_output) workspace.d->host_output = std::make_shared<VkHostOutput>();
-    result->d->host_output = workspace.d->host_output;
-    result->d->host_output_slot_size = workspace.d->host_output_slot_size;
-    result->d->previous = *workspace.d;
-    result->d->produce_logits = produce_logits;
-    result->d->last_row_only = last_row_only;
-    return result;
+    auto& work = *begin(workspace, d).d;
+    if (produce_logits && !work.prepare_logits(*workspace.d, last_row_only ? 1 : work.previous.residual.h, error))
+        return {};
+    return workspace.recording;
 }
 
 bool GpuSegmentContinuation_vulkan::publish(ExpertDispatchPlan& routes, GpuSegmentWorkspace_vulkan& workspace, std::string& error)
 {
-    if (!d->completed || d->failed || d->published || !d->target || d->target->head || !d->same_workspace(*workspace.d))
+    return run(workspace, &routes, nullptr, error, false);
+}
+
+bool GpuSegmentContinuation_vulkan::publish_head(ActivationBuffer& logits, GpuSegmentWorkspace_vulkan& workspace, std::string& error)
+{
+    return run(workspace, nullptr, &logits, error, false);
+}
+
+bool GpuSegmentContinuation_vulkan::run(GpuSegmentWorkspace_vulkan& workspace, ExpertDispatchPlan* routes,
+                                        ActivationBuffer* output, std::string& error, bool standalone)
+{
+    VkTransferLease lease;
+    if (standalone)
+        lease = owner->acquire_transfer_slot();
+    else if (status != Completed || !d->target || d->target->head != (output != nullptr)
+             || workspace.recording.get() != this || !d->same_workspace(workspace.d->current))
     {
         error = d->error.empty() ? "Vulkan continuation is not publishable" : d->error;
         return false;
     }
 
-    const auto& target = *d->target;
-    Mutex& command_mutex = target.context->command_mutex();
-    command_mutex.lock();
-    const bool ok = [&]() -> bool {
-        auto fail = [&](const char* reason) {
-            error = reason;
-            abort();
-            return false;
-        };
-
-        ExpertDispatchPlan decoded;
-        auto normalized = std::make_shared<DeviceTensor_vulkan>();
-        auto residual = std::make_shared<DeviceTensor_vulkan>();
-        std::shared_ptr<DeviceTensor_vulkan> dense_hidden;
-        if (!target.dense)
+    const bool download = output && !d->target->head;
+    Mutex& lock = owner->command_mutex();
+    lock.lock();
+    bool ok = !standalone;
+    try
+    {
+        if (standalone) ok = d->submit(lease.slot(), download, error);
+        if (ok && routes)
         {
-            const auto decoded_result = Router_vulkan::decode_selected(d->selected_staging, d->options, decoded);
-            if (!decoded_result)
+            ok = d->publish_layer(*routes, next_routes, workspace);
+            if (!ok)
             {
-                error = decoded_result.error().message;
-                abort();
-                return false;
+                d->abort_caches();
+                status = Failed;
+                error = d->error;
             }
         }
-
-        if (!normalized->assign_completed(d->normalized, target.context)
-            || !residual->assign_completed(d->residual, target.context))
-            return fail("cannot publish completed Vulkan segment activations");
-
-        if (target.dense)
+        else if (ok && download)
         {
-            dense_hidden = std::make_shared<DeviceTensor_vulkan>();
-            if (!dense_hidden->assign_completed(d->dense_output, target.context))
-                return fail("cannot publish completed Vulkan dense layer");
+            output->reset(d->input.h, d->input.w, false);
+            ok = copy_staging_to_cpu_batch(lease.slot().download, *output);
+            if (!ok) error = "cannot read materialized Vulkan hidden";
         }
+        else if (ok && !d->logits_staging.empty())
+            d->publish_logits(*output);
 
-        for (auto& work : d->active_attention_work())
+        if (ok)
         {
-            if (!work->commit()) return fail("Standard Attention cache publication failed");
+            if (output) d->commit(0);
+            auto& counters = owner->runtime_state();
+            counters.batch_uploads += !d->previous.layer;
+            counters.batch_downloads += routes || download || !d->logits_staging.empty();
+            counters.compute_submissions += standalone;
+            ++counters.resident_graph_submissions;
+            d->retire();
+            if (output) workspace.reset();
         }
-        for (auto& work : d->recurrent_work)
-        {
-            if (!work->commit()) return fail("GatedDeltaNet state publication failed");
-        }
-        for (auto& work : d->mla_work)
-        {
-            if (!work->commit()) return fail("expanded-value latent attention cache publication failed");
-        }
-        for (auto& work : d->qsa_work)
-        {
-            if (!work->commit()) return fail("QSA cache publication failed");
-        }
-
-        auto& current = *workspace.d;
-        current.context = target.context;
-        current.option = target.option;
-        current.add = target.add;
-        current.shared = target.shared;
-        current.normalized = target.dense ? std::shared_ptr<const DeviceTensor_vulkan>(dense_hidden)
-                                          : std::shared_ptr<const DeviceTensor_vulkan>(normalized);
-        current.residual = std::move(residual);
-        current.combined.reset();
-        current.dense_ready = target.dense != nullptr;
-        routes = std::move(decoded);
-
-        auto& counters = target.context->runtime_state();
-        counters.dispatches += d->ffn_statistics.dispatches + 3;
-        counters.int4_dispatches += d->ffn_statistics.int4_dispatches;
-        counters.shared_expert_swiglu_fusions += d->ffn_statistics.shared_expert_swiglu_fusions;
-        counters.compute_submissions += d->standalone;
-        ++counters.resident_graph_submissions;
-        counters.batch_uploads += d->uploaded;
-        ++counters.batch_downloads;
-        d->published = true;
-        return true;
-    }();
-    command_mutex.unlock();
+    }
+    catch (...)
+    {
+        if (standalone && !ok) (void)lease.slot().command->reset();
+        if (ok && d->target) d->abort_caches();
+        status = Failed;
+        lock.unlock();
+        throw;
+    }
+    lock.unlock();
     return ok;
-}
-
-bool GpuSegmentContinuation_vulkan::publish_head(ActivationBuffer& logits, GpuSegmentWorkspace_vulkan& workspace, std::string& error)
-{
-    if (!d->completed || d->failed || d->published || !d->target || !d->target->head || !d->same_workspace(*workspace.d))
-    {
-        error = d->error.empty() ? "Vulkan head continuation is not publishable" : d->error;
-        return false;
-    }
-
-    const auto& target = *d->target;
-    Mutex& command_mutex = target.context->command_mutex();
-    command_mutex.lock();
-    if (d->produce_logits && !VkHostOutput::complete(d->selected_staging, d->pending_logits))
-    {
-        error = "cannot read Vulkan logits";
-        abort();
-        command_mutex.unlock();
-        return false;
-    }
-
-    auto& counters = target.context->runtime_state();
-    counters.dispatches += d->ffn_statistics.dispatches + (d->produce_logits ? (d->fused_head ? 1 : 2) : 0);
-    counters.int4_dispatches += d->ffn_statistics.int4_dispatches
-                                + (d->produce_logits && target.lm_head.qnk && target.lm_head.qnk->dtype() == DType::Int4 ? 1 : 0);
-    counters.shared_expert_swiglu_fusions += d->ffn_statistics.shared_expert_swiglu_fusions;
-    counters.compute_submissions += d->standalone;
-    ++counters.resident_graph_submissions;
-    counters.batch_downloads += d->produce_logits;
-
-    if (d->produce_logits)
-    {
-        logits.swap(d->pending_logits);
-        d->pending_logits.clear();
-    }
-
-    workspace.reset();
-    d->published = true;
-    command_mutex.unlock();
-    return true;
 }
 
 bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const ActivationBuffer& initial_hidden,
                                          Span<const uint64_t> positions, Span<LayerCache* const> caches,
                                          Span<const ExpertDispatchOptions> options,
                                          bool produce_logits, bool last_row_only, ActivationBuffer& logits, std::string& error,
-                                         GpuSegmentWorkspace_vulkan* workspace, uint32_t layer_limit)
+                                         GpuSegmentWorkspace_vulkan* workspace, uint32_t layer_limit, uint64_t reserve)
 {
     const size_t layers = model.net.layer_plans.size();
     const size_t rows = initial_hidden.rows();
     const size_t sessions = positions.size();
     const size_t limit = layer_limit == 0 ? layers : std::min(layers, static_cast<size_t>(layer_limit));
     if (layers == 0 || rows == 0 || rows > static_cast<size_t>(std::numeric_limits<int>::max())
-        || (sessions != 1 && sessions != rows) || layers > SIZE_MAX / sessions || caches.size() != layers * sessions
+        || (sessions != 1 && sessions != rows) || limit > SIZE_MAX / sessions || caches.size() != limit * sessions
         || (sessions == 1 && positions.front() > UINT64_MAX - rows)
-        || (!options.empty() && options.size() != layers)
+        || (!options.empty() && options.size() != limit)
         || (!model.gpu_expert_banks.empty() && model.gpu_expert_banks.size() != layers)
-        || model.resident_submission_rows == 0
+        || !model.resident_submission_rows || !model.gpu_head || model.gpu_segments.size() < limit
         || (limit < layers && produce_logits)
-        || initial_hidden.dtype() != DType::Float32 || initial_hidden.columns() != model.descriptor.hidden_size
-        || std::any_of(caches.begin(), caches.end(), [](LayerCache* cache) { return !cache || cache->vulkan_attention_state_unknown; }))
+        || initial_hidden.dtype() != DType::Float32 || initial_hidden.columns() != model.descriptor.hidden_size)
     {
         error = "invalid resident graph chain inputs";
         return false;
     }
 
-    const bool use_packed = sessions == 1 && limit == layers && has_flag(model.opt.optimization_flags, OptimizationVulkanPackedSubmission);
-    const auto context = model.gpu_head ? model.gpu_head->context() : model.gpu_segments.front()->context();
-    for (size_t layer = 0; layer < limit; ++layer)
+    for (LayerCache* cache : caches)
     {
-        const auto& segment = model.gpu_segments[layer];
-        const bool dense = model.net.layer_plans[layer].dense_ffn.down_weight != invalid_tensor_handle;
-        if (dense)
+        if (!cache || cache->vulkan_attention_state_unknown)
         {
-            const bool attention_ready = segment->d->attention || segment->d->delta || segment->d->qsa;
-            if (!segment->d->dense || !attention_ready || segment->d->dense->context() != context
-                || (!model.gpu_expert_banks.empty() && model.gpu_expert_banks[layer]))
-            {
-                error = "resident graph chain has incompatible dense operators";
-                return false;
-            }
-        }
-        else if (segment->d->dense || options.size() != layers || model.gpu_expert_banks.size() != layers
-                 || !model.gpu_expert_banks[layer] || model.gpu_expert_banks[layer]->context() != context
-                 || options[layer].expert_count != model.gpu_expert_banks[layer]->description().expert_count
-                 || options[layer].top_k == 0 || options[layer].top_k > options[layer].expert_count)
-        {
-            error = "resident graph chain has incompatible bank or routing metadata";
+            error = "invalid resident graph chain inputs";
             return false;
         }
+        cache->reserved_tokens = std::max(cache->reserved_tokens, reserve);
     }
 
-    uint32_t chunk_layers = std::max(1u, std::min(static_cast<uint32_t>(limit), model.submission_rows() / static_cast<uint32_t>(rows)));
+    const auto& context = model.gpu_head->context();
     Optional<GpuSegmentWorkspace_vulkan> local_workspace;
     if (!workspace) local_workspace.emplace();
     auto& output_workspace = workspace ? *workspace : *local_workspace;
     output_workspace.d->submission = {};
-    if (!output_workspace.d->host_output) output_workspace.d->host_output = std::make_shared<VkHostOutput>();
+    const uint32_t logits_rows = produce_logits ? static_cast<uint32_t>(last_row_only ? 1 : rows) : 0;
 
-    Mutex& command_mutex = context->command_mutex();
-    command_mutex.lock();
-    bool resident_ok = false;
-    try
-    {
-        auto& head_implementation = *model.gpu_head->d;
-        if (!head_implementation.resident_workspace)
-            head_implementation.resident_workspace = std::unique_ptr<Implementation::ResidentWorkspace>(new Implementation::ResidentWorkspace());
-        auto& pooled = *head_implementation.resident_workspace;
+    auto& pool = model.gpu_head->d->resident_workspace;
+    size_t first = 0;
+    size_t issued = 0;
+    const auto fail = [&](const std::string& reason) {
+        error = reason;
+        return false;
+    };
+    const auto run = [&]() -> bool {
+        if (!pool) pool.reset(new Implementation::ResidentWorkspace);
+        if (!pool->prepare(model, limit))
+            return fail("incompatible resident graph segment or Expert bank");
 
-        pooled.prepare(model);
-        VkWorkspace bound;
-        VkWorkspace* scratch = nullptr;
-        if (use_packed)
+        const double head_work = pool->head_work_per_row * logits_rows;
+        double total_work = head_work + pool->empty_stages + rows * pool->work_per_row;
+        const size_t bank_end = pool->layer_work.back().bank_end;
+        if (bank_end && (options.empty() || model.gpu_expert_banks.empty()))
+            return fail("missing resident Expert bank or options");
+        for (size_t layer = 0; layer < bank_end; ++layer)
         {
-            auto& plan = pooled.plans[rows > 1];
-            const uint32_t logits_rows = produce_logits ? static_cast<uint32_t>(last_row_only ? 1 : rows) : 0;
-            if (plan.rows != rows || plan.logits_rows != logits_rows)
-                plan.create(model, static_cast<uint32_t>(rows), logits_rows);
-            if (plan.bind(bound, context->blob_allocator()))
-            {
-                // Segments can consume the last hole suitable for the
-                // initial upload. Give them back before recording anything.
-                if (bound.usage.segments > 1 && !context->blob_allocator()->can_fit(initial_hidden.bytes().size()))
-                {
-                    bound.clear();
-                    bound.usage.planned_bytes = plan.bytes;
-                }
-                else
-                    scratch = &bound;
-            }
-            if (!scratch && plan.bytes)
-                chunk_layers = 1; // Only one layer of unpacked scratch is reserved. Decide before the first submit.
-        }
-        const bool split_fallback = !scratch && bound.usage.planned_bytes;
-        ncnn::VkMat hidden;
-        ncnn::VkMat validation_upload, validation, validation_download;
-        auto& work = pooled.work;
-        auto& bank_storage = pooled.bank_storage;
-        // Each chunk retires its own recordings at a fence. The packed range
-        // outlives all chunks, including the last drain on a failure path.
-        VkComputeBatch batches(*context);
-        auto& layer_work = pooled.layer_work;
-        const double head_work = produce_logits ? pooled.head_work_per_row * (last_row_only ? 1.0 : rows) : 0;
-        double total_work = head_work;
-        for (size_t layer = 0; layer < limit; ++layer)
-        {
-            auto& estimate = layer_work[layer];
-            estimate.attention = std::max(1.0, rows * estimate.attention_per_row);
-            const uint32_t selected = model.gpu_segments[layer]->d->dense ? 0 : options[layer].top_k;
-            estimate.ffn = std::max(1.0, rows * (selected * estimate.expert_per_route + estimate.ffn_per_row));
-            total_work += estimate.attention + estimate.ffn;
+            const auto& cost = pool->layer_work[layer];
+            if (!cost.expert_count) continue;
+            const uint32_t routes = options[layer].top_k;
+            if (options[layer].expert_count != cost.expert_count || !routes || routes > cost.expert_count)
+                return fail("resident graph chain has incompatible routing metadata");
+            total_work += rows * cost.route_per_row * routes;
         }
 
-        // A finer split lets the GPU start earlier on unified-memory devices,
-        // where host recording overlaps execution. Longer KV contexts make each
-        // recorded chunk heavier, so keep the command size roughly constant
-        // instead of using the short-context divisor.
-        const uint64_t context_tokens = caches.front()->token_count;
+        const bool packed = !bank_end && sessions == 1 && limit == layers
+                            && has_flag(model.opt.optimization_flags, OptimizationVulkanPackedSubmission);
+        const size_t chunk = pool->bind(model, initial_hidden, logits_rows, limit, packed);
+        auto& usage = pool->fixed.usage;
+        VkWorkspace* scratch = usage.bound_bytes ? &pool->fixed : nullptr;
+        const bool split = !scratch && usage.planned_bytes;
+
+        // Shorter commands overlap recording and execution on integrated GPUs.
         double divisor = 4.0;
         if (context->device()->info.type() == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
         {
+            const uint64_t context_tokens = caches.front()->token_count;
             const double scaled = static_cast<double>(context_tokens) / 64.0;
             if (context_tokens < 2048)
                 divisor = 64.0;
@@ -1433,310 +1403,190 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
         }
 
         GpuSubmissionBudget budget(total_work, divisor);
-        bool submitted = false, chunk_attempted = false;
-        auto cleanup_on_failure = [&]() {
-            (void)batches.reset(); // Drain first, before marking/freeing any pending state.
-            if (chunk_attempted)
-            {
-                for (auto& pending : work)
-                {
-                    for (auto& attention : pending->active_attention_work()) attention->mark_submit_failed();
-                    for (auto& delta : pending->recurrent_work) delta->mark_submit_failed();
-                    for (auto& mla : pending->mla_work) mla->abort();
-                }
-            }
-            // A partially executed chain cannot be replayed against the old
-            // Session position, including layers committed by an earlier chunk.
-            if (submitted)
-            {
-                for (auto* cache : caches) cache->vulkan_attention_state_unknown = true;
-            }
-            // Also run on exceptions: never leave target/cache references in
-            // the head-owned pool, and never move GPU operand cleanup to a later token.
-            pooled.retire();
-        };
-        auto fail = [&](const std::string& reason) {
-            error = reason;
-            return false;
+
+        // Drain the queue before releasing any operand, including on exceptions.
+        ncnn::VkMat hidden;
+        VkComputeBatch batches(*context);
+        const auto submit = [&](bool wait) {
+            ++issued;
+            if (batches.submit() != 0) return fail("resident graph submit failed");
+            budget.submitted();
+            return !wait || batches.reset() == 0 || fail("resident graph fence wait failed");
         };
 
-        try
+        for (; first < limit; first += chunk)
         {
-            resident_ok = [&]() -> bool {
-                for (size_t first = 0; first < limit; first += chunk_layers)
+            issued = 0;
+            const size_t end = std::min(limit, first + chunk);
+            const bool routed = pool->layer_work[end - 1].bank_end > first;
+            const uint32_t zero = 0;
+            if (routed && !fill_staging_values(&zero, 1, sizeof(zero), pool->validation, context->staging_allocator()))
+                return fail("cannot initialize resident Expert bank validation");
+
+            rearm_read(hidden);
+            auto* cmd = batches.next();
+            if (!cmd) return fail("cannot acquire ordered resident graph command");
+            const auto stage = [&](double cost, bool wait) {
+                if (wait || budget.would_flush_before(cost))
                 {
-                    auto* recording = batches.next();
-                    if (!recording) return fail("cannot acquire ordered resident graph command");
-
-                    validation_upload.release();
-                    validation.release();
-                    validation_download.release();
-                    chunk_attempted = false;
-                    // Cross-command access metadata must be rearmed only after a fence.
-                    // Fresh intra-command values keep their producer's access state.
-                    rearm_read(hidden);
-
-                    const size_t end = std::min(limit, first + chunk_layers);
-                    const bool routed = !options.empty() && std::any_of(model.gpu_segments.begin() + first, model.gpu_segments.begin() + end, [](const std::shared_ptr<GpuSegment_vulkan>& segment) { return !segment->d->dense; });
-                    const auto& option = model.gpu_segments[first]->d->option;
-                    if (routed)
-                    {
-                        const uint32_t zero = 0;
-                        if (!fill_staging_values(&zero, 1, sizeof(zero), validation_upload, context->staging_allocator())
-                            || !record_mapped_upload(validation_upload, validation, *recording, option))
-                            return fail("cannot initialize resident Expert bank validation");
-                    }
-
-                    size_t early_submissions = 0;
-                    const auto flush_before = [&](double next_work) {
-                        if (!budget.would_flush_before(next_work)) return true;
-                        submitted = chunk_attempted = true;
-                        if (batches.submit() != 0) return fail("resident graph asynchronous submit failed");
-                        budget.submitted();
-                        recording = batches.next();
-                        if (!recording) return fail("cannot acquire next resident graph command");
-                        return true;
-                    };
-
-                    for (size_t layer = first; layer < end; ++layer)
-                    {
-                        if (!flush_before(layer_work[layer].attention)) return false;
-                        auto& current = pooled.acquire();
-                        if (scratch) scratch->set_layer(layer);
-                        current.dense_workspace.submission = scratch;
-                        current.target = model.gpu_segments[layer]->d;
-                        const Span<LayerCache* const> layer_caches(caches.data() + layer * sessions, sessions);
-                        if (!current.target->dense) current.options = options[layer];
-                        current.initial_hidden = &initial_hidden;
-                        if (!current.record_layer(nullptr, *recording, positions, layer_caches, rows, hidden.empty() ? nullptr : &hidden))
-                            return fail(current.error);
-                        budget.record(layer_work[layer].attention);
-
-                        if (split_fallback)
-                        {
-                            // Only residual and normalized cross this extra fence.
-                            // Publish state with the FFN as usual, never on this wait.
-                            submitted = chunk_attempted = true;
-                            if (batches.submit() != 0) return fail("resident fallback attention submit failed");
-                            early_submissions = batches.submission_count();
-                            budget.submitted();
-                            if (batches.reset() != 0) return fail("resident fallback attention fence failed");
-                            ++bound.usage.fallback_fences;
-                            for (auto& ticket : current.active_attention_work()) ticket->release_scratch();
-                            for (auto& ticket : current.recurrent_work) ticket->release_scratch();
-                            current.storage.clear();
-                            for (auto* mat : {&hidden, &current.upload, &current.input, &current.normalized_attention, &current.branch})
-                                mat->release();
-                            rearm_read(current.residual);
-                            rearm_read(current.normalized);
-                            recording = batches.next();
-                            if (!recording) return fail("cannot acquire resident fallback FFN command");
-                        }
-                        else if (!flush_before(layer_work[layer].ffn))
-                            return false;
-                        auto& command = *recording;
-                        auto& target = *current.target;
-                        if (target.dense)
-                        {
-                            ncnn::VkMat ffn_output;
-                            bool res_fused = false;
-                            if (!target.dense->record(current.normalized, ffn_output, command, current.storage,
-                                                      current.ffn_statistics, &current.residual, &res_fused,
-                                                      nullptr, &current.dense_workspace))
-                                return fail("cannot record resident dense FFN");
-                            if (res_fused)
-                            {
-                                hidden = ffn_output;
-                                current.storage.push_back(hidden);
-                            }
-                            else
-                            {
-                                if (!record_add(target.add, current.residual, ffn_output, hidden, command, target.option, current.ffn_statistics,
-                                                scratch ? scratch->view(VkWorkspace::Sum) : ncnn::VkMat{}))
-                                    return fail("cannot record resident dense FFN residual");
-                                current.storage.push_back(hidden);
-                            }
-                        }
-                        else
-                        {
-                            ncnn::VkMat shared;
-                            const ncnn::VkMat* shared_input = nullptr;
-                            if (target.shared)
-                            {
-                                if (!target.shared->record(current.normalized, shared, command, current.storage, current.ffn_statistics))
-                                    return fail("cannot record resident shared Expert");
-                                current.storage.push_back(shared);
-                                shared_input = &shared;
-                            }
-                            ncnn::VkMat combined;
-                            if (!model.gpu_expert_banks[layer]->record(current.normalized, current.router_work.selected,
-                                                                       options[layer].top_k, combined, validation, command, bank_storage,
-                                                                       shared_input, &current.residual))
-                                return fail("cannot record resident indexed Expert bank");
-                            hidden = combined;
-                        }
-                        budget.record(layer_work[layer].ffn);
-                    }
-
-                    if (end == limit && limit == layers)
-                    {
-                        if (produce_logits && !flush_before(head_work)) return false;
-                        auto& head = pooled.acquire();
-                        head.target = model.gpu_head->d;
-                        head.host_output = output_workspace.d->host_output;
-                        head.host_output_slot_size = output_workspace.d->host_output_slot_size;
-                        head.produce_logits = produce_logits;
-                        head.last_row_only = last_row_only;
-                        if (scratch) scratch->set_layer(layers);
-                        if (!head.record_head(nullptr, *recording, &hidden, scratch)) return fail(head.error);
-                        if (produce_logits) budget.record(head_work);
-                    }
-
-                    auto& command = *recording;
-                    if (routed
-                        && (!prepare_staging_batch(validation_download, 1, 1, context->staging_allocator())
-                            || !record_staging_download(validation, 1, 1, validation_download, command, context->device(), option)))
-                        return fail("cannot record resident Expert bank validation download");
-
-                    submitted = chunk_attempted = true;
-                    if (batches.submit() != 0) return fail("resident graph submit failed");
-                    budget.submitted();
-                    const size_t chunk_submissions = early_submissions + batches.submission_count();
-
-                    // reset drains submitted commands and clears the batch counters.
-                    // Do it before readback/publication so a reset error still aborts the chunk.
-                    if (batches.reset() != 0) return fail("resident graph fence wait failed");
-                    if (routed)
-                    {
-                        ActivationBuffer checked(1, 1);
-                        if (!copy_staging_to_cpu_batch(validation_download, checked)
-                            || bit_cast_f32_to_u32(checked.row(0)[0]) != 0)
-                            return fail("resident Expert bank rejected invalid GPU routing data");
-                    }
-
-                    ActivationBuffer completed;
-                    if (end == limit && limit == layers && produce_logits)
-                    {
-                        auto& head = *work.back();
-                        if (!VkHostOutput::complete(head.selected_staging, head.pending_logits))
-                            return fail("cannot read resident graph logits");
-                        completed.swap(head.pending_logits);
-                    }
-
-                    for (auto& pending : work)
-                    {
-                        for (auto& attention : pending->active_attention_work())
-                        {
-                            if (!attention->commit()) return fail("resident graph Attention cache publication failed");
-                        }
-                        for (auto& delta : pending->recurrent_work)
-                        {
-                            if (!delta->commit()) return fail("resident graph GatedDeltaNet publication failed");
-                        }
-                        for (auto& mla : pending->mla_work)
-                        {
-                            if (!mla->commit()) return fail("resident graph expanded-value latent attention publication failed");
-                        }
-                        for (auto& qsa : pending->qsa_work)
-                        {
-                            if (!qsa->commit()) return fail("resident graph QSA publication failed");
-                        }
-
-                        auto& counters = context->runtime_state();
-                        const auto& stats = pending->ffn_statistics;
-                        counters.dispatches += stats.dispatches
-                                               + (pending->target->head ? (produce_logits ? (pending->fused_head ? 1 : 2) : 0) : (pending->target->dense ? 1 : 6));
-                        counters.int4_dispatches += stats.int4_dispatches
-                                                    + (pending->target->head && produce_logits && pending->target->lm_head.qnk
-                                                               && pending->target->lm_head.qnk->dtype() == DType::Int4
-                                                           ? 1
-                                                           : 0);
-                        counters.shared_expert_swiglu_fusions += stats.shared_expert_swiglu_fusions;
-                    }
-
-                    auto& counters = context->runtime_state();
-                    counters.compute_submissions += chunk_submissions;
-                    counters.resident_graph_submissions += chunk_submissions;
-                    counters.batch_uploads += (first == 0 ? 1 : 0) + (routed ? 1 : 0);
-                    counters.batch_downloads += (end == limit && limit == layers && produce_logits ? 1 : 0) + (routed ? 1 : 0);
-                    if (end == limit && limit == layers && produce_logits) logits.swap(completed);
-                    if (end == limit && limit < layers)
-                    {
-                        auto completed_hidden = std::make_shared<DeviceTensor_vulkan>();
-                        if (!completed_hidden->assign_completed(hidden, context))
-                            return fail("cannot publish resident graph prefix hidden");
-                        output_workspace.d->context = context;
-                        output_workspace.d->option = option;
-                        output_workspace.d->normalized = completed_hidden;
-                        output_workspace.d->residual = completed_hidden;
-                        output_workspace.d->dense_ready = true;
-                    }
-
-                    chunk_attempted = false;
-                    // Release completed private operands before the next recording chunk.
-                    pooled.retire();
+                    if (!submit(wait)) return false;
+                    cmd = batches.next();
+                    if (!cmd) return fail("cannot acquire next resident graph command");
                 }
-
-                if (!produce_logits) logits.clear();
-                output_workspace.d->submission = bound.usage;
+                budget.record(cost);
                 return true;
-            }();
+            };
+
+            for (size_t layer = first; layer < end; ++layer)
+            {
+                const auto& cost = pool->layer_work[layer];
+                if (!stage(rows * cost.attention_per_row, false)) return false;
+                auto& current = pool->acquire(model.gpu_segments[layer]->d, hidden, scratch, layer);
+                const auto& target = *current.target;
+                double ffn = cost.ffn_per_row;
+                if (!target.dense)
+                {
+                    current.options = options[layer];
+                    ffn += cost.route_per_row * current.options.top_k;
+                }
+                current.initial_hidden = &initial_hidden;
+                if (!current.record_layer(*cmd, positions, {caches.data() + layer * sessions, sessions}, rows))
+                    return fail(current.error);
+
+                if (!stage(rows * ffn, split)) return false;
+                if (split)
+                {
+                    ++usage.fallback_fences;
+                    hidden.release();
+                    current.release_attention();
+                }
+                if (target.dense)
+                {
+                    if (!current.record_dense(*cmd, &current.dense_workspace)) return fail(current.error);
+                    hidden = current.output;
+                    continue;
+                }
+
+                if (target.shared && !target.shared->record(current.normalized, current.output, *cmd, current.storage, current.ffn_statistics))
+                    return fail("cannot record resident shared Expert");
+                if (!model.gpu_expert_banks[layer]->record(current.normalized, current.router_work.selected,
+                                                           current.options.top_k, hidden, pool->validation, *cmd, current.storage,
+                                                           target.shared ? &current.output : nullptr, &current.residual))
+                    return fail("cannot record resident indexed Expert bank");
+            }
+
+            const bool download = end == limit && produce_logits;
+            if (download)
+            {
+                if (!stage(head_work, false)) return false;
+                auto& head = pool->acquire(model.gpu_head->d, hidden, scratch, layers);
+                if (!head.prepare_logits(*output_workspace.d, logits_rows, head.error)
+                    || !head.record_head(*cmd, scratch))
+                    return fail(head.error);
+            }
+
+            // ncnn inserts the host-read barrier and copies the mapped word at wait.
+            if (routed) cmd->record_clone(pool->validation, pool->checked, model.gpu_head->d->option);
+            if (!submit(true)) return false;
+            if (routed && (pool->checked.empty() || *static_cast<const uint32_t*>(pool->checked.data)))
+                return fail("resident Expert bank rejected invalid GPU routing data");
+
+            for (auto& pending : pool->work)
+            {
+                const auto& target = *pending->target;
+                if (const char* reason = pending->commit(target.head ? 0 : (target.dense ? 1 : 6)))
+                    return fail(reason);
+            }
+            auto& counters = context->runtime_state();
+            counters.compute_submissions += issued;
+            counters.resident_graph_submissions += issued;
+            counters.batch_uploads += first == 0;
+            counters.batch_downloads += download;
+            if (download) pool->work.back()->publish_logits(logits);
+            pool->retire();
         }
-        catch (...)
+
+        if (limit < layers)
         {
-            cleanup_on_failure();
-            throw;
+            if (hidden.empty() || hidden.dims != 2 || hidden.elempack != 1 || hidden.elemsize != sizeof(float))
+                return fail("cannot publish resident graph prefix hidden");
+            auto& current = output_workspace.d->current;
+            current.layer = model.gpu_segments[limit - 1]->d;
+            current.residual = hidden;
+            current.dense_ready = true;
         }
-        if (!resident_ok)
-            cleanup_on_failure();
+        if (!produce_logits) logits.clear();
+        output_workspace.d->submission = usage;
+        return true;
+    };
+
+    Mutex& lock = context->command_mutex();
+    const auto finish = [&](bool ok) noexcept {
+        if (pool)
+        {
+            if (!ok)
+            {
+                if (issued)
+                {
+                    for (auto& pending : pool->work) pending->abort_caches();
+                }
+                // Earlier chunks may have advanced in-place caches already.
+                if (first || issued)
+                {
+                    for (auto* cache : caches) cache->vulkan_attention_state_unknown = true;
+                }
+                pool->retire();
+            }
+            pool->fixed.clear();
+        }
+        lock.unlock();
+        return ok;
+    };
+
+    lock.lock();
+    try
+    {
+        return finish(run());
     }
     catch (...)
     {
-        command_mutex.unlock();
+        // A failed allocation may have left a partially built layout.
+        if (pool) pool->owner = nullptr;
+        finish(false);
         throw;
     }
-    command_mutex.unlock();
-    return resident_ok;
 }
 
 bool GpuSegment_vulkan::forward(const ActivationBuffer& initial_hidden, Span<const uint64_t> positions,
                                 Span<LayerCache* const> caches, const ExpertDispatchOptions& options,
                                 ExpertDispatchPlan& routes, GpuSegmentWorkspace_vulkan& workspace, std::string& error) const
 {
+    const auto& previous = workspace.d->current.layer;
     if (d->head || !d->context || positions.empty() || positions.size() != caches.size()
         || positions.size() > static_cast<size_t>(std::numeric_limits<int>::max())
-        || (workspace.d->context && workspace.d->context != d->context)
-        || (!workspace.d->context
+        || (previous && previous->context != d->context)
+        || (!previous
             && (initial_hidden.dtype() != DType::Float32 || initial_hidden.rows() != positions.size() || initial_hidden.columns() != d->hidden)))
     {
         error = "invalid Vulkan segment inputs";
         return false;
     }
 
-    GpuSegmentContinuation_vulkan pending;
+    auto& pending = begin(workspace, d);
     auto& work = *pending.d;
-    work.target = d;
-    work.previous = *workspace.d;
-    work.saved_positions.assign(positions.begin(), positions.end());
-    work.saved_caches.assign(caches.begin(), caches.end());
+    work.row_positions = positions;
+    work.row_caches = caches;
     work.options = options;
     work.initial_hidden = &initial_hidden;
-    work.standalone = true;
-    if (!work.run_standalone(pending, d->context,
-                             "cannot reset Vulkan segment command",
-                             "Vulkan segment submit or fence wait failed",
-                             error))
-        return false;
-
-    return pending.publish(routes, workspace, error);
+    return pending.run(workspace, &routes, nullptr, error, true);
 }
 
 bool GpuSegment_vulkan::defer_combine(std::shared_ptr<const DeviceTensor_vulkan> combined, GpuSegmentWorkspace_vulkan& workspace)
 {
-    auto& current = *workspace.d;
+    auto& current = workspace.d->current;
     if (!workspace.active() || current.combined || !combined || combined->empty() || !combined->value()
-        || combined->context() != current.context || combined->rows() != current.residual->rows()
-        || combined->columns() != current.residual->columns())
+        || combined->context() != current.layer->context || combined->rows() != static_cast<size_t>(current.residual.h)
+        || combined->columns() != static_cast<uint32_t>(current.residual.w))
         return false;
 
     current.combined = std::move(combined);
@@ -1745,99 +1595,30 @@ bool GpuSegment_vulkan::defer_combine(std::shared_ptr<const DeviceTensor_vulkan>
 
 bool GpuSegment_vulkan::materialize_hidden(GpuSegmentWorkspace_vulkan& workspace, ActivationBuffer& hidden, std::string& error)
 {
-    auto& current = *workspace.d;
+    auto& current = workspace.d->current;
     if (!workspace.active())
     {
         error = "no resident Vulkan hidden at CPU boundary";
         return false;
     }
 
-    const auto context = current.context;
-    const auto add_owner = current.add;
-    const auto shared_owner = current.shared;
-    VkTransferLease lease = context->acquire_transfer_slot();
-    VkTransferSlot& slot = lease.slot();
-    Mutex& command_mutex = context->command_mutex();
-    command_mutex.lock();
-    const bool ok = [&]() -> bool {
-        if (slot.command_used && slot.command->reset() != 0)
-        {
-            error = "cannot reset Vulkan materialization command";
-            return false;
-        }
-        slot.command_used = true;
-
-        auto& command = *slot.command;
-        std::vector<ncnn::VkMat> storage;
-        ncnn::VkMat output;
-        FfnRecordStatistics_vulkan statistics;
-        const bool inner_ok = [&]() -> bool {
-            const size_t rows = current.dense_ready ? current.normalized->rows() : current.residual->rows();
-            const uint32_t columns = current.dense_ready ? current.normalized->columns() : current.residual->columns();
-            if (current.dense_ready) output = *current.normalized->value();
-            if ((!current.dense_ready && !current.record_hidden(output, command, storage, statistics))
-                || !prepare_staging_batch(slot.download, rows, columns, slot.staging_allocator)
-                || !record_staging_download(output, rows, columns, slot.download, command, context->device(), current.option)
-                || submit_wait(command, context->device()) != 0)
-            {
-                error = "Vulkan hidden materialization failed";
-                return false;
-            }
-
-            ActivationBuffer completed(rows, columns);
-            if (!copy_staging_to_cpu_batch(slot.download, completed))
-            {
-                error = "cannot read materialized Vulkan hidden";
-                return false;
-            }
-
-            auto& counters = context->runtime_state();
-            counters.dispatches += statistics.dispatches;
-            counters.int4_dispatches += statistics.int4_dispatches;
-            counters.shared_expert_swiglu_fusions += statistics.shared_expert_swiglu_fusions;
-            ++counters.compute_submissions;
-            ++counters.resident_graph_submissions;
-            ++counters.batch_downloads;
-
-            hidden.swap(completed);
-            workspace.reset();
-            return true;
-        }();
-        if (!inner_ok)
-            (void)command.reset();
-        return inner_ok;
-    }();
-    command_mutex.unlock();
-    return ok;
+    return begin(workspace, current.layer).run(workspace, nullptr, &hidden, error, true);
 }
 
-bool GpuSegment_vulkan::finish(bool produce_logits, bool last_row_only, ActivationBuffer& hidden, ActivationBuffer& logits,
+bool GpuSegment_vulkan::finish(bool produce_logits, bool last_row_only, ActivationBuffer& logits,
                                GpuSegmentWorkspace_vulkan& workspace, std::string& error) const
 {
-    (void)hidden;
-    if (!d->head || !workspace.active() || workspace.d->context != d->context)
+    if (!d->head || !workspace.active() || workspace.d->current.layer->context != d->context)
     {
         error = "Vulkan head has no compatible resident segment";
         return false;
     }
 
-    GpuSegmentContinuation_vulkan pending;
+    auto& pending = begin(workspace, d);
     auto& work = *pending.d;
-    work.target = d;
-    if (!workspace.d->host_output) workspace.d->host_output = std::make_shared<VkHostOutput>();
-    work.host_output = workspace.d->host_output;
-    work.host_output_slot_size = workspace.d->host_output_slot_size;
-    work.previous = *workspace.d;
-    work.produce_logits = produce_logits;
-    work.last_row_only = last_row_only;
-    work.standalone = true;
-    if (!work.run_standalone(pending, d->context,
-                             "cannot reset Vulkan head command",
-                             "Vulkan head submit or fence wait failed",
-                             error))
+    if (produce_logits && !work.prepare_logits(*workspace.d, last_row_only ? 1 : work.previous.residual.h, error))
         return false;
-
-    return pending.publish_head(logits, workspace, error);
+    return pending.run(workspace, nullptr, &logits, error, true);
 }
 
 } // namespace moe

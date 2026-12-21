@@ -99,10 +99,7 @@ public:
     // FP8 and Qn_K projection operators expose column offsets.
     NCNN_MOE_NODISCARD bool record_slice(const ncnn::VkMat& input, ncnn::VkMat& output,
                                          ncnn::VkCompute& command,
-                                         uint32_t output_column_offset, uint32_t output_stride,
-                                         std::vector<ncnn::VkMat>& float8_workspace,
-                                         std::vector<ncnn::VkMat>& bindings,
-                                         std::vector<ncnn::vk_constant_type>& constants) const override;
+                                         uint32_t offset, std::vector<ncnn::VkMat>& float8_workspace) const;
 #endif
 };
 

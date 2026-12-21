@@ -6,6 +6,7 @@
 namespace ncnn {
 namespace moe {
 
+class VkGraphAllocator;
 struct CompiledModel;
 struct CompiledLayerPlan;
 struct GraphMemoryBuffer;
@@ -18,9 +19,10 @@ struct VkWorkspacePlan
     size_t alignment = 0;
     std::vector<VkWorkspace::Slice> slices;
 
-    void create(const CompiledModel& model, uint32_t input_rows, uint32_t output_rows);
+    void create(const CompiledModel& model, uint32_t input_rows, uint32_t output_rows,
+                std::vector<GraphMemoryBuffer>* scratch = nullptr);
     static uint64_t create_moe(const CompiledModel& model, uint32_t rows, std::vector<VkWorkspacePlan>& plans);
-    NCNN_MOE_NODISCARD bool bind(VkWorkspace& workspace, ncnn::VkAllocator* allocator);
+    NCNN_MOE_NODISCARD bool bind(VkWorkspace& workspace, VkGraphAllocator* allocator, size_t upload_bytes = 0);
 
 private:
     void create_moe_layer(const CompiledModel& model, const CompiledLayerPlan& layer,

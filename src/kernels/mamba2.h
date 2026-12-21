@@ -1,7 +1,6 @@
 #ifndef NCNN_MOE_MAMBA2_H
 #define NCNN_MOE_MAMBA2_H
 
-#include "graph/graph.h"
 #include "graph/layerplan.h"
 #include "kernels/activationbuffer.h"
 #include "kernels/statecache.h"

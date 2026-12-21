@@ -598,22 +598,55 @@ bool VkWeightTransfer::submit_and_wait()
     return true;
 }
 
+bool VkWeightTransfer::recycle() noexcept
+{
+    if (!d->settled)
+    {
+        // A partial submission must drain and discard its semaphore. A recording
+        // that never reached submit can be reset on the next lane acquisition.
+        if (d->attempted)
+            return false;
+
+        d->pending_storage.release();
+        d->pending_bytes = 0;
+        d->context->transfer_pool().release(d->lane, true);
+        d->lane = nullptr;
+        d->failed = false;
+    }
+
+    d->staging.clear();
+    d->destinations.clear();
+    d->weight_alloc = nullptr;
+    d->copy_bytes = 0;
+    d->attempted = false;
+    d->transfer_submitted = false;
+    d->compute_submitted = false;
+    d->copy_accounted = false;
+    d->settled = false;
+    return true;
+}
+
 // --- VkWeightBatch -----------------------------------------------------------
 
 static Mutex legacy_queue_drain_mutex;
 
 VkWeightBatch::VkWeightBatch(const std::shared_ptr<VulkanContext>& ctx,
-                             ncnn::VkAllocator* borrowed_staging,
-                             ncnn::Mat* borrowed_scratch)
+                             ncnn::VkAllocator* borrowed_staging)
     : context(ctx),
-      borrowed_staging_allocator(borrowed_staging),
-      borrowed_upload_scratch(borrowed_scratch)
+      borrowed_staging_allocator(borrowed_staging)
 {
 }
 
 VkWeightBatch::~VkWeightBatch()
 {
-    independent_cmd.reset();
+    reset();
+}
+
+void VkWeightBatch::reset() noexcept
+{
+    // Failed or unfinished commands must drain before releasing their owners.
+    if (independent_cmd && !independent_cmd->recycle())
+        independent_cmd.reset();
     cmd.reset();
     if (command_lock_ptr)
     {
@@ -621,6 +654,8 @@ VkWeightBatch::~VkWeightBatch()
         command_lock_ptr = 0;
     }
     retained_owners.clear();
+    submitted = false;
+    failed = false;
 }
 
 ncnn::Mat VkWeightBatch::host_storage(size_t bytes)
@@ -632,13 +667,12 @@ ncnn::Mat VkWeightBatch::host_storage(size_t bytes)
     if (bytes > max_cached)
         return ncnn::Mat(static_cast<int>(bytes), sizeof(uint8_t));
 
-    ncnn::Mat& scratch = borrowed_upload_scratch ? *borrowed_upload_scratch : upload_scratch;
-    if (scratch.empty() || scratch.total() * scratch.elemsize < bytes)
-        scratch.create(static_cast<int>(bytes), sizeof(uint8_t));
+    if (upload_scratch.empty() || upload_scratch.total() * upload_scratch.elemsize < bytes)
+        upload_scratch.create(static_cast<int>(bytes), sizeof(uint8_t));
 
-    if (scratch.empty())
+    if (upload_scratch.empty())
         return {};
-    return scratch.range(0, static_cast<int>(bytes));
+    return upload_scratch.range(0, static_cast<int>(bytes));
 }
 
 Span<uint8_t> VkWeightBatch::prepare_storage(size_t bytes, ncnn::VkAllocator* weight_alloc)

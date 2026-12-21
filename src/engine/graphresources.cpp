@@ -13,6 +13,8 @@
 #include "storage/expertcache.h"
 
 #if NCNN_MOE_WITH_VULKAN
+#include "backends/vulkan/net/workspaceplan.h"
+
 #include <gpu.h>
 #endif
 
@@ -238,46 +240,32 @@ static bool bank_chain_supported(const CompiledModel& model)
 {
     const size_t layers = model.net.layer_plans.size();
     if (!uses_vulkan(model.opt.hybrid_mode) || !model.gpu_head || layers == 0
-        || model.gpu_segments.size() != layers || model.speculative.enabled()
-        || !model.speculative.net.layers.empty() || has_flag(model.opt.flags, OptionRouterPrediction)
+        || model.gpu_segments.size() != layers
+        || !model.speculative.net.layer_plans.empty() || has_flag(model.opt.flags, OptionRouterPrediction)
         || has_flag(model.opt.flags, OptionDisableGpuExpertExecution)) return false;
-    const auto context = model.gpu_head ? model.gpu_head->context() : nullptr;
-    if (!context || std::any_of(model.gpu_segments.begin(), model.gpu_segments.end(), [&](const std::shared_ptr<GpuSegment_vulkan>& segment) {
-            return !segment || segment->context() != context;
-        })) return false;
-    // The bank executor bypasses exactly this scheduled chain. Any additional
-    // host consumer or a different ordering keeps explicit GPU streaming.
-    size_t position = 0;
-    const auto next = [&](LayerKind type, size_t layer, bool gpu) {
-        if (position >= model.net.order.size()) return false;
-        const Layer& node = model.net.layers[model.net.order[position]];
-        const bool ok = node.kind == type && (layer >= layers || node.plan_index == layer)
-                        && (!gpu || node.backend == ExecutionBackend::Vulkan);
-        if (!ok) return false;
-        ++position;
-        return true;
-    };
-    if (!next(LayerKind::TokenEmbedding, layers, false)) return false;
-    for (size_t layer = 0; layer < layers; ++layer)
+    const auto& context = model.gpu_head->context();
+    if (!context || model.net.head_backend != ExecutionBackend::Vulkan)
+        return false;
+
+    for (size_t i = 0; i < layers; ++i)
     {
-        const CompiledLayerPlan& plan = model.net.layer_plans[layer];
+        const auto& plan = model.net.layer_plans[i];
+        const auto& segment = model.gpu_segments[i];
+        if (!segment || segment->context() != context || plan.attention_backend != ExecutionBackend::Vulkan)
+            return false;
         if (plan.dense_ffn.down_weight != invalid_tensor_handle)
         {
-            if (!next(LayerKind::Attention, layer, true)
-                || !next(LayerKind::DenseFfn, layer, true)) return false;
+            if (plan.dense_backend != ExecutionBackend::Vulkan || plan.moe.parallel_ffn)
+                return false;
             continue;
         }
-        const MoeBlockPlan& moe = plan.moe;
-        if (moe.experts.empty() || moe.top_k == 0 || moe.top_k > 64 || moe.top_k > moe.experts.size()
-            || !next(LayerKind::Attention, layer, true)
-            || !next(LayerKind::Router, layer, true)
-            || !next(LayerKind::ExpertDispatch, layer, false)
-            || !next(LayerKind::ExpertGroup, layer, true)
-            || (moe.has_shared_expert && !next(LayerKind::SharedExpertGroup, layer, true))
-            || !next(LayerKind::Combine, layer, true)) return false;
+        const auto& moe = plan.moe;
+        if (!moe.top_k || moe.top_k > 64 || moe.top_k > moe.experts.size()
+            || plan.expert_backend != ExecutionBackend::Vulkan
+            || (moe.has_shared_expert && plan.shared_backend != ExecutionBackend::Vulkan))
+            return false;
     }
-    return next(LayerKind::FinalNorm, layers, true) && next(LayerKind::LmHead, layers, true)
-           && position == model.net.order.size();
+    return true;
 }
 
 static ExpertBankWeights_vulkan bank_expert_weights(const CompiledModel& model, const ExpertPlan& expert)
@@ -363,8 +351,6 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
     if (!model.gpu_expert_banks.empty())
         return Error{ErrorCode::InvalidArgument, "resident Expert banks have already been prepared"};
 #if NCNN_MOE_WITH_VULKAN
-    auto valid = model.net.validate_order();
-    if (!valid) return valid.error();
     const bool residual = model.gated_residual_chain;
     if (!residual && !bank_chain_supported(model))
         return prepare_graph(model, prefill_rows);
@@ -469,6 +455,7 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
 
     auto& plans = model.gpu_expert_bank_plans;
     plans.swap(candidates);
+    VkWorkspacePlan decode;
     if (!residual)
     {
         const uint32_t rows = std::max(1u, prefill_rows);
@@ -485,7 +472,7 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
         while (model.resident_bank_layers)
         {
             model.resident_submission_rows = rows <= UINT32_MAX / group ? rows * group : rows;
-            auto graph = plan_model_graph_memory(model, rows, sessions);
+            auto graph = plan_model_graph_memory(model, rows, sessions, 0, 0, PrefillMode::LastLogits, &decode);
             if (!graph)
             {
                 if (group == 1)
@@ -584,6 +571,8 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
     model.gpu_expert_bank_size = physical;
     if (!residual)
     {
+        if (!model.gpu_head->prepare_resident(model, std::move(decode)))
+            return Error{ErrorCode::InvalidModel, "incompatible resident graph segment or Expert bank"};
         model.expert_backend.reset();
         model.expert_cache.reset();
         model.opt.expert_gpu_cache_size = model.opt.expert_gpu_victim_cache_size = 0;
@@ -725,12 +714,11 @@ Result<uint64_t> reserve_graph(const CompiledModel& model, uint64_t rows, uint64
     return plan.error();
 }
 
-Result<size_t> reserve_prefill(const CompiledModel& model, size_t rows, uint64_t context_tokens, PrefillMode prefill)
+Result<size_t> reserve_prefill(const CompiledModel& model, size_t rows, uint64_t context_tokens,
+                               PrefillMode prefill, uint64_t* host_slot)
 {
     rows = std::max<size_t>(1, rows);
-    if (!model.graph_resources || model.memory_plan.gpu_devices.empty())
-        return rows;
-    if (context_tokens > UINT32_MAX)
+    if (model.graph_resources && context_tokens > UINT32_MAX)
         return Error{ErrorCode::InvalidArgument, "GPU graph context exceeds 32-bit dimensions"};
 
     // The KV cache must cover the full prompt even when the chunk shrinks.
@@ -738,7 +726,11 @@ Result<size_t> reserve_prefill(const CompiledModel& model, size_t rows, uint64_t
     {
         auto ret = reserve_graph(model, rows, context_tokens, 1, prefill);
         if (ret)
+        {
+            if (host_slot)
+                *host_slot = ret.value();
             return rows;
+        }
         if (rows == 1)
             return ret.error();
 

@@ -4,7 +4,7 @@
 #include "models/json.h"
 #include "models/safetensors.h"
 #include "models/tensornames.h"
-#include "multimodal/mm.h"
+#include "mmconfig.h"
 #include "ncnn/moe/compat.h"
 
 #include <cmath>
@@ -277,21 +277,6 @@ static Result<Optional<SafetensorsArchive>> open_mxfp4_sidecar(const ModelPackag
     return Optional<SafetensorsArchive>(std::move(archive).value());
 }
 
-static Result<DType> resolved_tensor_dtype(const SafetensorsArchive& archive,
-                                           const std::string& name,
-                                           uint32_t float_flags,
-                                           DType fallback)
-{
-    if (!archive.contains_tensor(name))
-        return fallback;
-    auto dt = archive.tensor_dtype(name);
-    if (!dt)
-        return dt.error();
-    if (dt.value() == DType::Float32 && has_flag(float_flags, SafetensorLoadConvertFloat32ToBFloat16))
-        return DType::BFloat16;
-    return dt.value();
-}
-
 bool NemotronHModelAdapter::can_load(const ModelManifest& manifest) const
 {
     return manifest.model_type == "nemotron_h";
@@ -304,8 +289,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
         return cfg_result.error();
     const NemotronHConfig& cfg = cfg_result.value();
 
-    auto archive = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path,
-                                            package.manifest.raw_json);
+    auto archive = open_weights(package);
     if (!archive)
         return archive.error();
     auto sidecar = open_mxfp4_sidecar(package);
@@ -353,10 +337,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             layer.attention.convolution_kernel_size = cfg.conv_kernel;
             layer.attention.dt_min = cfg.dt_min;
             layer.attention.dt_max = cfg.dt_max;
-            auto proj_dtype = resolved_tensor_dtype(archive.value(),
-                                                    src + "mixer.in_proj.weight",
-                                                    float_flags,
-                                                    cfg.activation_dtype);
+            auto proj_dtype = archive.value()->tensor_dtype(src + "mixer.in_proj.weight", cfg.activation_dtype, float_flags);
             if (!proj_dtype)
                 return proj_dtype.error();
             layer.attention.projection_weight_dtype = proj_dtype.value();
@@ -373,10 +354,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             layer.attention.rope_active = 0;
             layer.attention.flags = AttentionDescriptorNoRope
                                     | (cfg.attention_bias ? AttentionDescriptorBias : 0u);
-            auto proj_dtype = resolved_tensor_dtype(archive.value(),
-                                                    src + "mixer.q_proj.weight",
-                                                    float_flags,
-                                                    cfg.activation_dtype);
+            auto proj_dtype = archive.value()->tensor_dtype(src + "mixer.q_proj.weight", cfg.activation_dtype, float_flags);
             if (!proj_dtype)
                 return proj_dtype.error();
             layer.attention.projection_weight_dtype = proj_dtype.value();
@@ -400,7 +378,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             moe.activation = cfg.activation;
             moe.layout = ExpertLayout::UpDown;
             moe.shared_expert_layout = ExpertLayout::UpDown;
-            if (archive.value().contains_tensor(src + "mixer.gate.e_score_correction_bias"))
+            if (archive.value()->contains_tensor(src + "mixer.gate.e_score_correction_bias"))
                 moe.flags |= MoeDescriptorRouterBias;
 
             const std::string sidecar_prefix = "ncnn_moe_nemotron_h.layers." + std::to_string(layer_id) + ".experts.";
@@ -414,10 +392,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             }
             else
             {
-                auto exp_dtype = resolved_tensor_dtype(archive.value(),
-                                                       src + "mixer.experts.0.up_proj.weight",
-                                                       float_flags,
-                                                       cfg.activation_dtype);
+                auto exp_dtype = archive.value()->tensor_dtype(src + "mixer.experts.0.up_proj.weight", cfg.activation_dtype, float_flags);
                 if (!exp_dtype)
                     return exp_dtype.error();
                 moe.expert_weight_dtype = exp_dtype.value();
@@ -425,10 +400,7 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
 
             if (cfg.n_shared_experts > 0)
             {
-                auto shared_dtype = resolved_tensor_dtype(archive.value(),
-                                                          src + "mixer.shared_experts.up_proj.weight",
-                                                          float_flags,
-                                                          cfg.activation_dtype);
+                auto shared_dtype = archive.value()->tensor_dtype(src + "mixer.shared_experts.up_proj.weight", cfg.activation_dtype, float_flags);
                 if (!shared_dtype)
                     return shared_dtype.error();
                 moe.shared_expert_weight_dtype = shared_dtype.value();
@@ -440,16 +412,10 @@ Result<MoeModelDescriptor> NemotronHModelAdapter::parse_model(const ModelPackage
             layer.dense.intermediate_size = cfg.intermediate_size;
             layer.dense.activation = cfg.activation;
             layer.dense.layout = ExpertLayout::UpDown;
-            auto up_dt = resolved_tensor_dtype(archive.value(),
-                                               src + "mixer.up_proj.weight",
-                                               float_flags,
-                                               cfg.activation_dtype);
+            auto up_dt = archive.value()->tensor_dtype(src + "mixer.up_proj.weight", cfg.activation_dtype, float_flags);
             if (!up_dt)
                 return up_dt.error();
-            auto down_dt = resolved_tensor_dtype(archive.value(),
-                                                 src + "mixer.down_proj.weight",
-                                                 float_flags,
-                                                 cfg.activation_dtype);
+            auto down_dt = archive.value()->tensor_dtype(src + "mixer.down_proj.weight", cfg.activation_dtype, float_flags);
             if (!down_dt)
                 return down_dt.error();
             layer.dense.up_weight_dtype = up_dt.value();
@@ -561,11 +527,10 @@ Result<WeightMapping> NemotronHModelAdapter::map_weights(const ModelPackage& pac
         return cfg_result.error();
     const NemotronHConfig& cfg = cfg_result.value();
 
-    auto archive_res = SafetensorsArchive::open(package.weights_path.empty() ? package.root : package.weights_path,
-                                                package.manifest.raw_json);
+    auto archive_res = open_weights(package);
     if (!archive_res)
         return archive_res.error();
-    const SafetensorsArchive& archive = archive_res.value();
+    const SafetensorsArchive& archive = *archive_res.value();
 
     auto sidecar_res = open_mxfp4_sidecar(package);
     if (!sidecar_res)
@@ -717,48 +682,13 @@ Result<WeightMapping> NemotronHModelAdapter::map_weights(const ModelPackage& pac
             const std::string sidecar_prefix = "ncnn_moe_nemotron_h.layers." + std::to_string(layer_id) + ".experts.";
             const bool use_sidecar = sidecar.has_value()
                                      && sidecar->contains_tensor(sidecar_prefix + "up.blocks");
-            for (uint32_t expert_id = 0; expert_id < cfg.n_routed_experts; ++expert_id)
-            {
-                const std::string exp_src = src + "mixer.experts." + std::to_string(expert_id) + ".";
-                const std::string exp_dst = dst + "experts." + std::to_string(expert_id) + ".";
-                if (use_sidecar)
-                {
-                    auto up = sidecar->load_mxfp4_expert(sidecar_prefix + "up.blocks",
-                                                         sidecar_prefix + "up.scales",
-                                                         expert_id,
-                                                         cfg.moe_intermediate_size,
-                                                         cfg.hidden_size,
-                                                         mxfp4_flags);
-                    if (!up)
-                        return up.error();
-                    weights.emplace(exp_dst + "up.weight", std::move(up).value());
-
-                    auto down = sidecar->load_mxfp4_expert(sidecar_prefix + "down.blocks",
-                                                           sidecar_prefix + "down.scales",
-                                                           expert_id,
-                                                           cfg.hidden_size,
-                                                           cfg.moe_intermediate_size,
-                                                           mxfp4_flags);
-                    if (!down)
-                        return down.error();
-                    weights.emplace(exp_dst + "down.weight", std::move(down).value());
-                }
-                else
-                {
-                    status = add_tensor(weights, archive,
-                                        exp_dst + "up.weight",
-                                        exp_src + "up_proj.weight",
-                                        float_flags | mxfp4_flags);
-                    if (!status)
-                        return status.error();
-                    status = add_tensor(weights, archive,
-                                        exp_dst + "down.weight",
-                                        exp_src + "down_proj.weight",
-                                        float_flags | mxfp4_flags);
-                    if (!status)
-                        return status.error();
-                }
-            }
+            const MoeDescriptor& moe = descriptor.layers[layer_id].moe;
+            if (use_sidecar)
+                status = add_mxfp4_experts(weights, *sidecar, sidecar_prefix, dst, moe, cfg.hidden_size, mxfp4_flags);
+            else
+                status = add_experts(weights, archive, src + "mixer.experts.", dst, moe, cfg.hidden_size, float_flags | mxfp4_flags);
+            if (!status)
+                return status.error();
         }
         else if (kind == '-')
         {

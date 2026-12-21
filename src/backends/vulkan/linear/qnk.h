@@ -18,7 +18,8 @@ NCNN_MOE_NODISCARD TensorData qnk_view(const TensorData& matrix);
 class QnkLinear_vulkan
 {
 public:
-    ~QnkLinear_vulkan();
+    QnkLinear_vulkan(const QnkLinear_vulkan&) = delete;
+    QnkLinear_vulkan& operator=(const QnkLinear_vulkan&) = delete;
 
     NCNN_MOE_NODISCARD static uint64_t storage_bytes(const TensorData& matrix, uint64_t alignment) noexcept;
     // Standalone projections may unpack low-bit codes at load time; experts keep native blocks.
@@ -72,10 +73,7 @@ public:
 private:
     NCNN_MOE_NODISCARD bool use_cm2() const noexcept;
     void record(const ncnn::VkMat& input, ncnn::VkMat& output, ncnn::VkCompute& command,
-                uint32_t output_column_offset = 0) const;
-    void record(const ncnn::VkMat& input, ncnn::VkMat& output, ncnn::VkCompute& command,
-                uint32_t output_column_offset, std::vector<ncnn::VkMat>& bindings,
-                std::vector<ncnn::vk_constant_type>& constants, const ncnn::VkMat* res = nullptr,
+                uint32_t offset = 0, const ncnn::VkMat* res = nullptr,
                 bool* res_fused = nullptr, bool bf16_out = false) const;
 
     NCNN_MOE_NODISCARD static std::shared_ptr<QnkLinear_vulkan> create_with_allocator(const TensorData& matrix,
@@ -93,14 +91,17 @@ private:
 
     class Implementation;
 
-    QnkLinear_vulkan();
-    std::unique_ptr<Implementation> d;
+    explicit QnkLinear_vulkan(Implementation* impl) : d(impl)
+    {
+    }
+    Implementation* const d;
 };
 
 class QnkExpert_vulkan
 {
 public:
-    ~QnkExpert_vulkan();
+    QnkExpert_vulkan(const QnkExpert_vulkan&) = delete;
+    QnkExpert_vulkan& operator=(const QnkExpert_vulkan&) = delete;
 
     NCNN_MOE_NODISCARD static std::shared_ptr<QnkExpert_vulkan> create(const TensorData& gate_up,
                                                                        const TensorData* gate_up_bias,
@@ -146,8 +147,6 @@ public:
     // Caller holds context lock and retains operands until completion.
     NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input, ncnn::VkMat& output,
                                    ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
-                                   std::vector<ncnn::VkMat>& bindings,
-                                   std::vector<ncnn::vk_constant_type>& constants,
                                    const ncnn::VkMat* res = nullptr,
                                    bool* res_fused = nullptr,
                                    const ncnn::VkMat* router_logits = nullptr,
@@ -169,17 +168,11 @@ public:
 
     NCNN_MOE_NODISCARD bool record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps,
                                            ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
-                                           std::vector<ncnn::VkMat>& bindings,
-                                           std::vector<ncnn::vk_constant_type>& constants,
                                            VkFfnWorkspace* packed = nullptr) const;
-    void record_swiglu(const PhaseScratch& ps, ncnn::VkCompute& command,
-                       std::vector<ncnn::VkMat>& bindings,
-                       std::vector<ncnn::vk_constant_type>& constants) const;
+    void record_swiglu(const PhaseScratch& ps, ncnn::VkCompute& command) const;
     NCNN_MOE_NODISCARD bool record_down(const ncnn::VkMat& input, const PhaseScratch& ps,
                                         ncnn::VkMat& output, ncnn::VkCompute& command,
                                         std::vector<ncnn::VkMat>& workspace,
-                                        std::vector<ncnn::VkMat>& bindings,
-                                        std::vector<ncnn::vk_constant_type>& constants,
                                         const ncnn::VkMat* res = nullptr,
                                         bool* res_fused = nullptr,
                                         const ncnn::VkMat* router_logits = nullptr) const;
@@ -210,8 +203,10 @@ private:
 
     class Implementation;
 
-    QnkExpert_vulkan();
-    std::unique_ptr<Implementation> d;
+    explicit QnkExpert_vulkan(Implementation* impl) : d(impl)
+    {
+    }
+    Implementation* const d;
 };
 
 #if NCNN_MOE_WITH_VULKAN

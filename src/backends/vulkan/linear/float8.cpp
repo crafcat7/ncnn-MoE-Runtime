@@ -36,7 +36,7 @@ static bool create_float8_pipeline(const std::shared_ptr<VulkanContext>& context
                                    const char* src, int len,
                                    std::shared_ptr<ncnn::Pipeline>& destination)
 {
-    std::vector<ncnn::vk_specialization_type> specs(1);
+    ncnn::vk_specialization_type specs[1] = {};
     specs[0].u32 = 32;
     return create_pipeline(context, src, len, option, 0, 0, 32, destination,
                            specs, 0, 1, 1, true);
@@ -231,15 +231,11 @@ static void record_float8_quantize(const ncnn::Pipeline* pipeline,
                                    uint32_t rows,
                                    ncnn::VkCompute& command)
 {
-    std::vector<ncnn::vk_constant_type> constants(2);
+    ncnn::vk_constant_type constants[2];
     constants[0].u32 = columns;
     constants[1].u32 = rows;
-    ncnn::VkMat dispatch;
-    dispatch.w = static_cast<int>((static_cast<uint64_t>(columns) / 128)
-                                  * pipeline->local_size_x());
-    dispatch.h = static_cast<int>(rows);
-    dispatch.c = 1;
-    command.record_pipeline(pipeline, {data}, constants, dispatch);
+    record_pipeline(command, pipeline, {data}, {0}, constants,
+                    static_cast<int>(columns / 128 * pipeline->local_size_x()), static_cast<int>(rows));
 }
 
 static void record_float8_rms_norm_quantize(const ncnn::Pipeline* pipeline,
@@ -250,15 +246,12 @@ static void record_float8_rms_norm_quantize(const ncnn::Pipeline* pipeline,
                                             float epsilon,
                                             ncnn::VkCompute& command)
 {
-    std::vector<ncnn::vk_constant_type> constants(3);
+    ncnn::vk_constant_type constants[3];
     constants[0].u32 = columns;
     constants[1].u32 = rows;
     constants[2].f = epsilon;
-    ncnn::VkMat dispatch;
-    dispatch.w = static_cast<int>(pipeline->local_size_x());
-    dispatch.h = static_cast<int>(rows);
-    dispatch.c = 1;
-    command.record_pipeline_readonly(pipeline, {data, weight}, {0, 1}, constants, dispatch);
+    record_pipeline(command, pipeline, {data, weight}, {0, 1}, constants,
+                    static_cast<int>(pipeline->local_size_x()), static_cast<int>(rows));
 }
 
 static void record_float8_swiglu_quantize(const ncnn::Pipeline* pipeline,
@@ -269,16 +262,12 @@ static void record_float8_swiglu_quantize(const ncnn::Pipeline* pipeline,
                                           float activation_limit,
                                           ncnn::VkCompute& command)
 {
-    std::vector<ncnn::vk_constant_type> constants(3);
+    ncnn::vk_constant_type constants[3];
     constants[0].u32 = columns;
     constants[1].u32 = rows;
     constants[2].f = activation_limit;
-    ncnn::VkMat dispatch;
-    dispatch.w = static_cast<int>((static_cast<uint64_t>(columns) / 128)
-                                  * pipeline->local_size_x());
-    dispatch.h = static_cast<int>(rows);
-    dispatch.c = 1;
-    command.record_pipeline(pipeline, {gate, up}, constants, dispatch);
+    record_pipeline(command, pipeline, {gate, up}, {0, 0}, constants,
+                    static_cast<int>(columns / 128 * pipeline->local_size_x()), static_cast<int>(rows));
 }
 
 struct Float8ProjectionParams
@@ -305,13 +294,7 @@ static void record_float8_projection(const Float8ProjectionParams& params,
 {
     if (output_stride == 0)
         output_stride = params.output_columns;
-    std::vector<ncnn::VkMat> bindings = {
-        input,
-        *params.packed,
-        *params.scales,
-        *params.bias,
-        output};
-    std::vector<ncnn::vk_constant_type> constants(9);
+    ncnn::vk_constant_type constants[9];
     constants[0].u32 = params.matrix_input_columns;
     constants[1].u32 = params.logical_input_columns;
     constants[2].u32 = params.output_columns;
@@ -321,16 +304,9 @@ static void record_float8_projection(const Float8ProjectionParams& params,
     constants[6].u32 = params.scale_row_size;
     constants[7].u32 = output_stride;
     constants[8].u32 = output_offset;
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(static_cast<uint64_t>(params.output_columns)
-                                    * params.pipeline->local_size_x());
-    dispatcher.h = static_cast<int>(token_count);
-    dispatcher.c = 1;
-    command.record_pipeline_readonly(params.pipeline,
-                                     bindings,
-                                     {1, 0, 0, 0, 0},
-                                     constants,
-                                     dispatcher);
+    record_pipeline(command, params.pipeline, {input, *params.packed, *params.scales, *params.bias, output},
+                    {1, 0, 0, 0, 0}, constants,
+                    static_cast<int>(params.output_columns * params.pipeline->local_size_x()), static_cast<int>(token_count));
 }
 
 static bool forward_float8_chain(const VulkanContext& context,
@@ -1086,14 +1062,22 @@ bool Float8Linear_vulkan::forward_rms_norm_chain(const ActivationBuffer& input,
                                 true);
 }
 
-bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_impl(const ActivationBuffer& input,
-                                                               const Float8Linear_vulkan& next,
-                                                               const Float8Linear_vulkan& parallel_operator,
-                                                               ActivationBuffer& output,
-                                                               ActivationBuffer& parallel_output,
-                                                               bool normalize_input,
-                                                               DeviceTensor_vulkan* retained_output) const
+bool Float8Linear_vulkan::forward_rms_norm_chain_parallel(const ActivationBuffer& input,
+                                                          const Float8Linear_vulkan& next,
+                                                          const Float8Linear_vulkan& parallel_operator,
+                                                          ActivationBuffer& output,
+                                                          ActivationBuffer& parallel_output,
+                                                          DeviceTensor_vulkan* retained_output,
+                                                          bool normalize_input,
+                                                          Span<const Bfloat16Linear_vulkan*> extra_operators,
+                                                          Span<ActivationBuffer*> extra_outputs) const
 {
+    // The attention and index compressors each project a value and a gate.
+    const size_t max_extra = 4;
+    const size_t count = extra_operators.size();
+    if (count > max_extra || count != extra_outputs.size() || (normalize_input && count != 0))
+        return false;
+
     const Implementation& first = *d;
     const Implementation& second = *next.d;
     const Implementation& parallel = *parallel_operator.d;
@@ -1117,11 +1101,13 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_impl(const ActivationB
     const bool parallel_direct_host_output = parallel.vulkan_context->support_direct_host_buffer(parallel_bytes, parallel_output.dtype());
 
     ncnn::VkMat parallel_download;
+    ncnn::VkMat extra_downloads[max_extra];
+    bool extra_direct_host_outputs[max_extra];
     if (!prepare_host_io(*first.vulkan_context,
                          input,
                          first.logical_input_columns,
                          first.optimization_flags,
-                         !normalize_input,
+                         !normalize_input && count == 0,
                          second.output_columns,
                          retained_output != nullptr,
                          transfer_slot,
@@ -1136,204 +1122,7 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_impl(const ActivationB
         return false;
     }
 
-    const DType parallel_output_dtype = parallel_output.dtype();
-    parallel_output.reset(input.rows(), parallel.output_columns, false);
-
-    Mutex& command_mutex = first.vulkan_context->command_mutex();
-    command_mutex.lock();
-    const bool ok = [&]() -> bool {
-        ncnn::VkCompute& command = *transfer_slot.command;
-        if (!reset_slot_command(transfer_slot))
-            return false;
-
-        ncnn::VkMat input_gpu;
-        if (!record_mapped_upload(transfer_slot.upload, input_gpu, command, first.option))
-            return false;
-
-        const uint32_t rows = static_cast<uint32_t>(input.rows());
-        if (normalize_input)
-        {
-            record_float8_rms_norm_quantize(first.rms_norm_quantize_pipeline.get(),
-                                            input_gpu,
-                                            first.input_rms_norm_weight,
-                                            first.logical_input_columns,
-                                            rows,
-                                            first.input_rms_norm_epsilon,
-                                            command);
-        }
-
-        ncnn::VkMat intermediate_gpu;
-        intermediate_gpu.create(static_cast<int>(first.output_columns),
-                                static_cast<int>(input.rows()),
-                                sizeof(float),
-                                first.vulkan_context->blob_allocator());
-        ncnn::VkMat output_gpu;
-        ncnn::VkMat parallel_gpu;
-        if (intermediate_gpu.empty()
-            || !prepare_output_buffer(*first.vulkan_context,
-                                      second.output_columns,
-                                      input.rows(),
-                                      sizeof(float),
-                                      direct_host_output,
-                                      transfer_slot.download,
-                                      output_gpu)
-            || !prepare_output_buffer(*first.vulkan_context,
-                                      parallel.output_columns,
-                                      input.rows(),
-                                      sizeof(float),
-                                      parallel_direct_host_output,
-                                      parallel_download,
-                                      parallel_gpu))
-        {
-            return false;
-        }
-
-        first.record_projection(input_gpu, intermediate_gpu, rows, command);
-        record_float8_rms_norm_quantize(first.rms_norm_quantize_pipeline.get(),
-                                        intermediate_gpu,
-                                        first.rms_norm_weight,
-                                        first.output_columns,
-                                        rows,
-                                        first.rms_norm_epsilon,
-                                        command);
-        second.record_projection(intermediate_gpu, output_gpu, rows, command);
-        parallel.record_projection(input_gpu, parallel_gpu, rows, command);
-
-        if ((!retained_output
-             && !record_optional_download(output_gpu,
-                                          input.rows(),
-                                          second.output_columns,
-                                          transfer_slot.download,
-                                          command,
-                                          *first.vulkan_context,
-                                          first.option,
-                                          output_dtype,
-                                          direct_host_output))
-            || !record_optional_download(parallel_gpu,
-                                         input.rows(),
-                                         parallel.output_columns,
-                                         parallel_download,
-                                         command,
-                                         *first.vulkan_context,
-                                         first.option,
-                                         parallel_output_dtype,
-                                         parallel_direct_host_output)
-            || submit_wait(command, first.vulkan_context->device()) != 0
-            || (!retained_output && !copy_staging_to_cpu_batch(transfer_slot.download, output))
-            || !copy_staging_to_cpu_batch(parallel_download, parallel_output))
-        {
-            return false;
-        }
-
-        if (retained_output)
-        {
-            if (!retained_output->assign_completed(output_gpu, first.vulkan_context))
-                return false;
-            output.clear();
-        }
-
-        runtime_state.dispatches += 3;
-        ++runtime_state.compute_submissions;
-        ++runtime_state.batch_uploads;
-        runtime_state.batch_downloads += retained_output ? 1 : 2;
-        return true;
-    }();
-    command_mutex.unlock();
-    return ok;
-}
-
-bool Float8Linear_vulkan::forward_rms_norm_chain_parallel(const ActivationBuffer& input,
-                                                          const Float8Linear_vulkan& next,
-                                                          const Float8Linear_vulkan& parallel_operator,
-                                                          ActivationBuffer& output,
-                                                          ActivationBuffer& parallel_output,
-                                                          DeviceTensor_vulkan* retained_output) const
-{
-    return forward_rms_norm_chain_parallel_impl(input,
-                                                next,
-                                                parallel_operator,
-                                                output,
-                                                parallel_output,
-                                                false,
-                                                retained_output);
-}
-
-bool Float8Linear_vulkan::forward_input_rms_norm_chain_parallel(const ActivationBuffer& input,
-                                                                const Float8Linear_vulkan& next,
-                                                                const Float8Linear_vulkan& parallel_operator,
-                                                                ActivationBuffer& output,
-                                                                ActivationBuffer& parallel_output,
-                                                                DeviceTensor_vulkan* retained_output) const
-{
-    return forward_rms_norm_chain_parallel_impl(input,
-                                                next,
-                                                parallel_operator,
-                                                output,
-                                                parallel_output,
-                                                true,
-                                                retained_output);
-}
-
-bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const ActivationBuffer& input,
-                                                                   const Float8Linear_vulkan& next,
-                                                                   const Float8Linear_vulkan& parallel_operator,
-                                                                   Span<const Bfloat16Linear_vulkan*> extra_operators,
-                                                                   Span<ActivationBuffer*> extra_outputs,
-                                                                   ActivationBuffer& output,
-                                                                   ActivationBuffer& parallel_output,
-                                                                   DeviceTensor_vulkan* retained_output) const
-{
-    if (extra_operators.empty())
-    {
-        return forward_rms_norm_chain_parallel(input,
-                                               next,
-                                               parallel_operator,
-                                               output,
-                                               parallel_output,
-                                               retained_output);
-    }
-    if (extra_operators.size() != extra_outputs.size())
-        return false;
-
-    const Implementation& first = *d;
-    const Implementation& second = *next.d;
-    const Implementation& parallel = *parallel_operator.d;
-    if (!first.rms_norm_quantize_pipeline || first.rms_norm_weight.empty())
-    {
-        return false;
-    }
-
-    VulkanRuntimeState& runtime_state = first.vulkan_context->runtime_state();
-    VkTransferLease transfer_lease = first.vulkan_context->acquire_transfer_slot();
-    VkTransferSlot& transfer_slot = transfer_lease.slot();
-    bool direct_host_output = false;
-    DType output_dtype = DType::Float32;
-    const size_t parallel_bytes = static_cast<size_t>(input.rows()) * parallel.output_columns * sizeof(float);
-    const bool parallel_direct_host_output = parallel.vulkan_context->support_direct_host_buffer(parallel_bytes, parallel_output.dtype());
-
-    ncnn::VkMat parallel_download;
-    std::vector<ncnn::VkMat> extra_downloads(extra_operators.size());
-    std::vector<bool> extra_direct_host_outputs(extra_operators.size(), false);
-    if (!prepare_host_io(*first.vulkan_context,
-                         input,
-                         first.logical_input_columns,
-                         first.optimization_flags,
-                         false,
-                         second.output_columns,
-                         retained_output != nullptr,
-                         transfer_slot,
-                         direct_host_output,
-                         output_dtype,
-                         output)
-        || !prepare_staging_batch(parallel_download,
-                                  input.rows(),
-                                  parallel.output_columns,
-                                  transfer_slot.staging_allocator))
-    {
-        return false;
-    }
-
-    for (size_t index = 0; index < extra_operators.size(); ++index)
+    for (size_t index = 0; index < count; ++index)
     {
         const Bfloat16Linear_vulkan::Implementation& extra = *extra_operators[index]->d;
         if (!prepare_staging_batch(extra_downloads[index],
@@ -1349,7 +1138,7 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const Activat
 
     const DType parallel_output_dtype = parallel_output.dtype();
     parallel_output.reset(input.rows(), parallel.output_columns, false);
-    for (size_t index = 0; index < extra_outputs.size(); ++index)
+    for (size_t index = 0; index < count; ++index)
     {
         const Bfloat16Linear_vulkan::Implementation& extra = *extra_operators[index]->d;
         extra_outputs[index]->reset(input.rows(), extra.output_columns, false);
@@ -1362,21 +1151,29 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const Activat
         if (!reset_slot_command(transfer_slot))
             return false;
 
-        ncnn::VkMat original_input_gpu;
-        if (!record_mapped_upload(transfer_slot.upload, original_input_gpu, command, first.option))
-            return false;
-
         ncnn::VkMat input_gpu;
-        command.record_clone(original_input_gpu, input_gpu, first.option);
-        if (input_gpu.empty())
+        ncnn::VkMat original_input_gpu;
+        ncnn::VkMat& upload = count == 0 ? input_gpu : original_input_gpu;
+        if (!record_mapped_upload(transfer_slot.upload, upload, command, first.option))
             return false;
 
         const uint32_t rows = static_cast<uint32_t>(input.rows());
-        record_float8_quantize(first.quantize_pipeline.get(),
-                               input_gpu,
-                               first.logical_input_columns,
-                               rows,
-                               command);
+        if (count != 0)
+        {
+            // BF16 projections read the original input. Quantize a private copy.
+            command.record_clone(original_input_gpu, input_gpu, first.option);
+            if (input_gpu.empty())
+                return false;
+            record_float8_quantize(first.quantize_pipeline.get(), input_gpu,
+                                   first.logical_input_columns, rows, command);
+        }
+        else if (normalize_input)
+        {
+            record_float8_rms_norm_quantize(first.rms_norm_quantize_pipeline.get(),
+                                            input_gpu, first.input_rms_norm_weight,
+                                            first.logical_input_columns, rows,
+                                            first.input_rms_norm_epsilon, command);
+        }
 
         ncnn::VkMat intermediate_gpu;
         intermediate_gpu.create(static_cast<int>(first.output_columns),
@@ -1404,8 +1201,8 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const Activat
             return false;
         }
 
-        std::vector<ncnn::VkMat> extra_gpu(extra_operators.size());
-        for (size_t index = 0; index < extra_operators.size(); ++index)
+        ncnn::VkMat extra_gpu[max_extra];
+        for (size_t index = 0; index < count; ++index)
         {
             const Bfloat16Linear_vulkan::Implementation& extra = *extra_operators[index]->d;
             if (!prepare_output_buffer(*first.vulkan_context,
@@ -1431,18 +1228,8 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const Activat
         second.record_projection(intermediate_gpu, output_gpu, rows, command);
         parallel.record_projection(input_gpu, parallel_gpu, rows, command);
 
-        std::vector<ncnn::VkMat> projection_bindings;
-        std::vector<ncnn::vk_constant_type> projection_constants;
-        for (size_t index = 0; index < extra_operators.size(); ++index)
-        {
-            const Bfloat16Linear_vulkan::Implementation& extra = *extra_operators[index]->d;
-            (void)extra.record_projection(original_input_gpu,
-                                          extra_gpu[index],
-                                          rows,
-                                          command,
-                                          projection_bindings,
-                                          projection_constants);
-        }
+        for (size_t index = 0; index < count; ++index)
+            extra_operators[index]->d->record_projection(original_input_gpu, extra_gpu[index], rows, command);
 
         if ((!retained_output
              && !record_optional_download(output_gpu,
@@ -1467,7 +1254,7 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const Activat
             return false;
         }
 
-        for (size_t index = 0; index < extra_operators.size(); ++index)
+        for (size_t index = 0; index < count; ++index)
         {
             const Bfloat16Linear_vulkan::Implementation& extra = *extra_operators[index]->d;
             if (!record_optional_download(extra_gpu[index],
@@ -1491,7 +1278,7 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const Activat
             return false;
         }
 
-        for (size_t index = 0; index < extra_operators.size(); ++index)
+        for (size_t index = 0; index < count; ++index)
         {
             if (!copy_staging_to_cpu_batch(extra_downloads[index], *extra_outputs[index]))
                 return false;
@@ -1504,10 +1291,10 @@ bool Float8Linear_vulkan::forward_rms_norm_chain_parallel_bfloat16(const Activat
             output.clear();
         }
 
-        runtime_state.dispatches += 4 + static_cast<uint64_t>(extra_operators.size());
+        runtime_state.dispatches += 3 + (count == 0 ? 0 : 1 + count);
         ++runtime_state.compute_submissions;
         ++runtime_state.batch_uploads;
-        runtime_state.batch_downloads += (retained_output ? 1 : 2) + extra_operators.size();
+        runtime_state.batch_downloads += (retained_output ? 1 : 2) + count;
         return true;
     }();
     command_mutex.unlock();
@@ -1763,19 +1550,12 @@ bool Float8Linear_vulkan::record_swiglu_chain_router_gate(const ncnn::VkMat& inp
     down.record_projection(gate_gpu, unscaled, row_count, command);
 
     // Shared Expert router gate: output = down_output * sigmoid(router_logit).
-    static thread_local std::vector<ncnn::VkMat> bindings(3);
-    static thread_local std::vector<ncnn::vk_constant_type> constants(3);
-    bindings = {unscaled, output, router_logits};
-    constants.resize(3);
+    ncnn::vk_constant_type constants[3];
     constants[0].u32 = down.output_columns;
     constants[1].u32 = row_count;
     constants[2].f = 0.0f;
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(down.output_columns);
-    dispatcher.h = static_cast<int>(row_count);
-    dispatcher.c = 1;
-    command.record_pipeline(&router_scale_pipeline, bindings, constants, dispatcher);
-    bindings.clear();
+    record_pipeline(command, &router_scale_pipeline, {unscaled, output, router_logits}, {0, 0, 0},
+                    constants, static_cast<int>(down.output_columns), static_cast<int>(row_count));
 
     statistics.dispatches += 9; // Quantize, gate, up, gated quantize, down, router, scale.
     ++statistics.shared_expert_swiglu_fusions;

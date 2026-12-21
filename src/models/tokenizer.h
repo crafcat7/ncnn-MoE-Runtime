@@ -13,6 +13,8 @@
 namespace ncnn {
 namespace moe {
 
+class GgufArchive;
+
 class Tokenizer final
 {
 public:
@@ -21,7 +23,7 @@ public:
     Tokenizer(Tokenizer&&) noexcept;
     Tokenizer& operator=(Tokenizer&&) noexcept;
 
-    bool load(const std::string& model_directory, size_t vocabulary_size = 0);
+    bool load(const std::string& model_directory, size_t vocabulary_size = 0, const GgufArchive* gguf = nullptr);
 
     std::vector<int32_t> encode(StringView text) const;
     std::vector<int32_t> encode_chat(StringView messages_json,
@@ -107,7 +109,7 @@ private:
                      size_t vocabulary_size);
     bool load_sentencepiece(StringView tokenizer, StringView config, StringView model_config,
                             size_t vocabulary_size, Family target_family);
-    bool load_gguf_impl(const std::string& model_path, size_t vocabulary_size);
+    bool load_gguf_impl(const GgufArchive& archive, size_t vocabulary_size);
     void encode_impl(StringView text,
                      bool use_added,
                      EncodeScratch& scratch,

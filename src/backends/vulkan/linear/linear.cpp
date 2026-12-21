@@ -123,7 +123,7 @@ bool create_matvec_pipeline(const std::shared_ptr<VulkanContext>& context,
                          | (static_cast<uint64_t>(output_pack) << 12)
                          | (static_cast<uint64_t>(option.use_subgroup_ops) << 16);
 
-    std::vector<ncnn::vk_specialization_type> specs(3);
+    ncnn::vk_specialization_type specs[3] = {};
     specs[0].u32 = bfloat16 ? 1 : 0;
     specs[1].u32 = input_pack;
     specs[2].u32 = output_pack;
@@ -148,55 +148,13 @@ void record_matvec(const std::shared_ptr<ncnn::Pipeline>& pipeline, bool bfloat1
                    const ncnn::VkMat& input, const ncnn::VkMat& weights,
                    const ncnn::VkMat& bias, ncnn::VkMat& output, ncnn::VkCompute& command)
 {
-    static thread_local std::vector<ncnn::vk_constant_type> constants(3);
+    ncnn::vk_constant_type constants[3];
     constants[0].u32 = input_columns;
     constants[1].u32 = output_columns;
     constants[2].u32 = has_bias ? 1 : 0;
 
     const uint32_t groups = bfloat16 ? (output_columns + 1) / 2 : output_columns;
     record_dispatch(command, pipeline, {input, weights, bias, output}, {1, 0, 0, 0}, constants, groups);
-}
-
-ncnn::VkMat aligned_row_view(const ncnn::VkMat& source,
-                             size_t first_row, size_t rows,
-                             ncnn::VkCompute& command,
-                             const ncnn::Option& option,
-                             const std::shared_ptr<VulkanContext>& context,
-                             std::vector<ncnn::VkMat>& retained,
-                             size_t reserve_size)
-{
-    // Storage descriptors may require stricter offset alignment than row byte stride.
-    ncnn::VkMat view = row_view(source, first_row, rows);
-    const size_t alignment = std::max<size_t>(4, context->device()->info.buffer_offset_alignment());
-    if (view.empty() || view.buffer_offset() % alignment == 0)
-        return view;
-    if (view.buffer_offset() % 4 != 0 || view.buffer_capacity() % 4 != 0)
-        return {};
-    if (retained.capacity() == 0 && reserve_size != 0)
-        retained.reserve(reserve_size);
-
-    ncnn::VkMat aligned;
-    command.record_clone(view, aligned, option);
-    if (aligned.empty())
-        return {};
-    retained.push_back(aligned);
-    return aligned;
-}
-
-bool record_row_copy(const ncnn::VkMat& source, ncnn::VkMat& destination,
-                     ncnn::VkCompute& command, const ncnn::Option& option)
-{
-    if (source.empty() || destination.empty() || source.buffer_offset() % 4 != 0
-        || destination.buffer_offset() % 4 != 0 || destination.buffer_capacity() % 4 != 0)
-        return false;
-
-    // Bind blob_vkallocator to destination.allocator so record_clone writes in place.
-    ncnn::Option copy_opt = option;
-    copy_opt.blob_vkallocator = destination.allocator;
-    const VkBuffer buffer = destination.buffer();
-    const size_t offset = destination.buffer_offset();
-    command.record_clone(source, destination, copy_opt);
-    return !destination.empty() && destination.buffer() == buffer && destination.buffer_offset() == offset;
 }
 
 // --- Linear ------------------------------------------------------------------
@@ -885,22 +843,14 @@ bool DenseProjection::record(const ncnn::VkMat& input, ncnn::VkMat& output,
 
 bool DenseProjection::record_slice(const ncnn::VkMat& input, ncnn::VkMat& output,
                                    ncnn::VkCompute& command,
-                                   uint32_t output_column_offset, uint32_t output_stride,
-                                   std::vector<ncnn::VkMat>& float8_workspace,
-                                   std::vector<ncnn::VkMat>& bindings,
-                                   std::vector<ncnn::vk_constant_type>& constants) const
+                                   uint32_t offset, std::vector<ncnn::VkMat>& float8_workspace) const
 {
-    if (float8)
-    {
-        return float8->record_forward(input, output, command, float8_workspace,
-                                      output_column_offset, output_stride);
-    }
     if (qnk)
     {
-        qnk->record(input, output, command, output_column_offset, bindings, constants);
+        qnk->record(input, output, command, offset);
         return true;
     }
-    return false;
+    return float8 && float8->record_forward(input, output, command, float8_workspace, offset, static_cast<uint32_t>(output.w));
 }
 
 } // namespace moe

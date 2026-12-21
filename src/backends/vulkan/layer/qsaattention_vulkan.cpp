@@ -13,7 +13,6 @@
 #include "kernels/vulkan/qsa_attention_prefill.comp.hex.h"
 #include "kernels/vulkan/qsa_attention_merge.comp.hex.h"
 #include "kernels/vulkan/qsa_cache_write.comp.hex.h"
-#include "kernels/vulkan/qsa_copy.comp.hex.h"
 #include "kernels/vulkan/qsa_norm_rope.comp.hex.h"
 #include "kernels/vulkan/qsa_pair_rotate_cache.comp.hex.h"
 #include "kernels/vulkan/qsa_pool.comp.hex.h"
@@ -34,21 +33,6 @@
 
 namespace ncnn {
 namespace moe {
-
-class QsaAttentionWork_vulkan::Implementation
-{
-public:
-    LayerCache* cache = nullptr;
-    std::shared_ptr<QsaCache_vulkan> original;
-    std::shared_ptr<QsaCache_vulkan> next;
-    uint64_t start_position = 0;
-    uint32_t previous_tokens = 0;
-    uint32_t rows = 0;
-    uint32_t pooled_blocks = 0;
-    std::vector<ncnn::VkMat> storage;
-    uint64_t dispatches = 0;
-    bool committed = false;
-};
 
 class QsaAttention_vulkan::Implementation
 {
@@ -82,7 +66,6 @@ public:
     std::shared_ptr<ncnn::Pipeline> prefill_pipeline;
     uint32_t prefill_br = 0;
     std::shared_ptr<ncnn::Pipeline> merge_pipe;
-    std::shared_ptr<ncnn::Pipeline> copy_pipeline;
     // Reused by record_forward under context->command_mutex().
     mutable std::vector<ncnn::vk_constant_type> constants;
 };
@@ -96,30 +79,13 @@ QsaAttention_vulkan::~QsaAttention_vulkan()
 {
 }
 
-QsaAttentionWork_vulkan::QsaAttentionWork_vulkan()
-    : d(new Implementation)
-{
-}
-
-QsaAttentionWork_vulkan::~QsaAttentionWork_vulkan()
-{
-}
-
-void QsaAttentionWork_vulkan::release_scratch() noexcept
-{
-    d->storage.clear();
-}
-
 void QsaAttentionWork_vulkan::reset() noexcept
 {
-    Implementation& impl = *d;
-    impl.cache = nullptr;
-    impl.original.reset();
-    impl.next.reset();
-    impl.previous_tokens = 0;
+    target = nullptr;
+    original.reset();
+    grown.reset();
     release_scratch();
-    impl.dispatches = 0;
-    impl.committed = false;
+    dispatches = 0;
 }
 
 uint64_t QsaCache_vulkan::allocated_bytes() const noexcept
@@ -138,43 +104,38 @@ void QsaCache_vulkan::rollback(uint32_t target_tokens) noexcept
 
 bool QsaAttentionWork_vulkan::commit()
 {
-    if (d->committed || !d->cache || !d->next
-        || d->cache->qsa_device_state != d->original
-        || d->cache->token_count != d->previous_tokens)
+    if (!target || target->qsa_device_state != original || target->token_count != previous_tokens)
         return false;
 
-    LayerCache& cache = *d->cache;
-    auto& counters = d->next->context->runtime_state();
-    if (d->next != d->original)
+    LayerCache& cache = *target;
+    if (grown)
     {
-        const uint64_t old_bytes = d->original ? d->original->allocated_bytes() : 0;
+        const uint64_t old_bytes = original ? original->allocated_bytes() : 0;
         cache.device_allocated_size -= std::min(cache.device_allocated_size, old_bytes);
-        cache.device_allocated_size += d->next->allocated_bytes();
-        cache.qsa_device_state = d->next;
-        cache.capacity_tokens = d->next->capacity;
+        cache.device_allocated_size += grown->allocated_bytes();
+        cache.qsa_device_state = grown;
+        cache.capacity_tokens = grown->capacity;
         cache.first_slot = 0;
-        cache.columns = d->next->columns;
-        cache.dtype = d->next->dtype;
-        ++counters.kv_ring_resizes;
+        cache.columns = grown->columns;
+        cache.dtype = grown->dtype;
+        ++grown->context->runtime_state().kv_ring_resizes;
     }
-    d->next->pooled_blocks = d->pooled_blocks;
-    cache.start_position = d->start_position;
-    cache.token_count += d->rows;
-    record_standard_cache_transaction_rows(cache, d->rows);
+    cache.qsa_device_state->pooled_blocks = pooled_blocks;
+    cache.start_position = start_position;
+    cache.token_count += rows;
+    record_standard_cache_transaction_rows(cache, rows);
     // The device is authoritative; there is no duplicate CPU prefix.
     cache.keys.clear();
-    cache.values.clear();
-    cache.bfloat16_keys.clear();
-    cache.bfloat16_values.clear();
-    cache.qsa_block_keys.clear();
-    cache.qsa_index_key_tail.clear();
+    cache.bf16.clear();
+    cache.qsa.reset();
 
-    counters.dispatches += d->dispatches;
+    auto& counters = cache.qsa_device_state->context->runtime_state();
+    counters.dispatches += dispatches;
     ++counters.attention_blocks;
     ++counters.attention_device_rope_fusions;
     ++counters.kv_ring_appends;
 
-    d->committed = true;
+    target = nullptr;
     return true;
 }
 
@@ -238,7 +199,7 @@ static bool create_qsa_prefill_cm2_pipeline(const std::shared_ptr<VulkanContext>
                              | (static_cast<uint64_t>(kv_bfloat16 ? 1u : 0u) << 36);
     ncnn::Option compile_option = make_vk_opt(*context);
     compile_option.use_bf16_storage = true;
-    std::vector<ncnn::vk_specialization_type> specs(4);
+    ncnn::vk_specialization_type specs[4] = {};
     specs[0].u32 = br;
     specs[1].u32 = bc;
     specs[2].u32 = head_dimension;
@@ -422,9 +383,7 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
                                impl.opt, 0, 0, 32, impl.select_pipeline)
             && create_pipeline(impl.context, qsa_attention_shader, static_cast<int>(sizeof(qsa_attention_shader) - 1),
                                impl.opt, 0, 0, 32, impl.attention_pipeline)
-            && impl.merge_pipe
-            && create_pipeline(impl.context, qsa_copy_shader, static_cast<int>(sizeof(qsa_copy_shader) - 1),
-                               impl.opt, 0, 0, 32, impl.copy_pipeline))
+            && impl.merge_pipe)
         {
             ncnn::VkWeightStagingAllocator staging(impl.context->device());
             ncnn::Option upload_opt = impl.opt;
@@ -642,11 +601,18 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
         return false;
 
     // Only growth needs new buffers. Publish the new lengths at commit.
-    const auto& original = cache.qsa_device_state;
+    work.original = cache.qsa_device_state;
+    const auto& original = work.original;
     if (previous && (!original || previous > original->capacity))
         return false;
     const bool grow = !original || total > original->capacity;
-    const auto next = grow ? QsaCache_vulkan::create(impl.context, plan, total) : original;
+    if (grow)
+    {
+        work.grown = QsaCache_vulkan::create(impl.context, plan, total);
+        // Fused Decode retains input, QKV, two rotations, scores, selection and two outputs.
+        work.storage.reserve(8);
+    }
+    const auto& next = grow ? work.grown : original;
     if (!next)
         return false;
     const uint32_t columns = next->columns;
@@ -715,16 +681,11 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
             return false;
     }
 
-    // The recorder owns all referenced allocations until the caller's wait.
-    auto& ticket = *work.d;
-    ticket.cache = &cache;
-    ticket.original = original;
-    ticket.next = next;
-    ticket.start_position = previous == 0 ? position_offset : cache.start_position;
-    ticket.previous_tokens = previous;
-    ticket.rows = rows;
-    ticket.pooled_blocks = original ? original->pooled_blocks : 0;
-    auto& storage = ticket.storage;
+    work.start_position = previous == 0 ? position_offset : cache.start_position;
+    work.previous_tokens = previous;
+    work.rows = rows;
+    work.pooled_blocks = original ? original->pooled_blocks : 0;
+    auto& storage = work.storage;
     auto& constants = impl.constants;
 
     const auto uints = [&](std::initializer_list<uint32_t> values) -> std::vector<ncnn::vk_constant_type>& {
@@ -745,27 +706,14 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
         const uint32_t depth = static_cast<uint32_t>((groups + 65534) / 65535);
         record_dispatch(command, pipeline, binding_values, readonly_values, push_constants, width, 1,
                         depth * pipeline->local_size_z());
-        ++ticket.dispatches;
+        ++work.dispatches;
     };
-
-    if (grow && original && previous != 0)
-    {
-        const auto copy = [&](const ncnn::VkMat& source, const ncnn::VkMat& target, uint32_t words) {
-            if (words != 0)
-                record(impl.copy_pipeline, {source, target}, {1, 0},
-                       uints({words, impl.copy_pipeline->local_size_x()}), (words + 31) / 32);
-        };
-        copy(original->keys, next->keys, previous * cache_columns);
-        copy(original->values, next->values, previous * cache_columns);
-        copy(original->index_raw, next->index_raw, previous * index_raw_columns);
-        copy(original->pooled_keys, next->pooled_keys, original->pooled_blocks * plan.index_head_dimension);
-    }
 
     if (impl.norm)
     {
         if (!impl.norm->record(input, norm, command))
             return false;
-        ++ticket.dispatches;
+        ++work.dispatches;
     }
 
     const auto& normalized = impl.norm ? norm : input;
@@ -775,7 +723,7 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     {
         if (!impl.fused_qkvgi->record_forward(normalized, query, command))
             return false;
-        ++ticket.dispatches;
+        ++work.dispatches;
     }
     else
     {
@@ -785,8 +733,25 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
             || !impl.index.record(normalized, idx, command, storage)
             || (has_gate && !impl.gate.record(normalized, g, command, storage)))
             return false;
-        ticket.dispatches += impl.query.dispatches() + impl.key.dispatches() + impl.value.dispatches()
-                             + impl.index.dispatches() + (has_gate ? impl.gate.dispatches() : 0);
+        work.dispatches += impl.query.dispatches() + impl.key.dispatches() + impl.value.dispatches()
+                           + impl.index.dispatches() + (has_gate ? impl.gate.dispatches() : 0);
+    }
+
+    // Consume the uploaded row before migrating the prefix. Only complete
+    // pooled blocks belong to the old cache. The append follows the transfers.
+    if (grow && previous)
+    {
+        const auto copy = [&](const ncnn::VkMat& src, const ncnn::VkMat& dst, size_t count) {
+            // A discarded recording may already have marked the source transfer-readable.
+            rearm_read(src);
+            auto target = row_view(dst, 0, count);
+            return record_row_copy(row_view(src, 0, count), target, command, impl.opt);
+        };
+        if (!copy(original->keys, next->keys, previous)
+            || !copy(original->values, next->values, previous)
+            || !copy(original->index_raw, next->index_raw, previous)
+            || (original->pooled_blocks && !copy(original->pooled_keys, next->pooled_keys, original->pooled_blocks)))
+            return false;
     }
 
     // Fused projections share a row in query, in Q, K, V, index, gate order.
@@ -862,18 +827,18 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     {
         rotate(index, impl.index_query_norm, rotated_index, plan.index_head_count, plan.index_head_dimension,
                i_offset, index_rope_dimension, false);
-        const uint32_t first_block = ticket.pooled_blocks;
+        const uint32_t first_block = work.pooled_blocks;
         if (blocks > first_block)
         {
             auto& push = uints({first_block, blocks - first_block, plan.index_head_dimension, plan.compression_ratio,
-                                index_rope_dimension, static_cast<uint32_t>(ticket.start_position), 0, 0, 0,
+                                index_rope_dimension, static_cast<uint32_t>(work.start_position), 0, 0, 0,
                                 plan.kv_cache_dtype == DType::BFloat16 ? 1u : 0u});
             push[6].f = plan.norm_epsilon;
             push[7].f = plan.norm_weight_offset;
             push[8].f = impl.concentration;
             record(impl.pool_pipeline, {next->index_raw, impl.index_key_norm, impl.frequency, next->pooled_keys},
                    {1, 1, 1, 0}, push, blocks - first_block);
-            ticket.pooled_blocks = blocks;
+            work.pooled_blocks = blocks;
         }
 
         record(impl.scores_pipeline, {rotated_index, next->pooled_keys, scores}, {1, 1, 0},
@@ -920,7 +885,7 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
 
     if (!impl.output.record(attended, output, command, storage))
         return false;
-    ticket.dispatches += impl.output.dispatches();
+    work.dispatches += impl.output.dispatches();
 
     const ncnn::VkMat* const keep[] = {
         &input, &norm, &query, &k, &v, &idx, &g, &rotated_query, &rotated_key, &rotated_index,
@@ -930,6 +895,7 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
         if (!mat->empty())
             storage.push_back(*mat);
     }
+    work.target = &cache;
     return true;
 }
 

@@ -164,18 +164,6 @@ Result<std::string> gguf_gpt_oss_manifest(const GgufArchive& archive)
     return config.finish();
 }
 
-static std::string gpt_oss_dtype(uint32_t type)
-{
-    switch (type)
-    {
-    case 0: return "F32";
-    case 1: return "F16";
-    case 30: return "BF16";
-    case 39: return "MXFP4";
-    default: return "U8";
-    }
-}
-
 Result<std::unordered_map<std::string, SafetensorInfo>> gguf_gpt_oss_tensors(const GgufArchive& archive)
 {
     auto manifest = gguf_gpt_oss_manifest(archive);
@@ -207,7 +195,7 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_gpt_oss_tensors(con
     std::unordered_map<std::string, SafetensorInfo> result;
     const auto add = [&](const std::string& name, const GgufTensorInfo& info, std::vector<uint32_t> shape, uint64_t offset, uint64_t size) -> bool {
         return result.size() < 1024 * 1024
-               && result.emplace(name, SafetensorInfo{info.path, gpt_oss_dtype(info.ggml_type), std::move(shape), offset, size, info.ggml_type}).second;
+               && result.emplace(name, SafetensorInfo{info, std::move(shape), offset, size}).second;
     };
     for (const auto& entry : archive.tensor_infos())
     {

@@ -17,10 +17,17 @@ namespace moe {
 class DeviceTensor_vulkan;
 class VulkanContext;
 
+// Inputs are borrowed until combine() or prepare() returns.
 struct MoeCombineInput_vulkan
 {
+    MoeCombineInput_vulkan(const ActivationBuffer* cpu = nullptr, const DeviceTensor_vulkan* gpu = nullptr,
+                           Span<const ExpertRoute> rows = {})
+        : host(cpu), device(gpu), routes(rows)
+    {
+    }
+
     const ActivationBuffer* host;
-    std::shared_ptr<const DeviceTensor_vulkan> device;
+    const DeviceTensor_vulkan* device;
     Span<const ExpertRoute> routes;
 };
 
@@ -30,23 +37,27 @@ struct MoeCombineDeviceInput_vulkan
     const ncnn::VkMat* value;
     Span<const ExpertRoute> routes;
 };
-#endif
 
-// Owns every activation and route needed by an unsubmitted Combine. Device
-// results are retained; host results are copied only when a device result is absent.
+// The workspace owns these inputs until the command retires. Only host
+// results and routes need copies. Device results retain their original views.
 class MoeCombinePending_vulkan
 {
 public:
+    MoeCombinePending_vulkan();
     ~MoeCombinePending_vulkan();
-    NCNN_MOE_NODISCARD size_t rows() const noexcept;
-    NCNN_MOE_NODISCARD uint32_t columns() const noexcept;
+
+    NCNN_MOE_NODISCARD bool prepare(Span<const MoeCombineInput_vulkan> inputs,
+                                    size_t rows, uint32_t columns, const ActivationBuffer* shared_host,
+                                    std::shared_ptr<const DeviceTensor_vulkan> shared_device);
+    NCNN_MOE_NODISCARD bool empty() const noexcept;
+    void reset();
 
 private:
     friend class MoeCombine_vulkan;
-    MoeCombinePending_vulkan();
     class Implementation;
     std::unique_ptr<Implementation> d;
 };
+#endif
 
 class MoeCombine_vulkan
 {
@@ -58,11 +69,6 @@ public:
                                     const ActivationBuffer* shared_host,
                                     std::shared_ptr<const DeviceTensor_vulkan> shared_device,
                                     std::shared_ptr<DeviceTensor_vulkan>& output) const;
-    // Capture without recording or submitting; invalid inputs leave the caller unchanged.
-    NCNN_MOE_NODISCARD std::shared_ptr<MoeCombinePending_vulkan> prepare(Span<const MoeCombineInput_vulkan> inputs,
-                                                                         size_t rows, uint32_t columns,
-                                                                         const ActivationBuffer* shared_host,
-                                                                         std::shared_ptr<const DeviceTensor_vulkan> shared_device) const;
 #if NCNN_MOE_WITH_VULKAN
     // Caller holds the context command mutex and retains pending/storage until wait.
     // Clear storage under that same mutex after completion or command reset;

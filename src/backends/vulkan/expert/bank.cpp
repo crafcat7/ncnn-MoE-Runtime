@@ -628,13 +628,10 @@ static bool create_bank_pipeline(const std::shared_ptr<VulkanContext>& context, 
                          | (static_cast<uint64_t>(option.use_subgroup_ops) << 8)
                          | (static_cast<uint64_t>(group_size) << 16)
                          | variant_tag;
-    std::vector<ncnn::vk_specialization_type> specs;
-    if (specialize_format)
-    {
-        specs.resize(2);
-        specs[0].u32 = weight_format;
-        specs[1].u32 = pass_mode;
-    }
+    ncnn::vk_specialization_type params[2];
+    params[0].u32 = weight_format;
+    params[1].u32 = pass_mode;
+    const Span<const ncnn::vk_specialization_type> specs(params, specialize_format ? 2u : 0u);
     if (defines != nullptr)
     {
         return create_pipeline_prefixed(context, shader, static_cast<int>(size), defines, option, 0, key,
@@ -852,6 +849,7 @@ bool ExpertBank_vulkan::record(const ncnn::VkMat& normalized, const ncnn::VkMat&
         if (intermediate.empty() || outputs.empty() || destination.empty())
             return false;
 
+        workspace.reserve(workspace.size() + 3);
         workspace.push_back(intermediate);
         workspace.push_back(outputs);
         workspace.push_back(destination);
