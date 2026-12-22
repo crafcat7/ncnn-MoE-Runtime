@@ -195,54 +195,6 @@ void float_scale_add(float* output,
     cpu_micro_ops().float_scale_add(output, output_scale, input, input_scale, count);
 }
 
-void scale_add(float* values,
-               float value_scale,
-               float* output,
-               float output_scale,
-               uint32_t count) noexcept
-{
-    cpu_micro_ops().scale_add(values, value_scale, output, output_scale, count);
-}
-
-void scaled_acc(float* values,
-                const float* input,
-                float input_scale,
-                float* output,
-                float output_scale,
-                uint32_t count) noexcept
-{
-    cpu_micro_ops().scaled_acc(values, input, input_scale, output, output_scale, count);
-}
-
-void gdn_step(float* state,
-              const float* key,
-              const float* query,
-              const float* value,
-              uint32_t key_dim,
-              uint32_t value_dim,
-              float decay,
-              float beta,
-              float scale,
-              float* memory,
-              float* delta,
-              float* output) noexcept
-{
-    cpu_micro_ops().gdn_step(state, key, query, value, key_dim, value_dim, decay, beta, scale, memory, delta, output);
-}
-
-void gdn_conv4(float* state,
-               float* values,
-               size_t value_stride,
-               size_t first,
-               size_t row_count,
-               uint32_t begin,
-               uint32_t end,
-               uint32_t columns,
-               const float* taps) noexcept
-{
-    cpu_micro_ops().gdn_conv4(state, values, value_stride, first, row_count, begin, end, columns, taps);
-}
-
 void pv_f32(float* output,
             const float* values0,
             size_t value_stride,

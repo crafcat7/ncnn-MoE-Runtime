@@ -1,8 +1,10 @@
 #include "kernels/cpu/arm/arm_internal.h"
 
+#include "kernels/iq_quants.h"
 #include "kernels/ops.h"
 #include "kernels/qnk.h"
 #include "kernels/vector.h"
+#include "ncnn/moe/platform.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 
@@ -18,9 +20,6 @@
 
 namespace ncnn {
 namespace moe {
-
-static const int8_t kIq4NlTable[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
 static inline float load_f16(const uint8_t* data) noexcept
 {
@@ -66,6 +65,192 @@ static inline int32_t dot32(int8x16_t first,
                             const int8_t* input) noexcept
 {
     return vaddvq_s32(dot32_vec(first, second, input));
+}
+
+// Q8_K stores a float scale, 256 byte codes and 16 signed sums.
+static const size_t q8k_bytes = 4 + 256 + 16 * 2;
+
+// Apply the affine correction once per 256 values using the activation sums.
+static inline float dot_k(const uint8_t* w, size_t stride, uint32_t blocks, const uint8_t* x, bool q5) noexcept
+{
+    float sum = 0.f;
+    for (uint32_t b = 0; b < blocks; ++b)
+    {
+        const uint8_t* p = w + b * stride;
+        const uint8_t* a = x + b * q8k_bytes;
+        const int8_t* codes = reinterpret_cast<const int8_t*>(a + 4);
+        float scale;
+        std::memcpy(&scale, a, sizeof(scale));
+
+        // Unpack eight six-bit scales and minima from the 12-byte header.
+        uint32_t h[3];
+        std::memcpy(h, p + 4, sizeof(h));
+        const uint32_t scales[2] = {h[0] & 0x3f3f3f3fu, (h[2] & 0x0f0f0f0fu) | ((h[0] >> 2) & 0x30303030u)};
+        const uint32_t mins[2] = {h[1] & 0x3f3f3f3fu, ((h[2] >> 4) & 0x0f0f0f0fu) | ((h[1] >> 2) & 0x30303030u)};
+        const uint8_t* s = reinterpret_cast<const uint8_t*>(scales);
+        const int16x8_t m = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(reinterpret_cast<const uint8_t*>(mins))));
+        const int16x8_t lo = vreinterpretq_s16_u8(vld1q_u8(a + 260));
+        const int16x8_t hi = vreinterpretq_s16_u8(vld1q_u8(a + 276));
+        const int16x8_t sums = vpaddq_s16(lo, hi);
+        int32x4_t corr = vmull_s16(vget_low_s16(m), vget_low_s16(sums));
+        corr = vmlal_high_s16(corr, m, sums);
+
+        const uint8_t* q = p + (q5 ? 48 : 16);
+        int32x4_t acc = vdupq_n_s32(0);
+        for (uint32_t j = 0; j < 4; ++j)
+        {
+            const uint8x16_t v0 = vld1q_u8(q + 32 * j);
+            const uint8x16_t v1 = vld1q_u8(q + 32 * j + 16);
+            int8x16_t l0 = low_nibbles(v0);
+            int8x16_t l1 = low_nibbles(v1);
+            int8x16_t h0 = high_nibbles(v0);
+            int8x16_t h1 = high_nibbles(v1);
+            if (q5)
+            {
+                const uint8x16_t bits0 = vld1q_u8(p + 16);
+                const uint8x16_t bits1 = vld1q_u8(p + 32);
+                const uint8x16_t ml = vdupq_n_u8(1u << (2 * j));
+                const uint8x16_t mh = vdupq_n_u8(2u << (2 * j));
+                const int8x16_t bit = vdupq_n_s8(16);
+                l0 = vorrq_s8(l0, vandq_s8(vreinterpretq_s8_u8(vtstq_u8(bits0, ml)), bit));
+                l1 = vorrq_s8(l1, vandq_s8(vreinterpretq_s8_u8(vtstq_u8(bits1, ml)), bit));
+                h0 = vorrq_s8(h0, vandq_s8(vreinterpretq_s8_u8(vtstq_u8(bits0, mh)), bit));
+                h1 = vorrq_s8(h1, vandq_s8(vreinterpretq_s8_u8(vtstq_u8(bits1, mh)), bit));
+            }
+            acc = vmlaq_n_s32(acc, dot32_vec(l0, l1, codes + 64 * j), s[2 * j]);
+            acc = vmlaq_n_s32(acc, dot32_vec(h0, h1, codes + 64 * j + 32), s[2 * j + 1]);
+        }
+        sum += scale * (load_f16(p) * vaddvq_s32(acc) - load_f16(p + 2) * vaddvq_s32(corr));
+    }
+    return sum;
+}
+
+// Each pair of sign bytes covers 16 grid values. Fold the odd integer
+// multipliers into the dot product and apply both scales once per block.
+static NCNN_MOE_FORCEINLINE float dot_iq(DType type, const uint8_t* w, size_t stride,
+                                         uint32_t blocks, const uint8_t* x) noexcept
+{
+    const uint8x8_t bits = vld1_u8(kmask_iq2xs);
+    const uint8x16_t mask = vcombine_u8(bits, bits);
+    const bool iq3 = type == DType::IQ3XXS || type == DType::IQ3S;
+    const float unit = type == DType::IQ3S ? 1.f : (iq3 ? 0.25f : 0.125f);
+    float sum = 0.f;
+    for (uint32_t b = 0; b < blocks; ++b)
+    {
+        const uint8_t* p = w + b * stride;
+        const uint8_t* a = x + b * q8k_bytes;
+        const int8_t* codes = reinterpret_cast<const int8_t*>(a + 4);
+        int32x4_t acc = vdupq_n_s32(0);
+        for (uint32_t i = 0; i < 16; ++i)
+        {
+            const uint32_t group = i >> 1;
+            const uint32_t shift = (i & 1) * 4;
+            uint32_t scale;
+            uint8_t s0;
+            uint8_t s1;
+            int8x16_t v;
+            if (type == DType::IQ2XXS || type == DType::IQ3XXS)
+            {
+                uint32_t ss;
+                std::memcpy(&ss, type == DType::IQ2XXS ? p + 6 + 8 * group : p + 66 + 4 * group, sizeof(ss));
+                scale = ss >> 28;
+                ss >>= 14 * (i & 1);
+                s0 = ksigns_iq2xs[ss & 127];
+                s1 = ksigns_iq2xs[(ss >> 7) & 127];
+            }
+            else if (type == DType::IQ3S)
+            {
+                scale = (p[106 + group / 2] >> (4 * (group & 1))) & 15;
+                s0 = p[74 + 2 * i];
+                s1 = p[75 + 2 * i];
+            }
+            else if (type == DType::IQ2S)
+            {
+                scale = (p[74 + group] >> shift) & 15;
+                s0 = p[34 + 2 * i];
+                s1 = p[35 + 2 * i];
+            }
+            else
+            {
+                uint16_t idx[2];
+                std::memcpy(idx, p + 2 + 4 * i, sizeof(idx));
+                scale = (p[66 + group] >> shift) & 15;
+                s0 = ksigns_iq2xs[idx[0] >> 9];
+                s1 = ksigns_iq2xs[idx[1] >> 9];
+                v = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(iq2xs_grid[idx[0] & 511]),
+                                                      vcreate_u64(iq2xs_grid[idx[1] & 511])));
+            }
+
+            if (iq3)
+            {
+                const uint8_t* q = p + 2 + 4 * i;
+                const uint32_t* grid = type == DType::IQ3XXS ? iq3xxs_grid : iq3s_grid;
+                const uint32_t h = type == DType::IQ3XXS ? 0 : p[66 + group] >> shift;
+                const uint32x4_t values = {grid[q[0] | ((h << 8) & 256)], grid[q[1] | ((h << 7) & 256)],
+                                           grid[q[2] | ((h << 6) & 256)], grid[q[3] | ((h << 5) & 256)]};
+                v = vreinterpretq_s8_u32(values);
+            }
+            else if (type != DType::IQ2XS)
+            {
+                const uint8_t* q = p + 2 + 2 * i + (type == DType::IQ2XXS ? 4 * group : 0);
+                const uint64_t* grid = type == DType::IQ2S ? iq2s_grid : iq2xxs_grid;
+                const uint32_t h = type == DType::IQ2S ? p[66 + group] >> shift : 0;
+                v = vreinterpretq_s8_u64(vcombine_u64(vcreate_u64(grid[q[0] | ((h << 8) & 768)]),
+                                                      vcreate_u64(grid[q[1] | ((h << 6) & 768)])));
+            }
+            const uint8x16_t signs = vcombine_u8(vdup_n_u8(s0), vdup_n_u8(s1));
+            v = vbslq_s8(vtstq_u8(signs, mask), vnegq_s8(v), v);
+            const int32x4_t dot = vdotq_s32(vdupq_n_s32(0), v, vld1q_s8(codes + 16 * i));
+            acc = vmlaq_n_s32(acc, dot, 2 * scale + 1);
+        }
+        float scale;
+        std::memcpy(&scale, a, sizeof(scale));
+        sum += scale * load_f16(p) * unit * vaddvq_s32(acc);
+    }
+    return sum;
+}
+
+float neon_qnk_q8k_row(DType dtype, const uint8_t* w, size_t stride, uint32_t blocks, const uint8_t* x) noexcept
+{
+    // Keep the format constant inside each block loop.
+    switch (dtype)
+    {
+    case DType::Q4K: return dot_k(w, stride, blocks, x, false);
+    case DType::Q5K: return dot_k(w, stride, blocks, x, true);
+    case DType::IQ2XXS: return dot_iq(DType::IQ2XXS, w, stride, blocks, x);
+    case DType::IQ2XS: return dot_iq(DType::IQ2XS, w, stride, blocks, x);
+    case DType::IQ2S: return dot_iq(DType::IQ2S, w, stride, blocks, x);
+    case DType::IQ3XXS: return dot_iq(DType::IQ3XXS, w, stride, blocks, x);
+    case DType::IQ3S: return dot_iq(DType::IQ3S, w, stride, blocks, x);
+    case DType::Q6K: break;
+    default: return 0.f;
+    }
+
+    // Q6_K stores one signed scale per 16 values.
+    float sum = 0.f;
+    for (uint32_t b = 0; b < blocks; ++b)
+    {
+        const uint8_t* p = w + b * stride;
+        const uint8_t* a = x + b * q8k_bytes;
+        const int8_t* codes = reinterpret_cast<const int8_t*>(a + 4);
+        const int8_t* scales = reinterpret_cast<const int8_t*>(p + 192);
+        float scale;
+        std::memcpy(&scale, a, sizeof(scale));
+        int32x4_t acc = vdupq_n_s32(0);
+        for (uint32_t j = 0; j < 16; ++j)
+        {
+            const uint8x16_t lo = vld1q_u8(p + (j / 8) * 64 + (j % 4) * 16);
+            const uint8x16_t hi = vld1q_u8(p + 128 + (j / 8) * 32 + (j % 2) * 16);
+            const uint8x16_t bits = vshlq_u8(hi, vdupq_n_s8(-static_cast<int>(j & 6)));
+            const int8x16_t q = low_nibbles(vshlq_u8(lo, vdupq_n_s8(-static_cast<int>(j & 4))));
+            const int8x16_t upper = vreinterpretq_s8_u8(vshlq_n_u8(vandq_u8(bits, vdupq_n_u8(3)), 4));
+            const int8x16_t v = vsubq_s8(vorrq_s8(q, upper), vdupq_n_s8(32));
+            const int32x4_t dot = vdotq_s32(vdupq_n_s32(0), v, vld1q_s8(codes + 16 * j));
+            acc = vmlaq_n_s32(acc, dot, scales[j]);
+        }
+        sum += scale * load_f16(p + 208) * vaddvq_s32(acc);
+    }
+    return sum;
 }
 
 static float q8_0_row(const uint8_t* weights,
@@ -152,7 +337,7 @@ static inline void unpack_q8(DType type, const uint8_t* p, size_t stride, uint32
     }
     if (type == DType::IQ4NL)
     {
-        const int8x16_t table = vld1q_s8(kIq4NlTable);
+        const int8x16_t table = vld1q_s8(iq4_nl_values);
         for (uint32_t i = 0; i < count; ++i)
         {
             lo[i] = vqtbl1q_s8(table, vreinterpretq_u8_s8(lo[i]));

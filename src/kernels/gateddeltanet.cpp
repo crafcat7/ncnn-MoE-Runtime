@@ -1,6 +1,7 @@
 #include "gateddeltanet.h"
 
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
+#include "cpu/cpu_ops.h"
 #include "fastmath.h"
 #include "bfloat16.h"
 #include "ops.h"
@@ -60,8 +61,9 @@ void conv_rows(uint32_t kernel_size,
     std::vector<float>& taps = cache.recurrent->taps;
     assert(taps.size() == static_cast<size_t>(kernel_size) * columns);
     float* state = cache.recurrent->state.data.data();
+    const CpuMicroOps& ops = cpu_micro_ops();
 
-    // Batch prefill parallelizes over channels; one decode row stays serial.
+    // Split prefill by channel and keep a single decode row serial.
     const uint32_t team_size = row_count > 1
                                    ? static_cast<uint32_t>(cpu_linear_team_size(static_cast<uint64_t>(row_count) * columns * kernel_size,
                                                                                 DType::Float32))
@@ -69,26 +71,35 @@ void conv_rows(uint32_t kernel_size,
     const auto process_range = [&](uint32_t begin, uint32_t end) {
         if (kernel_size == 4)
         {
-            gdn_conv4(state, values, value_stride, first, row_count,
-                      begin, end, columns, taps.data());
-            return;
+            ops.gdn_conv4(state, values, value_stride, first, row_count, begin, end, columns, taps.data());
         }
-        for (size_t token = 0; token < row_count; ++token)
+        else
         {
-            float* row = values + (first + token) * value_stride;
-            for (uint32_t channel = begin; channel < end; ++channel)
+            for (size_t token = 0; token < row_count; ++token)
             {
-                const float current = row[channel];
-                for (uint32_t tap = 0; tap + 1 < kernel_size; ++tap)
-                    state[static_cast<size_t>(tap) * columns + channel] = state[static_cast<size_t>(tap + 1) * columns + channel];
-                state[static_cast<size_t>(kernel_size - 1) * columns + channel] = current;
-                float sum = 0.0f;
-                for (uint32_t tap = 0; tap < kernel_size; ++tap)
-                    sum += state[static_cast<size_t>(tap) * columns + channel]
-                           * taps[static_cast<size_t>(tap) * columns + channel];
-                row[channel] = sum;
+                float* row = values + (first + token) * value_stride;
+                for (uint32_t channel = begin; channel < end; ++channel)
+                {
+                    const float current = row[channel];
+                    for (uint32_t tap = 0; tap + 1 < kernel_size; ++tap)
+                        state[static_cast<size_t>(tap) * columns + channel] = state[static_cast<size_t>(tap + 1) * columns + channel];
+                    state[static_cast<size_t>(kernel_size - 1) * columns + channel] = current;
+                    float sum = 0.0f;
+                    for (uint32_t tap = 0; tap < kernel_size; ++tap)
+                        sum += state[static_cast<size_t>(tap) * columns + channel]
+                               * taps[static_cast<size_t>(tap) * columns + channel];
+                    row[channel] = sum;
+                }
             }
         }
+        // Apply the epilogue while this worker still owns the same channels.
+        if (bias)
+        {
+            for (size_t token = 0; token < row_count; ++token)
+                ops.float_scaled_add(values + (first + token) * value_stride + begin, bias + begin, 1.0f, end - begin);
+        }
+        for (size_t token = 0; token < row_count; ++token)
+            ops.float_silu_inplace(values + (first + token) * value_stride + begin, end - begin);
     };
 
     if (team_size <= 1)
@@ -97,13 +108,13 @@ void conv_rows(uint32_t kernel_size,
     }
     else
     {
-        const uint64_t chunk_count = team_size;
-        const uint32_t chunk_size = (columns + static_cast<uint32_t>(chunk_count) - 1) / static_cast<uint32_t>(chunk_count);
+        // Keep adjacent workers on separate 128-byte cache lines.
+        const uint32_t chunk_size = ((columns - 1) / team_size / 32 + 1) * 32;
 #pragma omp parallel num_threads(team_size)
         {
             cpu_bind_thread();
 #pragma omp for schedule(static)
-            for (int64_t chunk = 0; chunk < static_cast<int64_t>(chunk_count); ++chunk)
+            for (int64_t chunk = 0; chunk < static_cast<int64_t>(team_size); ++chunk)
             {
                 const uint32_t begin = static_cast<uint32_t>(chunk) * chunk_size;
                 if (begin >= columns)
@@ -113,15 +124,6 @@ void conv_rows(uint32_t kernel_size,
             }
         }
     }
-    // The optional bias and the activation are independent per element; each
-    // contiguous row is updated by one vectorized pass.
-    if (bias)
-    {
-        for (size_t token = 0; token < row_count; ++token)
-            float_scaled_add(values + (first + token) * value_stride, bias, 1.0f, columns);
-    }
-    for (size_t token = 0; token < row_count; ++token)
-        float_silu_inplace(values + (first + token) * value_stride, columns);
 }
 
 static void gdn_recurrence(const WeightStore& weights,
@@ -149,24 +151,7 @@ static void gdn_recurrence(const WeightStore& weights,
     const float* beta_values = fused_input ? z + value_size : scratch.beta.row(first_row);
     const float* alpha_values = fused_input ? beta_values + plan.head_count : scratch.alpha.row(first_row);
     float* recurrent_output = scratch.recurrent_output.row(first_row);
-    std::vector<float>& memory = scratch.recurrent_memory;
-    std::vector<float>& delta = scratch.recurrent_delta;
-
-    // Every value head in a KV group shares the same query/key head.  Normalize
-    // each pair once instead of recomputing both norms and their inverse
-    // multiplies for every replicated value head.
-    for (size_t token_index = 0; token_index < row_count; ++token_index)
-    {
-        float* token_qkv = qkv + token_index * qkv_stride;
-        for (uint32_t key_head = 0; key_head < plan.kv_head_count; ++key_head)
-        {
-            float* query = token_qkv + static_cast<size_t>(key_head) * plan.head_dimension;
-            float* key = token_qkv + key_size
-                         + static_cast<size_t>(key_head) * plan.head_dimension;
-            float_l2_scale_inplace(query, 1e-6f, plan.head_dimension);
-            float_l2_scale_inplace(key, 1e-6f, plan.head_dimension);
-        }
-    }
+    const CpuMicroOps& ops = cpu_micro_ops();
 
     // The recurrence performs several state/value vector sweeps per element;
     // this factor estimates that work for the shared linear team policy.
@@ -178,19 +163,30 @@ static void gdn_recurrence(const WeightStore& weights,
     const uint32_t head_team_size = std::min(plan.head_count,
                                              static_cast<uint32_t>(cpu_linear_team_size(operation_count,
                                                                                         DType::Float32)));
-    const bool parallelize_value_heads = head_team_size > 1;
+    const bool bounded_gate = has_flag(plan.flags, AttentionBlockDeltaGate);
+    const bool sigmoid_gate = has_flag(plan.flags, AttentionBlockSigmoidGate);
+    const uint32_t gate_channels = plan.delta_gate_channels;
+    const float* norm = norm_weight.dtype == DType::Float32 ? norm_weight.float32_values().data() : nullptr;
+    const uint16_t* norm_bf16 = norm_weight.dtype == DType::BFloat16 ? norm_weight.bfloat16_values().data() : nullptr;
 
-    const size_t scratch_head_count = head_team_size > 1
-                                          ? plan.head_count
-                                          : 1;
-    memory.resize(static_cast<size_t>(scratch_head_count)
-                  * plan.value_head_dimension);
-    delta.resize(static_cast<size_t>(scratch_head_count)
-                 * plan.value_head_dimension);
-
-#pragma omp parallel num_threads(head_team_size) if (parallelize_value_heads)
+#pragma omp parallel num_threads(head_team_size) if (head_team_size > 1)
     {
         cpu_bind_thread();
+        // Normalize each shared Q/K pair once before the value heads use it.
+#pragma omp for schedule(static)
+        for (int64_t token_index = 0; token_index < static_cast<int64_t>(row_count); ++token_index)
+        {
+            float* token_qkv = qkv + token_index * qkv_stride;
+            for (uint32_t key_head = 0; key_head < plan.kv_head_count; ++key_head)
+            {
+                float* query = token_qkv + static_cast<size_t>(key_head) * plan.head_dimension;
+                float* key = token_qkv + key_size
+                             + static_cast<size_t>(key_head) * plan.head_dimension;
+                ops.float_l2_scale_inplace(query, 1e-6f, plan.head_dimension);
+                ops.float_l2_scale_inplace(key, 1e-6f, plan.head_dimension);
+            }
+        }
+
 #pragma omp for schedule(static)
         for (int64_t value_head_index = 0;
              value_head_index < static_cast<int64_t>(plan.head_count);
@@ -201,159 +197,78 @@ static void gdn_recurrence(const WeightStore& weights,
             float* recurrent = cache.recurrent->state.data.data() + cache.recurrent->state.convolution_size
                                + static_cast<size_t>(value_head) * plan.head_dimension
                                      * plan.value_head_dimension;
-            float* memory_values = memory.data() + static_cast<size_t>(parallelize_value_heads ? value_head : 0) * plan.value_head_dimension;
-            float* delta_values = delta.data() + static_cast<size_t>(parallelize_value_heads ? value_head : 0) * plan.value_head_dimension;
             const float decay_scale = -float_approximate_exp(tensor_value(decay_log, value_head));
-            const bool bounded_gate = has_flag(plan.flags, AttentionBlockDeltaGate);
-            const uint32_t gate_channels = plan.delta_gate_channels;
-            const float gate_scale = bounded_gate
-                                         ? float_approximate_exp(tensor_value(decay_log, value_head))
-                                         : 0.0f;
             const size_t gate_offset = static_cast<size_t>(value_head) * gate_channels;
+            const float bias = bounded_gate ? 0.0f : tensor_value(time_bias, gate_offset);
             for (size_t token_index = 0; token_index < row_count; ++token_index)
             {
-                const float* token_qkv = qkv + token_index * qkv_stride;
+                float* token_qkv = qkv + token_index * qkv_stride;
                 const float* query = token_qkv + static_cast<size_t>(key_head) * plan.head_dimension;
                 const float* key = token_qkv + key_size
                                    + static_cast<size_t>(key_head) * plan.head_dimension;
-                const float* value = token_qkv + key_size * 2
-                                     + static_cast<size_t>(value_head) * plan.value_head_dimension;
+                float* value = token_qkv + key_size * 2
+                               + static_cast<size_t>(value_head) * plan.value_head_dimension;
                 const float* token_beta = beta_values + token_index * beta_stride;
                 const float* token_alpha = alpha_values + token_index * alpha_stride
-                                           + static_cast<size_t>(value_head) * gate_channels;
+                                           + gate_offset;
                 const float beta = float_sigmoid(token_beta[value_head]);
-                const float scalar_decay = bounded_gate
-                                               ? 0.0f
-                                               : float_approximate_exp(decay_scale
-                                                                       * float_softplus(token_alpha[0]
-                                                                                        + tensor_value(time_bias, gate_offset)));
                 float* head_output = recurrent_output
                                      + token_index * scratch.recurrent_output.columns()
                                      + static_cast<size_t>(value_head) * plan.value_head_dimension;
-                // Keep the state in its public [key][value] layout.  The common
-                // scalar-decay path is a single fused SIMD kernel so the 16K
-                // element state is touched once per pass instead of once per key
-                // row through a vector-helper call.
                 if (!bounded_gate)
                 {
-                    gdn_step(recurrent,
-                             key,
-                             query,
-                             value,
-                             plan.head_dimension,
-                             plan.value_head_dimension,
-                             scalar_decay,
-                             beta,
-                             query_scale,
-                             memory_values,
-                             delta_values,
-                             head_output);
+                    const float decay = float_approximate_exp(decay_scale * float_softplus(token_alpha[0] + bias));
+                    ops.gdn_step(recurrent, key, query, value, plan.head_dimension,
+                                 plan.value_head_dimension, decay, beta, query_scale, head_output);
                 }
                 else
                 {
-                    std::fill(memory_values,
-                              memory_values + plan.value_head_dimension,
-                              0.0f);
-                    for (uint32_t key_column = 0;
-                         key_column < plan.head_dimension;
-                         ++key_column)
+                    // Reuse the value projection for the rank-one update. No
+                    // other head reads this slice after convolution.
+                    const uint32_t width = plan.value_head_dimension;
+                    std::fill_n(head_output, width, 0.0f);
+                    for (uint32_t i = 0; i < plan.head_dimension; ++i)
                     {
-                        const float decay = float_approximate_exp(plan.delta_lower_bound
-                                                                  * float_sigmoid(gate_scale * (token_alpha[key_column] + tensor_value(time_bias, gate_offset + key_column))));
-                        scale_add(recurrent
-                                      + static_cast<size_t>(key_column)
-                                            * plan.value_head_dimension,
-                                  decay,
-                                  memory_values,
-                                  key[key_column],
-                                  plan.value_head_dimension);
+                        const float gate = token_alpha[i] + tensor_value(time_bias, gate_offset + i);
+                        const float decay = float_approximate_exp(plan.delta_lower_bound * float_sigmoid(-decay_scale * gate));
+                        ops.scale_add(recurrent + static_cast<size_t>(i) * width, decay, head_output, key[i], width);
                     }
-                    for (uint32_t value_column = 0;
-                         value_column < plan.value_head_dimension;
-                         ++value_column)
-                    {
-                        delta_values[value_column] = (value[value_column] - memory_values[value_column]) * beta;
-                    }
-                    std::fill(head_output,
-                              head_output + plan.value_head_dimension,
-                              0.0f);
-                    for (uint32_t key_column = 0;
-                         key_column < plan.head_dimension;
-                         ++key_column)
-                    {
-                        scaled_acc(recurrent
-                                       + static_cast<size_t>(key_column)
-                                             * plan.value_head_dimension,
-                                   delta_values,
-                                   key[key_column],
-                                   head_output,
-                                   query[key_column],
-                                   plan.value_head_dimension);
-                    }
-                    float_scale_inplace(head_output,
-                                        query_scale,
-                                        plan.value_head_dimension);
+                    for (uint32_t i = 0; i < width; ++i)
+                        value[i] = (value[i] - head_output[i]) * beta;
+                    std::fill_n(head_output, width, 0.0f);
+                    for (uint32_t i = 0; i < plan.head_dimension; ++i)
+                        ops.scaled_acc(recurrent + static_cast<size_t>(i) * width, value, key[i], head_output, query[i], width);
+                    ops.float_scale_inplace(head_output, query_scale, width);
                 }
 
-                const bool fused_norm = norm_weight.dtype == DType::Float32 || norm_weight.dtype == DType::BFloat16;
-                if (fused_norm && norm_weight.dtype == DType::Float32)
-                {
-                    float_rms_norm(head_output,
-                                   head_output,
-                                   norm_weight.float32_values().data(),
-                                   plan.norm_epsilon,
-                                   0.0f,
-                                   plan.value_head_dimension);
-                }
-                else if (fused_norm)
-                {
-                    bfloat16_rms_norm(head_output,
-                                      head_output,
-                                      norm_weight.bfloat16_values().data(),
-                                      plan.norm_epsilon,
-                                      0.0f,
-                                      plan.value_head_dimension);
-                }
-                if (fused_norm)
-                {
-                    const float* head_gate = z + token_index * z_stride
-                                             + static_cast<size_t>(value_head) * plan.value_head_dimension;
-                    if (has_flag(plan.flags, AttentionBlockSigmoidGate))
-                    {
-                        float_sigmoid_mul(head_output, head_gate, head_output,
-                                          plan.value_head_dimension);
-                    }
-                    else
-                    {
-                        float_silu_mul(head_output,
-                                       head_gate,
-                                       head_output,
-                                       1.0f,
-                                       0.0f,
-                                       plan.value_head_dimension);
-                    }
-                }
+                const float* head_gate = z + token_index * z_stride
+                                         + static_cast<size_t>(value_head) * plan.value_head_dimension;
+                if (norm)
+                    ops.float_rms_norm(head_output, head_output, norm, plan.norm_epsilon, 0.0f, plan.value_head_dimension);
+                else if (norm_bf16)
+                    ops.bfloat16_rms_norm(head_output, head_output, norm_bf16, plan.norm_epsilon, 0.0f, plan.value_head_dimension);
                 else
                 {
-                    const float square_sum = float_dot(head_output, head_output, plan.value_head_dimension);
+                    const float square_sum = ops.float_dot(head_output, head_output, plan.value_head_dimension);
                     const float inverse_rms = 1.0f
                                               / std::sqrt(square_sum
                                                               / static_cast<float>(plan.value_head_dimension)
                                                           + plan.norm_epsilon);
-                    const float* head_gate = z + token_index * z_stride
-                                             + static_cast<size_t>(value_head) * plan.value_head_dimension;
                     for (uint32_t value_column = 0;
                          value_column < plan.value_head_dimension;
                          ++value_column)
                     {
                         head_output[value_column] *= inverse_rms
                                                      * tensor_value(norm_weight, value_column)
-                                                     * (has_flag(plan.flags, AttentionBlockSigmoidGate)
-                                                            ? float_sigmoid(head_gate[value_column])
-                                                            : head_gate[value_column]
-                                                                  * float_sigmoid(head_gate[value_column]));
+                                                     * (sigmoid_gate ? float_sigmoid(head_gate[value_column])
+                                                                     : head_gate[value_column] * float_sigmoid(head_gate[value_column]));
                     }
+                    continue;
                 }
+                if (sigmoid_gate)
+                    ops.float_sigmoid_mul(head_output, head_gate, head_output, plan.value_head_dimension);
+                else
+                    ops.float_silu_mul(head_output, head_gate, head_output, 1.0f, 0.0f, plan.value_head_dimension);
             }
         }
     }

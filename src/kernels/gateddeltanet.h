@@ -26,8 +26,6 @@ struct GatedDeltaScratch
     ActivationBuffer recurrent_output;
     ActivationBuffer projected;
     ActivationBuffer output;
-    std::vector<float> recurrent_memory;
-    std::vector<float> recurrent_delta;
 };
 
 struct LayerCache;

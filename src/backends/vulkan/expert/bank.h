@@ -19,7 +19,6 @@ namespace ncnn {
 class VkCompute;
 namespace moe {
 class VulkanContext;
-struct ExpertDispatchPlan;
 struct VkWorkspace;
 
 struct ExpertBankWeights_vulkan
@@ -49,8 +48,6 @@ public:
     // means the existing GPU streaming plan must be selected before execution.
     NCNN_MOE_NODISCARD static Result<ExpertBankPlan_vulkan> plan(Span<const ExpertBankWeights_vulkan> experts,
                                                                  const std::shared_ptr<VulkanContext>& context);
-    NCNN_MOE_NODISCARD static std::vector<uint64_t> scratch_elements(const ExpertBankPlan_vulkan& plan,
-                                                                     uint64_t rows, uint32_t top_k);
     NCNN_MOE_NODISCARD static Result<std::shared_ptr<ExpertBank_vulkan>> create(const ExpertBankPlan_vulkan& plan,
                                                                                 const std::shared_ptr<VulkanContext>& context,
                                                                                 ExpertBankLoaderFunc_vulkan loader,
@@ -64,12 +61,13 @@ public:
     // selected is FP32 [rows, 2*K+1]: IDs, weights, router status. validation
     // is a caller-zeroed shared GPU uint32 flag, ORed on invalid routes. The
     // caller must read it after the final fence and reject a nonzero value.
-    // Pass the decoded router batches for grouped prefill.
-    NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& normalized, const ncnn::VkMat& selected,
-                                   uint32_t top_k, ncnn::VkMat& combined, ncnn::VkMat& validation,
-                                   ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
-                                   const ncnn::VkMat* shared = nullptr, const ncnn::VkMat* residual = nullptr,
-                                   const ExpertDispatchPlan* routes = nullptr, VkWorkspace* scratch = nullptr) const;
+    // Return the number of dispatches, or zero if no work was recorded.
+    // Grouped-only calls decline unsupported layouts for the streaming path.
+    NCNN_MOE_NODISCARD uint32_t record(const ncnn::VkMat& normalized, const ncnn::VkMat& selected,
+                                       uint32_t top_k, ncnn::VkMat& combined, ncnn::VkMat& validation,
+                                       ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
+                                       const ncnn::VkMat* shared = nullptr, const ncnn::VkMat* residual = nullptr,
+                                       bool grouped_only = false, VkWorkspace* scratch = nullptr) const;
 #endif
 
 private:

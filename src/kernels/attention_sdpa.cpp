@@ -39,7 +39,8 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
     const float scale = plan.attn_scale > 0.0f
                             ? plan.attn_scale
                             : 1.0f / std::sqrt(static_cast<float>(head_dimension));
-    const QsaScratch* selected = has_flag(plan.flags, AttentionBlockQsa) ? scratch.qsa.get() : nullptr;
+    const bool qsa = has_flag(plan.flags, AttentionBlockQsa);
+    const QsaScratch* selected = qsa && scratch.qsa && !scratch.qsa->offsets.empty() ? scratch.qsa.get() : nullptr;
     // Decode can use the short SDPA path only when the cache has no future key.
     const bool decode_all_keys_valid = query.rows() == 1
                                        && cache.token_count != 0
@@ -87,7 +88,8 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
     const bool direct_bfloat16_ring = use_flash && direct_bfloat16 && !contiguous;
     const bool bf16_pv = use_flash && query.rows() == 1 && direct_bfloat16;
     const bool f16_hw = cpu_backend_caps().has_f16_vector;
-    const bool f16 = use_flash
+    // Keep the QSA score and value projections in FP32 even for a dense selection.
+    const bool f16 = use_flash && !qsa
                      && query.rows() > 1
                      && has_flag(optimization_flags, OptimizationCpuFlashAttentionF16)
                      && f16_hw
@@ -175,10 +177,14 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
                                   && attention_team_size > 1
                                   && split_kv_work >= minimum_split_kv_work
                                   && !selected;
-    const int head_threads = !split_kv_enabled && query.rows() == 1 && !selected
-                                     && head_count >= 4 && cache.token_count >= 64
-                                 ? std::min<uint32_t>(static_cast<uint32_t>(cpu_linear_team_size(2 * split_kv_work, cache.dtype)), head_count)
-                                 : 1;
+    const uint64_t jobs = static_cast<uint64_t>(query.rows()) * head_count;
+    const uint64_t keys = selected ? maximum_selected_keys : cache.token_count;
+    int head_threads = 1;
+    if (!split_kv_enabled && (!use_flash || query.rows() == 1) && jobs >= 4 && keys >= 64)
+    {
+        const int team = cpu_linear_team_size(2 * jobs * head_dimension * keys, cache.dtype);
+        head_threads = static_cast<int>(std::min<uint64_t>(team, jobs));
+    }
 
     if (f16)
     {
@@ -244,10 +250,10 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
         if (team == 0 || score_stride > scratch.workspace.max_size() / team)
             throw std::length_error("GQA decode workspace is too large");
         scratch.workspace.resize(static_cast<size_t>(team) * score_stride);
-        scratch.flash_partial_max.assign(static_cast<size_t>(head_count) * chunks,
-                                         -std::numeric_limits<float>::infinity());
-        scratch.flash_partial_sum.assign(static_cast<size_t>(head_count) * chunks, 0.0f);
-        scratch.flash_partial_output.assign(static_cast<size_t>(head_count) * chunks * head_dimension, 0.0f);
+        const size_t partials = static_cast<size_t>(head_count) * chunks;
+        flash_partial_max.resize(partials);
+        flash_partial_sum.resize(partials);
+        flash_partial_output.resize(partials * head_dimension);
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static, 1) num_threads(team)
 #endif
@@ -292,19 +298,19 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
                 float* row_scores = scores + static_cast<size_t>(head) * chunk_size;
                 const float maximum = scale_scores(row_scores, key_begin, key_count);
                 const size_t partial = static_cast<size_t>(head_begin + head) * chunks + chunk;
-                // A fully masked chunk has no finite maximum; exp(-inf - -inf)
-                // is NaN, so leave a neutral partial (output is zeroed) and let
-                // the reduction weight it by zero.
+                // A fully masked chunk contributes no probability mass.
                 if (!std::isfinite(maximum))
                 {
-                    scratch.flash_partial_max[partial] = -std::numeric_limits<float>::infinity();
-                    scratch.flash_partial_sum[partial] = 0.0f;
+                    flash_partial_max[partial] = -std::numeric_limits<float>::infinity();
+                    flash_partial_sum[partial] = 0.0f;
                     continue;
                 }
                 const float normalizer = f32_softmax(row_scores, key_count, maximum);
-                scratch.flash_partial_max[partial] = maximum;
-                scratch.flash_partial_sum[partial] = normalizer;
-                float* output_partial = scratch.flash_partial_output.data() + partial * head_dimension;
+                flash_partial_max[partial] = maximum;
+                flash_partial_sum[partial] = normalizer;
+                // PV adds to the output. Initialize only the chunks that contribute.
+                float* output_partial = flash_partial_output.data() + partial * head_dimension;
+                std::fill_n(output_partial, head_dimension, 0.0f);
                 pv_bf16(output_partial,
                         values,
                         kv_step,
@@ -320,18 +326,18 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
         {
             float maximum = -std::numeric_limits<float>::infinity();
             for (uint32_t chunk = 0; chunk < chunks; ++chunk)
-                maximum = std::max(maximum, scratch.flash_partial_max[static_cast<size_t>(head) * chunks + chunk]);
+                maximum = std::max(maximum, flash_partial_max[static_cast<size_t>(head) * chunks + chunk]);
             float normalizer = 0.0f;
             float* destination = output.row(0) + static_cast<size_t>(head) * head_dimension;
             std::fill(destination, destination + head_dimension, 0.0f);
             for (uint32_t chunk = 0; chunk < chunks; ++chunk)
             {
                 const size_t partial = static_cast<size_t>(head) * chunks + chunk;
-                const float weight = std::isfinite(maximum)
-                                         ? float_approximate_exp(scratch.flash_partial_max[partial] - maximum)
-                                         : 0.0f;
-                normalizer += weight * scratch.flash_partial_sum[partial];
-                const float* source = scratch.flash_partial_output.data() + partial * head_dimension;
+                if (flash_partial_sum[partial] == 0.0f)
+                    continue;
+                const float weight = float_approximate_exp(flash_partial_max[partial] - maximum);
+                normalizer += weight * flash_partial_sum[partial];
+                const float* source = flash_partial_output.data() + partial * head_dimension;
                 for (uint32_t column = 0; column < head_dimension; ++column)
                     destination[column] += weight * source[column];
             }
@@ -446,7 +452,9 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
                             first_key[query_offset] = std::max<int64_t>(0, pos - static_cast<int64_t>(plan.sliding_window) + 1);
                     }
                 }
-                for (uint64_t tile_begin = 0; tile_begin < cache.token_count; tile_begin += key_tile_size)
+                // All queries in the group share this masked prefix.
+                const uint64_t first_tile = static_cast<uint64_t>(first_key[0]) / key_tile_size * key_tile_size;
+                for (uint64_t tile_begin = first_tile; tile_begin < cache.token_count; tile_begin += key_tile_size)
                 {
                     if (skip_future
                         && (cache.start_position > last_position
@@ -454,8 +462,6 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
                         break;
                     const uint64_t tile_end = std::min(cache.token_count, tile_begin + key_tile_size);
                     const uint32_t tile_width = static_cast<uint32_t>(tile_end - tile_begin);
-                    std::array<float, query_tile_size> tile_maximum;
-                    tile_maximum.fill(-std::numeric_limits<float>::infinity());
                     for (uint64_t key_begin = tile_begin; key_begin < tile_end; key_begin += key_gemm_tile_size)
                     {
                         const uint32_t key_count = static_cast<uint32_t>(std::min<uint64_t>(key_gemm_tile_size,
@@ -567,34 +573,19 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
                                 }
                             }
                         }
-                        for (uint32_t query_offset = 0; query_offset < query_count; ++query_offset)
-                        {
-                            const int64_t first_valid = first_key[query_offset];
-                            const int64_t last_valid = last_key[query_offset];
-                            const int64_t tile_begin_index = static_cast<int64_t>(key_begin);
-                            const int64_t tile_end_index = tile_begin_index + static_cast<int64_t>(key_count);
-                            // Clamp to this tile so the fill cannot touch
-                            // neighbouring scores.
-                            const int64_t valid_begin = std::min(tile_end_index,
-                                                                 std::max(tile_begin_index, first_valid));
-                            const int64_t valid_end = std::max(valid_begin,
-                                                               std::min(tile_end_index, last_valid));
-                            const size_t tile_base = static_cast<size_t>(tile_begin);
-                            const size_t begin_offset = static_cast<size_t>(tile_begin_index - tile_base);
-                            const size_t valid_offset = static_cast<size_t>(valid_begin - tile_base);
-                            const size_t end_offset = static_cast<size_t>(tile_end_index - tile_base);
-                            float* row_scores = tile_logits
-                                                + static_cast<size_t>(query_offset) * key_tile_size;
-                            // Zero-length fills/scales are no-ops.
-                            std::fill(row_scores + begin_offset, row_scores + valid_offset,
-                                      -std::numeric_limits<float>::infinity());
-                            std::fill(row_scores + static_cast<size_t>(valid_end - tile_base),
-                                      row_scores + end_offset, -std::numeric_limits<float>::infinity());
-                            tile_maximum[query_offset] = std::max(tile_maximum[query_offset],
-                                                                  f32_scale_max(row_scores + valid_offset,
-                                                                                scale,
-                                                                                static_cast<uint32_t>(valid_end - valid_begin)));
-                        }
+                    }
+                    // Mask and scale each contiguous row once after the QK microtiles.
+                    std::array<float, query_tile_size> tile_maximum;
+                    const int64_t begin = static_cast<int64_t>(tile_begin);
+                    const int64_t end = static_cast<int64_t>(tile_end);
+                    for (uint32_t i = 0; i < query_count; ++i)
+                    {
+                        const int64_t first = std::min(end, std::max(begin, first_key[i]));
+                        const int64_t last = std::max(first, std::min(end, last_key[i]));
+                        float* scores = tile_logits + static_cast<size_t>(i) * key_tile_size;
+                        std::fill(scores, scores + (first - begin), -std::numeric_limits<float>::infinity());
+                        std::fill(scores + (last - begin), scores + tile_width, -std::numeric_limits<float>::infinity());
+                        tile_maximum[i] = f32_scale_max(scores + (first - begin), scale, static_cast<uint32_t>(last - first));
                     }
                     if (f16)
                     {
@@ -762,42 +753,26 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
                             }
                             else
                             {
-                                if (f16)
-                                {
-                                    f32_to_f16(s16, tile_scores, tile_width);
-                                    f16_pv(query_tile_output,
-                                           scratch.f16_val.data()
-                                               + (static_cast<size_t>(kv_head) * cache.token_count
-                                                  + tile_begin)
-                                                     * head_dimension,
-                                           head_dimension,
-                                           s16,
-                                           tile_width,
-                                           head_dimension);
-                                }
-                                else
-                                {
-                                    std::fill(query_tile_output,
-                                              query_tile_output + head_dimension,
-                                              0.0f);
-                                    const bool crosses_ring = direct_float32_ring
-                                                              && tile_begin < ring_tail
-                                                              && tile_end > ring_tail;
-                                    const uint64_t middle = crosses_ring ? ring_tail : tile_end;
-                                    const float* first_values = float32_vector(value_values, tile_begin, kv_head);
-                                    const float* second_values = crosses_ring
-                                                                     ? float32_vector(value_values, middle, kv_head)
-                                                                     : first_values;
-                                    pv_f32(query_tile_output,
-                                           first_values,
-                                           kv_step,
-                                           tile_scores,
-                                           static_cast<uint32_t>(middle - tile_begin),
-                                           second_values,
-                                           tile_scores + static_cast<size_t>(middle - tile_begin),
-                                           static_cast<uint32_t>(tile_end - middle),
-                                           head_dimension);
-                                }
+                                std::fill(query_tile_output,
+                                          query_tile_output + head_dimension,
+                                          0.0f);
+                                const bool crosses_ring = direct_float32_ring
+                                                          && tile_begin < ring_tail
+                                                          && tile_end > ring_tail;
+                                const uint64_t middle = crosses_ring ? ring_tail : tile_end;
+                                const float* first_values = float32_vector(value_values, tile_begin, kv_head);
+                                const float* second_values = crosses_ring
+                                                                 ? float32_vector(value_values, middle, kv_head)
+                                                                 : first_values;
+                                pv_f32(query_tile_output,
+                                       first_values,
+                                       kv_step,
+                                       tile_scores,
+                                       static_cast<uint32_t>(middle - tile_begin),
+                                       second_values,
+                                       tile_scores + static_cast<size_t>(middle - tile_begin),
+                                       static_cast<uint32_t>(tile_end - middle),
+                                       head_dimension);
                             }
                             if (bf16_pv)
                             {
@@ -1095,21 +1070,23 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
         throw std::length_error("attention logits are too large");
     scratch.logits.resize(logits_stride * head_threads);
 
-    for (size_t query_index = 0; query_index < query.rows(); ++query_index)
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(head_threads) if (head_threads > 1)
+#endif
     {
-        const uint64_t query_position = position_offset + query_index;
+        size_t worker = 0;
 #if defined(_OPENMP)
-#pragma omp parallel for num_threads(head_threads) schedule(static) if (head_threads > 1)
+        worker = static_cast<size_t>(omp_get_thread_num());
+        cpu_bind_thread();
 #endif
-        for (int64_t h = 0; h < static_cast<int64_t>(head_count); ++h)
+        float* head_logits = logits_stride == 0 ? nullptr : scratch.logits.data() + worker * logits_stride;
+        // Interleave query rows so each worker sees short and long causal prefixes.
+#pragma omp for schedule(static, 1)
+        for (int64_t job = 0; job < static_cast<int64_t>(jobs); ++job)
         {
-            const uint32_t query_head = static_cast<uint32_t>(h);
-            size_t worker = 0;
-#if defined(_OPENMP)
-            if (head_threads > 1)
-                worker = static_cast<size_t>(omp_get_thread_num());
-#endif
-            float* head_logits = logits_stride == 0 ? nullptr : scratch.logits.data() + worker * logits_stride;
+            const size_t query_index = static_cast<size_t>(job) / head_count;
+            const uint32_t query_head = static_cast<uint32_t>(job % head_count);
+            const uint64_t query_position = position_offset + query_index;
             const uint32_t kv_head = query_head / heads_per_group;
             const float* query_vector = query.row(query_index) + query_head * head_dimension;
             float maximum = -std::numeric_limits<float>::infinity();
@@ -1120,23 +1097,22 @@ void sdpa_into(const AttentionBlockPlan& plan, const TensorData* sinks, uint64_t
 
             if (selected)
             {
-                const size_t selected_begin = selected->offsets[query_index];
+                // QSA emits sorted, causal indices. Trim the masked prefix
+                // once for both the score and value passes.
+                size_t selected_begin = selected->offsets[query_index];
                 const size_t selected_end = selected->offsets[query_index + 1];
+                if (plan.sliding_window && query_position >= cache.start_position
+                    && query_position - cache.start_position >= plan.sliding_window)
+                {
+                    const uint64_t first = query_position - cache.start_position - plan.sliding_window + 1;
+                    const auto base = selected->indices.begin();
+                    selected_begin = std::lower_bound(base + selected_begin, base + selected_end, first) - base;
+                }
                 for (size_t selected_index = selected_begin;
                      selected_index < selected_end; ++selected_index)
                 {
                     const uint64_t key_index = selected->indices[selected_index];
-                    const uint64_t key_position = cache.start_position + key_index;
-                    const bool future = key_position > query_position;
-                    const bool too_old = plan.sliding_window > 0
-                                         && key_position + plan.sliding_window <= query_position;
                     const size_t logit_index = selected_index - selected_begin;
-                    if (key_index >= cache.token_count || future || too_old)
-                    {
-                        head_logits[logit_index] = -std::numeric_limits<float>::infinity();
-                        continue;
-                    }
-
                     float dot = 0.0f;
                     if (direct_bfloat16)
                     {

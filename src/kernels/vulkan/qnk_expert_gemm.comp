@@ -1,6 +1,6 @@
 #version 450
 
-// Grouped expert prefill GEMM for Qn_K (Q4_K/Q5_K/Q6_K/IQ4_XS) weights in
+// Grouped expert prefill GEMM for K-quants, IQ and MXFP4 weights in
 // the resident Expert bank. Adapted from llama.cpp's ggml-vulkan subgroup
 // quant matmul (MIT License, Copyright (c) 2023-2026 The ggml authors).
 //
@@ -8,7 +8,15 @@
 // PASS_MODE 0 computes gate/up + SwiGLU; PASS_MODE 1 computes down projection.
 
 #extension GL_EXT_control_flow_attributes : enable
+#ifdef NCNN_QNK_PERMUTED
+#define NCNN_QNK_DENSE
+#endif
+#if defined(NCNN_MXFP4) || defined(NCNN_IQ) || defined(NCNN_QNK_PERMUTED)
+#define VEC2 vec2
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VEC2 f16vec2
+#endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -24,7 +32,7 @@ layout(binding = 1) readonly buffer B
 layout(binding = 2) writeonly buffer D
 { float data_d[]; };
 #ifdef NCNN_QNK_DENSE
-// Same dispatch layout as ggml_q8_0_matmul, with a bias instead of the permutation.
+// The column map shares the weight buffer so binding 3 can still supply bias.
 layout(binding = 3) readonly buffer Bias
 { float bias[]; };
 
@@ -37,14 +45,26 @@ layout(push_constant) uniform parameter
     uint stride_b;
     uint stride_d;
     uint output_offset;
-    uint permuted;
+    uint columns;
 }
 p;
 #else
 layout(binding = 3) readonly buffer T
-{ uint tasks[]; };
-layout(binding = 4) readonly buffer R
-{ uint routes[]; };
+{ uint tiles[]; };
+#ifdef NCNN_IQ
+layout(binding = 4) readonly buffer Grid
+{ uint iq_grid_words[]; };
+
+#define quantized_words weights
+#include "qnk_bytes.glsl"
+#define QNK_IQ1S_GRID_OFFSET   0u
+#define QNK_IQ2XXS_GRID_OFFSET 1024u
+#define QNK_IQ2XS_GRID_OFFSET  1536u
+#define QNK_IQ2S_GRID_OFFSET   2560u
+#define QNK_IQ3XXS_GRID_OFFSET 4608u
+#define QNK_IQ3S_GRID_OFFSET   4864u
+#include "qnk_iq.glsl"
+#endif
 
 layout(push_constant) uniform parameter
 {
@@ -58,6 +78,10 @@ layout(push_constant) uniform parameter
     uint down_stride;
     uint down_bias;
     float activation_limit;
+    uint top_k;
+#ifdef NCNN_IQ
+    uint block_bytes;
+#endif
 }
 p;
 #endif
@@ -75,12 +99,15 @@ const uint WMITER = 2;
 const uint TM = 4;
 const uint TN = 2;
 const uint WARP = 32;
+// One word holds eight MXFP4 codes. IQ grids also expand eight values.
+const uint LOAD_A = WEIGHT_TYPE >= 4u ? 8u : 4u;
+
 // Each K pair exposes consecutive output rows to the register tile.
 const uint STRIDE_A = BM + 2u;
 const uint STRIDE_B = BN + 2u;
 
-shared f16vec2 buf_a[STRIDE_A * (BK / 2u)];
-shared f16vec2 buf_b[STRIDE_B * (BK / 2u)];
+shared VEC2 buf_a[STRIDE_A * (BK / 2u)];
+shared VEC2 buf_b[STRIDE_B * (BK / 2u)];
 
 uint read_word(uint byte_offset)
 {
@@ -128,7 +155,7 @@ vec2 load_q6_pair(uint block_base, uint iqs)
 const int iq4nl_values[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
                                      1, 13, 25, 38, 53, 69, 89, 113);
 
-void store_a(uint row, uint k_pair, f16vec2 value)
+void store_a(uint row, uint k_pair, VEC2 value)
 {
     buf_a[k_pair * STRIDE_A + row] = value;
 }
@@ -137,12 +164,43 @@ void load_a_to_shmem(uint k, uint k_group, uint col, uint output_row, uint exper
 {
     if (output_row >= p.M)
     {
-        store_a(col, k_group * 2u, f16vec2(0.0));
-        store_a(col, k_group * 2u + 1u, f16vec2(0.0));
+        const uint pairs = LOAD_A / 2u;
+        for (uint i = 0; i < pairs; ++i)
+            store_a(col, k_group * pairs + i, VEC2(0.0));
         return;
     }
 
-    const uint local_k = k + k_group * 4u;
+    const uint local_k = k + k_group * LOAD_A;
+#ifdef NCNN_MXFP4
+    const uint base = expert_base_words * 4u;
+    const uint idx = output_row * (p.K / 2u) + local_k / 2u;
+    const uint packed = read_word(base + idx);
+    const uint e = read_byte(base + p.M * (p.K / 2u) + idx / 16u);
+    const float scale = uintBitsToFloat(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23u));
+    [[unroll]] for (uint i = 0; i < 2; ++i)
+    {
+        const uvec4 code = uvec4(packed >> (16u * i)) >> uvec4(0u, 4u, 8u, 12u);
+        const uvec4 mag = (uvec4(0xc8643210u) >> ((code & 7u) * 4u)) & 15u;
+        const vec4 v = scale * mix(vec4(mag), -vec4(mag), notEqual(code & 8u, uvec4(0u)));
+        store_a(col, k_group * 4u + 2u * i, v.xy);
+        store_a(col, k_group * 4u + 2u * i + 1u, v.zw);
+    }
+#else
+#ifdef NCNN_IQ
+    if (WEIGHT_TYPE >= 18u)
+    {
+        // A grid lookup produces eight consecutive K values.
+        const uint index = output_row * (p.K >> 8u) + (k >> 8u);
+        const uint base = expert_base_words * 4u + index * p.block_bytes;
+        vec4 lo, hi;
+        qnk_decode_iq8(base, WEIGHT_TYPE, ((k & 255u) >> 3u) + k_group, lo, hi);
+        store_a(col, k_group * 4u, VEC2(lo.xy));
+        store_a(col, k_group * 4u + 1u, VEC2(lo.zw));
+        store_a(col, k_group * 4u + 2u, VEC2(hi.xy));
+        store_a(col, k_group * 4u + 3u, VEC2(hi.zw));
+        return;
+    }
+#endif
     const uint block = local_k >> 8u;
     const uint within = local_k & 255u;
     uint block_bytes = 144u;
@@ -214,44 +272,26 @@ void load_a_to_shmem(uint k, uint k_group, uint col, uint output_row, uint exper
                       scale * float(iq4nl_values[(q_word >> (nibble_shift + 16u)) & 0xFu]),
                       scale * float(iq4nl_values[(q_word >> (nibble_shift + 24u)) & 0xFu]));
     }
-    store_a(col, k_group * 2u, f16vec2(values.x, values.y));
-    store_a(col, k_group * 2u + 1u, f16vec2(values.z, values.w));
+    store_a(col, k_group * 2u, VEC2(values.x, values.y));
+    store_a(col, k_group * 2u + 1u, VEC2(values.z, values.w));
+#endif
 }
 
 void store_b(uint base, vec4 low, vec4 high)
 {
-    buf_b[base] = f16vec2(low.xy);
-    buf_b[base + STRIDE_B] = f16vec2(low.zw);
-    buf_b[base + 2u * STRIDE_B] = f16vec2(high.xy);
-    buf_b[base + 3u * STRIDE_B] = f16vec2(high.zw);
+    buf_b[base] = VEC2(low.xy);
+    buf_b[base + STRIDE_B] = VEC2(low.zw);
+    buf_b[base + 2u * STRIDE_B] = VEC2(high.xy);
+    buf_b[base + 3u * STRIDE_B] = VEC2(high.zw);
 }
 
-void load_b_to_shmem(uint k, uint k_group, uint col, uint first_route, uint task_rows)
-{
-    const uint base = k_group * 4u * STRIDE_B + col;
-    if (col >= task_rows)
-    {
-        store_b(base, vec4(0.0), vec4(0.0));
-        return;
-    }
-#ifdef NCNN_QNK_DENSE
-    const uint input_row = first_route + col;
-#else
-    const uint pair = 2u * (first_route + col);
-    const uint route = routes[pair];
-    const uint input_row = PASS_MODE == 0u ? routes[pair + 1u] : route;
-#endif
-    const uint idx = input_row * (p.stride_b >> 3u) + (k >> 3u) + k_group;
-    store_b(base, data_b[idx * 2u], data_b[idx * 2u + 1u]);
-}
-
-vec2 dot_product_v2(f16vec2 a0, f16vec2 a1, f16vec2 b, vec2 acc)
+vec2 dot_product_v2(VEC2 a0, VEC2 a1, VEC2 b, vec2 acc)
 {
     return vec2(fma(float(a0.x), float(b.x), fma(float(a0.y), float(b.y), acc.x)),
                 fma(float(a1.x), float(b.x), fma(float(a1.y), float(b.y), acc.y)));
 }
 
-void main()
+void gemm(uint first_route, uint task_rows, uint expert)
 {
     const uint tid = gl_LocalInvocationID.x;
     const uint warp_i = tid / WARP;
@@ -264,32 +304,39 @@ void main()
     const uint warp_r = warp_i % (BM / WM);
     const uint warp_c = warp_i / (BM / WM);
 
-    const uint loadr_a = tid % (BK / 4u);
-    const uint loadc_a = tid / (BK / 4u);
-    const uint loadstride_a = 128u * 4u / BK;
+    const uint loadr_a = tid % (BK / LOAD_A);
+    const uint loadc_a = tid / (BK / LOAD_A);
+    const uint loadstride_a = 128u * LOAD_A / BK;
     const uint loadr_b = tid % (BK / 8u);
     const uint loadc_b = tid / (BK / 8u);
     const uint loadstride_b = 128u * 8u / BK;
 
     const uint ir = gl_WorkGroupID.x;
-    const uint task = gl_WorkGroupID.y;
 #ifdef NCNN_QNK_DENSE
-    const uint first_route = task * BN;
-    const uint task_rows = min(p.N - first_route, BN);
     const uint expert_base_words = 0u;
 #else
-    const uint expert = tasks[task * 4u];
-    const uint first_route = tasks[task * 4u + 1u];
-    const uint task_rows = tasks[task * 4u + 2u];
     const uint expert_base_words = PASS_MODE == 0u ? expert * p.gate_stride
                                                    : p.down_weights + expert * p.down_stride;
     const uint bias_base_words = expert_base_words + (PASS_MODE == 0u ? p.gate_bias : p.down_bias);
 #endif
-    const uint n_limit = min(task_rows, BN);
-    const bool warp_has_rows = warp_c * WN < n_limit;
+    // Every task contains at least one row. Inactive lanes reuse the last
+    // valid row so the K loop needs neither a tail check nor a route lookup.
+    const bool warp_has_rows = warp_c * WN < task_rows;
+    uint offsets[BN / loadstride_b];
+    [[unroll]] for (uint l = 0; l < BN; l += loadstride_b)
+    {
+        const uint col = min(loadc_b + l, task_rows - 1u);
+#ifdef NCNN_QNK_DENSE
+        const uint row = first_route + col;
+#else
+        const uint route = tiles[first_route + col];
+        const uint row = PASS_MODE == 0u ? route / p.top_k : route;
+#endif
+        offsets[l / loadstride_b] = row * (p.stride_b >> 3u);
+    }
 
     vec2 sums[WMITER * TM * WNITER * TN / 2u];
-    f16vec2 cache_a[WMITER * TM];
+    VEC2 cache_a[WMITER * TM];
     [[unroll]] for (uint i = 0; i < WMITER * TM * WNITER * TN / 2u; i++)
         sums[i] = vec2(0.0);
 
@@ -300,10 +347,14 @@ void main()
             const uint col = loadc_a + l;
             load_a_to_shmem(k, loadr_a, col, ir * BM + col, expert_base_words);
         }
+        uint src = k + loadr_b * 8u;
+#ifdef NCNN_QNK_PERMUTED
+        src = weights[p.columns + src];
+#endif
         [[unroll]] for (uint l = 0; l < BN; l += loadstride_b)
         {
-            const uint col = loadc_b + l;
-            load_b_to_shmem(k, loadr_b, col, first_route, task_rows);
+            const uint idx = offsets[l / loadstride_b] + (src >> 3u);
+            store_b(loadr_b * 4u * STRIDE_B + loadc_b + l, data_b[idx * 2u], data_b[idx * 2u + 1u]);
         }
         barrier();
 
@@ -320,7 +371,7 @@ void main()
                 {
                     [[unroll]] for (uint cc = 0; cc < TN; cc++)
                     {
-                        const f16vec2 cache_b = buf_b[i * STRIDE_B + warp_c * WN + wsic * WSUBN + tiwc * TN + cc];
+                        const VEC2 cache_b = buf_b[i * STRIDE_B + warp_c * WN + wsic * WSUBN + tiwc * TN + cc];
                         [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
                         {
                             [[unroll]] for (uint cr = 0; cr < TM / 2u; cr++)
@@ -355,7 +406,7 @@ void main()
 #ifdef NCNN_QNK_DENSE
                 const uint route = first_route + row;
 #else
-                const uint route = routes[2u * (first_route + row)];
+                const uint route = tiles[first_route + row];
 #endif
                 [[unroll]] for (uint cr = 0; cr < TM / 2u; cr++)
                 {
@@ -378,7 +429,9 @@ void main()
                             gate = min(gate, p.activation_limit);
                             up = clamp(up, -p.activation_limit, p.activation_limit);
                         }
-                        data_d[route * p.stride_d + (m >> 1u)] = (gate / (1.0 + exp(-gate))) * up;
+                        const float alpha = WEIGHT_TYPE == 5u ? 1.702 : 1.0;
+                        const float offset = WEIGHT_TYPE == 5u ? 1.0 : 0.0;
+                        data_d[route * p.stride_d + (m >> 1u)] = gate / (1.0 + exp(-alpha * gate)) * (up + offset);
                     }
                     else
                     {
@@ -390,4 +443,21 @@ void main()
             }
         }
     }
+}
+
+void main()
+{
+    const uint task = gl_WorkGroupID.y;
+#ifdef NCNN_QNK_DENSE
+    const uint first = task * BN;
+    gemm(first, min(p.N - first, BN), 0u);
+#else
+    // Stride over the task list when it exceeds the device's dispatch limit.
+    const uint count = tiles[0];
+    for (uint i = task; i < count; i += gl_NumWorkGroups.y)
+    {
+        const uint base = 1u + i * 3u;
+        gemm(tiles[base + 1u], tiles[base + 2u], tiles[base]);
+    }
+#endif
 }

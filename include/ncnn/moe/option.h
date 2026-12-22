@@ -105,12 +105,8 @@ enum OptimizationFlag : uint64_t
     OptimizationCpuPackedWeights = UINT64_C(1) << NCNN_MOE_OPT_CPU_PACKED_WEIGHTS_BIT,
     // FP16 flash QK/PV dots, on by default; clear the bit for exact FP32 dots.
     OptimizationCpuFlashAttentionF16 = UINT64_C(1) << NCNN_MOE_OPT_CPU_FLASH_ATTENTION_F16_BIT,
-    // Optional: quantize float32 activations and use int8 dot products for
-    // every native QnK format (Q8_0 activation for the 32-value formats and
-    // NVFP4, Q8_K activation for the native 256-value K-quants). Off by
-    // default because activation quantization changes results; enable with
-    // NCNN_MOE_Q8_ACTIVATION=1 or by setting this bit. Under the default flags
-    // every QnK projection keeps the exact FP32 activation path.
+    // Use Q8_0 or Q8_K activations for supported CPU quantized projections.
+    // Enabled by default. Clear this bit to keep FP32 activations.
     OptimizationCpuInt8Activation = UINT64_C(1) << NCNN_MOE_OPT_CPU_INT8_ACTIVATION_BIT,
     // Bind single-row resident dense FFN intermediates in one graph allocation.
     OptimizationVulkanPackedFfn = UINT64_C(1) << NCNN_MOE_OPT_VULKAN_PACKED_FFN_BIT,

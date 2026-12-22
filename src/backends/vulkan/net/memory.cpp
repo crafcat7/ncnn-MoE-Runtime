@@ -411,7 +411,9 @@ bool attn_bf16_fusion(const CompiledModel& compiled,
     if (rows == 0 || rows > std::numeric_limits<uint32_t>::max() || columns == 0)
         return false;
     const TensorData& output_weight = compiled.weights.at(attention.output_weight);
-    if (output_weight.shape.size() != 2 || output_weight.shape[1] != columns)
+    // The output projection maps the concatenated query heads back to hidden size.
+    if (output_weight.shape.size() != 2 || output_weight.shape[0] != columns
+        || output_weight.shape[1] != static_cast<uint64_t>(attention.head_count) * attention.head_dimension)
         return false;
 
     if (int8_projection)
@@ -1536,13 +1538,14 @@ struct LayerScratch
         if (routed && has_expert_bank(model, layer.layer_id))
         {
             const ExpertBankPlan_vulkan& bank = model.gpu_expert_bank_plans[layer.layer_id];
-            for (uint64_t elements : ExpertBank_vulkan::scratch_elements(bank, rows, layer.moe.top_k))
-            {
-                auto ret = add(elements, 1);
-                if (!ret)
-                    return ret.error();
-            }
-            return {};
+            const uint32_t k = layer.moe.top_k;
+            if (!k || k > 64 || k > bank.expert_count || !bank.intermediate_columns || !bank.output_columns)
+                return Error{ErrorCode::InvalidModel, "invalid Vulkan Expert bank dimensions"};
+            const uint64_t routes = static_cast<uint64_t>(rows) * k;
+            auto ret = add(bank.intermediate_columns, routes);
+            if (!ret)
+                return ret.error();
+            return add(bank.output_columns, routes);
         }
         if (!packed_submission && dense && model.submission_rows() != 0)
         {
@@ -1978,14 +1981,7 @@ static Result<void> plan_layers(const CompiledModel& model, const Net& net,
         {
             if (segment && i >= resident)
                 add(elements, experts, finish);
-            if (packed_moe)
-            {
-                // Grouped GEMM needs four words per tile and two per route.
-                if (GatedResidualWorkspace_vulkan::grouped_bank_rows(rows))
-                    for (uint64_t words : {4u, 2u})
-                        add(saturating_multiply_u64(words * rows, layer.moe.top_k), experts, experts);
-            }
-            else if (ret)
+            if (!packed_moe && ret)
             {
                 scratch.first = scratch.last = experts;
                 ret = scratch.ffn(layer, layer.moe.experts.front(), packed, segment, fused);

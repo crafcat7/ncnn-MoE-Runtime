@@ -1,6 +1,72 @@
 #version 450
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef NCNN_EXPERT_ROUTES
+layout(binding = 0) readonly buffer selected_blob
+{ float selected[]; };
+layout(binding = 1) writeonly buffer tile_blob
+{ uint tiles[]; };
+
+layout(push_constant) uniform parameter
+{
+    uint top_k;
+    uint routes;
+    uint experts;
+    uint tile_size;
+    uint ids;
+}
+p;
+
+// The bank admits at most 2048 experts. One workgroup builds the tile list
+// and route indices in the unused combine output before either projection.
+shared uint offsets[2048];
+
+void main()
+{
+    const uint lane = gl_LocalInvocationIndex;
+    for (uint i = lane; i < p.experts; i += 128u)
+        offsets[i] = 0u;
+    barrier();
+
+    for (uint i = lane; i < p.routes; i += 128u)
+    {
+        const float id = selected[i + (i / p.top_k) * (p.top_k + 1u)];
+        if (id >= 0.0 && id < float(p.experts))
+            atomicAdd(offsets[uint(id)], 1u);
+    }
+    barrier();
+
+    if (lane == 0u)
+    {
+        uint first = 0u;
+        uint count = 0u;
+        for (uint expert = 0u; expert < p.experts; ++expert)
+        {
+            const uint size = offsets[expert];
+            offsets[expert] = first;
+            for (uint j = 0u; j < size; j += p.tile_size)
+            {
+                tiles[1u + 3u * count] = expert;
+                tiles[2u + 3u * count] = p.ids + first + j;
+                tiles[3u + 3u * count] = min(size - j, p.tile_size);
+                ++count;
+            }
+            first += size;
+        }
+        tiles[0] = count;
+    }
+    barrier();
+
+    // The original rank fixes both the output slot and the reduction order.
+    for (uint i = lane; i < p.routes; i += 128u)
+    {
+        const float id = selected[i + (i / p.top_k) * (p.top_k + 1u)];
+        if (id >= 0.0 && id < float(p.experts))
+            tiles[p.ids + atomicAdd(offsets[uint(id)], 1u)] = i;
+    }
+}
+#else
 layout(binding = 0) readonly buffer input_blob
 { float input_data[]; };
 layout(binding = 1) readonly buffer selected_blob
@@ -74,3 +140,4 @@ void main()
         output_data[index] = sum;
     }
 }
+#endif

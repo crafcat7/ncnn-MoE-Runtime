@@ -64,6 +64,7 @@ void register_arm_micro_ops(CpuMicroOps& ops, CpuBackendCaps& caps, uint64_t ena
     {
         ops.qnk_q8_quant = neon_qnk_q8_quant;
         ops.qnk_q8_row = neon_qnk_q8_row;
+        ops.qnk_q8k_row = neon_qnk_q8k_row;
         ops.qnk_q8_quant_pack4 = neon_qnk_q8_quant_pack4;
         caps.qnk_q8_supported = true;
         caps.active_isa_flags |= CpuIsaArmDotProd;

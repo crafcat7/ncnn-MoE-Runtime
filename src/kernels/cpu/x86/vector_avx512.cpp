@@ -1161,186 +1161,70 @@ void avx512_gdn_step(float* state,
                      float decay,
                      float beta,
                      float scale,
-                     float* memory,
-                     float* delta,
                      float* output) noexcept
 {
-    const __m512 decay_values = _mm512_set1_ps(decay);
-    const __m512 beta_values = _mm512_set1_ps(beta);
-    const __m512 scale_values = _mm512_set1_ps(scale);
-    const __m512 zero = _mm512_setzero_ps();
+    const __m512 d = _mm512_set1_ps(decay);
+    const __m512 b = _mm512_set1_ps(beta);
+    const __m512 s = _mm512_set1_ps(scale);
 
-    if (value_dim == 128)
+    // Eight vectors cover a 128-column head and keep both reductions in registers.
+    const uint32_t end = value_dim / 128 * 128;
+    for (uint32_t col = 0; col < end; col += 128)
     {
-        __m512 memory_regs[8];
-        __m512 delta_regs[8];
-        __m512 output_regs[8];
-        memory_regs[0] = zero;
-        memory_regs[1] = zero;
-        memory_regs[2] = zero;
-        memory_regs[3] = zero;
-        memory_regs[4] = zero;
-        memory_regs[5] = zero;
-        memory_regs[6] = zero;
-        memory_regs[7] = zero;
+        __m512 acc[8] = {};
+        __m512 sum[8] = {};
         for (uint32_t row = 0; row < key_dim; ++row)
         {
-            const float* state_row = state + static_cast<size_t>(row) * 128;
-            const __m512 key_values = _mm512_set1_ps(key[row]);
-            const __m512 decayed0 = _mm512_mul_ps(_mm512_loadu_ps(state_row + 0), decay_values);
-            memory_regs[0] = _mm512_fmadd_ps(decayed0, key_values, memory_regs[0]);
-            const __m512 decayed1 = _mm512_mul_ps(_mm512_loadu_ps(state_row + 16), decay_values);
-            memory_regs[1] = _mm512_fmadd_ps(decayed1, key_values, memory_regs[1]);
-            const __m512 decayed2 = _mm512_mul_ps(_mm512_loadu_ps(state_row + 32), decay_values);
-            memory_regs[2] = _mm512_fmadd_ps(decayed2, key_values, memory_regs[2]);
-            const __m512 decayed3 = _mm512_mul_ps(_mm512_loadu_ps(state_row + 48), decay_values);
-            memory_regs[3] = _mm512_fmadd_ps(decayed3, key_values, memory_regs[3]);
-            const __m512 decayed4 = _mm512_mul_ps(_mm512_loadu_ps(state_row + 64), decay_values);
-            memory_regs[4] = _mm512_fmadd_ps(decayed4, key_values, memory_regs[4]);
-            const __m512 decayed5 = _mm512_mul_ps(_mm512_loadu_ps(state_row + 80), decay_values);
-            memory_regs[5] = _mm512_fmadd_ps(decayed5, key_values, memory_regs[5]);
-            const __m512 decayed6 = _mm512_mul_ps(_mm512_loadu_ps(state_row + 96), decay_values);
-            memory_regs[6] = _mm512_fmadd_ps(decayed6, key_values, memory_regs[6]);
-            const __m512 decayed7 = _mm512_mul_ps(_mm512_loadu_ps(state_row + 112), decay_values);
-            memory_regs[7] = _mm512_fmadd_ps(decayed7, key_values, memory_regs[7]);
+            const float* ptr = state + static_cast<size_t>(row) * value_dim + col;
+            const __m512 k = _mm512_set1_ps(key[row]);
+            for (int i = 0; i < 8; ++i)
+            {
+                const __m512 v = _mm512_mul_ps(_mm512_loadu_ps(ptr + i * 16), d);
+                acc[i] = _mm512_fmadd_ps(v, k, acc[i]);
+            }
         }
-        delta_regs[0] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(value + 0), memory_regs[0]), beta_values);
-        output_regs[0] = zero;
-        delta_regs[1] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(value + 16), memory_regs[1]), beta_values);
-        output_regs[1] = zero;
-        delta_regs[2] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(value + 32), memory_regs[2]), beta_values);
-        output_regs[2] = zero;
-        delta_regs[3] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(value + 48), memory_regs[3]), beta_values);
-        output_regs[3] = zero;
-        delta_regs[4] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(value + 64), memory_regs[4]), beta_values);
-        output_regs[4] = zero;
-        delta_regs[5] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(value + 80), memory_regs[5]), beta_values);
-        output_regs[5] = zero;
-        delta_regs[6] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(value + 96), memory_regs[6]), beta_values);
-        output_regs[6] = zero;
-        delta_regs[7] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(value + 112), memory_regs[7]), beta_values);
-        output_regs[7] = zero;
+        for (int i = 0; i < 8; ++i)
+            acc[i] = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(value + col + i * 16), acc[i]), b);
+
         for (uint32_t row = 0; row < key_dim; ++row)
         {
-            float* state_row = state + static_cast<size_t>(row) * 128;
-            const __m512 key_values = _mm512_set1_ps(key[row]);
-            const __m512 query_values = _mm512_set1_ps(query[row]);
-            const __m512 updated0 = _mm512_fmadd_ps(key_values, delta_regs[0],
-                                                    _mm512_mul_ps(_mm512_loadu_ps(state_row + 0), decay_values));
-            _mm512_storeu_ps(state_row + 0, updated0);
-            output_regs[0] = _mm512_fmadd_ps(updated0, query_values, output_regs[0]);
-            const __m512 updated1 = _mm512_fmadd_ps(key_values, delta_regs[1],
-                                                    _mm512_mul_ps(_mm512_loadu_ps(state_row + 16), decay_values));
-            _mm512_storeu_ps(state_row + 16, updated1);
-            output_regs[1] = _mm512_fmadd_ps(updated1, query_values, output_regs[1]);
-            const __m512 updated2 = _mm512_fmadd_ps(key_values, delta_regs[2],
-                                                    _mm512_mul_ps(_mm512_loadu_ps(state_row + 32), decay_values));
-            _mm512_storeu_ps(state_row + 32, updated2);
-            output_regs[2] = _mm512_fmadd_ps(updated2, query_values, output_regs[2]);
-            const __m512 updated3 = _mm512_fmadd_ps(key_values, delta_regs[3],
-                                                    _mm512_mul_ps(_mm512_loadu_ps(state_row + 48), decay_values));
-            _mm512_storeu_ps(state_row + 48, updated3);
-            output_regs[3] = _mm512_fmadd_ps(updated3, query_values, output_regs[3]);
-            const __m512 updated4 = _mm512_fmadd_ps(key_values, delta_regs[4],
-                                                    _mm512_mul_ps(_mm512_loadu_ps(state_row + 64), decay_values));
-            _mm512_storeu_ps(state_row + 64, updated4);
-            output_regs[4] = _mm512_fmadd_ps(updated4, query_values, output_regs[4]);
-            const __m512 updated5 = _mm512_fmadd_ps(key_values, delta_regs[5],
-                                                    _mm512_mul_ps(_mm512_loadu_ps(state_row + 80), decay_values));
-            _mm512_storeu_ps(state_row + 80, updated5);
-            output_regs[5] = _mm512_fmadd_ps(updated5, query_values, output_regs[5]);
-            const __m512 updated6 = _mm512_fmadd_ps(key_values, delta_regs[6],
-                                                    _mm512_mul_ps(_mm512_loadu_ps(state_row + 96), decay_values));
-            _mm512_storeu_ps(state_row + 96, updated6);
-            output_regs[6] = _mm512_fmadd_ps(updated6, query_values, output_regs[6]);
-            const __m512 updated7 = _mm512_fmadd_ps(key_values, delta_regs[7],
-                                                    _mm512_mul_ps(_mm512_loadu_ps(state_row + 112), decay_values));
-            _mm512_storeu_ps(state_row + 112, updated7);
-            output_regs[7] = _mm512_fmadd_ps(updated7, query_values, output_regs[7]);
+            float* ptr = state + static_cast<size_t>(row) * value_dim + col;
+            const __m512 k = _mm512_set1_ps(key[row]);
+            const __m512 q = _mm512_set1_ps(query[row]);
+            for (int i = 0; i < 8; ++i)
+            {
+                const __m512 v = _mm512_mul_ps(_mm512_loadu_ps(ptr + i * 16), d);
+                const __m512 updated = _mm512_fmadd_ps(k, acc[i], v);
+                _mm512_storeu_ps(ptr + i * 16, updated);
+                sum[i] = _mm512_fmadd_ps(updated, q, sum[i]);
+            }
         }
-        _mm512_storeu_ps(output + 0, _mm512_mul_ps(output_regs[0], scale_values));
-        _mm512_storeu_ps(output + 16, _mm512_mul_ps(output_regs[1], scale_values));
-        _mm512_storeu_ps(output + 32, _mm512_mul_ps(output_regs[2], scale_values));
-        _mm512_storeu_ps(output + 48, _mm512_mul_ps(output_regs[3], scale_values));
-        _mm512_storeu_ps(output + 64, _mm512_mul_ps(output_regs[4], scale_values));
-        _mm512_storeu_ps(output + 80, _mm512_mul_ps(output_regs[5], scale_values));
-        _mm512_storeu_ps(output + 96, _mm512_mul_ps(output_regs[6], scale_values));
-        _mm512_storeu_ps(output + 112, _mm512_mul_ps(output_regs[7], scale_values));
-        return;
+        for (int i = 0; i < 8; ++i)
+            _mm512_storeu_ps(output + col + i * 16, _mm512_mul_ps(sum[i], s));
     }
 
-    uint32_t column = 0;
-    for (; column + 16 <= value_dim; column += 16)
-        _mm512_storeu_ps(memory + column, zero);
-    for (; column < value_dim; ++column)
-        memory[column] = 0.0f;
-
-    // Pass 1: decay the state into the memory vector.  The state is only read
-    // here; the updated value is recomputed in pass 2 and written once.
-    for (uint32_t row = 0; row < key_dim; ++row)
+    for (size_t col = end; col < value_dim; col += 16)
     {
-        const float* state_row = state + static_cast<size_t>(row) * value_dim;
-        const __m512 key_values = _mm512_set1_ps(key[row]);
-        column = 0;
-        for (; column + 16 <= value_dim; column += 16)
+        const __mmask16 mask = static_cast<__mmask16>((1u << std::min<size_t>(16, value_dim - col)) - 1);
+        __m512 acc = _mm512_setzero_ps();
+        for (uint32_t row = 0; row < key_dim; ++row)
         {
-            const __m512 decayed = _mm512_mul_ps(_mm512_loadu_ps(state_row + column), decay_values);
-            _mm512_storeu_ps(memory + column,
-                             _mm512_fmadd_ps(decayed, key_values, _mm512_loadu_ps(memory + column)));
+            const float* ptr = state + static_cast<size_t>(row) * value_dim + col;
+            const __m512 v = _mm512_mul_ps(_mm512_maskz_loadu_ps(mask, ptr), d);
+            acc = _mm512_fmadd_ps(v, _mm512_set1_ps(key[row]), acc);
         }
-        for (; column < value_dim; ++column)
-            memory[column] += state_row[column] * decay * key[row];
+        const __m512 delta = _mm512_mul_ps(_mm512_sub_ps(_mm512_maskz_loadu_ps(mask, value + col), acc), b);
+        __m512 sum = _mm512_setzero_ps();
+        for (uint32_t row = 0; row < key_dim; ++row)
+        {
+            float* ptr = state + static_cast<size_t>(row) * value_dim + col;
+            const __m512 v = _mm512_mul_ps(_mm512_maskz_loadu_ps(mask, ptr), d);
+            const __m512 updated = _mm512_fmadd_ps(_mm512_set1_ps(key[row]), delta, v);
+            _mm512_mask_storeu_ps(ptr, mask, updated);
+            sum = _mm512_fmadd_ps(updated, _mm512_set1_ps(query[row]), sum);
+        }
+        _mm512_mask_storeu_ps(output + col, mask, _mm512_mul_ps(sum, s));
     }
-
-    column = 0;
-    for (; column + 16 <= value_dim; column += 16)
-        _mm512_storeu_ps(delta + column,
-                         _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(value + column),
-                                                     _mm512_loadu_ps(memory + column)),
-                                       beta_values));
-    for (; column < value_dim; ++column)
-        delta[column] = (value[column] - memory[column]) * beta;
-
-    column = 0;
-    for (; column + 16 <= value_dim; column += 16)
-        _mm512_storeu_ps(output + column, zero);
-    for (; column < value_dim; ++column)
-        output[column] = 0.0f;
-
-    // Pass 2: apply the rank-one update in place and project it onto the
-    // query vector.  Fusing both passes keeps the 16K-element state resident
-    // while dropping the per-key vector helper call overhead.
-    for (uint32_t row = 0; row < key_dim; ++row)
-    {
-        float* state_row = state + static_cast<size_t>(row) * value_dim;
-        const __m512 key_values = _mm512_set1_ps(key[row]);
-        const __m512 query_values = _mm512_set1_ps(query[row]);
-        column = 0;
-        for (; column + 16 <= value_dim; column += 16)
-        {
-            const __m512 updated = _mm512_fmadd_ps(key_values,
-                                                   _mm512_loadu_ps(delta + column),
-                                                   _mm512_mul_ps(_mm512_loadu_ps(state_row + column),
-                                                                 decay_values));
-            _mm512_storeu_ps(state_row + column, updated);
-            _mm512_storeu_ps(output + column,
-                             _mm512_fmadd_ps(updated,
-                                             query_values,
-                                             _mm512_loadu_ps(output + column)));
-        }
-        for (; column < value_dim; ++column)
-        {
-            const float updated = state_row[column] * decay + key[row] * delta[column];
-            state_row[column] = updated;
-            output[column] += updated * query[row];
-        }
-    }
-
-    column = 0;
-    for (; column + 16 <= value_dim; column += 16)
-        _mm512_storeu_ps(output + column, _mm512_mul_ps(_mm512_loadu_ps(output + column), scale_values));
-    for (; column < value_dim; ++column)
-        output[column] *= scale;
 }
 
 void avx512_gdn_conv4(float* state,

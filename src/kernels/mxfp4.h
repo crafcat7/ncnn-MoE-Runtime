@@ -28,6 +28,16 @@ NCNN_MOE_NODISCARD bool pack_gguf_mxfp4(Span<const uint8_t> blocks,
                                         Span<const uint8_t> scales,
                                         Span<uint8_t> destination) noexcept;
 
+// The largest E2M1 value is 6. Above exponent 252 a decoded weight can
+// overflow FP32 even when the product with a small input would be finite.
+inline bool mxfp4_fits_fp32(const uint8_t* scales, size_t count) noexcept
+{
+    uint8_t high = 0;
+    for (size_t i = 0; i < count; ++i)
+        high = scales[i] > high ? scales[i] : high;
+    return high <= 252;
+}
+
 // Decode one canonical 32-value MXFP4 block into Float32 values.
 void mxfp4_dequantize_block(const uint8_t* packed, uint8_t scale, float* output) noexcept;
 

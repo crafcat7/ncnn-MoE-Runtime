@@ -41,12 +41,6 @@ struct Mxfp4Scratch
     std::vector<Mxfp4Q8Batch> q8_inputs;
     std::vector<size_t> q8_input_owner;
     std::vector<Mxfp4Q8Batch> q8_activated;
-    std::vector<ActivationBuffer> unique_input;
-    std::vector<ActivationBuffer> unique_output;
-    std::vector<std::vector<uint32_t>> unique_row_maps;
-    std::vector<Mxfp4Task> effective_tasks;
-    std::vector<uint32_t> representatives;
-    std::vector<uint64_t> representative_hashes;
     std::vector<const Mxfp4Q8PackedMatrix*> gate_pack;
     std::vector<const Mxfp4Q8PackedMatrix*> down_pack;
 };

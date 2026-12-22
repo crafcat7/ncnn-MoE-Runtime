@@ -394,8 +394,6 @@ struct Forward
         {
             scratch.cache_requests.clear();
             scratch.decode_tasks.clear();
-            if (scratch.kernels)
-                scratch.kernels->effective_tasks.clear();
             batch->rows.clear();
             batch->gated_delta_entries.clear();
             batch->gated_delta_device_entries.clear();
