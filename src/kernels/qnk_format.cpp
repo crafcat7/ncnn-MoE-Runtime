@@ -1,6 +1,8 @@
 #include "qnk.h"
 
+#define NCNN_MOE_IQ_TABLES
 #include "iq_quants.h"
+#undef NCNN_MOE_IQ_TABLES
 #include "kernels/cpu/cpu_ops.h"
 #include "vector.h"
 #include "ncnn/moe/runtime.h"
@@ -460,24 +462,22 @@ static void dequantize_q5_0(const uint8_t* block, QnKOutput& output) noexcept
 #endif
 }
 
-static void dequantize_iq4_nl(const uint8_t* block, QnKOutput& output) noexcept
+static inline void dequantize_iq4(const uint8_t* values, float scale, QnKOutput& output, uint32_t offset) noexcept
 {
-    const float scale = load_f16(block);
-    const uint8_t* values = block + 2;
 #if defined(__aarch64__) || defined(_M_ARM64)
     const int8x16_t table = vld1q_s8(iq4_nl_values);
     const uint8x16_t packed = vld1q_u8(values);
     const int8x16_t low = vqtbl1q_s8(table, vandq_u8(packed, vdupq_n_u8(15)));
     const int8x16_t high = vqtbl1q_s8(table, vshrq_n_u8(packed, 4));
-    qnk_i8_to_f32(vget_low_s8(low), scale, 0.0f, false, output, 0);
-    qnk_i8_to_f32(vget_high_s8(low), scale, 0.0f, false, output, 8);
-    qnk_i8_to_f32(vget_low_s8(high), scale, 0.0f, false, output, 16);
-    qnk_i8_to_f32(vget_high_s8(high), scale, 0.0f, false, output, 24);
+    qnk_i8_to_f32(vget_low_s8(low), scale, 0.0f, false, output, offset);
+    qnk_i8_to_f32(vget_high_s8(low), scale, 0.0f, false, output, offset + 8);
+    qnk_i8_to_f32(vget_low_s8(high), scale, 0.0f, false, output, offset + 16);
+    qnk_i8_to_f32(vget_high_s8(high), scale, 0.0f, false, output, offset + 24);
 #else
     for (uint32_t index = 0; index < 16; ++index)
     {
-        output.output[index] = scale * static_cast<float>(iq4_nl_values[values[index] & 15u]);
-        output.output[index + 16] = scale * static_cast<float>(iq4_nl_values[values[index] >> 4]);
+        output.output[offset + index] = scale * static_cast<float>(iq4_nl_values[values[index] & 15u]);
+        output.output[offset + index + 16] = scale * static_cast<float>(iq4_nl_values[values[index] >> 4]);
     }
 #endif
 }
@@ -493,12 +493,7 @@ static void dequantize_iq4_xs(const uint8_t* block, QnKOutput& output) noexcept
         const uint32_t packed_scale = ((scales_low[group / 2] >> ((group & 1u) * 4)) & 15u)
                                       | (((scales_high >> (group * 2)) & 3u) << 4);
         const float group_scale = scale * static_cast<float>(static_cast<int>(packed_scale) - 32);
-        const uint8_t* packed = values + group * 16;
-        for (uint32_t index = 0; index < 16; ++index)
-        {
-            output.output[group * 32 + index] = group_scale * iq4_nl_values[packed[index] & 15u];
-            output.output[group * 32 + index + 16] = group_scale * iq4_nl_values[packed[index] >> 4];
-        }
+        dequantize_iq4(values + group * 16, group_scale, output, group * 32);
     }
 }
 
@@ -525,16 +520,11 @@ static void dequantize_q5_1(const uint8_t* block, QnKOutput& output) noexcept
 #endif
 }
 
-// IQ1/IQ2/IQ3, TQ1_0/TQ2_0, and Q1_0/Q2_0 block decoders using the codebooks in iq_quants.h.
+// Formats without a fused dot product use a temporary decoded block.
 static bool is_extended_qnk_dtype(DType dtype) noexcept
 {
     switch (dtype)
     {
-    case DType::IQ2XXS:
-    case DType::IQ2XS:
-    case DType::IQ2S:
-    case DType::IQ3XXS:
-    case DType::IQ3S:
     case DType::IQ1S:
     case DType::IQ1M:
     case DType::TQ1_0:
@@ -548,24 +538,31 @@ static bool is_extended_qnk_dtype(DType dtype) noexcept
 }
 
 // Grid entries pack eight byte codes into one little-endian 64-bit word.
-static uint8_t grid_u64_byte(uint64_t entry, uint32_t index) noexcept
-{
-    return static_cast<uint8_t>(entry >> (index * 8));
-}
-
 static int8_t grid_u64_signed_byte(uint64_t entry, uint32_t index) noexcept
 {
     return static_cast<int8_t>(static_cast<uint8_t>(entry >> (index * 8)));
 }
 
-static uint8_t grid_u32_byte(uint32_t entry, uint32_t index) noexcept
+// IQ2 and IQ3 share one sign bit per grid byte.
+static inline void dequantize_grid(uint64_t grid, uint8_t signs, float scale,
+                                   QnKOutput& output, uint32_t offset) noexcept
 {
-    return static_cast<uint8_t>(entry >> (index * 8));
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint8x8_t mask = vtst_u8(vdup_n_u8(signs), vld1_u8(kmask_iq2xs));
+    const int8x8_t v = vreinterpret_s8_u64(vcreate_u64(grid));
+    qnk_i8_to_f32(vbsl_s8(mask, vneg_s8(v), v), scale, 0.f, false, output, offset);
+#else
+    for (uint32_t i = 0; i < 8; ++i)
+    {
+        const float value = scale * static_cast<uint8_t>(grid >> (i * 8));
+        output.output[offset + i] = (signs & kmask_iq2xs[i]) ? -value : value;
+    }
+#endif
 }
 
 // dequantize_row_iq2_xxs: 2.0625 bpw, 32 blocks of 8 values, grid index in the
 // four low bytes and scale/signs in the high half of each 8-byte group.
-static void dequantize_iq2_xxs(const uint8_t* block, float* output) noexcept
+static void dequantize_iq2_xxs(const uint8_t* block, QnKOutput& output) noexcept
 {
     const float d = load_f16(block);
     for (uint32_t group = 0; group < qnk_block_elements / 32; ++group)
@@ -573,23 +570,18 @@ static void dequantize_iq2_xxs(const uint8_t* block, float* output) noexcept
         const uint8_t* aux = block + 2 + group * 8;
         const uint32_t scale_signs = load_u32(aux + 4);
         const float db = d * (0.5f + static_cast<float>(scale_signs >> 28)) * 0.25f;
-        float* destination = output + group * 32;
         for (uint32_t lane = 0; lane < 4; ++lane)
         {
             const uint64_t grid = iq2xxs_grid[aux[lane]];
             const uint8_t signs = ksigns_iq2xs[(scale_signs >> (7 * lane)) & 127u];
-            for (uint32_t index = 0; index < 8; ++index)
-            {
-                const float value = db * static_cast<float>(grid_u64_byte(grid, index));
-                destination[lane * 8 + index] = (signs & kmask_iq2xs[index]) != 0 ? -value : value;
-            }
+            dequantize_grid(grid, signs, db, output, group * 32 + lane * 8);
         }
     }
 }
 
 // dequantize_row_iq2_xs: 2.3125 bpw, one 9-bit grid index and 7 sign bits per
 // 8-value group; two groups share the nibble scale of their 32-value block.
-static void dequantize_iq2_xs(const uint8_t* block, float* output) noexcept
+static void dequantize_iq2_xs(const uint8_t* block, QnKOutput& output) noexcept
 {
     const float d = load_f16(block);
     const uint8_t* qs = block + 2;
@@ -598,25 +590,20 @@ static void dequantize_iq2_xs(const uint8_t* block, float* output) noexcept
     {
         const float db0 = d * (0.5f + static_cast<float>(scales[group] & 0x0fu)) * 0.25f;
         const float db1 = d * (0.5f + static_cast<float>(scales[group] >> 4)) * 0.25f;
-        float* destination = output + group * 32;
         for (uint32_t lane = 0; lane < 4; ++lane)
         {
             const uint16_t code = load_u16(qs + (group * 4 + lane) * 2);
             const uint64_t grid = iq2xs_grid[code & 511u];
             const uint8_t signs = ksigns_iq2xs[code >> 9];
             const float db = lane < 2 ? db0 : db1;
-            for (uint32_t index = 0; index < 8; ++index)
-            {
-                const float value = db * static_cast<float>(grid_u64_byte(grid, index));
-                destination[lane * 8 + index] = (signs & kmask_iq2xs[index]) != 0 ? -value : value;
-            }
+            dequantize_grid(grid, signs, db, output, group * 32 + lane * 8);
         }
     }
 }
 
 // dequantize_row_iq2_s: 2.5625 bpw, 8-bit grid index with the two high bits in
 // the block's qh byte and explicit sign bytes after the 32 grid indices.
-static void dequantize_iq2_s(const uint8_t* block, float* output) noexcept
+static void dequantize_iq2_s(const uint8_t* block, QnKOutput& output) noexcept
 {
     const float d = load_f16(block);
     const uint8_t* qs = block + 2;
@@ -627,18 +614,13 @@ static void dequantize_iq2_s(const uint8_t* block, float* output) noexcept
     {
         const float db0 = d * (0.5f + static_cast<float>(scales[group] & 0x0fu)) * 0.25f;
         const float db1 = d * (0.5f + static_cast<float>(scales[group] >> 4)) * 0.25f;
-        float* destination = output + group * 32;
         for (uint32_t lane = 0; lane < 4; ++lane)
         {
             const uint32_t code = qs[lane] | ((static_cast<uint32_t>(qh[group]) << (8 - 2 * lane)) & 0x300u);
             const uint64_t grid = iq2s_grid[code];
             const uint8_t sign_bits = signs[lane];
             const float db = lane < 2 ? db0 : db1;
-            for (uint32_t index = 0; index < 8; ++index)
-            {
-                const float value = db * static_cast<float>(grid_u64_byte(grid, index));
-                destination[lane * 8 + index] = (sign_bits & kmask_iq2xs[index]) != 0 ? -value : value;
-            }
+            dequantize_grid(grid, sign_bits, db, output, group * 32 + lane * 8);
         }
         qs += 4;
         signs += 4;
@@ -647,7 +629,7 @@ static void dequantize_iq2_s(const uint8_t* block, float* output) noexcept
 
 // dequantize_row_iq3_xxs: 3.0625 bpw, two 8-bit grid lookups (4 values each)
 // and one 7-bit sign mask per 8-value group.
-static void dequantize_iq3_xxs(const uint8_t* block, float* output) noexcept
+static void dequantize_iq3_xxs(const uint8_t* block, QnKOutput& output) noexcept
 {
     const float d = load_f16(block);
     const uint8_t* qs = block + 2;
@@ -656,19 +638,12 @@ static void dequantize_iq3_xxs(const uint8_t* block, float* output) noexcept
     {
         const uint32_t packed = load_u32(scales_and_signs + group * 4);
         const float db = d * (0.5f + static_cast<float>(packed >> 28)) * 0.5f;
-        float* destination = output + group * 32;
         for (uint32_t lane = 0; lane < 4; ++lane)
         {
             const uint8_t signs = ksigns_iq2xs[(packed >> (7 * lane)) & 127u];
             const uint32_t grid1 = iq3xxs_grid[qs[group * 8 + lane * 2]];
             const uint32_t grid2 = iq3xxs_grid[qs[group * 8 + lane * 2 + 1]];
-            for (uint32_t index = 0; index < 4; ++index)
-            {
-                const float first = db * static_cast<float>(grid_u32_byte(grid1, index));
-                const float second = db * static_cast<float>(grid_u32_byte(grid2, index));
-                destination[lane * 8 + index] = (signs & kmask_iq2xs[index]) != 0 ? -first : first;
-                destination[lane * 8 + index + 4] = (signs & kmask_iq2xs[index + 4]) != 0 ? -second : second;
-            }
+            dequantize_grid(grid1 | (static_cast<uint64_t>(grid2) << 32), signs, db, output, group * 32 + lane * 8);
         }
     }
 }
@@ -676,7 +651,7 @@ static void dequantize_iq3_xxs(const uint8_t* block, float* output) noexcept
 // dequantize_row_iq3_s: 3.4375 bpw, a 9-bit grid index (8 bits in qs plus one
 // qh bit per lookup) and explicit sign bytes; the 4-bit scales are shared by
 // two consecutive 32-value groups.
-static void dequantize_iq3_s(const uint8_t* block, float* output) noexcept
+static void dequantize_iq3_s(const uint8_t* block, QnKOutput& output) noexcept
 {
     const float d = load_f16(block);
     const uint8_t* qs = block + 2;
@@ -695,7 +670,6 @@ static void dequantize_iq3_s(const uint8_t* block, float* output) noexcept
             const uint8_t* half_qs = qs + pair * 16 + half * 8;
             const uint8_t* half_signs = signs + pair * 8 + half * 4;
             const float db = half == 0 ? db0 : db1;
-            float* destination = output + (pair * 2 + half) * 32;
             for (uint32_t lane = 0; lane < 4; ++lane)
             {
                 const uint32_t code1 = half_qs[lane * 2] | ((static_cast<uint32_t>(high) << (8 - 2 * lane)) & 0x100u);
@@ -703,13 +677,8 @@ static void dequantize_iq3_s(const uint8_t* block, float* output) noexcept
                 const uint32_t grid1 = iq3s_grid[code1];
                 const uint32_t grid2 = iq3s_grid[code2];
                 const uint8_t sign_bits = half_signs[lane];
-                for (uint32_t index = 0; index < 4; ++index)
-                {
-                    const float first = db * static_cast<float>(grid_u32_byte(grid1, index));
-                    const float second = db * static_cast<float>(grid_u32_byte(grid2, index));
-                    destination[lane * 8 + index] = (sign_bits & kmask_iq2xs[index]) != 0 ? -first : first;
-                    destination[lane * 8 + index + 4] = (sign_bits & kmask_iq2xs[index + 4]) != 0 ? -second : second;
-                }
+                dequantize_grid(grid1 | (static_cast<uint64_t>(grid2) << 32), sign_bits, db,
+                                output, (pair * 2 + half) * 32 + lane * 8);
             }
         }
     }
@@ -863,11 +832,6 @@ static void dequantize_extended_qnk(DType dtype, const uint8_t* block, float* ou
 {
     switch (dtype)
     {
-    case DType::IQ2XXS: dequantize_iq2_xxs(block, output); break;
-    case DType::IQ2XS: dequantize_iq2_xs(block, output); break;
-    case DType::IQ2S: dequantize_iq2_s(block, output); break;
-    case DType::IQ3XXS: dequantize_iq3_xxs(block, output); break;
-    case DType::IQ3S: dequantize_iq3_s(block, output); break;
     case DType::IQ1S: dequantize_iq1_s(block, output); break;
     case DType::IQ1M: dequantize_iq1_m(block, output); break;
     case DType::TQ1_0: dequantize_tq1_0(block, output); break;
@@ -974,9 +938,6 @@ static inline float forward_qnk(DType dtype,
 {
     if (is_extended_qnk_dtype(dtype))
     {
-        // The grid-family decoders are scalar and write exactly
-        // qnk_block_size() values (256, 128 or 64); their dot product uses the
-        // shared float kernel because there is no fused per-ISA variant yet.
         alignas(64) float decoded[qnk_block_elements];
         const uint32_t block_size = qnk_block_size(dtype);
         float* destination = output != nullptr ? output : decoded;
@@ -1007,11 +968,16 @@ static inline float forward_qnk(DType dtype,
     case DType::Q6K: dequantize_q6(block, local); break;
     case DType::Q8K: dequantize_q8(block, local); break;
     case DType::Q8_0: dequantize_q8_0(block, local); break;
-    case DType::IQ4NL: dequantize_iq4_nl(block, local); break;
+    case DType::IQ4NL: dequantize_iq4(block + 2, load_f16(block), local, 0); break;
     case DType::Q5_1: dequantize_q5_1(block, local); break;
     case DType::Q4_0:
     case DType::Q4_1: dequantize_q4(dtype, block, local); break;
     case DType::Q5_0: dequantize_q5_0(block, local); break;
+    case DType::IQ2XXS: dequantize_iq2_xxs(block, local); break;
+    case DType::IQ2XS: dequantize_iq2_xs(block, local); break;
+    case DType::IQ2S: dequantize_iq2_s(block, local); break;
+    case DType::IQ3XXS: dequantize_iq3_xxs(block, local); break;
+    case DType::IQ3S: dequantize_iq3_s(block, local); break;
     case DType::IQ4XS: dequantize_iq4_xs(block, local); break;
     case DType::NvFp4: dequantize_nvfp4(block, local); break;
     default:
@@ -1034,32 +1000,16 @@ void qnk_dequantize_block(DType dtype, const uint8_t* block, float* output) noex
 {
     if (!block || !output || !is_qnk_dtype(dtype))
         return;
-    if (qnk_block_size(dtype) == 32
-        && (cpu_backend_caps().active_isa_flags & (CpuIsaX86Avx2Fma | CpuIsaX86Avx512)) != 0)
+    const CpuMicroOps& ops = cpu_micro_ops();
+    const uint32_t size = qnk_block_size(dtype);
+    if (size == 32 && ops.qnk_dequantize_block_32)
     {
-        // The small-block decoders are installed by the AVX2 registration; an
-        // AVX-512-only dispatch table can leave the slot empty, so fall through
-        // to the scalar decoder instead of calling a null pointer.
-        if (cpu_micro_ops().qnk_dequantize_block_32 != nullptr)
-        {
-            cpu_micro_ops().qnk_dequantize_block_32(dtype, block, output);
-            return;
-        }
-    }
-    if (qnk_block_size(dtype) == qnk_block_elements)
-    {
-        const CpuMicroOps& ops = cpu_micro_ops();
-        if (ops.qnk_dequantize_block_256 != nullptr && ops.qnk_dequantize_block_256(dtype, block, output))
-            return;
-    }
-    if (dtype == DType::Q6K)
-    {
-        QnKOutput destination;
-        destination.output = output;
-        destination.input = nullptr;
-        dequantize_q6(block, destination);
+        ops.qnk_dequantize_block_32(dtype, block, output);
         return;
     }
+    if (size == qnk_block_elements && ops.qnk_dequantize_block_256
+        && ops.qnk_dequantize_block_256(dtype, block, output))
+        return;
     forward_qnk(dtype, block, nullptr, output);
 }
 
@@ -1081,31 +1031,17 @@ float qnk_dot_block(DType dtype, const uint8_t* block, const float* input) noexc
         qnk_dequantize_block(dtype, block, decoded.data());
         return float_dot(decoded.data(), input, static_cast<uint32_t>(decoded.size()));
     }
-    if (qnk_block_size(dtype) == 32)
-    {
-        if (has_x86_simd && ops.qnk_dot_row != nullptr)
-            return ops.qnk_dot_row(dtype, block, 0, 1, input);
-        if (has_arm_neon)
-            return forward_qnk(dtype, block, input, nullptr);
-        if (ops.qnk_dot_block != nullptr)
-            return ops.qnk_dot_block(dtype, block, input);
-    }
-    else if (qnk_block_size(dtype) == qnk_block_elements && has_x86_simd)
-    {
-        // Every native 256-value format now has a fused float dot; the block
-        // decoders still handle anything an older dispatch table left out.
-        if (ops.qnk_dot_block != nullptr)
-            return ops.qnk_dot_block(dtype, block, input);
-    }
-    if (has_arm_neon
-        && (dtype == DType::Q2K || dtype == DType::Q3K || dtype == DType::Q4K
-            || dtype == DType::Q5K || dtype == DType::Q6K || dtype == DType::Q8K))
-    {
+    if (has_arm_neon)
         return forward_qnk(dtype, block, input, nullptr);
-    }
-    // Q1_0 (128) and Q2_0 (64) have narrower blocks than the 256-value scratch
-    // tile; both the decode destination and the dot length follow the dtype.
+
     const uint32_t block_size = qnk_block_size(dtype);
+    if (block_size == 32 && has_x86_simd && ops.qnk_dot_row)
+        return ops.qnk_dot_row(dtype, block, 0, 1, input);
+    if (ops.qnk_dot_block && (block_size == 32 || (block_size == qnk_block_elements && has_x86_simd)))
+        return ops.qnk_dot_block(dtype, block, input);
+
+    // Q1_0 (128) and Q2_0 (64) have narrower blocks than the 256-value scratch
+    // tile. Both the decoder and the dot product use the block size.
     alignas(64) float decoded[qnk_block_elements];
     qnk_dequantize_block(dtype, block, decoded);
     return float_dot(decoded, input, block_size);

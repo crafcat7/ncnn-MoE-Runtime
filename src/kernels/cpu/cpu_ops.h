@@ -129,6 +129,7 @@ struct CpuMicroOps
                        float output_scale,
                        uint32_t count) noexcept = nullptr;
 
+    // Each head updates its own [key][value] state in place.
     void (*gdn_step)(float* state,
                      const float* key,
                      const float* query,
@@ -138,8 +139,6 @@ struct CpuMicroOps
                      float decay,
                      float beta,
                      float scale,
-                     float* memory,
-                     float* delta,
                      float* output) noexcept = nullptr;
     void (*gdn_conv4)(float* state,
                       float* values,

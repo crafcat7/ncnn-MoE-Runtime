@@ -90,6 +90,11 @@ inline bool allow_openmp_parallel_region() noexcept
 #endif
 }
 
+#if defined(__APPLE__)
+bool gemm_blas(const TensorData& w, const ActivationBuffer& x, ActivationBuffer& y,
+               int threads, uint32_t first, uint32_t count, ActivationBuffer* up = nullptr);
+#endif
+
 bool float32_linear_gemm_tile_into(const TensorData& matrix,
                                    const ActivationBuffer& input,
                                    ActivationBuffer& output,

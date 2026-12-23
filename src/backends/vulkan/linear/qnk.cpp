@@ -40,6 +40,8 @@ namespace moe {
 
 // --- QnK pipeline & layout helpers -------------------------------------------
 
+const Span<const char> qnk_gemm = qnk_expert_gemm_shader;
+
 // Formats whose 256-value block decode supports two outputs per subgroup.
 static uint32_t qnk_output_columns_per_subgroup(DType dtype, uint32_t input_columns,
                                                 uint32_t output_columns, bool permuted_input,
@@ -880,22 +882,27 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
             if (format >= 0 && plain_blocks && allow_decode_prefill && !fp32_tile
                 && !implementation.decode_matrix_f16_pipeline && device->info.support_fp16_arithmetic()
                 && has_flag(implementation.optimization_flags, OptimizationVulkanDenseDecodeF16)
-                && input_columns % 256 == 0 && output_columns % 2 == 0 && !implementation.columns_offset)
+                && input_columns % 256 == 0 && output_columns % 2 == 0
+                && (!implementation.columns_offset || decode_type))
             {
                 // Reuse the bank decoder without materializing an FP16 matrix.
                 const auto& ctx = implementation.vulkan_context;
                 ncnn::vk_specialization_type spec[1] = {};
                 spec[0].u32 = static_cast<uint32_t>(format);
                 // Bank variants always include a nonzero workgroup size in the high bits.
-                const uint64_t key = spec[0].u32;
-                if (supports_workgroup(device->info, 128, qnk_prefill_shared_bytes(64)))
+                const bool permuted = implementation.columns_offset != 0;
+                const uint64_t key = spec[0].u32 | (permuted ? 8u : 0u);
+                const uint32_t words = permuted ? 2 : 1;
+                if (supports_workgroup(device->info, 128, words * qnk_prefill_shared_bytes(64)))
                     (void)create_pipeline_prefixed(ctx, qnk_expert_gemm_shader, sizeof(qnk_expert_gemm_shader) - 1,
-                                                   "#define NCNN_QNK_DENSE\n", implementation.option, 0, key, 128,
+                                                   permuted ? "#define NCNN_QNK_PERMUTED\n" : "#define NCNN_QNK_DENSE\n",
+                                                   implementation.option, 0, key, 128,
                                                    implementation.block_gemm, spec);
                 if (((output_columns + 63) / 64 < ctx->device_parallelism() || !implementation.block_gemm)
-                    && supports_workgroup(device->info, 128, qnk_prefill_shared_bytes(32)))
+                    && supports_workgroup(device->info, 128, words * qnk_prefill_shared_bytes(32)))
                     (void)create_pipeline_prefixed(ctx, qnk_expert_gemm_shader, sizeof(qnk_expert_gemm_shader) - 1,
-                                                   "#define NCNN_QNK_DENSE\n#define BN 32u\n#define WN 16u\n",
+                                                   permuted ? "#define NCNN_QNK_PERMUTED\n#define BN 32u\n#define WN 16u\n"
+                                                            : "#define NCNN_QNK_DENSE\n#define BN 32u\n#define WN 16u\n",
                                                    implementation.option, 0, key + 4, 128, implementation.block_gemm_small, spec);
                 // Below one 64x32 tile per compute unit the row kernel is faster.
                 implementation.block_min_outputs = static_cast<uint64_t>(ctx->device_parallelism()) * 64 * 32;
@@ -1125,8 +1132,8 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
         }
     }
 
-    // Block GEMM requires contiguous input and no residual epilogue.
-    if (rows >= 64u && (op.block_gemm || op.block_gemm_small) && !bf16_out && res == nullptr
+    // The caller adds the residual when the projection leaves res_fused false.
+    if (rows >= 64u && (op.block_gemm || op.block_gemm_small) && !bf16_out
         && static_cast<uint64_t>(rows) * op.output_columns >= op.block_min_outputs
         && input.dims == 2 && input.elemsize == sizeof(float) && input.elempack == 1
         && input.w == static_cast<int>(op.input_columns)
@@ -1144,7 +1151,7 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
         constants[4].u32 = op.input_columns;
         constants[5].u32 = stride;
         constants[6].u32 = offset;
-        constants[7].u32 = op.columns_offset != 0 ? 1u : 0u;
+        constants[7].u32 = op.columns_offset / sizeof(uint32_t);
         const uint32_t n_tiles = (rows + 63u) / 64u;
         const uint32_t m_tiles = (op.output_columns + 63u) / 64u;
         const bool q8 = qnk_storage_type(op.dtype) == DType::Q8_0;
@@ -1153,7 +1160,7 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
                                || static_cast<uint64_t>(n_tiles) * m_tiles < op.vulkan_context->device_parallelism());
         // Q8 halves the output tile, Qn_K halves the token tile.
         record_dispatch(command, small ? op.block_gemm_small : op.block_gemm,
-                        {op.quantized, input, output, op.columns_offset ? op.columns : op.bias},
+                        {op.quantized, input, output, q8 && op.columns_offset ? op.columns : op.bias},
                         {0, 1, 0, 0}, constants,
                         small && q8 ? (op.output_columns + 31u) / 32u : m_tiles,
                         small && !q8 ? (rows + 31u) / 32u : n_tiles);

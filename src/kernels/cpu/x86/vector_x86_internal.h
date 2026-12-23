@@ -140,8 +140,6 @@ void avx512_gdn_step(float* state,
                      float decay,
                      float beta,
                      float scale,
-                     float* memory,
-                     float* delta,
                      float* output) noexcept;
 void avx512_gdn_conv4(float* state,
                       float* values,

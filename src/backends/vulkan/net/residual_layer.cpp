@@ -1243,8 +1243,17 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             const bool decode = bank && tokens.size() <= GatedResidualWorkspace_vulkan::direct_bank_rows;
             const ncnn::VkMat* shared = impl.shared_ffn ? &shared_output : nullptr;
             ncnn::VkMat combined;
-            if (decode && !bank->record(normalized, cur.router.selected, options.top_k, combined, previous.validation, cmd, buffers, shared, nullptr, nullptr, scratch))
-                return fail("Expert bank recording");
+            // A failed packed binding needs the attention buffers to retire
+            // before the expert allocations. Otherwise keep both in one command.
+            const bool split = bank && !decode && impl.packed && !scratch;
+            uint32_t bank_dispatches = 0;
+            if (bank && !split)
+            {
+                bank_dispatches = bank->record(normalized, cur.router.selected, options.top_k, combined,
+                                               previous.validation, cmd, buffers, shared, nullptr, !decode, scratch);
+                if (!bank_dispatches && decode)
+                    return fail("Expert bank recording");
+            }
 
             ncnn::VkMat normalized_staging;
             if (host_input)
@@ -1258,7 +1267,8 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             }
 
             const uint32_t selected_columns = cur.router.selected.w;
-            if (!decode
+            const bool download = combined.empty();
+            if (download
                 && (!prepare_staging_batch(slot.download, tokens.size(), selected_columns, slot.staging_allocator)
                     || !record_staging_download(cur.router.selected, tokens.size(), selected_columns,
                                                 slot.download, cmd, impl.context->device(), impl.router->option())))
@@ -1315,46 +1325,38 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
 
             try
             {
-                if (!decode)
+                if (download)
                 {
                     auto decoded = Router_vulkan::decode_selected(slot.download, options, routes);
                     if (!decoded)
                         return fail_publication("invalid GPU route selection");
-
-                    // The route download already waited for this slot. Retire
-                    // its private scratch before grouped GEMM, but keep the
-                    // state tickets and the selection's backing until commit.
-                    if (bank)
+                }
+                if (split)
+                {
+                    if (cmd.reset() != 0)
+                        return fail_publication("prefill command reset");
+                    auto selected = std::move(cur.router.selected);
+                    if (impl.delta)
+                        cur.delta.release_scratch();
+                    else
+                        cur.qsa.release_scratch();
+                    cur.router.clear();
+                    buffers.clear();
+                    // The expert inputs, residual and FFN injection have separate owners.
+                    for (auto* mat : {&input, &cross_normalized, &attention_input, &attention_inject, &attention_output,
+                                      &ffn_normalized, &packed_gpu, &packed_staging, &ple_norm, &ple_key, &ple_query,
+                                      &ple_value, &gated, &conv_input})
+                        mat->release();
+                    rearm_read(normalized);
+                    rearm_read(selected);
+                    rearm_read(shared_output);
+                    bank_dispatches = bank->record(normalized, selected, options.top_k, combined,
+                                                   previous.validation, cmd, buffers, shared, nullptr, true);
+                    if (bank_dispatches)
                     {
-                        if (cmd.reset() != 0)
-                            return fail_publication("prefill command reset");
-                        auto selected = std::move(cur.router.selected);
-                        if (!scratch && impl.packed)
-                        {
-                            if (impl.delta)
-                                cur.delta.release_scratch();
-                            else
-                                cur.qsa.release_scratch();
-                            cur.router.clear();
-                            buffers.clear();
-                            // Drop the local references too. The expert inputs,
-                            // residual and FFN injection have separate owners.
-                            for (auto* mat : {&input, &cross_normalized, &attention_input, &attention_inject, &attention_output,
-                                              &ffn_normalized, &packed_gpu, &packed_staging, &ple_norm, &ple_key, &ple_query,
-                                              &ple_value, &gated, &conv_input})
-                                mat->release();
-                        }
-                        rearm_read(normalized);
-                        rearm_read(selected);
-                        rearm_read(shared_output);
-                        if (bank->record(normalized, selected, options.top_k, combined,
-                                         previous.validation, cmd, buffers, shared, nullptr, &routes, scratch))
-                        {
-                            if (submit_wait(cmd, impl.context->device()) != 0)
-                                return fail_publication("Expert bank prefill");
-                            ++impl.context->runtime_state().compute_submissions;
-                            uploads += 2;
-                        }
+                        if (submit_wait(cmd, impl.context->device()) != 0)
+                            return fail_publication("Expert bank prefill");
+                        ++impl.context->runtime_state().compute_submissions;
                     }
                 }
 
@@ -1434,10 +1436,9 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             auto& counters = impl.context->runtime_state();
             ++counters.compute_submissions;
             counters.batch_uploads += uploads;
-            counters.batch_downloads += !decode + (host_input != nullptr);
-            if (!previous.combined.empty())
-                counters.dispatches += 3;
-            counters.dispatches += previous_dispatches + (impl.ple.enabled() ? 25 : 17) + shared_stats.dispatches;
+            counters.batch_downloads += download + (host_input != nullptr);
+            counters.dispatches += previous_dispatches + (impl.ple.enabled() ? 25 : 17)
+                                   + shared_stats.dispatches + bank_dispatches;
             counters.int4_dispatches += shared_stats.int4_dispatches;
             return true;
         }();

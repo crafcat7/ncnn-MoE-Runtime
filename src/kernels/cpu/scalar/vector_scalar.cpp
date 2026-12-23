@@ -547,41 +547,40 @@ static void scalar_gdn_step(float* state,
                             float decay,
                             float beta,
                             float scale,
-                            float* memory,
-                            float* delta,
                             float* output) noexcept
 {
-    for (uint32_t column = 0; column < value_dim; ++column)
-        memory[column] = 0.0f;
-    for (uint32_t row = 0; row < key_dim; ++row)
-    {
-        const float* state_row = state + static_cast<size_t>(row) * value_dim;
-        const float key_value = key[row];
-        for (uint32_t column = 0; column < value_dim; ++column)
+    // Keep a block of value columns in registers across both state sweeps.
+    // The key reduction order and the persistent [key][value] layout stay fixed.
+    const uint32_t block = 32;
+    const auto step = [&](uint32_t col, uint32_t n) {
+        float acc[block] = {};
+        float sum[block] = {};
+        for (uint32_t row = 0; row < key_dim; ++row)
         {
-            const float decayed = state_row[column] * decay;
-            memory[column] += decayed * key_value;
+            const float* ptr = state + static_cast<size_t>(row) * value_dim + col;
+            for (uint32_t i = 0; i < n; ++i)
+                acc[i] += (ptr[i] * decay) * key[row];
         }
-    }
-    for (uint32_t column = 0; column < value_dim; ++column)
-    {
-        delta[column] = (value[column] - memory[column]) * beta;
-        output[column] = 0.0f;
-    }
-    for (uint32_t row = 0; row < key_dim; ++row)
-    {
-        float* state_row = state + static_cast<size_t>(row) * value_dim;
-        const float key_value = key[row];
-        const float query_value = query[row];
-        for (uint32_t column = 0; column < value_dim; ++column)
+        for (uint32_t i = 0; i < n; ++i)
+            acc[i] = (value[col + i] - acc[i]) * beta;
+        for (uint32_t row = 0; row < key_dim; ++row)
         {
-            const float updated = state_row[column] * decay + key_value * delta[column];
-            state_row[column] = updated;
-            output[column] += updated * query_value;
+            float* ptr = state + static_cast<size_t>(row) * value_dim + col;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                const float updated = ptr[i] * decay + key[row] * acc[i];
+                ptr[i] = updated;
+                sum[i] += updated * query[row];
+            }
         }
-    }
-    for (uint32_t column = 0; column < value_dim; ++column)
-        output[column] *= scale;
+        for (uint32_t i = 0; i < n; ++i)
+            output[col + i] = sum[i] * scale;
+    };
+    const uint32_t end = value_dim / block * block;
+    for (uint32_t col = 0; col < end; col += block)
+        step(col, block);
+    if (end < value_dim)
+        step(end, value_dim - end);
 }
 
 static void scalar_float_weighted_scale(float* output, const float* input, const float* weight, float scale, float weight_offset, uint32_t count) noexcept

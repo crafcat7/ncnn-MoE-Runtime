@@ -2,6 +2,7 @@
 #include "attention_internal.h"
 
 #include "engine/cpu.h"
+#include "cpu/cpu_ops.h"
 #include "fastmath.h"
 #include "ops.h"
 #include "bfloat16.h"
@@ -526,6 +527,18 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
     {
         return Error{ErrorCode::InternalError, "QSA key cache is out of sync after append"};
     }
+    if (cache.token_count > std::numeric_limits<uint32_t>::max())
+        return Error{ErrorCode::InvalidModel, "QSA key index exceeds uint32 storage"};
+
+    // The tail is always visible. When all complete blocks fit, ordinary
+    // causal attention already covers the entire selection.
+    qsa.indices.clear();
+    if (stored_complete_blocks <= plan.index_top_k)
+    {
+        qsa.offsets.clear();
+        return {};
+    }
+
     apply_head_rms_norm(qsa.query_key, plan.index_head_count,
                         plan.index_head_dimension,
                         weights.at(plan.qsa_query_norm_weight), plan.norm_epsilon,
@@ -543,8 +556,6 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
         }
     }
 
-    if (cache.token_count > std::numeric_limits<uint32_t>::max())
-        return Error{ErrorCode::InvalidModel, "QSA key index exceeds uint32 storage"};
     const uint64_t maximum_selected_per_query = static_cast<uint64_t>(plan.index_top_k) * plan.compression_ratio
                                                 + plan.compression_ratio - 1;
     if (maximum_selected_per_query > std::numeric_limits<size_t>::max()
@@ -555,21 +566,29 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
     {
         return Error{ErrorCode::InvalidModel, "QSA selection storage size overflows"};
     }
-    qsa.offsets.assign(qsa.query_key.rows() + 1, 0);
-    qsa.indices.clear();
+    qsa.offsets.resize(qsa.query_key.rows() + 1);
     qsa.indices.reserve(qsa.query_key.rows()
                         * static_cast<size_t>(maximum_selected_per_query));
     const float scale = 1.0f / std::sqrt(static_cast<float>(plan.index_head_dimension));
+    const auto dot = cpu_micro_ops().float_dot;
     std::vector<std::pair<float, uint32_t>>& scores = qsa.scores;
+    scores.resize(static_cast<size_t>(stored_complete_blocks));
     for (size_t query_index = 0; query_index < qsa.query_key.rows(); ++query_index)
     {
+        qsa.offsets[query_index] = qsa.indices.size();
         const uint64_t query_position = position_offset + query_index;
         const uint64_t visible_count = query_position < cache.start_position
                                            ? 0
                                            : std::min<uint64_t>(cache.token_count,
                                                                 query_position - cache.start_position + 1);
         const uint64_t complete_blocks = visible_count / plan.compression_ratio;
-        scores.clear();
+        if (complete_blocks <= plan.index_top_k)
+        {
+            for (uint32_t token = 0; token < visible_count; ++token)
+                qsa.indices.push_back(token);
+            continue;
+        }
+        const float* query = qsa.query_key.row(query_index);
         for (uint32_t block = 0; block < complete_blocks; ++block)
         {
             const float* pooled = cache.qsa->block_keys.data()
@@ -577,23 +596,22 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
             float score = 0.0f;
             for (uint32_t head = 0; head < plan.index_head_count; ++head)
             {
-                const float* query = qsa.query_key.row(query_index)
-                                     + static_cast<size_t>(head) * plan.index_head_dimension;
-                score += std::max(0.0f,
-                                  float_dot(query, pooled,
-                                            plan.index_head_dimension));
+                const float* q = query + static_cast<size_t>(head) * plan.index_head_dimension;
+                score += std::max(0.0f, dot(q, pooled, plan.index_head_dimension));
             }
-            scores.emplace_back(score * scale, block);
+            scores[block] = std::make_pair(score * scale, block);
         }
-        const size_t selected_count = std::min<size_t>(plan.index_top_k, scores.size());
-        std::partial_sort(scores.begin(), scores.begin() + selected_count, scores.end(),
-                          [](const std::pair<float, uint32_t>& left, const std::pair<float, uint32_t>& right) {
-                              if (left.first != right.first)
-                                  return left.first > right.first;
-                              return left.second < right.second;
-                          });
-        const size_t selection_begin = qsa.indices.size();
-        for (size_t index = 0; index < selected_count; ++index)
+        // Select by score, then order the blocks once before expanding them.
+        const auto end = scores.begin() + plan.index_top_k;
+        std::nth_element(scores.begin(), end, scores.begin() + complete_blocks,
+                         [](const std::pair<float, uint32_t>& a, const std::pair<float, uint32_t>& b) {
+                             return a.first != b.first ? a.first > b.first : a.second < b.second;
+                         });
+        std::sort(scores.begin(), end,
+                  [](const std::pair<float, uint32_t>& a, const std::pair<float, uint32_t>& b) {
+                      return a.second < b.second;
+                  });
+        for (size_t index = 0; index < plan.index_top_k; ++index)
         {
             const uint64_t first_token = static_cast<uint64_t>(scores[index].second)
                                          * plan.compression_ratio;
@@ -608,11 +626,8 @@ static Result<void> prepare_qsa_selection(const WeightStore& weights,
         {
             qsa.indices.push_back(static_cast<uint32_t>(token));
         }
-        std::sort(qsa.indices.begin() + selection_begin,
-                  qsa.indices.end());
-        qsa.offsets[query_index + 1] = qsa.indices.size();
     }
-    scores.clear();
+    qsa.offsets.back() = qsa.indices.size();
     return {};
 }
 

@@ -1469,10 +1469,12 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
 
                 if (target.shared && !target.shared->record(current.normalized, current.output, *cmd, current.storage, current.ffn_statistics))
                     return fail("cannot record resident shared Expert");
-                if (!model.gpu_expert_banks[layer]->record(current.normalized, current.router_work.selected,
-                                                           current.options.top_k, hidden, pool->validation, *cmd, current.storage,
-                                                           target.shared ? &current.output : nullptr, &current.residual))
+                const uint32_t count = model.gpu_expert_banks[layer]->record(current.normalized, current.router_work.selected,
+                                                                             current.options.top_k, hidden, pool->validation, *cmd, current.storage,
+                                                                             target.shared ? &current.output : nullptr, &current.residual);
+                if (!count)
                     return fail("cannot record resident indexed Expert bank");
+                current.ffn_statistics.dispatches += count;
             }
 
             const bool download = end == limit && produce_logits;
@@ -1494,7 +1496,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             for (auto& pending : pool->work)
             {
                 const auto& target = *pending->target;
-                if (const char* reason = pending->commit(target.head ? 0 : (target.dense ? 1 : 6)))
+                if (const char* reason = pending->commit(target.head ? 0 : (target.dense ? 1 : 3)))
                     return fail(reason);
             }
             auto& counters = context->runtime_state();

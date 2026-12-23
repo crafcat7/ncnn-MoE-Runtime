@@ -10,6 +10,10 @@
 #include <memory>
 #include <new>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 namespace ncnn {
 namespace moe {
 
@@ -108,18 +112,37 @@ void mxfp4_dequantize_block(const uint8_t* packed, uint8_t scale, float* output)
 {
     if (!packed || !output)
         return;
-    static const float doubled_e2m1[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-                                           -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     const uint32_t scale_bits = scale < 2 ? (UINT32_C(0x00200000) << scale)
                                           : (static_cast<uint32_t>(scale - 1) << 23);
     float block_scale = 0.0f;
     std::memcpy(&block_scale, &scale_bits, sizeof(block_scale));
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // Doubled E2M1 values have a zero low byte in binary16. Look up the high
+    // bytes in pairs and widen before scaling to preserve the E8M0 range.
+    static const uint8_t high[16] = {0, 0x3c, 0x40, 0x42, 0x44, 0x46, 0x48, 0x4a,
+                                     0x80, 0xbc, 0xc0, 0xc2, 0xc4, 0xc6, 0xc8, 0xca};
+    const uint8x16_t bytes = vld1q_u8(packed);
+    const uint8x16x2_t codes = vzipq_u8(vandq_u8(bytes, vdupq_n_u8(15)), vshrq_n_u8(bytes, 4));
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+        const uint8x16_t v = vqtbl1q_u8(vld1q_u8(high), codes.val[i]);
+        const float16x8_t lo = vreinterpretq_f16_u16(vshlq_n_u16(vmovl_u8(vget_low_u8(v)), 8));
+        const float16x8_t hi = vreinterpretq_f16_u16(vshlq_n_u16(vmovl_u8(vget_high_u8(v)), 8));
+        vst1q_f32(output + i * 16, vmulq_n_f32(vcvt_f32_f16(vget_low_f16(lo)), block_scale));
+        vst1q_f32(output + i * 16 + 4, vmulq_n_f32(vcvt_f32_f16(vget_high_f16(lo)), block_scale));
+        vst1q_f32(output + i * 16 + 8, vmulq_n_f32(vcvt_f32_f16(vget_low_f16(hi)), block_scale));
+        vst1q_f32(output + i * 16 + 12, vmulq_n_f32(vcvt_f32_f16(vget_high_f16(hi)), block_scale));
+    }
+#else
+    static const float doubled_e2m1[16] = {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+                                           -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
     for (uint32_t index = 0; index < 16; ++index)
     {
         const uint8_t byte = packed[index];
         output[index * 2] = doubled_e2m1[byte & 0x0fu] * block_scale;
         output[index * 2 + 1] = doubled_e2m1[byte >> 4] * block_scale;
     }
+#endif
 }
 
 void Mxfp4Q8Batch::reset(size_t row_count, uint32_t column_count)

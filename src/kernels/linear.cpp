@@ -8,13 +8,12 @@
 
 #include <algorithm>
 #include <cassert>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
-#include <sys/sysctl.h>
 #if defined(__has_include)
 #if __has_include(<vecLib/cblas_new.h>) && !defined(ACCELERATE_NEW_LAPACK)
 #define ACCELERATE_NEW_LAPACK
@@ -93,6 +92,101 @@ bool float32_linear_gemm_tile_into(const TensorData& matrix,
     return true;
 }
 
+#if defined(__APPLE__)
+// Decode one panel per worker. Gate and up occupy alternating weight rows
+// and write to separate outputs. All other projections use consecutive rows.
+bool gemm_blas(const TensorData& w, const ActivationBuffer& x, ActivationBuffer& y,
+               int threads, uint32_t first, uint32_t count, ActivationBuffer* up)
+{
+#if TARGET_OS_OSX && defined(__MAC_15_0)
+    const uint32_t k = x.columns();
+    if (x.rows() < 16 || k < 32 || count < 16 || x.rows() > INT_MAX
+        || k > INT_MAX || y.columns() > INT_MAX)
+        return false;
+
+    if (__builtin_available(macOS 15.0, *))
+    {
+        const bool bf16 = w.dtype == DType::BFloat16;
+        const bool mx = w.dtype == DType::MxFp4;
+        const uint32_t block = bf16 ? 1 : (mx ? 32 : qnk_block_size(w.dtype));
+        if (!block || k % block)
+            return false;
+        const uint32_t bytes = bf16 || mx ? 0 : qnk_block_bytes(w.dtype);
+        const uint16_t* bf = bf16 ? w.bfloat16_values().data() : nullptr;
+        const uint8_t* raw = bytes ? w.qnk_values().data() : nullptr;
+        const uint32_t step = up ? 2 : 1;
+        if (mx)
+        {
+            const size_t stride = static_cast<size_t>(step) * (k / block);
+            if (!mxfp4_fits_fp32(w.mxfp4_scales.data() + first * stride, count * stride))
+                return false;
+        }
+        const uint32_t panel = count >= static_cast<uint32_t>(threads) * 128u ? 128 : 64;
+        const int groups = static_cast<int>((count + panel - 1) / panel);
+        const int team = std::min(threads, groups);
+        int failed = 0;
+#pragma omp parallel num_threads(team) if (team > 1) reduction(| : failed)
+        {
+            const BLAS_THREADING mode = BLASGetThreading();
+            const bool ready = BLASSetThreading(BLAS_THREADING_SINGLE_THREADED) == 0;
+            alignas(64) float tile[128 * 512];
+#pragma omp for schedule(static) nowait
+            for (int g = 0; g < groups; ++g)
+            {
+                if (!ready)
+                    continue;
+                const uint32_t start = first + g * panel;
+                const uint32_t n = std::min(panel, count - g * panel);
+                for (uint32_t part = 0; part < step; ++part)
+                {
+                    float* out = (part ? up : &y)->row(0) + start;
+                    for (uint32_t j = 0; j < k; j += 512)
+                    {
+                        const uint32_t len = std::min(512u, k - j);
+                        const size_t offset = (static_cast<size_t>(start) * step + part) * k + j;
+                        if (bf16)
+                        {
+                            for (uint32_t r = 0; r < n; ++r)
+                            {
+                                const uint16_t* src = bf + offset + static_cast<size_t>(r) * k;
+                                for (uint32_t c = 0; c < len; ++c)
+                                    tile[r * len + c] = bfloat16_to_float(src[c]);
+                            }
+                        }
+                        else if (mx)
+                        {
+                            for (uint32_t r = 0; r < n; ++r)
+                            {
+                                const size_t base = offset + static_cast<size_t>(r) * step * k;
+                                for (uint32_t c = 0; c < len; c += 32)
+                                    mxfp4_dequantize_block(w.mxfp4_blocks.data() + (base + c) / 2,
+                                                           w.mxfp4_scales[(base + c) / 32], tile + r * len + c);
+                            }
+                        }
+                        else
+                        {
+                            for (uint32_t r = 0; r < n; ++r)
+                            {
+                                const uint8_t* src = raw + (offset + static_cast<size_t>(r) * k) / block * bytes;
+                                for (uint32_t c = 0; c < len; c += block, src += bytes)
+                                    qnk_dequantize_block(w.dtype, src, tile + r * len + c);
+                            }
+                        }
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                    static_cast<int>(x.rows()), n, len, 1.f, x.row(0) + j, k,
+                                    tile, len, j ? 1.f : 0.f, out, y.columns());
+                    }
+                }
+            }
+            failed = !ready || BLASSetThreading(mode) != 0;
+        }
+        return !failed;
+    }
+#endif
+    return false;
+}
+#endif
+
 bool bfloat16_linear_gemm_tile_into(const TensorData& matrix,
                                     const ActivationBuffer& input,
                                     ActivationBuffer& output,
@@ -121,177 +215,59 @@ bool bfloat16_linear_gemm_tile_into(const TensorData& matrix,
         && output_tile == 8
         && output_groups >= std::max(8u, static_cast<uint32_t>(team_size) * 2u))
     {
-        uint32_t panel_columns = output_tile;
-        uint32_t block_k = std::min(input_columns, 2048u);
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__MAC_15_0)
-        bool use_blas = false;
-        const bool blas_shape = input.rows() >= 32
-                                && input_columns >= 32
-                                && input.rows() <= static_cast<size_t>(std::numeric_limits<int>::max())
-                                && output_columns <= static_cast<uint32_t>(std::numeric_limits<int>::max())
-                                && input_columns <= static_cast<uint32_t>(std::numeric_limits<int>::max());
-        bool serial = true;
-#if defined(_OPENMP)
-        if (input_columns > 2048u)
-            serial = omp_in_parallel() == 0;
+#if defined(__APPLE__)
+        if (input.rows() >= 32 && output_columns >= 256
+            && gemm_blas(matrix, input, output, team_size, 0, output_columns))
+            return true;
 #endif
-        if (blas_shape
-            && output_columns >= 256u
-            && (input_columns <= 2048u
-                || (cpu_linear_num_threads() == 1 && serial)))
+        const uint32_t block_k = std::min(input_columns, 2048u);
+#pragma omp parallel for num_threads(team_size) if (team_size > 1) schedule(static)
+        for (int64_t g = 0; g < output_groups; ++g)
         {
-            if (__builtin_available(macOS 15.0, *))
+            const uint32_t first_output = static_cast<uint32_t>(g) * output_tile;
+            const uint32_t valid_outputs = std::min(output_tile, output_columns - first_output);
+            alignas(64) float packed[8 * 2048];
+            for (uint32_t first_k = 0; first_k < input_columns; first_k += std::min(block_k, input_columns - first_k))
             {
-                block_k = std::min(input_columns, 512u);
-                panel_columns = 64;
-#if defined(__aarch64__) || defined(_M_ARM64)
-                if (static_cast<uint64_t>(output_columns)
-                    >= static_cast<uint64_t>(team_size) * 128u)
+                const uint32_t valid_k = std::min(block_k, input_columns - first_k);
+                for (uint32_t r = 0; r < valid_outputs; ++r)
                 {
-                    // Wider panels reduce repeated input-panel work and keep workers busy.
-                    panel_columns = 128;
+                    const uint16_t* src = weights.data() + static_cast<size_t>(first_output + r) * input_columns + first_k;
+                    for (uint32_t c = 0; c < valid_k; ++c)
+                        packed[r * valid_k + c] = bfloat16_to_float(src[c]);
                 }
-#endif
-                use_blas = true;
+                for (uint32_t token_group = 0; token_group < token_groups; ++token_group)
+                {
+                    const uint32_t first_token = token_group * 4;
+                    const uint32_t valid_tokens = std::min<uint32_t>(4,
+                                                                     static_cast<uint32_t>(input.rows()) - first_token);
+                    alignas(64) float partial_output[4 * 8];
+                    float* const block_output = first_k == 0
+                                                    ? output.row(first_token) + first_output
+                                                    : partial_output;
+                    const size_t block_output_stride = first_k == 0 ? output.columns() : 8;
+                    float_gemm_4x8(packed,
+                                   valid_k,
+                                   input.row(first_token) + first_k,
+                                   input.columns(),
+                                   valid_k,
+                                   valid_outputs,
+                                   valid_tokens,
+                                   block_output,
+                                   block_output_stride);
+                    if (first_k != 0)
+                    {
+                        for (uint32_t token = 0; token < valid_tokens; ++token)
+                        {
+                            float* const output_row = output.row(first_token + token) + first_output;
+                            const float* const partial_row = partial_output + static_cast<size_t>(token) * 8;
+                            for (uint32_t output_column = 0; output_column < valid_outputs; ++output_column)
+                                output_row[output_column] += partial_row[output_column];
+                        }
+                    }
+                }
             }
         }
-#endif
-        const int64_t groups = static_cast<int64_t>((static_cast<uint64_t>(output_columns)
-                                                     + panel_columns - 1)
-                                                    / panel_columns);
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__MAC_15_0)
-        const int threads = use_blas
-                                ? std::min(team_size, static_cast<int>(groups))
-                                : team_size;
-        AtomicInt32 complete;
-        complete.init(1);
-#pragma omp parallel num_threads(threads) if (threads > 1)
-#else
-#pragma omp parallel num_threads(team_size) if (team_size > 1)
-#endif
-        {
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__MAC_15_0)
-            BLAS_THREADING threading{};
-            bool blas_ready = false;
-            if (use_blas)
-            {
-                if (__builtin_available(macOS 15.0, *))
-                {
-                    threading = BLASGetThreading();
-                    blas_ready = BLASSetThreading(BLAS_THREADING_SINGLE_THREADED) == 0;
-                }
-                if (!blas_ready)
-                    complete.store(0);
-            }
-#endif
-#pragma omp for schedule(static) nowait
-            for (int64_t g = 0; g < groups; ++g)
-            {
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__MAC_15_0)
-                if (use_blas && !blas_ready)
-                    continue;
-#endif
-                const uint32_t first_output = static_cast<uint32_t>(g) * panel_columns;
-                const uint32_t valid_outputs = std::min(panel_columns, output_columns - first_output);
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__MAC_15_0)
-#if defined(__aarch64__) || defined(_M_ARM64)
-                alignas(64) float packed[128 * 512];
-#else
-                alignas(64) float packed[64 * 512];
-#endif
-#else
-                alignas(64) float packed[8 * 2048];
-#endif
-                for (uint32_t first_k = 0; first_k < input_columns;
-                     first_k += std::min(block_k, input_columns - first_k))
-                {
-                    const uint32_t valid_k = std::min(block_k, input_columns - first_k);
-                    const size_t source_offset = static_cast<size_t>(first_output) * input_columns
-                                                 + first_k;
-                    for (uint32_t row = 0; row < valid_outputs; ++row)
-                    {
-                        for (uint32_t column = 0; column < valid_k; ++column)
-                        {
-                            const uint16_t value = weights[source_offset
-                                                           + static_cast<size_t>(row) * input_columns
-                                                           + column];
-                            packed[static_cast<size_t>(row) * valid_k + column] = bit_cast_u32_to_f32(static_cast<uint32_t>(value) << 16);
-                        }
-                    }
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__MAC_15_0)
-                    if (use_blas)
-                    {
-                        if (__builtin_available(macOS 15.0, *))
-                        {
-                            cblas_sgemm(CblasRowMajor,
-                                        CblasNoTrans,
-                                        CblasTrans,
-                                        static_cast<int>(input.rows()),
-                                        static_cast<int>(valid_outputs),
-                                        static_cast<int>(valid_k),
-                                        1.0f,
-                                        input.row(0) + first_k,
-                                        static_cast<int>(input.columns()),
-                                        packed,
-                                        static_cast<int>(valid_k),
-                                        first_k == 0 ? 0.0f : 1.0f,
-                                        output.row(0) + first_output,
-                                        static_cast<int>(output_columns));
-                            continue;
-                        }
-                        complete.store(0);
-                        break;
-                    }
-#endif
-                    for (uint32_t token_group = 0; token_group < token_groups; ++token_group)
-                    {
-                        const uint32_t first_token = token_group * 4;
-                        const uint32_t valid_tokens = std::min<uint32_t>(4,
-                                                                         static_cast<uint32_t>(input.rows()) - first_token);
-                        alignas(64) float partial_output[4 * 8];
-                        float* const block_output = first_k == 0
-                                                        ? output.row(first_token) + first_output
-                                                        : partial_output;
-                        const size_t block_output_stride = first_k == 0 ? output.columns() : 8;
-                        float_gemm_4x8(packed,
-                                       valid_k,
-                                       input.row(first_token) + first_k,
-                                       input.columns(),
-                                       valid_k,
-                                       valid_outputs,
-                                       valid_tokens,
-                                       block_output,
-                                       block_output_stride);
-                        if (first_k != 0)
-                        {
-                            for (uint32_t token = 0; token < valid_tokens; ++token)
-                            {
-                                float* const output_row = output.row(first_token + token) + first_output;
-                                const float* const partial_row = partial_output + static_cast<size_t>(token) * 8;
-                                for (uint32_t output_column = 0; output_column < valid_outputs; ++output_column)
-                                    output_row[output_column] += partial_row[output_column];
-                            }
-                        }
-                    }
-                }
-            }
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__MAC_15_0)
-            if (blas_ready)
-            {
-                if (__builtin_available(macOS 15.0, *))
-                {
-                    if (BLASSetThreading(threading) != 0)
-                        complete.store(0);
-                }
-                else
-                    complete.store(0);
-            }
-#endif
-        }
-#if defined(__APPLE__) && TARGET_OS_OSX && defined(__MAC_15_0)
-        if (use_blas && complete.load() == 0)
-            return false;
-#endif
         return true;
     }
 

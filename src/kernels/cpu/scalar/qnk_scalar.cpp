@@ -1,11 +1,10 @@
 #include "kernels/cpu/scalar/scalar_internal.h"
 
+#include "kernels/iq_quants.h"
 #include "kernels/qnk.h"
 #include "kernels/vector.h"
 #include "ncnn/moe/platform.h"
 
-#include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -31,65 +30,10 @@ static uint32_t load_u32_scalar(const uint8_t* source) noexcept
     return value;
 }
 
-static void scalar_qnk_dequantize_block_32(DType dtype, const uint8_t* block, float* output) noexcept
-{
-    if (dtype == DType::Q6K)
-    {
-        std::fill_n(output, qnk_block_elements, 0.0f);
-        return;
-    }
-    static const int8_t iq4_nl_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-    const float scale = load_f16_scalar(block);
-    if (dtype == DType::Q4_0 || dtype == DType::Q4_1)
-    {
-        const bool affine = dtype == DType::Q4_1;
-        const float minimum = affine ? load_f16_scalar(block + 2) : 0.0f;
-        const uint8_t* values = block + (affine ? 4 : 2);
-        for (uint32_t index = 0; index < 16; ++index)
-        {
-            output[index] = scale * static_cast<float>(static_cast<int>(values[index] & 15u) - (affine ? 0 : 8)) + minimum;
-            output[index + 16] = scale * static_cast<float>(static_cast<int>(values[index] >> 4) - (affine ? 0 : 8)) + minimum;
-        }
-        return;
-    }
-    if (dtype == DType::Q5_0)
-    {
-        const uint32_t high_bits = load_u32_scalar(block + 2);
-        const uint8_t* values = block + 6;
-        for (uint32_t index = 0; index < 16; ++index)
-        {
-            const int low = static_cast<int>((values[index] & 15u) | (((high_bits >> index) & 1u) << 4)) - 16;
-            const int high = static_cast<int>((values[index] >> 4) | (((high_bits >> (index + 16)) & 1u) << 4)) - 16;
-            output[index] = scale * static_cast<float>(low);
-            output[index + 16] = scale * static_cast<float>(high);
-        }
-        return;
-    }
-    if (dtype == DType::Q5_1)
-    {
-        const float minimum = load_f16_scalar(block + 2);
-        const uint32_t high = load_u32_scalar(block + 4);
-        for (uint32_t index = 0; index < 32; ++index)
-        {
-            const uint32_t value = ((block[8 + index % 16] >> (index / 16 * 4)) & 15u) | (((high >> index) & 1u) << 4);
-            output[index] = scale * static_cast<float>(value) + minimum;
-        }
-        return;
-    }
-    for (uint32_t index = 0; index < 32; ++index)
-    {
-        const int8_t value = dtype == DType::IQ4NL
-                                 ? iq4_nl_values[(block[2 + index % 16] >> (index / 16 * 4)) & 15u]
-                                 : reinterpret_cast<const int8_t*>(block + 2)[index];
-        output[index] = scale * static_cast<float>(value);
-    }
-}
-
 static float scalar_qnk_dot_block(DType dtype, const uint8_t* block, const float* input) noexcept
 {
     if (qnk_block_size(dtype) == 32)
     {
-        static const int8_t iq4_nl_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
         const float scale = load_f16_scalar(block);
         float sum = 0.0f;
         if (dtype == DType::Q5_1)
@@ -213,7 +157,6 @@ static float scalar_qnk_q8_row(DType, const uint8_t*, size_t, uint32_t, const in
 
 void register_scalar_qnk_ops(CpuMicroOps& ops, CpuBackendCaps& caps) noexcept
 {
-    ops.qnk_dequantize_block_32 = scalar_qnk_dequantize_block_32;
     ops.qnk_dot_block = scalar_qnk_dot_block;
     ops.qnk_dot_row = scalar_qnk_dot_row;
     ops.qnk_q8k_quantize = scalar_qnk_q8k_quantize;

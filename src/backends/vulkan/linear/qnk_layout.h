@@ -2,6 +2,7 @@
 #define NCNN_MOE_VULKAN_QNK_LAYOUT_H
 
 #include "kernels/qnk.h"
+#include "ncnn/moe/compat.h"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +10,9 @@
 
 namespace ncnn {
 namespace moe {
+
+// Dense and grouped projections share one shader and its pipeline cache.
+extern const Span<const char> qnk_gemm;
 
 // qnk_expert_gemm.comp stores 16 K pairs with two padding entries per operand.
 inline uint32_t qnk_prefill_shared_bytes(uint32_t token_tile) noexcept

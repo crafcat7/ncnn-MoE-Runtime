@@ -8,6 +8,7 @@
 #include "kernels/cpu/cpu_macro_ops.h"
 #include "kernels/cpu/cpu_ops.h"
 #include "ops.h"
+#include "ops_internal.h"
 #include "vector.h"
 #include "ncnn/moe/compat.h"
 #include "ncnn/moe/platform.h"
@@ -35,12 +36,11 @@ struct Q8Input
     std::vector<uint8_t> pack4;
 };
 
-static bool qnk_has_q8k(DType dtype) noexcept
+static bool qnk_has_q8k(DType dtype, bool arm) noexcept
 {
-    return dtype == DType::Q2K || dtype == DType::Q3K
-           || dtype == DType::Q4K || dtype == DType::Q5K
-           || dtype == DType::Q6K || dtype == DType::Q8K
-           || dtype == DType::IQ4XS
+    if (!arm && (dtype == DType::Q2K || dtype == DType::Q3K || dtype == DType::Q8K || dtype == DType::IQ4XS))
+        return true;
+    return dtype == DType::Q4K || dtype == DType::Q5K || dtype == DType::Q6K
            || dtype == DType::IQ2XXS || dtype == DType::IQ2XS || dtype == DType::IQ2S
            || dtype == DType::IQ3XXS || dtype == DType::IQ3S;
 }
@@ -752,10 +752,23 @@ bool forward_linear_qnk(std::initializer_list<const TensorData*> matrices,
     const CpuMicroOps& micro = cpu_micro_ops();
     const CpuMacroOps& ops = cpu_macro_ops();
     const bool int8 = has_flag(flags, OptimizationCpuInt8Activation);
-    const bool k = int8 && micro.qnk_q8k_row && micro.qnk_q8k_quantize && qnk_has_q8k(dtype);
+    const bool arm = (caps.active_isa_flags & CpuIsaArmNeon) != 0;
+    const bool k = int8 && micro.qnk_q8k_row && micro.qnk_q8k_quantize
+                   && (!arm || tokens == 1) && qnk_has_q8k(dtype, arm);
     const bool q8 = int8 && caps.qnk_q8_supported && micro.qnk_q8_quant
                     && micro.qnk_q8_row && qnk_has_q8(dtype);
-    const bool arm = (caps.active_isa_flags & CpuIsaArmNeon) != 0;
+#if defined(__APPLE__)
+    if (!q8 && !k && tokens >= 16)
+    {
+        const int team = cpu_linear_team_size(rows * cols * tokens, dtype);
+        size_t i = 0;
+        for (; i < count; ++i)
+            if (!gemm_blas(*weights[i], input, *results[i], team, 0, weights[i]->shape[0]))
+                break;
+        if (i == count)
+            return true;
+    }
+#endif
     const bool compat = q8 && arm && qnk_block_size(dtype) != 32;
     const bool i8mm = q8 && dtype == DType::Q8_0 && caps.qnk_i8mm_supported
                       && tokens % 4 == 0 && micro.qnk_q8_quant_pack4

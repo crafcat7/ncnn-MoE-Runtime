@@ -119,33 +119,25 @@ static void locate_mxfp4_group(uint64_t flat_index, Span<const Mxfp4Task> tasks,
     local_index = 0;
 }
 
-static size_t find_q8_owner(Span<const Mxfp4Task> tasks,
-                            Span<const size_t> owners,
-                            size_t task_index,
-                            size_t invalid_owner) noexcept
+static void prepare_q8(Span<const Mxfp4Task> tasks, Mxfp4Scratch& buffers, size_t i)
 {
-    const Mxfp4Task& task = tasks[task_index];
-    if (!task.input)
-        return task_index;
-
-    const size_t row_bytes = task.input->rows() == 1
-                                 ? static_cast<size_t>(task.input->columns()) * sizeof(float)
-                                 : 0;
-    for (size_t previous = 0; previous < task_index; ++previous)
+    const ActivationBuffer& x = *tasks[i].input;
+    std::vector<size_t>& owners = buffers.q8_input_owner;
+    // Routed experts can share a buffer or receive copies of the same token.
+    for (size_t j = 0; j < i; ++j)
     {
-        if (owners[previous] == invalid_owner || !tasks[previous].input)
+        if (owners[j] != j)
             continue;
-        const ActivationBuffer& candidate = *tasks[previous].input;
-        if (&candidate == task.input)
-            return owners[previous];
-        if (task.input->rows() != 1 || candidate.rows() != 1
-            || candidate.columns() != task.input->columns())
-            continue;
-        if (candidate.row(0) == task.input->row(0)
-            || std::memcmp(candidate.row(0), task.input->row(0), row_bytes) == 0)
-            return owners[previous];
+        const ActivationBuffer& prev = *tasks[j].input;
+        const bool single = x.rows() == 1 && prev.rows() == 1 && prev.columns() == x.columns();
+        if (&prev == &x || (single && std::memcmp(prev.row(0), x.row(0), x.columns() * sizeof(float)) == 0))
+        {
+            owners[i] = j;
+            return;
+        }
     }
-    return task_index;
+    owners[i] = i;
+    mxfp4_q8_quantize_batch(x.row(0), x.columns(), x.rows(), x.columns(), buffers.q8_inputs[i]);
 }
 
 static bool forward_mxfp4_decode(Span<const Mxfp4Task> tasks, Mxfp4Scratch& buffers, uint64_t optimization_flags)
@@ -179,13 +171,13 @@ static bool forward_mxfp4_decode(Span<const Mxfp4Task> tasks, Mxfp4Scratch& buff
         q8_input_owner.assign(tasks.size(), invalid_q8_owner);
     }
     const bool approximate_activation = has_flag(optimization_flags, OptimizationCpuFastSilu);
-    const uint32_t pair_group_size = mxfp4_decode_row_pair_group_size();
-    uint64_t gate_pair_group_count = 0;
-    uint64_t down_pair_group_count = 0;
-    uint64_t uniform_gate_pair_group_count = 0;
-    uint64_t uniform_down_pair_group_count = 0;
-    bool uniform_gate_pair_groups = true;
-    bool uniform_down_pair_groups = true;
+    const uint32_t tile = mxfp4_decode_row_pair_group_size();
+    const uint32_t gate_tiles = (tasks[0].gate_up->shape[0] / 2 + tile - 1) / tile;
+    const uint32_t down_tiles = ((tasks[0].down->shape[0] + 1) / 2 + tile - 1) / tile;
+    bool uniform_gate = true;
+    bool uniform_down = true;
+    int64_t gate_count = 0;
+    int64_t down_count = 0;
     uint64_t operation_count = 0;
     for (size_t task_index = 0; task_index < tasks.size(); ++task_index)
     {
@@ -202,60 +194,22 @@ static bool forward_mxfp4_decode(Span<const Mxfp4Task> tasks, Mxfp4Scratch& buff
         if (use_q8 && intermediate_size % 32 == 0)
             q8_activated[task_index].reset(1, intermediate_size);
         if (use_q8 && task.input->columns() % 32 == 0)
-        {
-            const size_t input_owner = find_q8_owner(tasks,
-                                                     q8_input_owner,
-                                                     task_index,
-                                                     invalid_q8_owner);
-            q8_input_owner[task_index] = input_owner;
-            if (input_owner == task_index)
-            {
-                mxfp4_q8_quantize_batch(task.input->row(0),
-                                        task.input->columns(),
-                                        1,
-                                        task.input->columns(),
-                                        q8_inputs[input_owner]);
-            }
-        }
+            prepare_q8(tasks, buffers, task_index);
         task.output->reset(1, task.down->shape[0], false);
-        const uint64_t task_gate_pair_groups = (intermediate_size + pair_group_size - 1) / pair_group_size;
-        const uint64_t task_down_pair_groups = ((task.down->shape[0] + 1) / 2 + pair_group_size - 1) / pair_group_size;
-        gate_pair_group_count += task_gate_pair_groups;
-        down_pair_group_count += task_down_pair_groups;
-        if (task_index == 0)
-        {
-            uniform_gate_pair_group_count = task_gate_pair_groups;
-            uniform_down_pair_group_count = task_down_pair_groups;
-        }
-        else
-        {
-            uniform_gate_pair_groups = uniform_gate_pair_groups && task_gate_pair_groups == uniform_gate_pair_group_count;
-            uniform_down_pair_groups = uniform_down_pair_groups && task_down_pair_groups == uniform_down_pair_group_count;
-        }
+        const uint32_t ng = (intermediate_size + tile - 1) / tile;
+        const uint32_t nd = ((task.down->shape[0] + 1) / 2 + tile - 1) / tile;
+        gate_count += ng;
+        down_count += nd;
+        uniform_gate = uniform_gate && ng == gate_tiles;
+        uniform_down = uniform_down && nd == down_tiles;
         const uint64_t gate_operations = static_cast<uint64_t>(task.gate_up->shape[0]) * task.gate_up->shape[1];
         const uint64_t down_operations = static_cast<uint64_t>(task.down->shape[0]) * task.down->shape[1];
         const uint64_t maximum_operations = std::numeric_limits<uint64_t>::max();
-        if (gate_operations > maximum_operations - down_operations)
-        {
-            operation_count = std::numeric_limits<uint64_t>::max();
-        }
-        else
-        {
-            const uint64_t task_operations = gate_operations + down_operations;
-            if (operation_count > maximum_operations - task_operations)
-            {
-                operation_count = maximum_operations;
-            }
-            else
-            {
-                operation_count += task_operations;
-            }
-        }
+        operation_count += std::min(gate_operations, maximum_operations - operation_count);
+        operation_count += std::min(down_operations, maximum_operations - operation_count);
     }
 
     const int group_team_size = cpu_linear_team_size(operation_count, DType::MxFp4);
-    const int64_t parallel_gate_pair_groups = static_cast<int64_t>(gate_pair_group_count);
-    const int64_t parallel_down_pair_groups = static_cast<int64_t>(down_pair_group_count);
 #pragma omp parallel num_threads(group_team_size) if (group_team_size > 1)
     {
         if (packed)
@@ -271,19 +225,18 @@ static bool forward_mxfp4_decode(Span<const Mxfp4Task> tasks, Mxfp4Scratch& buff
         }
 
 #pragma omp for schedule(static)
-        for (int64_t flat_group = 0; flat_group < parallel_gate_pair_groups; ++flat_group)
+        for (int64_t i = 0; i < gate_count; ++i)
         {
-            size_t task_index = 0;
-            uint32_t pair_group = 0;
-            locate_mxfp4_group(static_cast<uint64_t>(flat_group), tasks, true, pair_group_size, uniform_gate_pair_groups, uniform_gate_pair_group_count,
-                               task_index, pair_group);
+            size_t task_index;
+            uint32_t group;
+            locate_mxfp4_group(i, tasks, true, tile, uniform_gate, gate_tiles, task_index, group);
             const Mxfp4Task& task = tasks[task_index];
             const TensorData& matrix = *task.gate_up;
             const uint32_t input_columns = matrix.shape[1];
             const uint32_t blocks_per_row = input_columns / 32;
             const uint32_t intermediate_size = matrix.shape[0] / 2;
-            const uint32_t first_column = pair_group * pair_group_size;
-            const uint32_t column_count = std::min<uint32_t>(pair_group_size, intermediate_size - first_column);
+            const uint32_t first_column = group * tile;
+            const uint32_t column_count = std::min(tile, intermediate_size - first_column);
             const size_t gate_row = static_cast<size_t>(first_column) * 2;
             const float clamp_limit = task.activation_limit > 0.0f
                                           ? task.activation_limit
@@ -378,21 +331,20 @@ static bool forward_mxfp4_decode(Span<const Mxfp4Task> tasks, Mxfp4Scratch& buff
         }
 
 #pragma omp for schedule(static)
-        for (int64_t flat_group = 0; flat_group < parallel_down_pair_groups; ++flat_group)
+        for (int64_t i = 0; i < down_count; ++i)
         {
-            size_t task_index = 0;
-            uint32_t pair_group = 0;
-            locate_mxfp4_group(static_cast<uint64_t>(flat_group), tasks, false, pair_group_size, uniform_down_pair_groups, uniform_down_pair_group_count,
-                               task_index, pair_group);
+            size_t task_index;
+            uint32_t group;
+            locate_mxfp4_group(i, tasks, false, tile, uniform_down, down_tiles, task_index, group);
             if (packed && buffers.down_pack[task_index])
                 continue;
             const Mxfp4Task& task = tasks[task_index];
             const TensorData& matrix = *task.down;
             const uint32_t input_columns = matrix.shape[1];
             const uint32_t blocks_per_row = input_columns / 32;
-            const uint32_t first_pair = pair_group * pair_group_size;
+            const uint32_t first_pair = group * tile;
             const uint32_t full_pair_count = matrix.shape[0] / 2;
-            const uint32_t pair_count = first_pair < full_pair_count ? std::min<uint32_t>(pair_group_size, full_pair_count - first_pair) : 0;
+            const uint32_t pair_count = first_pair < full_pair_count ? std::min(tile, full_pair_count - first_pair) : 0;
             const uint32_t first_row = first_pair * 2;
             float* first_output = task.output->row(0) + first_row;
             if (pair_count != 0)
@@ -431,7 +383,7 @@ static bool forward_mxfp4_decode(Span<const Mxfp4Task> tasks, Mxfp4Scratch& buff
             }
             const uint32_t odd_row = full_pair_count * 2;
             // Only the group containing the last unpaired row writes it.
-            if (odd_row < matrix.shape[0] && pair_count < pair_group_size)
+            if (odd_row < matrix.shape[0] && pair_count < tile)
             {
                 float* odd_output = task.output->row(0) + odd_row;
                 if (use_q8 && input_columns % 32 == 0)
@@ -459,17 +411,28 @@ static bool forward_mxfp4_decode(Span<const Mxfp4Task> tasks, Mxfp4Scratch& buff
     return true;
 }
 
-static uint64_t exact_row_hash(const float* values, uint32_t count) noexcept
+// Split gate/up pairs across two buffers. Down pairs share one output row.
+static void mxfp4_gemm(const TensorData& w, const ActivationBuffer& x, const Mxfp4Q8Batch* q8,
+                       uint32_t first, uint32_t count, ActivationBuffer& y, ActivationBuffer* up)
 {
-    uint64_t hash = UINT64_C(1469598103934665603);
-    for (uint32_t index = 0; index < count; ++index)
-    {
-        uint32_t bits = 0;
-        std::memcpy(&bits, values + index, sizeof(bits));
-        hash ^= bits;
-        hash *= UINT64_C(1099511628211);
-    }
-    return hash;
+    const uint32_t step = up ? 1 : 2;
+#if defined(__APPLE__)
+    if (!q8 && gemm_blas(w, x, y, 1, first * step, count * step, up))
+        return;
+#endif
+
+    const uint32_t blocks = x.columns() / 32;
+    const size_t row = static_cast<size_t>(first) * 2;
+    const uint8_t* data = w.mxfp4_blocks.data() + row * x.columns() / 2;
+    const uint8_t* scales = w.mxfp4_scales.data() + row * blocks;
+    float* a = y.row(0) + first * step;
+    float* b = up ? up->row(0) + first : a + 1;
+    if (q8)
+        mxfp4_q8_matmul_row_pairs(data, scales, blocks, count, q8->row(0), x.columns(), q8->row_scales(0),
+                                  blocks, x.rows(), a, step, y.columns(), b, step, y.columns());
+    else
+        mxfp4_matmul_row_pairs(data, scales, blocks, count, x.row(0), x.columns(), x.rows(),
+                               a, step, y.columns(), b, step, y.columns());
 }
 
 bool forward_experts_mxfp4(Span<const Mxfp4Task> tasks, Mxfp4Scratch* scratch, uint64_t optimization_flags)
@@ -489,72 +452,6 @@ bool forward_experts_mxfp4(Span<const Mxfp4Task> tasks, Mxfp4Scratch* scratch, u
     if (single_token)
         return forward_mxfp4_decode(tasks, buffers, optimization_flags);
 
-    if (buffers.unique_input.size() < tasks.size())
-        buffers.unique_input.resize(tasks.size());
-    if (buffers.unique_output.size() < tasks.size())
-        buffers.unique_output.resize(tasks.size());
-    if (buffers.unique_row_maps.size() < tasks.size())
-        buffers.unique_row_maps.resize(tasks.size());
-    buffers.effective_tasks.assign(tasks.begin(), tasks.end());
-    std::vector<uint32_t>& representatives = buffers.representatives;
-    std::vector<uint64_t>& representative_hashes = buffers.representative_hashes;
-    for (size_t task_index = 0; task_index < tasks.size(); ++task_index)
-    {
-        const Mxfp4Task& task = tasks[task_index];
-        std::vector<uint32_t>& row_map = buffers.unique_row_maps[task_index];
-        row_map.clear();
-        if (task.input->rows() <= 1)
-            continue;
-
-        representatives.clear();
-        representative_hashes.clear();
-        representatives.reserve(task.input->rows());
-        representative_hashes.reserve(task.input->rows());
-        row_map.resize(task.input->rows());
-        const size_t row_bytes = static_cast<size_t>(task.input->columns()) * sizeof(float);
-        for (size_t row = 0; row < task.input->rows(); ++row)
-        {
-            uint32_t selected = static_cast<uint32_t>(representatives.size());
-            const uint64_t row_hash = exact_row_hash(task.input->row(row), task.input->columns());
-            for (size_t unique_row = 0; unique_row < representatives.size(); ++unique_row)
-            {
-                if (representative_hashes[unique_row] == row_hash
-                    && std::memcmp(task.input->row(row),
-                                   task.input->row(representatives[unique_row]),
-                                   row_bytes)
-                           == 0)
-                {
-                    selected = static_cast<uint32_t>(unique_row);
-                    break;
-                }
-            }
-            if (selected == representatives.size())
-            {
-                representatives.push_back(static_cast<uint32_t>(row));
-                representative_hashes.push_back(row_hash);
-            }
-            row_map[row] = selected;
-        }
-        if (representatives.size() == task.input->rows())
-        {
-            row_map.clear();
-            continue;
-        }
-
-        ActivationBuffer& unique_input = buffers.unique_input[task_index];
-        unique_input.reset(representatives.size(), task.input->columns(), false);
-        for (size_t unique_row = 0; unique_row < representatives.size(); ++unique_row)
-        {
-            std::copy_n(task.input->row(representatives[unique_row]),
-                        task.input->columns(),
-                        unique_input.row(unique_row));
-        }
-        buffers.effective_tasks[task_index].input = &unique_input;
-        buffers.effective_tasks[task_index].output = &buffers.unique_output[task_index];
-    }
-    representatives.clear();
-    representative_hashes.clear();
-    const Span<const Mxfp4Task> execution_tasks = buffers.effective_tasks;
     if (buffers.activated.size() < tasks.size())
         buffers.activated.resize(tasks.size());
     if (buffers.linear.size() < tasks.size())
@@ -577,139 +474,65 @@ bool forward_experts_mxfp4(Span<const Mxfp4Task> tasks, Mxfp4Scratch* scratch, u
     std::vector<ActivationBuffer>& linear = buffers.linear;
     std::vector<Mxfp4Q8Batch>& q8_activated = buffers.q8_activated;
     const bool approximate_activation = has_flag(optimization_flags, OptimizationCpuFastSilu);
-    uint64_t gate_column_count = 0;
-    uint64_t down_row_pair_count = 0;
+    // Divide each expert into output tiles so a busy expert can use multiple workers.
+    const uint32_t tile = 128;
+    const uint32_t gate_tiles = (tasks[0].gate_up->shape[0] / 2 + tile - 1) / tile;
+    const uint32_t down_tiles = ((tasks[0].down->shape[0] + 1) / 2 + tile - 1) / tile;
+    bool uniform = true;
+    int64_t gates = 0;
+    int64_t downs = 0;
     uint64_t operation_count = 0;
-    for (size_t task_index = 0; task_index < execution_tasks.size(); ++task_index)
+    for (size_t task_index = 0; task_index < tasks.size(); ++task_index)
     {
-        const Mxfp4Task& task = execution_tasks[task_index];
+        const Mxfp4Task& task = tasks[task_index];
         const uint32_t intermediate_size = task.gate_up->shape[0] / 2;
         activated[task_index].reset(task.input->rows(), intermediate_size, false);
         linear[task_index].reset(task.input->rows(), intermediate_size, false);
-        // Match single-token decode on AVX512. Use the original task row count
-        // because row deduplication may reduce a multi-row task to one row.
-        const bool task_use_q8 = use_q8
-                                 && (tasks[task_index].input->rows() > 1
-                                     || use_q8_single);
+        // Match single-token decode on AVX512.
+        const bool task_use_q8 = use_q8 && (task.input->rows() > 1 || use_q8_single);
         if (task_use_q8 && intermediate_size % 32 == 0)
             q8_activated[task_index].reset(task.input->rows(), intermediate_size);
         if (task_use_q8 && task.input->columns() % 32 == 0)
-        {
-            const size_t input_owner = find_q8_owner(execution_tasks,
-                                                     q8_input_owner,
-                                                     task_index,
-                                                     invalid_q8_owner);
-            q8_input_owner[task_index] = input_owner;
-            if (input_owner == task_index)
-            {
-                mxfp4_q8_quantize_batch(task.input->row(0),
-                                        task.input->columns(),
-                                        task.input->rows(),
-                                        task.input->columns(),
-                                        q8_inputs[input_owner]);
-            }
-        }
+            prepare_q8(tasks, buffers, task_index);
         task.output->reset(task.input->rows(), task.down->shape[0], false);
-        gate_column_count += intermediate_size;
-        down_row_pair_count += (task.down->shape[0] + 1) / 2;
+        const uint32_t ng = (intermediate_size + tile - 1) / tile;
+        const uint32_t nd = ((task.down->shape[0] + 1) / 2 + tile - 1) / tile;
+        gates += ng;
+        downs += nd;
+        uniform = uniform && ng == gate_tiles && nd == down_tiles;
         const uint64_t gate_operations = static_cast<uint64_t>(task.gate_up->shape[0]) * task.gate_up->shape[1];
         const uint64_t down_operations = static_cast<uint64_t>(task.down->shape[0]) * task.down->shape[1];
         const uint64_t maximum_operations = std::numeric_limits<uint64_t>::max();
-        if (gate_operations > maximum_operations - down_operations)
-        {
-            operation_count = maximum_operations;
-        }
-        else
-        {
-            const uint64_t task_operations = gate_operations + down_operations;
-            if (operation_count > maximum_operations - task_operations)
-                operation_count = maximum_operations;
-            else
-                operation_count += task_operations;
-        }
+        operation_count += std::min(gate_operations, maximum_operations - operation_count);
+        operation_count += std::min(down_operations, maximum_operations - operation_count);
     }
 
     const int group_team_size = cpu_linear_team_size(operation_count, DType::MxFp4);
 #pragma omp parallel num_threads(group_team_size) if (group_team_size > 1)
     {
-        uint64_t thread_index = 0;
-        uint64_t actual_team_size = 1;
-#if defined(_OPENMP)
-        thread_index = static_cast<uint64_t>(omp_get_thread_num());
-        actual_team_size = static_cast<uint64_t>(omp_get_num_threads());
-#endif
-        const uint64_t gate_begin = gate_column_count * thread_index / actual_team_size;
-        const uint64_t gate_end = gate_column_count * (thread_index + 1) / actual_team_size;
-        uint64_t task_begin = 0;
-        for (size_t task_index = 0; task_index < execution_tasks.size(); ++task_index)
+#pragma omp for schedule(dynamic, 1)
+        for (int64_t i = 0; i < gates; ++i)
         {
-            const Mxfp4Task& task = execution_tasks[task_index];
-            const TensorData& matrix = *task.gate_up;
-            const uint64_t task_end = task_begin + matrix.shape[0] / 2;
-            const uint64_t intersection_begin = std::max(gate_begin, task_begin);
-            const uint64_t intersection_end = std::min(gate_end, task_end);
-            if (intersection_begin >= intersection_end)
-            {
-                task_begin = task_end;
-                continue;
-            }
-            const uint64_t local_begin = intersection_begin - task_begin;
-            const uint64_t local_end = intersection_end - task_begin;
-            const uint32_t input_columns = matrix.shape[1];
-            const uint32_t blocks_per_row = input_columns / 32;
-            const size_t first_row = static_cast<size_t>(local_begin) * 2;
-            const bool task_use_q8 = use_q8
-                                     && (tasks[task_index].input->rows() > 1
-                                         || use_q8_single);
-            if (task_use_q8 && input_columns % 32 == 0)
-            {
-                const size_t input_owner = q8_input_owner[task_index];
-                mxfp4_q8_matmul_row_pairs(matrix.mxfp4_blocks.data() + first_row * input_columns / 2,
-                                          matrix.mxfp4_scales.data() + first_row * blocks_per_row,
-                                          blocks_per_row,
-                                          static_cast<uint32_t>(local_end - local_begin),
-                                          q8_inputs[input_owner].row(0),
-                                          task.input->columns(),
-                                          q8_inputs[input_owner].row_scales(0),
-                                          (task.input->columns() + 31) / 32,
-                                          task.input->rows(),
-                                          activated[task_index].row(0) + local_begin,
-                                          1,
-                                          activated[task_index].columns(),
-                                          linear[task_index].row(0) + local_begin,
-                                          1,
-                                          linear[task_index].columns());
-            }
-            else
-            {
-                mxfp4_matmul_row_pairs(matrix.mxfp4_blocks.data() + first_row * input_columns / 2,
-                                       matrix.mxfp4_scales.data() + first_row * blocks_per_row,
-                                       blocks_per_row,
-                                       static_cast<uint32_t>(local_end - local_begin),
-                                       task.input->row(0),
-                                       task.input->columns(),
-                                       task.input->rows(),
-                                       activated[task_index].row(0) + local_begin,
-                                       1,
-                                       activated[task_index].columns(),
-                                       linear[task_index].row(0) + local_begin,
-                                       1,
-                                       linear[task_index].columns());
-            }
-            task_begin = task_end;
+            size_t task_index;
+            uint32_t group;
+            locate_mxfp4_group(i, tasks, true, tile, uniform, gate_tiles, task_index, group);
+            const Mxfp4Task& task = tasks[task_index];
+            const uint32_t first = group * tile;
+            const uint32_t count = std::min(tile, task.gate_up->shape[0] / 2 - first);
+            const size_t owner = use_q8 ? q8_input_owner[task_index] : invalid_q8_owner;
+            const Mxfp4Q8Batch* q8 = owner == invalid_q8_owner ? nullptr : &q8_inputs[owner];
+            mxfp4_gemm(*task.gate_up, *task.input, q8, first, count, activated[task_index], &linear[task_index]);
         }
 
         // Apply activation after all gate writes so SIMD tails stay independent
         // of the column partition and single-row tasks keep decode semantics.
-#pragma omp barrier
-
-#pragma omp for schedule(static)
-        for (int64_t task_index = 0; task_index < static_cast<int64_t>(execution_tasks.size()); ++task_index)
+#pragma omp for schedule(dynamic, 1)
+        for (int64_t task_index = 0; task_index < static_cast<int64_t>(tasks.size()); ++task_index)
         {
             const size_t index = static_cast<size_t>(task_index);
-            const Mxfp4Task& task = execution_tasks[index];
+            const Mxfp4Task& task = tasks[index];
             const bool use_vector_activation = approximate_activation
-                                               && tasks[index].input->rows() > 1
+                                               && task.input->rows() > 1
                                                && task.gate_up_bias == nullptr
                                                && task.activation_limit <= 0.0f
                                                && (task.activation == ExpertActivation::Silu
@@ -750,95 +573,28 @@ bool forward_experts_mxfp4(Span<const Mxfp4Task> tasks, Mxfp4Scratch* scratch, u
                                                       approximate_activation);
                 }
             }
-        }
-    }
-
-    if (use_q8)
-    {
-#pragma omp parallel for num_threads(group_team_size) if (group_team_size > 1) schedule(static)
-        for (int64_t task_index = 0; task_index < static_cast<int64_t>(execution_tasks.size()); ++task_index)
-        {
-            const ActivationBuffer& task_activated = activated[static_cast<size_t>(task_index)];
-            const bool task_use_q8 = use_q8
-                                     && (tasks[static_cast<size_t>(task_index)].input->rows() > 1
-                                         || use_q8_single);
-            if (task_use_q8 && task_activated.columns() % 32 == 0)
+            if (use_q8 && (task.input->rows() > 1 || use_q8_single) && activated[index].columns() % 32 == 0)
             {
-                mxfp4_q8_quantize_batch(task_activated.row(0),
-                                        task_activated.columns(),
-                                        task_activated.rows(),
-                                        task_activated.columns(),
-                                        q8_activated[static_cast<size_t>(task_index)]);
+                const ActivationBuffer& x = activated[index];
+                mxfp4_q8_quantize_batch(x.row(0), x.columns(), x.rows(), x.columns(), q8_activated[index]);
             }
         }
-    }
 
-#pragma omp parallel num_threads(group_team_size) if (group_team_size > 1)
-    {
-        uint64_t thread_index = 0;
-        uint64_t actual_team_size = 1;
-#if defined(_OPENMP)
-        thread_index = static_cast<uint64_t>(omp_get_thread_num());
-        actual_team_size = static_cast<uint64_t>(omp_get_num_threads());
-#endif
-        const uint64_t down_begin = down_row_pair_count * thread_index / actual_team_size;
-        const uint64_t down_end = down_row_pair_count * (thread_index + 1) / actual_team_size;
-        uint64_t task_begin = 0;
-        for (size_t task_index = 0; task_index < execution_tasks.size(); ++task_index)
+#pragma omp for schedule(dynamic, 1) nowait
+        for (int64_t i = 0; i < downs; ++i)
         {
-            const Mxfp4Task& task = execution_tasks[task_index];
+            size_t task_index;
+            uint32_t group;
+            locate_mxfp4_group(i, tasks, false, tile, uniform, down_tiles, task_index, group);
+            const Mxfp4Task& task = tasks[task_index];
             const TensorData& matrix = *task.down;
-            const uint64_t task_pair_count = matrix.shape[0] / 2;
-            const uint64_t task_end = task_begin + (matrix.shape[0] + 1) / 2;
-            const uint64_t intersection_begin = std::max(down_begin, task_begin);
-            const uint64_t intersection_end = std::min(down_end, task_end);
-            const uint64_t local_begin = intersection_begin > task_begin ? intersection_begin - task_begin : 0;
-            const uint64_t local_end = intersection_end > task_begin ? std::min<uint64_t>(task_pair_count, intersection_end - task_begin) : 0;
-            if (intersection_begin >= intersection_end || local_begin >= local_end)
-            {
-                task_begin = task_end;
+            const uint32_t local_begin = group * tile;
+            const uint32_t local_end = std::min(local_begin + tile, matrix.shape[0] / 2);
+            if (local_begin == local_end)
                 continue;
-            }
-            const uint32_t input_columns = matrix.shape[1];
-            const uint32_t blocks_per_row = input_columns / 32;
-            const size_t first_row = static_cast<size_t>(local_begin) * 2;
-            const bool task_use_q8 = use_q8
-                                     && (tasks[task_index].input->rows() > 1
-                                         || use_q8_single);
-            if (task_use_q8 && input_columns % 32 == 0)
-            {
-                mxfp4_q8_matmul_row_pairs(matrix.mxfp4_blocks.data() + first_row * input_columns / 2,
-                                          matrix.mxfp4_scales.data() + first_row * blocks_per_row,
-                                          blocks_per_row,
-                                          static_cast<uint32_t>(local_end - local_begin),
-                                          q8_activated[task_index].row(0),
-                                          activated[task_index].columns(),
-                                          q8_activated[task_index].row_scales(0),
-                                          (activated[task_index].columns() + 31) / 32,
-                                          activated[task_index].rows(),
-                                          task.output->row(0) + first_row,
-                                          2,
-                                          task.output->columns(),
-                                          task.output->row(0) + first_row + 1,
-                                          2,
-                                          task.output->columns());
-            }
-            else
-            {
-                mxfp4_matmul_row_pairs(matrix.mxfp4_blocks.data() + first_row * input_columns / 2,
-                                       matrix.mxfp4_scales.data() + first_row * blocks_per_row,
-                                       blocks_per_row,
-                                       static_cast<uint32_t>(local_end - local_begin),
-                                       activated[task_index].row(0),
-                                       activated[task_index].columns(),
-                                       activated[task_index].rows(),
-                                       task.output->row(0) + first_row,
-                                       2,
-                                       task.output->columns(),
-                                       task.output->row(0) + first_row + 1,
-                                       2,
-                                       task.output->columns());
-            }
+            const bool quantize = use_q8 && (task.input->rows() > 1 || use_q8_single) && matrix.shape[1] % 32 == 0;
+            mxfp4_gemm(matrix, activated[task_index], quantize ? &q8_activated[task_index] : nullptr,
+                       local_begin, local_end - local_begin, *task.output, nullptr);
             if (task.down_bias)
             {
                 for (size_t token_index = 0; token_index < task.output->rows(); ++token_index)
@@ -852,21 +608,18 @@ bool forward_experts_mxfp4(Span<const Mxfp4Task> tasks, Mxfp4Scratch* scratch, u
                     }
                 }
             }
-            task_begin = task_end;
         }
     }
 
-    for (size_t task_index = 0; task_index < execution_tasks.size(); ++task_index)
+    for (size_t task_index = 0; task_index < tasks.size(); ++task_index)
     {
-        const Mxfp4Task& task = execution_tasks[task_index];
+        const Mxfp4Task& task = tasks[task_index];
         const TensorData& matrix = *task.down;
         if (matrix.shape[0] % 2 == 0)
             continue;
         const uint32_t row = matrix.shape[0] - 1;
         const uint32_t blocks_per_row = matrix.shape[1] / 32;
-        const bool task_use_q8 = use_q8
-                                 && (tasks[task_index].input->rows() > 1
-                                     || use_q8_single);
+        const bool task_use_q8 = use_q8 && (task.input->rows() > 1 || use_q8_single);
         if (task_use_q8 && matrix.shape[1] % 32 == 0)
         {
             mxfp4_q8_gemm_row(matrix.mxfp4_blocks.data() + static_cast<size_t>(row) * matrix.shape[1] / 2,
@@ -897,17 +650,6 @@ bool forward_experts_mxfp4(Span<const Mxfp4Task> tasks, Mxfp4Scratch* scratch, u
             for (size_t token_index = 0; token_index < task.output->rows(); ++token_index)
                 task.output->row(token_index)[row] += bias;
         }
-    }
-    for (size_t task_index = 0; task_index < tasks.size(); ++task_index)
-    {
-        const std::vector<uint32_t>& row_map = buffers.unique_row_maps[task_index];
-        if (row_map.empty())
-            continue;
-        const Mxfp4Task& task = tasks[task_index];
-        const ActivationBuffer& unique_output = buffers.unique_output[task_index];
-        task.output->reset(row_map.size(), unique_output.columns(), false);
-        for (size_t row = 0; row < row_map.size(); ++row)
-            std::copy_n(unique_output.row(row_map[row]), unique_output.columns(), task.output->row(row));
     }
     return true;
 }

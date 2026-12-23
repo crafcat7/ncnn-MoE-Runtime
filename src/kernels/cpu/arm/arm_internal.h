@@ -97,6 +97,7 @@ void neon_qnk_q8_quant(const float* source,
                        int32_t* sums,
                        uint32_t columns) noexcept;
 #if defined(NCNN_MOE_ARM_DOTPROD_KERNEL)
+float neon_qnk_q8k_row(DType dtype, const uint8_t* w, size_t stride, uint32_t blocks, const uint8_t* x) noexcept;
 float neon_qnk_q8_row(DType dtype,
                       const uint8_t* weights,
                       size_t block_stride,
