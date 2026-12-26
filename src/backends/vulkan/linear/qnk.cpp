@@ -35,6 +35,8 @@
 #include <utility>
 #include <vector>
 
+#define NCNN_MOE_QNK_INDEXED_BIT 16
+
 namespace ncnn {
 namespace moe {
 
@@ -43,9 +45,9 @@ namespace moe {
 const Span<const char> qnk_gemm = qnk_expert_gemm_shader;
 
 // Formats whose 256-value block decode supports two outputs per subgroup.
-static uint32_t qnk_output_columns_per_subgroup(DType dtype, uint32_t input_columns,
-                                                uint32_t output_columns, bool permuted_input,
-                                                uint32_t input_group_count) noexcept
+static uint32_t qnk_dual_output(DType dtype, uint32_t input_columns,
+                                uint32_t output_columns, bool permuted_input,
+                                uint32_t input_group_count) noexcept
 {
     if (permuted_input || input_group_count != 1
         || output_columns == 0 || (output_columns & 1u) != 0 || (input_columns & 3u) != 0)
@@ -66,7 +68,7 @@ static uint32_t qnk_output_columns_per_subgroup(DType dtype, uint32_t input_colu
     }
 }
 
-static uint32_t qnk_smem_tile_for(DType dtype, uint32_t output_level, uint32_t tile_rows) noexcept
+static uint32_t qnk_smem_tile(DType dtype, uint32_t output_level, uint32_t tile_rows) noexcept
 {
     if (output_level == 0u || tile_rows < 4u)
         return 0u;
@@ -76,38 +78,72 @@ static uint32_t qnk_smem_tile_for(DType dtype, uint32_t output_level, uint32_t t
     return 1u;
 }
 
-static bool create_qnk_projection_pipeline(const std::shared_ptr<VulkanContext>& context,
-                                           const ncnn::Option& option,
-                                           DType dtype,
-                                           bool permuted_input,
-                                           uint32_t tile_rows,
-                                           std::shared_ptr<ncnn::Pipeline>& destination,
-                                           uint32_t output_level = 0,
-                                           uint32_t smem = 0)
+bool create_qnk_projection(const std::shared_ptr<VulkanContext>& context,
+                           const ncnn::Option& option, DType dtype, uint32_t output_level,
+                           uint32_t tile_rows, bool permuted_input, QnkInput input,
+                           std::shared_ptr<ncnn::Pipeline>& pipe)
 {
+    const auto& info = context->device()->info;
+    const int subgroup = supports_subgroup_32(info, 128) ? 32 : 0;
+    const bool tiled = input != QnkPlain && output_level && tile_rows >= 4u && option.use_subgroup_ops
+                       && (dtype == DType::Q4K || dtype == DType::Q5K || dtype == DType::Q6K
+                           || (input == QnkBank && dtype == DType::IQ4XS))
+                       && subgroup && info.vendor_id() == 0x10de && supports_subgroup_32(info, 256)
+                       && info.max_shared_memory_size() >= 24576;
+    const uint32_t smem = tiled ? 1u : qnk_smem_tile(dtype, output_level, tile_rows);
+    const uint32_t order = tiled ? context->sum_order() : 0u;
+    // A full tile can share its two activation panels across 32 columns.
+    const bool wide = tiled && tile_rows == 16u && supports_subgroup_32(info, 512)
+                      && info.max_shared_memory_size() >= 49152;
+    const uint32_t threads = wide ? 512 : tiled ? 256
+                                                : 128;
     const size_t shader_type = qnk_shader_type(dtype);
-    const size_t tile_code = tile_rows == 8u ? 2u : (tile_rows == 4u ? 1u : 0u);
-    const size_t pipeline_key = (shader_type << 8u)
+    const size_t tile_code = tile_rows == 16u ? 3u : tile_rows == 8u ? 2u
+                                                 : tile_rows == 4u   ? 1u
+                                                                     : 0u;
+    const size_t pipeline_key = (static_cast<size_t>(input) << NCNN_MOE_QNK_INDEXED_BIT)
+                                | (shader_type << 8u)
                                 | (output_level << 6u)
+                                | (order ? 32u : 0u)
                                 | (smem << 4u)
                                 | (tile_code << 2u)
                                 | (permuted_input ? 2u : 0u)
                                 | (option.use_subgroup_ops ? 1u : 0u);
-    ncnn::vk_specialization_type specializations[5] = {};
+    ncnn::vk_specialization_type specializations[7] = {};
     specializations[0].u32 = static_cast<uint32_t>(shader_type);
     specializations[1].u32 = permuted_input ? 1u : 0u;
     specializations[2].u32 = tile_rows;
     specializations[3].u32 = output_level;
     specializations[4].u32 = smem;
-    return create_pipeline(context,
-                           qnk_projection_shader,
-                           static_cast<int>(sizeof(qnk_projection_shader) - 1),
-                           option,
-                           0,
-                           pipeline_key,
-                           128,
-                           destination,
-                           specializations, supports_subgroup_32(context->device()->info, 128) ? 32 : 0);
+    specializations[5].u32 = order;
+    specializations[6].u32 = threads;
+    const int size = sizeof(qnk_projection_shader) - 1;
+    if (input != QnkPlain)
+    {
+        const char* defines = "#define NCNN_QNK_INDEXED\n";
+        if (input == QnkBank)
+            defines = tiled ? "#define NCNN_QNK_TILE\n#define NCNN_QNK_BANK\n"
+                            : "#define NCNN_QNK_INDEXED\n#define NCNN_QNK_BANK\n";
+        else if (tiled)
+        {
+            if (output_level == 3u)
+                defines = input == QnkMapped ? "#define NCNN_QNK_TILE\n#define NCNN_QNK_MAPPED\n#define NCNN_QNK_SPLIT\n"
+                                             : "#define NCNN_QNK_TILE\n#define NCNN_QNK_SPLIT\n";
+            else
+                defines = input == QnkMapped ? "#define NCNN_QNK_TILE\n#define NCNN_QNK_MAPPED\n"
+                                             : "#define NCNN_QNK_TILE\n";
+        }
+        else if (output_level == 3u)
+            defines = input == QnkMapped ? "#define NCNN_QNK_INDEXED\n#define NCNN_QNK_MAPPED\n#define NCNN_QNK_SPLIT\n"
+                                         : "#define NCNN_QNK_INDEXED\n#define NCNN_QNK_SPLIT\n";
+        else if (input == QnkMapped)
+            defines = "#define NCNN_QNK_INDEXED\n#define NCNN_QNK_MAPPED\n";
+        return create_pipeline_prefixed(context, qnk_projection_shader, size, defines,
+                                        option, pipeline_key, threads, pipe,
+                                        {specializations, tiled ? 7u : 5u}, subgroup);
+    }
+    return create_pipeline(context, qnk_projection_shader, size, option, 0, pipeline_key, 128,
+                           pipe, {specializations, 5}, subgroup);
 }
 
 static bool create_decode_pipeline(const std::shared_ptr<VulkanContext>& context,
@@ -832,14 +868,13 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     copy_metadata(implementation.groups_offset, matrix.quantization_group_indices.data(), matrix.quantization_group_indices.size() * sizeof(uint32_t));
     copy_metadata(implementation.columns_offset, matrix.input_column_indices.data(), matrix.input_column_indices.size() * sizeof(uint32_t));
 
-    implementation.output_level = qnk_output_columns_per_subgroup(matrix.dtype,
-                                                                  implementation.input_columns,
-                                                                  implementation.output_columns,
-                                                                  implementation.columns_offset != 0,
-                                                                  implementation.input_group_count);
-    const uint32_t smem_tile = qnk_smem_tile_for(matrix.dtype, implementation.output_level, 8u);
-    const bool iq = implementation.output_level == 1
-                    && (matrix.dtype == DType::IQ2S || matrix.dtype == DType::IQ3S || matrix.dtype == DType::IQ3XXS);
+    implementation.output_level = qnk_dual_output(matrix.dtype,
+                                                  implementation.input_columns,
+                                                  implementation.output_columns,
+                                                  implementation.columns_offset != 0,
+                                                  implementation.input_group_count);
+    const bool iq_type = matrix.dtype == DType::IQ2S || matrix.dtype == DType::IQ3S || matrix.dtype == DType::IQ3XXS;
+    const bool iq = implementation.output_level == 1 && iq_type;
     // Keep four-row tiles when each core would otherwise get fewer than four groups.
     if (iq && device->info.subgroup_size() == 32
         && (output_columns + 7u) / 8u < implementation.vulkan_context->device_parallelism() * 4u)
@@ -847,17 +882,14 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
 
     bool pipelines_ready = false;
     {
+        const auto project = [&](uint32_t rows, std::shared_ptr<ncnn::Pipeline>& pipe) {
+            return create_qnk_projection(implementation.vulkan_context, implementation.option, implementation.dtype,
+                                         implementation.output_level, rows, implementation.columns_offset != 0, QnkPlain, pipe);
+        };
         Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
-        if (create_qnk_projection_pipeline(implementation.vulkan_context, implementation.option, matrix.dtype,
-                                           implementation.columns_offset != 0, 1, implementation.pipeline,
-                                           implementation.output_level)
-            && create_qnk_projection_pipeline(implementation.vulkan_context, implementation.option, matrix.dtype,
-                                              implementation.columns_offset != 0, 4, implementation.prefill_pipeline,
-                                              implementation.output_level, smem_tile)
-            && create_qnk_projection_pipeline(implementation.vulkan_context, implementation.option, matrix.dtype,
-                                              implementation.columns_offset != 0, 8, implementation.prefill_pipeline_8,
-                                              implementation.output_level, smem_tile))
+        if (project(1, implementation.pipeline) && project(4, implementation.prefill_pipeline)
+            && project(8, implementation.prefill_pipeline_8))
         {
             pipelines_ready = true;
             const uint32_t decode_type = qnk_decode_type(matrix);

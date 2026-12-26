@@ -4,13 +4,6 @@ uint qnk_byte(uint index)
     return (word >> ((index & 3u) * 8u)) & 255u;
 }
 
-// Byte selector over three already-loaded header words (12 packed bytes).
-uint qnk_packed_byte(uint w0, uint w1, uint w2, uint index)
-{
-    const uint word = index < 4u ? w0 : (index < 8u ? w1 : w2);
-    return (word >> ((index & 3u) * 8u)) & 255u;
-}
-
 uint qnk_u16(uint index)
 {
     const uint shift = (index & 3u) * 8u;

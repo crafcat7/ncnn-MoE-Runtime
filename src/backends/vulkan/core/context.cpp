@@ -899,41 +899,43 @@ void VulkanContext::load_iq_grids() noexcept
     }
 }
 
-bool VulkanContext::support_pack_half_rne()
+uint32_t VulkanContext::arithmetic()
 {
-    if (pack_half_rne >= 0)
-        return pack_half_rne != 0;
+    if (arithmetic_flags >= 0)
+        return static_cast<uint32_t>(arithmetic_flags);
 
-    // Float16 arithmetic support alone does not guarantee how packHalf2x16 rounds.
-    pack_half_rne = 0;
+    arithmetic_flags = 0;
     const int count = 128;
     if (!supports_workgroup(vkdev->info, count))
-        return false;
+        return 0;
     const ncnn::Option opt = make_vk_opt(*this);
     const auto code = shader_binary(pack_half_probe_shader, sizeof(pack_half_probe_shader) - 1, opt, 0);
     if (!code || code->empty())
-        return false;
+        return 0;
     ncnn::Pipeline pipeline(vkdev);
     pipeline.set_local_size_xyz(count, 1, 1);
     if (pipeline.create(code->data(), code->size() * sizeof(uint32_t), {}) != 0)
-        return false;
+        return 0;
 
     ncnn::VkMat result(count, sizeof(uint32_t), blob_allocator());
     if (result.empty())
-        return false;
+        return 0;
     ncnn::Mat host;
     ncnn::VkCompute cmd(vkdev);
     record_pipeline(cmd, &pipeline, {result}, {0}, {}, count);
     cmd.record_clone(result, host, opt);
     if (submit_wait(cmd, vkdev) != 0 || host.empty())
-        return false;
-    for (int i = 0; i < count; ++i)
+        return 0;
+    const uint32_t* flags = static_cast<const uint32_t*>(host.data);
+    uint32_t common = flags[0];
+    for (int i = 1; i < count; ++i)
     {
-        if (static_cast<const uint32_t*>(host.data)[i] != 1)
-            return false;
+        if ((common >> 1) != (flags[i] >> 1))
+            common &= 1u;
+        common &= flags[i];
     }
-    pack_half_rne = 1;
-    return true;
+    arithmetic_flags = static_cast<int>(common);
+    return common;
 }
 
 ncnn::VkMat VulkanContext::cm2_scratch(ncnn::VkCompute& command, int w, int h, size_t elemsize)

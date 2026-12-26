@@ -94,6 +94,19 @@ NCNN_MOE_NODISCARD bool create_f16_cm2_gemm(const std::shared_ptr<VulkanContext>
                                             const ncnn::Option& option,
                                             Cm2Gemm (&pipes)[4]);
 
+enum QnkInput
+{
+    QnkPlain,
+    QnkTiles,
+    QnkBank,
+    QnkMapped
+};
+
+NCNN_MOE_NODISCARD bool create_qnk_projection(const std::shared_ptr<VulkanContext>& context,
+                                              const ncnn::Option& option, DType dtype, uint32_t output_level,
+                                              uint32_t tile_rows, bool permuted_input, QnkInput input,
+                                              std::shared_ptr<ncnn::Pipeline>& pipe);
+
 NCNN_MOE_NODISCARD bool create_qnk_swiglu_pipe(const std::shared_ptr<VulkanContext>& context,
                                                const ncnn::Option& option,
                                                std::shared_ptr<ncnn::Pipeline>& destination,

@@ -1,5 +1,12 @@
 #version 450
 
+#if ncnn_vendorID == 0x10de && ncnn_subgroupSize == 32 && ncnn_subgroup_arithmetic && ncnn_subgroup_shuffle
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define NCNN_PROBE_SUM
+#endif
+
 // Evaluate both signs of ties (even and odd), their neighbours, the
 // subnormal/normal transition, and the overflow threshold on this driver.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -10,6 +17,45 @@ layout(binding = 0) writeonly buffer result_blob
 
 #include "f32_to_f16.glsl"
 
+#ifdef NCNN_PROBE_SUM
+// A small addend survives only if the two large terms cancel first.
+// Rank the five exchange distances, then check the tree on FP32 vectors.
+uint sum_order()
+{
+    const uint lane = gl_SubgroupInvocationID;
+    uint order = 0u;
+    for (uint i = 1u; i < 32u; i <<= 1u)
+    {
+        uint rank = 0u;
+        for (uint j = 1u; j < 32u; j <<= 1u)
+        {
+            const float x = lane == 0u ? 67108864.0 : lane == i ? -67108864.0
+                                                                : float(lane == j);
+            rank += uint(subgroupAdd(x) == 1.0);
+        }
+        order |= i << (5u * (4u - rank));
+    }
+
+    uvec4 seed = gl_LocalInvocationIndex * 4u + uvec4(1u, 2u, 3u, 4u);
+    bool valid = true;
+    for (uint t = 0u; t < 16u; ++t)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        const vec4 x = uintBitsToFloat((seed & 0x87ffffffu) | 0x38000000u);
+        vec4 y = x;
+        for (uint k = 0u; k < 25u; k += 5u)
+        {
+            const uint mask = (order >> k) & 31u;
+            valid = valid && bitCount(mask) == 1;
+            y += subgroupShuffleXor(y, mask);
+        }
+        const vec4 expected = subgroupAdd(x);
+        valid = valid && all(equal(floatBitsToUint(y), floatBitsToUint(expected)));
+    }
+    return valid ? order : 0u;
+}
+#endif
+
 void main()
 {
     const uint i = gl_LocalInvocationIndex;
@@ -19,5 +65,9 @@ void main()
     const uint bits = base == 0u || base == 0x7f800000u ? base : base + (i & 15u) - 8u;
     const float x = uintBitsToFloat(bits);
     const uint expected = f32_to_f16_rne(x) | (f32_to_f16_rne(-x) << 16u);
-    result[i] = packHalf2x16(vec2(x, -x)) == expected ? 1u : 0u;
+    uint flags = packHalf2x16(vec2(x, -x)) == expected ? 1u : 0u;
+#ifdef NCNN_PROBE_SUM
+    flags |= sum_order() << 1u;
+#endif
+    result[i] = flags;
 }

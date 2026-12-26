@@ -289,8 +289,11 @@ public:
         return dtype == DType::Float32 && size <= 64 * 1024 && vkdev && vkdev->info.type() > 0;
     }
 
-    // Probe once under command_mutex() before enabling native half packing.
-    NCNN_MOE_NODISCARD bool support_pack_half_rne();
+    // Cache both arithmetic checks under command_mutex().
+    NCNN_MOE_NODISCARD bool support_pack_half_rne()
+    { return (arithmetic() & 1u) != 0; }
+    NCNN_MOE_NODISCARD uint32_t sum_order()
+    { return arithmetic() >> 1; }
     // Persistent device-local scratch reused under command_mutex().
     // h == 0 yields a 1D view of w elements; h > 0 yields a 2D (w, h) view.
     NCNN_MOE_NODISCARD ncnn::VkMat cm2_scratch(ncnn::VkCompute& command, int w, int h, size_t elemsize);
@@ -387,7 +390,8 @@ private:
     // Growable device-local pool for long-lived KV rings and CM2 scratch.
     std::unique_ptr<VkKvAllocator> kv_alloc;
     ncnn::VkMat cm2_scratch_buffer;
-    int pack_half_rne = -1;
+    uint32_t arithmetic();
+    int arithmetic_flags = -1;
     ncnn::VkMat bf16_weight_scratch_buffer;
     // Dedicated device allocator for the decoded-weight scratch: sharing the KV
     // pool with it changed KV ring placement and slowed subsequent decode.
