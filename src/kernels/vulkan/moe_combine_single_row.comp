@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : enable
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly buffer source_blob_0
 { float source_0[]; };
@@ -19,12 +20,35 @@ layout(push_constant) uniform parameter
     float weight_1;
     float weight_2;
     float weight_3;
+    float weight_4;
+    float weight_5;
+    float weight_6;
+    float weight_7;
+    uint order;
 }
 p;
 void main()
 {
     const uint column = gl_GlobalInvocationID.x;
     if (column >= p.columns) return;
+    if (p.source_count == 8u)
+    {
+        // The packed pass initializes the row and adds the optional shared
+        // expert last, just like the separate four-source passes.
+        const float weights[8] = float[8](p.weight_0, p.weight_1, p.weight_2, p.weight_3,
+                                          p.weight_4, p.weight_5, p.weight_6, p.weight_7);
+        precise float sum = 0.0;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i)
+        {
+            const uint row = (p.order >> (3u * i)) & 7u;
+            precise float product = weights[i] * source_0[row * p.columns + column];
+            sum += product;
+        }
+        if (p.initialize != 0u)
+            sum += source_1[column];
+        output_data[column] = sum;
+        return;
+    }
     precise float sum = p.initialize != 0 ? 0.0 : output_data[column];
     precise float product_0 = p.weight_0 * source_0[column];
     sum += product_0;

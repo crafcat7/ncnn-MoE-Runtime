@@ -61,8 +61,15 @@ public:
     ncnn::Option opt;
     std::shared_ptr<ncnn::Pipeline> pipeline;
     std::shared_ptr<ncnn::Pipeline> single_row_pipeline;
-    std::vector<ncnn::vk_constant_type> constants;
     std::vector<MoeCombineDeviceInput_vulkan> views;
+
+    struct Batch
+    {
+        size_t end;
+        size_t rows;
+        size_t routes;
+    };
+    std::vector<Batch> batches;
 };
 
 MoeCombine_vulkan::MoeCombine_vulkan()
@@ -85,7 +92,6 @@ std::shared_ptr<MoeCombine_vulkan> MoeCombine_vulkan::create(std::shared_ptr<Vul
     auto& impl = *result->d;
     impl.context = std::move(context);
     impl.opt = make_vk_opt(*impl.context);
-    impl.constants.reserve(7);
 
     Mutex& cmd_mutex = impl.context->command_mutex();
     cmd_mutex.lock();
@@ -265,12 +271,50 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
                             && std::all_of(inputs.begin(), inputs.end(), [](const MoeCombineDeviceInput_vulkan& input) {
                                    return input.routes.size() == 1 && input.routes.front().token_index == 0;
                                });
-    auto& constants = d->constants;
     const uint32_t groups = (columns + 127u) / 128u;
     if (single_row)
     {
-        constants.resize(7);
+        ncnn::vk_constant_type constants[12] = {};
         constants[0].u32 = columns;
+
+        // Grouped decode returns eight views of one allocation. Keep route
+        // order even if the cache returned the rows in a different order.
+        const size_t row_bytes = static_cast<size_t>(columns) * sizeof(float);
+        const auto* first_row = inputs.front().value;
+        if (inputs.size() == 8 && first_row && first_row->data && row_bytes
+            && row_bytes <= first_row->data->capacity / 8
+            && row_bytes <= d->context->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange / 8)
+        {
+            uint32_t order = 0;
+            size_t i = 0;
+            for (; i < 8; ++i)
+            {
+                const auto* src = inputs[i].value;
+                if (!src || src->data != first_row->data || src->dims != 2 || src->h != 1
+                    || src->w != static_cast<int>(columns) || src->elemsize != sizeof(float) || src->elempack != 1
+                    || src->offset % row_bytes || src->offset / row_bytes >= 8)
+                    break;
+                order |= static_cast<uint32_t>(src->offset / row_bytes) << (3 * i);
+                constants[3 + i].f = inputs[i].routes.front().weight;
+            }
+            if (i == 8)
+            {
+                ncnn::VkMat src = *first_row;
+                src.offset = 0;
+                src.h = 8;
+                src.cstep = 8 * static_cast<size_t>(columns);
+#if NCNN_BATCH
+                src.nstep = src.cstep;
+#endif
+                constants[1].u32 = 8;
+                constants[2].u32 = shared != nullptr;
+                constants[11].u32 = order;
+                record_dispatch(command, d->single_row_pipeline, {src, shared ? *shared : src, src, src, output},
+                                {1, 1, 1, 1, 0}, constants, groups);
+                if (recorded_dispatches) *recorded_dispatches = 1;
+                return true;
+            }
+        }
 
         uint64_t dispatches = 0;
         for (size_t first = 0; first < inputs.size(); first += 4)
@@ -293,12 +337,11 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
 
         if (shared)
         {
-            constants.resize(5);
             constants[1].u32 = 1;
             constants[2].u32 = 0;
             constants[3].u32 = 1;
             constants[4].u32 = 0;
-            record_dispatch(command, d->pipeline, {*shared, *shared, output}, {1, 1, 0}, constants, groups);
+            record_dispatch(command, d->pipeline, {*shared, *shared, output}, {1, 1, 0}, {constants, 5}, groups);
             ++dispatches;
         }
 
@@ -307,40 +350,50 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
         return true;
     }
 
-    // Row views of one allocation can share a single CSR table and dispatch.
+    // Each wave owns its output buffer. Merge adjacent views of the same
+    // allocation without reordering the contributions to any token.
+    if (!columns)
+        return false;
+    const size_t range = d->context->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange;
     const size_t row_bytes = static_cast<size_t>(columns) * sizeof(float);
-    bool packed = rows > 1 && inputs.size() > 1;
-    size_t source_rows = 0;
+    auto& batches = d->batches;
+    batches.clear();
+    batches.reserve(inputs.size());
+    const ncnn::VkBufferMemory* prev = nullptr;
     size_t route_count = 0;
-    for (const auto& input : inputs)
+    for (size_t i = 0; i < inputs.size(); ++i)
     {
+        const auto& input = inputs[i];
         const auto* value = input.value;
         if (!value || value->empty() || value->dims != 2 || value->w != static_cast<int>(columns)
             || value->elemsize != sizeof(float) || value->elempack != 1
             || static_cast<size_t>(value->h) != input.routes.size())
             return false;
-        route_count += input.routes.size();
-        if (packed)
-        {
-            packed = value->data == inputs.front().value->data && value->offset % row_bytes == 0;
-            source_rows = std::max(source_rows, value->offset / row_bytes + input.routes.size());
-        }
-    }
-    packed = packed && source_rows >= rows;
 
-    const size_t tables = packed ? 1 : inputs.size();
-    const size_t step = packed ? inputs.size() : 1;
+        const bool packed = rows > 1 && value->offset % row_bytes == 0
+                            && value->offset <= range && input.routes.size() <= (range - value->offset) / row_bytes;
+        if (!packed || prev != value->data)
+            batches.push_back({0, 0, 0});
+        auto& batch = batches.back();
+        batch.end = i + 1;
+        batch.rows = std::max(batch.rows, value->offset / row_bytes + input.routes.size());
+        batch.routes += input.routes.size();
+        route_count += input.routes.size();
+        prev = packed ? value->data : nullptr;
+    }
+
     const size_t offsets = rows + 1;
-    const size_t words = tables * offsets + 2 * route_count;
-    if (words > d->context->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange / sizeof(uint32_t))
+    const size_t words = batches.size() * offsets + 2 * route_count;
+    if (words > range / sizeof(uint32_t))
         return false;
     ncnn::VkMat staging, routes;
     if (!prepare_staging_batch(staging, 1, static_cast<uint32_t>(words), d->context->staging_allocator(), sizeof(uint32_t)))
         return false;
     auto* table = static_cast<uint32_t*>(staging.mapped_ptr());
-    for (size_t first = 0; first < inputs.size(); first += step)
+    size_t first = 0;
+    for (const auto& group : batches)
     {
-        const auto batch = inputs.subspan(first, step);
+        const auto batch = inputs.subspan(first, group.end - first);
         std::fill_n(table, offsets, 0u);
         for (const auto& input : batch)
         {
@@ -362,7 +415,7 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
         }
         for (const auto& input : batch)
         {
-            uint32_t index = packed ? static_cast<uint32_t>(input.value->offset / row_bytes) : 0;
+            uint32_t index = batch.size() > 1 ? static_cast<uint32_t>(input.value->offset / row_bytes) : 0;
             for (const auto& route : input.routes)
             {
                 const size_t pos = offsets + 2 * table[route.token_index + 1]++;
@@ -371,6 +424,7 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
             }
         }
         table += offsets + 2 * count;
+        first = group.end;
     }
     if (!record_mapped_upload(staging, routes, command, d->opt))
         return false;
@@ -378,26 +432,28 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
     // Keep the descriptor aligned by passing the table offset in words.
     const uint32_t height = static_cast<uint32_t>(std::min(rows, size_t(65535)));
     const uint32_t depth = static_cast<uint32_t>((rows + 65534) / 65535);
-    constants.resize(5);
+    ncnn::vk_constant_type constants[5];
     constants[0].u32 = columns;
     constants[1].u32 = static_cast<uint32_t>(rows);
     constants[2].u32 = 0;
     constants[3].u32 = 0;
-    for (size_t i = 0; i < tables; ++i)
+    first = 0;
+    for (const auto& group : batches)
     {
-        ncnn::VkMat source = *inputs[i].value;
-        if (packed)
+        ncnn::VkMat source = *inputs[first].value;
+        if (group.end > first + 1)
         {
             source.offset = 0;
-            source.h = static_cast<int>(source_rows);
-            source.cstep = static_cast<size_t>(columns) * source_rows;
+            source.h = static_cast<int>(group.rows);
+            source.cstep = static_cast<size_t>(columns) * group.rows;
 #if NCNN_BATCH
             source.nstep = source.cstep;
 #endif
         }
-        constants[4].u32 = i == 0;
+        constants[4].u32 = first == 0;
         record_dispatch(command, d->pipeline, {source, routes, output}, {1, 1, 0}, constants, groups, height, depth);
-        constants[2].u32 += static_cast<uint32_t>(offsets + 2 * inputs[i].routes.size());
+        constants[2].u32 += static_cast<uint32_t>(offsets + 2 * group.routes);
+        first = group.end;
     }
     if (shared)
     {
@@ -408,7 +464,7 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
     storage.push_back(staging);
     storage.push_back(routes);
     if (recorded_dispatches)
-        *recorded_dispatches = tables + static_cast<uint64_t>(shared != nullptr);
+        *recorded_dispatches = batches.size() + static_cast<uint64_t>(shared != nullptr);
     return true;
 }
 
