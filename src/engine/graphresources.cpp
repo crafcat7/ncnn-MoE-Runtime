@@ -266,7 +266,10 @@ Result<void> prepare_graph(CompiledModel& model, uint32_t prefill_rows)
 {
     const uint32_t rows = std::max(1u, prefill_rows);
     const uint32_t sessions = std::max(1u, model.opt.num_concurrent_sessions);
-    auto plan = plan_model_graph_memory(model, rows, sessions);
+    // Keep the initial bank admission independent of the first text request.
+    // A later prompt can grow just the last-row projection.
+    const bool full = model.gated_residual_chain && !has_flag(model.opt.optimization_flags, OptimizationVulkanPackedSubmission);
+    auto plan = plan_model_graph_memory(model, rows, sessions, 0, 0, full ? PrefillMode::AllLogits : PrefillMode::LastLogits);
     if (!plan)
         return plan.error();
     return prepare_graph(model, rows, std::move(plan).value());

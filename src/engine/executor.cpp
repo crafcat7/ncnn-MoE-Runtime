@@ -412,7 +412,7 @@ struct Forward
     Span<LayerCache* const> layer_caches(uint32_t id);
     Result<void> predict_router(const CompiledLayerPlan& layer);
     Result<void> attention(const CompiledLayerPlan& layer, Span<const int64_t> mrope_positions,
-                           bool use_segments, bool fuse);
+                           bool use_segments, bool fuse, bool cache_only);
     Result<void> dense(const CompiledLayerPlan& layer);
     Result<void> experts(const CompiledLayerPlan& layer, bool chain);
     Result<void> combine(const CompiledLayerPlan& layer, bool capture);
@@ -577,7 +577,7 @@ Span<LayerCache* const> Forward::layer_caches(uint32_t id)
 }
 
 Result<void> Forward::attention(const CompiledLayerPlan& layer, Span<const int64_t> mrope_positions,
-                                bool use_segments, bool fuse)
+                                bool use_segments, bool fuse, bool cache_only)
 {
     const auto& weights = model.weights;
     const auto& desc = model.descriptor;
@@ -626,11 +626,15 @@ Result<void> Forward::attention(const CompiledLayerPlan& layer, Span<const int64
         ActivationBuffer* host_input = hybrid_experts && host_layer && !host_expert_gpu_offload_eligible(model, moe, rows, id)
                                            ? &layer_state.normalized
                                            : nullptr;
+        const bool crop = last_only && rows > 1 && id + 1 == model.net.layer_plans.size()
+                          && id >= model.gpu_expert_banks.size() && !state.draft.enabled
+                          && !host_layer && options.explicit_expert_ids.empty();
         std::string device_error;
         if (!fused->forward(hidden, input_ids, position_offset, state.layers[id], options,
                             layer_state.dispatch_plan, state.gated_residual_layer, device_error,
-                            mrope_positions, host_input))
+                            mrope_positions, host_input, cache_only, crop))
             return Error{ErrorCode::InternalError, "continuous gated residual Vulkan layer " + std::to_string(id) + " execution failed: " + device_error};
+        if (cache_only) return {};
         bool combined = state.gated_residual_layer.combined();
 #if NCNN_MOE_WITH_VULKAN
         if (!combined && rows == 1 && !host_layer)
@@ -892,7 +896,7 @@ Result<void> Forward::combine(const CompiledLayerPlan& layer, bool capture)
     }
     if (gpu_chain)
     {
-        if (!defer_gated_experts(state, moe, rows, desc.hidden_size))
+        if (!defer_gated_experts(state, moe, layer_state.normalized_device->rows(), desc.hidden_size))
             return Error{ErrorCode::InternalError, "continuous gated residual Vulkan Expert combine failed"};
         return {};
     }
@@ -1316,6 +1320,17 @@ Result<void> Forward::run(const PromptRows* prompt, const uint64_t* host_slot)
         dispatch = after;
     };
 
+    // An intermediate chunk needs only the last layer's attention state.
+    // Keep the normal cache warmup for fully streamed experts. Changing
+    // their batch boundaries can change the single-row reduction.
+    const size_t banks = model.gpu_expert_banks.size();
+    const bool skip_ffn = gpu_chain && !want_logits && host_slot && !prompt && rows > 1
+                          && position_offset + rows < state.planned_context && !speculative
+                          && banks && banks < plans.size() && plans.back().moe.token_experts == invalid_tensor_handle
+                          && !is_host_expert_layer(model, plans.back().moe, plans.back().layer_id)
+                          && (plans.size() > model.gpu_segments.size() || !model.gpu_segments[plans.size() - 1])
+                          && !state.layers[plans.size() - 1].transaction.active;
+
     // Session totals include layers beyond the fixed profile array.
     LayerProfileTiming overflow;
     for (size_t i = first; i < plans.size(); ++i)
@@ -1330,7 +1345,8 @@ Result<void> Forward::run(const PromptRows* prompt, const uint64_t* host_slot)
         }
         if (layer.attention.kind != AttentionKind::None)
         {
-            auto ret = attention(layer, mrope_positions, use_segments, fuse);
+            const bool cache_only = skip_ffn && i + 1 == plans.size();
+            auto ret = attention(layer, mrope_positions, use_segments, fuse, cache_only);
             if (!ret) return ret;
             if (t)
             {
@@ -1338,6 +1354,11 @@ Result<void> Forward::run(const PromptRows* prompt, const uint64_t* host_slot)
                     measure(t->gated_delta_microseconds, &stats.gated_delta_microseconds, stats.gated_delta_dispatches, &t->gated_delta_dispatches);
                 else
                     measure(t->attention_microseconds, &stats.attention_microseconds, stats.attention_dispatches, &t->attention_dispatches);
+            }
+            if (cache_only)
+            {
+                layer_state.resize_experts(0);
+                return publish(rows);
             }
             if (gpu_chain && state.gated_residual_layer.combined())
                 continue;

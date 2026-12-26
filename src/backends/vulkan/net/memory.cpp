@@ -2120,6 +2120,13 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compil
                             && (!compiled.resident_bank_layers || compiled.resident_bank_layers == compiled.net.layer_plans.size());
     const bool use_packed_moe = compiled.gated_residual_chain && !resident_chain
                                 && has_flag(compiled.opt.optimization_flags, OptimizationVulkanPackedSubmission);
+    // The gated device head slices before projection even without a packed
+    // workspace. Record its capacity so an all-row request must replan.
+    const bool gated_head = compiled.gated_residual_chain && compiled.gated_residual_device_head
+                            && sequence_count == 1 && !resident_chain;
+    const bool last_head = prefill == PrefillMode::LastLogits && (use_packed_moe || gated_head);
+    if (last_head)
+        result.packed.logits_rows = 1;
     VkWorkspacePlan shape;
     std::vector<VkWorkspacePlan> moe_plans;
     std::vector<GraphMemoryBuffer> buffers;
@@ -2165,9 +2172,7 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compil
         }
         buffers.clear();
         submissions.clear();
-        // The gated head slices the last hidden row before projecting logits,
-        // including when a bank is unavailable or its parent cannot bind.
-        const uint32_t logits_rows = use_packed_moe && !decode && prefill == PrefillMode::LastLogits ? 1 : rows;
+        const uint32_t logits_rows = last_head && !decode ? 1 : rows;
         const uint64_t fixed_bytes = use_packed_moe ? VkWorkspacePlan::create_moe(compiled, rows, moe_plans) : 0;
         const bool split_moe = fixed_bytes && rows > GatedResidualWorkspace_vulkan::direct_bank_rows;
         auto ret = plan_layers(compiled, compiled.net, rows, logits_rows,
