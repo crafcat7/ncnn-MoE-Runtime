@@ -78,7 +78,7 @@ static bool record_add(const ncnn::Pipeline* add,
     if (dst.empty()) return false;
 
     // BinaryOp takes five shape constants per binding, including the output.
-    static thread_local std::vector<ncnn::vk_constant_type> constants(15);
+    ncnn::vk_constant_type constants[15];
     const ncnn::VkMat* mats[] = {&left, &right, &dst};
     for (int i = 0; i < 3; ++i)
     {

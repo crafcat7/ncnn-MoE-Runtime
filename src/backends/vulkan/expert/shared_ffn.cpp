@@ -428,19 +428,12 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
         if (activated.empty())
             return false;
         workspace.push_back(activated);
-        static thread_local std::vector<ncnn::VkMat> bindings(3);
-        static thread_local std::vector<ncnn::vk_constant_type> constants(3);
-        bindings = {gate_gpu, activated, up_gpu};
-        constants.resize(3);
+        ncnn::vk_constant_type constants[3];
         constants[0].u32 = d->intermediate_columns;
         constants[1].u32 = static_cast<uint32_t>(normalized.h);
         constants[2].f = d->activation_limit;
-        ncnn::VkMat dispatcher;
-        dispatcher.w = static_cast<int>(d->intermediate_columns);
-        dispatcher.h = normalized.h;
-        dispatcher.c = 1;
-        command.record_pipeline(d->mixed_swiglu_pipeline.get(), bindings, constants, dispatcher);
-        bindings.clear();
+        record_pipeline(command, d->mixed_swiglu_pipeline.get(), {gate_gpu, activated, up_gpu}, {},
+                        constants, static_cast<int>(d->intermediate_columns), normalized.h);
 
         ncnn::VkMat unscaled;
         if (!d->mixed_down.record(activated, unscaled, command, workspace))
@@ -459,18 +452,10 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
             if (result.empty())
                 return false;
             workspace.push_back(result);
-            bindings = {unscaled, result, router_logits};
-            constants.resize(3);
             constants[0].u32 = d->output_columns;
-            constants[1].u32 = static_cast<uint32_t>(normalized.h);
-            constants[2].f = 0.0f;
-            ncnn::VkMat scale_dispatcher;
-            scale_dispatcher.w = static_cast<int>(d->output_columns);
-            scale_dispatcher.h = normalized.h;
-            scale_dispatcher.c = 1;
-            command.record_pipeline(d->router_scale_pipeline.get(), bindings, constants,
-                                    scale_dispatcher);
-            bindings.clear();
+            constants[2].f = 0.f;
+            record_pipeline(command, d->router_scale_pipeline.get(), {unscaled, result, router_logits}, {},
+                            constants, static_cast<int>(d->output_columns), normalized.h);
         }
         output = result;
         statistics.dispatches += 6;

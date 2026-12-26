@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <vector>
 
 namespace ncnn {
 namespace moe {
@@ -138,15 +137,6 @@ NCNN_MOE_NODISCARD inline bool make_attention_decode_plan(const AttentionDecodeC
 #if NCNN_MOE_WITH_VULKAN
 
 NCNN_MOE_NODISCARD AttentionDecodeCapabilities query_attention_decode_capabilities(const VulkanContext& context);
-
-// ncnn copies push constants during recording. Keep only their host storage
-// across dispatches. Each caller writes every word before recording.
-inline std::vector<ncnn::vk_constant_type>& attention_constants(size_t count)
-{
-    static thread_local std::vector<ncnn::vk_constant_type> values;
-    values.resize(count);
-    return values;
-}
 
 class AttentionDecodeVulkan
 {

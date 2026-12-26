@@ -127,7 +127,7 @@ bool AttentionDecodeVulkan::record(const AttentionDecodePlan& plan,
     if (partial.empty() || output.empty())
         return false;
 
-    auto& constants = attention_constants(11);
+    ncnn::vk_constant_type constants[11];
     constants[0].u32 = shape.head_dimension;
     constants[1].u32 = shape.kv_tokens;
     constants[2].u32 = shape.query_heads;
@@ -143,11 +143,10 @@ bool AttentionDecodeVulkan::record(const AttentionDecodePlan& plan,
     record_dispatch(command, matrix_pipeline, {query, key, value, sinks, partial}, {1, 1, 1, 1, 0},
                     constants, plan.split_count, plan.query_groups, shape.kv_heads);
 
-    constants.resize(3);
     constants[0].u32 = shape.head_dimension;
     constants[1].u32 = shape.query_heads;
     constants[2].u32 = plan.split_count;
-    record_dispatch(command, reduce_pipeline, {partial, output}, {1, 0}, constants, shape.query_heads);
+    record_dispatch(command, reduce_pipeline, {partial, output}, {1, 0}, {constants, 3}, shape.query_heads);
     return true;
 }
 

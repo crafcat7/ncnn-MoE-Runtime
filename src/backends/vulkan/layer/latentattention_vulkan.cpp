@@ -115,12 +115,12 @@ std::vector<uint64_t> LatentAttention_vulkan::scratch_elements(const AttentionBl
     {
         const uint64_t index = saturating_multiply_u64(plan.index_head_count, plan.index_head_dimension);
         columns.insert(columns.end(), {index, plan.index_head_count, index, compressed, plan.index_top_k});
-        const uint64_t runs = (compressed + 1023) / 1024;
+        // The final merge writes directly into the index buffer.
+        const uint64_t runs = plan.index_top_k <= 1024 ? (compressed + 1023) / 1024 : 0;
         if (runs > 1)
-        {
-            columns.insert(columns.end(), {saturating_multiply_u64(runs, plan.index_top_k),
-                                           saturating_multiply_u64((runs + 1) / 2, plan.index_top_k)});
-        }
+            columns.push_back(saturating_multiply_u64(runs, plan.index_top_k));
+        if (runs > 2)
+            columns.push_back(saturating_multiply_u64((runs + 1) / 2, plan.index_top_k));
     }
     for (uint64_t& columns_per_row : columns)
         columns_per_row = saturating_multiply_u64(columns_per_row, rows);
@@ -182,39 +182,31 @@ static bool record_latent_parallel_topk(const std::shared_ptr<ncnn::Pipeline>& s
 
     uint32_t runs = (count + 1023u) / 1024u;
     ncnn::VkMat temporary[2];
-    // Allocate all merge scratch before recording so failure leaves no partial sort in cmd.
-    if (runs > 1
-        && (!allocate_latent_buffer(temporary[0], static_cast<uint64_t>(runs) * top_k, context)
-            || !allocate_latent_buffer(temporary[1], static_cast<uint64_t>((runs + 1) / 2) * top_k, context)))
-    {
+    // The last merge writes to indices. Only earlier merges need a second buffer.
+    if (runs > 1 && !allocate_latent_buffer(temporary[0], static_cast<uint64_t>(runs) * top_k, context))
         return false;
-    }
+    if (runs > 2 && !allocate_latent_buffer(temporary[1], static_cast<uint64_t>((runs + 1) / 2) * top_k, context))
+        return false;
 
     ncnn::VkMat sorted = runs == 1 ? indices : temporary[0];
-    std::vector<ncnn::vk_constant_type> constants(2);
+    ncnn::vk_constant_type constants[4];
     constants[0].u32 = count;
     constants[1].u32 = top_k;
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(std::min(runs, 65535u) * 128u);
-    dispatcher.h = static_cast<int>((runs + 65534u) / 65535u);
-    dispatcher.c = 1;
-    cmd.record_pipeline(sort_pipeline.get(), {scores, sorted}, constants, dispatcher);
+    record_pipeline(cmd, sort_pipeline.get(), {scores, sorted}, {}, {constants, 2},
+                    static_cast<int>(std::min(runs, 65535u) * 128u), static_cast<int>((runs + 65534u) / 65535u));
 
     uint32_t span = 1024;
     uint32_t next_buffer = 1;
     while (runs > 1)
     {
         ncnn::VkMat merged = runs <= 2 ? indices : temporary[next_buffer];
-        constants.resize(4);
-        constants[0].u32 = count;
-        constants[1].u32 = top_k;
         constants[2].u32 = runs;
         constants[3].u32 = span;
         const uint32_t candidates = runs * top_k;
         const uint32_t row_width = 65535u * 128u;
-        dispatcher.w = static_cast<int>(std::min(candidates, row_width));
-        dispatcher.h = static_cast<int>((candidates + row_width - 1u) / row_width);
-        cmd.record_pipeline(merge_pipeline.get(), {scores, sorted, merged}, constants, dispatcher);
+        record_pipeline(cmd, merge_pipeline.get(), {scores, sorted, merged}, {}, constants,
+                        static_cast<int>(std::min(candidates, row_width)),
+                        static_cast<int>((candidates + row_width - 1u) / row_width));
         sorted = merged;
         runs = (runs + 1u) / 2u;
         span *= 2u;
@@ -242,7 +234,7 @@ static bool record_latent_copy(const ncnn::Pipeline* pipeline,
         return false;
     }
 
-    auto& constants = attention_constants(3);
+    ncnn::vk_constant_type constants[3];
     constants[0].u32 = static_cast<uint32_t>(count);
     constants[1].u32 = static_cast<uint32_t>(destination_offset);
     constants[2].u32 = static_cast<uint32_t>(source_offset);
@@ -560,25 +552,17 @@ bool LatentAttention_vulkan::Implementation::forward_batch_locked(Span<const uin
         ++uploads;
 
         {
-            const std::vector<ncnn::VkMat> bindings = {raw_query, current.rope, normalized_query};
-            std::vector<ncnn::vk_constant_type> constants(5);
+            ncnn::vk_constant_type constants[5];
             constants[0].u32 = plan.head_dimension;
             constants[1].u32 = plan.head_count;
             constants[2].u32 = plan.rope_head_dimension;
             constants[3].u32 = static_cast<uint32_t>(row);
             constants[4].f = plan.norm_epsilon;
-            ncnn::VkMat dispatcher;
-            dispatcher.w = 128;
-            dispatcher.h = 1;
-            dispatcher.c = static_cast<int>(plan.head_count);
-            cmd.record_pipeline(implementation.query_pipeline.get(), bindings, constants, dispatcher);
+            record_pipeline(cmd, implementation.query_pipeline.get(),
+                            {raw_query, current.rope, normalized_query}, {}, constants, 128, 1, static_cast<int>(plan.head_count));
         }
         {
-            const std::vector<ncnn::VkMat> bindings = {
-                normalized_query, state->window,
-                state->compressed.empty() ? state->window : state->compressed,
-                current.indices, next_sinks, current.rope, attention, normalized_query};
-            std::vector<ncnn::vk_constant_type> constants(12);
+            ncnn::vk_constant_type constants[12];
             constants[0].u32 = plan.head_dimension;
             constants[1].u32 = plan.head_count;
             constants[2].u32 = plan.rope_head_dimension;
@@ -593,11 +577,10 @@ bool LatentAttention_vulkan::Implementation::forward_batch_locked(Span<const uin
             constants[9].f = 1.0f / std::sqrt(static_cast<float>(plan.head_dimension));
             constants[10].u32 = 1;
             constants[11].u32 = 0;
-            ncnn::VkMat dispatcher;
-            dispatcher.w = 128;
-            dispatcher.h = 1;
-            dispatcher.c = static_cast<int>(plan.head_count);
-            cmd.record_pipeline(implementation.attention_pipeline.get(), bindings, constants, dispatcher);
+            record_pipeline(cmd, implementation.attention_pipeline.get(),
+                            {normalized_query, state->window, state->compressed.empty() ? state->window : state->compressed,
+                             current.indices, next_sinks, current.rope, attention, normalized_query},
+                            {}, constants, 128, 1, static_cast<int>(plan.head_count));
         }
     }
 
@@ -829,7 +812,7 @@ static bool record_latent_transform(const std::shared_ptr<ncnn::Pipeline>& pipel
     if (norm_dimension == 0)
         norm_dimension = dimension;
 
-    auto& constants = attention_constants(7);
+    ncnn::vk_constant_type constants[7];
     constants[0].u32 = dimension;
     constants[1].u32 = rope_dimension;
     constants[2].u32 = input_offset;
@@ -1099,9 +1082,7 @@ bool LatentAttention_vulkan::Implementation::forward_value_batch_locked(Span<con
 
         for (size_t row = first; row <= last; ++row)
         {
-            const std::vector<ncnn::VkMat> bindings = {uploaded_query, state->window, state->window, state->window,
-                                                       next_sinks, state->window, attention, uploaded_gate};
-            std::vector<ncnn::vk_constant_type> constants(12);
+            ncnn::vk_constant_type constants[12];
             constants[0].u32 = width;
             constants[1].u32 = plan.head_count;
             constants[2].u32 = plan.rope_head_dimension;
@@ -1114,11 +1095,10 @@ bool LatentAttention_vulkan::Implementation::forward_value_batch_locked(Span<con
             constants[9].f = scale;
             constants[10].u32 = 0;
             constants[11].u32 = 1;
-            ncnn::VkMat dispatcher;
-            dispatcher.w = 128;
-            dispatcher.h = 1;
-            dispatcher.c = static_cast<int>(plan.head_count);
-            cmd.record_pipeline(implementation.attention_pipeline.get(), bindings, constants, dispatcher);
+            record_pipeline(cmd, implementation.attention_pipeline.get(),
+                            {uploaded_query, state->window, state->window, state->window,
+                             next_sinks, state->window, attention, uploaded_gate},
+                            {}, constants, 128, 1, static_cast<int>(plan.head_count));
         }
         first = last + 1;
     }
@@ -1647,7 +1627,7 @@ bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
             return false;
         rearm_read(window);
 
-        auto& constants = attention_constants(12);
+        ncnn::vk_constant_type constants[12];
         constants[0].u32 = width;
         constants[1].u32 = heads;
         constants[2].u32 = rope;
@@ -2032,21 +2012,16 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
                 if (!allocate(pooled, dimension) || !allocate(pending_update, 2 * multiplier * dimension))
                     return false;
 
-                const std::vector<ncnn::VkMat> bindings = {
-                    values, scores,
-                    indexer ? implementation.index_compressor_position : implementation.compressor_position,
-                    compressor_state, pooled, pending_update};
-                std::vector<ncnn::vk_constant_type> constants(5);
+                ncnn::vk_constant_type constants[5];
                 constants[0].u32 = dimension;
                 constants[1].u32 = plan.compression_ratio;
                 constants[2].u32 = static_cast<uint32_t>(row);
                 constants[3].u32 = static_cast<uint32_t>(position % plan.compression_ratio);
                 constants[4].u32 = plan.compression_ratio == 4 && state->compressed_count != 0 ? 1 : 0;
-                ncnn::VkMat dispatcher;
-                dispatcher.w = 128;
-                dispatcher.h = 1;
-                dispatcher.c = 1;
-                cmd.record_pipeline(implementation.compressor_pipeline.get(), bindings, constants, dispatcher);
+                record_pipeline(cmd, implementation.compressor_pipeline.get(),
+                                {values, scores, indexer ? implementation.index_compressor_position : implementation.compressor_position,
+                                 compressor_state, pooled, pending_update},
+                                {}, constants, 128);
                 if (!record_latent_shadow(pending_update, 2 * multiplier * dimension, shadow))
                     return false;
                 recording.storage.push_back(pooled);
@@ -2109,19 +2084,17 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
                 return false;
             }
             {
-                const std::vector<ncnn::VkMat> bindings = {transformed_query, state->index_compressed, index_weights, scores};
-                std::vector<ncnn::vk_constant_type> constants(6);
+                ncnn::vk_constant_type constants[6];
                 constants[0].u32 = plan.index_head_dimension;
                 constants[1].u32 = plan.index_head_count;
                 constants[2].u32 = next_count;
                 constants[3].u32 = 0;
                 constants[4].u32 = static_cast<uint32_t>(row) * plan.index_head_count;
                 constants[5].f = 1.0f / std::sqrt(static_cast<float>(plan.index_head_dimension * plan.index_head_count));
-                ncnn::VkMat dispatcher;
-                dispatcher.w = static_cast<int>(std::min(next_count, 65535u) * 128);
-                dispatcher.h = static_cast<int>((next_count + 65534) / 65535);
-                dispatcher.c = 1;
-                cmd.record_pipeline(implementation.index_score_pipeline.get(), bindings, constants, dispatcher);
+                record_pipeline(cmd, implementation.index_score_pipeline.get(),
+                                {transformed_query, state->index_compressed, index_weights, scores}, {}, constants,
+                                static_cast<int>(std::min(next_count, 65535u) * 128),
+                                static_cast<int>((next_count + 65534) / 65535));
             }
             const bool parallel_selection = record_latent_parallel_topk(implementation.index_sort_pipeline,
                                                                         implementation.index_merge_pipeline,
@@ -2129,15 +2102,11 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
                                                                         implementation.context, recording.storage, cmd);
             if (!parallel_selection)
             {
-                const std::vector<ncnn::VkMat> bindings = {scores, indices};
-                std::vector<ncnn::vk_constant_type> constants(2);
+                ncnn::vk_constant_type constants[2];
                 constants[0].u32 = next_count;
                 constants[1].u32 = plan.index_top_k;
-                ncnn::VkMat dispatcher;
-                dispatcher.w = 128;
-                dispatcher.h = 1;
-                dispatcher.c = 1;
-                cmd.record_pipeline(implementation.index_topk_pipeline.get(), bindings, constants, dispatcher);
+                record_pipeline(cmd, implementation.index_topk_pipeline.get(),
+                                {scores, indices}, {}, constants, 128);
             }
             recording.storage.push_back(transformed_query);
             recording.storage.push_back(scores);
@@ -2145,25 +2114,18 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
         }
 
         {
-            const std::vector<ncnn::VkMat> bindings = {query, rope, normalized_query};
-            std::vector<ncnn::vk_constant_type> constants(5);
+            ncnn::vk_constant_type constants[5];
             constants[0].u32 = plan.head_dimension;
             constants[1].u32 = plan.head_count;
             constants[2].u32 = plan.rope_head_dimension;
             constants[3].u32 = static_cast<uint32_t>(row);
             constants[4].f = plan.norm_epsilon;
-            ncnn::VkMat dispatcher;
-            dispatcher.w = 128;
-            dispatcher.h = 1;
-            dispatcher.c = static_cast<int>(plan.head_count);
-            cmd.record_pipeline(implementation.query_pipeline.get(), bindings, constants, dispatcher);
+            record_pipeline(cmd, implementation.query_pipeline.get(),
+                            {query, rope, normalized_query}, {}, constants, 128, 1, static_cast<int>(plan.head_count));
         }
         {
-            const std::vector<ncnn::VkMat> bindings = {
-                normalized_query, state->window,
-                state->compressed.empty() ? state->window : state->compressed,
-                indices, implementation.sinks, rope, attention, normalized_query};
-            std::vector<ncnn::vk_constant_type> constants(12);
+            const auto& compressed = state->compressed.empty() ? state->window : state->compressed;
+            ncnn::vk_constant_type constants[12];
             constants[0].u32 = plan.head_dimension;
             constants[1].u32 = plan.head_count;
             constants[2].u32 = plan.rope_head_dimension;
@@ -2177,10 +2139,7 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
             constants[9].f = 1.0f / std::sqrt(static_cast<float>(plan.head_dimension));
             constants[10].u32 = 1;
             constants[11].u32 = 0;
-            ncnn::VkMat dispatcher;
-            dispatcher.w = 128;
-            dispatcher.h = 1;
-            dispatcher.c = static_cast<int>(plan.head_count);
+            const int heads = static_cast<int>(plan.head_count);
 
             // Parallelize dot products above 8 candidates while keeping canonical online softmax order.
             ncnn::VkMat scores;
@@ -2188,20 +2147,21 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
             if (candidate_count >= 8 && implementation.score_pipeline && implementation.scored_attention_pipeline
                 && allocate(scores, static_cast<uint64_t>(plan.head_count) * candidate_count))
             {
-                const std::vector<ncnn::VkMat> score_bindings = {bindings[0], bindings[1], bindings[2], bindings[3], scores};
-                ncnn::VkMat score_dispatcher;
-                score_dispatcher.w = static_cast<int>(std::min(candidate_count, 65535u) * 128);
-                score_dispatcher.h = static_cast<int>((candidate_count + 65534) / 65535);
-                score_dispatcher.c = static_cast<int>(plan.head_count);
-                cmd.record_pipeline(implementation.score_pipeline.get(), score_bindings, constants, score_dispatcher);
-                std::vector<ncnn::VkMat> scored_bindings(bindings.begin(), bindings.begin() + 7);
-                scored_bindings[0] = scores;
-                cmd.record_pipeline(implementation.scored_attention_pipeline.get(), scored_bindings, constants, dispatcher);
+                record_pipeline(cmd, implementation.score_pipeline.get(),
+                                {normalized_query, state->window, compressed, indices, scores}, {}, constants,
+                                static_cast<int>(std::min(candidate_count, 65535u) * 128),
+                                static_cast<int>((candidate_count + 65534) / 65535), heads);
+                record_pipeline(cmd, implementation.scored_attention_pipeline.get(),
+                                {scores, state->window, compressed, indices, implementation.sinks, rope, attention},
+                                {}, constants, 128, 1, heads);
                 recording.storage.push_back(scores);
             }
             else
             {
-                cmd.record_pipeline(implementation.attention_pipeline.get(), bindings, constants, dispatcher);
+                record_pipeline(cmd, implementation.attention_pipeline.get(),
+                                {normalized_query, state->window, compressed, indices,
+                                 implementation.sinks, rope, attention, normalized_query},
+                                {}, constants, 128, 1, heads);
             }
         }
         state->token_count = position + 1;

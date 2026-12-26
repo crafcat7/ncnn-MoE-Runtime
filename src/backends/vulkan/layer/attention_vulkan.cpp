@@ -1032,7 +1032,7 @@ bool Attention_vulkan::record_qkv_rope(const ncnn::VkMat& fused_qkv,
     if (query.empty() || key.empty() || value.empty())
         return false;
 
-    auto& constants = attention_constants(17);
+    ncnn::vk_constant_type constants[17];
     constants[0].u32 = static_cast<uint32_t>(total_columns);
     constants[1].u32 = query_columns;
     constants[2].u32 = key_value_columns;
@@ -1123,7 +1123,7 @@ bool Attention_vulkan::record_qkv_norm_rope(const ncnn::VkMat& fused_qkv,
     if (query.empty() || key.empty() || value.empty() || gate.empty())
         return false;
 
-    auto& constants = attention_constants(25);
+    ncnn::vk_constant_type constants[25];
     constants[0].u32 = static_cast<uint32_t>(total_columns);
     constants[1].u32 = query_columns;
     constants[2].u32 = key_value_columns;
@@ -1167,7 +1167,7 @@ static bool record_attention_output_gate(const ncnn::Pipeline* pipeline,
     if (attention.empty())
         return false;
 
-    auto& constants = attention_constants(1);
+    ncnn::vk_constant_type constants[1];
     constants[0].u32 = static_cast<uint32_t>(elements);
     record_pipeline(command, pipeline, {attention, gate}, {}, constants, static_cast<int>(elements));
     return true;
@@ -1192,7 +1192,7 @@ static bool record_flash(const ncnn::Pipeline* pipeline, uint32_t query_tile,
     if (output.empty())
         return false;
 
-    auto& constants = attention_constants(13);
+    ncnn::vk_constant_type constants[13];
     constants[0].u32 = static_cast<uint32_t>(query_count);
     constants[1].u32 = static_cast<uint32_t>(destination_count);
     constants[2].u32 = config.head_count;
@@ -1272,7 +1272,7 @@ static bool record_prefill_cm2(const ncnn::Pipeline* pipeline,
         }
     }
 
-    auto& constants = attention_constants(13);
+    ncnn::vk_constant_type constants[13];
     constants[0].u32 = static_cast<uint32_t>(query_count);
     constants[1].u32 = static_cast<uint32_t>(destination_count);
     constants[2].u32 = config.head_count;
@@ -1293,14 +1293,13 @@ static bool record_prefill_cm2(const ncnn::Pipeline* pipeline,
 
     if (split_count > 1u)
     {
-        constants.resize(6);
         constants[0].u32 = static_cast<uint32_t>(query_count);
         constants[1].u32 = config.head_count;
         constants[2].u32 = config.head_dimension;
         constants[3].u32 = static_cast<uint32_t>(query_columns);
         constants[4].u32 = split_count;
         constants[5].u32 = has_flag(config.flags, AttentionSink) ? 1u : 0u;
-        record_pipeline(command, merge_pipeline, {partial, output, sinks}, {1, 0, 1}, constants,
+        record_pipeline(command, merge_pipeline, {partial, output, sinks}, {1, 0, 1}, {constants, 6},
                         static_cast<int>(query_count * 128u), static_cast<int>(config.head_count));
     }
     return true;
@@ -1320,7 +1319,7 @@ static bool record_attention_decode_sdpa(const ncnn::Pipeline* pipeline, const n
     if (output.empty())
         return false;
 
-    auto& constants = attention_constants(9);
+    ncnn::vk_constant_type constants[9];
     constants[0].u32 = config.head_dimension;
     constants[1].u32 = static_cast<uint32_t>(destination_count);
     constants[2].u32 = config.head_count;
@@ -1355,7 +1354,7 @@ static bool record_split_decode(const ncnn::Pipeline* split_pipeline, const ncnn
     if (partial.empty() || output.empty())
         return false;
 
-    auto& constants = attention_constants(11);
+    ncnn::vk_constant_type constants[11];
     constants[0].u32 = config.head_dimension;
     constants[1].u32 = static_cast<uint32_t>(destination_count);
     constants[2].u32 = config.head_count;
@@ -1370,11 +1369,10 @@ static bool record_split_decode(const ncnn::Pipeline* split_pipeline, const ncnn
     record_pipeline(command, split_pipeline, {query, key, value, sinks, partial}, {}, constants,
                     dispatch_w, dispatch_h, dispatch_c);
 
-    constants.resize(3);
     constants[0].u32 = config.head_dimension;
     constants[1].u32 = config.head_count;
     constants[2].u32 = static_cast<uint32_t>(range.splits);
-    record_pipeline(command, merge_pipeline, {partial, output}, {}, constants,
+    record_pipeline(command, merge_pipeline, {partial, output}, {}, {constants, 3},
                     static_cast<int>(config.head_count * 256));
     return true;
 }
@@ -1474,7 +1472,7 @@ static bool record_attention_copy(const ncnn::Pipeline* pipeline, const ncnn::Vk
         return false;
 
     const uint32_t rows = static_cast<uint32_t>(copy_only ? destination_key.h : source_key.h);
-    auto& constants = attention_constants(13);
+    ncnn::vk_constant_type constants[13];
     constants[0].u32 = static_cast<uint32_t>(source_key.w);
     constants[1].u32 = rows;
     constants[2].u32 = static_cast<uint32_t>(source_key.c);
@@ -1506,7 +1504,7 @@ static bool record_attention_ring_zero(const ncnn::Pipeline* pipeline, ncnn::VkM
     if (destination_row >= static_cast<uint64_t>(destination_key.h))
         return false;
 
-    auto& constants = attention_constants(4);
+    ncnn::vk_constant_type constants[4];
     constants[0].u32 = static_cast<uint32_t>(destination_key.w);
     constants[1].u32 = static_cast<uint32_t>(destination_key.c);
     constants[2].u32 = static_cast<uint32_t>(destination_key.cstep);
@@ -2769,7 +2767,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
             if (gated_bf16.empty())
                 return false;
             const uint64_t elements = static_cast<uint64_t>(token_count) * query_columns;
-            auto& gate_constants = attention_constants(1);
+            ncnn::vk_constant_type gate_constants[1];
             gate_constants[0].u32 = static_cast<uint32_t>(elements);
             record_pipeline(command, implementation.output_gate_bf16_pipeline.get(),
                             {attention_matrix, output_gate, gated_bf16}, {1, 1, 0}, gate_constants, static_cast<int>(elements >> 1u));
