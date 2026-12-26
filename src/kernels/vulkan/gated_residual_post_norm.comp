@@ -62,7 +62,7 @@ layout(push_constant) uniform parameter
 }
 p;
 
-shared float partial[NCNN_POST_NORM_THREADS];
+shared float partial[4];
 #ifdef NCNN_POST_NORM_SMEM
 shared float values[2048];
 #endif
@@ -78,6 +78,10 @@ void main()
     const uint offset = (row * p.copies + copy) * p.hidden;
     const uint branch_base = row * p.hidden;
     const float injection = injection_data[row * p.copies + copy];
+#ifdef NCNN_POST_NORM_SMEM
+    // At most one vector per thread. Only the RMS pass needs shared values.
+    vec4 residual;
+#endif
 #ifdef NCNN_POST_NORM_VEC4
     for (uint i4 = lane; i4 * 4u < p.hidden; i4 += NCNN_POST_NORM_THREADS)
     {
@@ -85,11 +89,11 @@ void main()
                            + branch_input4[(branch_base >> 2u) + i4] * injection;
         residual_output4[(offset >> 2u) + i4] = value;
 #ifdef NCNN_POST_NORM_SMEM
-        const uint s = i4 * 4u;
-        values[s] = value.x;
-        values[s + 1u] = value.y;
-        values[s + 2u] = value.z;
-        values[s + 3u] = value.w;
+        residual = value;
+        values[i4 * 4u] = value.x;
+        values[i4 * 4u + 1u] = value.y;
+        values[i4 * 4u + 2u] = value.z;
+        values[i4 * 4u + 3u] = value.w;
 #endif
     }
 #else
@@ -100,7 +104,7 @@ void main()
 
     // Threads 0..127 reproduce the old 128-thread RMS summation order
     // (stride-128 column walks and four 32-lane subgroup sums combined in
-    // subgroup order). The post and normalization passes use all 256 threads.
+    // subgroup order). The post and normalization passes use all threads.
     if (lane < 128u)
     {
         float square_sum = 0.0;
@@ -126,10 +130,7 @@ void main()
 #ifdef NCNN_POST_NORM_VEC4
     for (uint i4 = lane; i4 * 4u < p.hidden; i4 += NCNN_POST_NORM_THREADS)
     {
-#ifdef NCNN_POST_NORM_SMEM
-        const uint s = i4 * 4u;
-        const vec4 residual = vec4(values[s], values[s + 1u], values[s + 2u], values[s + 3u]);
-#else
+#ifndef NCNN_POST_NORM_SMEM
         const vec4 residual = residual_output4[(offset >> 2u) + i4];
 #endif
         normalized_output4[(offset >> 2u) + i4] = residual * scale

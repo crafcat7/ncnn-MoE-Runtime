@@ -104,7 +104,7 @@ public:
     std::shared_ptr<ncnn::Pipeline> pipeline;
     std::shared_ptr<ncnn::Pipeline> post_norm;
     std::shared_ptr<ncnn::Pipeline> up_gate;
-    mutable std::vector<ncnn::vk_constant_type> constants;
+    std::shared_ptr<ncnn::Pipeline> up_gate_gemm;
     ncnn::VkMat norm;
     uint32_t hidden = 0;
     uint32_t copies = 0;
@@ -169,8 +169,6 @@ std::shared_ptr<GatedResidual_vulkan> GatedResidual_vulkan::create(const WeightS
     impl.epsilon = descriptor.norm_epsilon;
     impl.offset = descriptor.norm_weight_offset;
 
-    impl.constants.resize(5);
-
     Mutex& cmd_mutex = impl.context->command_mutex();
     cmd_mutex.lock();
     bool ok = false;
@@ -203,14 +201,20 @@ std::shared_ptr<GatedResidual_vulkan> GatedResidual_vulkan::create(const WeightS
                 && impl.down->output_columns() == impl.down_columns + impl.copies
                 && up.dtype == DType::Q8_0 && up.input_columns == impl.down_columns
                 && up.output_columns == impl.hidden * impl.copies && up.block_count == 8
-                && up.block_size == 34 && up.input_group_count == 1 && up.columns_offset == 0
+                && (up.block_size == 34 || up.block_size == 32) && up.input_group_count == 1 && up.columns_offset == 0
                 && !up.has_nonzero_bias && !up.storage.empty())
             {
                 ncnn::Option opt = impl.opt;
                 opt.use_subgroup_ops = true;
-                (void)create_pipeline(impl.context, gated_residual_up_gate_shader,
-                                      static_cast<int>(sizeof(gated_residual_up_gate_shader) - 1),
-                                      opt, 0, 0, 128, impl.up_gate);
+                const int len = static_cast<int>(sizeof(gated_residual_up_gate_shader) - 1);
+                if (up.block_size == 32)
+                {
+                    impl.up_gate_gemm = up.create_up_gate();
+                    (void)create_pipeline_prefixed(impl.context, gated_residual_up_gate_shader, len,
+                                                   "#define NCNN_Q8_PLANAR\n", opt, 1, 128, impl.up_gate);
+                }
+                else
+                    (void)create_pipeline(impl.context, gated_residual_up_gate_shader, len, opt, 0, 0, 128, impl.up_gate);
             }
         }
         if (impl.pipeline)
@@ -259,7 +263,7 @@ bool GatedResidual_vulkan::record_pre(const ncnn::VkMat& input, ncnn::VkMat& red
             return false;
         rearm_read(impl.norm);
         residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, rows, input.w,
-                        impl.epsilon, impl.offset, {input, impl.norm, input, input, input, normalized}, cmd);
+                        impl.epsilon, impl.offset, {input, impl.norm, input, input, input, normalized, input}, cmd);
     }
 
     ncnn::VkMat projected, activated, mixed, raw_inject;
@@ -276,20 +280,22 @@ bool GatedResidual_vulkan::record_pre(const ncnn::VkMat& input, ncnn::VkMat& red
     storage.push_back(projected);
     if (impl.up_gate && rows == 1 && normalized.w == static_cast<int>(impl.hidden * impl.copies))
     {
-        impl.constants[0].u32 = impl.hidden;
-        impl.constants[1].u32 = impl.down_columns;
-        impl.constants[2].u32 = impl.copies;
-        impl.constants[3].u32 = 1;
-        impl.constants[4].u32 = projected.w / 4;
+        ncnn::vk_constant_type constants[5];
+        constants[0].u32 = impl.hidden;
+        constants[1].u32 = impl.down_columns;
+        constants[2].u32 = impl.copies;
+        constants[3].u32 = 1;
+        constants[4].u32 = projected.w / 4;
         record_dispatch(cmd, impl.up_gate, {impl.up->d->storage, projected, normalized, injection, reduced},
-                        {1, 1, 1, 0, 0}, impl.constants, (impl.hidden + 3u) / 4u);
+                        {1, 1, 1, 0, 0}, constants, (impl.hidden + 3u) / 4u);
         return true;
     }
 
     if (!residual_allocate(activated, impl.down_columns, rows, impl.context))
         return false;
-    residual_record(impl.pipeline.get(), 1, impl.hidden, impl.copies, rows, impl.down_columns,
-                    0, 0, {projected, projected, projected, projected, projected, activated}, cmd,
+    const bool inject_tail = fused && rows > 1 && impl.down_columns >= impl.copies;
+    residual_record(impl.pipeline.get(), inject_tail ? 10 : 1, impl.hidden, impl.copies, rows, impl.down_columns,
+                    0, 0, {projected, projected, projected, projected, inject_tail ? injection : projected, activated, projected}, cmd,
                     0, 0, 0, 0, projected.w, 0);
     if (impl.inject)
     {
@@ -297,18 +303,33 @@ bool GatedResidual_vulkan::record_pre(const ncnn::VkMat& input, ncnn::VkMat& red
             return false;
         storage.push_back(raw_inject);
     }
-    if (has_inject)
+    if (has_inject && !inject_tail)
     {
         const auto& src = fused ? projected : raw_inject;
         residual_record(impl.pipeline.get(), 2, impl.hidden, impl.copies, rows, impl.copies,
-                        0, 0, {src, src, src, src, src, injection}, cmd,
+                        0, 0, {src, src, src, src, src, injection, src}, cmd,
                         0, 0, 0, 0, src.w, fused ? impl.down_columns : 0);
     }
 
+    // Each subgroup combines the four gate fragments before writing the
+    // reduced row. Keep the projection and reduction separate for small batches.
+    if (rows >= 512 && impl.up_gate_gemm && normalized.w == static_cast<int>(impl.hidden * impl.copies))
+    {
+        ncnn::vk_constant_type c[8] = {};
+        c[0].u32 = normalized.w;
+        c[1].u32 = rows;
+        c[2].u32 = c[3].u32 = c[4].u32 = impl.down_columns;
+        c[5].u32 = impl.hidden;
+        c[7].u32 = impl.copies;
+        record_dispatch(cmd, impl.up_gate_gemm, {impl.up->d->quantized, activated, reduced, normalized},
+                        {1, 1, 0, 1}, c, impl.hidden / 16, (rows + 63) / 64);
+        storage.push_back(activated);
+        return true;
+    }
     if (!impl.up->record_forward(activated, mixed, cmd))
         return false;
     residual_record(impl.pipeline.get(), 3, impl.hidden, impl.copies, normalized.h, impl.hidden,
-                    0, 0, {normalized, mixed, mixed, mixed, mixed, reduced}, cmd);
+                    0, 0, {normalized, mixed, mixed, mixed, mixed, reduced, normalized}, cmd);
 
     storage.push_back(activated);
     storage.push_back(mixed);
@@ -331,20 +352,21 @@ bool GatedResidual_vulkan::record_post(const ncnn::VkMat& branch, const ncnn::Vk
         || !residual_allocate(normalized, residual.w, residual.h, impl.context))
     {
         residual_record(impl.pipeline.get(), 4, impl.hidden, impl.copies, residual.h, residual.w,
-                        0, 0, {residual, branch, injection, residual, residual, output}, cmd);
+                        0, 0, {residual, branch, injection, residual, residual, output, residual}, cmd);
         return true;
     }
 
     const auto& next_impl = *next->d;
     rearm_read(next_impl.norm);
-    impl.constants[0].u32 = impl.hidden;
-    impl.constants[1].u32 = impl.copies;
-    impl.constants[2].u32 = static_cast<uint32_t>(residual.h);
-    impl.constants[3].f = next_impl.epsilon;
-    impl.constants[4].f = next_impl.offset;
+    ncnn::vk_constant_type constants[5];
+    constants[0].u32 = impl.hidden;
+    constants[1].u32 = impl.copies;
+    constants[2].u32 = static_cast<uint32_t>(residual.h);
+    constants[3].f = next_impl.epsilon;
+    constants[4].f = next_impl.offset;
 
     record_dispatch(cmd, impl.post_norm, {residual, branch, injection, next_impl.norm, output, normalized},
-                    {1, 1, 1, 1, 0, 0}, impl.constants, impl.copies, residual.h);
+                    {1, 1, 1, 1, 0, 0}, constants, impl.copies, residual.h);
     return true;
 }
 

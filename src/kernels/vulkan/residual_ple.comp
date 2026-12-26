@@ -619,11 +619,14 @@ void main()
             value = a[(start / 4u) + lane];
         output_data[index] = value;
     }
-    else if (p.mode == 1u)
+    else if (p.mode == 1u || p.mode == 10u)
     {
         uint in_cols = p.input_columns != 0u ? p.input_columns : p.columns;
         float value = a[row * in_cols + p.input_offset + column] / float(p.copies);
         output_data[index] = value * sigmoid(value);
+        // A fused down projection appends the injection logits to each row.
+        if (p.mode == 10u && column < p.copies)
+            state[row * p.copies + column] = 2.0 * sigmoid(a[row * in_cols + p.columns + column] / float(p.copies));
     }
     else if (p.mode == 2u)
     {

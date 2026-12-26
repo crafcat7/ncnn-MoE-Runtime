@@ -2107,12 +2107,22 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
         const uint64_t alignment = gpu_buffer_alignment(compiled, device);
         GpuResourceRequest request{};
         request.persistent_size = projection_storage(compiled, compiled.lm_head_weight, alignment, device, compiled.lm_head_bias);
-        const std::initializer_list<TensorHandle> head_constants = {
-            compiled.gated_residual_head.norm_weight, compiled.gated_residual_head.mix_down_weight,
-            compiled.gated_residual_head.mix_up_weight, compiled.gated_residual_head.inject_weight,
-            compiled.final_norm_weight, compiled.final_norm_bias};
+        // GatedResidual_vulkan uploads only the norm as FP32. Count the
+        // projections separately so the unfused fallback also fits.
+        const auto add_residual = [&](const GatedResidualPlan& plan) {
+            uint64_t bytes = constant_storage(compiled, {plan.norm_weight}, alignment);
+            for (TensorHandle id : {plan.mix_down_weight, plan.mix_up_weight, plan.inject_weight})
+            {
+                if (id == invalid_tensor_handle)
+                    continue;
+                const uint64_t size = QnkLinear_vulkan::projection_storage_bytes(compiled.weights.at(id), alignment);
+                bytes = saturating_add_u64(bytes, size ? size : constant_storage(compiled, {id}, alignment));
+            }
+            request.persistent_size = saturating_add_u64(request.persistent_size, bytes);
+        };
+        add_residual(compiled.gated_residual_head);
         request.persistent_size = saturating_add_u64(request.persistent_size,
-                                                     constant_storage(compiled, head_constants, alignment));
+                                                     constant_storage(compiled, {compiled.final_norm_weight, compiled.final_norm_bias}, alignment));
         // This semantic chain owns more state than independent operators. The
         // shape estimate is retained; admission uses the common device ledger.
         const GpuResourceRequest execution = gated_residual_resources(compiled, device);
@@ -2140,14 +2150,10 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
             if (layer.moe.has_shared_expert)
                 request.persistent_size = saturating_add_u64(request.persistent_size, ffn_resource_request(compiled, layer, true).persistent_size);
             request.persistent_size = saturating_add_u64(request.persistent_size, projection_storage(compiled, layer.moe.router_weight, alignment, device));
-            const std::initializer_list<TensorHandle> gr_handles = {
-                layer.attention_gated_residual.norm_weight, layer.attention_gated_residual.mix_down_weight,
-                layer.attention_gated_residual.mix_up_weight, layer.attention_gated_residual.inject_weight,
-                layer.ffn_gated_residual.norm_weight, layer.ffn_gated_residual.mix_down_weight,
-                layer.ffn_gated_residual.mix_up_weight, layer.ffn_gated_residual.inject_weight,
-                layer.moe.router_bias, layer.moe.router_selection_bias};
+            add_residual(layer.attention_gated_residual);
+            add_residual(layer.ffn_gated_residual);
             request.persistent_size = saturating_add_u64(request.persistent_size,
-                                                         constant_storage(compiled, gr_handles, alignment));
+                                                         constant_storage(compiled, {layer.moe.router_bias, layer.moe.router_selection_bias}, alignment));
             if (layer.ple.enabled())
             {
                 const std::initializer_list<TensorHandle> ple_handles = {
@@ -2169,13 +2175,7 @@ Result<void> prepare_model_pipeline(CompiledModel& compiled, const CompilerOptio
         }
         if (compiled.speculative.kind == SpeculativeModelKind::Mtp)
         {
-            const std::initializer_list<TensorHandle> mtp_head_constants = {
-                compiled.speculative.gated_residual_head.norm_weight,
-                compiled.speculative.gated_residual_head.mix_down_weight,
-                compiled.speculative.gated_residual_head.mix_up_weight,
-                compiled.speculative.gated_residual_head.inject_weight};
-            request.persistent_size = saturating_add_u64(request.persistent_size,
-                                                         constant_storage(compiled, mtp_head_constants, alignment));
+            add_residual(compiled.speculative.gated_residual_head);
             for (const CompiledLayerPlan& layer : compiled.speculative.net.layer_plans)
             {
                 auto layer_status = add_layer_persistent(layer);

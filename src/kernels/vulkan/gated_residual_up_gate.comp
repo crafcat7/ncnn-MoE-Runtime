@@ -63,21 +63,19 @@ vec4 sigmoid(vec4 x)
     return 1.0 / (1.0 + exp(-x));
 }
 
-float q8_step_odd(uint scale_word, uint code_word, vec4 low)
+// A pair of adjacent blocks shares a word at the halfword boundary.
+float q8_step(uint scale_word, uint code_word, bool high, vec4 low)
 {
-    const float scale = unpackHalf2x16(weights[scale_word]).y;
-    vec4 codes = unpackUnorm4x8(weights[code_word]) * 255.0;
-    codes -= 256.0 * step(vec4(128.0), codes);
-    return scale * dot(codes, low);
-}
-
-float q8_step_even(uint scale_word, uint code_word, vec4 low)
-{
-    const float scale = unpackHalf2x16(weights[scale_word]).x;
-    const uint code = (weights[code_word] >> 16u) | (weights[code_word + 1u] << 16u);
+    const vec2 scale = unpackHalf2x16(weights[scale_word]);
+    const uint word = weights[code_word];
+#ifdef NCNN_Q8_PLANAR
+    const uint code = word;
+#else
+    const uint code = high ? word : (weights[code_word - 1u] >> 16u) | (word << 16u);
+#endif
     vec4 codes = unpackUnorm4x8(code) * 255.0;
     codes -= 256.0 * step(vec4(128.0), codes);
-    return scale * dot(codes, low);
+    return mix(scale.x, scale.y, high) * dot(codes, low);
 }
 
 void main()
@@ -100,42 +98,42 @@ void main()
     const vec4 low0 = x0 * sigmoid(x0);
     const vec4 low1 = x1 * sigmoid(x1);
 
-    const uint blocks_per_row = p.low_rank >> 5u;
-    const uint block_offset = (lane >> 3u) * 34u;
-    const uint odd = (lane >> 3u) & 1u;
-    float gate_sum = 0.0;
-
+    const bool high = (lane & 8u) != 0u;
+#ifdef NCNN_Q8_PLANAR
+    // A 256-element row has 64 code words and four pairs of FP16 scales.
+    const uint scales = p.hidden_size * 4u * 64u;
+#else
+    const uint first = hidden_index * 68u + ((lane >> 3u) * 17u >> 1u);
+#endif
+    vec4 sums;
     for (uint copy = 0u; copy < 4u; ++copy)
     {
-        const uint output_column = copy * p.hidden_size + hidden_index;
-        const uint row_bytes = output_column * blocks_per_row * 34u;
-        const uint scale_word = (row_bytes + block_offset) >> 2u;
-        const uint code_word = (row_bytes + block_offset + 2u + (lane & 7u) * 4u) >> 2u;
-        float sum;
-        if (odd != 0u)
-        {
-            sum = q8_step_odd(scale_word, code_word, low0)
-                  + q8_step_odd(scale_word + 34u, code_word + 34u, low1);
-        }
-        else
-        {
-            sum = q8_step_even(scale_word, code_word, low0)
-                  + q8_step_even(scale_word + 34u, code_word + 34u, low1);
-        }
-
-        float total = 0.0;
-#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-        total = subgroupAdd(sum);
+#ifdef NCNN_Q8_PLANAR
+        const uint r = hidden_index + copy * p.hidden_size;
+        const uint scale_word = scales + 4u * r + (lane >> 4u);
+        const uint code_word = 64u * r + lane;
+        sums[copy] = q8_step(scale_word, code_word, high, low0)
+                     + q8_step(scale_word + 2u, code_word + 32u, high, low1);
+#else
+        const uint scale_word = first + copy * p.hidden_size * 68u;
+        const uint code_word = scale_word + 1u + (lane & 7u);
+        sums[copy] = q8_step(scale_word, code_word, high, low0)
+                     + q8_step(scale_word + 34u, code_word + 34u, high, low1);
 #endif
-        if (lane == 0u)
-        {
-            const float normal = normalized[(row * p.copies + copy) * p.hidden_size + hidden_index];
-            gate_sum += normal * sigmoid(total) / float(p.copies);
-        }
     }
 
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+    sums = subgroupAdd(sums);
+#endif
     if (lane == 0u)
     {
+        const vec4 gates = sigmoid(sums);
+        float gate_sum = 0.0;
+        for (uint copy = 0u; copy < 4u; ++copy)
+        {
+            const float normal = normalized[(row * p.copies + copy) * p.hidden_size + hidden_index];
+            gate_sum += normal * gates[copy] / float(p.copies);
+        }
         reduced[row * p.hidden_size + hidden_index] = gate_sum;
         if (hidden_index == 0u)
         {
