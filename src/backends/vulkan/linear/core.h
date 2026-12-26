@@ -44,7 +44,7 @@ public:
     NCNN_MOE_NODISCARD static std::shared_ptr<Linear> create(const TensorData& matrix, const TensorData* bias,
                                                              uint32_t vulkan_device_index,
                                                              const VulkanRuntimePtr& vulkan_runtime,
-                                                             uint64_t optimization_flags);
+                                                             uint64_t optimization_flags, bool router = false);
     NCNN_MOE_NODISCARD static std::shared_ptr<Linear> create_fused(const std::vector<const TensorData*>& matrices,
                                                                    const std::vector<const TensorData*>& biases,
                                                                    uint32_t vulkan_device_index,

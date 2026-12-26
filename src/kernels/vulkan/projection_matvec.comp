@@ -1,4 +1,69 @@
 #version 450
+#ifdef NCNN_ROUTER_TILE
+#extension GL_EXT_control_flow_attributes : require
+
+// Reuse ncnn's FP32 wp4 matrix and accumulate in its original K order.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer X
+{ vec4 x[]; };
+layout(binding = 1) readonly buffer W
+{ mat4 weights[]; };
+layout(binding = 2) readonly buffer B
+{ vec4 bias[]; };
+layout(binding = 3) writeonly buffer Y
+{ vec4 y[]; };
+layout(push_constant) uniform parameter
+{
+    uint K;
+    uint M;
+    uint bias_term;
+}
+p;
+
+shared vec4 act[1024];
+shared vec4 kernel[1024];
+
+void main()
+{
+    uint tid = gl_LocalInvocationIndex;
+    uint gx = gl_WorkGroupID.x * 16u;
+    uint gy = gl_WorkGroupID.y * 64u;
+    uint col = tid % 16u;
+    uint row = tid / 16u;
+    vec4 sum[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++)
+        sum[j] = p.bias_term != 0u ? bias[gx + col] : vec4(0.0);
+
+    // Alternate panels so each K step needs only one workgroup barrier.
+    uint part = tid % 8u;
+    for (uint base = 0u; base < p.K; base += 8u)
+    {
+        uint panel = (base & 8u) * 64u;
+        mat4 block = weights[(gx + tid / 8u) * p.K + base + part];
+        [[unroll]] for (uint j = 0u; j < 4u; j++)
+        {
+            uint r = tid / 8u + j * 16u;
+            act[panel + r * 8u + (part ^ (r & 7u))] = x[(gy + r) * p.K + base + part];
+            kernel[panel + part * 64u + r] = block[j];
+        }
+        barrier();
+
+        [[unroll]] for (uint k = 0u; k < 8u; k++)
+        {
+            uint t = panel + k * 64u + col;
+            mat4 w = mat4(kernel[t], kernel[t + 16u], kernel[t + 32u], kernel[t + 48u]);
+            [[unroll]] for (uint j = 0u; j < 8u; j++)
+            {
+                vec4 v = act[panel + (row + 8u * j) * 8u + (k ^ row)];
+                sum[j] += v * w;
+            }
+        }
+    }
+
+    [[unroll]] for (uint j = 0u; j < 8u; j++)
+        y[(gy + row + j * 8u) * p.M + gx + col] = sum[j];
+}
+#else
 
 // Single-row dense projection (matvec). One workgroup owns one or two output
 // rows; every lane consumes four input values and four weights per step.
@@ -134,3 +199,4 @@ void main()
     if (lane < outputs_per_group && column < p.output_columns)
         output_data[column] = result + (p.bias_term != 0u ? bias_data[column] : 0.0);
 }
+#endif

@@ -758,16 +758,12 @@ public:
 
         if (d->dense) return resident_rows || record_dense(command);
 
-        if (!d->router->record(normalized, options, router_work, command))
+        // Resident banks consume the device table. Otherwise the host reads
+        // the same compact output once the layer fence signals.
+        if (!resident_rows && !prepare_staging_batch(selected_staging, rows, Router_vulkan::selected_columns(options.top_k), d->context->staging_allocator()))
+            return fail("cannot allocate Vulkan routes");
+        if (!d->router->record(normalized, options, router_work, command, nullptr, resident_rows ? nullptr : &selected_staging))
             return fail("cannot record Vulkan router");
-        if (resident_rows) return true;
-        const uint32_t selected_columns = router_work.selected.w;
-
-        if (!prepare_staging_batch(selected_staging, rows, selected_columns, d->context->staging_allocator())
-            || !record_staging_download(router_work.selected, rows, selected_columns,
-                                        selected_staging, command, d->context->device(), d->option))
-            return fail("cannot record compact Vulkan routes download");
-
         return true;
     }
 

@@ -28,7 +28,6 @@ public:
     ncnn::VkMat shared_gate_weight;
     uint32_t expert_count = 0;
     uint32_t input_columns = 0;
-    mutable std::vector<ncnn::vk_constant_type> constants;
 };
 
 static uint32_t router_raw_subgroup_size(const ncnn::GpuInfo& info, const ncnn::Option& option)
@@ -64,7 +63,7 @@ std::shared_ptr<Router_vulkan> Router_vulkan::create(const TensorData& weight,
                                                      uint64_t optimization_flags,
                                                      const TensorData* shared_gate_weight)
 {
-    const auto projection = Linear::create(weight, bias, device_index, runtime, optimization_flags);
+    const auto projection = Linear::create(weight, bias, device_index, runtime, optimization_flags, /*router=*/true);
     if (!projection)
         return {};
 
@@ -75,7 +74,6 @@ std::shared_ptr<Router_vulkan> Router_vulkan::create(const TensorData& weight,
     impl.opt = projection->option();
     impl.expert_count = weight.shape[0];
     impl.input_columns = weight.shape[1];
-    impl.constants.reserve(12);
     ncnn::Mat bias_host;
     if (selection_bias)
     {
@@ -170,7 +168,8 @@ Result<void> Router_vulkan::decode_selected(const ncnn::VkMat& staging,
         || staging.w != static_cast<int>(selected_columns(options.top_k)) || !staging.mapped_ptr())
         return Error{ErrorCode::InvalidArgument, "invalid GPU router shape"};
 
-    staging.allocator->invalidate(staging.data);
+    if (staging.allocator->invalidate(staging.data) != 0)
+        return Error{ErrorCode::InternalError, "cannot invalidate GPU router output"};
     staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
     staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
     const float* values = static_cast<const float*>(staging.mapped_ptr());
@@ -227,15 +226,13 @@ const ncnn::Option& Router_vulkan::option() const noexcept
 bool Router_vulkan::record(const ncnn::VkMat& input,
                            const ExpertDispatchOptions& options,
                            RouterWorkspace_vulkan& workspace,
-                           ncnn::VkCompute& cmd, VkWorkspace* scratch) const
+                           ncnn::VkCompute& cmd, VkWorkspace* scratch, const ncnn::VkMat* mapped) const
 {
     const Implementation& impl = *d;
     const uint32_t width = selected_columns(options.top_k);
     if (options.expert_count != impl.expert_count || !width || options.top_k > impl.expert_count)
         return false;
     workspace.context = impl.context;
-    workspace.selection_bias = impl.dummy;
-    workspace.explicit_ids = impl.dummy;
     workspace.shared_gate_logits.release();
 
     if (!options.selection_bias.empty())
@@ -277,10 +274,7 @@ bool Router_vulkan::record(const ncnn::VkMat& input,
     }
 
     if (scratch)
-    {
         workspace.projected = scratch->view(VkWorkspace::RouterLogits);
-        workspace.selected = scratch->view(VkWorkspace::Routes);
-    }
     if (impl.projection->forward(input, workspace.projected, cmd, impl.opt) != 0
         || workspace.projected.empty())
         return false;
@@ -290,7 +284,18 @@ bool Router_vulkan::record(const ncnn::VkMat& input,
         impl.context->device()->convert_packing(workspace.projected, workspace.logits, 1, cmd, impl.opt);
     const auto& logits = packed ? workspace.logits : workspace.projected;
 
-    workspace.selected.create(static_cast<int>(width), input.h, sizeof(float), impl.opt.blob_vkallocator);
+    if (mapped)
+    {
+        if (mapped->w != static_cast<int>(width) || mapped->h != input.h || mapped->elemsize != sizeof(float)
+            || mapped->dims != 2 || mapped->elempack != 1)
+            return false;
+        workspace.selected = *mapped;
+    }
+    else
+    {
+        if (scratch) workspace.selected = scratch->view(VkWorkspace::Routes);
+        workspace.selected.create(static_cast<int>(width), input.h, sizeof(float), impl.opt.blob_vkallocator);
+    }
     if (workspace.selected.empty())
         return false;
 
@@ -305,46 +310,45 @@ bool Router_vulkan::record(const ncnn::VkMat& input,
         workspace.shared_gate_logits.create(1, input.h, sizeof(float), impl.opt.blob_vkallocator);
     }
     const bool has_gate = !workspace.shared_gate_logits.empty();
+    ncnn::vk_constant_type constants[12];
+    constants[0].u32 = options.expert_count;
+    constants[1].u32 = options.top_k;
     if (raw)
     {
-        impl.constants.resize(4);
-        impl.constants[0].u32 = options.expert_count;
-        impl.constants[1].u32 = options.top_k;
-        impl.constants[2].f = options.routed_scaling_factor;
-        impl.constants[3].u32 = has_gate ? impl.input_columns : 0u;
+        constants[2].f = options.routed_scaling_factor;
+        constants[3].u32 = has_gate ? impl.input_columns : 0u;
 
         record_dispatch(cmd, impl.raw_pipeline,
                         {logits, workspace.selected, input, has_gate ? impl.shared_gate_weight : impl.dummy,
                          has_gate ? workspace.shared_gate_logits : impl.dummy},
-                        {1, 0, 1, 1, 0}, impl.constants, 1, input.h);
+                        {1, 0, 1, 1, 0}, {constants, 4}, 1, input.h);
         return true;
     }
 
-    impl.constants.resize(has_gate ? 12 : 10);
-    impl.constants[0].u32 = options.expert_count;
-    impl.constants[1].u32 = options.top_k;
-    impl.constants[2].u32 = static_cast<uint32_t>(options.score_function);
-    impl.constants[3].u32 = options.normalization == RouterNormalization::SelectedExperts ? 1u : 0u;
-    impl.constants[4].u32 = !options.selection_bias.empty() ? 1u : 0u;
-    impl.constants[5].u32 = !options.explicit_expert_ids.empty() ? 1u : 0u;
-    impl.constants[6].f = options.routed_scaling_factor;
-    impl.constants[7].f = options.jitter;
-    impl.constants[8].u32 = options.group_count;
-    impl.constants[9].u32 = options.top_k_groups;
+    constants[2].u32 = static_cast<uint32_t>(options.score_function);
+    constants[3].u32 = options.normalization == RouterNormalization::SelectedExperts ? 1u : 0u;
+    constants[4].u32 = !options.selection_bias.empty() ? 1u : 0u;
+    constants[5].u32 = !options.explicit_expert_ids.empty() ? 1u : 0u;
+    constants[6].f = options.routed_scaling_factor;
+    constants[7].f = options.jitter;
+    constants[8].u32 = options.group_count;
+    constants[9].u32 = options.top_k_groups;
 
+    const auto& bias = options.selection_bias.empty() ? impl.dummy : workspace.selection_bias;
+    const auto& ids = options.explicit_expert_ids.empty() ? impl.dummy : workspace.explicit_ids;
     if (has_gate)
     {
-        impl.constants[10].u32 = impl.input_columns;
-        impl.constants[11].u32 = static_cast<uint32_t>(input.h);
+        constants[10].u32 = impl.input_columns;
+        constants[11].u32 = static_cast<uint32_t>(input.h);
         record_dispatch(cmd, impl.pipeline_gate,
-                        {logits, workspace.selection_bias, workspace.explicit_ids, workspace.selected,
+                        {logits, bias, ids, workspace.selected,
                          input, impl.shared_gate_weight, workspace.shared_gate_logits},
-                        {1, 1, 1, 0, 1, 1, 0}, impl.constants, 1, input.h + (input.h + 3) / 4);
+                        {1, 1, 1, 0, 1, 1, 0}, constants, 1, input.h + (input.h + 3) / 4);
     }
     else
     {
-        record_dispatch(cmd, impl.pipeline, {logits, workspace.selection_bias, workspace.explicit_ids, workspace.selected},
-                        {1, 1, 1, 0}, impl.constants, 1, input.h);
+        record_dispatch(cmd, impl.pipeline, {logits, bias, ids, workspace.selected},
+                        {1, 1, 1, 0}, {constants, 10}, 1, input.h);
     }
     return true;
 }

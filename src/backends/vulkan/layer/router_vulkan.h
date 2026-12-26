@@ -68,10 +68,12 @@ public:
     NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
     // Input is unpacked FP32 and already normalized. The caller owns the
     // context command lock and keeps workspace alive until submission ends.
+    // A mapped output receives the route table directly for host dispatch.
     NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input,
                                    const ExpertDispatchOptions& options,
                                    RouterWorkspace_vulkan& workspace,
-                                   ncnn::VkCompute& cmd, VkWorkspace* scratch = nullptr) const;
+                                   ncnn::VkCompute& cmd, VkWorkspace* scratch = nullptr,
+                                   const ncnn::VkMat* mapped = nullptr) const;
 #endif
 
 private:

@@ -83,9 +83,7 @@ void main()
         if (expert < p.expert_count && (isnan(value) || isinf(value)))
             invalid = 1;
     }
-    for (uint mask = subgroup / 2; mask != 0; mask /= 2)
-        invalid |= subgroupShuffleXor(invalid, mask);
-    if (invalid != 0)
+    if (subgroupOr(invalid) != 0u)
     {
         if (lane == 0)
             selected[output_base + p.top_k * 2] = 1.0;
@@ -113,16 +111,10 @@ void main()
                 winner_id = expert;
             }
         }
-        for (uint mask = subgroup / 2; mask != 0; mask /= 2)
-        {
-            const float other_score = subgroupShuffleXor(winner_score, mask);
-            const uint other_id = subgroupShuffleXor(winner_id, mask);
-            if (other_score > winner_score || (other_score == winner_score && other_id < winner_id))
-            {
-                winner_score = other_score;
-                winner_id = other_id;
-            }
-        }
+        // Break ties by expert ID and keep the winning lane's signed zero.
+        const float best = subgroupMax(winner_score);
+        winner_id = subgroupMin(winner_score == best ? winner_id : 0xffffffffu);
+        winner_score = subgroupShuffle(winner_score, winner_id % subgroup);
         if (rank == lane)
         {
             selected_score0 = winner_score;

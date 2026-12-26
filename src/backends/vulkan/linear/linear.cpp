@@ -13,6 +13,7 @@
 #include <gpu.h>
 #include <layer.h>
 #include <layer/vulkan/innerproduct_vulkan.h>
+#include <layer_shader_type.h>
 #include <layer_type.h>
 #include <mat.h>
 #include <modelbin.h>
@@ -25,6 +26,8 @@
 #include <limits>
 #include <utility>
 #include <vector>
+
+#define NCNN_MOE_ROUTER_TILE_BIT 24
 
 namespace ncnn {
 namespace moe {
@@ -181,6 +184,7 @@ public:
     std::unique_ptr<ncnn::VkWeightAllocator> weight_allocator;
     std::unique_ptr<ncnn::VkWeightStagingAllocator> weight_staging_allocator;
     std::shared_ptr<ncnn::Pipeline> single_row_pipeline;
+    std::shared_ptr<ncnn::Pipeline> router_pipeline;
     ncnn::Layer* layer = nullptr;
     ncnn::Option option;
     DType dtype = DType::Float32;
@@ -202,7 +206,7 @@ Linear::~Linear()
 std::shared_ptr<Linear> Linear::create(const TensorData& matrix, const TensorData* bias,
                                        uint32_t vulkan_device_index,
                                        const VulkanRuntimePtr& vulkan_runtime,
-                                       uint64_t optimization_flags)
+                                       uint64_t optimization_flags, bool router)
 {
     std::shared_ptr<Linear> linear(new Linear);
     Implementation& impl = *linear->d;
@@ -270,6 +274,35 @@ std::shared_ptr<Linear> Linear::create(const TensorData& matrix, const TensorDat
                                    impl.input_columns, impl.output_columns, impl.single_row_pipeline))
         return {};
 
+    // Share each packed router weight across more tokens. Specialize only
+    // the two constant widths of ncnn's InnerProduct GEMM, leaving h dynamic.
+    if (router && impl.single_row_pipeline && vkdev->info.subgroup_size() == 32
+        && vkdev->info.max_workgroup_size_y() >= 16 && impl.input_columns % 4 == 0 && impl.output_columns % 16 == 0)
+    {
+        std::vector<ncnn::vk_specialization_type> specs(4 + 10);
+        specs[0].i = impl.has_bias;
+        specs[5].i = impl.input_columns;
+        specs[10].i = impl.output_columns;
+        std::unique_ptr<ncnn::Pipeline> pipe(new ncnn::Pipeline(vkdev));
+        const bool wide = vkdev->info.vendor_id() == 0x10de && vkdev->info.max_workgroup_size_y() >= 32
+                          && vkdev->info.max_workgroup_invocations() >= 128;
+        pipe->set_local_size_xyz(4, wide ? 32 : 16, 1);
+        if (pipe->create(ncnn::LayerShaderType::innerproduct_gemm_wp4, impl.option, specs) == 0)
+        {
+            auto& ip = *static_cast<ncnn::InnerProduct_vulkan*>(impl.layer);
+            delete ip.pipeline_innerproduct_gemm;
+            ip.pipeline_innerproduct_gemm = pipe.release();
+            if (wide && impl.input_columns % 32 == 0 && impl.output_columns % 64 == 0
+                && activation_variant(impl.option) == 0 && !impl.option.use_fp16_packed
+                && !impl.option.use_bf16_packed && supports_workgroup(vkdev->info, 128, 32768))
+            {
+                (void)create_pipeline_prefixed(impl.vulkan_context, projection_matvec_shader,
+                                               static_cast<int>(sizeof(projection_matvec_shader) - 1),
+                                               "#define NCNN_ROUTER_TILE\n", impl.option, UINT64_C(1) << NCNN_MOE_ROUTER_TILE_BIT,
+                                               128, impl.router_pipeline);
+            }
+        }
+    }
     return linear;
 }
 
@@ -422,6 +455,28 @@ int Linear::forward(const ncnn::VkMat& input, ncnn::VkMat& output,
         const auto& ip = *static_cast<const ncnn::InnerProduct_vulkan*>(d->layer);
         record_matvec(d->single_row_pipeline, false, d->input_columns, d->output_columns,
                       d->has_bias, input, ip.weight_data_gpu, ip.bias_data_gpu, dst, cmd);
+        output = dst;
+        return 0;
+    }
+    if (d->router_pipeline && input.dims == 2 && input.w == static_cast<int>(d->input_columns)
+        && input.h > 0 && input.h % 64 == 0 && input.elempack == 1 && input.elemsize == sizeof(float)
+        && input.buffer_offset() % 16 == 0
+#if NCNN_BATCH
+        && input.n == 1
+#endif
+    )
+    {
+        ncnn::VkMat dst(static_cast<int>(d->output_columns), input.h, sizeof(float), opt.blob_vkallocator);
+        if (dst.empty())
+            return -100;
+
+        const auto& ip = *static_cast<const ncnn::InnerProduct_vulkan*>(d->layer);
+        ncnn::vk_constant_type constants[3];
+        constants[0].u32 = d->input_columns / 4;
+        constants[1].u32 = d->output_columns / 4;
+        constants[2].u32 = d->has_bias ? 1 : 0;
+        record_dispatch(cmd, d->router_pipeline, {input, ip.weight_data_gpu, ip.bias_data_gpu, dst},
+                        {1, 0, 0, 0}, constants, d->output_columns / 64, input.h / 64);
         output = dst;
         return 0;
     }

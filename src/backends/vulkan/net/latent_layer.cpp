@@ -253,6 +253,7 @@ bool LatentLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
         HyperConnectionWorkspace_vulkan ffn_work;
         LatentAttentionWork_vulkan latent_work;
         RouterWorkspace_vulkan router_work;
+        ncnn::VkMat selected_staging;
         ncnn::VkMat attention_output;
         ncnn::VkMat residual;
         ncnn::VkMat normalized_gpu;
@@ -261,19 +262,11 @@ bool LatentLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             || !attention_hyper->record_post(attention_output, input, attention_mix, residual, cmd)
             || !ffn_hyper->record_pre(residual, ffn_mix, ffn_work, cmd)
             || !ffn_norm->record(ffn_mix.reduced, normalized_gpu, cmd)
-            || !router->record(normalized_gpu, options, router_work, cmd))
-        {
-            return false;
-        }
-
-        ncnn::VkMat selected_staging;
-        const uint32_t selected_columns = Router_vulkan::selected_columns(options.top_k);
-        if (!prepare_staging_batch(slot.download, positions.size(), normalized_gpu.w, slot.staging_allocator)
-            || !prepare_staging_batch(selected_staging, positions.size(), selected_columns, slot.staging_allocator)
+            || !prepare_staging_batch(selected_staging, positions.size(), Router_vulkan::selected_columns(options.top_k), slot.staging_allocator)
+            || !router->record(normalized_gpu, options, router_work, cmd, nullptr, &selected_staging)
+            || !prepare_staging_batch(slot.download, positions.size(), normalized_gpu.w, slot.staging_allocator)
             || !record_staging_download(normalized_gpu, positions.size(), normalized_gpu.w, slot.download,
-                                        cmd, context->device(), attention->option())
-            || !record_staging_download(router_work.selected, positions.size(), selected_columns, selected_staging,
-                                        cmd, context->device(), router->option()))
+                                        cmd, context->device(), attention->option()))
         {
             return false;
         }

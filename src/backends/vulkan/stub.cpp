@@ -100,7 +100,7 @@ Linear::~Linear()
 }
 
 std::shared_ptr<Linear> Linear::create(const TensorData&, const TensorData*, uint32_t,
-                                       const VulkanRuntimePtr&, uint64_t)
+                                       const VulkanRuntimePtr&, uint64_t, bool)
 {
     return {};
 }
