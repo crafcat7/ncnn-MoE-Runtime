@@ -7,6 +7,14 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_clustered : require
 
+#ifdef NCNN_GDN_CHUNK
+#include "cm16.glsl"
+// Two subgroups per state panel and two shared by the token products.
+const uint PANELS = NCNN_GDN_CHUNK;
+const uint GROUPS = 2u * (PANELS + 1u);
+const uint THREADS = 32u * GROUPS;
+layout(local_size_x = THREADS, local_size_y = 1, local_size_z = 1) in;
+#else
 // Vectorized register-resident gated delta rule with two value-column groups
 // per warp (8 columns at LANES_PER_COLUMN=8). K/Q and beta/decay are shared
 // across both column groups. Define NCNN_GDN_RULE_MULTI for multi-token.
@@ -17,10 +25,15 @@ const uint COLS_PER_WG = 32u / LANES_PER_COLUMN;
 const uint VECS_PER_LANE = 32u / LANES_PER_COLUMN; // 128 floats = 32 vec4s
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(binding = 0) readonly buffer conv_input_blob
 {
+#ifdef NCNN_GDN_CHUNK
+    float conv[];
+#else
     vec4 conv_v4[];
+#endif
 };
 layout(binding = 1) buffer recurrent_state_blob
 {
@@ -79,6 +92,167 @@ float softplus(float value)
     return log(1.0 + exp(value));
 }
 
+#ifdef NCNN_GDN_CHUNK
+// One group advances 16 or 32 value columns through a chunk of 16 tokens.
+// The state, the triangular solve and all accumulated products stay FP32.
+shared float state[PANELS * 2048];
+shared float proj[GROUPS * 256];
+shared float decay[16];
+shared float beta[16];
+shared float prefix[16];
+shared bfloat16_t hi[(8 + PANELS) * 256];
+shared bfloat16_t lo[(8 + PANELS) * 256];
+
+void split_value(uint i, float v)
+{
+    hi[i] = bfloat16_t(v);
+    lo[i] = bfloat16_t(v - float(hi[i]));
+}
+
+void main()
+{
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint head = gl_WorkGroupID.x / (8u / PANELS);
+    const uint col = gl_WorkGroupID.x % (8u / PANELS) * (16u * PANELS);
+    const uint kk = PANELS * 512u;
+    const uint qk = kk + 256u;
+    const uint v = head * 128u + col;
+    const uint q = (head / (p.head_count / p.kv_head_count)) * 128u;
+    const uint k = q + p.kv_head_count * 128u;
+    const uint values = p.kv_head_count * 256u + v;
+    const uint start = head * 128u * 128u + col;
+    for (uint i = tid; i < PANELS * 2048u; i += THREADS)
+        state[i] = recurrent_state[start + (i % 2048u) / 16u * 128u + i / 2048u * 16u + i % 16u];
+    barrier();
+
+    for (uint base = 0u; base < p.token_count; base += 16u)
+    {
+        if (tid < 16u)
+        {
+            const uint f = (base + tid) * p.fused_columns + p.convolution_size + p.value_size + head;
+            beta[tid] = sigmoid(fused_input[f]);
+            decay[tid] = exp(-exp(decay_log[head]) * softplus(fused_input[f + p.head_count] + time_bias[head]));
+        }
+
+        // Alternate the two staging ranges. The next load barrier also
+        // protects the previous range before it is reused two slices later.
+        CM_C sum = CM_C(0.0);
+        for (uint j = 0u; j < 128u; j += 16u)
+        {
+            const uint stage = ((j / 16u) & 1u) * 1024u;
+            for (uint i = tid; i < 256u; i += THREADS)
+            {
+                const uint src = (base + i / 16u) * p.conv_stride + j + i % 16u;
+                split_value(stage + i, conv[src + k]);
+                split_value(stage + i + 256u, conv[src + q]);
+                for (uint panel = 0u; panel < PANELS; ++panel)
+                    split_value(stage + i + 512u + panel * 256u, state[panel * 2048u + j * 16u + i]);
+            }
+            barrier();
+            CM_A a, da;
+            CM_B b, db;
+            const uint offset = stage + (sg & 1u) * 256u;
+            coopMatLoad(a, hi, offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(da, lo, offset, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            if (sg < PANELS * 2u)
+            {
+                const uint panel = stage + 512u + (sg / 2u) * 256u;
+                coopMatLoad(b, hi, panel, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(db, lo, panel, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            else
+            {
+                coopMatLoad(b, hi, stage, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(db, lo, stage, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            sum = cm_mad(a, da, b, db, sum);
+        }
+        coopMatStore(sum, proj, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+
+        // Products over (j, i] avoid division by a possibly zero decay.
+        if (tid < 16u)
+        {
+            float d = 1.0;
+            for (int j = int(tid); j >= 0; --j)
+            {
+                const uint i = 16u * tid + uint(j);
+                proj[kk + i] *= d;
+                proj[qk + i] *= d;
+                d *= decay[j];
+            }
+            prefix[tid] = d;
+        }
+        barrier();
+
+        const uint cols = PANELS * 16u;
+        if (tid < cols)
+        {
+            const uint panel = tid / 16u;
+            const uint c = tid % 16u;
+            const uint offset = panel * 512u + c;
+            float delta[16];
+            [[unroll]] for (uint i = 0u; i < 16u; ++i)
+            {
+                const uint t = base + i;
+                const uint r = 16u * i;
+                // Round the prefix products before the first subtraction or
+                // multiply-add, including the empty first row of the solve.
+                precise float m = prefix[i] * proj[offset + r];
+                precise float y = prefix[i] * proj[offset + 256u + r];
+                float mem = m;
+                float out_v = y;
+                [[unroll]] for (uint j = 0u; j < i; ++j)
+                {
+                    mem += proj[kk + r + j] * delta[j];
+                    out_v += proj[qk + r + j] * delta[j];
+                }
+                const uint src = t * p.conv_stride + values + tid;
+                delta[i] = beta[i] * (conv[src] - mem);
+                out_v += proj[qk + r + i] * delta[i];
+                output_data[t * p.value_size + v + tid] = out_v / sqrt(128.0);
+            }
+            float d = 1.0;
+            [[unroll]] for (int i = 15; i >= 0; --i)
+            {
+                split_value(2048u + panel * 256u + uint(i) * 16u + c, d * delta[i]);
+                d *= decay[i];
+            }
+        }
+        else
+        {
+            // Stage K while the first subgroup solves for the deltas.
+            for (uint i = tid - cols; i < 2048u; i += THREADS - cols)
+            {
+                const uint src = (base + i / 128u) * p.conv_stride + k + i % 128u;
+                split_value(i, conv[src]);
+            }
+        }
+        barrier();
+
+        // S' = decay * S + K^T * weighted_delta.
+        for (uint i = sg; i < PANELS * 8u; i += GROUPS)
+        {
+            const uint delta = 2048u + i / 8u * 256u;
+            CM_B b, db;
+            coopMatLoad(b, hi, delta, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(db, lo, delta, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            CM_A a, da;
+            coopMatLoad(a, hi, (i % 8u) * 16u, 128u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(da, lo, (i % 8u) * 16u, 128u, gl_CooperativeMatrixLayoutColumnMajor);
+            CM_C prev;
+            coopMatLoad(prev, state, i * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            prev = cm_mad(a, da, b, db, prev * prefix[15]);
+            coopMatStore(prev, state, i * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+    }
+
+    for (uint i = tid; i < PANELS * 2048u; i += THREADS)
+        recurrent_state[start + (i % 2048u) / 16u * 128u + i / 2048u * 16u + i % 16u] = state[i];
+}
+#else
 float reduce_col(float partial)
 {
     if (LANES_PER_COLUMN == 32u)
@@ -274,3 +448,4 @@ void main()
     }
 #endif
 }
+#endif

@@ -85,6 +85,8 @@ NCNN_MOE_NODISCARD inline bool supports_subgroup_32(const ncnn::GpuInfo& info, u
            && threads / 32 <= info.max_compute_workgroup_subgroups();
 }
 
+NCNN_MOE_NODISCARD bool supports_cm16(const ncnn::GpuInfo& info, VkComponentTypeKHR type, uint32_t shared_bytes) noexcept;
+
 class ActivationBuffer;
 class VkKvAllocator;
 class VkTransferPool;

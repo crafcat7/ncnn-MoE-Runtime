@@ -2,19 +2,9 @@
 
 // Token-parallel causal convolution and SiLU for the gated delta rule.
 //
-// The sequential kernel (gated_delta_conv.comp) keeps one rolling window per
-// channel and walks the token range in order, which leaves a 512-token prefill
-// on 6144 threads. This variant dispatches one thread per (channel, token): a
-// token only needs its own four input tokens, so the range spreads across the
-// device. History for the first tokens of the chunk still comes from the state
-// buffer, and gated_delta_conv_history.comp rewrites that buffer afterwards so
-// the next chunk sees the same window the sequential kernel would have left.
-//
-// Columns at or past convolution_size belong to the value half of the fused
-// projection, which this stage passes through unchanged.
-
-// The token index comes from gl_WorkGroupID.y, which is only equal to the token
-// when local_size_y is 1.
+// A pair of adjacent windows shares all but one input and all the weights.
+// Each output still accumulates the taps in time order. The history kernel
+// advances the carried window after this dispatch.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer fused_input_blob
@@ -61,32 +51,39 @@ float sigmoid(float value)
     return exponential / (1.0 + exponential);
 }
 
+float sample_input(int row, uint channel)
+{
+    if (row < 0)
+        return convolution_state[(channel + 1u) * p.kernel_size - uint(-row)];
+    return fused_input[uint(row) * p.fused_columns + channel];
+}
+
 void main()
 {
-    const uint channel = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
-    const uint token = gl_WorkGroupID.y;
-    if (channel >= p.conv_stride || token >= p.token_count)
+    const uint channel = gl_GlobalInvocationID.x;
+    const uint token = gl_WorkGroupID.y * 2u;
+    if (channel >= p.conv_stride)
         return;
     const uint out_row = token * p.conv_stride + channel;
+    const bool pair = token + 1u < p.token_count;
     if (channel >= p.convolution_size)
     {
         fused_output[out_row] = fused_input[token * p.fused_columns + channel];
+        if (pair)
+            fused_output[out_row + p.conv_stride] = fused_input[(token + 1u) * p.fused_columns + channel];
         return;
     }
-    const uint state_base = channel * p.kernel_size;
-    // Weight tap j multiplies input token - (kernel_size - 1) + j, matching the
-    // time-ordered window the sequential kernel accumulates.
+
     const int base = int(token) - int(p.kernel_size - 1u);
-    float sum = 0.0;
-    for (uint tap = 0; tap < p.kernel_size; ++tap)
+    float x = sample_input(base, channel);
+    vec2 sum = vec2(0.0);
+    for (uint tap = 0u; tap < p.kernel_size; ++tap)
     {
-        // Negative rows are the carried window, whose last entry is the previous
-        // chunk's final token, so x[-m] lives at state[kernel_size - m].
-        const int index = base + int(tap);
-        const float value = index >= 0
-                                ? fused_input[uint(index) * p.fused_columns + channel]
-                                : convolution_state[state_base + p.kernel_size - uint(-index)];
-        sum += value * convolution_weight[state_base + tap];
+        const float y = sample_input(min(base + int(tap) + 1, int(p.token_count) - 1), channel);
+        sum += vec2(x, y) * convolution_weight[channel * p.kernel_size + tap];
+        x = y;
     }
-    fused_output[out_row] = sum * sigmoid(sum);
+    fused_output[out_row] = sum.x * sigmoid(sum.x);
+    if (pair)
+        fused_output[out_row + p.conv_stride] = sum.y * sigmoid(sum.y);
 }

@@ -37,6 +37,31 @@ struct ShaderCoreProperties
     uint32_t activeComputeUnitCount;
 };
 
+// Require a 16x16x16 subgroup tile with FP32 accumulation.
+bool supports_cm16(const ncnn::GpuInfo& info, VkComponentTypeKHR type,
+                   uint32_t shared_bytes) noexcept
+{
+    if (type == VK_COMPONENT_TYPE_BFLOAT16_KHR
+        && (!info.support_bf16_storage() || !info.support_VK_KHR_shader_bfloat16() || !info.support_bf16_cooperative_matrix()))
+        return false;
+    if (!info.support_VK_KHR_cooperative_matrix() || !info.queryCooperativeMatrixFeatures().cooperativeMatrix
+        || !supports_subgroup_32(info, 128)
+        || !(info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_BASIC_BIT)
+        || shared_bytes > info.max_shared_memory_size())
+        return false;
+
+    // Several tile shapes can have zero padding. Match the actual shader
+    // instead of relying on the first equally sized candidate.
+    for (const auto& m : info.queryCooperativeMatrixSubProperties())
+    {
+        if (m.scope == VK_SCOPE_SUBGROUP_KHR && m.MSize == 16 && m.NSize == 16 && m.KSize == 16
+            && m.AType == type && m.BType == type && m.CType == VK_COMPONENT_TYPE_FLOAT32_KHR
+            && m.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && !m.saturatingAccumulation)
+            return true;
+    }
+    return false;
+}
+
 static uint32_t query_parallelism(const ncnn::GpuInfo& info)
 {
     ShaderSmProperties sm = {static_cast<VkStructureType>(1000154001), nullptr, 0, 0};

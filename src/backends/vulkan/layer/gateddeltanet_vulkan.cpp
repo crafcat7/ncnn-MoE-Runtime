@@ -544,6 +544,8 @@ public:
     // Register-resident 8-lane/group-2 variants (single-token and multi-token).
     std::shared_ptr<ncnn::Pipeline> rule_single;
     std::shared_ptr<ncnn::Pipeline> rule_multi;
+    std::shared_ptr<ncnn::Pipeline> rule_chunk;
+    uint32_t chunk_cols = 16;
     std::shared_ptr<ncnn::Pipeline> rule_reg;
     std::shared_ptr<ncnn::Pipeline> conv;
     std::shared_ptr<ncnn::Pipeline> conv_fused;
@@ -553,7 +555,7 @@ public:
     std::shared_ptr<ncnn::Pipeline> qk;
     std::shared_ptr<ncnn::Pipeline> norm;
     std::shared_ptr<ncnn::Pipeline> norm_bf16;
-    std::vector<ncnn::vk_constant_type> constants;
+    ncnn::vk_constant_type constants[14];
     uint32_t projection_dispatches = 2;
     ncnn::VkMat convolution_weight;
     ncnn::VkMat time_bias;
@@ -1134,7 +1136,6 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
     implementation.lower_bound = lower_bound;
 
     // Shader ABI constants; only token count and conv_stride change per recording.
-    implementation.constants.resize(14);
     implementation.constants[0].u32 = implementation.convolution_size;
     implementation.constants[1].u32 = implementation.value_size;
     implementation.constants[2].u32 = implementation.fused_columns;
@@ -1229,6 +1230,24 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
                                               fast_opt, 1u, 32, implementation.rule_multi, spec, 32))
                 {
                     implementation.rule_multi.reset();
+                }
+                if (implementation.rule_multi && value_head_dimension == 128u
+                    && has_flag(optimization_flags, OptimizationVulkanBfloat16CoopMatrix)
+                    && supports_cm16(dev_info, VK_COMPONENT_TYPE_BFLOAT16_KHR, 22 * 1024))
+                {
+                    fast_opt.use_bf16_storage = true;
+                    fast_opt.use_cooperative_matrix = true;
+                    const auto& ctx = implementation.vulkan_context;
+                    const int size = static_cast<int>(sizeof(gated_delta_rule_fast_shader) - 1);
+                    if (head_count * 4u >= ctx->device_parallelism() && supports_workgroup(dev_info, 192, 33 * 1024)
+                        && create_pipeline_prefixed(ctx, gated_delta_rule_fast_shader, size,
+                                                    "#define NCNN_GDN_CHUNK 2\n", fast_opt, 3u, 192,
+                                                    implementation.rule_chunk, {}, 32))
+                        implementation.chunk_cols = 32;
+                    else
+                        (void)create_pipeline_prefixed(ctx, gated_delta_rule_fast_shader, size,
+                                                       "#define NCNN_GDN_CHUNK 1\n", fast_opt, 2u, 128,
+                                                       implementation.rule_chunk, {}, 32);
                 }
             }
 
@@ -1482,7 +1501,7 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
         record_dispatch(command, implementation.conv_par,
                         {pending.fused, pending.conv_out, convolution_state, implementation.convolution_weight},
                         {1, 0, 1, 1}, constants, (conv_stride + 127) / 128,
-                        static_cast<uint32_t>(token_count));
+                        (static_cast<uint32_t>(token_count) + 1u) / 2u);
         if (!window_mode)
         {
             record_dispatch(command, implementation.conv_hist, {pending.fused, convolution_state}, {1, 0}, constants,
@@ -1504,14 +1523,17 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
         record_dispatch(command, implementation.qk, {conv}, {0}, constants, implementation.kv_head_count,
                         static_cast<uint32_t>(token_count));
     }
-    const auto& rule = token_count == 1 ? implementation.rule_single : implementation.rule_multi;
+    const bool chunk = token_count >= 64 && token_count % 16 == 0 && implementation.rule_chunk;
+    const auto& rule = chunk              ? implementation.rule_chunk
+                       : token_count == 1 ? implementation.rule_single
+                                          : implementation.rule_multi;
     if (rule)
     {
         record_dispatch(command, rule,
                         {conv, recurrent_state, implementation.time_bias, implementation.decay_log,
                          pending.recurrent_output, pending.fused},
                         {1, 0, 1, 1, 0, 1}, constants,
-                        implementation.head_count * (implementation.value_head_dimension / 8u));
+                        implementation.head_count * (implementation.value_head_dimension / (chunk ? implementation.chunk_cols : 8u)));
     }
     else if (implementation.rule_reg)
     {
