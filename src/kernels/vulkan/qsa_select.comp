@@ -6,7 +6,7 @@
 #endif
 
 layout(binding = 0) readonly buffer score_blob
-{ uint scores[]; };
+{ uint score_data[]; };
 layout(binding = 1) writeonly buffer selected_blob
 { uint selected_blocks[]; };
 layout(push_constant) uniform parameter
@@ -16,10 +16,14 @@ layout(push_constant) uniform parameter
     uint previous_tokens;
     uint ratio;
     uint top_k;
+    uint first_row;
 }
 p;
 
 shared uvec3 partial[32];
+// Cache the first 4096 tokens at ratio four. Longer compact lists read
+// only the remaining scores from the buffer during each radix pass.
+shared uint scores[1024];
 
 uvec3 sum_32(uvec3 count, uint lane)
 {
@@ -27,7 +31,8 @@ uvec3 sum_32(uvec3 count, uint lane)
     if (gl_NumSubgroups == 1u)
         return subgroupAdd(count);
 #endif
-    partial[lane] = count;
+    if (lane < 32u)
+        partial[lane] = count;
     barrier();
     for (uint stride = 16u; stride != 0u; stride >>= 1u)
     {
@@ -47,28 +52,42 @@ void main()
     if (row >= p.rows)
         return;
     const uint visible = (p.previous_tokens + row + 1u) / p.ratio;
-    if (visible <= p.top_k)
-        return;
+    // The score table contains only sparse rows. Attention addresses
+    // selections by their original row in the input batch.
+    const uint dst_row = p.first_row + row;
+    const uint offset = row * p.blocks;
+    const uint cached = min(visible, uint(scores.length()));
+    // Only 32 lanes own scores, even when ncnn pads the workgroup.
+    const uint first = lane < 32u ? lane : visible;
+    for (uint i = first; i < cached; i += 32u)
+        scores[i] = score_data[offset + i];
+#ifdef NCNN_QSA_MASK
+    // Only mask compaction can read a score written by another lane.
+    barrier();
+#endif
 
     // Nonnegative FP32 scores sort by their unsigned bits. Each pass tests
     // three thresholds to find the next two bits of the kth largest score.
-    const uint offset = row * p.blocks;
     const uint tile = 16u * 32u;
-    const uint end = visible / tile * tile;
+    const uint end = cached / tile * tile;
     uint cutoff = 0u;
     uint ties = p.top_k;
     for (uint bit = 0x40000000u; bit != 0u; bit >>= 2u)
     {
         const uvec3 candidate = uvec3(cutoff) | (uvec3(1, 2, 3) * bit);
         uvec3 count = uvec3(0);
-        uint i = lane;
+        uint i = first;
         for (; i < end; i += tile)
         {
             for (uint j = 0u; j < tile; j += 32u)
-                count += uvec3(greaterThanEqual(uvec3(scores[offset + i + j]), candidate));
+                count += uvec3(greaterThanEqual(uvec3(scores[i + j]), candidate));
         }
+        for (; i < cached; i += 32u)
+            count += uvec3(greaterThanEqual(uvec3(scores[i]), candidate));
+#ifndef NCNN_QSA_MASK
         for (; i < visible; i += 32u)
-            count += uvec3(greaterThanEqual(uvec3(scores[offset + i]), candidate));
+            count += uvec3(greaterThanEqual(uvec3(score_data[offset + i]), candidate));
+#endif
 
         const uvec3 total = sum_32(count, lane);
         const uvec3 keep = uvec3(greaterThanEqual(total, uvec3(p.top_k)));
@@ -82,21 +101,43 @@ void main()
     }
 
     // Compact in block order. Only the first 'ties' equal scores qualify.
-    const uint dst = row * p.top_k;
+#ifdef NCNN_QSA_MASK
+    // A bit has the same cutoff and tie rank as the compact block list.
+    const uint dst = dst_row * ((p.blocks + 31u) / 32u);
+    uint seen = 0u;
+    const uint rank = gl_SubgroupInvocationID;
+    for (uint base = 0u; base < visible; base += 32u)
+    {
+        const uint i = base + rank;
+        const uint score = i < visible ? scores[i] : 0u;
+        const uint equal = uint(score == cutoff);
+        const uint prefix = seen + subgroupExclusiveAdd(equal);
+        const bool keep = i < visible && (score > cutoff || (score == cutoff && prefix < ties));
+        const uint mask = subgroupOr(uint(keep) << rank);
+        if (rank == 0u)
+            selected_blocks[dst + base / 32u] = mask;
+        seen += subgroupAdd(equal);
+    }
+#else
+    const uint dst = dst_row * p.top_k;
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
     if (gl_NumSubgroups == 1u)
     {
         const uint rank = subgroupExclusiveAdd(1u);
+        const uint width = subgroupAdd(1u);
         uvec2 seen = uvec2(0u);
-        for (uint base = 0u; base < visible; base += 32u)
+        for (uint base = 0u; base < visible; base += width)
         {
             const uint i = base + rank;
-            const uint score = i < visible ? scores[offset + i] : 0u;
-            const uvec2 flag = uvec2(score > cutoff, score == cutoff);
-            const uvec2 prefix = seen + subgroupExclusiveAdd(flag);
+            const uint score = i < visible ? score_data[offset + i] : 0u;
+            // A subgroup count fits in the low half without carrying into ties.
+            const uint flag = uint(score > cutoff) | (uint(score == cutoff) << 16u);
+            const uint before = subgroupExclusiveAdd(flag);
+            const uvec2 prefix = seen + uvec2(before & 65535u, before >> 16u);
             if (i < visible && (score > cutoff || (score == cutoff && prefix.y < ties)))
                 selected_blocks[dst + prefix.x + min(prefix.y, ties)] = i;
-            seen += subgroupAdd(flag);
+            const uint total = subgroupAdd(flag);
+            seen += uvec2(total & 65535u, total >> 16u);
         }
         return;
     }
@@ -107,7 +148,7 @@ void main()
         uint cursor = dst;
         for (uint i = 0u; i < visible; ++i)
         {
-            const uint score = scores[offset + i];
+            const uint score = score_data[offset + i];
             if (score > cutoff || (score == cutoff && ties != 0u))
             {
                 selected_blocks[cursor++] = i;
@@ -115,4 +156,5 @@ void main()
             }
         }
     }
+#endif
 }

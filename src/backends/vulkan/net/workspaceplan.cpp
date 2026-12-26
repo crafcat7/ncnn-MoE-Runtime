@@ -302,9 +302,10 @@ void VkWorkspacePlan::create_moe_layer(const CompiledModel& model, const Compile
         else if (!add(VkWorkspace::Query, q_width, Project, gate ? Rotate : Attend)
                  || !add(VkWorkspace::Key, kv_width, Project, Rotate)
                  || !add(VkWorkspace::Value, kv_width, Project, Rotate)
-                 || !add(VkWorkspace::QsaIndex, index_width, Project, Rotate)
                  || (gate && !add(VkWorkspace::Gate, q_width, Project, Attend)))
             return;
+        if (qsa->fused_columns() <= q_width * (1 + gate) + 2 * kv_width
+            && !add(VkWorkspace::QsaIndex, index_width, Project, Rotate)) return;
         if (!add(VkWorkspace::RotatedQuery, q_width, Rotate, Attend)
             || (!qsa->uses_paired_cache() && !add(VkWorkspace::RotatedKey, kv_width, Rotate, Rotate))
             || !add(VkWorkspace::Attended, q_width, Attend, Output)) return;

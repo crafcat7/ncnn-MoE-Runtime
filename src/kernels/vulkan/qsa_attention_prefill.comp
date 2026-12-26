@@ -1,7 +1,7 @@
 #version 450
 
-// Workgroup-scope NV cooperative_matrix2 flash prefill for QSA (dense causal,
-// no sparse block selection). Query is tiled by BR rows; the KV cache is read
+// Cooperative matrix flash prefill for QSA with causal and optional block
+// masks. Queries are tiled by BR rows. The KV cache is read
 // in BC-token blocks with the token-major [token][kv_head][dim] layout used by
 // qsa_cache_write. Output is the normalized, output-gated attended tensor.
 
@@ -10,7 +10,14 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_KHR_cooperative_matrix : require
+#ifdef NCNN_QSA_KHR
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_bfloat16 : require
+#define KV_PACK uvec4
+#else
 #extension GL_NV_cooperative_matrix2 : require
+#define KV_PACK uint
+#endif
 
 layout(constant_id = 0) const uint BR = 32;
 layout(constant_id = 1) const uint BC = 32;
@@ -23,11 +30,11 @@ layout(binding = 0) readonly buffer query_blob
 };
 layout(binding = 1) readonly buffer key_blob
 {
-    uint key_data[];
+    KV_PACK key_data[];
 };
 layout(binding = 2) readonly buffer value_blob
 {
-    uint value_data[];
+    KV_PACK value_data[];
 };
 layout(binding = 3) readonly buffer gate_blob
 {
@@ -37,6 +44,14 @@ layout(binding = 4) writeonly buffer output_blob
 {
     float output_data[];
 };
+
+#ifdef NCNN_QSA_MASK
+layout(binding = 5) readonly buffer mask_blob
+{ uint masks[]; };
+// Each bit covers four tokens. A 16-row tile spans at most 4096 keys.
+shared uint selected[32 * 16];
+shared uint used[32];
+#endif
 
 layout(push_constant) uniform parameter
 {
@@ -52,11 +67,25 @@ layout(push_constant) uniform parameter
     uint gate_offset;
     uint has_gate;
     float scale;
+#ifdef NCNN_QSA_MASK
+    uint top_k;
+#endif
 }
 p;
 
 #include "qsa_softmax.glsl"
 
+shared float row_sum_s[64];
+
+#ifdef NCNN_QSA_KHR
+// Each subgroup stages one query or output fragment at a time.
+// The four fragments also hold the probabilities and partial scores.
+shared bfloat16_t hi[4 * 256];
+shared bfloat16_t lo[4 * 256];
+shared uvec4 kv[16 * HEAD_DIM / 8];
+shared float tile[4 * 256];
+shared float correction[16];
+#else
 float round_bfloat16(const in uint row, const in uint col, const in float value)
 {
     const uint bits = floatBitsToUint(value);
@@ -96,8 +125,6 @@ float elem_weight(const in uint row, const in uint col, const in float score, co
     return qsa_softmax_weight(score, row_max);
 }
 
-shared float row_sum_s[64];
-
 float write_row_sum(const in uint row, const in uint col, const in float v,
                     const in uint unused)
 {
@@ -105,6 +132,8 @@ float write_row_sum(const in uint row, const in uint col, const in float v,
         row_sum_s[row] = v;
     return v;
 }
+
+#endif
 
 float finish_row(const in uint row, const in uint col, const in float v,
                  const in uint q_base, const in uint head)
@@ -141,6 +170,166 @@ void main()
     const uint group_size = p.heads / p.kv_heads;
     const uint kv_head = head / group_size;
 
+#ifdef NCNN_QSA_KHR
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint group = gl_SubgroupID;
+    const uint count = HEAD_DIM / 64u;
+    const uint start = group * count * 16u;
+    // Each load moves eight BF16 values. A four-token block spans whole
+    // subgroups for both supported head dimensions.
+    const uint stride = HEAD_DIM / 8u;
+    const uint kv_stride = p.key_value_stride / 8u;
+    const uint max_key = min(p.destination_count, p.previous_tokens + q_base + tile_rows);
+
+#ifdef NCNN_QSA_MASK
+    const uint words = (p.destination_count / 4u + 31u) / 32u;
+    for (uint word = group; word * 128u < max_key; word += 4u)
+    {
+        uint bits = 0u;
+        if (lane < tile_rows)
+        {
+            const uint row = q_base + lane;
+            const uint visible = p.previous_tokens + row + 1u;
+            const uint blocks = visible / 4u;
+            if (blocks <= p.top_k)
+                bits = 0xffffffffu;
+            else if (word * 32u < blocks)
+                bits = masks[row * words + word];
+            // The incomplete block is never scored and stays visible.
+            if (visible % 4u != 0u && blocks / 32u == word)
+                bits |= 1u << (blocks % 32u);
+        }
+        if (lane < 16u)
+            selected[word * 16u + lane] = bits;
+        const uint any_row = subgroupOr(bits);
+        if (lane == 0u)
+            used[word] = any_row;
+    }
+#endif
+    const uint fragment = group * 256u;
+    coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, MUA> q_hi[count], q_lo[count];
+    coopmat<float, gl_ScopeSubgroup, 16, 16, MACC> acc[count];
+    [[unroll]] for (uint j = 0u; j < count; ++j)
+    {
+        [[unroll]] for (uint i = lane; i < 256u; i += 32u)
+        {
+            const uint row = q_base + i / 16u;
+            const uint col = start + j * 16u + i % 16u;
+            const float q = row < p.rows ? query_data[row * p.query_stride + head * HEAD_DIM + col] : 0.0;
+            const bfloat16_t h = bfloat16_t(q);
+            hi[fragment + i] = h;
+            lo[fragment + i] = bfloat16_t(q - float(h));
+        }
+        subgroupBarrier();
+        coopMatLoad(q_hi[j], hi, fragment, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(q_lo[j], lo, fragment, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
+        acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, MACC>(0.0);
+    }
+    barrier();
+
+    float peak[4], sum[4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i)
+    {
+        peak[i] = QSA_MASKED;
+        sum[i] = 0.0;
+    }
+    [[dont_unroll]] for (uint base = 0u; base < max_key; base += 16u)
+    {
+#ifdef NCNN_QSA_MASK
+        const uint word = base / 128u;
+        const uint bit = (base / 4u) % 32u;
+        const uint blocks = (used[word] >> bit) & 15u;
+        if (blocks == 0u)
+            continue;
+#else
+        const uint blocks = 15u;
+#endif
+        for (uint i = tid; i < 16u * stride; i += 128u)
+        {
+            const uint key = base + i / stride;
+            const uint offset = key * kv_stride + kv_head * stride + i % stride;
+            const bool keep = (blocks & (1u << (i / (4u * stride)))) != 0u;
+            kv[i] = keep && key < max_key ? key_data[offset] : uvec4(0u);
+        }
+        barrier();
+        coopmat<float, gl_ScopeSubgroup, 16, 16, MACC> score = coopmat<float, gl_ScopeSubgroup, 16, 16, MACC>(0.0);
+        [[unroll]] for (uint j = 0u; j < count; ++j)
+        {
+            coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, MUB> key;
+            coopMatLoad(key, kv, start / 8u + j * 2u, stride, gl_CooperativeMatrixLayoutColumnMajor);
+            score = coopMatMulAdd(q_hi[j], key, score);
+            score = coopMatMulAdd(q_lo[j], key, score);
+        }
+        coopMatStore(score, tile, fragment, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+
+        // Each subgroup owns four rows of the online softmax.
+        [[unroll]] for (uint i = 0u; i < 4u; ++i)
+        {
+            const uint row = 4u * group + i;
+            const uint index = row * 16u + lane;
+            float s = QSA_MASKED;
+            if (lane < 16u && row < tile_rows && base + lane < max_key
+                && base + lane <= p.previous_tokens + q_base + row
+#ifdef NCNN_QSA_MASK
+                && (selected[word * 16u + row] & (1u << (bit + lane / 4u))) != 0u
+#endif
+            )
+                s = ((tile[index] + tile[index + 256u]) + (tile[index + 512u] + tile[index + 768u])) * p.scale;
+            const float m = max(peak[i], subgroupMax(s));
+            const float rescale = qsa_softmax_weight(peak[i], m);
+            const float w = qsa_softmax_weight(s, m);
+            peak[i] = m;
+            sum[i] = sum[i] * rescale + subgroupAdd(w);
+            if (lane < 16u)
+            {
+                hi[index] = bfloat16_t(w);
+                lo[index] = bfloat16_t(w - float(hi[index]));
+            }
+            if (lane == 0u)
+            {
+                correction[row] = rescale;
+                row_sum_s[row] = sum[i];
+            }
+        }
+        for (uint i = tid; i < 16u * stride; i += 128u)
+        {
+            const uint key = base + i / stride;
+            const uint offset = key * kv_stride + kv_head * stride + i % stride;
+            const bool keep = (blocks & (1u << (i / (4u * stride)))) != 0u;
+            kv[i] = keep && key < max_key ? value_data[offset] : uvec4(0u);
+        }
+        barrier();
+        coopmat<float, gl_ScopeSubgroup, 16, 16, MACC> scale;
+        coopMatLoad(scale, correction, 0u, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, MUA> p_hi, p_lo;
+        coopMatLoad(p_hi, hi, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(p_lo, lo, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint j = 0u; j < count; ++j)
+        {
+            coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, MUB> value;
+            coopMatLoad(value, kv, start / 8u + j * 2u, stride, gl_CooperativeMatrixLayoutRowMajor);
+            acc[j] = coopMatMulAdd(p_hi, value, acc[j] * scale);
+            acc[j] = coopMatMulAdd(p_lo, value, acc[j]);
+        }
+        barrier();
+    }
+    [[unroll]] for (uint j = 0u; j < count; ++j)
+    {
+        coopMatStore(acc[j], tile, fragment, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
+        for (uint i = lane; i < tile_rows * 16u; i += 32u)
+        {
+            const uint row = i / 16u;
+            const uint col = start + j * 16u + i % 16u;
+            const uint dst = (q_base + row) * p.query_stride + head * HEAD_DIM + col;
+            output_data[dst] = finish_row(row, col, tile[fragment + i], q_base, head);
+        }
+        subgroupBarrier();
+    }
+#else
     tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
 
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> q_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
@@ -251,4 +440,5 @@ void main()
     coopMatPerElementNV(acc, acc, finish_row, q_base, head);
     coopMatStoreTensorNV(acc, output_data, head * HEAD_DIM,
                          sliceTensorLayoutNV(out_layout, int(q_base), BR, 0, HEAD_DIM));
+#endif
 }

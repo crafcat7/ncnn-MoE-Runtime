@@ -1,9 +1,15 @@
 #version 450
 
+#extension GL_EXT_control_flow_attributes : enable
+
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #endif
+
+layout(constant_id = 0) const uint HEAD_DIM = 256u;
+layout(constant_id = 1) const uint RATIO = 4u;
+layout(constant_id = 2) const uint KV_BF16 = 1u;
 
 layout(binding = 0) readonly buffer query_blob
 { float query_data[]; };
@@ -24,12 +30,8 @@ layout(push_constant) uniform parameter
     uint rows;
     uint heads;
     uint kv_heads;
-    uint dimension;
     uint previous_tokens;
-    uint ratio;
-    uint blocks;
     uint top_k;
-    uint bfloat16_cache;
     uint output_gate;
     uint gate_columns;
     uint gate_offset;
@@ -37,127 +39,162 @@ layout(push_constant) uniform parameter
 }
 p;
 
+#ifdef NCNN_QSA_GQA
+#define QSA_T vec2
+#else
+#define QSA_T float
 shared float partial[32];
+#endif
 
 float load_key(uint index)
 {
-    const uint bits = key_data[p.bfloat16_cache != 0u ? index / 2u : index];
-    return p.bfloat16_cache != 0u ? uintBitsToFloat(((bits >> ((index & 1u) * 16u)) & 0xffffu) << 16u)
-                                  : uintBitsToFloat(bits);
+    if (KV_BF16 == 0u)
+        return uintBitsToFloat(key_data[index]);
+    return uintBitsToFloat((key_data[index >> 1u] << ((~index & 1u) * 16u)) & 0xffff0000u);
 }
 
 float load_value(uint index)
 {
-    const uint bits = value_data[p.bfloat16_cache != 0u ? index / 2u : index];
-    return p.bfloat16_cache != 0u ? uintBitsToFloat(((bits >> ((index & 1u) * 16u)) & 0xffffu) << 16u)
-                                  : uintBitsToFloat(bits);
+    if (KV_BF16 == 0u)
+        return uintBitsToFloat(value_data[index]);
+    return uintBitsToFloat((value_data[index >> 1u] << ((~index & 1u) * 16u)) & 0xffff0000u);
 }
 
 void main()
 {
-    const uint unit = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
-    const uint splits = max(1u, p.split_count);
-    uint row = 0u;
-    uint head = 0u;
-    uint split = 0u;
-    if (splits > 1u)
-    {
-        head = unit % p.heads;
-        split = unit / p.heads;
-        if (head >= p.heads || split >= splits)
-            return;
-    }
-    else
-    {
-        head = unit % p.heads;
-        row = unit / p.heads;
-        if (head >= p.heads || row >= p.rows)
-            return;
-    }
     const uint lane = gl_LocalInvocationID.x;
-    float accumulated[8];
-    for (uint i = 0u; i < 8u; ++i)
-        accumulated[i] = 0.0;
-    float max_score = -3.402823466e38;
-    float denom = 0.0;
-    const uint visible = p.previous_tokens + row + 1u;
-    const uint complete = visible / p.ratio;
-    const bool sparse = complete > p.top_k;
-    const uint selected_tokens = sparse ? p.top_k * p.ratio : complete * p.ratio;
-    const uint tail_tokens = visible - complete * p.ratio;
-    const uint total_items = selected_tokens + tail_tokens;
-    const uint chunk = (total_items + splits - 1u) / splits;
-    const uint item_begin = min(total_items, split * chunk);
-    const uint item_end = min(total_items, item_begin + chunk);
-    const uint kv_head = head / (p.heads / p.kv_heads);
-    const uint query_base = (row * p.heads + head) * p.dimension;
-    const float inv_sqrt_dim = inversesqrt(float(p.dimension));
-
-    // Every lane walks the same item, so the sparse token mapping below stays
-    // workgroup-uniform and does not diverge.
-    for (uint item = item_begin; item < item_end; ++item)
-    {
-        const uint token = sparse
-                               ? (item < selected_tokens
-                                      ? selected_blocks[row * p.top_k + (item / p.ratio)] * p.ratio + (item % p.ratio)
-                                      : complete * p.ratio + (item - selected_tokens))
-                               : item;
-        const uint key_base = (token * p.kv_heads + kv_head) * p.dimension;
-        float dot = 0.0;
-        for (uint c = lane; lane < 32u && c < p.dimension; c += 32u)
-            dot += query_data[query_base + c] * load_key(key_base + c);
-        float total_dot = 0.0;
-#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-        if (gl_SubgroupSize >= 32u)
-        {
-            total_dot = subgroupAdd(dot);
-        }
-        else
+    const uint splits = max(1u, p.split_count);
+#ifdef NCNN_QSA_GQA
+    const uint unit = (gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x) * 2u;
+#else
+    const uint unit = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
 #endif
+    const uint head = unit % p.heads;
+    const uint split = splits > 1u ? unit / p.heads : 0u;
+    const uint row = splits > 1u ? 0u : unit / p.heads;
+    if (split >= splits || row >= p.rows)
+        return;
+
+    const uint visible = p.previous_tokens + row + 1u;
+    const uint complete = visible / RATIO;
+    const uint skipped = (complete - min(complete, p.top_k)) * RATIO;
+    const uint mapped = skipped == 0u ? 0u : p.top_k * RATIO;
+    const uint items = visible - skipped;
+    const uint chunk = (items + splits - 1u) / splits;
+    const uint begin = min(items, split * chunk);
+    const uint end = min(items, begin + chunk);
+    const uint kv_head = head / (p.heads / p.kv_heads);
+    const uint query_base = (row * p.heads + head) * HEAD_DIM;
+    const float inv_sqrt_dim = inversesqrt(float(HEAD_DIM));
+
+    // ncnn can round a workgroup up to a wider subgroup. Extra lanes
+    // contribute zero to reductions and still reach the barriers.
+    const uint cols = lane < 32u ? HEAD_DIM / 32u + uint(lane < HEAD_DIM % 32u) : 0u;
+    QSA_T q[(HEAD_DIM + 31u) / 32u];
+    QSA_T accumulated[(HEAD_DIM + 31u) / 32u];
+    [[unroll]] for (uint i = 0u; i < cols; ++i)
+    {
+        const uint c = query_base + lane + i * 32u;
+#ifdef NCNN_QSA_GQA
+        q[i] = vec2(query_data[c], query_data[c + HEAD_DIM]);
+#else
+        q[i] = query_data[c];
+#endif
+        accumulated[i] = QSA_T(0.0);
+    }
+
+    QSA_T max_score = QSA_T(-3.402823466e38);
+    QSA_T denom = QSA_T(0.0);
+    for (uint item = begin; item < end;)
+    {
+        // A split can start or end inside a selected block. The dense prefix
+        // or unpooled tail is a single contiguous run.
+        uint token = item + skipped;
+        uint stop = end;
+        if (item < mapped)
         {
-            if (lane < 32u)
-                partial[lane] = dot;
-            barrier();
-            for (uint stride = 16u; stride != 0u; stride >>= 1u)
+            const uint block = item / RATIO;
+            token = selected_blocks[row * p.top_k + block] * RATIO + item % RATIO;
+            stop = min(end, (block + 1u) * RATIO);
+        }
+        uint base = (token * p.kv_heads + kv_head) * HEAD_DIM + lane;
+        for (; item < stop; ++item, base += p.kv_heads * HEAD_DIM)
+        {
+            QSA_T dot = QSA_T(0.0);
+            [[unroll]] for (uint i = 0u; i < cols; ++i)
+                dot += q[i] * load_key(base + 32u * i);
+#ifdef NCNN_QSA_GQA
+            const vec2 total_dot = subgroupAdd(dot);
+#else
+            float total_dot = 0.0;
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+            if (gl_NumSubgroups == 1u)
+                total_dot = subgroupAdd(dot);
+            else
+#endif
             {
-                if (lane < stride)
-                    partial[lane] += partial[lane + stride];
+                if (lane < 32u)
+                    partial[lane] = dot;
+                barrier();
+                for (uint stride = 16u; stride != 0u; stride >>= 1u)
+                {
+                    if (lane < stride)
+                        partial[lane] += partial[lane + stride];
+                    barrier();
+                }
+                total_dot = partial[0];
                 barrier();
             }
-            total_dot = partial[0];
-            barrier();
+#endif
+            const QSA_T score = total_dot * inv_sqrt_dim;
+            const QSA_T next_max = max(max_score, score);
+            const QSA_T prev_scale = exp(max_score - next_max);
+            const QSA_T curr_scale = exp(score - next_max);
+            denom = denom * prev_scale + curr_scale;
+            max_score = next_max;
+            [[unroll]] for (uint i = 0u; i < cols; ++i)
+                accumulated[i] = accumulated[i] * prev_scale + load_value(base + 32u * i) * curr_scale;
         }
-        const float score = total_dot * inv_sqrt_dim;
-        const float next_max = max(max_score, score);
-        const float prev_scale = exp(max_score - next_max);
-        const float curr_scale = exp(score - next_max);
-        denom = denom * prev_scale + curr_scale;
-        max_score = next_max;
-        for (uint i = 0u, c = lane; lane < 32u && c < p.dimension; ++i, c += 32u)
-            accumulated[i] = accumulated[i] * prev_scale + load_value(key_base + c) * curr_scale;
     }
 
-    if (splits > 1u)
+#ifndef NCNN_QSA_GQA
+    if (splits == 1u)
     {
-        const uint out_base = (split * p.heads + head) * p.dimension;
-        for (uint i = 0u, c = lane; lane < 32u && c < p.dimension; ++i, c += 32u)
-            output_data[out_base + c] = accumulated[i];
-        if (lane == 0u)
+        const uint gate_base = row * p.gate_columns + p.gate_offset + head * HEAD_DIM;
+        [[unroll]] for (uint i = 0u; i < cols; ++i)
         {
-            const uint lse_base = (split * p.heads + head) * 2u;
-            lse_data[lse_base] = max_score;
-            lse_data[lse_base + 1u] = denom;
-        }
-    }
-    else
-    {
-        const uint gate_base = row * p.gate_columns + p.gate_offset + head * p.dimension;
-        for (uint i = 0u, c = lane; lane < 32u && c < p.dimension; ++i, c += 32u)
-        {
+            const uint c = lane + 32u * i;
             float value = denom > 0.0 ? accumulated[i] / denom : 0.0;
             if (p.output_gate != 0u)
                 value *= 1.0 / (1.0 + exp(-gate_data[gate_base + c]));
             output_data[query_base + c] = value;
         }
+        return;
+    }
+#endif
+
+    const uint out_base = (split * p.heads + head) * HEAD_DIM;
+    [[unroll]] for (uint i = 0u; i < cols; ++i)
+    {
+        const uint c = out_base + lane + 32u * i;
+#ifdef NCNN_QSA_GQA
+        output_data[c] = accumulated[i].x;
+        output_data[c + HEAD_DIM] = accumulated[i].y;
+#else
+        output_data[c] = accumulated[i];
+#endif
+    }
+    if (lane == 0u)
+    {
+        const uint lse = (split * p.heads + head) * 2u;
+#ifdef NCNN_QSA_GQA
+        lse_data[lse] = max_score.x;
+        lse_data[lse + 1u] = denom.x;
+        lse_data[lse + 2u] = max_score.y;
+        lse_data[lse + 3u] = denom.y;
+#else
+        lse_data[lse] = max_score;
+        lse_data[lse + 1u] = denom;
+#endif
     }
 }

@@ -19,7 +19,6 @@ layout(push_constant) uniform parameter
     uint dimension;
     uint previous_tokens;
     uint ratio;
-    uint top_k;
 }
 p;
 shared float partial[32];
@@ -27,22 +26,54 @@ shared float partial[32];
 void main()
 {
     const uint unit = gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x;
+#ifdef NCNN_QSA_TILE
+    // Adjacent queries share four keys, even across a compression boundary.
+    const uint width = (p.blocks + 3u) / 4u;
+    const uint block = unit % width * 4u;
+    const uint row = unit / width * 2u;
+    const uint end = min(row + 2u, p.rows);
+    const uint visible = (p.previous_tokens + end) / p.ratio;
+#else
     const uint block = unit % p.blocks;
     const uint row = unit / p.blocks;
-    const uint lane = gl_LocalInvocationID.x;
-    // The whole workgroup skips dense rows and future blocks.
     const uint visible = (p.previous_tokens + row + 1u) / p.ratio;
-    if (row >= p.rows || visible <= p.top_k || block >= visible)
+#endif
+    const uint lane = gl_LocalInvocationID.x;
+    if (row >= p.rows || block >= visible)
         return;
+#ifdef NCNN_QSA_TILE
+    vec4 keys[4];
+    for (uint i = 0u; i < 4u; ++i)
+    {
+        const uint c = i * 32u + lane;
+        for (uint j = 0u; j < 4u; ++j)
+            keys[i][j] = key_data[min(block + j, visible - 1u) * 128u + c];
+    }
+    for (uint r = row; r < end; ++r)
+    {
+        vec4 score = vec4(0.0);
+        for (uint h = 0u; h < 4u; ++h)
+        {
+            vec4 dot = vec4(0.0);
+            for (uint i = 0u; i < 4u; ++i)
+                dot += query_data[(r * 4u + h) * 128u + i * 32u + lane] * keys[i];
+            score += max(vec4(0.0), subgroupAdd(dot));
+        }
+        const uint limit = (p.previous_tokens + r + 1u) / p.ratio;
+        if (lane < 4u && block + lane < limit)
+            score_data[r * p.blocks + block + lane] = score[lane] * inversesqrt(float(p.dimension));
+    }
+#else
+    const uint columns = lane < 32u ? p.dimension : 0u;
     float score = 0.0;
     for (uint head = 0u; head < p.heads; ++head)
     {
         float dot = 0.0;
-        for (uint c = lane; lane < 32u && c < p.dimension; c += 32u)
+        for (uint c = lane; c < columns; c += 32u)
             dot += query_data[(row * p.heads + head) * p.dimension + c] * key_data[block * p.dimension + c];
         float head_dot = 0.0;
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-        if (gl_SubgroupSize >= 32u)
+        if (gl_NumSubgroups == 1u)
         {
             head_dot = subgroupAdd(dot);
         }
@@ -65,4 +96,5 @@ void main()
     }
     if (lane == 0u)
         score_data[row * p.blocks + block] = score * inversesqrt(float(p.dimension));
+#endif
 }

@@ -5,6 +5,9 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #endif
 
+layout(constant_id = 0) const uint INDEX_DIM = 128u;
+layout(constant_id = 1) const uint INDEX_BF16 = 0u;
+
 layout(binding = 0) readonly buffer raw_blob
 { uint raw_data[]; };
 layout(binding = 1) readonly buffer norm_blob
@@ -17,18 +20,16 @@ layout(push_constant) uniform parameter
 {
     uint first_block;
     uint blocks;
-    uint dimension;
     uint ratio;
     uint rope_dimension;
     uint start_position;
     float epsilon;
     float weight_offset;
     float concentration;
-    uint bfloat16_cache;
 }
 p;
 
-shared float pooled[512];
+shared float pooled[INDEX_DIM];
 shared float partial[32];
 
 float round_bf16(float value)
@@ -37,14 +38,14 @@ float round_bf16(float value)
     return uintBitsToFloat((bits + 0x7fffu + ((bits >> 16u) & 1u)) & 0xffff0000u);
 }
 
-float load_raw(uint token, uint c, bool packed_bf16)
+float load_raw(uint token, uint c)
 {
-    if (packed_bf16)
+    if (INDEX_BF16 != 0u)
     {
-        const uint word = raw_data[token * (p.dimension / 2u) + (c >> 1u)];
+        const uint word = raw_data[token * (INDEX_DIM / 2u) + (c >> 1u)];
         return uintBitsToFloat(((word >> ((c & 1u) * 16u)) & 0xffffu) << 16u);
     }
-    return uintBitsToFloat(raw_data[token * p.dimension + c]);
+    return uintBitsToFloat(raw_data[token * INDEX_DIM + c]);
 }
 
 void main()
@@ -54,20 +55,20 @@ void main()
     const uint block = p.first_block + unit;
     if (unit >= p.blocks)
         return;
-    const bool packed_bf16 = p.bfloat16_cache != 0u && (p.dimension & 1u) == 0u;
+    const uint columns = lane < 32u ? INDEX_DIM : 0u;
     float sum = 0.0;
-    for (uint c = lane; lane < 32u && c < p.dimension; c += 32u)
+    for (uint c = lane; c < columns; c += 32u)
     {
         float value = 0.0;
         for (uint token = 0u; token < p.ratio; ++token)
-            value += load_raw(block * p.ratio + token, c, packed_bf16);
+            value += load_raw(block * p.ratio + token, c);
         value = round_bf16(value / float(p.ratio));
         pooled[c] = value;
         sum += value * value;
     }
     float total_sq = 0.0;
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-    if (gl_SubgroupSize >= 32u)
+    if (gl_NumSubgroups == 1u)
     {
         total_sq = subgroupAdd(sum);
         barrier();
@@ -86,7 +87,8 @@ void main()
         }
         total_sq = partial[0];
     }
-    const float scale = inversesqrt(total_sq / float(p.dimension) + p.epsilon);
+    const float scale = inversesqrt(total_sq / float(INDEX_DIM) + p.epsilon);
+    const uint dst = block * INDEX_DIM;
     const uint half_rope = p.rope_dimension / 2u;
     for (uint pair = lane; lane < 32u && pair < half_rope; pair += 32u)
     {
@@ -95,9 +97,9 @@ void main()
         const float sine = sin(angle) * p.concentration;
         const float first = pooled[pair] * scale * (norm_data[pair] + p.weight_offset);
         const float second = pooled[half_rope + pair] * scale * (norm_data[half_rope + pair] + p.weight_offset);
-        output_data[block * p.dimension + pair] = first * cosine - second * sine;
-        output_data[block * p.dimension + half_rope + pair] = first * sine + second * cosine;
+        output_data[dst + pair] = first * cosine - second * sine;
+        output_data[dst + half_rope + pair] = first * sine + second * cosine;
     }
-    for (uint c = p.rope_dimension + lane; lane < 32u && c < p.dimension; c += 32u)
-        output_data[block * p.dimension + c] = pooled[c] * scale * (norm_data[c] + p.weight_offset);
+    for (uint c = p.rope_dimension + lane; c < columns; c += 32u)
+        output_data[dst + c] = pooled[c] * scale * (norm_data[c] + p.weight_offset);
 }

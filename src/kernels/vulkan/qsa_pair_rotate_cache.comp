@@ -87,7 +87,7 @@ float reduce_sum(float value, uint lane)
 {
     float total = 0.0;
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-    if (gl_SubgroupSize >= 32u)
+    if (gl_NumSubgroups == 1u)
         return subgroupAdd(value);
 #endif
     if (lane < 32u)
@@ -193,6 +193,9 @@ void main()
         for (uint c = p.rope_dimension + lane; lane < 32u && c < dimension; c += 32u)
             rotated_scratch[c] = key_input[source + c] * scale * (key_norm[c] + p.weight_offset);
         barrier();
+        // Extra lanes must reach the last barrier before skipping the stores.
+        if (lane >= 32u)
+            return;
         const uint cache_row = (p.previous_tokens + row) * cache_units;
         if (packed_kv)
         {
@@ -211,6 +214,8 @@ void main()
         return;
     }
 
+    if (lane >= 32u)
+        return;
     const uint copy_group = unit - rotate_groups;
     const uint item = copy_group * 32u + lane;
     if (item < p.rows * cache_units)
