@@ -30,6 +30,7 @@ layout(push_constant) uniform parameter
     uint output_columns;
     uint first_tile;
     uint tile_count;
+    uint row_map;
 }
 p;
 
@@ -101,6 +102,13 @@ void project(uvec4 tile)
     const uint col = gate_layout == 1u ? pair : pair * 2u;
     const uint col_b = gate_layout == 1u ? pair + p.output_columns : col + 1u;
     const uint stride = p.block_count * p.block_bytes;
+    uint offsets[4];
+    for (uint i = tid; i < tile_rows * 64u; i += 128u)
+    {
+        const uint row = min(tile.x + i / 64u, tile.y - 1u);
+        const uint src = p.row_map == 0u ? row : tiles[p.row_map + row / 4u][row % 4u];
+        offsets[i / 128u] = src * p.block_count * 64u + i % 64u;
+    }
     vec4 a = vec4(0.0);
     vec4 b = vec4(0.0);
     vec4 c = vec4(0.0);
@@ -109,10 +117,7 @@ void project(uvec4 tile)
     {
         barrier();
         for (uint i = tid; i < tile_rows * 64u; i += 128u)
-        {
-            const uint row = tile.x + i / 64u;
-            scratch[i] = row < tile.y ? input_data[(row * p.block_count + block) * 64u + i % 64u] : vec4(0.0);
-        }
+            scratch[i] = input_data[offsets[i / 128u] + block * 64u];
         barrier();
         vec4 low, high, low_b, high_b;
         const uint base = tile.z + block * p.block_bytes;

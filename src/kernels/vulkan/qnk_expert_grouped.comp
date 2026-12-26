@@ -5,21 +5,11 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #endif
 
-// Grouped routed-Expert projection: one dispatch covers up to eight Experts.
-// gl_WorkGroupID.z selects the Expert slot, so each slot binds its own weight
-// storage and reads its contiguous activation slice through the row table.
-// The decode math and the sixteen-lane accumulation order are copied from
-// qnk_projection.comp's eight-row tile path so a grouped dispatch is
-// bit-identical to the per-Expert dispatches it replaces.
-layout(constant_id = 0) const uint weight_type = 0;
-const uint tile_rows = 8u;
+#include "qnk_values.glsl"
 
-layout(binding = 0) readonly buffer input_blob
-{
-    float input_data[];
-};
-// Eight consecutive K positions of one token are 8-aligned for every native
-// block format, so the grouped path fetches them with two vec4 loads.
+// Gate/up broadcasts the decode row. Down reads one row per expert slot.
+layout(constant_id = 0) const uint weight_type = 0;
+
 layout(binding = 0) readonly buffer input_blob_v4
 {
     vec4 input_data_v4[];
@@ -56,39 +46,24 @@ layout(binding = 8) readonly buffer expert_blob_7
 {
     uint expert_words_7[];
 };
-// One entry per slot: x = first gathered activation row, y = one past the last
-// row. Both passes share the table through p.row_table_base.
-layout(binding = 9) readonly buffer row_table_blob
-{
-    uvec2 row_table[];
-};
-// Chunk-contiguous results: slot * p.rows_per_slot + row, then the output
-// column. Per-Expert views of this buffer keep the downstream chain unchanged.
-layout(binding = 10) writeonly buffer output_blob
+layout(binding = 9) writeonly buffer output_blob
 {
     float output_data[];
 };
 // IQ1/IQ2/IQ3 grid codebooks, packed by iq_grid_data.h exactly as
 // qnk_projection.comp expects them.
-layout(binding = 11) readonly buffer iq_grid_blob
+layout(binding = 10) readonly buffer iq_grid_blob
 {
     uint iq_grid_words[];
 };
 
 layout(push_constant) uniform parameter
 {
-    uint input_columns;
+    uint stride;
     uint output_columns;
     uint block_count;
     uint block_bytes;
-    uint expert_count;
-    uint token_count;
-    // Byte offset of the projection bias inside every slot's weight storage.
     uint bias_offset;
-    // Rows reserved per slot in the output buffer.
-    uint rows_per_slot;
-    // First table entry of the pass that is currently recording.
-    uint row_table_base;
 }
 p;
 
@@ -126,13 +101,6 @@ uint qnk_byte(uint index)
     return (word >> ((index & 3u) * 8u)) & 255u;
 }
 
-// Byte selector over three already-loaded header words (12 packed bytes).
-uint qnk_packed_byte(uint w0, uint w1, uint w2, uint index)
-{
-    const uint word = index < 4u ? w0 : (index < 8u ? w1 : w2);
-    return (word >> ((index & 3u) * 8u)) & 255u;
-}
-
 uint qnk_u16(uint index)
 {
     const uint shift = (index & 3u) * 8u;
@@ -159,43 +127,12 @@ float qnk_f16(uint index)
 
 #include "qnk_iq.glsl"
 
-// One Q4_K/Q5_K value of the eight consecutive columns a lane owns.
-float qnk_k4_unit(uint qw0, uint qw1, uint hw0, uint hw1, bool has_high,
-                  float scale, float min_val, uint nibble_shift, uint high_bit_shift, uint offset)
-{
-    const uint shift = (offset & 3u) * 8u;
-    const uint qbyte = ((offset < 4u ? qw0 : qw1) >> shift) & 255u;
-    uint value = (qbyte >> nibble_shift) & 15u;
-    if (has_high)
-    {
-        const uint hbyte = ((offset < 4u ? hw0 : hw1) >> shift) & 255u;
-        value += ((hbyte >> high_bit_shift) & 1u) << 4u;
-    }
-    return scale * float(value) - min_val;
-}
-
-// IQ4_NL codebook used by IQ4_XS (same table as qnk_projection.comp).
-const int grouped_iq4_nl_values[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
-                                              1, 13, 25, 38, 53, 69, 89, 113);
-
 // One IQ4_XS value of the eight consecutive columns a lane owns.
 float qnk_iq4xs_unit(uint qw0, uint qw1, uint nibble_shift, float scale, uint offset)
 {
     const uint qbyte = ((offset < 4u ? qw0 : qw1) >> ((offset & 3u) * 8u)) & 255u;
     const uint code = (qbyte >> nibble_shift) & 15u;
-    return scale * float(grouped_iq4_nl_values[code]);
-}
-
-// One Q6_K value of the eight consecutive columns a lane owns (six-bit groups
-// with signed scales, matching qnk_projection.comp's tile path bit for bit).
-float qnk_q6_unit(uvec2 low_w, uvec2 high_w, uint low_shift, uint high_shift,
-                  float scale, uint offset)
-{
-    const uint shift = (offset & 3u) * 8u;
-    const uint low_b = ((offset < 4u ? low_w.x : low_w.y) >> shift) & 255u;
-    const uint high_b = ((offset < 4u ? high_w.x : high_w.y) >> shift) & 255u;
-    const uint val = ((low_b >> low_shift) & 15u) | (((high_b >> high_shift) & 3u) << 4u);
-    return scale * float(int(val) - 32);
+    return scale * float(iq4nl[code]);
 }
 
 float qnk_signed_byte(uint value)
@@ -216,44 +153,20 @@ void qnk_decode_q6_grouped(uint base, uint lane, out vec4 low, out vec4 high)
     const float scale = qnk_f16(base + 208u) * qnk_signed_byte(qnk_byte(base + scale_off));
     const uvec2 low_w = uvec2(qnk_u32(base + low_off), qnk_u32(base + low_off + 4u));
     const uvec2 high_w = uvec2(qnk_u32(base + high_off), qnk_u32(base + high_off + 4u));
-    low = vec4(qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 0u),
-               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 1u),
-               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 2u),
-               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 3u));
-    high = vec4(qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 4u),
-                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 5u),
-                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 6u),
-                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 7u));
+    const uvec2 bits = ((low_w >> low_shift) & 0x0f0f0f0fu)
+                       | (((high_w >> high_shift) & 0x03030303u) << 4u);
+    low = scale * (qnk_bytes4(bits.x) - 32.0);
+    high = scale * (qnk_bytes4(bits.y) - 32.0);
 }
 
-// Eight tiled rows accumulate in the same order as qnk_projection.comp so the
-// grouped dispatch reproduces its results bit for bit.
-void grouped_accumulate8(vec4 low, vec4 high, uint first_column, uint token, uint row_end,
-                         inout vec4 sums0, inout vec4 sums1)
+// Keep the two dot products and the per-block addition in projection order.
+float dot8(vec4 low, vec4 high, uint column)
 {
-    for (uint row = 0u; row < tile_rows; ++row)
-    {
-        if (token + row < row_end)
-        {
-            const uint base = (token + row) * p.input_columns + first_column;
-            const vec4 a0 = input_data_v4[base >> 2u];
-            const vec4 a1 = input_data_v4[(base >> 2u) + 1u];
-            const float acc = dot(low, a0) + dot(high, a1);
-            if (row < 4u)
-                sums0[row] += acc;
-            else
-                sums1[row - 4u] += acc;
-        }
-    }
+    const uint off = (g_slot * p.stride + column) >> 2u;
+    return dot(low, input_data_v4[off]) + dot(high, input_data_v4[off + 1u]);
 }
 
-float grouped_bias(uint column)
-{
-    return uintBitsToFloat(expert_word((p.bias_offset >> 2u) + column));
-}
-
-shared vec4 partial[128];
-shared vec4 partial1[128];
+shared float partial[128];
 
 void main()
 {
@@ -264,13 +177,8 @@ void main()
 
     // Four 32-lane subgroups per workgroup, one output column each.
     const uint output_column = gl_WorkGroupID.x * 4u + local_id / 32u;
-    const uvec2 range = row_table[p.row_table_base + slot];
-    const uint row_begin = range.x;
-    const uint row_end = min(range.y, p.token_count);
-    const uint token = row_begin + gl_WorkGroupID.y * tile_rows;
-    const bool valid = slot < p.expert_count && output_column < p.output_columns && token < row_end;
-    vec4 sums = vec4(0.0);
-    vec4 sums1 = vec4(0.0);
+    const bool valid = output_column < p.output_columns;
+    float sum = 0.0;
     if (valid)
     {
         const uint matrix_row = output_column * p.block_count * p.block_bytes;
@@ -285,7 +193,7 @@ void main()
                 vec4 low;
                 vec4 high;
                 qnk_decode_iq8(block_offset, weight_type, lane, low, high);
-                grouped_accumulate8(low, high, first_column, token, row_end, sums, sums1);
+                sum += dot8(low, high, first_column);
             }
         }
         else if (weight_type == 2u || weight_type == 3u)
@@ -296,7 +204,6 @@ void main()
             const uint part_id = (lane >> 2u) & 1u;
             const uint sublane_base = (lane & 3u) * 8u;
             const uint scale_index = lane >> 2u;
-            const bool upper_scale = scale_index >= 4u;
             const uint nibble_shift = part_id * 4u;
             const uint high_bit_shift = lane >> 2u;
             const uint q_lane_off = (weight_type == 2u ? 16u : 48u) + group_id * 32u + sublane_base;
@@ -307,38 +214,20 @@ void main()
                 const uint s0 = expert_word((base >> 2u) + 1u);
                 const uint s1 = expert_word((base >> 2u) + 2u);
                 const uint s2 = expert_word((base >> 2u) + 3u);
-                const uint low_index = upper_scale ? scale_index - 4u : scale_index;
-                const uint low_byte = qnk_packed_byte(s0, s1, s2, low_index);
-                const uint hi_byte = qnk_packed_byte(s0, s1, s2, scale_index + 4u);
-                const uint sc = upper_scale
-                                    ? ((hi_byte & 15u) | ((low_byte >> 6u) << 4u))
-                                    : (low_byte & 63u);
-                const uint mn = upper_scale
-                                    ? ((hi_byte >> 4u) | ((qnk_packed_byte(s0, s1, s2, scale_index) >> 6u) << 4u))
-                                    : (hi_byte & 63u);
-                const vec2 dmin_pair = unpackHalf2x16(dmin_word);
-                const float scale = dmin_pair.x * float(sc);
-                const float min_val = dmin_pair.y * float(mn);
-                const uint qw0 = qnk_u32(base + q_lane_off);
-                const uint qw1 = qnk_u32(base + q_lane_off + 4u);
-                uint hw0 = 0u;
-                uint hw1 = 0u;
+                const uvec2 sm = qnk_scale_min(uvec3(s0, s1, s2), scale_index);
+                const vec2 dm = unpackHalf2x16(dmin_word);
+                const float scale = dm.x * float(sm.x);
+                const float minimum = dm.y * float(sm.y);
+                const uint q = (base + q_lane_off) >> 2u;
+                uvec2 codes = (uvec2(expert_word(q), expert_word(q + 1u)) >> nibble_shift) & 0x0f0f0f0fu;
                 if (weight_type == 3u)
                 {
-                    const uint h_base = base + 16u + sublane_base;
-                    hw0 = qnk_u32(h_base);
-                    hw1 = qnk_u32(h_base + 4u);
+                    const uint h = (base + 16u + sublane_base) >> 2u;
+                    codes |= ((uvec2(expert_word(h), expert_word(h + 1u)) >> high_bit_shift) & 0x01010101u) << 4u;
                 }
-                const bool has_high = weight_type == 3u;
-                const vec4 low = vec4(qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 0u),
-                                      qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 1u),
-                                      qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 2u),
-                                      qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 3u));
-                const vec4 high = vec4(qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 4u),
-                                       qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 5u),
-                                       qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 6u),
-                                       qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 7u));
-                grouped_accumulate8(low, high, block * 256u + lane * 8u, token, row_end, sums, sums1);
+                const vec4 low = scale * qnk_bytes4(codes.x) - minimum;
+                const vec4 high = scale * qnk_bytes4(codes.y) - minimum;
+                sum += dot8(low, high, block * 256u + lane * 8u);
             }
         }
         else if (weight_type == 4u)
@@ -351,7 +240,7 @@ void main()
                 vec4 low;
                 vec4 high;
                 qnk_decode_q6_grouped(block_offset, lane, low, high);
-                grouped_accumulate8(low, high, block * 256u + lane * 8u, token, row_end, sums, sums1);
+                sum += dot8(low, high, block * 256u + lane * 8u);
             }
         }
         else if (weight_type == 15u)
@@ -376,50 +265,33 @@ void main()
                                        qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 5u),
                                        qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 6u),
                                        qnk_iq4xs_unit(q_words.x, q_words.y, nibble_shift, scale, 7u));
-                grouped_accumulate8(low, high, block * 256u + lane * 8u, token, row_end, sums, sums1);
+                sum += dot8(low, high, block * 256u + lane * 8u);
             }
         }
         // Unsupported weight types are never dispatched here; the host keeps
         // them on the per-Expert path.
     }
-    vec4 out0 = sums;
-    vec4 out1 = sums1;
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
     if (gl_SubgroupSize == 32u)
     {
-        out0 = subgroupAdd(sums);
-        out1 = subgroupAdd(sums1);
+        sum = subgroupAdd(sum);
     }
     else
 #endif
     {
-        partial[local_id] = sums;
-        partial1[local_id] = sums1;
+        partial[local_id] = sum;
         barrier();
         for (uint stride = 16u; stride > 0u; stride >>= 1u)
         {
             if (lane < stride)
-            {
                 partial[local_id] += partial[local_id + stride];
-                partial1[local_id] += partial1[local_id + stride];
-            }
             barrier();
         }
-        out0 = partial[local_id];
-        out1 = partial1[local_id];
+        sum = partial[local_id];
     }
     if (valid && lane == 0u)
     {
-        const float bias = grouped_bias(output_column);
-        const uint slot_row = slot * p.rows_per_slot;
-        for (uint row = 0u; row < tile_rows; ++row)
-        {
-            const uint current = token + row;
-            if (current < row_end)
-            {
-                const float val = row < 4u ? out0[row] : out1[row - 4u];
-                output_data[(slot_row + (current - row_begin)) * p.output_columns + output_column] = val + bias;
-            }
-        }
+        const float bias = uintBitsToFloat(expert_word((p.bias_offset >> 2u) + output_column));
+        output_data[slot * p.output_columns + output_column] = sum + bias;
     }
 }

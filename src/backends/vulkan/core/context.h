@@ -283,10 +283,14 @@ public:
     NCNN_MOE_NODISCARD VkTransferPool& transfer_pool() noexcept
     { return *weight_transfer_pool; }
 
+    NCNN_MOE_NODISCARD bool support_direct_host_buffer(size_t size) const noexcept
+    {
+        return size <= 64 * 1024 && vkdev && vkdev->info.type() > 0;
+    }
+
     NCNN_MOE_NODISCARD bool support_direct_host_buffer(size_t size, DType dtype) const noexcept
     {
-        // UMA direct binding avoids staging copies for small FP32 inputs.
-        return dtype == DType::Float32 && size <= 64 * 1024 && vkdev && vkdev->info.type() > 0;
+        return dtype == DType::Float32 && support_direct_host_buffer(size);
     }
 
     // Cache both arithmetic checks under command_mutex().

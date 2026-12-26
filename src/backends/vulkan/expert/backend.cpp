@@ -2225,12 +2225,11 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
                     + qnk_experts.capacity() * sizeof(const QnkExpert_vulkan*)
                     + inputs.capacity() * sizeof(const ActivationBuffer*)
                     + outputs.capacity() * sizeof(ActivationBuffer*)
-                    + input_rows.capacity() * sizeof(uint32_t)
-                    + iq_groups.capacity() * sizeof(IqGroup) + iq_slices.capacity() * sizeof(IqSlice)
-                    + (storage.capacity() + views.capacity() + bindings.capacity()) * sizeof(ncnn::VkMat)
-                    + phases.capacity() * sizeof(QnkExpert_vulkan::PhaseScratch)
-                    + results.capacity() * sizeof(ResidentFfnRegion_vulkan::Output)
-                    + constants.capacity() * sizeof(ncnn::vk_constant_type)
+                    + route_offsets.capacity() * sizeof(uint32_t)
+                    + tile_groups.capacity() * sizeof(TileGroup) + tile_slices.capacity() * sizeof(TileSlice)
+                    + (device.storage.capacity() + device.views.capacity()) * sizeof(ncnn::VkMat)
+                    + device.phases.capacity() * sizeof(QnkExpert_vulkan::PhaseScratch)
+                    + device.results.capacity() * sizeof(ResidentFfnRegion_vulkan::Output)
                     + planned.capacity() * sizeof(ExpertStatus)
                     + final.capacity() * sizeof(ExpertStatus);
     for (auto& target : targets)
@@ -2257,13 +2256,10 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
         decltype(qnk_experts)().swap(qnk_experts);
         decltype(inputs)().swap(inputs);
         decltype(outputs)().swap(outputs);
-        decltype(input_rows)().swap(input_rows);
-        decltype(storage)().swap(storage);
-        decltype(views)().swap(views);
-        decltype(phases)().swap(phases);
-        decltype(bindings)().swap(bindings);
-        decltype(results)().swap(results);
-        decltype(constants)().swap(constants);
+        decltype(route_offsets)().swap(route_offsets);
+        decltype(tile_groups)().swap(tile_groups);
+        decltype(tile_slices)().swap(tile_slices);
+        device = {};
         decltype(planned)().swap(planned);
         decltype(final)().swap(final);
     }
@@ -2388,20 +2384,30 @@ std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(Span<const E
             work->planned[request_index] = ExpertStatus::Executed;
         }
 
-        // Attach the handle only after the last possible allocation. If
-        // queue insertion fails, nobody can wait on the unqueued work.
+        // A fully resident device batch has no admissions to overlap.
+        // Keep partial hits queued while the foreground prepares the misses.
+        const bool direct = foreground_depth && execution_pending.empty() && !requests.empty()
+                            && candidates.size() == requests.size() && requests[0].device_input
+                            && std::all_of(candidates.begin(), candidates.end(), [&](const Selection& item) {
+                                   const auto& r = requests[item.request_index];
+                                   return item.entry->qnk_operation && r.device_output && !r.region
+                                          && r.device_input == requests[0].device_input;
+                               });
         if (candidates.empty())
         {
             work->final = work->planned;
             work->done = true;
         }
-        else
+        else if (!direct)
         {
             execution_pending.push_back(work);
             execution_available.signal();
         }
-        handle->work = std::move(work);
         mutex.unlock();
+        locked = false;
+        if (direct)
+            execute_work_item(work);
+        handle->work = std::move(work);
         return submission;
     }
     catch (...)

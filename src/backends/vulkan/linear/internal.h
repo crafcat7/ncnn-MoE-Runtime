@@ -37,8 +37,6 @@ void record_matvec(const std::shared_ptr<ncnn::Pipeline>& pipeline, bool bfloat1
                    const ncnn::VkMat& input, const ncnn::VkMat& weights,
                    const ncnn::VkMat& bias, ncnn::VkMat& output, ncnn::VkCompute& command);
 
-static const uint32_t indexed_max_experts = 8;
-
 struct TileShape
 {
     uint32_t rows;
@@ -321,7 +319,8 @@ public:
     bool cm2_ok = false;
     bool cm2_bf16_ok = false;
     bool has_nonzero_bias = false;
-    uint8_t iq_type = 0;
+    bool grouped = false;
+    bool indexed = false;
     bool wide_tail = false;
     uint8_t tile8_min_rows = 8;
     // Output columns per subgroup: 0 = one, 1 = two, 2 = four. Wider levels

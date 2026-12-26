@@ -1,8 +1,8 @@
 #version 450
 
-// Grouped expert prefill GEMM for K-quants, IQ and MXFP4 weights in
-// the resident Expert bank. Adapted from llama.cpp's ggml-vulkan subgroup
-// quant matmul (MIT License, Copyright (c) 2023-2026 The ggml authors).
+// Grouped prefill GEMM for K-quants, IQ and MXFP4 weights in the resident
+// expert bank. Adapted from the ggml-vulkan subgroup quantized matmul
+// (MIT License, Copyright (c) 2023-2026 The ggml authors).
 //
 // Define BN=32u and WN=16u for the small-N 64x32 tile variant.
 // PASS_MODE 0 computes gate/up + SwiGLU; PASS_MODE 1 computes down projection.
@@ -11,12 +11,16 @@
 #ifdef NCNN_QNK_PERMUTED
 #define NCNN_QNK_DENSE
 #endif
-#if defined(NCNN_MXFP4) || defined(NCNN_IQ) || defined(NCNN_QNK_PERMUTED)
+#ifdef NCNN_QNK_CM
+#include "cm16.glsl"
+#elif defined(NCNN_MXFP4) || defined(NCNN_IQ) || defined(NCNN_QNK_PERMUTED)
 #define VEC2 vec2
 #else
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define VEC2 f16vec2
 #endif
+
+#include "qnk_values.glsl"
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -68,6 +72,27 @@ layout(binding = 4) readonly buffer Grid
 
 layout(push_constant) uniform parameter
 {
+#ifdef NCNN_QNK_CM
+    // Share push constants with the indexed projection for short experts.
+    uint K;
+    uint M;
+    uint block_count;
+    uint ids;
+    uint block_bytes;
+    uint weight_base;
+    uint weight_stride;
+    uint bias_offset;
+    uint top_k;
+#ifdef NCNN_QNK_INDEXED
+    uint row_map;
+#else
+    float activation_limit;
+#endif
+    uint blocks;
+    uint stride_d;
+    uint column_offset;
+    uint input_groups;
+#else
     uint M;
     uint K;
     uint stride_b;
@@ -81,6 +106,7 @@ layout(push_constant) uniform parameter
     uint top_k;
 #ifdef NCNN_IQ
     uint block_bytes;
+#endif
 #endif
 }
 p;
@@ -102,12 +128,43 @@ const uint WARP = 32;
 // One word holds eight MXFP4 codes. IQ grids also expand eight values.
 const uint LOAD_A = WEIGHT_TYPE >= 4u ? 8u : 4u;
 
+#ifdef NCNN_QNK_CM
+// Alternate K panels so the next writes cannot overwrite an in-flight read.
+// Each subgroup reuses its 16x16 output tile across token panels.
+#ifdef NCNN_QNK_CM64
+const uint PANELS = 4u;
+#else
+const uint PANELS = 2u;
+#endif
+// Each lane stages four adjacent K values in a single vector.
+const uint PANEL_SIZE = (64u + PANELS * 16u) * 4u;
+shared bf16vec4 hi[2 * PANEL_SIZE];
+shared bf16vec4 lo[2 * PANEL_SIZE];
+#ifdef NCNN_QNK_INDEXED
+shared bf16vec4 rem[2 * PANEL_SIZE];
+#endif
+shared float result[64 * 16];
+
+void split4(uint i, vec4 v)
+{
+    const bf16vec4 h = bf16vec4(v);
+    precise vec4 residual = v - vec4(h);
+    const bf16vec4 l = bf16vec4(residual);
+    hi[i] = h;
+    lo[i] = l;
+#ifdef NCNN_QNK_INDEXED
+    precise vec4 last = residual - vec4(l);
+    rem[i] = bf16vec4(last);
+#endif
+}
+#else
 // Each K pair exposes consecutive output rows to the register tile.
 const uint STRIDE_A = BM + 2u;
 const uint STRIDE_B = BN + 2u;
 
 shared VEC2 buf_a[STRIDE_A * (BK / 2u)];
 shared VEC2 buf_b[STRIDE_B * (BK / 2u)];
+#endif
 
 uint read_word(uint byte_offset)
 {
@@ -136,32 +193,33 @@ float signed_byte(uint byte_offset)
     return float(value >= 128 ? value - 256 : value);
 }
 
-vec2 load_q6_pair(uint block_base, uint iqs)
+// A group of four values shares one scale. Blocks alternate halfword
+// alignment because Q6_K occupies 210 bytes.
+vec4 load_q6(uint base, uint k)
 {
-    const uint n = iqs >> 6u;
-    const uint b = ((iqs & 63u) >> 5u) * 4u;
-    const uint is_b = (iqs & 15u) >> 3u;
-    const uint qhshift = ((iqs & 63u) >> 4u) * 2u;
-    const uint is = 8u * n + qhshift + is_b;
-    const uint qsi = n * 32u + (iqs & 31u);
-    const uint qhi = n * 16u + (iqs & 15u);
-    const uint ql = (read_u16(block_base + 2u * qsi) >> b) & 0x0F0Fu;
-    const uint qh = (read_u16(block_base + 128u + 2u * qhi) >> qhshift) & 0x0303u;
-    const uint q6 = ql | (qh << 4u);
-    const float scale = read_half(block_base + 208u) * signed_byte(block_base + 192u + is);
-    return scale * vec2(float(q6 & 0xFFu) - 32.0, float((q6 >> 8u) & 0xFFu) - 32.0);
+    const uint half_id = k >> 7u;
+    const uint group = (k >> 5u) & 3u;
+    const uint col = k & 31u;
+    const uint l = base + half_id * 64u + (group & 1u) * 32u + col;
+    const uint h = base + 128u + half_id * 32u + col;
+    const uint ql = read_u16(l) | (read_u16(l + 2u) << 16u);
+    const uint qh = read_u16(h) | (read_u16(h + 2u) << 16u);
+    const uint q = ((ql >> ((group >> 1u) * 4u)) & 0x0f0f0f0fu)
+                   | (((qh >> (group * 2u)) & 0x03030303u) << 4u);
+    const float scale = read_half(base + 208u) * signed_byte(base + 192u + (k >> 4u));
+    return scale * (vec4((uvec4(q) >> uvec4(0, 8, 16, 24)) & 255u) - 32.0);
 }
 
-const int iq4nl_values[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
-                                     1, 13, 25, 38, 53, 69, 89, 113);
-
+#ifndef NCNN_QNK_CM
 void store_a(uint row, uint k_pair, VEC2 value)
 {
     buf_a[k_pair * STRIDE_A + row] = value;
 }
+#endif
 
 void load_a_to_shmem(uint k, uint k_group, uint col, uint output_row, uint expert_base_words)
 {
+#ifndef NCNN_QNK_CM
     if (output_row >= p.M)
     {
         const uint pairs = LOAD_A / 2u;
@@ -169,6 +227,7 @@ void load_a_to_shmem(uint k, uint k_group, uint col, uint output_row, uint exper
             store_a(col, k_group * pairs + i, VEC2(0.0));
         return;
     }
+#endif
 
     const uint local_k = k + k_group * LOAD_A;
 #ifdef NCNN_MXFP4
@@ -222,23 +281,10 @@ void load_a_to_shmem(uint k, uint k_group, uint col, uint output_row, uint exper
         const uint is = 2u * n + b;
         const uint qsi = n * 32u + (iqs & 15u) * 2u;
         const vec2 dm = unpackHalf2x16(read_word(block_base));
-        uint scales[3];
-        scales[0] = read_word(block_base + 4u);
-        scales[1] = read_word(block_base + 8u);
-        scales[2] = read_word(block_base + 12u);
-
-        const uint scales_offset = (is & 3u) * 8u;
-        const uint scidx0 = is < 4u ? 0u : 2u;
-        const uint scidxshift0 = scales_offset;
-        const uint scidxshift1 = is < 4u ? scales_offset : scales_offset + 2u;
-        const uint mbidx0 = is < 4u ? 1u : 2u;
-        const uint mbidxshift0 = is < 4u ? scales_offset : scales_offset + 4u;
-        const uint mbidxshift1 = is < 4u ? scales_offset : scales_offset + 2u;
-
-        const uint sc = ((scales[scidx0] >> scidxshift0) & 0xFu) | ((scales[0] >> scidxshift1) & 0x30u);
-        const uint mbyte = ((scales[mbidx0] >> mbidxshift0) & 0xFu) | ((scales[1] >> mbidxshift1) & 0x30u);
-        const float d = dm.x * float(sc);
-        const float minimum = -dm.y * float(mbyte);
+        const uint i = block_base >> 2u;
+        const uvec2 sm = qnk_scale_min(uvec3(weights[i + 1u], weights[i + 2u], weights[i + 3u]), is);
+        const float d = dm.x * float(sm.x);
+        const float minimum = -dm.y * float(sm.y);
 
         // Q5_K stores 32 bytes of high bits before the packed low nibbles.
         const uint q_word = read_word(block_base + (WEIGHT_TYPE == 1u ? 48u : 16u) + qsi);
@@ -250,33 +296,210 @@ void load_a_to_shmem(uint k, uint k_group, uint col, uint output_row, uint exper
             const uint qh = ((qh_word >> (iqs >> 4u)) & 0x01010101u) << 4u;
             q_bits |= qh;
         }
-        values = fma(vec4(d), vec4(float(q_bits & 255u), float((q_bits >> 8u) & 255u), float((q_bits >> 16u) & 255u), float(q_bits >> 24u)),
-                     vec4(minimum));
+        values = fma(vec4(d), qnk_bytes4(q_bits), vec4(minimum));
+#ifdef NCNN_QNK_CM64
+        // The two Q4_K fragments share one scale and minimum.
+        if (WEIGHT_TYPE == 0u)
+        {
+            const uint word = read_word(block_base + 32u + qsi);
+            const uint bits = (word >> (b * 4u)) & 0x0F0F0F0Fu;
+            split4(PANEL_SIZE + col * 4u + k_group, fma(vec4(d), qnk_bytes4(bits), vec4(minimum)));
+        }
+#endif
     }
     else if (WEIGHT_TYPE == 2u)
     {
-        const uint iqs = within >> 1u;
-        values = vec4(load_q6_pair(block_base, iqs), load_q6_pair(block_base, iqs + 1u));
+        values = load_q6(block_base, within);
     }
     else
     {
         const uint subblock = within >> 5u;
         const uint sub_offset = within & 31u;
         const uint nibble_shift = sub_offset >= 16u ? 4u : 0u;
-        const uint scale_low = (read_byte(block_base + 4u + (subblock >> 1u)) >> ((subblock & 1u) * 4u)) & 0xFu;
-        const uint scale_high = (read_u16(block_base + 2u) >> (subblock * 2u)) & 3u;
+        // Each aligned IQ4_XS header stores the scale above the multiplier.
+        const uint header = read_word(block_base);
+        const uint scale_low = (read_word(block_base + 4u) >> (subblock * 4u)) & 15u;
+        const uint scale_high = (header >> (16u + subblock * 2u)) & 3u;
         const uint q_word = read_word(block_base + 8u + subblock * 16u + (sub_offset & 15u));
-        const float scale = read_half(block_base) * float(int(scale_low | (scale_high << 4u)) - 32);
-        values = vec4(scale * float(iq4nl_values[(q_word >> (nibble_shift + 0u)) & 0xFu]),
-                      scale * float(iq4nl_values[(q_word >> (nibble_shift + 8u)) & 0xFu]),
-                      scale * float(iq4nl_values[(q_word >> (nibble_shift + 16u)) & 0xFu]),
-                      scale * float(iq4nl_values[(q_word >> (nibble_shift + 24u)) & 0xFu]));
+        const float scale = unpackHalf2x16(header).x * float(int(scale_low | (scale_high << 4u)) - 32);
+        values = iq4_values(q_word >> nibble_shift, scale);
     }
-    store_a(col, k_group * 2u, VEC2(values.x, values.y));
-    store_a(col, k_group * 2u + 1u, VEC2(values.z, values.w));
+#ifdef NCNN_QNK_CM
+    split4(col * 4u + k_group, values);
+#else
+    store_a(col, k_group * 2u, VEC2(values.xy));
+    store_a(col, k_group * 2u + 1u, VEC2(values.zw));
+#endif
 #endif
 }
 
+#ifdef NCNN_QNK_CM
+CM_C project_panel(CM_A x, CM_A dx,
+#ifdef NCNN_QNK_INDEXED
+                   CM_A rx,
+#endif
+                   uint b, CM_C sum)
+{
+    CM_B y, dy;
+    coopMatLoad(y, hi, b, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(dy, lo, b, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+#ifdef NCNN_QNK_INDEXED
+    // Recover the two remaining second-order products before adding the
+    // larger terms. Accumulate complete panels with ordinary FP32 addition.
+    CM_B ry;
+    coopMatLoad(ry, rem, b, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+    CM_C err = coopMatMulAdd(rx, y, CM_C(0.0));
+    err = coopMatMulAdd(x, ry, err);
+    return sum + cm_mad(x, dx, y, dy, CM_C(0.0), err);
+#else
+    return cm_mad(x, dx, y, dy, sum);
+#endif
+}
+
+void project(uint task)
+{
+    const uint tid = gl_LocalInvocationIndex;
+    const uint col = gl_WorkGroupID.x * 64u;
+#ifdef NCNN_QNK_INDEXED
+    // The indexed table stores offsets relative to the pinned weight window.
+    const uint t = (p.ids + task) * 4u;
+    const uint first = tiles[t];
+    const uint rows = min(tiles[t + 1u] - first, 32u);
+    const uint base = tiles[t + 2u] / 4u;
+    const uint bias = tiles[t + 3u];
+    const uint row = first + min(tid / 4u, rows - 1u);
+    const uint src = (p.row_map == 0u ? row : tiles[4u * p.row_map + row]) * p.K;
+#else
+    const uint id = tiles[p.blocks + 1u + 3u * task];
+    const uint first = tiles[p.blocks + 2u + 3u * task];
+    const uint rows = tiles[p.blocks + 3u + 3u * task];
+    const uint base = (p.weight_base + id * p.weight_stride) / 4u;
+    const uint bias = base + p.bias_offset;
+    const uint row = tiles[first + min(tid / 4u, rows - 1u)];
+    const uint src = (row / p.top_k) * p.K;
+#ifdef NCNN_QNK_CM64
+    const uint next = tiles[first + min(32u + tid / 4u, rows - 1u)];
+    const uint src1 = (next / p.top_k) * p.K;
+#endif
+#endif
+    const uint fragment = gl_SubgroupID * 256u;
+    CM_C sums[PANELS];
+    [[unroll]] for (uint i = 0u; i < PANELS; ++i)
+        sums[i] = CM_C(0.0);
+    // Two adjacent K fragments share one scale in Q4_K, Q5_K and IQ4_XS.
+    // Stage both halves together on the wide path, then contract in K order.
+#ifdef NCNN_QNK_CM64
+    const uint steps = 2u;
+#else
+    const uint steps = 1u;
+#endif
+    const uint r = tid / 4u;
+    for (uint start = 0u; start < p.K; start += steps * 16u)
+    {
+        [[unroll]] for (uint j = 0u; j < steps; ++j)
+        {
+            const uint k = start + j * 16u;
+            const uint panel = ((k >> 4u) & 1u) * PANEL_SIZE;
+            // The weight type is fixed when the pipeline is created.
+            if (j == 0u || WEIGHT_TYPE != 0u)
+            {
+                load_a_to_shmem(k, tid % 4u, panel / 4u + r, col + r, base);
+                load_a_to_shmem(k, tid % 4u, panel / 4u + r + 32u, col + r + 32u, base);
+            }
+            const vec4 v = data_b[(src + k) / 4u + tid % 4u];
+            split4(panel + 256u + tid, v);
+#ifdef NCNN_QNK_CM64
+            if (rows > 32u)
+            {
+                const vec4 w = data_b[(src1 + k) / 4u + tid % 4u];
+                split4(panel + 384u + tid, w);
+            }
+#endif
+        }
+        barrier();
+
+        [[unroll]] for (uint j = 0u; j < steps; ++j)
+        {
+            const uint panel = (((start >> 4u) + j) & 1u) * PANEL_SIZE;
+            const uint a = panel + fragment / 4u;
+            CM_A x, dx;
+            coopMatLoad(x, hi, a, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(dx, lo, a, 4u, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef NCNN_QNK_INDEXED
+            CM_A rx;
+            coopMatLoad(rx, rem, a, 4u, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            // All token panels reuse the same dequantized weights.
+            [[unroll]] for (uint i = 0u; i < PANELS; ++i)
+            {
+                if (rows > 16u * i)
+                    sums[i] = project_panel(x, dx,
+#ifdef NCNN_QNK_INDEXED
+                                            rx,
+#endif
+                                            panel + 256u + 64u * i, sums[i]);
+            }
+        }
+#ifdef NCNN_QNK_CM64
+        // Both panels will be overwritten by the next pair.
+        barrier();
+#endif
+    }
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint m = col + gl_SubgroupID * 16u + (lane % 8u) * 2u;
+    const float b0 = uintBitsToFloat(weights[bias + m]);
+    const float b1 = uintBitsToFloat(weights[bias + m + 1u]);
+    [[unroll]] for (uint j = 0u; j < PANELS; ++j)
+    {
+        const uint panel = j * 16u;
+        if (panel >= rows)
+            break;
+        coopMatStore(sums[j], result, fragment, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        subgroupBarrier();
+        for (uint i = lane; i < min(16u, rows - panel) * 8u; i += 32u)
+        {
+            float x = result[fragment + 2u * i] + b0;
+            float y = result[fragment + 2u * i + 1u] + b1;
+            const uint index = first + panel + i / 8u;
+#ifdef NCNN_QNK_INDEXED
+            // Gate and up retain their native order for the existing SwiGLU pass.
+            const uint dst = index * p.stride_d;
+            data_d[dst + m] = x;
+            data_d[dst + m + 1u] = y;
+#else
+            const uint dst = tiles[index] * p.stride_d;
+            if (p.stride_d == p.M)
+            {
+                data_d[dst + m] = x;
+                data_d[dst + m + 1u] = y;
+            }
+            else
+            {
+                if (p.activation_limit > 0.0)
+                {
+                    x = min(x, p.activation_limit);
+                    y = clamp(y, -p.activation_limit, p.activation_limit);
+                }
+                data_d[dst + m / 2u] = x / (1.0 + exp(-x)) * y;
+            }
+#endif
+        }
+        subgroupBarrier();
+    }
+}
+
+void main()
+{
+#ifdef NCNN_QNK_INDEXED
+    project(gl_WorkGroupID.y);
+#else
+    const uint count = tiles[p.blocks];
+    for (uint i = gl_WorkGroupID.y; i < count; i += gl_NumWorkGroups.y)
+        project(i);
+#endif
+}
+#else
 void store_b(uint base, vec4 low, vec4 high)
 {
     buf_b[base] = VEC2(low.xy);
@@ -461,3 +684,4 @@ void main()
     }
 #endif
 }
+#endif

@@ -1273,14 +1273,26 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     implementation.quantized = storage_view(0, storage_size);
     implementation.bias = storage_view(bias_offset, bias_size);
 
-    // Check the immutable layout once. Grouped IQ reads native blocks and
-    // aligned bias from a window spanning several pinned allocations.
+    // Bank views can start inside an allocation. The entire weight and bias
+    // window must remain addressable while the selected experts are pinned.
     const auto& storage = implementation.storage;
-    if (iq && !implementation.group_size && input_columns % 256 == 0 && output_columns % 8 == 0
-        && output_columns / 8 <= device->info.max_workgroup_count_x()
-        && !storage.offset && storage.buffer_offset() % storage_alignment == 0
-        && storage_size <= storage.buffer_capacity() && storage.buffer_capacity() <= storage.data->capacity)
-        implementation.iq_type = static_cast<uint8_t>(qnk_shader_type(matrix.dtype));
+    const bool valid_view = !storage.empty() && !implementation.group_size && input_columns % qnk_block_elements == 0
+                            && storage.buffer_offset() % storage_alignment == 0 && storage_size <= storage.buffer_capacity()
+                            && storage.offset <= storage.data->capacity
+                            && storage.buffer_capacity() <= storage.data->capacity - storage.offset;
+    const bool k_type = qnk_prefill_type(matrix.dtype) >= 0;
+    const bool native = !allow_decode_prefill && k_type && input_group_count == 1 && !qnk_has_metadata(matrix);
+    const uint32_t columns = implementation.output_level ? 8u : 4u;
+    implementation.indexed = valid_view && (iq || native) && output_columns % 8 == 0
+                             && output_columns / columns <= device->info.max_workgroup_count_x();
+
+    // Grouped decode binds weights and bias together. Validate this fixed
+    // layout once so a route only has to match the first expert's shape and type.
+    const uint32_t groups = (output_columns + 3u) / 4u;
+    implementation.grouped = valid_view && (iq_type || k_type) && input_group_count == 1 && !implementation.columns_offset
+                             && (!extra || extra->dtype == matrix.dtype) && bias_size % storage_alignment == 0
+                             && groups <= device->info.max_workgroup_count_x()
+                             && groups <= static_cast<uint32_t>(std::numeric_limits<int>::max()) / 128u;
 
     if (implementation.columns_offset != 0)
         implementation.columns = storage_view(implementation.columns_offset,

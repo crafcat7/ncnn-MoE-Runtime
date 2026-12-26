@@ -268,26 +268,39 @@ private:
         std::shared_ptr<Entry> entry;
     };
 
-    struct IqGroup
+    struct TileGroup
     {
         ncnn::VkBufferMemory window{};
         std::shared_ptr<ncnn::Pipeline> pipeline;
         size_t end = 0;
-        uint32_t type = 0;
+        const QnkLinear_vulkan::Implementation* op = nullptr;
         uint32_t layout = 0;
         uint32_t rows = 0;
-        uint32_t block_bytes = 0;
         uint32_t tiles = 0;
         uint32_t cursor = 0;
     };
 
-    struct IqSlice
+    struct TileSlice
     {
         size_t group;
         size_t weight;
         size_t bias;
         uint32_t first;
         uint32_t end;
+    };
+
+    enum
+    {
+        group_size = 8
+    };
+
+    // Cached decode records into the caller's command without a submission.
+    struct DeviceWork
+    {
+        std::vector<ncnn::VkMat> storage;
+        std::vector<ncnn::VkMat> views;
+        std::vector<QnkExpert_vulkan::PhaseScratch> phases;
+        std::vector<ResidentFfnRegion_vulkan::Output> results;
     };
 
     struct WorkItem
@@ -314,22 +327,18 @@ private:
         std::vector<const QnkExpert_vulkan*> qnk_experts;
         std::vector<const ActivationBuffer*> inputs;
         std::vector<ActivationBuffer*> outputs;
-        std::vector<uint32_t> input_rows;
-        std::vector<IqGroup> iq_groups;
-        std::vector<IqSlice> iq_slices;
-        std::vector<ncnn::VkMat> storage;
-        std::vector<ncnn::VkMat> views;
-        std::vector<QnkExpert_vulkan::PhaseScratch> phases;
-        std::vector<ncnn::VkMat> bindings;
-        std::vector<ResidentFfnRegion_vulkan::Output> results;
-        std::vector<ncnn::vk_constant_type> constants;
+        std::vector<uint32_t> route_offsets;
+        std::vector<TileGroup> tile_groups;
+        std::vector<TileSlice> tile_slices;
+        DeviceWork device;
         std::vector<ExpertStatus> planned;
         std::vector<ExpertStatus> final;
         Mutex mutex;
         ConditionVariable completed;
         bool done = false;
 
-        // The pool keeps Host capacity, never cache pins or device activations.
+        bool prepare_rows(Span<const Selection> selected, size_t available, size_t count, VkTransferSlot& slot) const;
+        // Keep host capacity, but release cache pins and device activations.
         void clear_references() noexcept;
     };
 
@@ -434,10 +443,10 @@ private:
     bool forward_batch(WorkItem& work, Span<const Selection> selected);
     bool forward_host_batch(WorkItem& work, Span<const Selection> selected);
     bool forward_device_batch(WorkItem& work, Span<const Selection> selected);
-    bool record_iq(WorkItem& work, Span<const Selection> selected, const ncnn::VkMat& input,
-                   const ncnn::VkMat& output, VkTransferSlot& slot, uint64_t& dispatches);
-    bool record_grouped(WorkItem& work, Span<const Selection> selected, const ncnn::VkMat& input,
-                        VkTransferSlot& slot, uint64_t& dispatches);
+    bool record_indexed(WorkItem& work, Span<const Selection> selected, const ncnn::VkMat& input,
+                        const uint32_t* row_ids, const ncnn::VkMat& output, VkTransferSlot& slot, uint64_t& dispatches);
+    bool record_grouped(DeviceWork& work, Span<const Selection> selected, const ncnn::VkMat& input,
+                        ncnn::VkCompute& cmd, uint64_t& dispatches);
 
     void execute_work_item(const std::shared_ptr<WorkItem>& work);
 

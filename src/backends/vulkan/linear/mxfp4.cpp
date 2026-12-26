@@ -19,7 +19,6 @@
 #include <cstdint>
 #include <limits>
 #include <utility>
-#include <vector>
 
 namespace ncnn {
 namespace moe {
@@ -47,24 +46,9 @@ static bool create_mxfp4_pipeline(const std::shared_ptr<VulkanContext>& context,
     if (dst)
         return true;
 
-    const auto spirv = context->shader_binary(src, len, option, 0);
-    if (!spirv || spirv->empty())
-        return false;
-
-    const uint64_t key = option.use_subgroup_ops ? 1u : 0u;
-    dst = context->find_pipeline(src, key);
-    if (dst)
-        return true;
-
-    std::unique_ptr<ncnn::Pipeline> pipe(new ncnn::Pipeline(context->device()));
-    pipe->set_optimal_local_size_xyz(32, 1, 1);
-    std::vector<ncnn::vk_specialization_type> specs(1);
-    specs[0].u32 = pipe->local_size_x() * pipe->local_size_y() * pipe->local_size_z();
-    if (pipe->create(spirv->data(), spirv->size() * sizeof(uint32_t), specs) != 0)
-        return false;
-
-    dst = context->cache_pipeline(src, key, std::shared_ptr<ncnn::Pipeline>(pipe.release()));
-    return true;
+    ncnn::vk_specialization_type spec[1];
+    spec[0].u32 = 32;
+    return create_pipeline(context, src, len, option, 0, option.use_subgroup_ops ? 1u : 0u, 32, dst, spec);
 }
 
 static size_t align_bytes(size_t bytes, size_t alignment) noexcept
@@ -325,18 +309,14 @@ bool Mxfp4Linear_vulkan::forward(const ActivationBuffer& input, ActivationBuffer
         if (output_gpu.empty())
             return false;
 
-        std::vector<ncnn::VkMat> bindings = {input_gpu, impl.packed, impl.scales, impl.bias, output_gpu};
-        std::vector<ncnn::vk_constant_type> constants(4);
+        ncnn::vk_constant_type constants[4];
         constants[0].u32 = impl.input_columns;
         constants[1].u32 = impl.output_columns;
         constants[2].u32 = impl.block_count;
         constants[3].u32 = static_cast<uint32_t>(input.rows());
 
-        ncnn::VkMat dispatch;
-        dispatch.w = static_cast<int>(static_cast<uint64_t>(impl.output_columns) * impl.pipeline->local_size_x());
-        dispatch.h = static_cast<int>(input.rows());
-        dispatch.c = 1;
-        cmd.record_pipeline(impl.pipeline.get(), bindings, constants, dispatch);
+        record_dispatch(cmd, impl.pipeline, {input_gpu, impl.packed, impl.scales, impl.bias, output_gpu},
+                        {}, constants, impl.output_columns, static_cast<uint32_t>(input.rows()));
 
         if ((!direct_out && !record_staging_download(output_gpu, input.rows(), impl.output_columns, slot.download, cmd, impl.vulkan_context->device(), impl.option, output_dtype))
             || submit_wait(cmd, impl.vulkan_context->device()) != 0
@@ -662,9 +642,7 @@ bool Mxfp4Expert_vulkan::forward(const ActivationBuffer& input, ActivationBuffer
         if (intermediate_gpu.empty() || output_gpu.empty())
             return false;
 
-        std::vector<ncnn::VkMat> bindings(5);
-        std::vector<ncnn::vk_constant_type> constants(7);
-        record(input_gpu, intermediate_gpu, output_gpu, cmd, bindings, constants);
+        record(input_gpu, intermediate_gpu, output_gpu, cmd);
 
         if (!record_staging_download(output_gpu, input.rows(), down.output_columns,
                                      slot.download, cmd, gate.vulkan_context->device(),
@@ -683,12 +661,8 @@ bool Mxfp4Expert_vulkan::forward(const ActivationBuffer& input, ActivationBuffer
     return ok;
 }
 
-void Mxfp4Expert_vulkan::record(const ncnn::VkMat& input,
-                                ncnn::VkMat& intermediate,
-                                ncnn::VkMat& output,
-                                ncnn::VkCompute& cmd,
-                                std::vector<ncnn::VkMat>& bindings,
-                                std::vector<ncnn::vk_constant_type>& constants) const
+void Mxfp4Expert_vulkan::record(const ncnn::VkMat& input, const ncnn::VkMat& intermediate,
+                                const ncnn::VkMat& output, ncnn::VkCompute& cmd) const
 {
     const Implementation& impl = *d;
     const Mxfp4Linear_vulkan::Implementation& gate = *impl.gate_up->d;
@@ -701,82 +675,36 @@ void Mxfp4Expert_vulkan::record(const ncnn::VkMat& input,
                               : impl.activation == ExpertActivation::DeepSeekSwiGlu ? 1
                                                                                     : 0;
 
-    // Four-row register reuse amortizes overhead on prefill; short prompts stay scalar.
-    if (rows >= 16 && impl.row_tile_pipeline)
-    {
-        bindings.resize(5);
-        bindings[0] = input;
-        bindings[1] = gate.packed;
-        bindings[2] = gate.scales;
-        bindings[3] = gate.bias;
-        bindings[4] = intermediate;
-
-        constants.resize(7);
-        constants[0].u32 = gate.input_columns;
-        constants[1].u32 = intermediate_columns;
-        constants[2].u32 = gate.block_count;
-        constants[3].u32 = rows;
-        constants[4].u32 = 0;
-        constants[5].u32 = act_mode;
-        constants[6].f = impl.activation_limit;
-
-        ncnn::VkMat dispatch;
-        dispatch.w = static_cast<int>(static_cast<uint64_t>(intermediate_columns) * impl.row_tile_pipeline->local_size_x());
-        dispatch.h = static_cast<int>((rows + 3) / 4);
-        dispatch.c = 1;
-        cmd.record_pipeline(impl.row_tile_pipeline.get(), bindings, constants, dispatch);
-
-        bindings[0] = intermediate;
-        bindings[1] = down.packed;
-        bindings[2] = down.scales;
-        bindings[3] = down.bias;
-        bindings[4] = output;
-        constants[0].u32 = down.input_columns;
-        constants[1].u32 = down.output_columns;
-        constants[2].u32 = down.block_count;
-        constants[4].u32 = 1;
-        dispatch.w = static_cast<int>(static_cast<uint64_t>(down.output_columns) * impl.row_tile_pipeline->local_size_x());
-        cmd.record_pipeline(impl.row_tile_pipeline.get(), bindings, constants, dispatch);
-        return;
-    }
-
-    bindings.resize(5);
-    bindings[0] = input;
-    bindings[1] = gate.packed;
-    bindings[2] = gate.scales;
-    bindings[3] = gate.bias;
-    bindings[4] = intermediate;
-
-    constants.resize(6);
+    // The four-row pipeline shares the same constants across both passes.
+    const bool tile = rows >= 16 && impl.row_tile_pipeline;
+    const uint32_t groups = tile ? (rows + 3) / 4 : rows;
+    ncnn::vk_constant_type constants[7];
     constants[0].u32 = gate.input_columns;
     constants[1].u32 = intermediate_columns;
     constants[2].u32 = gate.block_count;
     constants[3].u32 = rows;
-    constants[4].u32 = act_mode;
-    constants[5].f = impl.activation_limit;
+    if (tile)
+    {
+        constants[4].u32 = 0;
+        constants[5].u32 = act_mode;
+        constants[6].f = impl.activation_limit;
+    }
+    else
+    {
+        constants[4].u32 = act_mode;
+        constants[5].f = impl.activation_limit;
+    }
+    record_dispatch(cmd, tile ? impl.row_tile_pipeline : impl.gate_up_pipeline,
+                    {input, gate.packed, gate.scales, gate.bias, intermediate},
+                    {}, {constants, tile ? 7u : 6u}, intermediate_columns, groups);
 
-    ncnn::VkMat gate_dispatch;
-    gate_dispatch.w = static_cast<int>(static_cast<uint64_t>(intermediate_columns) * impl.gate_up_pipeline->local_size_x());
-    gate_dispatch.h = static_cast<int>(rows);
-    gate_dispatch.c = 1;
-    cmd.record_pipeline(impl.gate_up_pipeline.get(), bindings, constants, gate_dispatch);
-
-    bindings[0] = intermediate;
-    bindings[1] = down.packed;
-    bindings[2] = down.scales;
-    bindings[3] = down.bias;
-    bindings[4] = output;
-    constants.resize(4);
     constants[0].u32 = down.input_columns;
     constants[1].u32 = down.output_columns;
     constants[2].u32 = down.block_count;
-    constants[3].u32 = rows;
-
-    ncnn::VkMat down_dispatch;
-    down_dispatch.w = static_cast<int>(static_cast<uint64_t>(down.output_columns) * down.pipeline->local_size_x());
-    down_dispatch.h = static_cast<int>(rows);
-    down_dispatch.c = 1;
-    cmd.record_pipeline(down.pipeline.get(), bindings, constants, down_dispatch);
+    constants[4].u32 = 1;
+    record_dispatch(cmd, tile ? impl.row_tile_pipeline : down.pipeline,
+                    {intermediate, down.packed, down.scales, down.bias, output},
+                    {}, {constants, tile ? 7u : 4u}, down.output_columns, groups);
 }
 
 } // namespace moe

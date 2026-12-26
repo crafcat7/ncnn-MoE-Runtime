@@ -107,10 +107,8 @@ private:
 
     void release_weights();
 
-    // Caller owns scratch vectors and retains bound VkMats until submit.
-    void record(const ncnn::VkMat& input, ncnn::VkMat& intermediate, ncnn::VkMat& output,
-                ncnn::VkCompute& cmd, std::vector<ncnn::VkMat>& bindings,
-                std::vector<ncnn::vk_constant_type>& constants) const;
+    void record(const ncnn::VkMat& input, const ncnn::VkMat& intermediate,
+                const ncnn::VkMat& output, ncnn::VkCompute& cmd) const;
 
     NCNN_MOE_NODISCARD static std::shared_ptr<Mxfp4Expert_vulkan> create_with_allocator(const TensorData& gate_up,
                                                                                         const TensorData* gate_up_bias,
