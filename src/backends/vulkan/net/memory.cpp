@@ -2303,6 +2303,11 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compil
                                                           result.context_tokens, prefill_rows);
             if (layer.attention.kind == AttentionKind::Standard)
             {
+                if (has_flag(layer.attention.flags, AttentionBlockQsa))
+                {
+                    uint64_t& kv = result.kv_state[layer.vulkan_device_index];
+                    kv = saturating_add_u64(kv, bytes);
+                }
                 // Contiguous caches carry a growth margin in the capacity and
                 // do not reserve a copy; sliding rings keep their previous half.
                 if (layer.attention.sliding_window != 0)

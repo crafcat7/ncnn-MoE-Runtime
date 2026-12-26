@@ -13,6 +13,7 @@
 #include "storage/expertcache.h"
 
 #if NCNN_MOE_WITH_VULKAN
+#include "backends/vulkan/layer/qsalayout.h"
 #include "backends/vulkan/net/workspaceplan.h"
 
 #include <gpu.h>
@@ -62,10 +63,11 @@ struct GraphReservation
     size_t index;
     uint64_t bytes;
     uint64_t limit;
+    uint64_t extra;
     const GpuResourceRequest* request;
 };
 
-static Result<void> reserve_buffers(GraphResources& graph, const CompiledModel& model,
+static Result<void> reserve_buffers(GraphResources& graph, const CompiledModel& model, const ModelGraphMemoryPlan& plan,
                                     const std::map<uint32_t, GpuResourceRequest>& requests, uint32_t sessions,
                                     bool& allocation_started, std::vector<GpuResourcePlan>* initial)
 {
@@ -88,13 +90,46 @@ static Result<void> reserve_buffers(GraphResources& graph, const CompiledModel& 
             return Error{ErrorCode::InternalError, "GPU graph device is missing from the resource plan"};
         auto context = initial ? VulkanContext::acquire(device, model.vulkan_runtime, model.opt.optimization_flags)
                                : VulkanContext::find(device, model.vulkan_runtime, model.opt.optimization_flags);
+        // Charge the whole session to the heap, but back QSA only once.
+        const auto kv = plan.kv_state.find(entry.first);
+        const uint64_t state = kv != plan.kv_state.end() && context && context->kv_allocator() ? kv->second : 0;
+        if (state > request.session_state_size)
+            return Error{ErrorCode::InvalidArgument, "KV storage exceeds the GPU session plan"};
+        const uint64_t kv_bytes = state * sessions;
+        size -= kv_bytes;
         VkGraphGrowth growth;
         if (!context || !context->blob_allocator()->get_growth(size, growth))
             return Error{ErrorCode::InternalError, "cannot query GPU graph allocation on device " + std::to_string(device)};
-        if (!initial && size <= growth.reserved_bytes)
+        const bool fits_graph = !initial && size <= growth.reserved_bytes;
+        uint64_t kv_extra = kv_bytes;
+        if (!initial && kv_bytes)
+        {
+            // A QSA layer keeps its old allocation through commit. Credit
+            // only live bytes from the previous plan, less one such layer.
+            const auto old = graph.plan.kv_state.find(device);
+            if (old != graph.plan.kv_state.end() && sessions == 1)
+            {
+                const uint64_t live = std::min(old->second, context->kv_allocator()->usage().live_bytes);
+                uint64_t overlap = 0;
+                if (state > old->second && live)
+                {
+                    for (const auto& layer : model.net.layer_plans)
+                    {
+                        if (layer.vulkan_device_index != device || !has_flag(layer.attention.flags, AttentionBlockQsa))
+                            continue;
+                        auto bytes = vulkan_layer_bytes(model, layer, false, 1, graph.plan.context_tokens, 1);
+                        if (!bytes) return bytes.error();
+                        overlap = std::max(overlap, bytes.value());
+                    }
+                }
+                kv_extra -= std::min(kv_bytes, live - std::min(live, overlap));
+            }
+        }
+        if (fits_graph && !kv_extra)
             continue;
-        const uint64_t required = std::max(size, growth.required_bytes - growth.preparation_bytes);
-        const uint64_t extra = growth.required_bytes - std::min(growth.current_bytes, growth.required_bytes);
+        const uint64_t required = saturating_add_u64(kv_bytes, std::max(size, growth.required_bytes - growth.preparation_bytes));
+        const uint64_t growth_bytes = growth.required_bytes - std::min(growth.current_bytes, growth.required_bytes);
+        const uint64_t extra = saturating_add_u64(kv_extra, growth_bytes);
         GpuExecutionBudget budget{};
         const auto check_budget = [&]() {
             return resource->get_budget(live_heap(context->device(), device), 0, pending_cache(model, *resource), budget)
@@ -110,11 +145,13 @@ static Result<void> reserve_buffers(GraphResources& graph, const CompiledModel& 
             return Error{ErrorCode::InvalidArgument, "GPU graph budget exceeded on device " + std::to_string(device)
                                                          + " (required=" + std::to_string(required) + ", available=" + std::to_string(budget.total)
                                                          + ", additional=" + std::to_string(extra) + ", live_available=" + std::to_string(budget.additional) + ")"};
+        if (fits_graph)
+            continue;
         // An execution may borrow an empty block before reserve. Bound
         // both the resulting total and the extra backing needed during growth.
-        const uint64_t limit = std::min(saturating_add_u64(budget.total, growth.preparation_bytes),
-                                        saturating_add_u64(growth.current_bytes, std::min(growth.new_block_bytes, budget.additional)));
-        reservations.push_back({std::move(context), static_cast<size_t>(resource - devices.begin()), size, limit, &request});
+        const uint64_t limit = std::min(saturating_add_u64(budget.total - kv_bytes, growth.preparation_bytes),
+                                        saturating_add_u64(growth.current_bytes, std::min(growth.new_block_bytes, budget.additional - kv_extra)));
+        reservations.push_back({std::move(context), static_cast<size_t>(resource - devices.begin()), size, limit, growth_bytes, &request});
     }
     if (reservations.empty())
         return {};
@@ -130,7 +167,7 @@ static Result<void> reserve_buffers(GraphResources& graph, const CompiledModel& 
         auto* kv = item.context->kv_allocator();
         uint64_t* committed = initial ? &item.bytes : nullptr;
         bool ok = pool->reserve(item.bytes, item.limit, committed);
-        if (!ok && kv && kv->reclaim(item.bytes))
+        if (!ok && kv && item.extra && kv->reclaim(item.extra))
             ok = pool->reserve(item.bytes, item.limit, committed);
         if (!ok)
             return Error{ErrorCode::InternalError, "Vulkan graph reservation failed for device "
@@ -192,7 +229,7 @@ Result<void> GraphResources::reserve(const CompiledModel& model, const ModelGrap
     Result<void> ret;
     try
     {
-        ret = reserve_buffers(*this, model, requests, sessions, allocation_started, initial);
+        ret = reserve_buffers(*this, model, next, requests, sessions, allocation_started, initial);
     }
     catch (...)
     {
@@ -600,6 +637,10 @@ static Result<ModelGraphMemoryPlan> grow_graph(const CompiledModel& model, Graph
     // Grow context capacity from the current row count. Using a previous
     // prefill peak here would overestimate long-context decode memory.
     uint32_t capacity = rows;
+#if NCNN_MOE_WITH_VULKAN
+    if (rows < context_tokens && !resources.plan.kv_state.empty())
+        capacity = std::max(rows, QsaCacheLayout::capacity_for(context_tokens));
+#endif
     while (capacity < context_tokens)
     {
         if (capacity > std::numeric_limits<uint32_t>::max() / 2)

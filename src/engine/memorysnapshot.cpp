@@ -53,7 +53,10 @@ void MemorySnapshot::read_plan(const CompiledModel& model)
             if (plan.prefill_rows != 0)
             {
                 usage.per_session = entry.second;
-                if (!entry.second.get_execution_size(sessions, usage.planned_graph_bytes))
+                const auto kv = plan.kv_state.find(entry.first);
+                if (kv != plan.kv_state.end())
+                    usage.per_session.session_state_size -= kv->second;
+                if (!usage.per_session.get_execution_size(sessions, usage.planned_graph_bytes))
                     usage.planned_graph_bytes = UINT64_MAX;
             }
             devices.push_back(usage);

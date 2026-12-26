@@ -48,6 +48,8 @@ struct ModelGraphMemoryPlan
     GraphMemoryPlan prefill;
     GraphMemoryPlan decode;
     std::vector<GraphMemoryDevice> session_state;
+    // Per-session bytes already included in session_state but backed by the KV pool.
+    std::map<uint32_t, uint64_t> kv_state;
 
     // Per-session demand by device, shared by admission and diagnostics.
     NCNN_MOE_NODISCARD std::map<uint32_t, GpuResourceRequest> requests(uint32_t sessions) const;

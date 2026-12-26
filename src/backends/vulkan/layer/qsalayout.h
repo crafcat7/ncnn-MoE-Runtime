@@ -12,6 +12,7 @@ struct AttentionBlockPlan;
 
 struct QsaCacheLayout
 {
+    NCNN_MOE_NODISCARD static uint32_t capacity_for(uint64_t tokens) noexcept;
     NCNN_MOE_NODISCARD bool init(const AttentionBlockPlan& plan, uint64_t tokens, uint32_t max_range = UINT32_MAX) noexcept;
 
     // QSA shaders bind independent arrays of 32-bit words. A BF16 pair fits

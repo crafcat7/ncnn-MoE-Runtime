@@ -8,6 +8,25 @@
 namespace ncnn {
 namespace moe {
 
+uint32_t QsaCacheLayout::capacity_for(uint64_t tokens) noexcept
+{
+    uint32_t capacity = 16;
+    while (capacity < tokens)
+    {
+        if (capacity > INT_MAX / 2)
+            return 0;
+        capacity *= 2;
+    }
+    // QSA uses linear offsets. Split each doubling into at most four steps
+    // to avoid doubling the cache on the first decode row of a long prompt.
+    if (capacity > 2048)
+    {
+        const uint32_t step = std::max(1024u, capacity / 8);
+        capacity = (static_cast<uint32_t>(tokens) + step - 1) / step * step;
+    }
+    return capacity;
+}
+
 bool QsaCacheLayout::init(const AttentionBlockPlan& plan, uint64_t tokens, uint32_t max_range) noexcept
 {
     const uint64_t columns = static_cast<uint64_t>(plan.kv_head_count) * plan.head_dimension;
@@ -15,13 +34,9 @@ bool QsaCacheLayout::init(const AttentionBlockPlan& plan, uint64_t tokens, uint3
         || !plan.compression_ratio || (plan.kv_cache_dtype != DType::BFloat16 && plan.kv_cache_dtype != DType::Float32))
         return false;
 
-    uint32_t capacity = 16;
-    while (capacity < tokens)
-    {
-        if (capacity > INT_MAX / 2)
-            return false;
-        capacity *= 2;
-    }
+    const uint32_t capacity = capacity_for(tokens);
+    if (!capacity)
+        return false;
     const auto matrix = [&](uint32_t width) {
         const bool packed = plan.kv_cache_dtype == DType::BFloat16 && width % 2 == 0;
         return Matrix{width, packed ? width / 2 : width, capacity};
