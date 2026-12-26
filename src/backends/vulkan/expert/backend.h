@@ -426,8 +426,10 @@ private:
     uint64_t arc_delta(uint64_t required, uint64_t numerator, uint64_t denominator) const;
 
     Entry* find_victim_locked(const ArcList& list, uint32_t residency_group);
+    bool evict_locked(Entry* victim);
+    bool evict_block_locked(ArcList& list);
 
-    bool evict_one_locked(bool incoming_from_frequent, uint32_t incoming_group, uint64_t required);
+    bool evict_one_locked(bool incoming_from_frequent, uint32_t incoming_group, uint64_t required, bool reuse = false);
 
     bool forward_batch(WorkItem& work, Span<const Selection> selected);
     bool forward_host_batch(WorkItem& work, Span<const Selection> selected);
@@ -453,7 +455,8 @@ private:
     VulkanRuntimePtr vulkan_runtime;
     const uint64_t optimization_flags;
     std::shared_ptr<VulkanContext> vulkan_context;
-    std::shared_ptr<ncnn::VkBlobAllocator> expert_weight_allocator;
+    struct WeightAllocator;
+    std::shared_ptr<WeightAllocator> expert_weight_allocator;
     std::unique_ptr<VkStagingAllocator> admission_staging_allocator;
     uint64_t reclaim_id = 0;
     // All admissions share one batch under admission_mutex.

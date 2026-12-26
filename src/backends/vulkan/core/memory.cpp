@@ -50,13 +50,13 @@ ncnn::VkBufferMemory* VkWeightAllocator::fastMalloc(size_t size)
     return allocate(size, *this, false);
 }
 
-ncnn::VkBufferMemory* VkWeightAllocator::allocate(size_t size, ncnn::VkAllocator& owner, bool from_end)
+ncnn::VkBufferMemory* VkWeightAllocator::allocate(size_t size, ncnn::VkAllocator& owner, bool from_end, bool* deferred)
 {
     mutex.lock();
     ncnn::VkBufferMemory* result;
     try
     {
-        result = allocate_buffer_locked(size, from_end);
+        result = allocate_buffer_locked(size, from_end, false, deferred);
         owner.buffer_memory_type_index = buffer_memory_type_index;
     }
     catch (...)
@@ -68,7 +68,8 @@ ncnn::VkBufferMemory* VkWeightAllocator::allocate(size_t size, ncnn::VkAllocator
     return result;
 }
 
-ncnn::VkBufferMemory* VkWeightAllocator::allocate_buffer_locked(size_t size, bool from_end, bool whole_block)
+ncnn::VkBufferMemory* VkWeightAllocator::allocate_buffer_locked(size_t size, bool from_end, bool whole_block,
+                                                                bool* deferred)
 {
     if (size == 0 || size > std::numeric_limits<size_t>::max() - alignment + 1)
         return nullptr;
@@ -203,6 +204,15 @@ ncnn::VkBufferMemory* VkWeightAllocator::allocate_buffer_locked(size_t size, boo
         return nullptr;
     }
 
+    // After a device allocation failed, try one matching eviction before
+    // growing the same pool again. A retry always permits physical growth.
+    if (deferred && allocated_bytes >= failed_at)
+    {
+        failed_at = UINT64_MAX;
+        *deferred = true;
+        return nullptr;
+    }
+
     size_t cap = std::max(block_size, aligned);
     if (want_small)
         cap = std::min(block_size, std::max(k_small_slab, aligned));
@@ -227,6 +237,24 @@ ncnn::VkBufferMemory* VkWeightAllocator::allocate_buffer_locked(size_t size, boo
         }
     }
 
+    // Only query the heap when a bounded pool needs a new slab. Leave
+    // room for KV growth and still try the requested size on a stale budget.
+    if (physical_limit && !retain_free_blocks && cap > aligned && vkdev->info.support_VK_EXT_memory_budget())
+    {
+        const uint32_t budget = vkdev->get_heap_budget();
+        const uint32_t used = vkdev->get_heap_usage();
+        const uint64_t free_bytes = static_cast<uint64_t>(budget - std::min(budget, used)) << 20;
+        if (used && free_bytes < 2 * static_cast<uint64_t>(cap))
+        {
+            if (deferred && free_bytes < aligned)
+            {
+                *deferred = true;
+                return nullptr;
+            }
+            cap = std::max(aligned, static_cast<size_t>(free_bytes / 2 / aligned) * aligned);
+        }
+    }
+
     auto try_alloc_block = [&](size_t target_cap, VkBuffer& out_buf, VkDeviceMemory& out_mem, VkDeviceSize& out_size) {
         if (!create_pool_buffer(vkdev, target_cap, out_buf))
             return false;
@@ -246,11 +274,10 @@ ncnn::VkBufferMemory* VkWeightAllocator::allocate_buffer_locked(size_t size, boo
                                                                 0,
                                                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         out_mem = allocate_memory(req.size, buffer_memory_type_index);
-        if (out_mem == VK_NULL_HANDLE)
-        {
-            (void)reclaim_empty_locked();
+        if (out_mem == VK_NULL_HANDLE && reclaim_empty_locked())
             out_mem = allocate_memory(req.size, buffer_memory_type_index);
-        }
+        if (out_mem == VK_NULL_HANDLE && target_cap == aligned && physical_limit && !retain_free_blocks)
+            failed_at = allocated_bytes;
         if (out_mem == VK_NULL_HANDLE || vkBindBufferMemory(vkdev->vkdevice(), out_buf, out_mem, 0) != VK_SUCCESS)
         {
             vkDestroyBuffer(vkdev->vkdevice(), out_buf, nullptr);
@@ -426,6 +453,7 @@ void VkWeightAllocator::clear()
     spare_alloc_count = 0;
     live_bytes = peak_live_bytes = suballocations = 0;
     allocated_bytes = peak_physical_bytes = reclaimed_bytes = 0;
+    failed_at = UINT64_MAX;
     mutex.unlock();
 }
 
@@ -576,6 +604,8 @@ void VkWeightAllocator::release_block_locked(Block* block)
     if (block->compute)
         reclaimed_bytes = saturating_add_u64(reclaimed_bytes, block->memory_size);
     allocated_bytes -= block->memory_size;
+    if (allocated_bytes < failed_at)
+        failed_at = UINT64_MAX;
 
     // Headers refer to stable Block addresses. The last reader of an old
     // generation can unlink it without searching or shifting the others.
@@ -603,6 +633,21 @@ uint64_t VkWeightAllocator::reclaim_empty_locked(const Block* keep)
         release_block_locked(block);
     }
     return freed;
+}
+
+size_t VkWeightAllocator::block_count(VkBuffer buffer) const
+{
+    size_t count = 0;
+    mutex.lock();
+    for (const auto& block : blocks)
+    {
+        if (block->buffer != buffer)
+            continue;
+        count = block->used.size();
+        break;
+    }
+    mutex.unlock();
+    return count;
 }
 
 uint64_t VkWeightAllocator::reclaim_empty()

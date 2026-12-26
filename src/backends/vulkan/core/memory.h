@@ -55,7 +55,7 @@ struct VkGraphGrowth
 
 // Device-local buffer pool shared concurrently by transfer and compute queues.
 // Uses its own mutex and never depends on the foreground command mutex.
-class VkWeightAllocator final : public ncnn::VkBlobAllocator
+class VkWeightAllocator : public ncnn::VkBlobAllocator
 {
 public:
     VkWeightAllocator(const ncnn::VulkanDevice* device, size_t block_size,
@@ -78,6 +78,12 @@ public:
     void set_graph_mode(bool allow_growth);
     uint64_t reclaim_empty();
 
+protected:
+    NCNN_MOE_NODISCARD size_t block_count(VkBuffer buffer) const;
+
+    // An expert admission can trade one eviction for a new slab under pressure.
+    ncnn::VkBufferMemory* allocate(size_t size, ncnn::VkAllocator& owner, bool from_end, bool* deferred = nullptr);
+
 private:
     friend class VkGraphAllocator;
 
@@ -86,8 +92,8 @@ private:
     void set_compute_block(ncnn::VkBufferMemory* buffer);
 
     // Graph scratch, state and growth use this pool's mutex.
-    ncnn::VkBufferMemory* allocate(size_t size, ncnn::VkAllocator& owner, bool from_end);
-    ncnn::VkBufferMemory* allocate_buffer_locked(size_t size, bool from_end, bool whole_block = false);
+    ncnn::VkBufferMemory* allocate_buffer_locked(size_t size, bool from_end, bool whole_block = false,
+                                                 bool* deferred = nullptr);
     void free_buffer_locked(ncnn::VkBufferMemory* buffer);
     struct Allocation;
 
@@ -142,6 +148,7 @@ private:
     uint64_t peak_live_bytes = 0;
     uint64_t suballocations = 0;
     uint64_t limit_rejections = 0;
+    uint64_t failed_at = UINT64_MAX;
     bool retain_free_blocks = false;
     bool allow_physical_growth = true;
 
