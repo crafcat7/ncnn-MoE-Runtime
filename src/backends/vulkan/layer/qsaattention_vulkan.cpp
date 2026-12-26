@@ -361,7 +361,7 @@ std::shared_ptr<QsaAttention_vulkan> QsaAttention_vulkan::create(const WeightSto
         {
             (void)create_pipeline_prefixed(impl.context, qsa_attention_merge_shader,
                                            static_cast<int>(sizeof(qsa_attention_merge_shader) - 1),
-                                           "#define NCNN_QSA_MERGE_VEC2\n", impl.opt, 0, 1u, 128,
+                                           "#define NCNN_QSA_MERGE_VEC2\n", impl.opt, 1u, 128,
                                            impl.merge_pipe);
         }
         if (!impl.merge_pipe)

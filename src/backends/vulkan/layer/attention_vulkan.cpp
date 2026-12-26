@@ -744,7 +744,7 @@ static uint32_t create_flash_pipeline(const std::shared_ptr<VulkanContext>& cont
                              | (static_cast<uint64_t>(rows) << 24) | (static_cast<uint64_t>(keys) << 32)
                              | (static_cast<uint64_t>(threads) << 40);
     if (!create_pipeline_prefixed(context, attn_prefill_shader, sizeof(attn_prefill_shader) - 1,
-                                  defines, option, 0, variant, threads, pipeline, {}, 32))
+                                  defines, option, variant, threads, pipeline, {}, 32))
         return 0;
     return rows;
 }
@@ -885,8 +885,7 @@ static bool create_prefill_cm2_pipeline(const std::shared_ptr<VulkanContext>& co
     if (out_bfloat16)
     {
         return create_pipeline_prefixed(context, attn_prefill_cm2_shader, base_len,
-                                        "#define NCNN_ATTN_CM2_BF16_OUT\n", compile_option,
-                                        0, variant, 128, destination, specs, subgroup_size);
+                                        "#define NCNN_ATTN_CM2_BF16_OUT\n", compile_option, variant, 128, destination, specs, subgroup_size);
     }
     return create_pipeline(context, attn_prefill_cm2_shader, base_len, compile_option,
                            0, variant, 128, destination, specs, subgroup_size);
@@ -1803,7 +1802,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
             {
                 (void)create_pipeline_prefixed(implementation.vulkan_context, attn_prefill_cm2_merge_shader,
                                                merge_len, "#define NCNN_ATTN_CM2_BF16_OUT\n",
-                                               implementation.option, 0, merge_variant | 0x100u, 128,
+                                               implementation.option, merge_variant | 0x100u, 128,
                                                implementation.cm2_merge[1]);
             }
         }
@@ -1909,7 +1908,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
         (void)create_pipeline_prefixed(implementation.vulkan_context, attention_output_gate_shader,
                                        static_cast<int>(sizeof(attention_output_gate_shader) - 1),
                                        "#define NCNN_ATTN_GATE_BF16_OUT\n",
-                                       implementation.option, 0, opt_variant | 0x100u, 128,
+                                       implementation.option, opt_variant | 0x100u, 128,
                                        implementation.output_gate_bf16_pipeline);
     }
 
@@ -1936,7 +1935,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
             const uint64_t pipe_variant = subgroup_variant | (static_cast<uint64_t>(config.head_dimension) << 8);
             if (!create_pipeline_prefixed(implementation.vulkan_context, attn_decode_gqa_shader,
                                           static_cast<int>(sizeof(attn_decode_gqa_shader) - 1),
-                                          gqa_defs, subgroup_option, 0, pipe_variant, 256,
+                                          gqa_defs, subgroup_option, pipe_variant, 256,
                                           implementation.gqa_pipeline))
                 implementation.gqa_pipeline.reset();
         }
@@ -1949,7 +1948,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
                 const uint64_t pipe_variant = subgroup_variant | (static_cast<uint64_t>(config.head_dimension) << 8);
                 if (!create_pipeline_prefixed(implementation.vulkan_context, attn_decode_gqa_vec_shader,
                                               static_cast<int>(sizeof(attn_decode_gqa_vec_shader) - 1),
-                                              vec_defs, subgroup_option, 0, pipe_variant, 256,
+                                              vec_defs, subgroup_option, pipe_variant, 256,
                                               implementation.gqa_vector_pipeline))
                     implementation.gqa_vector_pipeline.reset();
             }
@@ -1968,7 +1967,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
                 const uint64_t pipe_variant = subgroup_variant | (static_cast<uint64_t>(ratio) << 8);
                 if (!create_pipeline_prefixed(implementation.vulkan_context, attn_decode_gqa_share_shader,
                                               static_cast<int>(sizeof(attn_decode_gqa_share_shader) - 1),
-                                              share_defs, subgroup_option, 0, pipe_variant, 128,
+                                              share_defs, subgroup_option, pipe_variant, 128,
                                               implementation.gqa_share_pipeline))
                     implementation.gqa_share_pipeline.reset();
             }

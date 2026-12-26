@@ -128,7 +128,7 @@ static bool create_decode_pipeline(const std::shared_ptr<VulkanContext>& context
     ncnn::Option compile_option = option;
     compile_option.use_subgroup_ops = true;
     if (defines)
-        return create_pipeline_prefixed(context, shader, shader_size, defines, compile_option, 0, variant, 128, destination, {}, 32);
+        return create_pipeline_prefixed(context, shader, shader_size, defines, compile_option, variant, 128, destination, {}, 32);
     return create_pipeline(context, shader, shader_size, compile_option, 0, 0, 128, destination, {}, 32);
 }
 
@@ -896,14 +896,14 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                 if (supports_workgroup(device->info, 128, words * qnk_prefill_shared_bytes(64)))
                     (void)create_pipeline_prefixed(ctx, qnk_expert_gemm_shader, sizeof(qnk_expert_gemm_shader) - 1,
                                                    permuted ? "#define NCNN_QNK_PERMUTED\n" : "#define NCNN_QNK_DENSE\n",
-                                                   implementation.option, 0, key, 128,
+                                                   implementation.option, key, 128,
                                                    implementation.block_gemm, spec);
                 if (((output_columns + 63) / 64 < ctx->device_parallelism() || !implementation.block_gemm)
                     && supports_workgroup(device->info, 128, words * qnk_prefill_shared_bytes(32)))
                     (void)create_pipeline_prefixed(ctx, qnk_expert_gemm_shader, sizeof(qnk_expert_gemm_shader) - 1,
                                                    permuted ? "#define NCNN_QNK_PERMUTED\n#define BN 32u\n#define WN 16u\n"
                                                             : "#define NCNN_QNK_DENSE\n#define BN 32u\n#define WN 16u\n",
-                                                   implementation.option, 0, key + 4, 128, implementation.block_gemm_small, spec);
+                                                   implementation.option, key + 4, 128, implementation.block_gemm_small, spec);
                 // Below one 64x32 tile per compute unit the row kernel is faster.
                 implementation.block_min_outputs = static_cast<uint64_t>(ctx->device_parallelism()) * 64 * 32;
             }
@@ -942,7 +942,7 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                          || !implementation.block_gemm)
                         && supports_workgroup(device->info, 128, 96 * 17 * 4))
                         (void)create_pipeline_prefixed(ctx, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
-                                                       "#define BM 32u\n#define WM 16u\n", gemm_opt, 0, 32, 128,
+                                                       "#define BM 32u\n#define WM 16u\n", gemm_opt, 32, 128,
                                                        implementation.block_gemm_small);
                 }
             }

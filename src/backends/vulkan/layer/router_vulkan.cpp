@@ -110,7 +110,7 @@ std::shared_ptr<Router_vulkan> Router_vulkan::create(const TensorData& weight,
             gate_opt.use_subgroup_ops = true;
             (void)create_pipeline_prefixed(impl.context, router_select_shader,
                                            static_cast<int>(sizeof(router_select_shader) - 1),
-                                           "#define NCNN_ROUTER_SHARED_GATE\n", gate_opt, 0, 1, 128,
+                                           "#define NCNN_ROUTER_SHARED_GATE\n", gate_opt, 1, 128,
                                            impl.pipeline_gate);
         }
     }

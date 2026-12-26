@@ -726,7 +726,7 @@ bool create_tile_gemm(const std::shared_ptr<VulkanContext>& context,
         if (!supports_workgroup(info, tile.wg, shared_bytes))
             continue;
         (void)create_pipeline_prefixed(context, bfloat16_tile_shader, sizeof(bfloat16_tile_shader) - 1,
-                                       defines[variant], opt, 0, variant, tile.wg, tile.pipeline);
+                                       defines[variant], opt, variant, tile.wg, tile.pipeline);
     }
     return pipes[0].pipeline || pipes[1].pipeline;
 }

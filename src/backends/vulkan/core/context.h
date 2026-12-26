@@ -608,7 +608,6 @@ NCNN_MOE_NODISCARD bool create_pipeline_prefixed(const std::shared_ptr<VulkanCon
                                                  int base_len,
                                                  const char* defines,
                                                  const ncnn::Option& opt,
-                                                 uint64_t shader_variant,
                                                  uint64_t pipe_variant,
                                                  int lx,
                                                  std::shared_ptr<ncnn::Pipeline>& dst,

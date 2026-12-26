@@ -193,7 +193,7 @@ std::shared_ptr<GatedResidual_vulkan> GatedResidual_vulkan::create(const WeightS
                     "#define NCNN_POST_NORM_THREADS 512\n#define NCNN_POST_NORM_VEC4\n#define NCNN_POST_NORM_SMEM\n"};
                 const uint32_t variant = impl.hidden % 4 != 0 ? 0 : (impl.hidden > 2048 ? 1 : 2);
                 (void)create_pipeline_prefixed(impl.context, shader, len, defines[variant],
-                                               impl.opt, 0, variant + 1, 512, impl.post_norm);
+                                               impl.opt, variant + 1, 512, impl.post_norm);
             }
             if (!impl.post_norm && threads >= 256)
                 (void)create_pipeline(impl.context, shader, len, impl.opt, 0, 0, 256, impl.post_norm);

@@ -491,11 +491,15 @@ void drain_queue_family(const ncnn::VulkanDevice* device, uint32_t family,
 
 std::string prefix_shader(const char* src, int len, const char* defines)
 {
-    std::string out(src, static_cast<size_t>(len));
-    const size_t pos = out.find('\n');
-    if (pos == std::string::npos)
+    const char* line = static_cast<const char*>(std::memchr(src, '\n', len));
+    if (!line)
         return {};
-    out.insert(pos + 1, defines);
+    const size_t header = line + 1 - src;
+    std::string out;
+    out.reserve(len + std::strlen(defines));
+    out.append(src, header);
+    out.append(defines);
+    out.append(src + header, len - header);
     return out;
 }
 
@@ -569,7 +573,6 @@ bool create_pipeline_prefixed(const std::shared_ptr<VulkanContext>& ctx,
                               int base_len,
                               const char* defines,
                               const ncnn::Option& opt,
-                              uint64_t shader_variant,
                               uint64_t pipe_variant,
                               int lx,
                               std::shared_ptr<ncnn::Pipeline>& dst,
@@ -604,7 +607,6 @@ bool create_pipeline_prefixed(const std::shared_ptr<VulkanContext>& ctx,
     if (pipe->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs) != 0)
         return false;
 
-    (void)shader_variant;
     dst = ctx->cache_pipeline(base_src, pipe_variant, std::shared_ptr<ncnn::Pipeline>(pipe.release()));
     return true;
 }

@@ -589,7 +589,7 @@ static bool create_bank_pipeline(const std::shared_ptr<VulkanContext>& context, 
     specs[1].u32 = pass;
     const int size = static_cast<int>(shader.size() - 1);
     if (defines)
-        return create_pipeline_prefixed(context, shader.data(), size, defines, option, 0, key, 128, output, specs);
+        return create_pipeline_prefixed(context, shader.data(), size, defines, option, key, 128, output, specs);
     return create_pipeline(context, shader.data(), size, option, 0, key, 128, output, specs, 0, 1, 1, true);
 }
 
@@ -721,7 +721,7 @@ Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const Exper
         && (mx || qnk)
         && supports_workgroup(context->device()->info, 128, 2048 * sizeof(uint32_t))
         && create_pipeline_prefixed(context, expertbank_combine_shader, combine_size, "#define NCNN_EXPERT_ROUTES\n",
-                                    option, 0, 1, 128, impl.group))
+                                    option, 1, 128, impl.group))
     {
         for (int i = 0; i < 2; ++i)
         {

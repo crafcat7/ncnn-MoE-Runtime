@@ -1179,7 +1179,7 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
                                                         "#define NCNN_GDN_CONV_FUSE_QK_NORM\n";
                 (void)create_pipeline_prefixed(implementation.vulkan_context, gated_delta_conv_shader,
                                                static_cast<int>(sizeof(gated_delta_conv_shader) - 1),
-                                               fuse_defines, implementation.opt, 0, 1u, 128,
+                                               fuse_defines, implementation.opt, 1u, 128,
                                                implementation.conv_fused, {}, 0, 1, 1);
             }
 
@@ -1226,7 +1226,7 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
                 if (!create_pipeline_prefixed(implementation.vulkan_context, gated_delta_rule_fast_shader,
                                               static_cast<int>(sizeof(gated_delta_rule_fast_shader) - 1),
                                               "#define NCNN_GDN_RULE_MULTI\n",
-                                              fast_opt, 0, 1u, 32, implementation.rule_multi, spec, 32))
+                                              fast_opt, 1u, 32, implementation.rule_multi, spec, 32))
                 {
                     implementation.rule_multi.reset();
                 }
@@ -1238,7 +1238,7 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
                 if (!create_pipeline_prefixed(implementation.vulkan_context, gated_delta_norm_shader,
                                               static_cast<int>(sizeof(gated_delta_norm_shader) - 1),
                                               "#define NCNN_GDN_NORM_BF16_OUT\n",
-                                              implementation.opt, 1, 1, 128, implementation.norm_bf16))
+                                              implementation.opt, 1, 128, implementation.norm_bf16))
                 {
                     implementation.norm_bf16.reset();
                 }
