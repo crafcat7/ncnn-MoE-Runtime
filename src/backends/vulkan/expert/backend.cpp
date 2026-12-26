@@ -4,8 +4,10 @@
 #include "backends/vulkan/core/kv_alloc.h"
 #include "backends/vulkan/core/memory.h"
 #include "backends/vulkan/core/transfer.h"
+#include "backends/vulkan/expert/bank.h"
 #include "backends/vulkan/linear/internal.h"
 #include "backends/vulkan/linear/linear.h"
+#include "graph/compiledmodel.h"
 #include "graph/resourceplan.h"
 #include "kernels/int4.h"
 #include "kernels/qnk.h"
@@ -2119,10 +2121,62 @@ std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::create_entry(co
     return entry;
 }
 
+// Called before publishing the backend. Bank views use the normal lookup
+// table but never enter the replacement lists or consume cache capacity.
+bool VulkanExpertBackend::bind_banks(const CompiledModel& model)
+{
+    for (size_t i = 0; i < model.gpu_expert_banks.size(); ++i)
+    {
+        const auto& bank = model.gpu_expert_banks[i];
+        const auto& experts = model.net.layer_plans[i].moe.experts;
+        for (uint32_t j = 0; j < experts.size(); ++j)
+        {
+            const ExpertPlan& expert = experts[j];
+            const TensorHandle up = ffn_up_weight(expert);
+            ncnn::VkMat views[2];
+            bank->views(j, views);
+            auto entry = std::make_shared<Entry>();
+            auto* allocator = static_cast<ncnn::VkBlobAllocator*>(views[0].allocator);
+            entry->weight_allocator = std::shared_ptr<ncnn::VkBlobAllocator>(bank, allocator);
+            entry->qnk_operation = QnkExpert_vulkan::create_impl(model.weights.at(ffn_gate_weight(expert)), nullptr,
+                                                                 up == invalid_tensor_handle ? nullptr : &model.weights.at(up), nullptr,
+                                                                 model.weights.at(expert.down_weight), nullptr, expert.activation_limit,
+                                                                 vulkan_device_index, nullptr, nullptr, expert.activation, vulkan_runtime,
+                                                                 optimization_flags, true, nullptr, false, views);
+            if (!entry->qnk_operation)
+                return false;
+
+            const auto& key = expert.cache_key;
+            resident.emplace_back(std::string(key.data(), key.size()));
+            entry->position = std::prev(resident.end());
+            if (!entries.emplace(resident.back().key, entry->position).second)
+                return false;
+            resident.back().entry = std::move(entry);
+        }
+    }
+    return true;
+}
+
 std::shared_ptr<VulkanExpertBackend::Entry> VulkanExpertBackend::find_entry_locked(StringView key) const
 {
     const auto it = entries.find(key);
     return it == entries.end() ? nullptr : it->second->entry;
+}
+
+void VulkanExpertBackend::touch_locked(Entry& entry)
+{
+    auto pos = entry.position;
+    if (pos->size)
+    {
+        frequent.splice(frequent.end(), pos->frequent ? frequent : recent, pos);
+        if (!pos->frequent)
+        {
+            recent_size -= pos->size;
+            frequent_size += pos->size;
+            pos->frequent = true;
+        }
+    }
+    ++hits;
 }
 
 bool VulkanExpertBackend::install_entry_locked(const PendingAdmission& admission, const std::shared_ptr<Entry>& entry)
@@ -2371,15 +2425,7 @@ std::unique_ptr<ExpertSubmission> VulkanExpertBackend::submit_batch(Span<const E
                     continue;
                 }
             }
-            auto pos = existing->position;
-            frequent.splice(frequent.end(), pos->frequent ? frequent : recent, pos);
-            if (!pos->frequent)
-            {
-                recent_size -= pos->size;
-                frequent_size += pos->size;
-                pos->frequent = true;
-            }
-            ++hits;
+            touch_locked(*existing);
             candidates.push_back({request_index, std::move(existing)});
             work->planned[request_index] = ExpertStatus::Executed;
         }

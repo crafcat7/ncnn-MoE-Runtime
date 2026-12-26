@@ -51,7 +51,7 @@ public:
     NCNN_MOE_NODISCARD static Result<std::shared_ptr<ExpertBank_vulkan>> create(const ExpertBankPlan_vulkan& plan,
                                                                                 const std::shared_ptr<VulkanContext>& context,
                                                                                 ExpertBankLoaderFunc_vulkan loader,
-                                                                                void* userdata);
+                                                                                void* userdata, bool shared = false);
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
     NCNN_MOE_NODISCARD const ExpertBankPlan_vulkan& description() const noexcept;
     NCNN_MOE_NODISCARD uint64_t physical_size() const noexcept;
@@ -71,6 +71,10 @@ public:
 #endif
 
 private:
+#if NCNN_MOE_WITH_VULKAN
+    friend class VulkanExpertBackend;
+    void views(uint32_t id, ncnn::VkMat* weights) const;
+#endif
     class Implementation;
     ExpertBank_vulkan();
     std::unique_ptr<Implementation> d;

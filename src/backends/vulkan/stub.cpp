@@ -1394,7 +1394,7 @@ Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(Span<const ExpertBankWeigh
 Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const ExpertBankPlan_vulkan&,
                                                                      const std::shared_ptr<VulkanContext>&,
                                                                      ExpertBankLoaderFunc_vulkan,
-                                                                     void*)
+                                                                     void*, bool)
 {
     return Error{ErrorCode::UnsupportedModel, "Vulkan Expert banks are unavailable in this build"};
 }

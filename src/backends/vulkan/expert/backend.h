@@ -37,6 +37,7 @@ namespace moe {
 
 #if NCNN_MOE_WITH_VULKAN
 class VulkanContext;
+struct CompiledModel;
 struct VkTransferSlot;
 class Mxfp4Expert_vulkan;
 class Bfloat16Expert_vulkan;
@@ -190,6 +191,7 @@ public:
                         uint64_t physical_limit_bytes = 0);
 
     ~VulkanExpertBackend() override;
+    NCNN_MOE_NODISCARD bool bind_banks(const CompiledModel& model);
 
     void set_foreground_active(bool active) noexcept override;
 
@@ -410,6 +412,7 @@ private:
     std::shared_ptr<Entry> create_entry(const PendingAdmission& admission);
     bool install_entry_locked(const PendingAdmission& admission, const std::shared_ptr<Entry>& entry);
     std::shared_ptr<Entry> find_entry_locked(StringView key) const;
+    void touch_locked(Entry& entry);
 
     static bool route_aggregation_enabled(Span<const ExpertRequest> requests,
                                           Span<const Selection> selected,
@@ -502,6 +505,7 @@ private:
     uint32_t demand_active = 0;
     std::shared_ptr<ExpertResidencyCoordinator> residency_coordinator;
     uint64_t pending_size = 0;
+    ArcList resident;
     ArcList recent;
     ArcList frequent;
     ArcList recent_ghost;

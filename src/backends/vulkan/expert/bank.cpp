@@ -4,6 +4,7 @@
 #include "backends/vulkan/core/memory.h"
 #include "backends/vulkan/core/tensor.h"
 #include "backends/vulkan/core/transfer.h"
+#include "backends/vulkan/linear/internal.h"
 #include "backends/vulkan/linear/qnk_layout.h"
 #include "kernels/int4.h"
 #include "kernels/ops.h"
@@ -19,6 +20,8 @@
 #include <limits>
 #include <string>
 
+#define NCNN_MOE_QNK_CM_BIT 26
+
 namespace ncnn {
 namespace moe {
 
@@ -32,8 +35,13 @@ public:
     std::shared_ptr<ncnn::Pipeline> gate_up;
     std::shared_ptr<ncnn::Pipeline> down;
     std::shared_ptr<ncnn::Pipeline> combine;
+    std::shared_ptr<ncnn::Pipeline> down_sum;
     std::shared_ptr<ncnn::Pipeline> group;
-    // Each bank has one gate format and one down format. Index 1 uses 32 rows.
+    std::shared_ptr<ncnn::Pipeline> swiglu;
+    std::shared_ptr<ncnn::Pipeline> cm[2];
+    uint32_t cm_rows = 32;
+    bool fused = false;
+    // Short experts use the 8/4-row projections for both passes.
     std::shared_ptr<ncnn::Pipeline> prefill_gate[2];
     std::shared_ptr<ncnn::Pipeline> prefill_down[2];
 };
@@ -69,6 +77,23 @@ const ExpertBankPlan_vulkan& ExpertBank_vulkan::description() const noexcept
 uint64_t ExpertBank_vulkan::physical_size() const noexcept
 {
     return d->allocator ? d->allocator->physical_bytes() : 0;
+}
+
+void ExpertBank_vulkan::views(uint32_t id, ncnn::VkMat* weights) const
+{
+    const auto& plan = description();
+    for (int i = 0; i < 2; ++i)
+    {
+        const size_t stride = i ? plan.down_stride : plan.gate_stride;
+        ncnn::VkMat& view = weights[i];
+        view = d->weights;
+        view.offset += (i ? plan.down_weights : 0) + id * stride;
+        view.w = static_cast<int>(stride);
+        view.cstep = stride;
+#if NCNN_BATCH
+        view.nstep = stride;
+#endif
+    }
 }
 
 static uint64_t bank_aligned(uint64_t bytes, uint64_t alignment) noexcept
@@ -343,15 +368,19 @@ static bool bank_storage_layout(ExpertBankPlan_vulkan& plan)
         down_scales = output * bank_groups(intermediate, plan.group_size) * (sizeof(float) + 1);
     }
 
-    // BF16 reads eight values per uvec4. Both banks share one buffer.
-    const uint64_t alignment = plan.dtype == DType::BFloat16 || plan.down_dtype == DType::BFloat16 ? 16 : 4;
+    // QnK projections bind individual expert weights and biases during prefill.
+    const bool qnk = is_qnk_dtype(plan.dtype) && is_qnk_dtype(plan.down_dtype);
+    const bool bf16 = plan.dtype == DType::BFloat16 || plan.down_dtype == DType::BFloat16;
+    const uint64_t alignment = qnk ? plan.alignment : bf16 ? 16
+                                                           : 4;
+    const uint64_t bias_alignment = qnk ? plan.alignment : 4;
     // Reserve a word for shifted reads before aligning the next expert.
     const uint64_t tail = is_qnk_dtype(plan.down_dtype) ? 4 : 0;
     plan.gate_scales = bank_aligned(gate_payload, 4);
-    plan.gate_bias = bank_aligned(plan.gate_scales + gate_scales, 4);
+    plan.gate_bias = bank_aligned(plan.gate_scales + gate_scales, bias_alignment);
     plan.gate_stride = bank_aligned(plan.gate_bias + gate_rows * sizeof(float), alignment);
     plan.down_scales = bank_aligned(down_payload, 4);
-    plan.down_bias = bank_aligned(plan.down_scales + down_scales, 4);
+    plan.down_bias = bank_aligned(plan.down_scales + down_scales, bias_alignment);
     plan.down_stride = bank_aligned(plan.down_bias + output * sizeof(float) + tail, alignment);
     if (!plan.gate_stride || !plan.down_stride || plan.gate_stride > maximum / plan.expert_count
         || plan.down_stride > maximum / plan.expert_count)
@@ -580,16 +609,17 @@ static bool pack_bank_expert(const ExpertBankWeights_vulkan& weights, const Expe
 
 static bool create_bank_pipeline(const std::shared_ptr<VulkanContext>& context, const ncnn::Option& option,
                                  Span<const char> shader, uint32_t format, uint32_t pass,
-                                 std::shared_ptr<ncnn::Pipeline>& output, const char* defines = nullptr, uint64_t variant = 0)
+                                 std::shared_ptr<ncnn::Pipeline>& output, const char* defines = nullptr,
+                                 uint64_t variant = 0, int subgroup = 0, uint32_t threads = 128)
 {
     // Reserve the low keys for dense projections sharing the same shader.
-    const uint64_t key = (128u << 16) | format | (pass << 6) | (option.use_subgroup_ops << 8) | variant;
+    const uint64_t key = (threads << 16) | format | (pass << 6) | (option.use_subgroup_ops << 8) | variant;
     ncnn::vk_specialization_type specs[2];
     specs[0].u32 = format;
     specs[1].u32 = pass;
     const int size = static_cast<int>(shader.size() - 1);
     if (defines)
-        return create_pipeline_prefixed(context, shader.data(), size, defines, option, key, 128, output, specs);
+        return create_pipeline_prefixed(context, shader.data(), size, defines, option, key, threads, output, specs, subgroup);
     return create_pipeline(context, shader.data(), size, option, 0, key, 128, output, specs, 0, 1, 1, true);
 }
 
@@ -649,7 +679,7 @@ Result<ExpertBankPlan_vulkan> ExpertBank_vulkan::plan(Span<const ExpertBankWeigh
 Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const ExpertBankPlan_vulkan& plan,
                                                                      const std::shared_ptr<VulkanContext>& context,
                                                                      ExpertBankLoaderFunc_vulkan loader,
-                                                                     void* userdata)
+                                                                     void* userdata, bool shared)
 {
     if (!context || !loader || plan.expert_count == 0 || plan.physical_size == 0 || plan.storage_size == 0
         || plan.device_index >= static_cast<uint32_t>(ncnn::get_gpu_count())
@@ -673,7 +703,6 @@ Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const Exper
     impl.plan = plan;
     const ncnn::Option option = make_vk_opt(*context);
     const size_t storage_size = static_cast<size_t>(plan.storage_size);
-    impl.allocator = std::unique_ptr<VkWeightAllocator>(new VkWeightAllocator(context->device(), storage_size, plan.physical_size));
 
     const int combine_size = sizeof(expertbank_combine_shader) - 1;
     if (!create_bank_pipeline(context, option, expertbank_shader, bank_weight_format(plan.dtype), 0, impl.gate_up)
@@ -681,8 +710,23 @@ Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const Exper
         || !create_pipeline(context, expertbank_combine_shader, combine_size, option, 0, 0, 128, impl.combine, {}, 0, 1, 1, true))
         return Error{ErrorCode::InternalError, "selected full-resident Expert bank pipeline preparation failed"};
 
+    const auto& gpu = context->device()->info;
+    const auto& limits = gpu.physicalDeviceProperties().limits;
+    const uint32_t subgroup_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    if ((plan.down_dtype == DType::Q4K || plan.down_dtype == DType::Q5K || plan.down_dtype == DType::Q6K)
+        && plan.expert_count >= 8 && plan.intermediate_columns % 256 == 0
+        && supports_subgroup_32(gpu, 256) && (gpu.support_subgroup_ops() & subgroup_ops) == subgroup_ops
+        && limits.maxPerStageDescriptorStorageBuffers >= 8 && limits.maxDescriptorSetStorageBuffers >= 8
+        && limits.maxPushConstantsSize >= 72 && plan.output_columns <= limits.maxComputeWorkGroupCount[0]
+        && plan.output_columns <= static_cast<uint32_t>(std::numeric_limits<int>::max() / 256))
+    {
+        (void)create_bank_pipeline(context, option, expertbank_shader, bank_weight_format(plan.down_dtype), 1,
+                                   impl.down_sum, "#define NCNN_EXPERT_SUM\n", 0, 32, 256);
+    }
+
     VkWeightBatch upload(context);
-    const auto storage = upload.prepare_storage(static_cast<size_t>(plan.storage_size), impl.allocator.get());
+    impl.allocator.reset(new VkWeightAllocator(context->device(), storage_size, plan.physical_size));
+    const auto storage = upload.prepare_storage(storage_size, impl.allocator.get());
     if (storage.size() != plan.storage_size)
         return Error{ErrorCode::InternalError, "cannot allocate selected Expert bank upload storage"};
 
@@ -723,10 +767,58 @@ Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const Exper
         && create_pipeline_prefixed(context, expertbank_combine_shader, combine_size, "#define NCNN_EXPERT_ROUTES\n",
                                     option, 1, 128, impl.group))
     {
-        for (int i = 0; i < 2; ++i)
+        const auto& info = context->device()->info;
+        const uint32_t ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        const bool paired = (plan.dtype != DType::IQ4XS || info.vendor_id() == 0x10de) && supports_subgroup_32(info, 128)
+                            && (info.support_subgroup_ops() & ops) == ops;
+        if (shared && has_flag(context->optimization_flags(), OptimizationVulkanIndexedExperts)
+            && !iq && !mx && plan.output_columns >= 2u * plan.intermediate_columns
+            && plan.output_columns % 8u == 0 && supports_workgroup(info, 128, 12288)
+            && (paired || create_qnk_swiglu_pipe(context, option, impl.swiglu, false, false, 1, plan.activation_limit > 0.f)))
         {
-            const uint32_t shared = words * qnk_prefill_shared_bytes(i ? 32 : 64);
-            if (!supports_workgroup(context->device()->info, 128, shared))
+            // The first tiled projection probes arithmetic on the compute queue.
+            Mutex& mutex = context->command_mutex();
+            mutex.lock();
+            try
+            {
+                impl.fused = paired;
+                for (int i = 0; i < 2; ++i)
+                {
+                    const uint32_t rows = i ? 4 : 8;
+                    if (!create_qnk_projection(context, option, plan.dtype, paired ? 2u : plan.dtype != DType::IQ4XS,
+                                               rows, false, QnkBank, impl.prefill_gate[i])
+                        || !create_qnk_projection(context, option, plan.down_dtype, plan.down_dtype != DType::IQ4XS,
+                                                  rows, false, QnkBank, impl.prefill_down[i]))
+                        break;
+                }
+            }
+            catch (...)
+            {
+                mutex.unlock();
+                throw;
+            }
+            mutex.unlock();
+        }
+        if (impl.prefill_down[1] && plan.output_columns % 64 == 0
+            && has_flag(context->optimization_flags(), OptimizationVulkanBfloat16CoopMatrix)
+            && supports_cm16(info, VK_COMPONENT_TYPE_BFLOAT16_KHR, (2 * 96 + 64) * 16 * sizeof(float)))
+        {
+            ncnn::Option cm = option;
+            cm.use_bf16_storage = true;
+            cm.use_cooperative_matrix = true;
+            cm.use_subgroup_ops = true;
+            const bool wide = info.vendor_id() == 0x10de && supports_workgroup(info, 128, (2 * 128 + 64) * 16 * sizeof(float));
+            impl.cm_rows = wide ? 64 : 32;
+            const char* defines = wide ? "#define NCNN_QNK_CM\n#define NCNN_QNK_CM64\n" : "#define NCNN_QNK_CM\n";
+            const uint64_t variant = UINT64_C(1) << NCNN_MOE_QNK_CM_BIT;
+            if (!create_bank_pipeline(context, cm, qnk_gemm, gate, 0, impl.cm[0], defines, variant, 32)
+                || !create_bank_pipeline(context, cm, qnk_gemm, down, 1, impl.cm[1], defines, variant, 32))
+                impl.cm[0].reset();
+        }
+        for (int i = 0; !shared && i < 2; ++i)
+        {
+            const uint32_t bytes = words * qnk_prefill_shared_bytes(i ? 32 : 64);
+            if (!supports_workgroup(context->device()->info, 128, bytes))
                 continue;
             const char* defines = i ? "#define BN 32u\n#define WN 16u\n" : nullptr;
             if (mx)
@@ -778,55 +870,144 @@ uint32_t ExpertBank_vulkan::record(const ncnn::VkMat& normalized, const ncnn::Vk
         || static_cast<uint64_t>(rows) * (2 * top_k + 1) * sizeof(float) > limits.maxStorageBufferRange)
         return 0;
 
+    const bool indexed = d->fused || d->swiglu;
+    const bool small = d->prefill_down[1] && (route_rows <= 32u * plan.expert_count || !d->prefill_down[0]);
+    const bool ready = indexed ? d->prefill_down[1] != nullptr : d->prefill_down[small] != nullptr;
+    const uint32_t width = indexed ? 8 : (small ? 32 : 64);
+    const uint32_t active = std::min(plan.expert_count, static_cast<uint32_t>(route_rows));
+    uint32_t blocks = 0;
     uint32_t batches = 0;
-    bool small = false;
-    if (rows > 64 && (d->prefill_down[0] || d->prefill_down[1])
-        && (grouped_only || route_rows >= 16u * plan.expert_count)
+    uint32_t ids = 0;
+    if (rows > 64 && ready && (grouped_only || route_rows >= 16u * plan.expert_count)
         && (normalized.offset & 15u) == 0 && (selected.offset & 3u) == 0
         && normalized.cstep == static_cast<size_t>(rows) * normalized.w
         && selected.cstep == static_cast<size_t>(rows) * selected.w)
     {
-        const bool sparse = route_rows <= 32u * plan.expert_count;
-        // One tile per active expert plus one per additional full tile of routes.
-        small = d->prefill_down[1] && (sparse || !d->prefill_down[0]);
-        const uint64_t active = std::min<uint64_t>(route_rows, plan.expert_count);
-        const uint64_t tiles = active + (route_rows - active) / (small ? 32 : 64);
-        if (1 + 3 * tiles + route_rows <= static_cast<uint64_t>(rows) * plan.output_columns)
+        // Each active expert needs a tile plus one per additional full tile.
+        // At most two four-row tiles per short expert precede the route IDs.
+        const uint64_t tiles = active + (route_rows - active) / width;
+        const uint64_t offset = 1 + 3 * tiles + (indexed ? 1 + 6 * active : 0);
+        const uint32_t max_y = limits.maxComputeWorkGroupCount[1];
+        if (offset + route_rows <= static_cast<uint64_t>(rows) * plan.output_columns
+            && (!indexed || (route_rows <= max_y && 2 * active <= max_y)))
+        {
             batches = static_cast<uint32_t>(tiles);
+            ids = static_cast<uint32_t>(offset);
+            const uint64_t max_blocks = active + (route_rows - active) / d->cm_rows;
+            if (d->cm[1] && route_rows >= 16u * plan.expert_count && max_blocks <= max_y
+                && offset + route_rows + 1 + 3 * max_blocks <= static_cast<uint64_t>(rows) * plan.output_columns)
+            {
+                // Short runs also use the four- and eight-row lists. Reserve
+                // fewer extra groups for the remaining 64-row tails.
+                blocks = static_cast<uint32_t>((route_rows + d->cm_rows - 1) / d->cm_rows);
+                if (d->cm_rows == 64)
+                {
+                    const uint32_t extra = route_rows <= 32u * active ? active / 8 : active / 4;
+                    blocks = std::min(static_cast<uint32_t>(max_blocks), blocks + extra);
+                }
+                batches = std::min(batches, 2 * active);
+            }
+        }
     }
     if (grouped_only && !batches)
         return 0;
 
+    const bool sum = rows == 1 && top_k == 8 && d->down_sum;
     ncnn::VkMat intermediate, outputs;
     if (scratch)
     {
         intermediate = scratch->view(VkWorkspace::ExpertIntermediate);
-        outputs = scratch->view(VkWorkspace::ExpertOutputs);
+        if (!sum) outputs = scratch->view(VkWorkspace::ExpertOutputs);
     }
     auto* allocator = d->context->blob_allocator();
     intermediate.create(plan.intermediate_columns, static_cast<int>(route_rows), sizeof(float), allocator);
-    outputs.create(plan.output_columns, static_cast<int>(route_rows), sizeof(float), allocator);
+    if (!sum) outputs.create(plan.output_columns, static_cast<int>(route_rows), sizeof(float), allocator);
     // The next layer reads the combined output after this slot retires.
     ncnn::VkMat destination(plan.output_columns, rows, sizeof(float), allocator);
-    if (intermediate.empty() || outputs.empty() || destination.empty())
+    if (intermediate.empty() || (!sum && outputs.empty()) || destination.empty())
         return 0;
 
     workspace.reserve(workspace.size() + 3);
     workspace.push_back(intermediate);
-    workspace.push_back(outputs);
+    if (!sum) workspace.push_back(outputs);
     workspace.push_back(destination);
 
     if (batches)
     {
         // Combine writes destination only after both GEMMs have read it.
-        ncnn::vk_constant_type params[5];
+        ncnn::vk_constant_type params[6];
         params[0].u32 = top_k;
         params[1].u32 = static_cast<uint32_t>(route_rows);
         params[2].u32 = plan.expert_count;
-        params[3].u32 = small ? 32 : 64;
-        params[4].u32 = 1 + 3 * batches;
+        params[3].u32 = width;
+        params[4].u32 = ids;
+        params[5].u32 = blocks ? d->cm_rows : 0;
         record_dispatch(command, d->group, {selected, destination}, {1, 0}, params, 1);
-
+    }
+    uint32_t dispatches = batches ? 4 : 3;
+    if (batches && indexed)
+    {
+        // The fused gate and up projection assigns both columns to one subgroup.
+        const bool fused = d->fused;
+        dispatches = 7 - fused + (blocks ? 2 : 0);
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const DType type = pass ? plan.down_dtype : plan.dtype;
+            const uint32_t in = pass ? plan.intermediate_columns : plan.input_columns;
+            const uint32_t out = pass ? plan.output_columns : 2u * plan.intermediate_columns;
+            const uint32_t stride = !pass && fused ? plan.intermediate_columns : out;
+            const auto& src = pass ? intermediate : normalized;
+            const auto& dst = !pass && fused ? intermediate : outputs;
+            ncnn::vk_constant_type c[14] = {};
+            c[0].u32 = in;
+            c[1].u32 = out;
+            c[2].u32 = in / 256u;
+            c[3].u32 = ids;
+            c[4].u32 = static_cast<uint32_t>(qnk_block_bytes(type));
+            c[5].u32 = static_cast<uint32_t>(pass ? plan.down_weights : 0);
+            c[6].u32 = static_cast<uint32_t>(pass ? plan.down_stride : plan.gate_stride);
+            c[7].u32 = static_cast<uint32_t>((pass ? plan.down_bias : plan.gate_bias) / 4);
+            c[8].u32 = pass ? 1 : top_k;
+            c[9].f = plan.activation_limit;
+            c[10].u32 = ids + static_cast<uint32_t>(route_rows);
+            c[11].u32 = stride;
+            c[13].u32 = 1;
+            // The GPU walks the short lists after CM takes the large tiles.
+            // Account for the column groups already running in parallel.
+            const auto& pipes = pass ? d->prefill_down : d->prefill_gate;
+            const bool single = type == DType::IQ4XS && (pass || !fused);
+            const uint32_t cols = pipes[0]->local_size_x() / (single ? 32 : 16);
+            const uint32_t columns = (out + cols - 1) / cols;
+            const uint32_t waves = blocks && route_rows <= 32u * active ? 64u : 16u;
+            const uint32_t limit = blocks ? std::max(4u, (waves * d->context->device_parallelism() + columns - 1) / columns)
+                                          : UINT32_MAX;
+            for (int i = 0; i < 2; ++i)
+            {
+                const uint32_t groups = std::min(i ? 2 * active : batches, limit);
+                record_dispatch(command, pipes[i],
+                                {src, d->weights, destination, dst, d->weights},
+                                {1, 1, 1, 0, 1}, c, columns, groups);
+                // The short lists and the matrix tiles partition the routes.
+                // Only the consumer needs a barrier for the complete pass.
+                dst.data->access_flags = 0;
+            }
+            if (blocks)
+                record_dispatch(command, d->cm[pass], {d->weights, src, dst, destination}, {1, 1, 0, 1},
+                                c, out / 64, blocks);
+            dst.data->access_flags = VK_ACCESS_SHADER_WRITE_BIT;
+            if (!pass && !fused)
+            {
+                ncnn::vk_constant_type act[3];
+                act[0].u32 = plan.intermediate_columns;
+                act[1].u32 = static_cast<uint32_t>(route_rows);
+                act[2].f = plan.activation_limit;
+                record_pipeline(command, d->swiglu.get(), {outputs, intermediate, outputs}, {1, 0, 1},
+                                act, plan.intermediate_columns, static_cast<uint32_t>(route_rows));
+            }
+        }
+    }
+    else if (batches)
+    {
         ncnn::VkMat bindings[5] = {d->weights, normalized, intermediate, destination};
         ncnn::vk_constant_type constants[12];
         constants[0].u32 = 2 * plan.intermediate_columns;
@@ -865,7 +1046,7 @@ uint32_t ExpertBank_vulkan::record(const ncnn::VkMat& normalized, const ncnn::Vk
     }
     else
     {
-        ncnn::vk_constant_type constants[17];
+        ncnn::vk_constant_type constants[18];
         constants[0].u32 = plan.input_columns;
         constants[1].u32 = plan.intermediate_columns;
         constants[2].u32 = plan.output_columns;
@@ -890,9 +1071,19 @@ uint32_t ExpertBank_vulkan::record(const ncnn::VkMat& normalized, const ncnn::Vk
         const ncnn::VkMat& grid = d->context->iq_grids();
         const ncnn::VkMat& lut = grid.empty() ? normalized : grid;
         record_dispatch(command, d->gate_up, {normalized, d->weights, selected, intermediate, lut},
-                        {1, 1, 1, 0, 1}, constants, (plan.intermediate_columns + 3) / 4, top_k, rows);
+                        {1, 1, 1, 0, 1}, {constants, 17}, (plan.intermediate_columns + 3) / 4, top_k, rows);
+        if (sum)
+        {
+            constants[17].u32 = (shared ? 1u : 0u) | (residual ? 2u : 0u);
+            record_dispatch(command, d->down_sum,
+                            {intermediate, d->weights, selected, destination, lut, validation,
+                             shared ? *shared : normalized, residual ? *residual : normalized},
+                            {1, 1, 1, 0, 1, 0, 1, 1}, constants, plan.output_columns);
+            combined = destination;
+            return 2;
+        }
         record_dispatch(command, d->down, {intermediate, d->weights, selected, outputs, lut},
-                        {1, 1, 1, 0, 1}, constants, (plan.output_columns + 3) / 4, top_k, rows);
+                        {1, 1, 1, 0, 1}, {constants, 17}, (plan.output_columns + 3) / 4, top_k, rows);
     }
 
     ncnn::vk_constant_type constants[6];
@@ -906,7 +1097,7 @@ uint32_t ExpertBank_vulkan::record(const ncnn::VkMat& normalized, const ncnn::Vk
                     {outputs, selected, destination, validation, shared ? *shared : outputs, residual ? *residual : outputs},
                     {1, 1, 0, 0, 1, 1}, constants, plan.output_columns, rows);
     combined = destination;
-    return batches ? 4 : 3;
+    return dispatches;
 }
 
 } // namespace moe

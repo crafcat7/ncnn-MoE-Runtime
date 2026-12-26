@@ -15,6 +15,7 @@ layout(push_constant) uniform parameter
     uint experts;
     uint tile_size;
     uint ids;
+    uint cm_rows;
 }
 p;
 
@@ -41,20 +42,61 @@ void main()
     {
         uint first = 0u;
         uint count = 0u;
+        uint short_count = 0u;
+        uint blocks = 0u;
         for (uint expert = 0u; expert < p.experts; ++expert)
         {
             const uint size = offsets[expert];
             offsets[expert] = first;
-            for (uint j = 0u; j < size; j += p.tile_size)
+            // Atomic scatter can permute rows. Use one reduction per expert
+            // so a different row landing in the tail cannot change its math.
+            uint j = 0u;
+            if (p.cm_rows != 0u && size >= 16u)
             {
-                tiles[1u + 3u * count] = expert;
-                tiles[2u + 3u * count] = p.ids + first + j;
-                tiles[3u + 3u * count] = min(size - j, p.tile_size);
-                ++count;
+                // Adjacent panels share one set of dequantized weights.
+                for (; j < size; j += p.cm_rows)
+                {
+                    const uint t = p.ids + p.routes + 1u + 3u * blocks++;
+                    tiles[t] = expert;
+                    tiles[t + 1u] = p.ids + first + j;
+                    tiles[t + 2u] = min(size - j, p.cm_rows);
+                }
+            }
+            // Paired projections can share one eight-row tile for 5-7 tokens.
+#if ncnn_vendorID == 0x10de && ncnn_subgroupSize == 32 && ncnn_subgroup_arithmetic
+            const bool narrow = p.tile_size == 8u && size <= 4u;
+            const bool duplicate = false;
+#else
+            const bool narrow = p.tile_size == 8u && size < 8u;
+            const bool duplicate = narrow && size == 1u;
+#endif
+            const uint width = narrow ? 4u : p.tile_size;
+            for (; j < size; j += width)
+            {
+                uint t;
+                if (narrow)
+                    t = p.ids - 1u - 3u * (++short_count);
+                else
+                    t = 1u + 3u * count++;
+                // The two projections can use different single-row reductions.
+                if (duplicate)
+                {
+                    const uint single = 1u + 3u * count++;
+                    tiles[single] = expert;
+                    tiles[single + 1u] = p.ids + first;
+                    tiles[single + 2u] = 0u;
+                }
+                tiles[t] = expert;
+                tiles[t + 1u] = p.ids + first + j;
+                tiles[t + 2u] = duplicate ? 0u : min(size - j, width);
             }
             first += size;
         }
         tiles[0] = count;
+        if (p.tile_size == 8u)
+            tiles[p.ids - 1u] = short_count;
+        if (p.cm_rows != 0u)
+            tiles[p.ids + p.routes] = blocks;
     }
     barrier();
 

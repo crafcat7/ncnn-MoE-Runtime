@@ -1702,7 +1702,8 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                                                 uint64_t optimization_flags,
                                                                 bool interleaved_gate_up_rows,
                                                                 VkWeightBatch* upload_batch,
-                                                                bool allow_decode_prefill)
+                                                                bool allow_decode_prefill,
+                                                                const ncnn::VkMat* views)
 {
     const auto supported_dtype = [](DType dtype) {
         return dtype == DType::Int4 || is_qnk_dtype(dtype) || dtype == DType::MxFp4
@@ -1748,6 +1749,8 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
 
     Implementation& implementation = *owner;
     implementation.device_index = vulkan_device_index;
+    if (views && up && !fuse_gate_up)
+        return {};
     if (fuse_gate_up)
     {
         implementation.gate_up = QnkLinear_vulkan::create_with_allocator(gate_up,
@@ -1760,8 +1763,8 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                                                          1,
                                                                          up,
                                                                          upload_batch,
-                                                                         allow_decode_prefill);
-        if (upload_batch && !implementation.gate_up)
+                                                                         allow_decode_prefill, false, views);
+        if ((upload_batch || views) && !implementation.gate_up)
             return {};
         fuse_gate_up = static_cast<bool>(implementation.gate_up);
     }
@@ -1777,7 +1780,7 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                                                          1,
                                                                          nullptr,
                                                                          upload_batch,
-                                                                         allow_decode_prefill);
+                                                                         allow_decode_prefill, false, views);
     }
     implementation.down = QnkLinear_vulkan::create_with_allocator(down,
                                                                   down_bias,
@@ -1789,7 +1792,7 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                                                   1,
                                                                   nullptr,
                                                                   upload_batch,
-                                                                  allow_decode_prefill);
+                                                                  allow_decode_prefill, false, views ? views + 1 : nullptr);
     if (up && !fuse_gate_up)
     {
         implementation.up = QnkLinear_vulkan::create_with_allocator(*up,
@@ -1826,8 +1829,8 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                                           ? 0.0f
                                           : activation_limit;
     implementation.activation = activation;
-    implementation.interleave_gate_up_rows = fuse_gate_up ? false
-                                                          : (gate_up.qnk_interleave_rows || interleaved_gate_up_rows);
+    // The bank stores adjacent gate and up rows even for separate tensors.
+    implementation.interleave_gate_up_rows = views || (!fuse_gate_up && (gate_up.qnk_interleave_rows || interleaved_gate_up_rows));
     const uint32_t act_code = activation == ExpertActivation::GptOssSwiGlu ? 0u
                               : activation == ExpertActivation::GeluTanh   ? 3u
                               : activation == ExpertActivation::Relu2      ? 4u

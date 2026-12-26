@@ -198,7 +198,8 @@ private:
                                                                             uint64_t optimization_flags,
                                                                             bool interleaved_gate_up_rows = false,
                                                                             VkWeightBatch* upload_batch = nullptr,
-                                                                            bool allow_decode_prefill = false);
+                                                                            bool allow_decode_prefill = false,
+                                                                            const ncnn::VkMat* views = nullptr);
     NCNN_MOE_NODISCARD static bool forward_batch(Span<const QnkExpert_vulkan*> experts,
                                                  Span<const ActivationBuffer*> inputs,
                                                  Span<ActivationBuffer*> outputs);
