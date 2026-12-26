@@ -648,4 +648,11 @@ void main()
         uint copy = column / p.hidden;
         output_data[index] = a[index] + b[row * p.hidden + column % p.hidden] * c[row * p.copies + copy];
     }
+    else if (p.mode == 9u)
+    {
+        // Read the mapped embedding once for all residual branches.
+        const float value = a[index];
+        for (uint copy = 0u; copy < p.copies; ++copy)
+            output_data[(row * p.copies + copy) * p.hidden + column] = value;
+    }
 }

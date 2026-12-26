@@ -618,6 +618,15 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
         if (!ok)
             return {};
     }
+    else if (impl.layer_id == 0 && impl.copies > 1)
+    {
+        Mutex& command_mutex = impl.context->command_mutex();
+        command_mutex.lock();
+        impl.pipeline = residual_pipeline(impl.context, impl.opt, 0xfffffffeU);
+        command_mutex.unlock();
+        if (!impl.pipeline)
+            return {};
+    }
 
     return result;
 }
@@ -999,11 +1008,18 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             }
             else
             {
-                if (!fill_staging_upload(initial_hidden, slot.upload, slot.staging_allocator)
-                    || !record_mapped_act_upload(slot.upload, input, cmd, impl.context->device(), impl.opt, DType::Float32))
-                {
+                if (!fill_staging_upload(initial_hidden, slot.upload, slot.staging_allocator))
                     return fail("initial activation upload");
+                if (impl.copies > 1 && initial_hidden.columns() == impl.hidden)
+                {
+                    if (!impl.pipeline || !residual_allocate(input, impl.hidden * impl.copies, slot.upload.h, impl.context))
+                        return fail("initial activation expansion");
+                    const auto& src = slot.upload;
+                    residual_record(impl.pipeline.get(), 9, impl.hidden, impl.copies, src.h, impl.hidden, 0, 0,
+                                    {src, src, src, src, src, input, src}, cmd);
                 }
+                else if (!record_mapped_act_upload(slot.upload, input, cmd, impl.context->device(), impl.opt, DType::Float32))
+                    return fail("initial activation upload");
                 ++uploads;
             }
 

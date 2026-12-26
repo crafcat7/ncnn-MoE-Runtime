@@ -1273,7 +1273,10 @@ Result<void> Forward::run(const PromptRows* prompt, const uint64_t* host_slot)
     else
         forward_embedding(weights.at(model.token_embedding), input_ids, hidden, desc.embed_scale);
     const Span<const uint8_t> vision_mask = mark_vision ? Span<const uint8_t>(work.vision_mask) : Span<const uint8_t>();
-    hyper_connection_expand(hidden, desc.hyper_connection_multiplier, work.staged_output);
+    // The first gated Vulkan layer can broadcast one embedding per token
+    // directly from the upload buffer.
+    if (!gpu_chain || rows == 1 || first || speculative || (!model.gpu_segments.empty() && model.gpu_segments[0]))
+        hyper_connection_expand(hidden, desc.hyper_connection_multiplier, work.staged_output);
     positions = batch ? Span<const uint64_t>(work.attention_positions) : Span<const uint64_t>(&entries.front().position_offset, 1);
     if (first)
     {
