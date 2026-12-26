@@ -1654,7 +1654,7 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_hea
 bool GatedResidualLayer_vulkan::forward(const ActivationBuffer&, Span<const int32_t>, uint64_t, LayerCache&,
                                         const ExpertDispatchOptions&, ExpertDispatchPlan&,
                                         GatedResidualWorkspace_vulkan&, std::string&,
-                                        Span<const int64_t>, ActivationBuffer*, bool, const ExpertBank_vulkan*) const
+                                        Span<const int64_t>, ActivationBuffer*, bool, bool) const
 {
     return false;
 }

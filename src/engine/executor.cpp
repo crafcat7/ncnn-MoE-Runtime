@@ -626,17 +626,19 @@ Result<void> Forward::attention(const CompiledLayerPlan& layer, Span<const int64
         ActivationBuffer* host_input = hybrid_experts && host_layer && !host_expert_gpu_offload_eligible(model, moe, rows, id)
                                            ? &layer_state.normalized
                                            : nullptr;
-        const ExpertBank_vulkan* bank = !host_layer && id < model.gpu_expert_banks.size()
-                                            ? model.gpu_expert_banks[id].get()
-                                            : nullptr;
         std::string device_error;
         if (!fused->forward(hidden, input_ids, position_offset, state.layers[id], options,
                             layer_state.dispatch_plan, state.gated_residual_layer, device_error,
-                            mrope_positions, host_input, false, bank))
+                            mrope_positions, host_input))
             return Error{ErrorCode::InternalError, "continuous gated residual Vulkan layer " + std::to_string(id) + " execution failed: " + device_error};
-        if (state.gated_residual_layer.combined())
+        bool combined = state.gated_residual_layer.combined();
+#if NCNN_MOE_WITH_VULKAN
+        if (!combined && rows == 1 && !host_layer)
+            combined = state.gated_residual_layer.try_cached(layer, layer_state.dispatch_plan);
+#endif
+        if (combined)
         {
-            // The bank already ran the router, both FFNs and the combine.
+            // The bank or cached experts recorded both FFNs and the combine.
             const size_t assignments = rows * moe.top_k;
             entries.front().statistics->expert_assignments += assignments;
             entries.front().statistics->expert_gpu_routes += assignments;
@@ -1261,7 +1263,12 @@ Result<void> Forward::run(const PromptRows* prompt, const uint64_t* host_slot)
 
 #if NCNN_MOE_WITH_VULKAN
     if (gpu_chain)
-        state.gated_residual_layer.prepare(model, static_cast<uint32_t>(rows));
+    {
+        // A single-row prefill tail still carries the reserved host slot.
+        const bool decode = rows == 1 && position_offset && !host_slot && !prompt
+                            && want_logits && !last_only && !speculative;
+        state.gated_residual_layer.prepare(model, static_cast<uint32_t>(rows), decode);
+    }
 #endif
     if (!want_logits)
         work.logits.clear();

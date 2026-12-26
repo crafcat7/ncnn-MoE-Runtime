@@ -411,6 +411,7 @@ private:
     void recycle_entries();
     std::shared_ptr<Entry> create_entry(const PendingAdmission& admission);
     bool install_entry_locked(const PendingAdmission& admission, const std::shared_ptr<Entry>& entry);
+    friend class GatedResidualWorkspace_vulkan;
     std::shared_ptr<Entry> find_entry_locked(StringView key) const;
     void touch_locked(Entry& entry);
 

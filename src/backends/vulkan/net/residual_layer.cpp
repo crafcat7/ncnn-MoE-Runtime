@@ -2,6 +2,7 @@
 
 #include "backends/vulkan/core/context.h"
 #include "backends/vulkan/core/tensor.h"
+#include "backends/vulkan/expert/backend.h"
 #include "backends/vulkan/expert/bank.h"
 #include "backends/vulkan/expert/shared_ffn.h"
 #include "backends/vulkan/layer/gateddeltanet_vulkan.h"
@@ -26,6 +27,7 @@
 #include <pipeline.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -298,18 +300,74 @@ public:
         }
     };
 
-    WorkSlot slots[2];
-    uint32_t active_slot = 0;
-    VkTransferLease inflight_lease;
-
-    bool wait_inflight()
+    // Up to three recurrent layers can precede the attention layer or
+    // streaming router that closes a single decode command.
+    struct CommandSlot
     {
-        if (!inflight_lease.valid())
-            return true;
-        const int ret = wait_cmd(*inflight_lease.slot().command, context->device());
-        inflight_lease.release();
-        slots[active_slot ^ 1u].clear();
+        WorkSlot tail;
+        std::array<WorkSlot, 3> prefix;
+        unsigned count = 0;
+
+        void clear() noexcept
+        {
+            tail.clear();
+            while (count)
+                prefix[--count].clear();
+        }
+
+        void mark_submit_failed() noexcept
+        {
+            for (unsigned i = 0; i < count; ++i)
+                prefix[i].delta.mark_submit_failed();
+        }
+    };
+
+    CommandSlot slots[2];
+    VkTransferLease recording;
+    VulkanExpertBackend* backend = nullptr;
+    VulkanExpertBackend::DeviceWork cached;
+    std::vector<VulkanExpertBackend::Selection> pins;
+    uint32_t active_slot = 0;
+    bool decode = false;
+    Span<const std::shared_ptr<ExpertBank_vulkan>> banks;
+    size_t async_end = 0;
+    VkTransferLease inflight_lease;
+    VkQueue queue = VK_NULL_HANDLE;
+
+    bool wait_inflight(bool keep_queue = false, ncnn::VkCompute* current = nullptr)
+    {
+        int ret = 0;
+        if (inflight_lease.valid())
+        {
+            ret = wait_cmd(*inflight_lease.slot().command, context->device(), queue);
+            inflight_lease.release();
+            auto& done = slots[active_slot ^ 1u];
+            if (ret)
+                done.mark_submit_failed();
+            done.clear();
+        }
+        // Retire the previous slot while the streaming router runs. Keep
+        // the borrowed queue until both commands have completed.
+        if (current && wait_cmd(*current, context->device(), queue) != 0)
+            ret = -1;
+        if (queue && !keep_queue)
+        {
+            const auto* dev = context->device();
+            dev->reclaim_queue(dev->info.compute_queue_family_index(), queue);
+            queue = VK_NULL_HANDLE;
+        }
         return ret == 0;
+    }
+
+    bool validate()
+    {
+        if (!wait_inflight())
+            return false;
+        if (validation.empty())
+            return true;
+
+        return validation.allocator->invalidate(validation.data) == 0
+               && *static_cast<const uint32_t*>(validation.mapped_ptr()) == 0;
     }
 
     bool record_hidden(ncnn::VkMat& result,
@@ -344,6 +402,8 @@ public:
     void clear()
     {
         pending_dispatches = 0;
+        cached.storage.clear();
+        cached.results.clear();
         normalized.reset();
         shared.reset();
         combined.release();
@@ -376,12 +436,20 @@ void GatedResidualWorkspace_vulkan::reset()
         Mutex& command_mutex = context->command_mutex();
         command_mutex.lock();
         (void)d->wait_inflight();
+        d->recording.release();
         d->slots[d->active_slot].clear();
         d->validation.release();
         d->clear();
+        d->cached.phases.clear();
+        d->cached.views.clear();
         command_mutex.unlock();
     }
+    d->pins.clear();
+    d->backend = nullptr;
     d->active_slot = 0;
+    d->decode = false;
+    d->banks = {};
+    d->async_end = 0;
     d->layer_plans = {};
     d->post.reset();
     d->combiner.reset();
@@ -390,11 +458,37 @@ void GatedResidualWorkspace_vulkan::reset()
 
 constexpr uint32_t GatedResidualWorkspace_vulkan::direct_bank_rows;
 
-void GatedResidualWorkspace_vulkan::prepare(const CompiledModel& model, uint32_t rows)
+void GatedResidualWorkspace_vulkan::prepare(const CompiledModel& model, uint32_t rows, bool decode)
 {
+    // The model owns the backend for the duration of this forward pass.
+    const bool single = decode && model.opt.num_concurrent_sessions <= 1;
+    d->backend = nullptr;
+    if (single && model.resident_bank_layers < model.net.layer_plans.size()
+        && !has_flag(model.opt.flags, OptionDisableGpuExpertExecution)
+        && !has_flag(model.opt.flags, OptionRouterPrediction))
+    {
+        d->backend = dynamic_cast<VulkanExpertBackend*>(model.expert_backend.get());
+        if (d->backend)
+            d->pins.reserve(VulkanExpertBackend::group_size);
+    }
+
+    d->decode = decode;
     d->usage = {};
     d->layer_plans = {};
-    if (model.gpu_expert_banks.empty() || !has_flag(model.opt.optimization_flags, OptimizationVulkanPackedSubmission))
+    // Small prompt batches keep their ordinary per-expert views.
+    d->banks = {};
+    d->async_end = 0;
+    if (model.gpu_expert_banks.empty() || (model.resident_bank_layers && !decode && !grouped_bank_rows(rows)))
+        return;
+    d->banks = model.gpu_expert_banks;
+    if (single)
+    {
+        d->async_end = d->banks.size();
+        // The first streaming router can finish the preceding command.
+        if (model.resident_bank_layers && d->async_end < model.net.layer_plans.size())
+            ++d->async_end;
+    }
+    if (!has_flag(model.opt.optimization_flags, OptimizationVulkanPackedSubmission))
         return;
     // Each session owns its descriptor headers. reset() has drained both
     // slots before a shape change can replace the cached plans.
@@ -402,6 +496,118 @@ void GatedResidualWorkspace_vulkan::prepare(const CompiledModel& model, uint32_t
     if (plans.empty() || plans.front().rows != rows)
         VkWorkspacePlan::create_moe(model, rows, plans);
     d->layer_plans = plans;
+}
+
+// Keep an all-hit decode in the next layer's command. A miss leaves the
+// original device input and route plan intact for the streaming scheduler.
+bool GatedResidualWorkspace_vulkan::try_cached(const CompiledLayerPlan& layer, const ExpertDispatchPlan& routes)
+{
+    const auto& batches = routes.batches;
+    auto* backend = d->backend;
+    if (!backend || layer.expert_backend != ExecutionBackend::Vulkan || backend->vulkan_context != d->context
+        || !d->normalized || !d->combiner || (layer.moe.has_shared_expert && !d->shared)
+        || batches.empty() || batches.size() > VulkanExpertBackend::group_size || batches.size() != routes.assignment_count
+        || d->recording.valid() || d->inflight_lease.valid())
+        return false;
+
+    const auto* input = d->normalized->value();
+    if (!input || input->dims != 2 || input->h != 1
+        || (input->buffer_offset() & 15u) || input->elempack != 1 || input->elemsize != sizeof(float))
+        return false;
+
+    auto& work = d->cached;
+    auto& pins = d->pins;
+    const uint32_t width = d->normalized->columns();
+    backend->mutex.lock();
+    if (backend->foreground_depth && backend->execution_pending.empty())
+    {
+        for (size_t i = 0; i < batches.size(); ++i)
+        {
+            const auto& batch = batches[i];
+            if (batch.expert_id >= layer.moe.experts.size() || batch.routes.size() != 1 || batch.routes[0].token_index)
+                break;
+            auto entry = backend->find_entry_locked(layer.moe.experts[batch.expert_id].cache_key);
+            if (!entry || !entry->qnk_operation)
+                break;
+            pins.push_back({i, std::move(entry)});
+        }
+    }
+    backend->mutex.unlock();
+    // record_grouped checks every projection against the first expert.
+    if (pins.size() != batches.size() || pins.front().entry->qnk_operation->input_columns() != width
+        || pins.front().entry->qnk_operation->output_columns() != width)
+    {
+        pins.clear();
+        // Return the previous group's scratch before the streaming path
+        // reserves space for a different set of experts.
+        if (!work.phases.empty())
+        {
+            Mutex& mutex = d->context->command_mutex();
+            mutex.lock();
+            work.phases.clear();
+            work.views.clear();
+            mutex.unlock();
+        }
+        return false;
+    }
+
+    // The cache pins outlive the command. Never hold the cache lock while
+    // recording or release the last operator owner under the command lock.
+    work.results.resize(batches.size());
+    auto transfer = d->context->acquire_transfer_slot();
+    auto& slot = transfer.slot();
+    Mutex& command_mutex = d->context->command_mutex();
+    command_mutex.lock();
+    try
+    {
+        auto& cmd = *slot.command;
+        uint64_t dispatches = 0;
+        uint64_t combine = 0;
+        ncnn::VkMat output;
+        d->normalized->prepare_read();
+        if (d->shared) d->shared->prepare_read();
+        if ((!slot.command_used || cmd.reset() == 0)
+            && backend->record_grouped(work, pins, *input, cmd, dispatches) && dispatches)
+        {
+            MoeCombineDeviceInput_vulkan views[VulkanExpertBackend::group_size];
+            for (size_t i = 0; i < batches.size(); ++i)
+                views[i] = {&work.results[i].value, batches[i].routes};
+            if (d->combiner->record_device_inputs({views, batches.size()}, 1, width, output, cmd, work.storage,
+                                                  d->shared ? d->shared->value() : nullptr, &combine))
+            {
+                d->combined = std::move(output);
+                d->pending_dispatches = dispatches + combine;
+                d->recording = std::move(transfer);
+            }
+        }
+        slot.command_used = true;
+        if (!d->recording.valid())
+        {
+            (void)cmd.reset();
+            work.storage.clear();
+            work.phases.clear();
+            work.views.clear();
+            work.results.clear();
+        }
+    }
+    catch (...)
+    {
+        (void)slot.command->reset();
+        command_mutex.unlock();
+        throw;
+    }
+    command_mutex.unlock();
+    if (!d->recording.valid())
+    {
+        pins.clear();
+        return false;
+    }
+
+    backend->mutex.lock();
+    for (const auto& item : pins)
+        backend->touch_locked(*item.entry);
+    backend->mutex.unlock();
+    return true;
 }
 
 VkWorkspaceUsage GatedResidualWorkspace_vulkan::submission_usage() const noexcept
@@ -467,7 +673,7 @@ public:
     std::shared_ptr<QsaAttention_vulkan> qsa;
     std::shared_ptr<Router_vulkan> router;
     std::shared_ptr<SharedFfn_vulkan> shared_ffn;
-    bool async_decode = false;
+    bool async = false;
     bool packed = false;
     std::shared_ptr<MoeCombine_vulkan> combiner;
     // PLE key/value projections select the FP8 or Qn_K operator per weight, so a
@@ -536,10 +742,9 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
     impl.context = impl.attention_hyper->context();
     impl.opt = impl.attention_hyper->option();
     impl.packed = has_flag(model.opt.optimization_flags, OptimizationVulkanPackedSubmission);
-    // Overlap recording only when both transfer slots belong to one session
-    // and successive submissions use the same compute queue.
-    impl.async_decode = model.opt.num_concurrent_sessions <= 1 && !impl.ple.enabled()
-                        && impl.context->device()->info.compute_queue_count() == 1;
+    // A single queue already orders submissions without an explicit lease.
+    impl.async = model.opt.num_concurrent_sessions <= 1
+                 && impl.context->device()->info.compute_queue_count() == 1;
     if (layer.attention.kind == AttentionKind::GatedDeltaNet)
         impl.delta = model.operators.at(layer.attention.gated_delta_vulkan_operator).gated_delta;
     else
@@ -930,19 +1135,28 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                                         std::string& error,
                                         Span<const int64_t> mrope_positions,
                                         ActivationBuffer* host_input,
-                                        bool attn_only,
-                                        const ExpertBank_vulkan* bank) const
+                                        bool attn_only, bool last_only) const
 {
     error.clear();
     const auto fail = [&](const char* stage) { error = stage; return false; };
     const auto& impl = *d;
     auto& previous = *workspace.d;
     const bool has_previous = static_cast<bool>(previous.context);
+    const bool ple = impl.ple.enabled();
+    const auto* bank = impl.layer_id < previous.banks.size() ? previous.banks[impl.layer_id].get() : nullptr;
+    const bool direct = bank && tokens.size() <= GatedResidualWorkspace_vulkan::direct_bank_rows;
+    // The first streaming router drains the borrowed queue before its CPU lookup.
+    const bool chain = impl.layer_id + 1 < previous.async_end;
+    bool defer_wait = direct && (impl.async || chain) && !host_input
+                      && previous.pending.empty() && previous.pins.empty()
+                      && !cache.transaction.active && !cache.transaction.window;
 
     auto& packed = previous.packed;
     auto& history = previous.history;
-    if (impl.ple.enabled())
+    if (ple)
     {
+        // The first upload initializes the convolution state synchronously.
+        defer_wait = defer_wait && previous.decode && cache.ple_device_state;
         if (!cache.ple)
             cache.ple.reset(new PleCache);
         if ((!cache.ple_device_state && !cache.ple->convolution.empty())
@@ -951,7 +1165,14 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
         history.resize(impl.ple.ngram_size - 1);
     }
 
-    auto transfer = impl.context->acquire_transfer_slot();
+    // Only the last layer submits the command and publishes recurrent state.
+    const uint32_t slot_index = previous.active_slot;
+    auto& batch = previous.slots[slot_index];
+    const bool append = previous.recording.valid();
+    const bool extend = defer_wait && impl.delta && !ple && !impl.packed && !attn_only
+                        && tokens.size() == 1 && chain
+                        && batch.count < batch.prefix.size();
+    auto transfer = append ? std::move(previous.recording) : impl.context->acquire_transfer_slot();
     auto& slot = transfer.slot();
     const auto previous_post = previous.post;
     const auto previous_combiner = previous.combiner;
@@ -959,13 +1180,14 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     auto ple_state = cache.ple_device_state;
     Mutex& command_mutex = impl.context->command_mutex();
     command_mutex.lock();
-    GatedResidualWorkspace_vulkan::Implementation::WorkSlot& cur = previous.slots[previous.active_slot];
-    const uint32_t slot_index = previous.active_slot;
+    auto& cur = extend ? batch.prefix[batch.count] : batch.tail;
+    if (extend)
+        ++batch.count;
     bool ok = false;
     try
     {
         ok = [&]() -> bool {
-            if (slot.command_used && slot.command->reset() != 0)
+            if (!append && slot.command_used && slot.command->reset() != 0)
                 return fail("command buffer reset");
             slot.command_used = true;
             auto& cmd = *slot.command;
@@ -985,7 +1207,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 total.planned_bytes = std::max(total.planned_bytes, usage.planned_bytes);
                 total.bound_bytes = std::max(total.bound_bytes, usage.bound_bytes);
                 total.segments = std::max(total.segments, usage.segments);
-                total.moe_peak_bytes = std::max(total.moe_peak_bytes, usage.bound_bytes + previous.slots[slot_index ^ 1u].fixed.usage.bound_bytes);
+                total.moe_peak_bytes = std::max(total.moe_peak_bytes, usage.bound_bytes + previous.slots[slot_index ^ 1u].tail.fixed.usage.bound_bytes);
                 ++total.moe_layers;
                 if (!scratch) ++total.moe_fallbacks;
             }
@@ -1003,7 +1225,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             if (has_previous)
             {
                 if (!previous.record_hidden(input, cmd, buffers, uploads, cross_normalized,
-                                            impl.ple.enabled() ? nullptr : impl.attention_hyper.get()))
+                                            ple ? nullptr : impl.attention_hyper.get()))
                     return fail("previous FFN combine and residual");
             }
             else
@@ -1025,7 +1247,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
 
             const uint64_t old_ple_bytes = ple_state ? ple_state->allocated_bytes() : 0;
             uint32_t next_slot = 0;
-            if (impl.ple.enabled())
+            if (ple)
             {
                 if (input.h != static_cast<int>(tokens.size()))
                     return fail("PLE token count");
@@ -1185,26 +1407,54 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 return fail("QSA recording");
             }
 
-            // MTP draft context appends only record Attention and commit its cache
-            // before the FFN half of the chain.
-            if (attn_only)
-            {
-                if (submit_wait(cmd, impl.context->device()) != 0)
+            const auto commit = [&]() {
+                for (unsigned i = 0; i < batch.count; ++i)
                 {
-                    if (impl.delta)
-                        cur.delta.mark_submit_failed();
-                    cache.vulkan_attention_state_unknown = true;
-                    return fail("Vulkan command submission");
-                }
-                if (!previous.wait_inflight())
-                {
-                    if (impl.delta)
-                        cur.delta.mark_submit_failed();
-                    cache.vulkan_attention_state_unknown = true;
-                    return fail("previous command wait");
+                    if (!batch.prefix[i].delta.commit())
+                        return false;
                 }
                 if (impl.delta ? !cur.delta.commit() : !cur.qsa.commit())
+                    return false;
+
+                if (ple)
+                {
+                    ple_state->d->slot = next_slot;
+                    cache.ple_device_state = ple_state;
+                    cache.ple_token_history.swap(history);
+                    cache.ple->first_slot = next_slot;
+                    cache.device_allocated_size += ple_state->allocated_bytes() - old_ple_bytes;
+                    if (cache.transaction.active && !cache.transaction.window)
+                    {
+                        ple_state->d->tx_recorded_rows += tokens.size();
+                        for (size_t row = 0; row < tokens.size(); ++row)
+                            record_ple_cache_row(cache);
+                    }
+                    // With a verification window the per-row snapshots were recorded while
+                    // the rows were dispatched; the window history is restored at commit.
+                }
+                return true;
+            };
+
+            // MTP draft context appends and intermediate prompt tails have
+            // no consumer for the last FFN. Drain and validate earlier banks.
+            if (attn_only)
+            {
+                int ret = cmd.submit(previous.queue);
+                if (!ret)
+                    ret = wait_cmd(cmd, impl.context->device(), previous.queue);
+                if (ret || !previous.validate())
+                {
+                    batch.mark_submit_failed();
+                    if (impl.delta) cur.delta.mark_submit_failed();
+                    if (ple_state) ple_state->d->valid = false;
+                    cache.vulkan_attention_state_unknown = true;
+                    return fail("attention submission or route validation");
+                }
+                if (!commit())
+                {
+                    cache.vulkan_attention_state_unknown = true;
                     return fail("attention cache commit");
+                }
                 previous.clear();
                 auto& counters = impl.context->runtime_state();
                 ++counters.compute_submissions;
@@ -1219,7 +1469,12 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 || !impl.ffn_hyper->record_pre(residual, normalized, ffn_inject, cmd, buffers, ffn_normalized))
                 return fail("attention post or FFN pre");
 
-            if (!impl.router->record(normalized, options, cur.router, cmd, scratch))
+            // Streaming layers consume the route table on the host. Write
+            // directly to staging unless the final FFN needs a cropped row.
+            const bool mapped = !bank && (!last_only || tokens.size() == 1);
+            if (mapped && !prepare_staging_batch(slot.download, tokens.size(), Router_vulkan::selected_columns(options.top_k), slot.staging_allocator))
+                return fail("route metadata staging");
+            if (!impl.router->record(normalized, options, cur.router, cmd, scratch, mapped ? &slot.download : nullptr))
                 return fail("GPU router");
             ncnn::VkMat shared_output;
             FfnRecordStatistics_vulkan shared_stats;
@@ -1228,6 +1483,19 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                                             nullptr, nullptr, &cur.router.shared_gate_logits))
                 return fail("shared FFN recording");
 
+            // Preserve the full attention, router and shared FFN tiles. Only
+            // the final token needs routed experts for last-token logits.
+            if (last_only)
+            {
+                for (auto* mat : {&normalized, &residual, &ffn_inject, &cur.router.selected, &shared_output})
+                {
+                    if (mat->empty())
+                        continue;
+                    *mat = aligned_row_view(*mat, tokens.size() - 1, 1, cmd, impl.opt, impl.context, buffers);
+                    if (mat->empty())
+                        return fail("final FFN row");
+                }
+            }
             // All layers in this session OR invalid routes into one mapped word.
             if (bank && previous.validation.empty())
             {
@@ -1235,18 +1503,17 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 if (!fill_staging_values(&zero, 1, sizeof(zero), previous.validation, impl.context->staging_allocator()))
                     return fail("Expert bank validation");
             }
-            const bool decode = bank && tokens.size() <= GatedResidualWorkspace_vulkan::direct_bank_rows;
             const ncnn::VkMat* shared = impl.shared_ffn ? &shared_output : nullptr;
             ncnn::VkMat combined;
             // A failed packed binding needs the attention buffers to retire
             // before the expert allocations. Otherwise keep both in one command.
-            const bool split = bank && !decode && impl.packed && !scratch;
+            const bool split = bank && !direct && impl.packed && !scratch;
             uint32_t bank_dispatches = 0;
             if (bank && !split)
             {
                 bank_dispatches = bank->record(normalized, cur.router.selected, options.top_k, combined,
-                                               previous.validation, cmd, buffers, shared, nullptr, !decode, scratch);
-                if (!bank_dispatches && decode)
+                                               previous.validation, cmd, buffers, shared, nullptr, !direct, scratch);
+                if (!bank_dispatches && direct)
                     return fail("Expert bank recording");
             }
 
@@ -1263,54 +1530,64 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
 
             const uint32_t selected_columns = cur.router.selected.w;
             const bool download = combined.empty();
-            if (download
-                && (!prepare_staging_batch(slot.download, tokens.size(), selected_columns, slot.staging_allocator)
-                    || !record_staging_download(cur.router.selected, tokens.size(), selected_columns,
-                                                slot.download, cmd, impl.context->device(), impl.router->option())))
+            if (download && !mapped
+                && (!prepare_staging_batch(slot.download, normalized.h, selected_columns, slot.staging_allocator)
+                    || !record_row_copy(cur.router.selected, slot.download, cmd, impl.opt)))
             {
                 return fail("route metadata staging");
             }
 
-            const bool defer_wait = decode && impl.async_decode && !host_input && previous.pending.empty()
-                                    && !cache.transaction.active && !cache.transaction.window;
             if (defer_wait)
             {
-                buffers.push_back(input);
-                buffers.push_back(attention_input);
-                buffers.push_back(attention_inject);
-                buffers.push_back(attention_output);
-                buffers.push_back(normalized);
-                buffers.push_back(shared_output);
+                for (const auto* mat : {&input, &attention_input, &attention_inject, &attention_output, &normalized, &shared_output})
+                    buffers.push_back(*mat);
             }
-            const int submission_ret = defer_wait ? cmd.submit()
-                                                  : submit_wait(cmd, impl.context->device());
-            if (submission_ret != 0)
+            auto& counters = impl.context->runtime_state();
+            counters.batch_uploads += uploads;
+            counters.batch_downloads += download + (host_input != nullptr);
+            counters.dispatches += previous_dispatches + (ple ? 25 : 17)
+                                   + shared_stats.dispatches + bank_dispatches;
+            counters.int4_dispatches += shared_stats.int4_dispatches;
+            if (extend)
             {
+                previous.recording = std::move(transfer);
+                previous.clear();
+                previous.post = impl.ffn_hyper;
+                previous.combined = std::move(combined);
+                previous.residual = std::move(residual);
+                previous.injection = std::move(ffn_inject);
+                return true;
+            }
+            const auto* dev = impl.context->device();
+            if (defer_wait && !impl.async && !previous.queue)
+            {
+                previous.queue = dev->acquire_queue(dev->info.compute_queue_family_index());
+                if (!previous.queue)
+                    return fail("compute queue unavailable");
+            }
+            const int submission_ret = cmd.submit(previous.queue);
+            if (submission_ret || !previous.wait_inflight(defer_wait, defer_wait ? nullptr : &cmd))
+            {
+                if (!submission_ret && defer_wait)
+                    (void)wait_cmd(cmd, dev, previous.queue);
+                batch.mark_submit_failed();
                 if (impl.delta)
                     cur.delta.mark_submit_failed();
                 if (ple_state)
                     ple_state->d->valid = false;
                 cache.vulkan_attention_state_unknown = true;
-                return fail("Vulkan command submission");
-            }
-            if (!previous.wait_inflight())
-            {
-                if (defer_wait)
-                    (void)wait_cmd(cmd, impl.context->device());
-                if (impl.delta)
-                    cur.delta.mark_submit_failed();
-                if (ple_state)
-                    ple_state->d->valid = false;
-                cache.vulkan_attention_state_unknown = true;
-                return fail("previous command wait");
+                return fail(submission_ret ? "Vulkan command submission" : "Vulkan command wait");
             }
 
             auto fail_publication = [&](const char* stage) noexcept {
                 if (defer_wait)
                 {
-                    const int wait_ret = wait_cmd(cmd, impl.context->device());
-                    if (wait_ret != 0 && impl.delta)
-                        cur.delta.mark_submit_failed();
+                    const int wait_ret = wait_cmd(cmd, dev, previous.queue);
+                    if (wait_ret != 0)
+                    {
+                        batch.mark_submit_failed();
+                        if (impl.delta) cur.delta.mark_submit_failed();
+                    }
                 }
                 cache.vulkan_attention_state_unknown = true;
                 if (ple_state)
@@ -1378,25 +1655,8 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                     if (!copy_staging_to_cpu_batch(normalized_staging, *host_input))
                         return fail_publication("normalized activation download");
                 }
-                if (impl.delta ? !cur.delta.commit() : !cur.qsa.commit())
+                if (!commit())
                     return fail_publication("attention cache commit");
-
-                if (impl.ple.enabled())
-                {
-                    ple_state->d->slot = next_slot;
-                    cache.ple_device_state = ple_state;
-                    cache.ple_token_history.swap(history);
-                    cache.ple->first_slot = next_slot;
-                    cache.device_allocated_size += ple_state->allocated_bytes() - old_ple_bytes;
-                    if (cache.transaction.active && !cache.transaction.window)
-                    {
-                        ple_state->d->tx_recorded_rows += tokens.size();
-                        for (size_t row = 0; row < tokens.size(); ++row)
-                            record_ple_cache_row(cache);
-                    }
-                    // With a verification window the per-row snapshots were recorded while
-                    // the rows were dispatched; the window history is restored at commit.
-                }
 
                 if (defer_wait)
                 {
@@ -1405,7 +1665,6 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 }
 
                 previous.clear();
-                previous.context = impl.context;
                 previous.post = impl.ffn_hyper;
                 previous.combiner = impl.combiner;
                 previous.normalized = std::move(device_input);
@@ -1418,8 +1677,11 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             {
                 if (defer_wait && previous.active_slot == slot_index)
                 {
-                    if (wait_cmd(cmd, impl.context->device()) != 0 && impl.delta)
-                        cur.delta.mark_submit_failed();
+                    if (wait_cmd(cmd, dev, previous.queue) != 0)
+                    {
+                        batch.mark_submit_failed();
+                        if (impl.delta) cur.delta.mark_submit_failed();
+                    }
                 }
                 cache.vulkan_attention_state_unknown = true;
                 if (ple_state)
@@ -1427,26 +1689,22 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 throw;
             }
 
-            auto& counters = impl.context->runtime_state();
             ++counters.compute_submissions;
-            counters.batch_uploads += uploads;
-            counters.batch_downloads += download + (host_input != nullptr);
-            counters.dispatches += previous_dispatches + (impl.ple.enabled() ? 25 : 17)
-                                   + shared_stats.dispatches + bank_dispatches;
-            counters.int4_dispatches += shared_stats.int4_dispatches;
             return true;
         }();
     }
     catch (...)
     {
         if (previous.active_slot == slot_index)
-            cur.clear();
+            batch.clear();
         command_mutex.unlock();
         throw;
     }
-    if (previous.active_slot == slot_index)
-        cur.clear();
+    if (previous.active_slot == slot_index && !previous.recording.valid())
+        batch.clear();
     command_mutex.unlock();
+    if (append)
+        previous.pins.clear();
     return ok;
 }
 
@@ -1479,36 +1737,37 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel& model,
         head_layer = model.gated_residual_device_head.get();
     if (!workspace.active())
         return false;
-    const auto& context = workspace.d->context;
-    context->command_mutex().lock();
-    bool valid = workspace.d->wait_inflight();
-    ncnn::VkMat& validation = workspace.d->validation;
-    if (valid && !validation.empty())
-    {
-        validation.allocator->invalidate(validation.data);
-        valid = *static_cast<const uint32_t*>(validation.mapped_ptr()) == 0;
-    }
-    context->command_mutex().unlock();
-    if (!valid)
-        return false;
-    if (!produce_logits && !pre_head_hidden)
-        return true;
 
-    if (!head_layer || head_layer->d->context != context)
+    auto& ws = *workspace.d;
+    Mutex& command_mutex = ws.context->command_mutex();
+
+    // On a single queue, the head can use the free slot while the last layer runs.
+    const bool overlap = ws.decode && ws.inflight_lease.valid();
+    if (!overlap)
+    {
+        command_mutex.lock();
+        const bool valid = ws.validate();
+        command_mutex.unlock();
+        if (!valid)
+            return false;
+        if (!produce_logits && !pre_head_hidden)
+            return true;
+    }
+
+    if (!head_layer || head_layer->d->context != ws.context)
         return false;
     auto& head = *head_layer->d;
 
-    auto transfer = head.context->acquire_transfer_slot();
+    const bool append = ws.recording.valid();
+    auto transfer = append ? std::move(ws.recording) : head.context->acquire_transfer_slot();
     auto& slot = transfer.slot();
-    Mutex& command_mutex = head.context->command_mutex();
-    command_mutex.lock();
-    const bool ok = [&]() -> bool {
-        if (slot.command_used && slot.command->reset() != 0)
+    const auto run = [&]() -> bool {
+        if (!append && slot.command_used && slot.command->reset() != 0)
             return false;
         slot.command_used = true;
         auto& cmd = *slot.command;
 
-        auto& buffers = workspace.d->slots[workspace.d->active_slot].buffers;
+        auto& buffers = ws.slots[ws.active_slot].tail.buffers;
         // Any previous recording on this slot has been reset above.
         buffers.clear();
         ncnn::VkMat hidden;
@@ -1518,7 +1777,7 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel& model,
         ncnn::VkMat output;
         ncnn::VkMat pre_head_staging;
         uint64_t uploads = 0;
-        if (!workspace.d->record_hidden(hidden, cmd, buffers, uploads, normalized))
+        if (!ws.record_hidden(hidden, cmd, buffers, uploads, normalized))
             return false;
         buffers.push_back(hidden);
         const size_t pre_head_rows = static_cast<size_t>(hidden.h);
@@ -1561,6 +1820,8 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel& model,
 
         if (submit_wait(cmd, head.context->device()) != 0)
             return false;
+        if (overlap && !ws.validate())
+            return false;
 
         if (pre_head_hidden)
         {
@@ -1579,12 +1840,24 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel& model,
         ++counters.compute_submissions;
         counters.batch_uploads += uploads;
         counters.batch_downloads += (pre_head_hidden ? 1 : 0) + (produce_logits ? 1 : 0);
-        counters.dispatches += workspace.d->pending_dispatches + (produce_logits ? (1 + 6 + (head.final_norm ? 1 : 0)) : 0);
+        counters.dispatches += ws.pending_dispatches + (produce_logits ? (1 + 6 + (head.final_norm ? 1 : 0)) : 0);
 
         // Logits and pre-head hidden states have been copied out after the command fence.
         buffers.clear();
         return true;
-    }();
+    };
+
+    bool ok;
+    command_mutex.lock();
+    try
+    {
+        ok = run();
+    }
+    catch (...)
+    {
+        command_mutex.unlock();
+        throw;
+    }
     command_mutex.unlock();
     return ok;
 }

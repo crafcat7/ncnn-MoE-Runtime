@@ -218,11 +218,6 @@ const std::shared_ptr<VulkanContext>& Router_vulkan::context() const noexcept
     return d->context;
 }
 
-const ncnn::Option& Router_vulkan::option() const noexcept
-{
-    return d->opt;
-}
-
 bool Router_vulkan::record(const ncnn::VkMat& input,
                            const ExpertDispatchOptions& options,
                            RouterWorkspace_vulkan& workspace,

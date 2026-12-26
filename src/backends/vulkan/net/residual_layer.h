@@ -18,7 +18,6 @@ struct CompiledModel;
 struct CompiledLayerPlan;
 struct LayerCache;
 class DeviceTensor_vulkan;
-class ExpertBank_vulkan;
 struct MoeCombineInput_vulkan;
 
 class PleState_vulkan
@@ -59,7 +58,8 @@ public:
 
     void reset();
 #if NCNN_MOE_WITH_VULKAN
-    void prepare(const CompiledModel& model, uint32_t rows);
+    void prepare(const CompiledModel& model, uint32_t rows, bool decode);
+    NCNN_MOE_NODISCARD bool try_cached(const CompiledLayerPlan& layer, const ExpertDispatchPlan& routes);
     NCNN_MOE_NODISCARD VkWorkspaceUsage submission_usage() const noexcept;
 #endif
     NCNN_MOE_NODISCARD bool active() const noexcept;
@@ -98,8 +98,7 @@ public:
                                     std::string& error,
                                     Span<const int64_t> mrope_positions = {},
                                     ActivationBuffer* host_input = nullptr,
-                                    bool attn_only = false,
-                                    const ExpertBank_vulkan* bank = nullptr) const;
+                                    bool attn_only = false, bool last_only = false) const;
 
     NCNN_MOE_NODISCARD static bool defer_combine(Span<const MoeCombineInput_vulkan> inputs,
                                                  size_t rows,

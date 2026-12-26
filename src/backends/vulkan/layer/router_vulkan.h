@@ -65,7 +65,6 @@ public:
                     ExpertDispatchPlan& result);
 
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
-    NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
     // Input is unpacked FP32 and already normalized. The caller owns the
     // context command lock and keeps workspace alive until submission ends.
     // A mapped output receives the route table directly for host dispatch.
