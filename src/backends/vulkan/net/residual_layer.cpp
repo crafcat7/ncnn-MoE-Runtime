@@ -429,6 +429,26 @@ std::shared_ptr<const DeviceTensor_vulkan> GatedResidualWorkspace_vulkan::device
     return d->shared;
 }
 
+static size_t ple_row_bytes(DType dtype, uint32_t dimension) noexcept
+{
+    // FP8 shards are dequantized to BF16 while the selected rows are packed, so
+    // the device decodes the same dense BF16 row as every other table. INT4 and
+    // INT8 rows carry their scale metadata inline (see ple_row_encoding), so
+    // the returned size is only the packed payload.
+    switch (dtype)
+    {
+    case DType::BFloat16: return static_cast<size_t>(dimension) * sizeof(uint16_t);
+    case DType::Float32: return static_cast<size_t>(dimension) * sizeof(float);
+    case DType::Float8E4M3: return static_cast<size_t>(dimension) * sizeof(uint16_t);
+    case DType::Int4: return (static_cast<size_t>(dimension) + 1) / 2;
+    case DType::Int8: return dimension;
+    case DType::MxFp4:
+        return dimension % 32 == 0 ? static_cast<size_t>(dimension / 32) * 17 : 0;
+    default:
+        return static_cast<size_t>(qnk_storage_bytes(dtype, 1, dimension));
+    }
+}
+
 class GatedResidualLayer_vulkan::Implementation
 {
 public:
@@ -460,11 +480,18 @@ public:
     DenseProjection lm_head;
     std::shared_ptr<RmsNorm_vulkan> final_norm;
     std::shared_ptr<ncnn::Pipeline> pipeline;
+    uint32_t ple_heads = 0;
+    uint32_t ple_encoding = 0;
+    uint32_t ple_stride = 0;
+    uint32_t ple_group = 0;
+    size_t ple_bytes = 0;
     bool ple_uses_iq = false;
     ncnn::VkMat key_norm;
     ncnn::VkMat query_norm;
     ncnn::VkMat conv_norm;
     ncnn::VkMat convolution_weight;
+
+    bool pack_ple(Span<const int32_t> tokens, const LayerCache& cache, ActivationBuffer& packed) const;
 };
 
 GatedResidualLayer_vulkan::GatedResidualLayer_vulkan()
@@ -547,25 +574,32 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create(con
             return {};
         }
 
-        uint32_t ple_encoding = 0xffffffffu;
-        if (!impl.ple.embedding_shards.empty())
+        // One shader decodes every shard. Check its row layout before
+        // packing tokens, including the divisor used by the INT4 decoder.
+        const auto& ple = impl.ple;
+        impl.ple_heads = (ple.ngram_size - 1) * ple.heads_per_ngram;
+        if (!impl.ple_heads || ple.embedding_shards.empty() || ple.embedding_shards.size() != ple.shard_ends.size())
+            return {};
+        const auto& first = model.weights.at(ple.embedding_shards.front());
+        const uint32_t dim = ple.embedding_dimension / impl.ple_heads;
+        impl.ple_group = first.dtype == DType::Int4 ? first.quantization_group_size : 0;
+        impl.ple_uses_iq = qnk_uses_iq_grid(first.dtype);
+        if (!ple_row_encoding(first.dtype, dim, impl.ple_group, impl.ple_encoding, impl.ple_stride)
+            || (impl.ple_uses_iq && !impl.context->has_iq_grids()))
+            return {};
+        impl.ple_bytes = ple_row_bytes(first.dtype, dim);
+        for (const auto id : ple.embedding_shards)
         {
-            const TensorData& first = model.weights.at(impl.ple.embedding_shards.front());
-            const uint32_t heads = (impl.ple.ngram_size - 1) * impl.ple.heads_per_ngram;
-            const uint32_t dim = heads != 0 ? impl.ple.embedding_dimension / heads : 0;
-            uint32_t encoding = 0;
-            uint32_t stride = 0;
-            if (ple_row_encoding(first.dtype, dim, first.quantization_group_size, encoding, stride))
-                ple_encoding = encoding;
-            impl.ple_uses_iq = qnk_uses_iq_grid(first.dtype);
-            if (impl.ple_uses_iq && !impl.context->has_iq_grids())
+            const auto& table = model.weights.at(id);
+            if (table.dtype != first.dtype || table.shape.size() != 2 || table.shape[1] != dim
+                || (table.dtype == DType::Int4 && table.quantization_group_size != impl.ple_group))
                 return {};
         }
 
         Mutex& command_mutex = impl.context->command_mutex();
         command_mutex.lock();
         const bool ok = [&]() -> bool {
-            impl.pipeline = residual_pipeline(impl.context, impl.opt, ple_encoding);
+            impl.pipeline = residual_pipeline(impl.context, impl.opt, impl.ple_encoding);
             if (!impl.pipeline)
                 return false;
 
@@ -650,26 +684,6 @@ std::shared_ptr<GatedResidualLayer_vulkan> GatedResidualLayer_vulkan::create_hea
     return result;
 }
 
-static size_t ple_row_bytes(DType dtype, uint32_t dimension) noexcept
-{
-    // FP8 shards are dequantized to BF16 while the selected rows are packed, so
-    // the device decodes the same dense BF16 row as every other table. INT4 and
-    // INT8 rows carry their scale metadata inline (see ple_row_encoding), so
-    // the returned size is only the packed payload.
-    switch (dtype)
-    {
-    case DType::BFloat16: return static_cast<size_t>(dimension) * sizeof(uint16_t);
-    case DType::Float32: return static_cast<size_t>(dimension) * sizeof(float);
-    case DType::Float8E4M3: return static_cast<size_t>(dimension) * sizeof(uint16_t);
-    case DType::Int4: return static_cast<size_t>(dimension + 1) / 2;
-    case DType::Int8: return dimension;
-    case DType::MxFp4:
-        return dimension % 32 == 0 ? static_cast<size_t>(dimension / 32) * 17 : 0;
-    default:
-        return static_cast<size_t>(qnk_storage_bytes(dtype, 1, dimension));
-    }
-}
-
 bool ple_row_encoding(DType dtype, uint32_t dimension, uint32_t group_size, uint32_t& encoding, uint32_t& stride)
 {
     size_t bytes = ple_row_bytes(dtype, dimension);
@@ -732,32 +746,21 @@ bool ple_row_encoding(DType dtype, uint32_t dimension, uint32_t group_size, uint
     return true;
 }
 
-static bool ple_rows(const WeightStore& weights,
-                     const PleBlockPlan& plan,
-                     Span<const uint64_t> shard_ends,
-                     Span<const int32_t> tokens,
-                     const LayerCache& cache,
-                     ActivationBuffer& packed,
-                     uint32_t& encoding,
-                     uint32_t& stride,
-                     std::vector<int32_t>& next_history)
+bool GatedResidualLayer_vulkan::Implementation::pack_ple(Span<const int32_t> tokens, const LayerCache& cache,
+                                                         ActivationBuffer& packed) const
 {
+    const auto& plan = ple;
+    const auto& shard_ends = plan.shard_ends;
     if (cache.ple_token_history.size() > plan.ngram_size - 1)
         return false;
 
-    const uint32_t heads = (plan.ngram_size - 1) * plan.heads_per_ngram;
+    const uint32_t heads = ple_heads;
     const uint32_t dimension = plan.embedding_dimension / heads;
-    const auto& first = weights.at(plan.embedding_shards.front());
-    const size_t bytes = ple_row_bytes(first.dtype, dimension);
-    if (bytes == 0)
-        return false;
-    if (!ple_row_encoding(first.dtype, dimension, first.quantization_group_size, encoding, stride))
-        return false;
-
-    packed.reset(tokens.size() * heads, stride / sizeof(float), true);
-    const auto multipliers = weights.at(plan.hash_multipliers).int64_values();
-    const auto sizes = weights.at(plan.head_vocabulary_sizes).int64_values();
-    const auto offsets = weights.at(plan.head_offsets).int64_values();
+    const size_t bytes = ple_bytes;
+    packed.reset(tokens.size() * heads, ple_stride / sizeof(float), true);
+    const auto multipliers = weights->at(plan.hash_multipliers).int64_values();
+    const auto sizes = weights->at(plan.head_vocabulary_sizes).int64_values();
+    const auto offsets = weights->at(plan.head_offsets).int64_values();
     if (multipliers.size() != plan.ngram_size || sizes.size() != heads || offsets.size() != heads)
         return false;
 
@@ -785,16 +788,14 @@ static bool ple_rows(const WeightStore& weights,
                 int64_t remainder = bit_cast_u64_to_i64(mixed) % sizes[head];
                 if (remainder < 0)
                     remainder += sizes[head];
-                const uint64_t global_index = static_cast<uint64_t>(remainder + offsets[head]);
+                const uint64_t global_index = static_cast<uint64_t>(offsets[head]) + static_cast<uint64_t>(remainder);
                 const auto shard_it = std::upper_bound(shard_ends.begin(), shard_ends.end(), global_index);
                 if (shard_it == shard_ends.end())
                     return false;
                 const size_t shard_index = static_cast<size_t>(std::distance(shard_ends.begin(), shard_it));
                 const uint64_t shard_base = shard_index == 0 ? 0 : shard_ends[shard_index - 1];
                 const uint64_t index = global_index - shard_base;
-                const auto& table = weights.at(plan.embedding_shards[shard_index]);
-                if (table.dtype != first.dtype || table.shape[1] != dimension)
-                    return false;
+                const auto& table = weights->at(plan.embedding_shards[shard_index]);
                 if (table.dtype == DType::MxFp4)
                 {
                     const size_t blocks = dimension / 32;
@@ -838,28 +839,26 @@ static bool ple_rows(const WeightStore& weights,
                     // Self-contained row: packed low-nibble-first codes followed
                     // by f32 group scales and f32 group zero points, matching the
                     // residual_ple.comp encoding-100 decoder.
-                    const uint32_t group_size = table.quantization_group_size;
-                    const size_t groups = (static_cast<size_t>(dimension) + group_size - 1) / group_size;
-                    const size_t packed_bytes = (static_cast<size_t>(dimension) + 1) / 2;
+                    const size_t groups = (static_cast<size_t>(dimension) + ple_group - 1) / ple_group;
                     const auto source = table.int4_values();
-                    if (group_size == 0 || !table.quantization_group_indices.empty()
+                    if (!table.quantization_group_indices.empty()
                         || !table.input_column_indices.empty()
-                        || source.size() != static_cast<uint64_t>(table.shape[0]) * packed_bytes
+                        || source.size() != static_cast<uint64_t>(table.shape[0]) * bytes
                         || table.quantization_scales.size() != static_cast<size_t>(table.shape[0]) * groups
                         || table.quantization_zero_points.size() != static_cast<size_t>(table.shape[0]) * groups)
                         return false;
                     const auto destination = packed.mutable_row_bytes(row * heads + head);
-                    if (destination.size() < packed_bytes + groups * 8)
+                    if (destination.size() < bytes + groups * 8)
                         return false;
                     uint8_t* target = destination.data();
-                    std::memcpy(target, source.data() + static_cast<size_t>(index) * packed_bytes, packed_bytes);
+                    std::memcpy(target, source.data() + static_cast<size_t>(index) * bytes, bytes);
                     const float* scales = table.quantization_scales.data() + static_cast<size_t>(index) * groups;
                     const uint8_t* zeros = table.quantization_zero_points.data() + static_cast<size_t>(index) * groups;
+                    std::memcpy(target + bytes, scales, groups * sizeof(float));
                     for (size_t group = 0; group < groups; ++group)
                     {
-                        std::memcpy(target + packed_bytes + group * sizeof(float), &scales[group], sizeof(float));
                         const float zero = static_cast<float>(zeros[group]);
-                        std::memcpy(target + packed_bytes + (groups + group) * sizeof(float), &zero, sizeof(float));
+                        std::memcpy(target + bytes + (groups + group) * sizeof(float), &zero, sizeof(float));
                     }
                 }
                 else if (table.dtype == DType::Int8)
@@ -909,18 +908,6 @@ static bool ple_rows(const WeightStore& weights,
         }
     }
 
-    const size_t length = plan.ngram_size - 1;
-    next_history = cache.ple_token_history;
-    if (tokens.size() >= length)
-    {
-        next_history.assign(tokens.end() - length, tokens.end());
-    }
-    else
-    {
-        next_history.insert(next_history.begin(), length - next_history.size(), static_cast<int32_t>(plan.eos_token_id));
-        std::move(next_history.begin() + tokens.size(), next_history.end(), next_history.begin());
-        std::copy(tokens.begin(), tokens.end(), next_history.end() - tokens.size());
-    }
     return true;
 }
 
@@ -943,8 +930,6 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
     auto& previous = *workspace.d;
     const bool has_previous = static_cast<bool>(previous.context);
 
-    uint32_t encoding = 0;
-    uint32_t stride = 0;
     auto& packed = previous.packed;
     auto& history = previous.history;
     if (impl.ple.enabled())
@@ -952,8 +937,9 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
         if (!cache.ple)
             cache.ple.reset(new PleCache);
         if ((!cache.ple_device_state && !cache.ple->convolution.empty())
-            || !ple_rows(*impl.weights, impl.ple, impl.ple.shard_ends, tokens, cache, packed, encoding, stride, history))
+            || !impl.pack_ple(tokens, cache, packed))
             return fail("PLE row selection or incompatible prefix");
+        history.resize(impl.ple.ngram_size - 1);
     }
 
     auto transfer = impl.context->acquire_transfer_slot();
@@ -1004,14 +990,6 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             ncnn::VkMat attention_output;
             ncnn::VkMat normalized;
             ncnn::VkMat ffn_inject;
-            ncnn::VkMat packed_gpu;
-            ncnn::VkMat packed_staging;
-            ncnn::VkMat ple_norm;
-            ncnn::VkMat ple_key;
-            ncnn::VkMat ple_query;
-            ncnn::VkMat ple_value;
-            ncnn::VkMat gated;
-            ncnn::VkMat conv_input;
 
             if (has_previous)
             {
@@ -1033,7 +1011,9 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             uint32_t next_slot = 0;
             if (impl.ple.enabled())
             {
-                const uint32_t heads = (impl.ple.ngram_size - 1) * impl.ple.heads_per_ngram;
+                if (input.h != static_cast<int>(tokens.size()))
+                    return fail("PLE token count");
+                const uint32_t heads = impl.ple_heads;
                 const uint32_t length = (impl.ple.convolution_kernel_size - 1) * impl.ple.ngram_size;
                 const uint32_t expanded = impl.hidden * impl.copies;
                 if (ple_state && (!ple_state->d->valid || ple_state->d->context != impl.context))
@@ -1052,6 +1032,8 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 {
                     return fail("PLE transaction setup");
                 }
+
+                ncnn::VkMat packed_gpu, packed_staging, ple_norm;
                 if (!fill_staging_upload(packed, packed_staging, slot.staging_allocator)
                     || !record_mapped_upload(packed_staging, packed_gpu, cmd, impl.opt)
                     || !residual_allocate(ple_norm, impl.ple.embedding_dimension, input.h, impl.context))
@@ -1060,31 +1042,19 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 }
                 ++uploads;
 
-                // INT4 PLE rows carry their scale/zero metadata inline; the number of
-                // groups is derived from the group size forwarded as the mode-7 slot.
-                uint32_t row_group_size = 0;
-                if (encoding == 100 && impl.weights != nullptr && !impl.ple.embedding_shards.empty())
-                    row_group_size = impl.weights->at(impl.ple.embedding_shards.front()).quantization_group_size;
-                if (impl.ple_uses_iq)
-                {
-                    residual_record(impl.pipeline.get(), 7, impl.ple.embedding_dimension, heads, input.h, impl.ple.embedding_dimension,
-                                    0, 0, {packed_gpu, packed_gpu, packed_gpu, packed_gpu, packed_gpu, ple_norm, impl.context->iq_grids()}, cmd,
-                                    encoding, impl.ple.embedding_dimension / heads, stride, row_group_size);
-                }
-                else
-                {
-                    residual_record(impl.pipeline.get(), 7, impl.ple.embedding_dimension, heads, input.h, impl.ple.embedding_dimension,
-                                    0, 0, {packed_gpu, packed_gpu, packed_gpu, packed_gpu, packed_gpu, ple_norm}, cmd,
-                                    encoding, impl.ple.embedding_dimension / heads, stride, row_group_size);
-                }
+                const auto& grids = impl.ple_uses_iq ? impl.context->iq_grids() : packed_gpu;
+                residual_record(impl.pipeline.get(), 7, impl.ple.embedding_dimension, heads, input.h, impl.ple.embedding_dimension,
+                                0, 0, {packed_gpu, packed_gpu, packed_gpu, packed_gpu, packed_gpu, ple_norm, grids}, cmd,
+                                impl.ple_encoding, impl.ple.embedding_dimension / heads, impl.ple_stride, impl.ple_group);
+
+                ncnn::VkMat ple_key, ple_value;
                 if (!impl.ple_key.record(ple_norm, ple_key, cmd, buffers)
                     || !impl.ple_value.record(ple_norm, ple_value, cmd, buffers))
                 {
                     return fail("PLE key/value projection");
                 }
 
-                ncnn::VkMat key_normalized;
-                ncnn::VkMat query_normalized;
+                ncnn::VkMat key_normalized, query_normalized, gated;
                 const bool reuse = impl.packed && impl.delta && GatedResidualWorkspace_vulkan::pack_ple(input.h);
                 if (reuse && scratch)
                 {
@@ -1100,6 +1070,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
 
                 // Mode 5 consumes both norms before convolution. Share the
                 // headers so subsequent writes see the original access flags.
+                ncnn::VkMat conv_input, ple_query;
                 if (reuse)
                 {
                     conv_input = key_normalized;
@@ -1116,55 +1087,60 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 rearm_read(impl.convolution_weight);
                 rearm_read(ple_state->d->convolution);
                 residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, expanded, impl.epsilon, impl.offset,
-                                {ple_key, impl.key_norm, ple_key, ple_key, ple_key, key_normalized}, cmd);
+                                {ple_key, impl.key_norm, ple_key, ple_key, ple_key, key_normalized, ple_key}, cmd);
                 residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, expanded, impl.epsilon, impl.offset,
-                                {input, impl.query_norm, input, input, input, query_normalized}, cmd);
+                                {input, impl.query_norm, input, input, input, query_normalized, input}, cmd);
                 residual_record(impl.pipeline.get(), 5, impl.hidden, impl.copies, input.h, expanded, 0, 0,
-                                {key_normalized, query_normalized, ple_value, ple_value, ple_value, gated}, cmd);
+                                {key_normalized, query_normalized, ple_value, ple_value, ple_value, gated, key_normalized}, cmd);
                 residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, expanded, impl.epsilon, impl.offset,
-                                {gated, impl.conv_norm, gated, gated, gated, conv_input}, cmd);
-                const bool window_ple = cache.transaction.active && cache.transaction.window && length != 0;
-                if (window_ple)
+                                {gated, impl.conv_norm, gated, gated, gated, conv_input, gated}, cmd);
+                // Snapshots keep the available prefix. Only the published
+                // history needs new EOS padding for the next n-gram lookup.
+                const auto update_history = [&](size_t rows) -> Span<const int32_t> {
+                    const auto& prefix = cache.ple_token_history;
+                    const size_t added = std::min(history.size(), rows);
+                    const size_t kept = std::min(history.size() - added, prefix.size());
+                    auto start = history.end() - added;
+                    std::fill(history.begin(), start - kept, static_cast<int32_t>(impl.ple.eos_token_id));
+                    std::copy(prefix.end() - kept, prefix.end(), start - kept);
+                    std::copy(tokens.begin() + rows - added, tokens.begin() + rows, start);
+                    return Span<const int32_t>(history).last(kept + added);
+                };
+                if (cache.transaction.active && cache.transaction.window && length)
                 {
-                    // One dispatch per row: the single-row variant writes the ring slot
-                    // in place, which lets each row's PLE state be snapshotted for a
-                    // partial-acceptance commit.
+                    // Save each ring update so a partial commit can restore it.
                     if (!ple_state->d->capture_window_initial_locked(cmd))
                         return fail("PLE window initial snapshot");
-                    std::vector<int32_t> row_history = cache.ple_token_history;
-                    const size_t history_size = impl.ple.ngram_size > 0 ? impl.ple.ngram_size - 1 : 0;
-                    for (int row = 0; row < input.h; ++row)
+                    next_slot = ple_state->d->slot;
+                    for (size_t row = 0; row < tokens.size(); ++row)
                     {
-                        const uint32_t row_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + static_cast<uint32_t>(row)) % length);
+                        const auto conv_row = row_view(conv_input, row, 1);
                         residual_record(impl.pipeline.get(), 6, impl.hidden, impl.copies, 1, expanded, 0, 0,
-                                        {row_view(conv_input, static_cast<size_t>(row), 1),
-                                         row_view(gated, static_cast<size_t>(row), 1),
+                                        {conv_row,
+                                         row_view(gated, row, 1),
                                          impl.convolution_weight,
-                                         row_view(input, static_cast<size_t>(row), 1),
+                                         row_view(input, row, 1),
                                          ple_state->d->convolution,
-                                         row_view(ple_query, static_cast<size_t>(row), 1)},
-                                        cmd, impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, row_slot);
-                        const uint32_t slot_after = length == 0 ? 0 : static_cast<uint32_t>((row_slot + 1) % length);
-                        if (!ple_state->d->record_window_row_locked(cmd, slot_after))
+                                         row_view(ple_query, row, 1), conv_row},
+                                        cmd, impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, next_slot);
+                        next_slot = (next_slot + 1) % length;
+                        if (!ple_state->d->record_window_row_locked(cmd, next_slot))
                             return fail("PLE window transaction snapshot");
-                        row_history.push_back(tokens[static_cast<size_t>(row)]);
-                        if (row_history.size() > history_size)
-                            row_history.erase(row_history.begin());
-                        record_ple_window_row(cache, row_history, slot_after);
+                        record_ple_window_row(cache, update_history(row + 1), next_slot);
                     }
-                    next_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + tokens.size()) % length);
                 }
                 else
                 {
                     residual_record(impl.pipeline.get(), 6, impl.hidden, impl.copies, input.h, expanded, 0, 0,
-                                    {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query}, cmd,
+                                    {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query, conv_input}, cmd,
                                     impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, ple_state->d->slot);
                     if (input.h > 1 && length != 0)
                     {
                         residual_record(impl.pipeline.get(), 8, impl.hidden, impl.copies, input.h, expanded, 0, 0,
-                                        {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query}, cmd,
+                                        {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query, conv_input}, cmd,
                                         impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, ple_state->d->slot);
                     }
+                    update_history(tokens.size());
                     next_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + tokens.size()) % length);
                     if (cache.transaction.active
                         && !ple_state->d->record_row_locked(cmd, tokens.size(), next_slot))
@@ -1172,7 +1148,10 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                         return fail("PLE transaction snapshot");
                     }
                 }
-                buffers.insert(buffers.end(), {input, key_normalized, query_normalized});
+                // The slot owns the PLE buffers until its fence signals.
+                for (const auto* mat : {&input, &packed_gpu, &packed_staging, &ple_norm, &ple_key, &ple_value,
+                                        &key_normalized, &query_normalized, &gated, &conv_input})
+                    buffers.push_back(*mat);
                 input = ple_query;
             }
 
@@ -1344,8 +1323,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                     buffers.clear();
                     // The expert inputs, residual and FFN injection have separate owners.
                     for (auto* mat : {&input, &cross_normalized, &attention_input, &attention_inject, &attention_output,
-                                      &ffn_normalized, &packed_gpu, &packed_staging, &ple_norm, &ple_key, &ple_query,
-                                      &ple_value, &gated, &conv_input})
+                                      &ffn_normalized})
                         mat->release();
                     rearm_read(normalized);
                     rearm_read(selected);

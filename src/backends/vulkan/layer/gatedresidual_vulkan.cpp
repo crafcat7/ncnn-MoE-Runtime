@@ -12,6 +12,7 @@
 #include <pipeline.h>
 
 #include <algorithm>
+#include <cassert>
 #include <limits>
 #include <vector>
 
@@ -41,39 +42,25 @@ void residual_record(const ncnn::Pipeline* pipeline, uint32_t mode, uint32_t hid
                      uint32_t kernel, uint32_t ngram, uint32_t length, uint32_t slot,
                      uint32_t input_columns, uint32_t input_offset)
 {
-    static thread_local std::vector<ncnn::VkMat> bindings(7);
-    static thread_local std::vector<ncnn::vk_constant_type> constants(13);
-    try
-    {
-        bindings.assign(values.begin(), values.end());
-        if (bindings.size() == 6)
-            bindings.push_back(bindings[0]);
-        constants[0].u32 = mode;
-        constants[1].u32 = hidden;
-        constants[2].u32 = copies;
-        constants[3].u32 = rows;
-        constants[4].u32 = columns;
-        constants[5].u32 = kernel;
-        constants[6].u32 = ngram;
-        constants[7].u32 = length;
-        constants[8].u32 = slot;
-        constants[9].f = epsilon;
-        constants[10].f = offset;
-        constants[11].u32 = input_columns;
-        constants[12].u32 = input_offset;
+    assert(values.size() == 7);
+    ncnn::vk_constant_type constants[13];
+    constants[0].u32 = mode;
+    constants[1].u32 = hidden;
+    constants[2].u32 = copies;
+    constants[3].u32 = rows;
+    constants[4].u32 = columns;
+    constants[5].u32 = kernel;
+    constants[6].u32 = ngram;
+    constants[7].u32 = length;
+    constants[8].u32 = slot;
+    constants[9].f = epsilon;
+    constants[10].f = offset;
+    constants[11].u32 = input_columns;
+    constants[12].u32 = input_offset;
 
-        ncnn::VkMat dispatch;
-        dispatch.w = static_cast<int>((mode == 0 || mode == 5) ? copies * 128 : columns);
-        dispatch.h = static_cast<int>((mode == 6 && rows == 1) ? 1 : (mode == 8 && length != 0 ? std::min(rows, length) : rows));
-        dispatch.c = 1;
-        cmd.record_pipeline(pipeline, bindings, constants, dispatch);
-    }
-    catch (...)
-    {
-        bindings.clear();
-        throw;
-    }
-    bindings.clear();
+    const uint32_t w = mode == 0 || mode == 5 ? copies * 128 : columns;
+    const uint32_t h = mode == 8 && length ? std::min(rows, length) : rows;
+    record_pipeline(cmd, pipeline, values, {}, constants, static_cast<int>(w), static_cast<int>(h));
 }
 
 bool residual_allocate(ncnn::VkMat& value, uint32_t columns, int rows,
