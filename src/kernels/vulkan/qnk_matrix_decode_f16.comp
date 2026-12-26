@@ -103,9 +103,12 @@ float qnk_k4_unit(uint qw0, uint qw1, uint hw0, uint hw1, bool has_high,
 
 void qnk_decode_q8_row(uint base, uint byte_base, out vec4 low, out vec4 high)
 {
-    const float scale = qnk_f16(base);
-    const uint w0 = qnk_u32(base + 2u + byte_base);
-    const uint w1 = qnk_u32(base + 6u + byte_base);
+    const bool planar = p.block_bytes == 32u;
+    const uint scale_at = planar ? p.input_columns * p.output_columns + (base >> 4u) : base;
+    const uint codes = base + byte_base + (planar ? 0u : 2u);
+    const float scale = qnk_f16(scale_at);
+    const uint w0 = qnk_u32(codes);
+    const uint w1 = qnk_u32(codes + 4u);
     low = vec4(qnk_q8_unit(w0, w1, scale, 0u),
                qnk_q8_unit(w0, w1, scale, 1u),
                qnk_q8_unit(w0, w1, scale, 2u),

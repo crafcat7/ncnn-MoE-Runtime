@@ -72,6 +72,7 @@ public:
 
 private:
     NCNN_MOE_NODISCARD bool use_cm2() const noexcept;
+    NCNN_MOE_NODISCARD bool prepare_qkv(uint32_t query, uint32_t key);
     void record(const ncnn::VkMat& input, ncnn::VkMat& output, ncnn::VkCompute& command,
                 uint32_t offset = 0, const ncnn::VkMat* res = nullptr,
                 bool* res_fused = nullptr, bool bf16_out = false) const;
@@ -87,7 +88,8 @@ private:
                                                                                       const TensorData* extra = nullptr,
                                                                                       VkWeightBatch* upload_batch = nullptr,
                                                                                       bool allow_decode_prefill = false,
-                                                                                      bool fp32_tile = false);
+                                                                                      bool fp32_tile = false,
+                                                                                      const ncnn::VkMat* view = nullptr);
 
     class Implementation;
 

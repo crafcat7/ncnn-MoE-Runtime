@@ -294,6 +294,8 @@ public:
 class QnkLinear_vulkan::Implementation
 {
 public:
+    std::shared_ptr<ncnn::Pipeline> create_up_gate() const;
+
     // The factory shares this allocation with uploads through an aliasing pointer.
     QnkLinear_vulkan op{this};
     std::shared_ptr<VulkanContext> vulkan_context;
@@ -304,9 +306,11 @@ public:
     std::shared_ptr<ncnn::Pipeline> prefill_pipeline_8;
     std::shared_ptr<ncnn::Pipeline> decode_pipe;
     std::shared_ptr<ncnn::Pipeline> q8_split_pipe;
+    uint32_t split_first = 0;
+    uint32_t split_count = 0;
     // Quantized dense-weight decoder feeding the cooperative-matrix prefill GEMM.
     std::shared_ptr<ncnn::Pipeline> decode_matrix_f16_pipeline;
-    // 64x64 block GEMM and its 32x64 (Q8) or 64x32 (Qn_K) variant.
+    // Planar Q8 uses 128 tokens per tile or a square tile for narrow tails.
     std::shared_ptr<ncnn::Pipeline> block_gemm;
     std::shared_ptr<ncnn::Pipeline> block_gemm_small;
     uint64_t block_min_outputs = 0;
@@ -318,6 +322,7 @@ public:
     bool cm2_bf16_ok = false;
     bool has_nonzero_bias = false;
     uint8_t iq_type = 0;
+    bool wide_tail = false;
     uint8_t tile8_min_rows = 8;
     // Output columns per subgroup: 0 = one, 1 = two, 2 = four. Wider levels
     // share each activation load across the columns.

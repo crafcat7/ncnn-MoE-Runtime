@@ -6,6 +6,10 @@
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#if ncnn_subgroup_shuffle && !defined(NCNN_Q8_PERMUTED) && !defined(NCNN_Q8_GATE_UP) && !defined(NCNN_Q8_GATED)
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#define NCNN_Q8_SHUFFLE
+#endif
 #endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -48,8 +52,13 @@ layout(push_constant) uniform parameter
 {
     uint input_columns;
     uint output_columns;
+#ifdef NCNN_Q8_KV
+    uint split_first;
+    uint split_count;
+#else
     uint output_column_offset;
     uint add_residual;
+#endif
 }
 p;
 
@@ -57,18 +66,62 @@ p;
 shared float partial[4];
 #endif
 
-float dot_q8(uint code, vec4 x)
+#if defined(NCNN_Q8_SCALES) && defined(NCNN_Q8_SHUFFLE)
+// The 64 scales of a 2048-column row fit in one word per lane.
+uint row_scale;
+#endif
+
+// Q8_0 scales alternate between the two halves of a word. Keep both
+// alignments in the same loop and never fetch past the final aligned code.
+float dot_q8(uint scale_w, uint code_w, bool high, vec4 x)
 {
+#if defined(NCNN_Q8_SCALES) && defined(NCNN_Q8_SHUFFLE)
+    const uint header = subgroupShuffle(row_scale, scale_w & 31u);
+#else
+    const uint header = quantized_words[scale_w];
+#endif
+    const vec2 scale = unpackHalf2x16(header);
+    const uint word = quantized_words[code_w];
+#ifdef NCNN_Q8_PLANAR
+    const uint code = word;
+#else
+#ifdef NCNN_Q8_SHUFFLE
+    // For an unaligned block, the first pair follows the scale. Each
+    // later lane takes the preceding pair from its neighbor.
+    const uint lane = gl_SubgroupInvocationID;
+    const uint prev = subgroupShuffle(word, (lane + 31u) & 31u);
+    const uint lo = (lane & 7u) == 0u ? header : prev;
+#else
+    const uint lo = quantized_words[code_w - uint(!high)];
+#endif
+    const uint code = high ? word : (lo >> 16u) | (word << 16u);
+#endif
+#if defined(NCNN_Q8_PLANAR) && ncnn_vendorID == 0x10de
+    const vec4 q = vec4(bitfieldExtract(int(code), 0, 8),
+                        bitfieldExtract(int(code), 8, 8),
+                        bitfieldExtract(int(code), 16, 8),
+                        bitfieldExtract(int(code), 24, 8));
+#else
     vec4 q = unpackUnorm4x8(code) * 255.0;
     q -= 256.0 * step(vec4(128.0), q);
-    return dot(q, x);
+#endif
+    return mix(scale.x, scale.y, high) * dot(q, x);
 }
 
 void main()
 {
-    const uint lane = gl_LocalInvocationID.x & 31u;
-    const uint warp = gl_LocalInvocationID.x >> 5u;
-#ifdef NCNN_Q8_SPLIT
+    const uint lane = gl_SubgroupInvocationID;
+    const uint warp = gl_SubgroupID;
+#ifdef NCNN_Q8_KV
+    // The first workgroups cover K and V. The remaining groups cover Q and
+    // Gate with four outputs each. The split decision is workgroup-uniform.
+    const bool split = gl_WorkGroupID.x < p.split_count;
+    const uint dense = (gl_WorkGroupID.x - p.split_count) * 4u + warp;
+    const uint col = split ? p.split_first + gl_WorkGroupID.x
+                           : dense + (dense >= p.split_first ? p.split_count : 0u);
+    const uint steps = p.input_columns >> (split ? 9u : 7u);
+    const uint start = split ? warp * steps : 0u;
+#elif defined(NCNN_Q8_SPLIT)
     const uint col = gl_WorkGroupID.x;
     const uint steps = p.input_columns >> 9u;
     const uint start = warp * steps;
@@ -81,10 +134,24 @@ void main()
         return;
 
     // A step advances four blocks, keeping the scale half fixed for each lane.
+#ifdef NCNN_Q8_PLANAR
+    // A warp reads 128 contiguous codes and two adjacent scale words.
+    const uint scale_step = 2u;
+    const uint code_step = 32u;
+    const uint scales = (p.input_columns * p.output_columns) >> 2u;
+#if defined(NCNN_Q8_SCALES) && defined(NCNN_Q8_SHUFFLE)
+    row_scale = quantized_words[scales + col * 32u + lane];
+#endif
+    uint scale_w = scales + col * (p.input_columns >> 6u) + start * scale_step + (lane >> 4u);
+    uint code_w = col * (p.input_columns >> 2u) + start * code_step + lane;
+#else
+    const uint scale_step = 34u;
+    const uint code_step = 34u;
     const uint row_bytes = (p.input_columns >> 5u) * 34u;
     const uint base = col * row_bytes + (lane >> 3u) * 34u;
     uint scale_w = (base >> 2u) + start * 34u;
-    uint code_w = ((base + 2u) >> 2u) + (lane & 7u) + start * 34u;
+    uint code_w = scale_w + 1u + (lane & 7u);
+#endif
     uint idx = start * 32u + lane;
     float sum = 0.0;
 #ifdef NCNN_Q8_GATE_UP
@@ -92,44 +159,65 @@ void main()
     const uint up = (p.output_columns * row_bytes) >> 2u;
     float up_sum = 0.0;
 #endif
-    if ((lane & 8u) != 0u)
+    const bool high = (lane & 8u) != 0u;
+#ifdef NCNN_Q8_WIDE
+    // Issue four independent loads for long, aligned rows. Keep the same
+    // sequential FP32 sums and the full output projection.
+    for (uint i = 0u; i < steps / 4u; ++i)
     {
-        for (uint i = 0u; i < steps; ++i)
-        {
-#ifdef NCNN_Q8_PERMUTED
-            const vec4 x = input_vectors[columns[idx << 2u] >> 2u];
-#else
-            const vec4 x = input_vectors[idx];
-#endif
-            sum += unpackHalf2x16(quantized_words[scale_w]).y * dot_q8(quantized_words[code_w], x);
-#ifdef NCNN_Q8_GATE_UP
-            up_sum += unpackHalf2x16(quantized_words[scale_w + up]).y * dot_q8(quantized_words[code_w + up], x);
-#endif
-            scale_w += 34u;
-            code_w += 34u;
-            idx += 32u;
-        }
+        const float d0 = dot_q8(scale_w, code_w, high, input_vectors[idx]);
+        const float d1 = dot_q8(scale_w + scale_step, code_w + code_step, high, input_vectors[idx + 32u]);
+        const float d2 = dot_q8(scale_w + 2u * scale_step, code_w + 2u * code_step, high, input_vectors[idx + 64u]);
+        const float d3 = dot_q8(scale_w + 3u * scale_step, code_w + 3u * code_step, high, input_vectors[idx + 96u]);
+        sum += d0;
+        sum += d1;
+        sum += d2;
+        sum += d3;
+        scale_w += 4u * scale_step;
+        code_w += 4u * code_step;
+        idx += 128u;
     }
-    else
+#elif !defined(NCNN_Q8_GATE_UP) && !defined(NCNN_Q8_GATED) && (!defined(NCNN_Q8_PERMUTED) || defined(NCNN_Q8_PLANAR))
+    // Load two independent spans per lane. Preserve the order of both the
+    // FP32 additions and the subgroup reduction for dense and split-K rows.
+    for (uint i = 0u; i < steps / 2u; ++i)
     {
-        for (uint i = 0u; i < steps; ++i)
-        {
 #ifdef NCNN_Q8_PERMUTED
-            const vec4 x = input_vectors[columns[idx << 2u] >> 2u];
+        const vec4 x0 = input_vectors[columns[idx << 2u] >> 2u];
+        const vec4 x1 = input_vectors[columns[(idx + 32u) << 2u] >> 2u];
 #else
-            const vec4 x = input_vectors[idx];
+        const vec4 x0 = input_vectors[idx];
+        const vec4 x1 = input_vectors[idx + 32u];
 #endif
-            const uint code = (quantized_words[code_w] >> 16u) | (quantized_words[code_w + 1u] << 16u);
-            sum += unpackHalf2x16(quantized_words[scale_w]).x * dot_q8(code, x);
-#ifdef NCNN_Q8_GATE_UP
-            const uint up_code = (quantized_words[code_w + up] >> 16u) | (quantized_words[code_w + up + 1u] << 16u);
-            up_sum += unpackHalf2x16(quantized_words[scale_w + up]).x * dot_q8(up_code, x);
-#endif
-            scale_w += 34u;
-            code_w += 34u;
-            idx += 32u;
-        }
+        const float d0 = dot_q8(scale_w, code_w, high, x0);
+        const float d1 = dot_q8(scale_w + scale_step, code_w + code_step, high, x1);
+        sum += d0;
+        sum += d1;
+        scale_w += 2u * scale_step;
+        code_w += 2u * code_step;
+        idx += 64u;
     }
+#ifndef NCNN_Q8_PERMUTED
+    if ((steps & 1u) != 0u)
+        sum += dot_q8(scale_w, code_w, high, input_vectors[idx]);
+#endif
+#else
+    for (uint i = 0u; i < steps; ++i)
+    {
+#ifdef NCNN_Q8_PERMUTED
+        const vec4 x = input_vectors[columns[idx << 2u] >> 2u];
+#else
+        const vec4 x = input_vectors[idx];
+#endif
+        sum += dot_q8(scale_w, code_w, high, x);
+#ifdef NCNN_Q8_GATE_UP
+        up_sum += dot_q8(scale_w + up, code_w + up, high, x);
+#endif
+        scale_w += scale_step;
+        code_w += code_step;
+        idx += 32u;
+    }
+#endif
 
 #ifdef NCNN_Q8_GATE_UP
     const vec2 totals = subgroupAdd(vec2(sum, up_sum));
@@ -141,7 +229,17 @@ void main()
     }
 #else
     const float total = subgroupAdd(sum);
+#ifdef NCNN_Q8_KV
+    if (!split)
+    {
+        if (lane == 0u)
+            output_data[col] = total + bias_data[col];
+        return;
+    }
+    const uint out_idx = col;
+#else
     const uint out_idx = p.output_column_offset + col;
+#endif
 #ifdef NCNN_Q8_SPLIT
     if (lane == 0u)
         partial[warp] = total;

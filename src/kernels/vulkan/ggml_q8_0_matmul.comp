@@ -1,19 +1,26 @@
 #version 450
-// Ported from llama.cpp's ggml-vulkan subgroup quant/F32 matmul (mul_mm.comp,
+// Ported from the ggml-vulkan subgroup quant/F32 matmul (mul_mm.comp,
 // types.glsl, dot_product_funcs.glsl and utils.glsl). MIT License,
 // Copyright (c) 2023-2026 The ggml authors.
 //
-// Qwen4 dense projections are native GGUF Q8_0 block rows and activations are
-// F32. This is the fixed 64x64 llama.cpp "medium" tile (BLOCK_SIZE=128, BM=64,
-// BN=64, BK=32, WM=32, WN=32, WMITER=2, TM=4, TN=2, WARP=32, F16 B, F32 acc) flattened
-// for ncnn-MoE-Runtime and reduced to the single-batch, non-streaming path.
-// Weight blocks are read as uint words so the shader needs neither 8-bit nor
-// 16-bit storage-buffer features. It adds a 32-bit output-column offset so a
-// projection can write a slice of a fused output tensor, and an optional
-// input-column map (binding 3) for Qwen4's grouped-head out_proj permutation.
+// Dense projections use GGUF Q8_0 weights and F32 activations. Reading weights
+// as uint words avoids requiring 8-bit or 16-bit storage buffers. The output
+// offset lets projections share a fused tensor. An optional column map handles
+// Qwen4's grouped-head out_proj permutation.
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#if defined(NCNN_Q8_PLANAR) && !defined(NCNN_Q8_TAIL)
+#define NCNN_Q8_CM
+#define NCNN_Q8_DUAL
+#define NCNN_Q8_ALIGNED
+#endif
+#ifdef NCNN_Q8_CM
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -23,8 +30,13 @@ layout(binding = 1) readonly buffer B
 { vec4 data_b[]; };
 layout(binding = 2) writeonly buffer D
 { float data_d[]; };
+#ifdef NCNN_Q8_GATE
+layout(binding = 3) readonly buffer Norm
+{ float normalized[]; };
+#else
 layout(binding = 3) readonly buffer COL
 { uint columns[]; };
+#endif
 
 layout(push_constant) uniform parameter
 {
@@ -35,97 +47,166 @@ layout(push_constant) uniform parameter
     uint stride_b;
     uint stride_d;
     uint output_offset;
+#ifdef NCNN_Q8_GATE
+    uint copies;
+#else
     uint permuted;
+#endif
 }
 p;
 
-const uint BK = 32;
+#ifdef NCNN_Q8_TAIL
+#define NCNN_Q8_DUAL
+#define NCNN_Q8_ALIGNED
+#endif
+
 #ifndef BM
 #define BM 64u
 #endif
+#if defined(NCNN_Q8_PLANAR) && defined(NCNN_Q8_TAIL)
+// The square 32-row tile fits two consecutive Q8 blocks per barrier.
+const uint BK = BM == 32u ? 64u : 32u;
+#else
+const uint BK = 32u;
+#endif
+#ifdef NCNN_Q8_GATE
+// One token fragment per subgroup keeps the four gate copies together.
 const uint BN = 64;
+#elif defined(NCNN_Q8_PLANAR) && !defined(NCNN_Q8_TAIL)
+// Reuse one weight panel across four token fragments per subgroup.
+const uint BN = 128;
+#elif defined(NCNN_Q8_PLANAR)
+const uint BN = BM;
+#else
+const uint BN = 64;
+#endif
 #ifndef WM
 #define WM 32u
 #endif
-const uint WN = 32;
-const uint WMITER = 2;
+const uint WN = WM == 64u ? BN / 4u : BN / 2u;
+const uint WMITER = BN == 32u ? 1u : 2u;
 const uint TM = 4;
 const uint TN = 2;
 const uint WARP = 32;
-const uint SHMEM_STRIDE = BK / 2 + 1; // 17 vec2 entries; 17.4 KiB total
+#ifdef NCNN_Q8_CM
+// Match a cooperative load to the four values unpacked from each word.
+#define Q8_VEC f16vec4
+const uint B_WORDS = 2u;
+const uint SHMEM_STRIDE = BK / 4;
+#ifdef NCNN_Q8_GATE
+shared float result[4 * 4 * 16 * 16];
+#else
+shared float result[4 * 16 * 16];
+#endif
+#else
+#define Q8_VEC f16vec2
+const uint B_WORDS = 4u;
+const uint SHMEM_STRIDE = BK / 2 + 1;
+#endif
 
-shared f16vec2 buf_a[BM * SHMEM_STRIDE];
-shared f16vec2 buf_b[BN * SHMEM_STRIDE];
+#ifdef NCNN_Q8_DUAL
+const uint PANELS = 2u;
+#else
+const uint PANELS = 1u;
+#endif
+shared Q8_VEC buf_a[PANELS * BM * SHMEM_STRIDE];
+shared Q8_VEC buf_b[PANELS * BN * SHMEM_STRIDE];
 
-uint read_u32_unaligned(uint word_index, uint shift)
+void store_a(uint row, uint k, f16vec4 value)
 {
-    const uint low = data_a[word_index];
-    if (shift == 0u)
-        return low;
-    return (low >> shift) | (data_a[word_index + 1u] << (32u - shift));
+#ifdef NCNN_Q8_CM
+    buf_a[row * SHMEM_STRIDE + k] = value;
+#else
+    buf_a[row * SHMEM_STRIDE + k * 2u] = value.xy;
+    buf_a[row * SHMEM_STRIDE + k * 2u + 1u] = value.zw;
+#endif
 }
 
-uint read_u16_unaligned(uint byte_offset)
+// Decode four consecutive Q8_0 values in the current K tile.
+void load_a_to_shmem(uint k, uint row, uint col, uint output_row)
 {
-    const uint shift = (byte_offset & 3u) * 8u;
-    const uint low = data_a[byte_offset >> 2u] >> shift;
-    if (shift <= 16u)
-        return low & 0xffffu;
-    return (low | (data_a[(byte_offset >> 2u) + 1u] << (32u - shift))) & 0xffffu;
-}
-
-void store_a(uint row, uint k_pair, f16vec2 value)
-{
-    buf_a[row * SHMEM_STRIDE + k_pair] = value;
-}
-
-// Decode one aligned group of four Q8_0 values for output row `col`, vector
-// row `row` of the 32-wide K tile. The tensor block is little-endian:
-// fp16 scale at byte 0, 32 signed bytes at bytes 2..33.
-void load_a_to_shmem(uint pos_a, uint row, uint col, uint output_row)
-{
+#ifdef NCNN_Q8_PLANAR
+#ifdef NCNN_Q8_GATE
+    // Bring the same 16 hidden columns from all four copies into one tile.
+    output_row = (output_row >> 6u) * 16u + (output_row & 15u)
+                 + ((output_row >> 4u) & 3u) * p.stride_d;
+#endif
+    const uint index = output_row * (p.stride_a >> 2u) + (k >> 2u);
+    const uint scales = (p.stride_a * p.M) >> 2u;
+    const vec2 pair = unpackHalf2x16(data_a[scales + (index >> 4u)]);
+    const float scale = ((k + row * 4u) & 32u) != 0u ? pair.y : pair.x;
+    const uint q_word = data_a[index + row];
+#else
+#ifdef NCNN_Q8_ALIGNED
+    // Two adjacent Q8_0 blocks occupy 17 words. All lanes loading a
+    // panel use the same half of the scale word.
+    const bool odd = (k & 32u) != 0u;
+    const uint base = (output_row * (p.stride_a >> 6u) + (k >> 6u)) * 17u + (odd ? 8u : 0u);
+    const uint iqs = row;
+#else
     if (output_row >= p.M)
     {
-        store_a(col, row * 2u, f16vec2(0.0));
-        store_a(col, row * 2u + 1u, f16vec2(0.0));
+        store_a(col, row, f16vec4(0.0));
         return;
     }
-    const uint idx4 = pos_a + col * (p.stride_a >> 2u) + row;
+    const uint idx4 = output_row * (p.stride_a >> 2u) + (k >> 2u) + row;
     const uint block = idx4 >> 3u;
     const uint iqs = idx4 & 7u;
-    const uint block_byte = block * 34u;
-    const float scale = unpackHalf2x16(read_u16_unaligned(block_byte)).x;
-
-    const uint q_byte = block_byte + 2u + iqs * 4u;
-    const uint q_word = read_u32_unaligned(q_byte >> 2u, (q_byte & 3u) * 8u);
+    // A block occupies 17 halfwords. Its scale and four signed bytes
+    // always fit in the header word and the two adjacent payload words.
+    const uint base = (block * 17u) >> 1u;
+    const bool odd = (block & 1u) != 0u;
+#endif
+    const vec2 scales = unpackHalf2x16(data_a[base]);
+    const float scale = odd ? scales.y : scales.x;
+    const uint high = data_a[base + iqs + 1u];
+    const uint q_word = odd ? high : (data_a[base + iqs] >> 16u) | (high << 16u);
+#endif
     const ivec4 q = ivec4(bitfieldExtract(int(q_word), 0, 8),
                           bitfieldExtract(int(q_word), 8, 8),
                           bitfieldExtract(int(q_word), 16, 8),
                           bitfieldExtract(int(q_word), 24, 8));
+#ifdef NCNN_Q8_PLANAR
+    // Both operands are exact in half. Round once into the same FP16 tile.
+    const f16vec4 values = f16vec4(q) * float16_t(scale);
+#else
     const vec4 values = vec4(q) * scale;
-    store_a(col, row * 2u, f16vec2(values.x, values.y));
-    store_a(col, row * 2u + 1u, f16vec2(values.z, values.w));
+#endif
+    store_a(col, row, f16vec4(values));
 }
 
 void load_b_to_shmem(uint k, uint row, uint col, uint token_row)
 {
+#ifdef NCNN_Q8_ALIGNED
+    // The store masks the last token tile. Replicate its final valid row.
+#ifdef NCNN_Q8_MAPPED
+    const uint src = columns[k + row * 8u] >> 3u;
+#else
+    const uint src = (k >> 3u) + row;
+#endif
+    const uint idx = min(token_row, p.N - 1u) * (p.stride_b >> 3u) + src;
+#else
     if (token_row >= p.N)
     {
-        buf_b[col * SHMEM_STRIDE + row * 4u] = f16vec2(0.0);
-        buf_b[col * SHMEM_STRIDE + row * 4u + 1u] = f16vec2(0.0);
-        buf_b[col * SHMEM_STRIDE + row * 4u + 2u] = f16vec2(0.0);
-        buf_b[col * SHMEM_STRIDE + row * 4u + 3u] = f16vec2(0.0);
+        [[unroll]] for (uint i = 0u; i < B_WORDS; ++i)
+            buf_b[col * SHMEM_STRIDE + row * B_WORDS + i] = Q8_VEC(0.0);
         return;
     }
     const uint local_k = k + row * 8u;
     const uint source_k = p.permuted != 0u ? columns[local_k] : local_k;
     const uint idx = token_row * (p.stride_b >> 3u) + (source_k >> 3u);
-    const vec4 low = data_b[idx * 2u];
-    const vec4 high = data_b[idx * 2u + 1u];
-    buf_b[col * SHMEM_STRIDE + row * 4u] = f16vec2(low.xy);
-    buf_b[col * SHMEM_STRIDE + row * 4u + 1u] = f16vec2(low.zw);
-    buf_b[col * SHMEM_STRIDE + row * 4u + 2u] = f16vec2(high.xy);
-    buf_b[col * SHMEM_STRIDE + row * 4u + 3u] = f16vec2(high.zw);
+#endif
+    const f16vec4 low = f16vec4(data_b[idx * 2u]);
+    const f16vec4 high = f16vec4(data_b[idx * 2u + 1u]);
+#ifdef NCNN_Q8_CM
+    buf_b[col * SHMEM_STRIDE + row * 2u] = low;
+    buf_b[col * SHMEM_STRIDE + row * 2u + 1u] = high;
+#else
+    buf_b[col * SHMEM_STRIDE + row * 4u] = low.xy;
+    buf_b[col * SHMEM_STRIDE + row * 4u + 1u] = low.zw;
+    buf_b[col * SHMEM_STRIDE + row * 4u + 2u] = high.xy;
+    buf_b[col * SHMEM_STRIDE + row * 4u + 3u] = high.zw;
+#endif
 }
 
 vec2 dot_product_v2(f16vec2 a0, f16vec2 a1, f16vec2 b, vec2 acc)
@@ -137,6 +218,9 @@ vec2 dot_product_v2(f16vec2 a0, f16vec2 a1, f16vec2 b, vec2 acc)
 void main()
 {
     const uint tid = gl_LocalInvocationID.x;
+#ifdef NCNN_Q8_CM
+    const uint warp_i = gl_SubgroupID;
+#else
     const uint warp_i = tid / WARP;
     const uint tiw = tid % WARP;
     const uint WSUBM = WM / WMITER;
@@ -144,6 +228,7 @@ void main()
     const uint WSUBN = WN / WNITER;
     const uint tiwr = tiw % (WSUBM / TM);
     const uint tiwc = tiw / (WSUBM / TM);
+#endif
     const uint warp_r = warp_i % (BM / WM);
     const uint warp_c = warp_i / (BM / WM);
 
@@ -156,41 +241,111 @@ void main()
 
     const uint ir = gl_WorkGroupID.x;
     const uint ic = gl_WorkGroupID.y;
-    uint pos_a = ir * BM * (p.stride_a >> 2u);
 
+#ifdef NCNN_Q8_TAIL
+    // The last workgroup covers four columns. Each lane owns one pair
+    // and keeps the same K and FMA order as the main tile.
+    if (ir == p.M / BM)
+    {
+        const uint row = (tid / 2u) % BN;
+        const uint col = (tid & 1u) * 2u;
+        vec2 sum = vec2(0.0);
+        for (uint k = 0; k < p.K; k += BK)
+        {
+            const uint panel = (k / BK) & 1u;
+            if (loadc_a < 4u)
+                load_a_to_shmem(k, loadr_a, panel * BM + loadc_a, ir * BM + loadc_a);
+            [[unroll]] for (uint i = 0; i < BN; i += loadstride_b)
+                load_b_to_shmem(k, loadr_b, panel * BN + loadc_b + i, ic * BN + loadc_b + i);
+            barrier();
+
+            const uint a = (panel * BM + col) * SHMEM_STRIDE;
+            const uint b = (panel * BN + row) * SHMEM_STRIDE;
+            [[unroll]] for (uint i = 0; i < BK / 2u; i++)
+                sum = dot_product_v2(buf_a[a + i], buf_a[a + SHMEM_STRIDE + i], buf_b[b + i], sum);
+        }
+        if (tid < 2u * BN && ic * BN + row < p.N)
+        {
+            const uint dst = (ic * BN + row) * p.stride_d + p.output_offset + ir * BM + col;
+            data_d[dst] = sum.x;
+            data_d[dst + 1u] = sum.y;
+        }
+        return;
+    }
+#endif
+
+#ifdef NCNN_Q8_CM
+    const uint panels = WN / 16u;
+    const uint strips = WM / 16u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sums[panels * strips];
+    [[unroll]] for (uint i = 0; i < panels * strips; ++i)
+        sums[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#else
     vec2 sums[WMITER * TM * WNITER * TN / 2];
     f16vec2 cache_a[WMITER * TM];
     [[unroll]] for (uint i = 0; i < WMITER * TM * WNITER * TN / 2; i++)
         sums[i] = vec2(0.0);
+#endif
 
     for (uint k = 0; k < p.K; k += BK)
     {
+        // Alternate panels while other subgroups finish the previous reads.
+        const uint panel = (k / BK) % PANELS;
+#ifdef NCNN_Q8_ALIGNED
+        // Each lane decodes eight codes that share a scale.
+        const uint r = (tid % (BK / 8u)) * 2u;
+        [[unroll]] for (uint l = 0; l < BM; l += loadstride_b)
+        {
+            const uint m = loadc_b + l;
+            load_a_to_shmem(k, r, panel * BM + m, ir * BM + m);
+            load_a_to_shmem(k, r + 1u, panel * BM + m, ir * BM + m);
+        }
+#else
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a)
         {
             const uint col = loadc_a + l;
-            load_a_to_shmem(pos_a, loadr_a, col, ir * BM + col);
+            load_a_to_shmem(k, loadr_a, panel * BM + col, ir * BM + col);
         }
+#endif
         [[unroll]] for (uint l = 0; l < BN; l += loadstride_b)
         {
             const uint col = loadc_b + l;
-            load_b_to_shmem(k, loadr_b, col, ic * BN + col);
+            load_b_to_shmem(k, loadr_b, panel * BN + col, ic * BN + col);
         }
         barrier();
 
-        pos_a += BK / 4u;
-
+#ifdef NCNN_Q8_CM
+        // Every token panel consumes the same weight fragments.
+        [[unroll]] for (uint i = 0; i < BK / 4u; i += 4u)
+        {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[strips];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[panels];
+            [[unroll]] for (uint j = 0; j < strips; ++j)
+            {
+                coopMatLoad(a[j], buf_a, (panel * BM + warp_r * WM + j * 16u) * SHMEM_STRIDE + i,
+                            SHMEM_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0; j < panels; ++j)
+            {
+                coopMatLoad(b[j], buf_b, (panel * BN + warp_c * WN + j * 16u) * SHMEM_STRIDE + i,
+                            SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint j = 0; j < panels * strips; ++j)
+                sums[j] = coopMatMulAdd(a[j % strips], b[j / strips], sums[j]);
+        }
+#else
         [[unroll]] for (uint i = 0; i < BK / 2u; i++)
         {
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
             {
                 [[unroll]] for (uint j = 0; j < TM; j++)
-                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
+                    cache_a[wsir * TM + j] = buf_a[(panel * BM + warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SHMEM_STRIDE + i];
             }
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
             {
                 [[unroll]] for (uint cc = 0; cc < TN; cc++)
                 {
-                    const f16vec2 cache_b = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
+                    const f16vec2 cache_b = buf_b[(panel * BN + warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SHMEM_STRIDE + i];
                     [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++)
                     {
                         [[unroll]] for (uint cr = 0; cr < TM / 2u; cr++)
@@ -205,9 +360,69 @@ void main()
                 }
             }
         }
+#endif
+#ifndef NCNN_Q8_DUAL
         barrier();
+#endif
     }
 
+#ifdef NCNN_Q8_GATE
+    // Reduce the copies in residual_ple order without materializing mixed.
+    const uint first = warp_i * 1024u;
+    [[unroll]] for (uint j = 0; j < panels; ++j)
+    {
+        [[unroll]] for (uint c = 0u; c < 4u; ++c)
+            coopMatStore(sums[4u * j + c], result, first + c * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        subgroupBarrier();
+        const uint row = ic * BN + warp_c * WN + j * 16u;
+        for (uint i = gl_SubgroupInvocationID; i < 256u; i += 32u)
+        {
+            const uint r = row + i / 16u;
+            if (r >= p.N)
+                break;
+            const uint col = ir * 16u + i % 16u;
+            float value = 0.0;
+            // Match the runtime copy loop in residual_ple. Unrolling the
+            // reduction can change rounding before expert selection.
+            for (uint c = 0u; c < p.copies; ++c)
+            {
+                const float gate = 1.0 / (1.0 + exp(-result[first + c * 256u + i]));
+                value += normalized[(r * p.copies + c) * p.stride_d + col] * gate / float(p.copies);
+            }
+            data_d[r * p.stride_d + col] = value;
+        }
+        subgroupBarrier();
+    }
+#elif defined(NCNN_Q8_CM)
+    // A complete aligned tile can write each fragment straight to its slice.
+    const bool direct = (ir + 1u) * BM <= p.M && (ic + 1u) * BN <= p.N
+                        && ((p.stride_d | p.output_offset) & 3u) == 0u;
+    [[unroll]] for (uint j = 0; j < panels * 2u; ++j)
+    {
+        const uint col = ir * BM + warp_r * WM + (j & 1u) * 16u;
+        const uint row = ic * BN + warp_c * WN + (j >> 1u) * 16u;
+        if (direct)
+        {
+            coopMatStore(sums[j], data_d, row * p.stride_d + p.output_offset + col, p.stride_d,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        else
+        {
+            // One 16x16 staging area per subgroup covers tails and unaligned slices.
+            const uint base = warp_i * 256u;
+            coopMatStore(sums[j], result, base, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            subgroupBarrier();
+            for (uint i = gl_SubgroupInvocationID; i < 256u; i += 32u)
+            {
+                const uint r = row + i / 16u;
+                const uint c = col + i % 16u;
+                if (r < p.N && c < p.M)
+                    data_d[r * p.stride_d + p.output_offset + c] = result[base + i];
+            }
+            subgroupBarrier();
+        }
+    }
+#else
     const uint dr = ir * BM + warp_r * WM;
     const uint dc = ic * BN + warp_c * WN;
     [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++)
@@ -230,4 +445,5 @@ void main()
             }
         }
     }
+#endif
 }

@@ -78,6 +78,22 @@ static uint32_t qnk_smem_tile(DType dtype, uint32_t output_level, uint32_t tile_
     return 1u;
 }
 
+std::shared_ptr<ncnn::Pipeline> QnkLinear_vulkan::Implementation::create_up_gate() const
+{
+    std::shared_ptr<ncnn::Pipeline> pipe;
+    if (block_size != 32 || !block_gemm || wide_tail || output_columns % 64
+        || !supports_cm16(vulkan_context->device()->info, VK_COMPONENT_TYPE_FLOAT16_KHR, 40960))
+        return pipe;
+
+    ncnn::Option opt = option;
+    opt.use_cooperative_matrix = true;
+    opt.use_subgroup_ops = true;
+    (void)create_pipeline_prefixed(vulkan_context, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
+                                   "#define NCNN_Q8_PLANAR\n#define NCNN_Q8_GATE\n#define WM 64u\n",
+                                   opt, 133, 128, pipe, {}, 32);
+    return pipe;
+}
+
 bool create_qnk_projection(const std::shared_ptr<VulkanContext>& context,
                            const ncnn::Option& option, DType dtype, uint32_t output_level,
                            uint32_t tile_rows, bool permuted_input, QnkInput input,
@@ -166,6 +182,57 @@ static bool create_decode_pipeline(const std::shared_ptr<VulkanContext>& context
     if (defines)
         return create_pipeline_prefixed(context, shader, shader_size, defines, compile_option, variant, 128, destination, {}, 32);
     return create_pipeline(context, shader, shader_size, compile_option, 0, 0, 128, destination, {}, 32);
+}
+
+// Split long reductions only when one subgroup per output leaves too few
+// waves to keep the device busy.
+static uint32_t q8_split_limit(const VulkanContext& ctx)
+{
+    return ctx.device()->info.vendor_id() == 0x10de ? std::min(8192u, std::max(512u, ctx.device_parallelism() * 64u)) : 512u;
+}
+
+bool QnkLinear_vulkan::prepare_qkv(uint32_t query, uint32_t key)
+{
+    if (d->dtype != DType::Q8_0 || !d->decode_pipe || d->q8_split_pipe || d->columns_offset
+        || d->input_columns < 2048 || d->input_columns % 512 != 0)
+        return true;
+
+    const uint32_t limit = q8_split_limit(*d->vulkan_context);
+    if (key > limit)
+        return true;
+    if (query > d->output_columns || key > (d->output_columns - query) / 2)
+        return false;
+
+    // Fusing Q/K/V/Gate must not change the reduction tree of a narrow K/V.
+    const bool mixed = query > limit;
+    if (mixed)
+    {
+        d->split_first = query;
+        d->split_count = 2 * key;
+    }
+    const uint32_t groups = d->split_count + (d->output_columns - d->split_count + 3) / 4;
+    if ((mixed ? groups : d->output_columns) > d->vulkan_context->device()->info.max_workgroup_count_x())
+        return false;
+    const bool planar = d->block_size == 32;
+    const char* defines = mixed ? "#define NCNN_Q8_SPLIT\n#define NCNN_Q8_KV\n" : "#define NCNN_Q8_SPLIT\n";
+    if (planar)
+        defines = mixed ? "#define NCNN_Q8_PLANAR\n#define NCNN_Q8_SPLIT\n#define NCNN_Q8_KV\n"
+                        : "#define NCNN_Q8_PLANAR\n#define NCNN_Q8_SPLIT\n";
+    Mutex& mutex = d->vulkan_context->command_mutex();
+    mutex.lock();
+    bool ok = false;
+    try
+    {
+        ok = create_decode_pipeline(d->vulkan_context, d->option, qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1,
+                                    d->q8_split_pipe, defines, (mixed ? 5 : 2) + (planar ? 8 : 0));
+    }
+    catch (...)
+    {
+        mutex.unlock();
+        throw;
+    }
+    mutex.unlock();
+    return ok;
 }
 
 static bool create_matrix_decode_pipeline(const std::shared_ptr<VulkanContext>& context,
@@ -634,7 +701,8 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                                                           const TensorData* extra,
                                                                           VkWeightBatch* upload_batch,
                                                                           bool allow_decode_prefill,
-                                                                          bool fp32_tile)
+                                                                          bool fp32_tile,
+                                                                          const ncnn::VkMat* view)
 {
     if (matrix.shape.size() != 2 || matrix.shape[0] == 0 || matrix.shape[1] == 0)
         return {};
@@ -661,8 +729,8 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                                              : Span<const uint8_t>{};
     const uint64_t extra_size = extra ? (mxfp4 ? mxfp4_size : qnk_storage_bytes(extra->dtype, matrix.shape[0], matrix.shape[1])) : 0;
     if (first_size == 0
-        || (!mxfp4 && first_size != raw_values.size())
-        || (extra && (extra_size == 0 || (!mxfp4 && extra_size != extra_values.size())))
+        || (!view && !mxfp4 && first_size != raw_values.size())
+        || (extra && (extra_size == 0 || (!view && !mxfp4 && extra_size != extra_values.size())))
         || first_size > std::numeric_limits<uint64_t>::max() - extra_size)
     {
         return {};
@@ -739,8 +807,8 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
         return {};
     }
 
-    uint64_t total_bytes = storage_bytes(matrix, storage_alignment);
-    if (extra)
+    uint64_t total_bytes = view ? raw_segment_size + bias_segment_size : storage_bytes(matrix, storage_alignment);
+    if (extra && !view)
     {
         const uint64_t extra_bytes = storage_bytes(*extra, storage_alignment);
         if (extra_bytes == 0 || total_bytes > std::numeric_limits<uint64_t>::max() - extra_bytes)
@@ -772,101 +840,111 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     implementation.groups_offset = segment_offset(matrix.quantization_group_indices.size() * sizeof(uint32_t));
     implementation.columns_offset = segment_offset(matrix.input_column_indices.size() * sizeof(uint32_t));
 
-    if (!weight_allocator)
-    {
-        implementation.weight_allocator.reset(new ncnn::VkWeightAllocator(device, storage_size));
-        weight_allocator = implementation.weight_allocator.get();
-    }
-    if (!staging_allocator && !upload_batch)
-    {
-        implementation.weight_staging_allocator.reset(new ncnn::VkWeightStagingAllocator(device));
-        staging_allocator = implementation.weight_staging_allocator.get();
-    }
-
     auto* independent_allocator = dynamic_cast<VkWeightAllocator*>(weight_allocator);
     Optional<VkWeightTransfer> transfer;
     ncnn::Mat combined;
     Span<uint8_t> packed_storage;
-    if (upload_batch)
+    std::vector<float> coop_bias;
+    if (view)
     {
-        if (!independent_allocator)
+        if (view->empty() || view->buffer_offset() % storage_alignment || view->buffer_capacity() < storage_size
+            || !is_qnk_dtype(matrix.dtype) || qnk_has_metadata(matrix) || upload_batch || bias)
             return {};
-        packed_storage = upload_batch->prepare_storage(storage_size, independent_allocator);
-    }
-    else if (independent_allocator)
-    {
-        transfer.emplace(implementation.vulkan_context, staging_allocator);
-        packed_storage = transfer->prepare_storage(storage_size, independent_allocator);
+        implementation.storage = *view;
     }
     else
     {
-        combined.create(static_cast<int>(storage_size), sizeof(uint8_t));
-        if (!combined.empty())
-            packed_storage = {static_cast<uint8_t*>(combined.data), storage_size};
-    }
-    if (packed_storage.size() != storage_size)
-        return {};
-
-    std::memset(packed_storage.data() + raw_size, 0, storage_size - raw_size);
-    if (mxfp4)
-    {
-        if (!pack_gguf_mxfp4({matrix.mxfp4_blocks.data(), matrix.mxfp4_blocks.size()},
-                             {matrix.mxfp4_scales.data(), matrix.mxfp4_scales.size()},
-                             {packed_storage.data(), static_cast<size_t>(first_size)}))
+        if (!weight_allocator)
         {
-            return {};
+            implementation.weight_allocator.reset(new ncnn::VkWeightAllocator(device, storage_size));
+            weight_allocator = implementation.weight_allocator.get();
         }
-    }
-    else
-    {
-        std::memcpy(packed_storage.data(), raw_values.data(), static_cast<size_t>(first_size));
-    }
+        if (!staging_allocator && !upload_batch)
+        {
+            implementation.weight_staging_allocator.reset(new ncnn::VkWeightStagingAllocator(device));
+            staging_allocator = implementation.weight_staging_allocator.get();
+        }
 
-    if (extra)
-    {
+        if (upload_batch)
+        {
+            if (!independent_allocator)
+                return {};
+            packed_storage = upload_batch->prepare_storage(storage_size, independent_allocator);
+        }
+        else if (independent_allocator)
+        {
+            transfer.emplace(implementation.vulkan_context, staging_allocator);
+            packed_storage = transfer->prepare_storage(storage_size, independent_allocator);
+        }
+        else
+        {
+            combined.create(static_cast<int>(storage_size), sizeof(uint8_t));
+            if (!combined.empty())
+                packed_storage = {static_cast<uint8_t*>(combined.data), storage_size};
+        }
+        if (packed_storage.size() != storage_size)
+            return {};
+
+        std::memset(packed_storage.data() + raw_size, 0, storage_size - raw_size);
         if (mxfp4)
         {
-            if (!pack_gguf_mxfp4({extra->mxfp4_blocks.data(), extra->mxfp4_blocks.size()},
-                                 {extra->mxfp4_scales.data(), extra->mxfp4_scales.size()},
-                                 {packed_storage.data() + first_size, static_cast<size_t>(extra_size)}))
+            if (!pack_gguf_mxfp4({matrix.mxfp4_blocks.data(), matrix.mxfp4_blocks.size()},
+                                 {matrix.mxfp4_scales.data(), matrix.mxfp4_scales.size()},
+                                 {packed_storage.data(), static_cast<size_t>(first_size)}))
             {
                 return {};
             }
         }
-        else
+        else if (matrix.dtype != DType::Q8_0)
         {
-            std::memcpy(packed_storage.data() + first_size,
-                        extra_values.data(),
-                        static_cast<size_t>(extra_size));
+            std::memcpy(packed_storage.data(), raw_values.data(), static_cast<size_t>(first_size));
         }
-    }
 
-    std::vector<float> coop_bias;
-    if (bias)
-    {
-        float* bias_values = reinterpret_cast<float*>(packed_storage.data() + bias_offset);
-        if (matrix.dtype == DType::BFloat16)
+        if (extra)
         {
-            // Keep an FP32 host copy for cooperative Gemm and nonzero bias detection
-            // without reading back from write-combined staging storage.
-            coop_bias.resize(output_columns);
-            copy_bias_f32(*bias, coop_bias.data());
-            std::memcpy(bias_values, coop_bias.data(), bias_size);
+            if (mxfp4)
+            {
+                if (!pack_gguf_mxfp4({extra->mxfp4_blocks.data(), extra->mxfp4_blocks.size()},
+                                     {extra->mxfp4_scales.data(), extra->mxfp4_scales.size()},
+                                     {packed_storage.data() + first_size, static_cast<size_t>(extra_size)}))
+                {
+                    return {};
+                }
+            }
+            else
+            {
+                std::memcpy(packed_storage.data() + first_size,
+                            extra_values.data(),
+                            static_cast<size_t>(extra_size));
+            }
         }
-        else
-        {
-            copy_bias_f32(*bias, bias_values);
-        }
-    }
 
-    const auto copy_metadata = [&](uint32_t offset, const void* data, size_t bytes) {
-        if (bytes != 0)
-            std::memcpy(packed_storage.data() + offset, data, bytes);
-    };
-    copy_metadata(implementation.scales_offset, matrix.quantization_scales.data(), matrix.quantization_scales.size() * sizeof(float));
-    copy_metadata(implementation.zeros_offset, matrix.quantization_zero_points.data(), matrix.quantization_zero_points.size());
-    copy_metadata(implementation.groups_offset, matrix.quantization_group_indices.data(), matrix.quantization_group_indices.size() * sizeof(uint32_t));
-    copy_metadata(implementation.columns_offset, matrix.input_column_indices.data(), matrix.input_column_indices.size() * sizeof(uint32_t));
+        if (bias)
+        {
+            float* bias_values = reinterpret_cast<float*>(packed_storage.data() + bias_offset);
+            if (matrix.dtype == DType::BFloat16)
+            {
+                // Keep an FP32 host copy for cooperative Gemm and nonzero bias detection
+                // without reading back from write-combined staging storage.
+                coop_bias.resize(output_columns);
+                copy_bias_f32(*bias, coop_bias.data());
+                std::memcpy(bias_values, coop_bias.data(), bias_size);
+            }
+            else
+            {
+                copy_bias_f32(*bias, bias_values);
+            }
+        }
+
+        const auto copy_metadata = [&](uint32_t offset, const void* data, size_t bytes) {
+            if (bytes != 0)
+                std::memcpy(packed_storage.data() + offset, data, bytes);
+        };
+        copy_metadata(implementation.scales_offset, matrix.quantization_scales.data(), matrix.quantization_scales.size() * sizeof(float));
+        copy_metadata(implementation.zeros_offset, matrix.quantization_zero_points.data(), matrix.quantization_zero_points.size());
+        copy_metadata(implementation.groups_offset, matrix.quantization_group_indices.data(), matrix.quantization_group_indices.size() * sizeof(uint32_t));
+        copy_metadata(implementation.columns_offset, matrix.input_column_indices.data(), matrix.input_column_indices.size() * sizeof(uint32_t));
+    }
 
     implementation.output_level = qnk_dual_output(matrix.dtype,
                                                   implementation.input_columns,
@@ -945,37 +1023,121 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
 
                 const auto& ctx = implementation.vulkan_context;
                 const auto& opt = implementation.option;
+                const bool long_row = input_columns >= 2048 && input_columns % 512 == 0;
+                const bool split = long_row && map.empty() && output_columns <= q8_split_limit(*ctx);
+                const bool nvidia = device->info.vendor_id() == 0x10de;
                 if (input_columns % 128 == 0 && (map.empty() || !extra))
                 {
-                    const char* defines = map.empty() ? nullptr : "#define NCNN_Q8_PERMUTED\n";
-                    (void)create_decode_pipeline(ctx, opt, qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1,
-                                                 implementation.decode_pipe, defines, 1);
-                }
-                if (map.empty() && input_columns % 512 == 0 && input_columns >= 2048 && output_columns <= 512)
-                {
-                    (void)create_decode_pipeline(ctx, opt, qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1,
-                                                 implementation.q8_split_pipe, "#define NCNN_Q8_SPLIT\n", 2);
+                    // The four injection columns keep the scalar accumulation order.
+                    const bool tail = map.empty() && output_columns <= 512 && output_columns % 64 == 4;
+                    const bool dense_tile = output_columns >= 2048 && output_columns % 64 == 0;
+                    const bool compact = input_columns == 256 && dense_tile && map.empty();
+                    if (nvidia && (long_row || compact) && !view && !extra && !bias && !fp32_tile && allow_decode_prefill
+                        && device->info.support_fp16_arithmetic()
+                        && ((tail && supports_workgroup(device->info, 128, 2 * 128 * 17 * 4))
+                            || (dense_tile && has_flag(optimization_flags, OptimizationVulkanDenseDecodeF16)
+                                && supports_cm16(device->info, VK_COMPONENT_TYPE_FLOAT16_KHR, 28672))))
+                    {
+                        ncnn::Option gemm = opt;
+                        gemm.use_cooperative_matrix = !tail;
+                        gemm.use_subgroup_ops = !tail;
+                        const char* mm = tail          ? "#define NCNN_Q8_PLANAR\n#define NCNN_Q8_TAIL\n"
+                                         : map.empty() ? "#define NCNN_Q8_PLANAR\n"
+                                                       : "#define NCNN_Q8_PLANAR\n#define NCNN_Q8_MAPPED\n";
+                        const bool scales = input_columns == 2048 && map.empty()
+                                            && (device->info.support_subgroup_ops() & VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
+                        const char* mv = compact       ? "#define NCNN_Q8_PLANAR\n"
+                                         : scales      ? "#define NCNN_Q8_PLANAR\n#define NCNN_Q8_WIDE\n#define NCNN_Q8_SCALES\n"
+                                         : map.empty() ? "#define NCNN_Q8_PLANAR\n#define NCNN_Q8_WIDE\n"
+                                                       : "#define NCNN_Q8_PLANAR\n#define NCNN_Q8_PERMUTED\n";
+                        const int mv_key = compact ? 8 : scales    ? 15
+                                                     : map.empty() ? 14
+                                                                   : 9;
+                        const int mm_key = tail ? 66 : (map.empty() ? 131 : 132);
+                        // Publish the packed layout only when every consumer is ready.
+                        if (create_pipeline_prefixed(ctx, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
+                                                     mm, gemm, mm_key, 128, implementation.block_gemm, {}, tail ? 0 : 32)
+                            && create_decode_pipeline(ctx, opt, qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1,
+                                                      implementation.decode_pipe, mv, mv_key)
+                            && (!split || create_decode_pipeline(ctx, opt, qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1, implementation.q8_split_pipe, "#define NCNN_Q8_PLANAR\n#define NCNN_Q8_SPLIT\n", 10)))
+                        {
+                            implementation.block_size = 32;
+                            implementation.wide_tail = tail;
+                            // Reuse the small tile when a short prompt cannot fill the device.
+                            if (tail && (output_columns + 63) / 64 < ctx->device_parallelism())
+                                (void)create_pipeline_prefixed(ctx, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
+                                                               "#define NCNN_Q8_PLANAR\n#define NCNN_Q8_TAIL\n#define BM 32u\n#define WM 16u\n",
+                                                               gemm, 34, 128, implementation.block_gemm_small);
+                        }
+                        else
+                        {
+                            implementation.block_gemm.reset();
+                            implementation.decode_pipe.reset();
+                            implementation.q8_split_pipe.reset();
+                        }
+                    }
+                    if (implementation.block_size != 32)
+                    {
+                        const bool wide = map.empty() && input_columns % 512 == 0 && output_columns > q8_split_limit(*ctx) && nvidia;
+                        const char* defines = wide ? "#define NCNN_Q8_WIDE\n" : map.empty() ? nullptr
+                                                                                            : "#define NCNN_Q8_PERMUTED\n";
+                        (void)create_decode_pipeline(ctx, opt, qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1,
+                                                     implementation.decode_pipe, defines, wide ? 6 : 1);
+                        if (split)
+                            (void)create_decode_pipeline(ctx, opt, qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1,
+                                                         implementation.q8_split_pipe, "#define NCNN_Q8_SPLIT\n", 2);
+                    }
                 }
                 const bool compatible = !extra
                                         || (extra->dtype == matrix.dtype && extra->shape == matrix.shape
                                             && extra->input_column_indices == map
                                             && extra->quantization_scales.empty() && extra->quantization_zero_points.empty()
                                             && extra->quantization_group_indices.empty() && !extra->quantization_group_size);
-                if (!bias && compatible && !fp32_tile && device->info.support_fp16_arithmetic())
+                if (!implementation.block_gemm && !bias && compatible && !fp32_tile && device->info.support_fp16_arithmetic())
                 {
-                    // The warp index in this shader is logical. All 128 threads
-                    // synchronize with workgroup barriers, independent of subgroup size.
+                    if (allow_decode_prefill && has_flag(implementation.optimization_flags, OptimizationVulkanDenseDecodeF16)
+                        && output_columns > 512 && supports_cm16(device->info, VK_COMPONENT_TYPE_FLOAT16_KHR, 12288))
+                    {
+                        ncnn::Option cm = opt;
+                        cm.use_cooperative_matrix = true;
+                        cm.use_subgroup_ops = true;
+                        const bool dual = supports_workgroup(device->info, 128, 20480);
+                        const bool aligned = dual && input_columns % 64 == 0 && output_columns % 64 == 0;
+                        const bool mapped = aligned && !map.empty();
+                        const char* defines = mapped    ? "#define NCNN_Q8_CM\n#define NCNN_Q8_DUAL\n#define NCNN_Q8_ALIGNED\n#define NCNN_Q8_MAPPED\n"
+                                              : aligned ? "#define NCNN_Q8_CM\n#define NCNN_Q8_DUAL\n#define NCNN_Q8_ALIGNED\n"
+                                              : dual    ? "#define NCNN_Q8_CM\n#define NCNN_Q8_DUAL\n"
+                                                        : "#define NCNN_Q8_CM\n";
+                        (void)create_pipeline_prefixed(ctx, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
+                                                       defines, cm, mapped ? 130 : aligned ? 129
+                                                                                           : 128,
+                                                       128, implementation.block_gemm, {}, 32);
+                    }
+                    // The scalar fallback uses logical warps and workgroup barriers.
                     ncnn::Option gemm_opt = opt;
                     gemm_opt.use_subgroup_ops = false;
-                    if (supports_workgroup(device->info, 128, 128 * 17 * 4))
+                    // Keep the four injection columns in the last workgroup of either grid.
+                    const bool tail = output_columns % 32 == 4 && input_columns % 64 == 0 && map.empty()
+                                      && supports_workgroup(device->info, 128, 2 * 96 * 17 * 4);
+                    if (tail && !implementation.block_gemm && output_columns % 64 == 4 && output_columns <= 512
+                        && device->info.vendor_id() == 0x10de && supports_workgroup(device->info, 128, 2 * 128 * 17 * 4))
+                    {
+                        implementation.wide_tail = create_pipeline_prefixed(ctx, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
+                                                                            "#define NCNN_Q8_TAIL\n", gemm_opt, 65, 128,
+                                                                            implementation.block_gemm);
+                    }
+                    if (!implementation.block_gemm && supports_workgroup(device->info, 128, 128 * 17 * 4))
                         (void)create_pipeline(ctx, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
                                               gemm_opt, 0, 64, 128, implementation.block_gemm);
                     if ((output_columns <= 512 || (output_columns + 63) / 64 < ctx->device_parallelism()
                          || !implementation.block_gemm)
                         && supports_workgroup(device->info, 128, 96 * 17 * 4))
+                    {
+                        const char* defines = tail ? "#define NCNN_Q8_TAIL\n#define BM 32u\n#define WM 16u\n"
+                                                   : "#define BM 32u\n#define WM 16u\n";
                         (void)create_pipeline_prefixed(ctx, ggml_q8_0_matmul_shader, sizeof(ggml_q8_0_matmul_shader) - 1,
-                                                       "#define BM 32u\n#define WM 16u\n", gemm_opt, 32, 128,
-                                                       implementation.block_gemm_small);
+                                                       defines, gemm_opt, tail ? 33 : 32, 128, implementation.block_gemm_small);
+                    }
                 }
             }
             if (matrix.dtype == DType::BFloat16 && implementation.columns_offset == 0
@@ -1037,33 +1199,54 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
         > static_cast<uint32_t>(std::numeric_limits<int>::max()) / implementation.pipeline->local_size_x())
         return {};
 
-    bool uploaded = false;
-    if (upload_batch)
+    if (!view)
     {
-        uploaded = upload_batch->record_prepared_storage(implementation.storage, weight_allocator);
+        if (matrix.dtype == DType::Q8_0)
+        {
+            // Put the original 32-byte codes first, then the FP16 scales.
+            // Both planes fit the same allocation as the GGUF blocks.
+            uint8_t* dst = packed_storage.data();
+            if (implementation.block_size == 32)
+            {
+                uint8_t* scales = dst + static_cast<size_t>(input_columns) * output_columns;
+                for (size_t i = 0; i < raw_size / 34; ++i)
+                {
+                    std::memcpy(dst + 32 * i, raw_values.data() + 34 * i + 2, 32);
+                    std::memcpy(scales + 2 * i, raw_values.data() + 34 * i, 2);
+                }
+            }
+            else
+                std::memcpy(dst, raw_values.data(), static_cast<size_t>(first_size));
+        }
+
+        bool uploaded = false;
+        if (upload_batch)
+        {
+            uploaded = upload_batch->record_prepared_storage(implementation.storage, weight_allocator);
+        }
+        else if (transfer)
+        {
+            uploaded = transfer->record_prepared_storage(implementation.storage, independent_allocator)
+                       && transfer->submit_and_wait();
+        }
+        else
+        {
+            Mutex& command_mutex = implementation.vulkan_context->command_mutex();
+            command_mutex.lock();
+            ncnn::Option upload_option = implementation.option;
+            upload_option.blob_vkallocator = weight_allocator;
+            upload_option.workspace_vkallocator = weight_allocator;
+            upload_option.staging_vkallocator = staging_allocator;
+            ncnn::VkTransfer command(device);
+            command.record_upload(combined, implementation.storage, upload_option);
+            uploaded = !implementation.storage.empty() && command.submit_and_wait() == 0;
+            command_mutex.unlock();
+        }
+        transfer.reset();
+        implementation.weight_staging_allocator.reset();
+        if (!uploaded)
+            return {};
     }
-    else if (transfer)
-    {
-        uploaded = transfer->record_prepared_storage(implementation.storage, independent_allocator)
-                   && transfer->submit_and_wait();
-    }
-    else
-    {
-        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
-        command_mutex.lock();
-        ncnn::Option upload_option = implementation.option;
-        upload_option.blob_vkallocator = weight_allocator;
-        upload_option.workspace_vkallocator = weight_allocator;
-        upload_option.staging_vkallocator = staging_allocator;
-        ncnn::VkTransfer command(device);
-        command.record_upload(combined, implementation.storage, upload_option);
-        uploaded = !implementation.storage.empty() && command.submit_and_wait() == 0;
-        command_mutex.unlock();
-    }
-    transfer.reset();
-    implementation.weight_staging_allocator.reset();
-    if (!uploaded)
-        return {};
 
     // Weights and bias become views of one allocation, so a projection binds one
     // allocation under several bindings. ncnn tracks a single access state per
@@ -1136,7 +1319,9 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
         && offset <= stride && op.output_columns <= stride - offset)
     {
         const bool split = op.q8_split_pipe && (!res || res->empty());
-        const uint32_t groups = split ? op.output_columns : (op.output_columns + 3) / 4;
+        const uint32_t groups = !split           ? (op.output_columns + 3u) / 4u
+                                : op.split_count ? op.split_count + (op.output_columns - op.split_count + 3) / 4
+                                                 : op.output_columns;
         if ((split || offset == 0) && groups <= op.vulkan_context->device()->info.max_workgroup_count_x())
         {
             const bool add = res && !res->empty() && res->elempack == 1 && res->elemsize == sizeof(float)
@@ -1144,8 +1329,9 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
             ncnn::vk_constant_type constants[4];
             constants[0].u32 = op.input_columns;
             constants[1].u32 = op.output_columns;
-            constants[2].u32 = offset;
-            constants[3].u32 = add;
+            const bool mixed = split && op.split_count;
+            constants[2].u32 = mixed ? op.split_first : offset;
+            constants[3].u32 = mixed ? op.split_count : add;
             if (split)
                 record_dispatch(command, op.q8_split_pipe,
                                 {input, op.quantized, op.bias, output},
@@ -1184,18 +1370,23 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
         constants[5].u32 = stride;
         constants[6].u32 = offset;
         constants[7].u32 = op.columns_offset / sizeof(uint32_t);
-        const uint32_t n_tiles = (rows + 63u) / 64u;
-        const uint32_t m_tiles = (op.output_columns + 63u) / 64u;
         const bool q8 = qnk_storage_type(op.dtype) == DType::Q8_0;
+        const uint32_t n_tiles = q8 && op.block_size == 32 && !op.wide_tail ? (rows + 127u) / 128u : (rows + 63u) / 64u;
+        const uint32_t m_tiles = (op.output_columns + 63u) / 64u;
+        // Use the smaller FP32 tile when it saves a half tile and the
+        // 64-column grid would spend at least one eighth on padding.
+        const uint32_t padding = m_tiles * 64u - op.output_columns;
+        const bool narrow = q8 && !op.wide_tail && op.output_columns <= 512 && padding >= 32u && padding >= m_tiles * 8u;
         const bool small = op.block_gemm_small
-                           && (!op.block_gemm || (q8 && op.output_columns <= 512)
+                           && (!op.block_gemm || narrow
                                || static_cast<uint64_t>(n_tiles) * m_tiles < op.vulkan_context->device_parallelism());
-        // Q8 halves the output tile, Qn_K halves the token tile.
+        // The small planar Q8 kernel halves both tile dimensions.
+        const bool short_tile = small && (!q8 || (op.wide_tail && op.block_size == 32));
         record_dispatch(command, small ? op.block_gemm_small : op.block_gemm,
                         {op.quantized, input, output, q8 && op.columns_offset ? op.columns : op.bias},
                         {0, 1, 0, 0}, constants,
                         small && q8 ? (op.output_columns + 31u) / 32u : m_tiles,
-                        small && !q8 ? (rows + 31u) / 32u : n_tiles);
+                        short_tile ? (rows + 31u) / 32u : n_tiles);
         return;
     }
     // Decode rows into the shared F16 scratch and consume each chunk in command order.
@@ -1663,7 +1854,7 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
             && implementation.activation == ExpertActivation::Silu
             && implementation.activation_limit <= 0.0f
             && gate.dtype == DType::Q8_0 && gate.decode_pipe && !gate.columns_offset
-            && gate.output_columns % 2 == 0)
+            && gate.output_columns % 2 == 0 && gate.block_size != 32)
         {
             (void)create_decode_pipeline(implementation.vulkan_context, implementation.option,
                                          qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1,
@@ -1688,7 +1879,7 @@ bool QnkExpert_vulkan::prepare_router_gate(const TensorData& weight)
         const bool created = create_qnk_swiglu_pipe(d->vulkan_context, d->option, d->router_gate_pipe,
                                                     false, false, 2u, false, 2u);
         const auto& down = *d->down->d;
-        if (created && down.dtype == DType::Q8_0 && down.decode_pipe && !down.columns_offset)
+        if (created && down.dtype == DType::Q8_0 && down.decode_pipe && !down.columns_offset && down.block_size != 32)
             (void)create_decode_pipeline(d->vulkan_context, d->option, qnk_decode_q8_shader,
                                          sizeof(qnk_decode_q8_shader) - 1, d->q8_gated_pipe,
                                          "#define NCNN_Q8_GATED\n", 4);
@@ -1774,7 +1965,7 @@ bool VkFfnPlan::create(uint64_t alignment, uint32_t width, bool separate_up, boo
 {
     total_elems = num_slices = 0;
     // VkMat rounds each FP32 row to 16 bytes. All operands overlap in time.
-    const uint64_t limit = std::min<uint64_t>(SIZE_MAX, uint64_t(INT_MAX) * sizeof(float));
+    const uint64_t limit = std::min<uint64_t>(SIZE_MAX, uint64_t(std::numeric_limits<int>::max()) * sizeof(float));
     if (!width || width % 4 || (separate_up && up_down)
         || !alignment || (alignment & (alignment - 1)) || alignment > limit)
         return false;
