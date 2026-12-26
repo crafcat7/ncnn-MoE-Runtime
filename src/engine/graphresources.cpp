@@ -392,6 +392,9 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
         return Error{ErrorCode::InvalidArgument, "resident Expert banks have already been prepared"};
 #if NCNN_MOE_WITH_VULKAN
     const bool residual = model.gated_residual_chain;
+    const bool shared = residual && !expert_budget && !model.expert_backend;
+    if (shared && !has_flag(model.opt.optimization_flags, OptimizationVulkanQnK))
+        return {};
     if (!residual && !bank_chain_supported(model))
         return prepare_graph(model, prefill_rows);
 
@@ -416,6 +419,7 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
         }
         if (layer.dense_ffn.down_weight != invalid_tensor_handle || layer.moe.experts.empty())
         {
+            if (shared) return {};
             candidates.emplace_back();
             continue;
         }
@@ -425,6 +429,8 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
         {
             experts.push_back(bank_expert_weights(model, expert));
             const auto& weights = experts.back();
+            if (shared && (expert.cache_key.empty() || weights.gate_up_bias || weights.up_bias || weights.down_bias))
+                return {};
             if (!deferred_bank_weight(weights.gate_up) && !deferred_bank_weight(weights.up)
                 && !deferred_bank_weight(weights.down))
                 continue;
@@ -456,6 +462,8 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
             supported = false;
             break;
         }
+        if (shared && (!is_qnk_dtype(plan.value().dtype) || !is_qnk_dtype(plan.value().down_dtype) || qnk_uses_iq_grid(plan.value().dtype) || qnk_uses_iq_grid(plan.value().down_dtype)))
+            return {};
         if (plan.value().input_columns != model.descriptor.hidden_size || plan.value().output_columns != model.descriptor.hidden_size)
         {
             supported = false;
@@ -477,7 +485,40 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
         return residual ? Result<void>() : prepare_graph(model, prefill_rows);
 
     GpuResourcePlan trial = *resource;
-    if (residual)
+    if (shared)
+    {
+        // A single session can count half the automatic cache margin toward the
+        // workspace headroom. Concurrent prompts keep both margins.
+        const auto live = live_heap(context->device(), device);
+        const uint64_t available = trial.cache_capacity(live);
+        const uint64_t target = gpu_cache_target(available);
+        const uint64_t capacity = trial.num_sessions == 1 ? target + (available - target) / 2 : target;
+        const uint64_t headroom = UINT64_C(512) * 1024 * 1024;
+        uint64_t tail = 0;
+        while (!candidates.empty())
+        {
+            const uint64_t reserve = std::max(trial.expert_cache_reserve, tail - tail / 4);
+            if (total <= capacity && reserve <= capacity - total && headroom <= capacity - total - reserve)
+                break;
+            const uint64_t bytes = candidates.back().physical_size;
+            total -= bytes;
+            tail += bytes;
+            // A last-token prompt skips most of the final routed FFN.
+            // Credit only a quarter of those cold weights so a longer
+            // prompt can grow its workspace without flushing the cache.
+            if (trial.num_sessions == 1 && candidates.size() == model.net.layer_plans.size())
+            {
+                const uint32_t count = candidates.back().expert_count;
+                const uint32_t top_k = model.net.layer_plans.back().moe.top_k;
+                if (top_k && top_k < count)
+                    tail -= bytes / count * (count - top_k) / 4;
+            }
+            candidates.pop_back();
+        }
+        if (candidates.empty() || !trial.check_budget(live, {total, 0, 0}))
+            return {};
+    }
+    else if (residual)
     {
         // A gated residual chain runs on one GPU and keeps its fallback cache.
         const uint64_t cache = model.opt.expert_gpu_cache_size;
@@ -596,7 +637,7 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
         if (!plans[i].physical_size)
             continue;
         BankLoader load = {model, model.net.layer_plans[i], cache.get(), {}, {}};
-        auto bank = ExpertBank_vulkan::create(plans[i], context, load_bank_expert, &load);
+        auto bank = ExpertBank_vulkan::create(plans[i], context, load_bank_expert, &load, shared);
         if (!bank)
             return Error{bank.error().code, "resident Expert bank layer " + std::to_string(i) + ": " + bank.error().message};
         if (bank.value()->physical_size() > UINT64_MAX - physical)
@@ -609,6 +650,8 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
     resource->commit({physical, 0, 0});
     model.gpu_expert_banks = std::move(banks);
     model.gpu_expert_bank_size = physical;
+    if (shared)
+        model.resident_bank_layers = static_cast<uint32_t>(plans.size());
     if (!residual)
     {
         if (!model.gpu_head->prepare_resident(model, std::move(decode)))

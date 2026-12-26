@@ -433,6 +433,9 @@ Result<void> ModelLoader::configure_gpu_cache(std::shared_ptr<ExpertVictimCache>
         auto size = gpu_expert_size(model, device);
         if (size.payload == UINT64_MAX)
             return Error{ErrorCode::InvalidArgument, "Expert GPU storage size overflows"};
+        // Fully banked residual layers still submit prefill through this backend.
+        if (!size.entry && model.gated_residual_chain && model.resident_bank_layers)
+            size.entry = size.payload = std::max<uint64_t>(1, plan.expert_pair_size);
         if (!size.entry && !on_demand)
             continue;
         // Deferred weights may only expose their file-side estimate.
@@ -524,6 +527,9 @@ Result<void> ModelLoader::configure_gpu_cache(std::shared_ptr<ExpertVictimCache>
                 continue;
             return Error{ErrorCode::UnsupportedModel, "cannot create a Vulkan Expert backend"};
         }
+        if (model.gated_residual_chain && model.resident_bank_layers
+            && !static_cast<VulkanExpertBackend*>(backend.get())->bind_banks(model))
+            return Error{ErrorCode::UnsupportedModel, "cannot bind resident Expert weights for prefill"};
         devices[backends.size()] = device;
         backends.push_back(std::move(backend));
         total += cache;
@@ -645,11 +651,15 @@ Result<void> ModelLoader::load(const FilePath& model_path)
     if (!ret)
         return ret.error();
 
-    // An explicit victim cache needs the streaming backend. Gated residual
-    // layers also keep it as a fallback before admitting optional banks.
+    // With an automatic budget, reserve shared banks before sizing the cache.
+    const bool shared = model.gated_residual_chain && !opt.expert_host_layers && !bank_budget
+                        && !opt.expert_gpu_victim_cache_size && opt.vulkan_device_indices.size() == 1
+                        && (use_auto_gpu_cache || model.memory_plan.selected_mode != ExpertMemoryMode::OnDemand);
     if (opt.expert_host_layers != 0 || opt.expert_gpu_victim_cache_size != 0 || model.gated_residual_chain)
     {
         ret = prepare_graph(model, default_prefill_rows);
+        if (ret && shared)
+            ret = prepare_expert_banks(model, default_prefill_rows, 0);
     }
     else
     {
@@ -671,7 +681,7 @@ Result<void> ModelLoader::load(const FilePath& model_path)
     }
     const bool partial_banks = model.resident_bank_layers != 0
                                && model.resident_bank_layers < model.net.layer_plans.size();
-    const bool streaming = model.gpu_expert_banks.empty() || partial_banks;
+    const bool streaming = model.gated_residual_chain || model.gpu_expert_banks.empty() || partial_banks;
     if (streaming)
     {
         // A resident prefix and its streaming tail share one explicit quota.
@@ -707,7 +717,7 @@ Result<void> ModelLoader::load(const FilePath& model_path)
             return Error{ErrorCode::UnsupportedModel, "continuous gated residual Vulkan execution requires an executable GPU Expert cache within the remaining memory budget"};
     }
 
-    if (model.gated_residual_chain && opt.expert_host_layers == 0)
+    if (model.gated_residual_chain && opt.expert_host_layers == 0 && model.gpu_expert_banks.empty())
     {
         ret = prepare_expert_banks(model, default_prefill_rows, opt.expert_gpu_cache_size);
         if (!ret)
