@@ -142,9 +142,13 @@ uint input_rows[8];
 #include "qnk_bytes.glsl"
 #include "qnk_rows.glsl"
 
-// Doubled E2M1 magnitude lookup table shared by MXFP4/NVFP4.
-const int fp4_values_doubled[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12,
-                                           0, -1, -2, -3, -4, -6, -8, -12);
+// Pack the eight doubled E2M1 magnitudes into one word. Apply the sign
+// before converting to float so both zero codes keep the same value.
+float qnk_e2m1(uint code)
+{
+    const int value = int((0xc8643210u >> ((code & 7u) * 4u)) & 15u);
+    return float(code < 8u ? value : -value);
+}
 
 float qnk_e8m0_to_fp32_half(uint value)
 {
@@ -154,20 +158,11 @@ float qnk_e8m0_to_fp32_half(uint value)
 
 float qnk_ue4m3_to_fp32(uint value)
 {
-    if (value == 0u || value == 0x7fu)
-        return 0.0;
     const uint exponent = (value >> 3u) & 15u;
     const uint mantissa = value & 7u;
-    if (exponent == 0u)
-        return float(mantissa) * (1.0 / 1024.0);
-    const float scale = uintBitsToFloat((exponent + 119u) << 23u);
-    return scale * (1.0 + float(mantissa) * 0.125);
-}
-
-float projection_input(uint row, uint column)
-{
-    const uint logical_column = permuted_input == 0u ? column : qnk_u32(p.columns_offset + column * 4u);
-    return input_data[row + logical_column];
+    const uint bits = ((exponent + 119u) << 23u) | (mantissa << 20u);
+    const float scale = exponent == 0u ? float(mantissa) * (1.0 / 1024.0) : uintBitsToFloat(bits);
+    return value == 0x7fu ? 0.0 : scale;
 }
 
 int qnk_signed_byte(uint value)
@@ -203,11 +198,12 @@ void accumulate_projection(float weight, uint column, uint input_row, uint token
                            inout vec4 sums0, inout vec4 sums1)
 {
     const uint step = p.input_group_count * p.input_columns;
+    const uint src = permuted_input == 0u ? column : qnk_u32(p.columns_offset + column * 4u);
     for (uint row = 0u; row < tile_rows; ++row)
     {
         if (token + row < TOKEN_END)
         {
-            const float x = projection_input(INPUT_ROW(row), column);
+            const float x = input_data[INPUT_ROW(row) + src];
             if (row < 4u)
                 sums0[row] += weight * x;
             else
@@ -683,24 +679,24 @@ void main()
         }
         else if (weight_type == 16u)
         {
-            // GGUF NVFP4 uses a 64-value, 36-byte block: four UE4M3 scale
-            // bytes followed by 32 sequential low/high-nibble E2M1 codes.
-            const uint matrix_row = output_column * p.block_count * p.block_bytes;
+            // One NVFP4 header covers four groups of 16 values. Each lane
+            // reads the same nibble in two groups separated by four words.
+            const uint matrix_row = output_column * p.block_count * 9u;
+            const uint group = lane >> 4u;
+            const uint offset = 1u + group * 2u + ((lane >> 2u) & 1u);
+            const uint shift = (lane & 3u) * 8u + ((lane & 8u) >> 1u);
             for (uint block = 0u; block < p.block_count; ++block)
             {
-                const uint block_offset = matrix_row + block * p.block_bytes;
-                for (uint part = 0u; part < 2u; ++part)
-                {
-                    const uint within = part * 32u + lane;
-                    const uint subblock = within >> 4u;
-                    const uint sublane = within & 15u;
-                    const uint packed = qnk_byte(block_offset + 4u + subblock * 8u + (sublane & 7u));
-                    const uint code = (packed >> (sublane < 8u ? 0u : 4u)) & 15u;
-                    const float scale = qnk_ue4m3_to_fp32(qnk_byte(block_offset + subblock));
-                    const float weight = scale * float(fp4_values_doubled[code]);
-                    const uint column = block * 64u + within;
-                    accumulate_projection(weight, column, input_row, token, sums, sums1);
-                }
+                const uint i = matrix_row + block * 9u;
+                const uint scales = quantized_words[i] >> (group * 8u);
+                const uint q = i + offset;
+                const uint c0 = (quantized_words[q] >> shift) & 15u;
+                const uint c1 = (quantized_words[q + 4u] >> shift) & 15u;
+                const float w0 = qnk_ue4m3_to_fp32(scales & 255u) * qnk_e2m1(c0);
+                const float w1 = qnk_ue4m3_to_fp32((scales >> 16u) & 255u) * qnk_e2m1(c1);
+                const uint column = block * 64u + lane;
+                accumulate_projection(w0, column, input_row, token, sums, sums1);
+                accumulate_projection(w1, column + 32u, input_row, token, sums, sums1);
             }
         }
         else if (weight_type == 17u)
@@ -714,7 +710,7 @@ void main()
                 const uint packed = qnk_byte(block_offset + 1u + (lane & 15u));
                 const uint code = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
                 const float scale = qnk_e8m0_to_fp32_half(qnk_byte(block_offset));
-                const float weight = scale * float(fp4_values_doubled[code]);
+                const float weight = scale * qnk_e2m1(code);
                 accumulate_projection(weight, block * 32u + lane, input_row, token, sums, sums1);
             }
         }
