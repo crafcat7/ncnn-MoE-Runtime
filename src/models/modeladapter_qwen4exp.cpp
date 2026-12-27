@@ -448,11 +448,12 @@ Result<MoeModelDescriptor> Qwen4ExpModelAdapter::parse_model(const ModelPackage&
     descriptor.hyper_connection_kind = HyperConnectionKind::GatedResidual;
     descriptor.hyper_connection_multiplier = hyper_count.value();
     descriptor.hyper_connection_low_rank = hyper_low_rank.value();
+    const char* qsa_type = descriptor.model_type == "qwen4_moe" ? "indexed_attention" : "qwen_sparse_attention";
     descriptor.layers.resize(layer_count.value());
     for (uint32_t layer_id = 0; layer_id < layer_count.value(); ++layer_id)
     {
         const std::string& type = layer_types.value()[layer_id];
-        if (type != "linear_attention" && type != "full_attention")
+        if (type != "linear_attention" && type != "full_attention" && type != qsa_type)
             return Error{ErrorCode::InvalidModel, "unsupported Qwen4 Exp layer type: " + type};
         LayerDescriptor& layer = descriptor.layers[layer_id];
         layer.pre_attention_norm = NormType::None;
