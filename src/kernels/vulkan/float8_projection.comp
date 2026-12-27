@@ -43,17 +43,14 @@ layout(push_constant) uniform parameter
 }
 p;
 
-float decode_float8_e4m3(uint value)
+vec4 decode_float8_e4m3(uint word)
 {
-    const uint magnitude = value & 127;
-    const uint exponent = magnitude >> 3;
-    const uint mantissa = magnitude & 7;
-    float decoded = 0.0;
-    if (exponent == 0)
-        decoded = float(mantissa) * 0.001953125;
-    else
-        decoded = uintBitsToFloat(((exponent + 120) << 23) | (mantissa << 20));
-    return (value & 128) == 0 ? decoded : -decoded;
+    const uvec4 bytes = uvec4(word) >> uvec4(0u, 8u, 16u, 24u);
+    const uvec4 mag = bytes & 127u;
+    // Rebase normal exponents from 7 to 127. Subnormals use a step of 2^-9.
+    const vec4 normal = uintBitsToFloat((mag << 20u) + (120u << 23u));
+    const vec4 value = mix(normal, vec4(mag) * (1.0 / 512.0), lessThan(mag, uvec4(8u)));
+    return uintBitsToFloat(floatBitsToUint(value) | ((bytes & 128u) << 24u));
 }
 
 shared vec4 partial_sum[workgroup_size];
@@ -79,7 +76,7 @@ void main()
             const uint block_begin = block * 128;
             const float scale = scale_data[scale_row + block];
             const uint column = block_begin + lane * 4u;
-            const uint word = packed_words[(weight_row + column) >> 2];
+            const vec4 weights = decode_float8_e4m3(packed_words[(weight_row + column) >> 2]);
             // Each 128-column group starts on a vec4 boundary.
             const vec4 x0 = input_data[(base.x + column) >> 2u];
             vec4 x1, x2, x3;
@@ -91,7 +88,7 @@ void main()
             }
             for (uint offset = 0; offset < 4; ++offset)
             {
-                const float weight = decode_float8_e4m3((word >> (offset * 8)) & 255);
+                const float weight = weights[offset];
                 if (tile_rows == 1)
                     sum.x += weight * x0[offset] * scale;
                 else
