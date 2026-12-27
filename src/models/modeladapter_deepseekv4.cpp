@@ -50,18 +50,15 @@ Result<MoeModelDescriptor> DeepSeekV4ModelAdapter::parse_model(const ModelPackag
     auto maximum_context = read_manifest_uint32(json, "max_position_embeddings", "DeepSeek-V4 ");
     if (!maximum_context)
         return maximum_context.error();
-    std::string rope_scaling_json;
-    const std::string* rope_json = &json;
-    if (find_manifest_member(json, "rope_scaling"))
-    {
-        auto parsed_rope_scaling = read_manifest_object(json, "rope_scaling", "DeepSeek-V4 ");
-        if (!parsed_rope_scaling)
-            return parsed_rope_scaling.error();
-        rope_scaling_json = std::move(parsed_rope_scaling).value();
-        rope_json = &rope_scaling_json;
-    }
-    const std::string& initial_context_json = find_manifest_member(*rope_json, "original_max_position_embeddings")
-                                                  ? *rope_json
+    auto rope = find_manifest_member(json, "rope_scaling");
+    if (!rope || *rope == "null")
+        rope = find_manifest_member(json, "rope_parameters");
+    const bool has_rope = rope && *rope != "null";
+    if (has_rope && (rope->empty() || rope->front() != '{'))
+        return Error{ErrorCode::InvalidModel, "invalid DeepSeek-V4 RoPE configuration"};
+    const std::string& rope_json = has_rope ? *rope : json;
+    const std::string& initial_context_json = find_manifest_member(rope_json, "original_max_position_embeddings")
+                                                  ? rope_json
                                                   : json;
     auto initial_context = read_manifest_uint32(initial_context_json, "original_max_position_embeddings", "DeepSeek-V4 ");
     if (!initial_context)
@@ -219,9 +216,9 @@ Result<MoeModelDescriptor> DeepSeekV4ModelAdapter::parse_model(const ModelPackag
     attention.index_top_k = index_top_k.value();
     attention.rope_theta = optional_manifest_float(json, "rope_theta", 10000.0f);
     attention.compressed_rope_theta = optional_manifest_float(json, "compress_rope_theta", 160000.0f);
-    attention.rope_scaling_factor = optional_manifest_float(*rope_json, "factor", 16.0f);
-    attention.rope_ntk_alpha = optional_manifest_float(*rope_json, "beta_slow", 1.0f);
-    attention.rope_ntk_beta = optional_manifest_float(*rope_json, "beta_fast", 32.0f);
+    attention.rope_scaling_factor = optional_manifest_float(rope_json, "factor", 16.0f);
+    attention.rope_ntk_alpha = optional_manifest_float(rope_json, "beta_slow", 1.0f);
+    attention.rope_ntk_beta = optional_manifest_float(rope_json, "beta_fast", 32.0f);
     attention.projection_weight_dtype = quantization_method == "fp8" ? DType::Float8E4M3 : DType::BFloat16;
     attention.flags = AttentionDescriptorSinks | AttentionDescriptorQueryKeyNorm;
 
