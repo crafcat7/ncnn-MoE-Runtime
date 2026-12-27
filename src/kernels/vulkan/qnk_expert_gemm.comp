@@ -159,8 +159,14 @@ void split4(uint i, vec4 v)
 }
 #else
 // Each K pair exposes consecutive output rows to the register tile.
-const uint STRIDE_A = BM + 2u;
-const uint STRIDE_B = BN + 2u;
+// Four MXFP4 pairs advance eight shared memory banks between lanes.
+#ifdef NCNN_MXFP4
+const uint PAD = 1u;
+#else
+const uint PAD = 2u;
+#endif
+const uint STRIDE_A = BM + PAD;
+const uint STRIDE_B = BN + PAD;
 
 shared VEC2 buf_a[STRIDE_A * (BK / 2u)];
 shared VEC2 buf_b[STRIDE_B * (BK / 2u)];
