@@ -109,32 +109,34 @@ void main()
 
     for (uint block = split_begin; block < split_end; block += TOKENS)
     {
-        vec4 key_block[TOKENS][VECS];
+        // Issue both loads together. Keep V packed until the scores are ready.
+        uvec2 keys[TOKENS][VECS];
+        uvec2 values[TOKENS][VECS];
         for (uint t = 0; t < TOKENS; ++t)
         {
-            const uint token = min(block + t, last_token);
+            const uint base = min(block + t, last_token) * token_stride + lane;
             for (uint i = 0; i < VECS; ++i)
-                key_block[t][i] = unpack4(key_pairs[key_base + token * token_stride + lane + i * 32u]);
+            {
+                keys[t][i] = key_pairs[key_base + base + i * 32u];
+                values[t][i] = value_pairs[value_base + base + i * 32u];
+            }
         }
 
         float scores[TOKENS];
         for (uint t = 0; t < TOKENS; ++t)
         {
-            const uint token = block + t;
-            if (token >= split_end)
-            {
-                scores[t] = -3.402823466e+38;
-                continue;
-            }
-            if (token == kv_end)
-            {
-                scores[t] = sink_data[head];
-                continue;
-            }
             float score = 0.0;
             for (uint i = 0; i < VECS; ++i)
-                score += dot(query[i], key_block[t][i]);
+                score += dot(query[i], unpack4(keys[t][i]));
             scores[t] = subgroupAdd(score) * p.scale;
+        }
+        const uint remaining = kv_end - block;
+        if (remaining < TOKENS)
+        {
+            const float extra = kv_end < split_end ? sink_data[head] : -3.402823466e+38;
+            for (uint t = 0; t < TOKENS; ++t)
+                if (t >= remaining)
+                    scores[t] = t == remaining ? extra : -3.402823466e+38;
         }
 
         float block_maximum = -3.402823466e+38;
@@ -157,19 +159,12 @@ void main()
                 numerator[i] *= previous_scale;
         }
 
-        vec4 value_block[TOKENS][VECS];
         for (uint t = 0; t < TOKENS; ++t)
         {
-            const uint token = min(block + t, last_token);
-            for (uint i = 0; i < VECS; ++i)
-                value_block[t][i] = unpack4(value_pairs[value_base + token * token_stride + lane + i * 32u]);
-        }
-        for (uint t = 0; t < TOKENS; ++t)
-        {
-            if (block + t >= kv_end || weights[t] == 0.0)
+            if (t >= remaining || weights[t] == 0.0)
                 continue;
             for (uint i = 0; i < VECS; ++i)
-                numerator[i] += weights[t] * value_block[t][i];
+                numerator[i] += weights[t] * unpack4(values[t][i]);
         }
     }
 
