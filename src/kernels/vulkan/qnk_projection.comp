@@ -1,7 +1,7 @@
 #version 450
 
-#ifdef NCNN_QNK_TILE
 #extension GL_EXT_control_flow_attributes : enable
+#ifdef NCNN_QNK_TILE
 #define NCNN_QNK_INDEXED
 #endif
 
@@ -140,6 +140,7 @@ uint input_rows[8];
 #endif
 
 #include "qnk_bytes.glsl"
+#include "qnk_rows.glsl"
 
 // Doubled E2M1 magnitude lookup table shared by MXFP4/NVFP4.
 const int fp4_values_doubled[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12,
@@ -174,44 +175,6 @@ int qnk_signed_byte(uint value)
     return value < 128u ? int(value) : int(value) - 256;
 }
 
-// One Q8_0 value of the eight consecutive columns a lane owns.
-float qnk_q8_unit(uint w0, uint w1, float scale, uint offset)
-{
-    const uint byte = ((offset < 4u ? w0 : w1) >> ((offset & 3u) * 8u)) & 255u;
-    return scale * float(qnk_signed_byte(byte));
-}
-
-// One Q6_K value of the eight consecutive columns a lane owns.
-float qnk_q6_unit(uvec2 low_w, uvec2 high_w, uint low_shift, uint high_shift,
-                  float scale, uint offset)
-{
-    const uint shift = (offset & 3u) * 8u;
-    const uint low_b = ((offset < 4u ? low_w.x : low_w.y) >> shift) & 255u;
-    const uint high_b = ((offset < 4u ? high_w.x : high_w.y) >> shift) & 255u;
-    const uint val = ((low_b >> low_shift) & 15u) | (((high_b >> high_shift) & 3u) << 4u);
-    return scale * float(int(val) - 32);
-}
-
-// One Q2_K value of the eight consecutive columns a lane owns.
-float qnk_q2_unit(uint qw0, uint qw1, uint chunk_shift, float scale, float min_val, uint offset)
-{
-    const uint qbyte = ((offset < 4u ? qw0 : qw1) >> ((offset & 3u) * 8u)) & 255u;
-    return scale * float((qbyte >> chunk_shift) & 3u) - min_val;
-}
-
-// One Q3_K value of the eight consecutive columns a lane owns.
-float qnk_q3_unit(uvec2 low_w, uvec2 high_w, uint low_shift, uint high_shift,
-                  float scale, int subscale, uint offset)
-{
-    const uint shift = (offset & 3u) * 8u;
-    const uint low_b = ((offset < 4u ? low_w.x : low_w.y) >> shift) & 255u;
-    const uint high_b = ((offset < 4u ? high_w.x : high_w.y) >> shift) & 255u;
-    const uint code = (low_b >> low_shift) & 3u;
-    const uint high_bit = (high_b >> high_shift) & 1u;
-    const int value = int(code) - (high_bit != 0u ? 0 : 4);
-    return scale * float(subscale * value);
-}
-
 void qnk_decode_iq4_row(uint base, uint lane, out vec4 low, out vec4 high)
 {
     const uint sub = lane >> 2u;
@@ -234,20 +197,6 @@ void qnk_decode_iq4_row(uint base, uint lane, out vec4 low, out vec4 high)
     low = iq4_values(qnk_u32(q) >> shift, scale);
     high = iq4_values(qnk_u32(q + 4u) >> shift, scale);
 #endif
-}
-
-float qnk_k4_unit(uint qw0, uint qw1, uint hw0, uint hw1, bool has_high,
-                  float scale, float min_val, uint nibble_shift, uint high_bit_shift, uint offset)
-{
-    const uint shift = (offset & 3u) * 8u;
-    const uint qbyte = ((offset < 4u ? qw0 : qw1) >> shift) & 255u;
-    uint value = (qbyte >> nibble_shift) & 15u;
-    if (has_high)
-    {
-        const uint hbyte = ((offset < 4u ? hw0 : hw1) >> shift) & 255u;
-        value += ((hbyte >> high_bit_shift) & 1u) << 4u;
-    }
-    return scale * float(value) - min_val;
 }
 
 void accumulate_projection(float weight, uint column, uint input_row, uint token,
@@ -487,119 +436,6 @@ void qnk_accumulate8_pair_smem(vec4 low0, vec4 high0, vec4 low1, vec4 high1, uin
             }
         }
     }
-}
-
-// Block decoders mirrored from the single-output branches above so the dual
-// path can decode two weight rows from the same lane mapping.
-void qnk_decode_k4_row(uint base, uint type, uint lane, out vec4 low, out vec4 high)
-{
-    const uint group_id = lane >> 3u;
-    const uint part_id = (lane >> 2u) & 1u;
-    const uint sublane_base = (lane & 3u) * 8u;
-    const uint scale_index = lane >> 2u;
-    const uint nibble_shift = part_id * 4u;
-    const uint high_bit_shift = lane >> 2u;
-    const uint q_lane_off = (type == 2u ? 16u : 48u) + group_id * 32u + sublane_base;
-    const uint dmin_word = quantized_words[base >> 2u];
-    const uint i = base >> 2u;
-    const uvec3 header = uvec3(quantized_words[i + 1u], quantized_words[i + 2u], quantized_words[i + 3u]);
-    const uvec2 sm = qnk_scale_min(header, scale_index);
-    const vec2 dmin_pair = unpackHalf2x16(dmin_word);
-    const float scale = dmin_pair.x * float(sm.x);
-    const float min_val = dmin_pair.y * float(sm.y);
-#ifdef NCNN_QNK_TILE
-    // Both K formats start on a word boundary. Extract all four codes
-    // together before converting them to FP32.
-    const uint q = (base + q_lane_off) >> 2u;
-    uvec2 bits = (uvec2(quantized_words[q], quantized_words[q + 1u]) >> nibble_shift) & 0x0f0f0f0fu;
-    if (type == 3u)
-    {
-        const uint h = (base + 16u + sublane_base) >> 2u;
-        bits |= ((uvec2(quantized_words[h], quantized_words[h + 1u]) >> high_bit_shift) & 0x01010101u) << 4u;
-    }
-    low = scale * qnk_bytes4(bits.x) - min_val;
-    high = scale * qnk_bytes4(bits.y) - min_val;
-#else
-    const uint qw0 = qnk_u32(base + q_lane_off);
-    const uint qw1 = qnk_u32(base + q_lane_off + 4u);
-    uint hw0 = 0u;
-    uint hw1 = 0u;
-    if (type == 3u)
-    {
-        const uint h_base = base + 16u + sublane_base;
-        hw0 = qnk_u32(h_base);
-        hw1 = qnk_u32(h_base + 4u);
-    }
-    const bool has_high = type == 3u;
-    low = vec4(qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 0u),
-               qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 1u),
-               qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 2u),
-               qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 3u));
-    high = vec4(qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 4u),
-                qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 5u),
-                qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 6u),
-                qnk_k4_unit(qw0, qw1, hw0, hw1, has_high, scale, min_val, nibble_shift, high_bit_shift, 7u));
-#endif
-}
-
-void qnk_decode_q6_row(uint base, uint lane, out vec4 low, out vec4 high)
-{
-    const uint super_id = lane >> 4u;
-    const uint group_id = (lane >> 2u) & 3u;
-    const uint sublane_base = (lane & 3u) * 8u;
-    const uint low_off = super_id * 64u + ((group_id & 1u) != 0u ? 32u : 0u) + sublane_base;
-    const uint high_off = 128u + super_id * 32u + sublane_base;
-    const uint low_shift = group_id >= 2u ? 4u : 0u;
-    const uint high_shift = group_id * 2u;
-    const uint scale_off = 192u + (lane >> 1u);
-#ifdef NCNN_QNK_TILE
-    // A Q6_K block starts on a halfword. Both eight-byte strips have
-    // the same alignment and the third word stays inside the block.
-    const uint l = (base + low_off) >> 2u;
-    const uint h = (base + high_off) >> 2u;
-    const uvec4 words = uvec4(quantized_words[l], quantized_words[l + 1u],
-                              quantized_words[h], quantized_words[h + 1u]);
-    const uvec4 next = uvec4(words.y, quantized_words[l + 2u], words.w, quantized_words[h + 2u]);
-    const uvec4 data = (base & 2u) == 0u ? words : (words >> 16u) | (next << 16u);
-    const uvec2 low_w = data.xy;
-    const uvec2 high_w = data.zw;
-    const uint idx = base + scale_off;
-    const int sc = bitfieldExtract(int(quantized_words[idx >> 2u]), int(idx & 3u) * 8, 8);
-    const float scale = qnk_f16(base + 208u) * float(sc);
-    const uvec2 bits = ((low_w >> low_shift) & 0x0f0f0f0fu) | (((high_w >> high_shift) & 0x03030303u) << 4u);
-    low = scale * (qnk_bytes4(bits.x) - 32.0);
-    high = scale * (qnk_bytes4(bits.y) - 32.0);
-#else
-    const float scale = qnk_f16(base + 208u) * float(qnk_signed_byte(qnk_byte(base + scale_off)));
-    const uvec2 low_w = uvec2(qnk_u32(base + low_off), qnk_u32(base + low_off + 4u));
-    const uvec2 high_w = uvec2(qnk_u32(base + high_off), qnk_u32(base + high_off + 4u));
-    low = vec4(qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 0u),
-               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 1u),
-               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 2u),
-               qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 3u));
-    high = vec4(qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 4u),
-                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 5u),
-                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 6u),
-                qnk_q6_unit(low_w, high_w, low_shift, high_shift, scale, 7u));
-#endif
-}
-
-void qnk_decode_q8_row(uint block_offset, uint byte_base, out vec4 low, out vec4 high)
-{
-    const bool planar = p.block_bytes == 32u;
-    const uint scale_at = planar ? p.input_columns * p.output_columns + (block_offset >> 4u) : block_offset;
-    const uint codes = block_offset + byte_base + (planar ? 0u : 2u);
-    const float scale = qnk_f16(scale_at);
-    const uint w0 = qnk_u32(codes);
-    const uint w1 = qnk_u32(codes + 4u);
-    low = vec4(qnk_q8_unit(w0, w1, scale, 0u),
-               qnk_q8_unit(w0, w1, scale, 1u),
-               qnk_q8_unit(w0, w1, scale, 2u),
-               qnk_q8_unit(w0, w1, scale, 3u));
-    high = vec4(qnk_q8_unit(w0, w1, scale, 4u),
-                qnk_q8_unit(w0, w1, scale, 5u),
-                qnk_q8_unit(w0, w1, scale, 6u),
-                qnk_q8_unit(w0, w1, scale, 7u));
 }
 
 // Each subgroup shares activation loads between two output columns.
@@ -1104,38 +940,30 @@ void main()
                 const uvec2 high = uvec2(qnk_u32(high_base), qnk_u32(high_base + 4u));
                 const uint low_shift = ((lane & 15u) >> 2u) * 2u;
                 const uint high_shift = lane >> 2u;
-                const vec4 first = vec4(qnk_q3_unit(low, high, low_shift, high_shift, scale, subscale, 0u),
-                                        qnk_q3_unit(low, high, low_shift, high_shift, scale, subscale, 1u),
-                                        qnk_q3_unit(low, high, low_shift, high_shift, scale, subscale, 2u),
-                                        qnk_q3_unit(low, high, low_shift, high_shift, scale, subscale, 3u));
-                const vec4 second = vec4(qnk_q3_unit(low, high, low_shift, high_shift, scale, subscale, 4u),
-                                         qnk_q3_unit(low, high, low_shift, high_shift, scale, subscale, 5u),
-                                         qnk_q3_unit(low, high, low_shift, high_shift, scale, subscale, 6u),
-                                         qnk_q3_unit(low, high, low_shift, high_shift, scale, subscale, 7u));
+                // The high bit cancels the -4 offset for nonnegative codes.
+                const uvec2 bits = ((low >> low_shift) & 0x03030303u) | (((high >> high_shift) & 0x01010101u) << 2u);
+                const vec4 first = scale * vec4(subscale * (ivec4(qnk_bytes4(bits.x)) - 4));
+                const vec4 second = scale * vec4(subscale * (ivec4(qnk_bytes4(bits.y)) - 4));
                 qnk_accumulate8(first, second, block * 256u + lane * 8u, input_row, token, sums, sums1);
             }
         }
         else if (weight_type == 0u)
         {
             const uint matrix_row = output_column * p.block_count * p.block_bytes;
-            const uint q_lane_off = (lane >> 4u) * 32u + ((lane & 2u) != 0u ? 16u : 0u) + (lane & 1u) * 8u;
-            const uint chunk_shift = ((lane >> 2u) & 3u) * 2u;
+            const uint offset = 4u + (lane >> 4u) * 8u + (lane & 3u) * 2u;
+            const uint shift = ((lane >> 2u) & 3u) * 2u;
             for (uint block = 0u; block < p.block_count; ++block)
             {
                 const uint base = matrix_row + block * p.block_bytes;
-                const uint scale_min = qnk_byte(base + (lane >> 1u));
-                const float scale = qnk_f16(base + 80u) * float(scale_min & 15u);
-                const float min_val = qnk_f16(base + 82u) * float(scale_min >> 4u);
-                const uint q_base = base + 16u + q_lane_off;
-                const uvec2 q_words = uvec2(qnk_u32(q_base), qnk_u32(q_base + 4u));
-                const vec4 low = vec4(qnk_q2_unit(q_words.x, q_words.y, chunk_shift, scale, min_val, 0u),
-                                      qnk_q2_unit(q_words.x, q_words.y, chunk_shift, scale, min_val, 1u),
-                                      qnk_q2_unit(q_words.x, q_words.y, chunk_shift, scale, min_val, 2u),
-                                      qnk_q2_unit(q_words.x, q_words.y, chunk_shift, scale, min_val, 3u));
-                const vec4 high = vec4(qnk_q2_unit(q_words.x, q_words.y, chunk_shift, scale, min_val, 4u),
-                                       qnk_q2_unit(q_words.x, q_words.y, chunk_shift, scale, min_val, 5u),
-                                       qnk_q2_unit(q_words.x, q_words.y, chunk_shift, scale, min_val, 6u),
-                                       qnk_q2_unit(q_words.x, q_words.y, chunk_shift, scale, min_val, 7u));
+                const uint sm = qnk_byte(base + (lane >> 1u));
+                const uint i = base >> 2u;
+                const vec2 d = unpackHalf2x16(quantized_words[i + 20u]);
+                const float scale = d.x * float(sm & 15u);
+                const float min_val = d.y * float(sm >> 4u);
+                const uint q = i + offset;
+                const uvec2 bits = (uvec2(quantized_words[q], quantized_words[q + 1u]) >> shift) & 0x03030303u;
+                const vec4 low = scale * qnk_bytes4(bits.x) - min_val;
+                const vec4 high = scale * qnk_bytes4(bits.y) - min_val;
                 qnk_accumulate8(low, high, block * 256u + lane * 8u, input_row, token, sums, sums1);
             }
         }
