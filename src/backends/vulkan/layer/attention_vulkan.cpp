@@ -2666,14 +2666,6 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
                                   config.sliding_window != 0, command))
         return false;
 
-    if (sink_token_count != 0 && !use_qkv_ring && !flash)
-    {
-        const uint64_t sink_row = ring_first_slot + actual_token_count;
-        if (!record_attention_ring_zero(implementation.ring_zero_pipeline.get(),
-                                        next_cache->key, next_cache->value, sink_row, command))
-            return false;
-    }
-
     const uint64_t view_rows = flash ? actual_token_count : destination_count;
     auto combined_key = attention_ring_view(next_cache->key, ring_first_slot, view_rows);
     auto combined_value = attention_ring_view(next_cache->value, ring_first_slot, view_rows);
@@ -2725,7 +2717,8 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
                                              bfloat16_storage, context.staging_allocator(), context.zero_mask())
                 || !record_mapped_upload(ticket.attention_mask, sdpa_scratch, command, implementation.option))
                 return false;
-            if (sink_token_count != 0 && (use_qkv_ring || flash))
+            // Only generic SDPA consumes the synthetic value row.
+            if (sink_token_count != 0)
             {
                 const uint64_t sink_row = ring_first_slot + actual_token_count;
                 if (!record_attention_ring_zero(implementation.ring_zero_pipeline.get(),
@@ -3446,16 +3439,6 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const Attention
                     break;
                 }
 
-                if (sink_token_count != 0 && !use_qkv_ring)
-                {
-                    const uint64_t sink_row = ring_first_slot + work.actual_token_count;
-                    if (!record_attention_ring_zero(implementation.ring_zero_pipeline.get(),
-                                                    work.next_cache->key, work.next_cache->value, sink_row, command))
-                    {
-                        record_ok = false;
-                        break;
-                    }
-                }
                 const auto combined_key = attention_ring_view(work.next_cache->key, ring_first_slot, work.destination_count);
                 const auto combined_value = attention_ring_view(work.next_cache->value, ring_first_slot, work.destination_count);
                 if (combined_key.empty() || combined_value.empty())
@@ -3476,7 +3459,7 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const Attention
                 }
                 else
                 {
-                    if (sink_token_count != 0 && use_qkv_ring)
+                    if (sink_token_count != 0)
                     {
                         const uint64_t sink_row = ring_first_slot + work.actual_token_count;
                         if (!record_attention_ring_zero(implementation.ring_zero_pipeline.get(),

@@ -83,9 +83,8 @@ void main()
     const uint query_base = head * p.query_cstep;
     const uint key_base = key_value_head * p.key_cstep;
     const uint value_base = key_value_head * p.value_cstep;
-    const uint last_token = split_end - 1u;
-    // The sink row is fixed for the whole scan; keep the test out of the loop.
-    const uint sink_token = p.use_attention_sink != 0 ? p.destination_count - 1u : 0xffffffffu;
+    const uint kv_end = min(split_end, p.destination_count - p.use_attention_sink);
+    const uint last_token = max(kv_end, 1u) - 1u;
 
     float query[DIMS];
     for (uint i = 0; i < DIMS; ++i)
@@ -118,7 +117,7 @@ void main()
                 scores[t] = -3.402823466e+38;
                 continue;
             }
-            if (token == sink_token)
+            if (token == kv_end)
             {
                 // A sink row has no KV vector; its probability joins the
                 // denominator and contributes nothing to the numerator.
@@ -160,7 +159,7 @@ void main()
         }
         for (uint t = 0; t < TOKENS; ++t)
         {
-            if (block + t >= split_end || weights[t] == 0.0)
+            if (block + t >= kv_end || weights[t] == 0.0)
                 continue;
             for (uint i = 0; i < DIMS; ++i)
                 numerator[i] += weights[t] * value_block[t][i];

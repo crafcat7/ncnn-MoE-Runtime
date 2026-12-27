@@ -137,13 +137,9 @@ void main()
     const uint key_vec_base = (kv * p.key_cstep >> 2u) + (q_offset >> 2u);
     const uint value_vec_base = (kv * p.value_cstep >> 2u);
     const uint token_vec_stride = p.head_dimension >> 2u;
-    const uint last_token = split_end - 1u;
-    // The sink row is fixed for the whole scan; keep the test out of the fast loop.
-    const uint sink_token = p.use_attention_sink != 0 ? p.destination_count - 1u : 0xffffffffu;
-    const uint safe_end = min(split_end, sink_token);
-    const uint fast_end = safe_end >= split_begin + TOKENS
-                              ? split_begin + ((safe_end - split_begin) / TOKENS) * TOKENS
-                              : split_begin;
+    const uint kv_end = min(split_end, p.destination_count - p.use_attention_sink);
+    const uint last_token = max(kv_end, 1u) - 1u;
+    const uint fast_end = split_begin + (kv_end - split_begin) / TOKENS * TOKENS;
     const float q_scale = p.scale * LOG2E;
     const uint lane_half = lane >> 1u;
     const uint lane_odd = lane & 1u;
@@ -384,7 +380,7 @@ void main()
                 weight[t] = subgroupShuffle(qk, t * LANES_PER_TOKEN);
                 if (token >= split_end)
                     weight[t] = -3.402823466e+38;
-                else if (token == sink_token)
+                else if (token == kv_end)
                     weight[t] = sink_data[head_base + head] * LOG2E;
             }
 
@@ -409,7 +405,7 @@ void main()
 
             for (uint t = 0; t < TOKENS; ++t)
             {
-                if (block + t >= split_end || block + t == sink_token || weight[t] == 0.0)
+                if (block + t >= kv_end || weight[t] == 0.0)
                     continue;
                 for (uint j = 0; j < OUT_DIMS; ++j)
                     numerator[h][j] += weight[t] * value_block[t][j];

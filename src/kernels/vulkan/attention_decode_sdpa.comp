@@ -124,8 +124,7 @@ void subgroup_decode()
         {
             // Prefetch four independent V addresses, then retain the original
             // ascending-token scalar accumulation and online-update order.
-            const uint value_count = min(16u, p.destination_count - block
-                                                  - (p.use_attention_sink != 0u ? 1u : 0u));
+            const uint value_count = min(16u, p.destination_count - p.use_attention_sink - block);
             const uint complete_values = value_count & ~3u;
             float block_numerator = 0.0;
             uint index = 0u;
@@ -140,13 +139,9 @@ void subgroup_decode()
                 block_numerator += weights[index + 2u] * value2;
                 block_numerator += weights[index + 3u] * value3;
             }
-            for (; index < 16 && block + index < p.destination_count; ++index)
-            {
-                const uint value_token = block + index;
-                if (p.use_attention_sink == 0 || value_token + 1 != p.destination_count)
-                    block_numerator += weights[index]
-                                       * buffer_ld1(value_data, value_base + value_token * p.head_dimension + lane);
-            }
+            for (; index < value_count; ++index)
+                block_numerator += weights[index]
+                                   * buffer_ld1(value_data, value_base + (block + index) * p.head_dimension + lane);
             numerator = numerator * old_scale + block_numerator;
         }
         // Protect shared scores/weights from the next block's writers.
@@ -243,13 +238,10 @@ void main()
         if (lane < p.head_dimension)
         {
             float block_numerator = 0.0;
-            for (uint index = 0; index < 16 && block + index < p.destination_count; ++index)
-            {
-                const uint value_token = block + index;
-                if (p.use_attention_sink == 0 || value_token + 1 != p.destination_count)
-                    block_numerator += weights[index]
-                                       * buffer_ld1(value_data, value_base + value_token * p.head_dimension + lane);
-            }
+            const uint value_count = min(16u, p.destination_count - p.use_attention_sink - block);
+            for (uint index = 0; index < value_count; ++index)
+                block_numerator += weights[index]
+                                   * buffer_ld1(value_data, value_base + (block + index) * p.head_dimension + lane);
             numerator = numerator * previous_scale + block_numerator;
         }
         barrier();
