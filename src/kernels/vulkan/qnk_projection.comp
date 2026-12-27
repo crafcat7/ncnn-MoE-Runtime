@@ -657,14 +657,37 @@ void main()
         else if (weight_type == 6u)
         {
             const uint matrix_row = output_column * p.block_bytes;
-            for (uint column = lane; column < p.input_columns; column += 32u)
+            const uint first = output_column * p.group_count;
+            const uint scales = (p.scales_offset >> 2u) + first;
+            const uint zeros = p.zeros_offset + first;
+            if (p.groups_offset == 0u && p.group_size == 128u && p.input_columns % 128u == 0u)
             {
-                const uint group = p.groups_offset == 0u ? column / p.group_size : qnk_u32(p.groups_offset + column * 4u);
-                const uint metadata = output_column * p.group_count + group;
-                const float scale = uintBitsToFloat(qnk_u32(p.scales_offset + metadata * 4u));
-                const uint zero = qnk_byte(p.zeros_offset + metadata);
-                const uint code = (qnk_byte(matrix_row + column / 2u) >> ((column & 1u) * 4u)) & 15u;
-                accumulate_projection(float(int(code) - int(zero)) * scale, column, input_row, token, sums, sums1);
+                // Each lane visits four columns in a group, in steps of 32.
+                const uint word = (matrix_row >> 2u) + (lane >> 3u);
+                const uint shift = (lane & 7u) * 4u;
+                for (uint g = 0u; g < p.group_count; ++g)
+                {
+                    const float scale = uintBitsToFloat(quantized_words[scales + g]);
+                    const int zero = int(qnk_byte(zeros + g));
+                    [[unroll]] for (uint i = 0u; i < 4u; ++i)
+                    {
+                        const uint code = (quantized_words[word + g * 16u + i * 4u] >> shift) & 15u;
+                        const uint column = g * 128u + i * 32u + lane;
+                        accumulate_projection(float(int(code) - zero) * scale, column, input_row, token, sums, sums1);
+                    }
+                }
+            }
+            else
+            {
+                for (uint column = lane; column < p.input_columns; column += 32u)
+                {
+                    const uint g = p.groups_offset == 0u ? column / p.group_size
+                                                         : quantized_words[(p.groups_offset >> 2u) + column];
+                    const float scale = uintBitsToFloat(quantized_words[scales + g]);
+                    const int zero = int(qnk_byte(zeros + g));
+                    const uint code = (qnk_byte(matrix_row + column / 2u) >> ((column & 1u) * 4u)) & 15u;
+                    accumulate_projection(float(int(code) - zero) * scale, column, input_row, token, sums, sums1);
+                }
             }
         }
 #endif
