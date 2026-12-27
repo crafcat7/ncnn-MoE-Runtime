@@ -45,15 +45,17 @@ namespace moe {
 const Span<const char> qnk_gemm = qnk_expert_gemm_shader;
 
 // Formats whose 256-value block decode supports two outputs per subgroup.
-static uint32_t qnk_dual_output(DType dtype, uint32_t input_columns,
-                                uint32_t output_columns, bool permuted_input,
-                                uint32_t input_group_count) noexcept
+static uint8_t qnk_dual_output(DType dtype, uint32_t input_columns,
+                               uint32_t output_columns, bool permuted_input,
+                               uint32_t input_group_count) noexcept
 {
     if (permuted_input || input_group_count != 1
         || output_columns == 0 || (output_columns & 1u) != 0 || (input_columns & 3u) != 0)
         return 0;
     switch (dtype)
     {
+    case DType::Q2K:
+    case DType::Q3K:
     case DType::Q4K:
     case DType::Q5K:
     case DType::Q6K:
@@ -72,8 +74,8 @@ static uint32_t qnk_smem_tile(DType dtype, uint32_t output_level, uint32_t tile_
 {
     if (output_level == 0u || tile_rows < 4u)
         return 0u;
-    if (dtype != DType::Q4K && dtype != DType::Q5K && dtype != DType::IQ2S
-        && dtype != DType::IQ3XXS && dtype != DType::IQ3S)
+    if (dtype != DType::Q2K && dtype != DType::Q3K && dtype != DType::Q4K && dtype != DType::Q5K
+        && dtype != DType::IQ2S && dtype != DType::IQ3XXS && dtype != DType::IQ3S)
         return 0u;
     return 1u;
 }
@@ -946,11 +948,12 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
         copy_metadata(implementation.columns_offset, matrix.input_column_indices.data(), matrix.input_column_indices.size() * sizeof(uint32_t));
     }
 
-    implementation.output_level = qnk_dual_output(matrix.dtype,
-                                                  implementation.input_columns,
-                                                  implementation.output_columns,
-                                                  implementation.columns_offset != 0,
-                                                  implementation.input_group_count);
+    implementation.prefill_level = qnk_dual_output(matrix.dtype, implementation.input_columns,
+                                                   implementation.output_columns, implementation.columns_offset != 0,
+                                                   implementation.input_group_count);
+    // Keep one column per subgroup for single-row Q2_K and Q3_K projections.
+    if (matrix.dtype != DType::Q2K && matrix.dtype != DType::Q3K)
+        implementation.output_level = implementation.prefill_level;
     const bool iq_type = matrix.dtype == DType::IQ2S || matrix.dtype == DType::IQ3S || matrix.dtype == DType::IQ3XXS;
     const bool iq = implementation.output_level == 1 && iq_type;
     // Keep four-row tiles when each core would otherwise get fewer than four groups.
@@ -961,8 +964,9 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
     bool pipelines_ready = false;
     {
         const auto project = [&](uint32_t rows, std::shared_ptr<ncnn::Pipeline>& pipe) {
+            const uint32_t level = rows == 1 ? implementation.output_level : implementation.prefill_level;
             return create_qnk_projection(implementation.vulkan_context, implementation.option, implementation.dtype,
-                                         implementation.output_level, rows, implementation.columns_offset != 0, QnkPlain, pipe);
+                                         level, rows, implementation.columns_offset != 0, QnkPlain, pipe);
         };
         Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
@@ -1520,7 +1524,8 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
                                                                          : op.prefill_pipeline_8;
     // Vocabulary-sized projections can exceed the guaranteed 65535 workgroups
     // along X. Tile over Z independently of the native block encoding.
-    const uint32_t columns_per_group = op.output_level == 0u ? 4u : 8u;
+    const uint32_t level = tile_rows == 1 ? op.output_level : op.prefill_level;
+    const uint32_t columns_per_group = level ? 8u : 4u;
     const uint32_t output_groups = (op.output_columns + columns_per_group - 1u) / columns_per_group;
     const uint32_t max_groups = std::min(65535u, op.vulkan_context->device()->info.max_workgroup_count_x());
     const uint32_t column_groups = std::min(output_groups, max_groups);

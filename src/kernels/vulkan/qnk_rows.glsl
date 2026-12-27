@@ -1,6 +1,66 @@
-// Each lane decodes eight consecutive weights for projection or FP16 staging.
-void qnk_decode_k4_row(uint base, uint type, uint lane, out vec4 low, out vec4 high)
+// Q3_K and Q6_K store two eight-byte strips at the same halfword alignment.
+uvec4 qnk_strips(uint low, uint high)
 {
+    const uint l = low >> 2u;
+    const uint h = high >> 2u;
+    const uvec4 words = uvec4(quantized_words[l], quantized_words[l + 1u],
+                              quantized_words[h], quantized_words[h + 1u]);
+    const uvec4 next = uvec4(words.y, quantized_words[l + 2u], words.w, quantized_words[h + 2u]);
+    return (low & 2u) == 0u ? words : (words >> 16u) | (next << 16u);
+}
+
+// Each lane decodes eight consecutive weights for projection or FP16 staging.
+void qnk_decode_k_row(uint base, uint type, uint lane, out vec4 low, out vec4 high)
+{
+    if (type == 0u)
+    {
+        const uint i = base >> 2u;
+        const uint sm = qnk_byte(base + (lane >> 1u));
+        const vec2 d = unpackHalf2x16(quantized_words[i + 20u]);
+        const float scale = d.x * float(sm & 15u);
+        const float min_val = d.y * float(sm >> 4u);
+        const uint q = i + 4u + (lane >> 4u) * 8u + (lane & 3u) * 2u;
+        const uint shift = ((lane >> 2u) & 3u) * 2u;
+        const uvec2 bits = (uvec2(quantized_words[q], quantized_words[q + 1u]) >> shift) & 0x03030303u;
+        low = scale * qnk_bytes4(bits.x) - min_val;
+        high = scale * qnk_bytes4(bits.y) - min_val;
+        return;
+    }
+    if (type == 1u)
+    {
+        const uint sub = lane >> 1u;
+        const uint lo = (qnk_byte(base + 96u + (sub & 7u)) >> ((sub >> 3u) * 4u)) & 15u;
+        const uint hi = (qnk_byte(base + 104u + (sub & 3u)) >> ((sub >> 2u) * 2u)) & 3u;
+        const int sc = int(lo | (hi << 4u)) - 32;
+        const float scale = qnk_f16(base + 108u);
+        const uint h = base + (lane & 3u) * 8u;
+        const uvec4 data = qnk_strips(h + 32u + (lane >> 4u) * 32u, h);
+        const uint shift = ((lane >> 2u) & 3u) * 2u;
+        const uvec2 bits = ((data.xy >> shift) & 0x03030303u) | (((data.zw >> (lane >> 2u)) & 0x01010101u) << 2u);
+        low = scale * vec4(sc * (ivec4(qnk_bytes4(bits.x)) - 4));
+        high = scale * vec4(sc * (ivec4(qnk_bytes4(bits.y)) - 4));
+        return;
+    }
+    if (type == 4u)
+    {
+        const uint super_id = lane >> 4u;
+        const uint group_id = (lane >> 2u) & 3u;
+        const uint sublane_base = (lane & 3u) * 8u;
+        const uint low_off = super_id * 64u + ((group_id & 1u) != 0u ? 32u : 0u) + sublane_base;
+        const uint high_off = 128u + super_id * 32u + sublane_base;
+        const uint low_shift = group_id >= 2u ? 4u : 0u;
+        const uint high_shift = group_id * 2u;
+        const uint scale_off = 192u + (lane >> 1u);
+        const uvec4 data = qnk_strips(base + low_off, base + high_off);
+        const uint idx = base + scale_off;
+        const int sc = bitfieldExtract(int(quantized_words[idx >> 2u]), int(idx & 3u) * 8, 8);
+        const float scale = qnk_f16(base + 208u) * float(sc);
+        const uvec2 bits = ((data.xy >> low_shift) & 0x0f0f0f0fu) | (((data.zw >> high_shift) & 0x03030303u) << 4u);
+        low = scale * (qnk_bytes4(bits.x) - 32.0);
+        high = scale * (qnk_bytes4(bits.y) - 32.0);
+        return;
+    }
+
     const uint group_id = lane >> 3u;
     const uint sublane_base = (lane & 3u) * 8u;
     const uint nibble_shift = lane & 4u;
@@ -23,34 +83,6 @@ void qnk_decode_k4_row(uint base, uint type, uint lane, out vec4 low, out vec4 h
     }
     low = scale * qnk_bytes4(bits.x) - min_val;
     high = scale * qnk_bytes4(bits.y) - min_val;
-}
-
-void qnk_decode_q6_row(uint base, uint lane, out vec4 low, out vec4 high)
-{
-    const uint super_id = lane >> 4u;
-    const uint group_id = (lane >> 2u) & 3u;
-    const uint sublane_base = (lane & 3u) * 8u;
-    const uint low_off = super_id * 64u + ((group_id & 1u) != 0u ? 32u : 0u) + sublane_base;
-    const uint high_off = 128u + super_id * 32u + sublane_base;
-    const uint low_shift = group_id >= 2u ? 4u : 0u;
-    const uint high_shift = group_id * 2u;
-    const uint scale_off = 192u + (lane >> 1u);
-    // A Q6_K block starts on a halfword. Both eight-byte strips have
-    // the same alignment and the third word stays inside the block.
-    const uint l = (base + low_off) >> 2u;
-    const uint h = (base + high_off) >> 2u;
-    const uvec4 words = uvec4(quantized_words[l], quantized_words[l + 1u],
-                              quantized_words[h], quantized_words[h + 1u]);
-    const uvec4 next = uvec4(words.y, quantized_words[l + 2u], words.w, quantized_words[h + 2u]);
-    const uvec4 data = (base & 2u) == 0u ? words : (words >> 16u) | (next << 16u);
-    const uvec2 low_w = data.xy;
-    const uvec2 high_w = data.zw;
-    const uint idx = base + scale_off;
-    const int sc = bitfieldExtract(int(quantized_words[idx >> 2u]), int(idx & 3u) * 8, 8);
-    const float scale = qnk_f16(base + 208u) * float(sc);
-    const uvec2 bits = ((low_w >> low_shift) & 0x0f0f0f0fu) | (((high_w >> high_shift) & 0x03030303u) << 4u);
-    low = scale * (qnk_bytes4(bits.x) - 32.0);
-    high = scale * (qnk_bytes4(bits.y) - 32.0);
 }
 
 void qnk_decode_q8_row(uint block_offset, uint byte_base, out vec4 low, out vec4 high)

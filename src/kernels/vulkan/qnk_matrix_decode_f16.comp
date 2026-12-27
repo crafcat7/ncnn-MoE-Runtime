@@ -64,15 +64,10 @@ void main()
         const uint block_base = (row * p.block_count + block_index) * p.block_bytes;
         qnk_decode_q8_row(block_base, (lane & 3u) * 8u, low, high);
     }
-    else if (weight_type == 2u || weight_type == 3u)
+    else if (weight_type >= 2u && weight_type <= 4u)
     {
         const uint block_base = (row * p.block_count + span) * p.block_bytes;
-        qnk_decode_k4_row(block_base, weight_type, lane, low, high);
-    }
-    else if (weight_type == 4u)
-    {
-        const uint block_base = (row * p.block_count + span) * p.block_bytes;
-        qnk_decode_q6_row(block_base, lane, low, high);
+        qnk_decode_k_row(block_base, weight_type, lane, low, high);
     }
     else
     {

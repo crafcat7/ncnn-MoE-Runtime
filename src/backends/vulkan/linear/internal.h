@@ -323,9 +323,9 @@ public:
     bool indexed = false;
     bool wide_tail = false;
     uint8_t tile8_min_rows = 8;
-    // Output columns per subgroup: 0 = one, 1 = two, 2 = four. Wider levels
-    // share each activation load across the columns.
-    uint32_t output_level = 0;
+    // Paired columns share activation loads within a subgroup.
+    uint8_t output_level = 0;
+    uint8_t prefill_level = 0;
     std::shared_ptr<ncnn::Layer> coop_gemm;
     ncnn::Option coop_opt = {};
     ncnn::VkMat storage;
