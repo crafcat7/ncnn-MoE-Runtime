@@ -788,6 +788,29 @@ void main()
                     qnk_accumulate8(low, high, super * 256u + lane * 8u, input_row, token, sums, sums1);
                 }
             }
+#ifndef NCNN_QNK_INDEXED
+            else if (tile_rows == 1u && permuted_input == 0u && (p.block_count & 1u) == 0u
+                     && p.block_bytes == 34u)
+            {
+                // Two Q8_0 blocks occupy 17 words. Keep the scalar lane
+                // mapping and add the two products in their original order.
+                const uint lo = (lane + 2u) >> 2u;
+                const uint hi = 9u + (lane >> 2u);
+                const int shift0 = int((lane + 2u) & 3u) * 8;
+                const int shift1 = int(lane & 3u) * 8;
+                for (uint block = 0u; block < p.block_count; block += 2u)
+                {
+                    const uint base = (matrix_row >> 2u) + (block >> 1u) * 17u;
+                    const float w0 = unpackHalf2x16(quantized_words[base]).x
+                                     * float(bitfieldExtract(int(quantized_words[base + lo]), shift0, 8));
+                    const float w1 = unpackHalf2x16(quantized_words[base + 8u]).y
+                                     * float(bitfieldExtract(int(quantized_words[base + hi]), shift1, 8));
+                    const uint x = input_row + block * 32u + lane;
+                    sums.x += w0 * input_data[x];
+                    sums.x += w1 * input_data[x + 32u];
+                }
+            }
+#endif
             else
             {
                 for (uint block = 0u; block < p.block_count; ++block)
