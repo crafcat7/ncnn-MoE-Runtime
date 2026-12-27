@@ -87,13 +87,25 @@ void qnk_decode_k_row(uint base, uint type, uint lane, out vec4 low, out vec4 hi
 
 void qnk_decode_q8_row(uint block_offset, uint byte_base, out vec4 low, out vec4 high)
 {
-    const bool planar = p.block_bytes == 32u;
-    const uint scale_at = planar ? p.input_columns * p.output_columns + (block_offset >> 4u) : block_offset;
-    const uint codes = block_offset + byte_base + (planar ? 0u : 2u);
-    const float scale = qnk_f16(scale_at);
-    const uint w0 = qnk_u32(codes);
-    const uint w1 = qnk_u32(codes + 4u);
+    float scale;
+    uvec2 words;
+    if (weight_type == 5u)
+    {
+        // Q8_K stores an FP32 scale followed by 256 aligned codes.
+        const uint i = block_offset >> 2u;
+        const uint q = i + 1u + (byte_base >> 2u);
+        scale = uintBitsToFloat(quantized_words[i]);
+        words = uvec2(quantized_words[q], quantized_words[q + 1u]);
+    }
+    else
+    {
+        const bool planar = p.block_bytes == 32u;
+        const uint scale_at = planar ? p.input_columns * p.output_columns + (block_offset >> 4u) : block_offset;
+        const uint codes = block_offset + byte_base + (planar ? 0u : 2u);
+        scale = qnk_f16(scale_at);
+        words = uvec2(qnk_u32(codes), qnk_u32(codes + 4u));
+    }
     // Flip each sign bit to map signed bytes to [0, 255].
-    low = scale * (qnk_bytes4(w0 ^ 0x80808080u) - 128.0);
-    high = scale * (qnk_bytes4(w1 ^ 0x80808080u) - 128.0);
+    low = scale * (qnk_bytes4(words.x ^ 0x80808080u) - 128.0);
+    high = scale * (qnk_bytes4(words.y ^ 0x80808080u) - 128.0);
 }

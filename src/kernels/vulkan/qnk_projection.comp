@@ -266,7 +266,8 @@ void qnk_accumulate8(vec4 low, vec4 high, uint first_column, uint input_row, uin
                      inout vec4 sums0, inout vec4 sums1)
 {
     const uint step = p.input_group_count * p.input_columns;
-    if (permuted_input == 0u)
+    // Q8_K accumulates individual products in increasing column order.
+    if (permuted_input == 0u && weight_type != 5u)
     {
         // Two vec4 loads replace eight strided scalar reads per tile row.
         for (uint row = 0u; row < tile_rows; ++row)
@@ -895,39 +896,20 @@ void main()
                 }
             }
         }
-        else if (weight_type <= 4u)
-        {
-            const uint matrix_row = MATRIX_BASE + output_column * p.block_count * p.block_bytes;
-            for (uint block = 0u; block < p.block_count; ++block)
-            {
-                vec4 low, high;
-                qnk_decode_k_row(matrix_row + block * p.block_bytes, weight_type, lane, low, high);
-                qnk_accumulate8(low, high, block * 256u + lane * 8u, input_row, token, sums, sums1);
-            }
-        }
-        else if (weight_type == 15u)
-        {
-            const uint matrix_row = MATRIX_BASE + output_column * p.block_count * p.block_bytes;
-            for (uint block = 0u; block < p.block_count; ++block)
-            {
-                vec4 low, high;
-                qnk_decode_iq4_row(matrix_row + block * p.block_bytes, lane, low, high);
-                qnk_accumulate8(low, high, block * 256u + lane * 8u, input_row, token, sums, sums1);
-            }
-        }
         else
         {
-            const uint matrix_row = output_column * p.block_count * p.block_bytes;
+            const uint matrix_row = MATRIX_BASE + output_column * p.block_count * p.block_bytes;
             for (uint block = 0u; block < p.block_count; ++block)
             {
-                const uint block_offset = matrix_row + block * p.block_bytes;
-                const float scale = uintBitsToFloat(qnk_u32(block_offset));
-                const uint first_column = block * 256u + lane * 8u;
-                for (uint offset = 0u; offset < 8u; ++offset)
-                {
-                    const float weight = scale * float(qnk_signed_byte(qnk_byte(block_offset + 4u + lane * 8u + offset)));
-                    accumulate_projection(weight, first_column + offset, input_row, token, sums, sums1);
-                }
+                const uint base = matrix_row + block * p.block_bytes;
+                vec4 low, high;
+                if (weight_type == 5u)
+                    qnk_decode_q8_row(base, lane * 8u, low, high);
+                else if (weight_type == 15u)
+                    qnk_decode_iq4_row(base, lane, low, high);
+                else
+                    qnk_decode_k_row(base, weight_type, lane, low, high);
+                qnk_accumulate8(low, high, block * 256u + lane * 8u, input_row, token, sums, sums1);
             }
         }
     }
