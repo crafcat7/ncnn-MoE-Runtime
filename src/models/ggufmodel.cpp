@@ -9,6 +9,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cctype>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -43,6 +44,26 @@ bool has_gguf_source(const FilePath& path)
             found = true;
     }
     return found;
+}
+
+// NVFP4 stores its block scales inline. Only an external scalar of exactly
+// one can be omitted without changing the projected values.
+bool gguf_unit_scale(const GgufArchive& archive, const std::string& name, const GgufTensorInfo& info)
+{
+    if (info.dtype != DType::Float32 || info.shape.size() != 1 || info.shape[0] != 1
+        || info.size != 4 || !str_ends_with(name, ".scale"))
+        return false;
+
+    const auto* weight = archive.find(name.substr(0, name.size() - 6) + ".weight");
+    if (!weight || weight->dtype != DType::NvFp4 || weight->shape.size() != 2
+        || info.offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()))
+        return false;
+
+    std::ifstream stream = fs_open_ifstream(info.path, std::ios::binary);
+    unsigned char bytes[4];
+    return stream.seekg(static_cast<std::streamoff>(info.offset))
+           && stream.read(reinterpret_cast<char*>(bytes), sizeof(bytes))
+           && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0x80 && bytes[3] == 0x3f;
 }
 
 bool gguf_layer_name(StringView name, StringView& number, StringView& suffix) noexcept
@@ -310,6 +331,8 @@ static Result<std::unordered_map<std::string, SafetensorInfo>> deepseek_gguf_ten
     {
         const std::string& name = entry.first;
         const GgufTensorInfo& info = entry.second;
+        if (gguf_unit_scale(archive, name, info))
+            continue;
         StringView number;
         StringView suffix;
         const bool block_tensor = gguf_layer_name(name, number, suffix);

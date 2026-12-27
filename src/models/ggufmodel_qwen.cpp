@@ -616,6 +616,8 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen_tensors(const 
     {
         const std::string& name = entry.first;
         const GgufTensorInfo& tensor = entry.second;
+        if (gguf_unit_scale(archive, name, tensor))
+            continue;
         if (consumed.find(name) != consumed.end() || name == "per_layer_token_embd.weight")
             continue;
         StringView number;

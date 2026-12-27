@@ -1,4 +1,5 @@
 #include "ggufmodel_gptoss.h"
+#include "ggufmodel.h"
 #include "json.h"
 #include "ncnn/moe/platform.h"
 #include "ncnn/moe/compat.h"
@@ -201,6 +202,8 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_gpt_oss_tensors(con
     {
         const std::string& name = entry.first;
         const GgufTensorInfo& info = entry.second;
+        if (gguf_unit_scale(archive, name, info))
+            continue;
         const auto root = roots.find(name);
         if (root != roots.end())
         {

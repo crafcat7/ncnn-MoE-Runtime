@@ -165,6 +165,8 @@ Result<std::unordered_map<std::string, SafetensorInfo>> gguf_qwen3_tensors(const
     {
         const std::string& name = entry.first;
         const GgufTensorInfo& tensor = entry.second;
+        if (gguf_unit_scale(archive, name, tensor))
+            continue;
         std::string target;
         if (name == "token_embd.weight")
             target = "model.embed_tokens.weight";
