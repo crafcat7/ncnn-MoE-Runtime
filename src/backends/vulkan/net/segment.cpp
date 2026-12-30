@@ -542,8 +542,6 @@ public:
         input.release();
         normalized_attention.release();
         branch.release();
-        rearm_read(residual);
-        rearm_read(normalized);
     }
 
     // Release operands after the fence and cache publication or abort.
@@ -974,7 +972,6 @@ public:
     Span<std::unique_ptr<Recording>> work;
     VkWorkspace fixed;
     ncnn::VkMat validation;
-    ncnn::Mat checked;
     std::vector<LayerWork> layer_work;
     double head_work_per_row = 0;
     double work_per_row = 0;
@@ -1415,11 +1412,13 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             issued = 0;
             const size_t end = std::min(limit, first + chunk);
             const bool routed = pool->layer_work[end - 1].bank_end > first;
+            auto& validation = pool->validation;
             const uint32_t zero = 0;
-            if (routed && !fill_staging_values(&zero, 1, sizeof(zero), pool->validation, context->staging_allocator()))
+            if (routed && !fill_staging_values(&zero, 1, sizeof(zero), validation, context->staging_allocator()))
                 return fail("cannot initialize resident Expert bank validation");
 
-            rearm_read(hidden);
+            // The leased queue and live VkMat bindings span chunk fences.
+            // Preserve ncnn's producer stages for the next consumer.
             auto* cmd = batches.next();
             if (!cmd) return fail("cannot acquire ordered resident graph command");
             const auto stage = [&](double cost, bool wait) {
@@ -1466,7 +1465,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
                 if (target.shared && !target.shared->record(current.normalized, current.output, *cmd, current.storage, current.ffn_statistics))
                     return fail("cannot record resident shared Expert");
                 const uint32_t count = model.gpu_expert_banks[layer]->record(current.normalized, current.router_work.selected,
-                                                                             current.options.top_k, hidden, pool->validation, *cmd, current.storage,
+                                                                             current.options.top_k, hidden, validation, *cmd, current.storage,
                                                                              target.shared ? &current.output : nullptr, &current.residual);
                 if (!count)
                     return fail("cannot record resident indexed Expert bank");
@@ -1483,11 +1482,17 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
                     return fail(head.error);
             }
 
-            // ncnn inserts the host-read barrier and copies the mapped word at wait.
-            if (routed) cmd->record_clone(pool->validation, pool->checked, model.gpu_head->d->option);
+            // The validation word already lives in mapped staging. Read it
+            // only after the last writer and the batch fence have completed.
+            if (routed) cmd->record_host_read(validation);
             if (!submit(true)) return false;
-            if (routed && (pool->checked.empty() || *static_cast<const uint32_t*>(pool->checked.data)))
-                return fail("resident Expert bank rejected invalid GPU routing data");
+            if (routed)
+            {
+                if (validation.allocator->invalidate(validation.data) != 0)
+                    return fail("cannot read resident Expert bank validation");
+                if (*static_cast<const uint32_t*>(validation.mapped_ptr()))
+                    return fail("resident Expert bank rejected invalid GPU routing data");
+            }
 
             for (auto& pending : pool->work)
             {

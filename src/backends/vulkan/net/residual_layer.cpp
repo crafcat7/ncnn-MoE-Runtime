@@ -215,6 +215,17 @@ public:
         return ret == 0;
     }
 
+    void record_validation(ncnn::VkCompute& cmd)
+    {
+        if (validation.empty() || !(validation.data->access_flags & VK_ACCESS_SHADER_WRITE_BIT))
+            return;
+
+        cmd.record_host_read(validation);
+        // A later bank can still update the same word after this queue is
+        // returned. Keep the device dependency for that atomic update.
+        rearm_read(validation);
+    }
+
     bool validate()
     {
         if (!wait_inflight())
@@ -1294,6 +1305,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             // no consumer for the last FFN. Drain and validate earlier banks.
             if (attn_only)
             {
+                previous.record_validation(cmd);
                 int ret = cmd.submit(previous.queue);
                 if (!ret)
                     ret = wait_cmd(cmd, impl.context->device(), previous.queue);
@@ -1420,6 +1432,9 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 if (!previous.queue)
                     return fail("compute queue unavailable");
             }
+            // Consecutive banks on the same queue need one host barrier at
+            // the end of the chain, including a final streaming router.
+            if (!defer_wait || !chain) previous.record_validation(cmd);
             const int submission_ret = cmd.submit(previous.queue);
             if (submission_ret || !previous.wait_inflight(defer_wait, defer_wait ? nullptr : &cmd))
             {
@@ -1480,6 +1495,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                                                    previous.validation, cmd, buffers, shared, nullptr, true);
                     if (bank_dispatches)
                     {
+                        previous.record_validation(cmd);
                         if (submit_wait(cmd, impl.context->device()) != 0)
                             return fail_publication("Expert bank prefill");
                         ++impl.context->runtime_state().compute_submissions;
