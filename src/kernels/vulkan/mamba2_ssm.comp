@@ -6,6 +6,11 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+// Each lane owns one column, so no workgroup barrier is needed. A zero
+// width specializes out the cache and both copy loops for single rows.
+layout(constant_id = 0) const uint CACHE_SIZE = 0u;
+shared float cache[CACHE_SIZE == 0u ? 1u : 64u * CACHE_SIZE];
+
 layout(binding = 0) readonly buffer in_proj_blob
 {
     float in_proj[];
@@ -69,7 +74,8 @@ float softplus(float value)
 
 void main()
 {
-    const uint idx = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint idx = gl_WorkGroupID.x * 64u + lane;
     if (idx >= p.d_inner)
         return;
 
@@ -85,6 +91,10 @@ void main()
     const float d_skip = d_param[head];
     const float bias_dt = dt_bias[head];
 
+    for (uint n = 0u; n < CACHE_SIZE; ++n)
+        cache[64u * n + lane] = ssm_state[state_base + n];
+
+    const uint size = CACHE_SIZE == 0u ? p.ssm_state_size : CACHE_SIZE;
     for (uint token = 0u; token < p.rows; ++token)
     {
         const uint in_base = token * p.in_proj_rows;
@@ -96,14 +106,21 @@ void main()
         const float xp_dt = x_val * dt;
 
         float acc = 0.0;
-        for (uint n = 0u; n < p.ssm_state_size; ++n)
+        for (uint n = 0u; n < size; ++n)
         {
-            const float updated = ssm_state[state_base + n] * decay + xp_dt * act_xbc[conv_base + b_offset + n];
-            ssm_state[state_base + n] = updated;
+            const float prev = CACHE_SIZE == 0u ? ssm_state[state_base + n] : cache[64u * n + lane];
+            const float updated = prev * decay + xp_dt * act_xbc[conv_base + b_offset + n];
+            if (CACHE_SIZE == 0u)
+                ssm_state[state_base + n] = updated;
+            else
+                cache[64u * n + lane] = updated;
             acc += updated * act_xbc[conv_base + c_offset + n];
         }
 
         const float y = acc + d_skip * x_val;
         y_gated[token * p.d_inner + idx] = y * silu(in_proj[in_base + idx]);
     }
+
+    for (uint n = 0u; n < CACHE_SIZE; ++n)
+        ssm_state[state_base + n] = cache[64u * n + lane];
 }

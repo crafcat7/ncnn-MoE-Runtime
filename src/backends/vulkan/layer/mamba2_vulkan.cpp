@@ -39,6 +39,7 @@ public:
     std::unique_ptr<ncnn::VkWeightStagingAllocator> weight_staging_allocator;
     std::shared_ptr<ncnn::Pipeline> conv_pipe;
     std::shared_ptr<ncnn::Pipeline> ssm_pipe;
+    std::shared_ptr<ncnn::Pipeline> ssm_prefill;
     std::shared_ptr<ncnn::Pipeline> norm_pipe;
     ncnn::VkMat conv_weight;
     ncnn::VkMat conv_bias;
@@ -55,11 +56,9 @@ public:
     uint32_t d_inner = 0;
     uint32_t conv_dim = 0;
     uint32_t in_proj_rows = 0;
-    // Shader ABI constants reused by the three scan stages; every field except
-    // the dispatched row count is fixed at creation.
-    std::vector<ncnn::vk_constant_type> conv_constants;
-    std::vector<ncnn::vk_constant_type> ssm_constants;
-    std::vector<ncnn::vk_constant_type> norm_constants;
+    float dt_min = 0.f;
+    float dt_max = 0.f;
+    ncnn::vk_constant_type norm[3];
 };
 
 Mamba2_vulkan::Mamba2_vulkan()
@@ -168,25 +167,11 @@ std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloa
     impl.conv_dim = mamba.conv;
     impl.in_proj_rows = mamba.in_proj_rows;
 
-    impl.conv_constants.resize(5);
-    impl.conv_constants[1].u32 = mamba.inner;
-    impl.conv_constants[2].u32 = mamba.conv;
-    impl.conv_constants[3].u32 = mamba.in_proj_rows;
-    impl.conv_constants[4].u32 = convolution_kernel_size;
-    impl.ssm_constants.resize(10);
-    impl.ssm_constants[1].u32 = head_count;
-    impl.ssm_constants[2].u32 = value_head_dimension;
-    impl.ssm_constants[3].u32 = kv_head_count;
-    impl.ssm_constants[4].u32 = head_dimension;
-    impl.ssm_constants[5].u32 = mamba.inner;
-    impl.ssm_constants[6].u32 = mamba.conv;
-    impl.ssm_constants[7].u32 = mamba.in_proj_rows;
-    impl.ssm_constants[8].f = dt_min;
-    impl.ssm_constants[9].f = std::isfinite(dt_max) ? dt_max : std::numeric_limits<float>::max();
-    impl.norm_constants.resize(3);
-    impl.norm_constants[0].u32 = mamba.inner;
-    impl.norm_constants[1].u32 = mamba.inner / kv_head_count;
-    impl.norm_constants[2].f = norm_epsilon;
+    impl.dt_min = dt_min;
+    impl.dt_max = std::isfinite(dt_max) ? dt_max : std::numeric_limits<float>::max();
+    impl.norm[0].u32 = mamba.inner;
+    impl.norm[1].u32 = mamba.inner / kv_head_count;
+    impl.norm[2].f = norm_epsilon;
 
     {
         Mutex& cmd_mutex = impl.vulkan_context->command_mutex();
@@ -194,15 +179,25 @@ std::shared_ptr<Mamba2_vulkan> Mamba2_vulkan::create(const std::shared_ptr<Bfloa
         bool pipelines_ok = false;
         try
         {
+            ncnn::vk_specialization_type state[1] = {};
             pipelines_ok = create_pipeline(impl.vulkan_context, mamba2_conv_shader,
                                            static_cast<int>(sizeof(mamba2_conv_shader) - 1),
                                            impl.opt, 0, 0, 64, impl.conv_pipe)
                            && create_pipeline(impl.vulkan_context, mamba2_ssm_shader,
                                               static_cast<int>(sizeof(mamba2_ssm_shader) - 1),
-                                              impl.opt, 0, 0, 64, impl.ssm_pipe)
+                                              impl.opt, 0, 0, 64, impl.ssm_pipe, state)
                            && create_pipeline(impl.vulkan_context, mamba2_group_norm_shader,
                                               static_cast<int>(sizeof(mamba2_group_norm_shader) - 1),
                                               impl.opt, 0, 0, 64, impl.norm_pipe);
+            const ncnn::GpuInfo& info = impl.vulkan_context->device()->info;
+            if (pipelines_ok && info.vendor_id() == 0x10de && head_dimension > 0 && head_dimension <= 128
+                && supports_workgroup(info, 64, 64 * head_dimension * sizeof(float)))
+            {
+                state[0].u32 = head_dimension;
+                (void)create_pipeline(impl.vulkan_context, mamba2_ssm_shader,
+                                      static_cast<int>(sizeof(mamba2_ssm_shader) - 1),
+                                      impl.opt, 0, head_dimension, 64, impl.ssm_prefill, state);
+            }
         }
         catch (...)
         {
@@ -371,19 +366,35 @@ bool Mamba2_vulkan::record_forward(const ncnn::VkMat& input,
     }
 
     const uint32_t rows = static_cast<uint32_t>(token_count);
-    d->conv_constants[0].u32 = rows;
+    ncnn::vk_constant_type conv[5];
+    conv[0].u32 = rows;
+    conv[1].u32 = impl.d_inner;
+    conv[2].u32 = impl.conv_dim;
+    conv[3].u32 = impl.in_proj_rows;
+    conv[4].u32 = impl.convolution_kernel_size;
     record_dispatch(command, impl.conv_pipe,
                     {in_proj_gpu, impl.conv_weight, impl.conv_bias, conv_state_mat, act_xbc_gpu},
-                    {1, 1, 1, 0, 0}, d->conv_constants, (impl.conv_dim + 63u) / 64u);
+                    {1, 1, 1, 0, 0}, conv, (impl.conv_dim + 63u) / 64u);
 
-    d->ssm_constants[0].u32 = rows;
-    record_dispatch(command, impl.ssm_pipe,
+    ncnn::vk_constant_type scan[10];
+    scan[0].u32 = rows;
+    scan[1].u32 = impl.head_count;
+    scan[2].u32 = impl.value_head_dimension;
+    scan[3].u32 = impl.kv_head_count;
+    scan[4].u32 = impl.head_dimension;
+    scan[5].u32 = impl.d_inner;
+    scan[6].u32 = impl.conv_dim;
+    scan[7].u32 = impl.in_proj_rows;
+    scan[8].f = impl.dt_min;
+    scan[9].f = impl.dt_max;
+    const auto& ssm = rows >= 4 && impl.ssm_prefill ? impl.ssm_prefill : impl.ssm_pipe;
+    record_dispatch(command, ssm,
                     {in_proj_gpu, act_xbc_gpu, impl.a_log, impl.d_param, impl.dt_bias, ssm_state_mat, y_gpu},
-                    {1, 1, 1, 1, 1, 0, 0}, d->ssm_constants, (impl.d_inner + 63u) / 64u);
+                    {1, 1, 1, 1, 1, 0, 0}, scan, (impl.d_inner + 63u) / 64u);
 
     record_dispatch(command, impl.norm_pipe,
                     {y_gpu, impl.norm_weight},
-                    {0, 1}, d->norm_constants, impl.kv_head_count, rows);
+                    {0, 1}, impl.norm, impl.kv_head_count, rows);
 
     if (impl.bf16_out)
         impl.bf16_out->record_scalar_projection(y_gpu, out_proj_gpu, command);
