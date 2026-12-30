@@ -1,7 +1,9 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : enable
-#ifdef NCNN_QNK_TILE
+#ifdef NCNN_QNK_DENSE
+#define NCNN_QNK_TILE
+#elif defined(NCNN_QNK_TILE)
 #define NCNN_QNK_INDEXED
 #endif
 
@@ -25,17 +27,33 @@ layout(constant_id = 2) const uint tile_rows = 1;
 // Each subgroup computes one or two columns. Modes 2 and 3 fuse
 // interleaved and split gate/up rows, respectively.
 layout(constant_id = 3) const uint dual_output = 0;
+const bool SPLIT = dual_output == 3u;
 // Stage each 256-column activation block once for the whole workgroup.
 layout(constant_id = 4) const uint smem_tile = 0;
 #ifdef NCNN_QNK_TILE
 layout(constant_id = 5) const uint sum_order = 0;
 layout(constant_id = 6) const uint THREADS = 256u;
-const uint ROWS = THREADS / 64u;
+#else
+const uint THREADS = 128u;
 #endif
+const uint ROWS = THREADS / 64u;
+const bool Q45 = weight_type >= 10u && weight_type <= 14u;
+const bool NIBBLE = weight_type == 27u || weight_type == 28u;
+const bool INT4 = weight_type == 6u;
+
+// Short blocks retain their original lane order inside a 256-value panel.
+const uint BLOCK_SIZE = weight_type == 27u                               ? 128u
+                        : weight_type == 16u || weight_type == 28u       ? 64u
+                        : weight_type == 9u || Q45 || weight_type == 17u ? 32u
+                                                                         : 256u;
 
 layout(binding = 0) readonly buffer input_blob
 {
     float input_data[];
+};
+layout(binding = 0) readonly buffer input_blob_v2
+{
+    vec2 input_data_v2[];
 };
 // Eight consecutive K positions of one token are 8-aligned for every native
 // block format, so the unpermuted path can fetch them with two vec4 loads.
@@ -47,6 +65,20 @@ layout(binding = 1) readonly buffer quantized_blob
 {
     uint quantized_words[];
 };
+#ifndef NCNN_QNK_INDEXED
+// Plain Q4_K and Q5_K blocks have 16-byte headers and 16-byte aligned strides.
+// Indexed matrices only guarantee word alignment inside the weight window.
+layout(binding = 1) readonly buffer quantized_blob_v2
+{
+    uvec2 quantized_pairs[];
+};
+layout(binding = 1) readonly buffer quantized_blob_v4
+{
+    uvec4 quantized_headers[];
+};
+#define QNK_LOAD2(i)  quantized_pairs[(i) >> 1u]
+#define QNK_HEADER(i) quantized_headers[(i) >> 2u]
+#endif
 #ifdef NCNN_QNK_INDEXED
 // Each tile gives the first row, exclusive end, weight byte offset and bias
 // word offset. Weights and bias share the same pinned buffer window.
@@ -123,15 +155,13 @@ layout(push_constant) uniform parameter
 }
 p;
 
+// Each group of 64 threads stages one row per iteration.
+uvec4 tile_src;
 #ifdef NCNN_QNK_TILE
-// Each group of 64 threads stages one row per set of four.
-uvec4 input_rows;
-#define INPUT_ROW(i) (input_rows[(i) >> 2u] * 4u)
-#elif defined(NCNN_QNK_BANK) || defined(NCNN_QNK_MAPPED)
+#define INPUT_ROW(i) (tile_src[(i) / ROWS] * 4u)
+#else
 uint input_rows[8];
 #define INPUT_ROW(i) input_rows[i]
-#else
-#define INPUT_ROW(i) (input_row + (i) * step)
 #endif
 #ifdef NCNN_QNK_BANK
 #define OUTPUT_ROW(i) routes[tile.x + (i)]
@@ -141,14 +171,6 @@ uint input_rows[8];
 
 #include "qnk_bytes.glsl"
 #include "qnk_rows.glsl"
-
-// Pack the eight doubled E2M1 magnitudes into one word. Apply the sign
-// before converting to float so both zero codes keep the same value.
-float qnk_e2m1(uint code)
-{
-    const int value = int((0xc8643210u >> ((code & 7u) * 4u)) & 15u);
-    return float(code < 8u ? value : -value);
-}
 
 float qnk_e8m0_to_fp32_half(uint value)
 {
@@ -165,9 +187,122 @@ float qnk_ue4m3_to_fp32(uint value)
     return value == 0x7fu ? 0.0 : scale;
 }
 
-int qnk_signed_byte(uint value)
+// A lane covers four signs or two Q2_0 codes per block.
+vec4 qnk_nibble(uint base, uint lane)
 {
-    return value < 128u ? int(value) : int(value) - 256;
+    const uint offset = 2u + (lane >> 1u);
+    const uint shift = (lane & 1u) * 4u;
+    const uint bits = qnk_byte(base + offset) >> shift;
+    const float d = qnk_f16(base);
+    if (weight_type == 27u)
+        return mix(vec4(-d), vec4(d), notEqual(uvec4(bits) & uvec4(1u, 2u, 4u, 8u), uvec4(0u)));
+
+    // Paired columns consume two blocks in the same order as qnk_input4.
+    // A scalar row may end after one block, so never read beyond it.
+    const uint next = dual_output != 0u ? base + p.block_bytes : base;
+    const uint high = qnk_byte(next + offset) >> shift;
+    const float d1 = qnk_f16(next);
+    const uvec4 codes = (uvec4(bits, bits, high, high) >> uvec4(0u, 2u, 0u, 2u)) & 3u;
+    return vec4(d, d, d1, d1) * vec4(ivec4(codes) - 1);
+}
+
+#ifndef NCNN_QNK_INDEXED
+// Each lane reads every 32nd code of a contiguous 128-column group.
+vec4 qnk_int4(uint row, uint group, uint lane)
+{
+    const uint i = row * p.group_count + group;
+    const float d = uintBitsToFloat(quantized_words[(p.scales_offset >> 2u) + i]);
+    const int z = int(qnk_byte(p.zeros_offset + i));
+    const uint q = i * 16u + (lane >> 3u);
+    const uvec4 words = uvec4(quantized_words[q], quantized_words[q + 4u],
+                              quantized_words[q + 8u], quantized_words[q + 12u]);
+    return vec4(ivec4((words >> ((lane & 7u) * 4u)) & 15u) - z) * d;
+}
+#endif
+
+#ifdef NCNN_QNK_DENSE
+// Q8_0, Q5_0 and Q4_0/IQ4_NL pairs start on word boundaries. The second
+// scale occupies the high half of the middle word.
+const uint PAIR_WORDS = weight_type == 9u                          ? 17u
+                        : weight_type == 14u                       ? 11u
+                        : weight_type == 10u || weight_type == 12u ? 9u
+                                                                   : 0u;
+
+vec2 qnk_block_pair(uint base, uint lane)
+{
+    const uint mid = base + PAIR_WORDS / 2u;
+    const uint first = quantized_words[base];
+    const vec2 d = vec2(unpackHalf2x16(first).x, unpackHalf2x16(quantized_words[mid]).y);
+    const bool q5 = weight_type == 14u;
+    const uint i = weight_type == 9u ? lane : (lane & 15u) + (q5 ? 4u : 0u);
+    const uint a = quantized_words[base + ((i + 2u) >> 2u)];
+    const uint b = quantized_words[mid + 1u + (i >> 2u)];
+    const uvec2 shift = (uvec2(i + 2u, i) & 3u) * 8u;
+    if (weight_type == 9u)
+        return d * vec2(bitfieldExtract(int(a), int(shift.x), 8), bitfieldExtract(int(b), int(shift.y), 8));
+
+    uvec2 code = (uvec2(a, b) >> (shift + (lane >> 4u) * 4u)) & 15u;
+    if (q5)
+    {
+        // The first mask spans words 0 and 1. The second is word 6.
+        const uint high = (first >> 16u) | (quantized_words[base + 1u] << 16u);
+        code |= ((uvec2(high, quantized_words[mid + 1u]) >> lane) & 1u) << 4u;
+    }
+    if (weight_type == 10u)
+        return d * vec2(iq4_value(code.x), iq4_value(code.y));
+    return d * vec2(ivec2(code) - (q5 ? 16 : 8));
+}
+#endif
+
+float qnk_scalar(uint base, uint lane)
+{
+    if (weight_type == 11u || weight_type == 13u)
+    {
+        // Q4_1 and Q5_1 have word-aligned blocks. The first word holds d and m.
+        const uint i = base >> 2u;
+        const bool q5 = weight_type == 11u;
+        const vec2 dm = unpackHalf2x16(quantized_words[i]);
+        const uint q = quantized_words[i + (q5 ? 2u : 1u) + ((lane >> 2u) & 3u)];
+        const uint shift = (lane & 3u) * 8u + (lane >> 4u) * 4u;
+        uint code = (q >> shift) & 15u;
+        if (q5)
+            code |= ((quantized_words[i + 1u] >> lane) & 1u) << 4u;
+        return dm.x * float(code) + dm.y;
+    }
+    if (Q45)
+    {
+        const bool q5 = weight_type == 14u;
+        const uint start = base + 2u;
+        const uint packed = qnk_byte(start + (q5 ? 4u : 0u) + (lane & 15u));
+        uint code = (packed >> ((lane >> 4u) * 4u)) & 15u;
+        if (q5)
+            code |= ((qnk_byte(start + (lane >> 3u)) >> (lane & 7u)) & 1u) << 4u;
+        const float scale = qnk_f16(base);
+        if (weight_type == 10u)
+            return scale * iq4_value(code);
+        return scale * float(int(code) - (q5 ? 16 : 8));
+    }
+    if (weight_type == 16u)
+    {
+        // NVFP4 stores four 16-value groups under one scale word.
+        const uint group = lane >> 4u;
+        const uint i = base >> 2u;
+        const uint scale = (quantized_words[i] >> (group * 8u)) & 255u;
+        const uint q = i + 1u + group * 2u + ((lane >> 2u) & 1u);
+        const uint shift = (lane & 3u) * 8u + ((lane & 8u) >> 1u);
+        return qnk_ue4m3_to_fp32(scale) * qnk_e2m1((quantized_words[q] >> shift) & 15u);
+    }
+    if (weight_type == 17u)
+    {
+        // MXFP4 stores one E8M0 scale followed by 16 packed bytes.
+        const uint packed = qnk_byte(base + 1u + (lane & 15u));
+        const uint code = (packed >> ((lane >> 4u) * 4u)) & 15u;
+        return qnk_e8m0_to_fp32_half(qnk_byte(base)) * qnk_e2m1(code);
+    }
+
+    const uint pos = base + 2u + lane;
+    const int code = bitfieldExtract(int(quantized_words[pos >> 2u]), int(pos & 3u) * 8, 8);
+    return qnk_f16(base) * float(code);
 }
 
 void qnk_decode_iq4_row(uint base, uint lane, out vec4 low, out vec4 high)
@@ -194,25 +329,20 @@ void qnk_decode_iq4_row(uint base, uint lane, out vec4 low, out vec4 high)
 #endif
 }
 
-void accumulate_projection(float weight, uint column, uint input_row, uint token,
-                           inout vec4 sums0, inout vec4 sums1)
+void accumulate_projection(float weight, uint column, inout vec4 sums0, inout vec4 sums1)
 {
-    const uint step = p.input_group_count * p.input_columns;
-    const uint src = permuted_input == 0u ? column : qnk_u32(p.columns_offset + column * 4u);
-    for (uint row = 0u; row < tile_rows; ++row)
+    const uint src = permuted_input == 0u ? column : quantized_words[(p.columns_offset >> 2u) + column];
+    [[unroll]] for (uint row = 0u; row < tile_rows; ++row)
     {
-        if (token + row < TOKEN_END)
-        {
-            const float x = input_data[INPUT_ROW(row) + src];
-            if (row < 4u)
-                sums0[row] += weight * x;
-            else
-                sums1[row - 4u] += weight * x;
-        }
+        const float x = input_data[INPUT_ROW(row) + src];
+        if (row < 4u)
+            sums0[row] += weight * x;
+        else
+            sums1[row - 4u] += weight * x;
     }
 }
 
-// Grid LUT codebooks live in iq_grid_words for shader slot ids 18..28.
+// Grid LUT codebooks live in iq_grid_words for shader slot ids 18..24.
 #define QNK_IQ1S_GRID_OFFSET   0u
 #define QNK_IQ2XXS_GRID_OFFSET 1024u
 #define QNK_IQ2XS_GRID_OFFSET  1536u
@@ -222,108 +352,55 @@ void accumulate_projection(float weight, uint column, uint input_row, uint token
 
 #include "qnk_iq.glsl"
 
-uint qnk_pow3(uint digit)
+vec4 qnk_trits(uint word, uint power)
 {
-    return digit == 0u ? 1u : (digit == 1u ? 3u : (digit == 2u ? 9u : (digit == 3u ? 27u : 81u)));
+    const uvec4 bytes = (uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 255u;
+    // The digit is selected by an 8-bit multiply before scaling by three.
+    return vec4(ivec4((((bytes * power) & 255u) * 3u) >> 8u) - 1);
 }
 
-// TQ1_0 (25): base-3 trits, five per byte in the 48-byte qs area and four per
-// byte in the four qh bytes; the FP16 scale trails the payload.
-float qnk_tq1_value(uint block, uint index)
+void qnk_tq8(uint base, uint lane, out vec4 low, out vec4 high)
 {
-    uint qbyte;
-    uint digit;
-    if (index < 160u)
+    const uint index = lane * 8u;
+    if (weight_type == 26u)
     {
-        qbyte = qnk_byte(block + index % 32u);
-        digit = index / 32u;
-    }
-    else if (index < 240u)
-    {
-        qbyte = qnk_byte(block + 32u + (index - 160u) % 16u);
-        digit = (index - 160u) / 16u;
-    }
-    else
-    {
-        qbyte = qnk_byte(block + 48u + (index - 240u) % 4u);
-        digit = (index - 240u) / 4u;
-    }
-    const uint code = (qbyte * qnk_pow3(digit)) & 255u;
-    const uint trit = (code * 3u) >> 8u;
-    return qnk_f16(block + 52u) * float(int(trit) - 1);
-}
-
-// TQ2_0 (26): four 2-bit codes per byte with the FP16 scale at byte 64.
-float qnk_tq2_value(uint block, uint index)
-{
-    const uint chunk = index >> 7u;
-    const uint level = (index >> 5u) & 3u;
-    const uint code = (qnk_byte(block + chunk * 32u + (index & 31u)) >> (level * 2u)) & 3u;
-    return qnk_f16(block + 64u) * float(int(code) - 1);
-}
-
-void qnk_accumulate8(vec4 low, vec4 high, uint first_column, uint input_row, uint token,
-                     inout vec4 sums0, inout vec4 sums1)
-{
-    const uint step = p.input_group_count * p.input_columns;
-    // Q8_K accumulates individual products in increasing column order.
-    if (permuted_input == 0u && weight_type != 5u)
-    {
-        // Two vec4 loads replace eight strided scalar reads per tile row.
-        for (uint row = 0u; row < tile_rows; ++row)
-        {
-            if (token + row < TOKEN_END)
-            {
-                const uint base = INPUT_ROW(row) + first_column;
-                const vec4 a0 = input_data_v4[base >> 2u];
-                const vec4 a1 = input_data_v4[(base >> 2u) + 1u];
-                const float acc = dot(low, a0) + dot(high, a1);
-                if (row < 4u)
-                    sums0[row] += acc;
-                else
-                    sums1[row - 4u] += acc;
-            }
-        }
+        const uint offset = (index >> 7u) * 32u + (index & 31u);
+        const uint shift = ((index >> 5u) & 3u) * 2u;
+        const uvec2 codes = (uvec2(qnk_u32(base + offset), qnk_u32(base + offset + 4u)) >> shift) & 0x03030303u;
+        const float d = qnk_f16(base + 64u);
+        low = d * (qnk_bytes4(codes.x) - 1.0);
+        high = d * (qnk_bytes4(codes.y) - 1.0);
         return;
     }
-    accumulate_projection(low.x, first_column + 0u, input_row, token, sums0, sums1);
-    accumulate_projection(low.y, first_column + 1u, input_row, token, sums0, sums1);
-    accumulate_projection(low.z, first_column + 2u, input_row, token, sums0, sums1);
-    accumulate_projection(low.w, first_column + 3u, input_row, token, sums0, sums1);
-    accumulate_projection(high.x, first_column + 4u, input_row, token, sums0, sums1);
-    accumulate_projection(high.y, first_column + 5u, input_row, token, sums0, sums1);
-    accumulate_projection(high.z, first_column + 6u, input_row, token, sums0, sums1);
-    accumulate_projection(high.w, first_column + 7u, input_row, token, sums0, sums1);
+
+    // The last two lanes use adjacent digits of the same four bytes.
+    const uint offset = index < 160u ? index & 31u : (index < 240u ? 32u + (index & 15u) : 48u);
+    const uint digit = index < 160u ? index / 32u : (index < 240u ? (index - 160u) / 16u : (index - 240u) / 4u);
+    const uint power = digit == 4u ? 81u : uvec4(1u, 3u, 9u, 27u)[digit & 3u];
+    const float d = qnk_f16(base + 52u);
+    low = d * qnk_trits(qnk_u32(base + offset), power);
+    high = d * qnk_trits(qnk_u32(base + offset + (index < 240u ? 4u : 0u)), index < 240u ? power : power * 3u);
 }
 
-// Dual-output tiling: one 32-lane subgroup produces two consecutive output
-// columns that share the same activation load. Each accumulator keeps exactly
-// the single-output accumulation order, so both columns stay bit-identical.
-void qnk_accumulate8_pair(vec4 low0, vec4 high0, vec4 low1, vec4 high1, uint first_column,
-                          uint input_row, uint token,
-                          inout vec4 sums0, inout vec4 sums1, inout vec4 sums0b, inout vec4 sums1b)
+void qnk_accumulate8(vec4 low, vec4 high, uint first, inout vec4 sums0, inout vec4 sums1)
 {
-    const uint step = p.input_group_count * p.input_columns;
-    for (uint row = 0u; row < tile_rows; ++row)
+    // Preserve scalar sum order for permutations, Q8_K and ternary blocks.
+    if (permuted_input != 0u || weight_type == 5u || weight_type >= 25u)
     {
-        if (token + row < TOKEN_END)
-        {
-            const uint base = INPUT_ROW(row) + first_column;
-            const vec4 a0 = input_data_v4[base >> 2u];
-            const vec4 a1 = input_data_v4[(base >> 2u) + 1u];
-            const float acc0 = dot(low0, a0) + dot(high0, a1);
-            const float acc1 = dot(low1, a0) + dot(high1, a1);
-            if (row < 4u)
-            {
-                sums0[row] += acc0;
-                sums0b[row] += acc1;
-            }
-            else
-            {
-                sums1[row - 4u] += acc0;
-                sums1b[row - 4u] += acc1;
-            }
-        }
+        [[unroll]] for (uint i = 0u; i < 4u; ++i)
+            accumulate_projection(low[i], first + i, sums0, sums1);
+        [[unroll]] for (uint i = 0u; i < 4u; ++i)
+            accumulate_projection(high[i], first + 4u + i, sums0, sums1);
+        return;
+    }
+    [[unroll]] for (uint row = 0u; row < tile_rows; ++row)
+    {
+        const uint base = (INPUT_ROW(row) + first) >> 2u;
+        const float acc = dot(low, input_data_v4[base]) + dot(high, input_data_v4[base + 1u]);
+        if (row < 4u)
+            sums0[row] += acc;
+        else
+            sums1[row - 4u] += acc;
     }
 }
 
@@ -340,95 +417,182 @@ const uint STRIDE = tile_rows == 16u ? 0u : 512u;
 shared vec4 act_tile[1024];
 #endif
 #else
-const uint THREADS = 128u;
+// Four-row tiles can alternate panels in the existing eight-row buffer.
+const uint STRIDE = tile_rows == 4u ? 256u : 0u;
 shared vec4 act_tile[8 * 64];
 #endif
+
+// Decode and staged Prefill use the same lane order within a 256-value panel.
+vec4 qnk_input4(uint src, uint col)
+{
+    if (weight_type == 27u)
+        return input_data_v4[src + (col >> 1u) + (col & 1u) * 32u];
+    if (weight_type == 28u)
+    {
+        const uint k = src * 2u + (col >> 1u) + (col & 1u) * 64u;
+        return vec4(input_data_v2[k], input_data_v2[k + 32u]);
+    }
+    if (INT4 || BLOCK_SIZE < 256u)
+    {
+        // One lane accumulates every 32nd value across the panel.
+        const uint k = src * 4u + (col >> 1u) + (col & 1u) * 128u;
+        return vec4(input_data[k], input_data[k + 32u], input_data[k + 64u], input_data[k + 96u]);
+    }
+    return input_data_v4[src + col];
+}
 
 void stage_activation_block(uint block)
 {
     const uint lane_index = gl_LocalInvocationID.x;
-#ifdef NCNN_QNK_TILE
-    // The route table already maps padding to the last valid input row.
-    const uint src = block * 64u + (lane_index & 63u);
+    const uint col = lane_index & 63u;
     [[unroll]] for (uint i = 0u; i < tile_rows / ROWS; ++i)
     {
         const uint index = (block & 1u) * STRIDE + lane_index + THREADS * i;
         // Swap adjacent vectors every four lanes to avoid shared bank conflicts.
-        act_tile[index ^ ((index >> 3u) & 1u)] = input_data_v4[input_rows[i] + src];
+        const uint dst = index ^ ((index >> 3u) & 1u);
+        act_tile[dst] = qnk_input4(tile_src[i] + block * 64u, col);
     }
-#else
-    for (uint index = lane_index; index < tile_rows * 64u; index += 128u)
-    {
-        const uint row = index / 64u;
-        const uint column = (index - row * 64u) * 4u;
-        const uint row_index = FIRST_TOKEN + row;
-        vec4 value = vec4(0.0);
-        if (row_index < TOKEN_END)
-        {
-#if defined(NCNN_QNK_BANK) || defined(NCNN_QNK_MAPPED)
-            const uint input_index = INPUT_ROW(row) + block * 256u + column;
-#else
-            const uint input_index = row_index * p.input_columns + block * 256u + column;
-#endif
-            value = input_data_v4[input_index >> 2u];
-        }
-        act_tile[index] = value;
-    }
-#endif
 }
 
-// Staging fills partial tiles. Only the final store needs a row bound.
-void qnk_accumulate8_pair_smem(vec4 low0, vec4 high0, vec4 low1, vec4 high1, uint lane, uint block,
-                               inout vec4 sums0, inout vec4 sums1, inout vec4 sums0b, inout vec4 sums1b)
+void qnk_accumulate8_pair(vec4 low0, vec4 high0, vec4 low1, vec4 high1, uint first,
+                          inout vec4 sums0, inout vec4 sums1, inout vec4 sums0b, inout vec4 sums1b)
 {
+    // Paired permutations keep each eight-column run contiguous.
+    const uint src = permuted_input == 0u ? first : quantized_words[(p.columns_offset >> 2u) + first];
     [[unroll]] for (uint row = 0u; row < tile_rows; ++row)
     {
-#ifdef NCNN_QNK_TILE
-        const uint i = ((block & 1u) * STRIDE + row * 64u + lane * 2u) ^ ((lane >> 2u) & 1u);
-        const vec4 a0 = act_tile[i];
-        const vec4 a1 = act_tile[i ^ 1u];
-#else
-        const vec4 a0 = act_tile[row * 64u + lane * 2u];
-        const vec4 a1 = act_tile[row * 64u + lane * 2u + 1u];
-#endif
-        const float acc0 = dot(low0, a0) + dot(high0, a1);
-        const float acc1 = dot(low1, a0) + dot(high1, a1);
-        if (row < 4u)
+        vec4 a0, a1;
+        if (smem_tile != 0u)
         {
-            sums0[row] += acc0;
-            sums0b[row] += acc1;
+            const uint lane = gl_LocalInvocationID.x & 31u;
+            const uint i = (((first >> 8u) & 1u) * STRIDE + row * 64u + lane * 2u) ^ ((lane >> 2u) & 1u);
+            a0 = act_tile[i];
+            a1 = act_tile[i ^ 1u];
         }
-#ifdef NCNN_QNK_TILE
-        else if (row >= 12u)
+        else if (NIBBLE || Q45 || INT4)
         {
-            tail1[row - 12u] += acc0;
-            tail1b[row - 12u] += acc1;
+            const uint base = (INPUT_ROW(row) + (first & ~255u)) >> 2u;
+            const uint col = (first >> 2u) & 62u;
+            a0 = qnk_input4(base, col);
+            a1 = qnk_input4(base, col + 1u);
         }
-        else if (row >= 8u)
-        {
-            tail0[row - 8u] += acc0;
-            tail0b[row - 8u] += acc1;
-        }
-#endif
         else
         {
-            sums1[row - 4u] += acc0;
-            sums1b[row - 4u] += acc1;
+            const uint base = (INPUT_ROW(row) + src) >> 2u;
+            a0 = input_data_v4[base];
+            a1 = input_data_v4[base + 1u];
         }
+        const uint c = row & 3u;
+        vec2 sum = row < 4u ? vec2(sums0[c], sums0b[c]) : vec2(sums1[c], sums1b[c]);
+#ifdef NCNN_QNK_TILE
+        if (row >= 8u)
+            sum = row < 12u ? vec2(tail0[c], tail0b[c]) : vec2(tail1[c], tail1b[c]);
+#endif
+        if (permuted_input != 0u || weight_type == 5u || INT4 || weight_type >= 25u
+            || (BLOCK_SIZE < 256u && (weight_type != 9u || smem_tile != 0u)))
+        {
+            // Match the scalar accumulation order of the single-column path.
+            [[unroll]] for (uint i = 0u; i < 4u; ++i)
+                sum += vec2(low0[i], low1[i]) * a0[i];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i)
+                sum += vec2(high0[i], high1[i]) * a1[i];
+        }
+        else
+        {
+            sum.x += dot(low0, a0) + dot(high0, a1);
+            sum.y += dot(low1, a0) + dot(high1, a1);
+        }
+        if (row < 4u)
+        {
+            sums0[c] = sum.x;
+            sums0b[c] = sum.y;
+        }
+        else if (row < 8u)
+        {
+            sums1[c] = sum.x;
+            sums1b[c] = sum.y;
+        }
+#ifdef NCNN_QNK_TILE
+        else if (row < 12u)
+        {
+            tail0[c] = sum.x;
+            tail0b[c] = sum.y;
+        }
+        else
+        {
+            tail1[c] = sum.x;
+            tail1b[c] = sum.y;
+        }
+#endif
     }
 }
 
+#ifndef NCNN_QNK_INDEXED
+// Short blocks and the Q8_0 tail keep the single-column lane order.
+void qnk_scalar_pair(uint matrix_row0, uint matrix_row1, uint first,
+                     inout vec4 sums0, inout vec4 sums1, inout vec4 sums0b, inout vec4 sums1b)
+{
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    for (uint block = first; block < p.block_count; ++block)
+    {
+        const uint offset = block * p.block_bytes;
+        [[unroll]] for (uint j = 0u; j < BLOCK_SIZE; j += 32u)
+        {
+            const float w0 = qnk_scalar(matrix_row0 + offset, lane + j);
+            const float w1 = qnk_scalar(matrix_row1 + offset, lane + j);
+            const uint src = block * BLOCK_SIZE + lane + j;
+            [[unroll]] for (uint i = 0u; i < tile_rows; ++i)
+            {
+#ifdef NCNN_QNK_DENSE
+                const uint row = min(FIRST_TOKEN + i, TOKEN_END - 1u) * p.input_columns;
+#else
+                const uint row = input_rows[i];
+#endif
+                const float x = input_data[row + src];
+                const uint c = i & 3u;
+                if (i < 4u)
+                {
+                    sums0[c] += w0 * x;
+                    sums0b[c] += w1 * x;
+                }
+                else if (i < 8u)
+                {
+                    sums1[c] += w0 * x;
+                    sums1b[c] += w1 * x;
+                }
+#ifdef NCNN_QNK_DENSE
+                else if (i < 12u)
+                {
+                    tail0[c] += w0 * x;
+                    tail0b[c] += w1 * x;
+                }
+                else
+                {
+                    tail1[c] += w0 * x;
+                    tail1b[c] += w1 * x;
+                }
+#endif
+            }
+        }
+    }
+}
+#endif
+
 // Each subgroup shares activation loads between two output columns.
-void qnk_dual_project(uint output_column, uint token, uint input_row,
+void qnk_dual_project(uint output_column,
                       inout vec4 sums0, inout vec4 sums1, inout vec4 sums0b, inout vec4 sums1b)
 {
     const uint lane = gl_LocalInvocationID.x & 31u;
     const uint row_stride = p.block_count * p.block_bytes;
     const uint matrix_row0 = MATRIX_BASE + output_column * row_stride;
-#ifdef NCNN_QNK_SPLIT
-    const uint matrix_row1 = matrix_row0 + p.output_stride * row_stride;
-#else
-    const uint matrix_row1 = matrix_row0 + row_stride;
+    const uint matrix_row1 = matrix_row0 + (SPLIT ? p.output_stride : 1u) * row_stride;
+#ifndef NCNN_QNK_DENSE
+#ifndef NCNN_QNK_INDEXED
+    if (weight_type == 16u || weight_type == 17u || ((Q45 || weight_type == 9u) && (p.block_count & 7u) != 0u))
+    {
+        qnk_scalar_pair(matrix_row0, matrix_row1, 0u, sums0, sums1, sums0b, sums1b);
+        return;
+    }
 #endif
     if (weight_type == 9u)
     {
@@ -441,32 +605,86 @@ void qnk_dual_project(uint output_column, uint token, uint input_row,
             vec4 low0, high0, low1, high1;
             qnk_decode_q8_row(matrix_row0 + block_offset, byte_base, low0, high0);
             qnk_decode_q8_row(matrix_row1 + block_offset, byte_base, low1, high1);
-            qnk_accumulate8_pair(low0, high0, low1, high1, super * 256u + lane * 8u, input_row, token,
+            qnk_accumulate8_pair(low0, high0, low1, high1, super * 256u + lane * 8u,
                                  sums0, sums1, sums0b, sums1b);
         }
         return;
     }
-    for (uint block = 0u; block < p.block_count; ++block)
+#endif
+    const uint span = 256u / BLOCK_SIZE;
+    const uint panels = INT4 ? p.input_columns / 256u : p.block_count / span;
+    for (uint block = 0u; block < panels; ++block)
     {
         if (smem_tile != 0u)
         {
-#ifdef NCNN_QNK_TILE
             if (STRIDE == 0u)
-#endif
                 barrier();
             stage_activation_block(block);
         }
-        const uint offset = block * p.block_bytes;
+        const uint offset = block * span * p.block_bytes;
         vec4 low0, high0, low1, high1;
-        if (weight_type >= 18u)
+        if (weight_type == 15u)
+        {
+            qnk_decode_iq4_row(matrix_row0 + offset, lane, low0, high0);
+            qnk_decode_iq4_row(matrix_row1 + offset, lane, low1, high1);
+        }
+#ifndef NCNN_QNK_INDEXED
+        else if (INT4)
+        {
+            low0 = qnk_int4(output_column, block * 2u, lane);
+            low1 = qnk_int4(output_column + 1u, block * 2u, lane);
+            high0 = qnk_int4(output_column, block * 2u + 1u, lane);
+            high1 = qnk_int4(output_column + 1u, block * 2u + 1u, lane);
+        }
+        else if (NIBBLE)
+        {
+            const uint half_panel = (span >> 1u) * p.block_bytes;
+            const uint a = matrix_row0 + offset;
+            const uint b = matrix_row1 + offset;
+            low0 = qnk_nibble(a, lane);
+            low1 = qnk_nibble(b, lane);
+            high0 = qnk_nibble(a + half_panel, lane);
+            high1 = qnk_nibble(b + half_panel, lane);
+        }
+#ifdef NCNN_QNK_DENSE
+        else if (PAIR_WORDS != 0u && tile_rows == 16u)
+        {
+            const uint a = (matrix_row0 >> 2u) + block * 4u * PAIR_WORDS;
+            const uint b = (matrix_row1 >> 2u) + block * 4u * PAIR_WORDS;
+            low0 = vec4(qnk_block_pair(a, lane), qnk_block_pair(a + PAIR_WORDS, lane));
+            low1 = vec4(qnk_block_pair(b, lane), qnk_block_pair(b + PAIR_WORDS, lane));
+            high0 = vec4(qnk_block_pair(a + 2u * PAIR_WORDS, lane), qnk_block_pair(a + 3u * PAIR_WORDS, lane));
+            high1 = vec4(qnk_block_pair(b + 2u * PAIR_WORDS, lane), qnk_block_pair(b + 3u * PAIR_WORDS, lane));
+        }
+#endif
+        else if (span > 1u)
+        {
+            const uint half_panel = (span >> 1u) * p.block_bytes;
+            [[unroll]] for (uint i = 0u; i < 4u; ++i)
+            {
+                const uint pos = offset + (i * span >> 3u) * p.block_bytes;
+                const uint k = lane + i % (BLOCK_SIZE / 32u) * 32u;
+                low0[i] = qnk_scalar(matrix_row0 + pos, k);
+                low1[i] = qnk_scalar(matrix_row1 + pos, k);
+                high0[i] = qnk_scalar(matrix_row0 + pos + half_panel, k);
+                high1[i] = qnk_scalar(matrix_row1 + pos + half_panel, k);
+            }
+        }
+        else if (weight_type == 25u || weight_type == 26u)
+        {
+            qnk_tq8(matrix_row0 + offset, lane, low0, high0);
+            qnk_tq8(matrix_row1 + offset, lane, low1, high1);
+        }
+#endif
+        else if (weight_type >= 18u)
         {
             qnk_decode_iq8(matrix_row0 + offset, weight_type, lane, low0, high0);
             qnk_decode_iq8(matrix_row1 + offset, weight_type, lane, low1, high1);
         }
-        else if (weight_type == 15u)
+        else if (weight_type == 5u)
         {
-            qnk_decode_iq4_row(matrix_row0 + offset, lane, low0, high0);
-            qnk_decode_iq4_row(matrix_row1 + offset, lane, low1, high1);
+            qnk_decode_q8_row(matrix_row0 + offset, lane * 8u, low0, high0);
+            qnk_decode_q8_row(matrix_row1 + offset, lane * 8u, low1, high1);
         }
         else
         {
@@ -474,17 +692,14 @@ void qnk_dual_project(uint output_column, uint token, uint input_row,
             qnk_decode_k_row(matrix_row1 + offset, weight_type, lane, low1, high1);
         }
         if (smem_tile != 0u)
-        {
             barrier();
-            qnk_accumulate8_pair_smem(low0, high0, low1, high1, lane, block,
-                                      sums0, sums1, sums0b, sums1b);
-        }
-        else
-        {
-            qnk_accumulate8_pair(low0, high0, low1, high1, block * 256u + lane * 8u, input_row, token,
-                                 sums0, sums1, sums0b, sums1b);
-        }
+        qnk_accumulate8_pair(low0, high0, low1, high1, block * 256u + lane * 8u,
+                             sums0, sums1, sums0b, sums1b);
     }
+#ifdef NCNN_QNK_DENSE
+    if (weight_type == 9u)
+        qnk_scalar_pair(matrix_row0, matrix_row1, p.block_count & ~7u, sums0, sums1, sums0b, sums1b);
+#endif
 }
 
 #ifndef NCNN_QNK_NATIVE
@@ -530,11 +745,13 @@ void qnk_reduce_store_pair(vec4 sums, vec4 sums1, uint output_column, uint token
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
 void store_pair(uint base, uint output_column, float val, float val_b)
 {
-#ifdef NCNN_QNK_SPLIT
-    const float gate = val + BIAS(output_column);
-    const float up = val_b + BIAS(output_column + p.output_stride);
-    output_data[base + output_column] = (gate / (1.0 + exp(-gate))) * up;
-#else
+    if (SPLIT)
+    {
+        const float gate = val + BIAS(output_column);
+        const float up = val_b + BIAS(output_column + p.output_stride);
+        output_data[base + output_column] = (gate / (1.0 + exp(-gate))) * up;
+        return;
+    }
 #ifdef NCNN_QNK_BANK
     // Paired gate and up columns share a subgroup reduction.
     if (dual_output == 2u)
@@ -556,7 +773,6 @@ void store_pair(uint base, uint output_column, float val, float val_b)
         const uint column1 = output_column + 1u;
         output_data[base + column1] = val_b + BIAS(column1);
     }
-#endif
 }
 
 #if defined(NCNN_QNK_TILE) && ncnn_subgroup_shuffle
@@ -578,11 +794,8 @@ void main()
     const uint subgroup = gl_LocalInvocationID.x / 32u;
     const uint columns_per_group = THREADS / (dual_output == 0u ? 32u : 16u);
     const uint column_base = (gl_WorkGroupID.x + gl_WorkGroupID.z * gl_NumWorkGroups.x) * columns_per_group;
-#ifdef NCNN_QNK_SPLIT
-    const uint output_column = (column_base >> 1u) + subgroup;
-#else
-    const uint output_column = column_base + subgroup * (columns_per_group / (THREADS / 32u));
-#endif
+    const uint output_column = SPLIT ? (column_base >> 1u) + subgroup
+                                     : column_base + subgroup * (dual_output != 0u ? 2u : 1u);
 #ifdef NCNN_QNK_BANK
     const bool narrow = tile_rows == 4u;
     const uint t = narrow ? p.route_ids - 1u - 3u * (batch + 1u) : 1u + 3u * batch;
@@ -598,87 +811,76 @@ void main()
 #elif defined(NCNN_QNK_INDEXED)
     tile = tiles[p.first_tile + gl_WorkGroupID.y];
 #endif
-#ifdef NCNN_QNK_TILE
-    // Every tile has at least one row. Only valid rows reach the store.
-    [[unroll]] for (uint i = 0u; i < tile_rows / ROWS; ++i)
-    {
-        const uint row = min(tile.x + gl_LocalInvocationID.x / 64u + ROWS * i, tile.y - 1u);
-#ifdef NCNN_QNK_BANK
-        const uint src = routes[row] / p.routes_per_row;
-#elif defined(NCNN_QNK_MAPPED)
-        const uint src = tiles[p.row_map + row / 4u][row % 4u];
-#else
-        const uint src = row;
-#endif
-        input_rows[i] = src * (p.input_columns >> 2u);
-    }
-#elif defined(NCNN_QNK_BANK)
-    for (uint i = 0u; i < min(tile_rows, tile.y - tile.x); ++i)
-        input_rows[i] = (routes[tile.x + i] / p.routes_per_row) * p.input_columns;
-#elif defined(NCNN_QNK_MAPPED)
-    for (uint i = 0u; i < min(tile_rows, tile.y - tile.x); ++i)
-    {
-        const uint row = tile.x + i;
-        INPUT_ROW(i) = tiles[p.row_map + row / 4u][row % 4u] * p.input_columns;
-    }
-#endif
     const uint token = FIRST_TOKEN;
     const uint lane = gl_LocalInvocationID.x & 31u;
-#ifdef NCNN_QNK_SPLIT
-    const bool valid = output_column < p.output_stride && token < TOKEN_END;
-#else
-    const bool valid = output_column < p.output_columns && token < TOKEN_END;
-#endif
+    const bool valid = output_column < (SPLIT ? p.output_stride : p.output_columns) && token < TOKEN_END;
     vec4 sums = vec4(0.0);
     vec4 sums1 = vec4(0.0);
     vec4 sums_b = vec4(0.0);
     vec4 sums1_b = vec4(0.0);
-    // Tiled expert pipelines always stage one input group and pair columns.
+    // Tiled pipelines always stage one input group and pair columns.
 #ifndef NCNN_QNK_TILE
     if (smem_tile != 0u && dual_output != 0u && p.input_group_count == 1u)
 #endif
     {
+        // Resolve each source row once. Every tile has at least one row.
+        [[unroll]] for (uint i = 0u; i < tile_rows / ROWS; ++i)
+        {
+            const uint row = min(token + gl_LocalInvocationID.x / 64u + ROWS * i, TOKEN_END - 1u);
+#ifdef NCNN_QNK_BANK
+            const uint src = routes[row] / p.routes_per_row;
+#elif defined(NCNN_QNK_MAPPED)
+            const uint src = tiles[p.row_map + row / 4u][row % 4u];
+#else
+            const uint src = row;
+#endif
+            tile_src[i] = src * (p.input_columns >> 2u);
+        }
         // Staging and the shared-tile reduction are workgroup-wide, so every
         // subgroup runs the block loop; columns past the output width compute
         // column 0 and drop their store.
         const uint column = valid ? output_column : 0u;
-        qnk_dual_project(column, token, token * p.input_columns, sums, sums1, sums_b, sums1_b);
+        qnk_dual_project(column, sums, sums1, sums_b, sums1_b);
     }
 #ifndef NCNN_QNK_TILE
     else if (valid)
     {
-        const uint group = output_column / (p.output_columns / p.input_group_count);
-        const uint input_row = (token * p.input_group_count + group) * p.input_columns;
-        if (dual_output != 0u)
+        // Repeat the last input row in partial tiles. Only stores need a bound.
+        [[unroll]] for (uint i = 0u; i < tile_rows; ++i)
         {
-            qnk_dual_project(output_column, token, input_row, sums, sums1, sums_b, sums1_b);
+            const uint row = min(token + i, TOKEN_END - 1u);
+#ifdef NCNN_QNK_BANK
+            const uint src = routes[row] / p.routes_per_row;
+#elif defined(NCNN_QNK_MAPPED)
+            const uint src = tiles[p.row_map + row / 4u][row % 4u];
+#else
+            const uint group = output_column / (p.output_columns / p.input_group_count);
+            const uint src = row * p.input_group_count + group;
+#endif
+            input_rows[i] = src * p.input_columns;
+        }
+        if (dual_output != 0u && weight_type != 8u)
+        {
+            qnk_dual_project(output_column, sums, sums1, sums_b, sums1_b);
         }
 #ifndef NCNN_QNK_INDEXED
-        else if (weight_type == 6u)
+        else if (INT4)
         {
-            const uint matrix_row = output_column * p.block_bytes;
-            const uint first = output_column * p.group_count;
-            const uint scales = (p.scales_offset >> 2u) + first;
-            const uint zeros = p.zeros_offset + first;
             if (p.groups_offset == 0u && p.group_size == 128u && p.input_columns % 128u == 0u)
             {
-                // Each lane visits four columns in a group, in steps of 32.
-                const uint word = (matrix_row >> 2u) + (lane >> 3u);
-                const uint shift = (lane & 7u) * 4u;
                 for (uint g = 0u; g < p.group_count; ++g)
                 {
-                    const float scale = uintBitsToFloat(quantized_words[scales + g]);
-                    const int zero = int(qnk_byte(zeros + g));
+                    const vec4 w = qnk_int4(output_column, g, lane);
                     [[unroll]] for (uint i = 0u; i < 4u; ++i)
-                    {
-                        const uint code = (quantized_words[word + g * 16u + i * 4u] >> shift) & 15u;
-                        const uint column = g * 128u + i * 32u + lane;
-                        accumulate_projection(float(int(code) - zero) * scale, column, input_row, token, sums, sums1);
-                    }
+                        accumulate_projection(w[i], g * 128u + i * 32u + lane, sums, sums1);
                 }
             }
             else
             {
+                const uint matrix_row = output_column * p.block_bytes;
+                const uint first = output_column * p.group_count;
+                const uint scales = (p.scales_offset >> 2u) + first;
+                const uint zeros = p.zeros_offset + first;
                 for (uint column = lane; column < p.input_columns; column += 32u)
                 {
                     const uint g = p.groups_offset == 0u ? column / p.group_size
@@ -686,7 +888,7 @@ void main()
                     const float scale = uintBitsToFloat(quantized_words[scales + g]);
                     const int zero = int(qnk_byte(zeros + g));
                     const uint code = (qnk_byte(matrix_row + column / 2u) >> ((column & 1u) * 4u)) & 15u;
-                    accumulate_projection(float(int(code) - zero) * scale, column, input_row, token, sums, sums1);
+                    accumulate_projection(float(int(code) - zero) * scale, column, sums, sums1);
                 }
             }
         }
@@ -698,44 +900,37 @@ void main()
             {
                 const float weight = weight_type == 7u ? uintBitsToFloat(qnk_u16(matrix_row + column * 2u) << 16u)
                                                        : uintBitsToFloat(qnk_u32(matrix_row + column * 4u));
-                accumulate_projection(weight, column, input_row, token, sums, sums1);
+                accumulate_projection(weight, column, sums, sums1);
+                if (SPLIT)
+                {
+                    const uint up = matrix_row + p.output_stride * p.block_bytes;
+                    accumulate_projection(uintBitsToFloat(qnk_u32(up + column * 4u)), column, sums_b, sums1_b);
+                }
             }
         }
-        else if (weight_type == 16u)
+        else if (NIBBLE)
         {
-            // One NVFP4 header covers four groups of 16 values. Each lane
-            // reads the same nibble in two groups separated by four words.
-            const uint matrix_row = output_column * p.block_count * 9u;
-            const uint group = lane >> 4u;
-            const uint offset = 1u + group * 2u + ((lane >> 2u) & 1u);
-            const uint shift = (lane & 3u) * 8u + ((lane & 8u) >> 1u);
-            for (uint block = 0u; block < p.block_count; ++block)
-            {
-                const uint i = matrix_row + block * 9u;
-                const uint scales = quantized_words[i] >> (group * 8u);
-                const uint q = i + offset;
-                const uint c0 = (quantized_words[q] >> shift) & 15u;
-                const uint c1 = (quantized_words[q + 4u] >> shift) & 15u;
-                const float w0 = qnk_ue4m3_to_fp32(scales & 255u) * qnk_e2m1(c0);
-                const float w1 = qnk_ue4m3_to_fp32((scales >> 16u) & 255u) * qnk_e2m1(c1);
-                const uint column = block * 64u + lane;
-                accumulate_projection(w0, column, input_row, token, sums, sums1);
-                accumulate_projection(w1, column + 32u, input_row, token, sums, sums1);
-            }
-        }
-        else if (weight_type == 17u)
-        {
-            // The temporary GGUF type-39 view keeps each 17-byte block as
-            // [E8M0 scale, sequential low/high-nibble E2M1 codes].
+            const uint count = weight_type == 27u ? 4u : 2u;
             const uint matrix_row = output_column * p.block_count * p.block_bytes;
             for (uint block = 0u; block < p.block_count; ++block)
             {
-                const uint block_offset = matrix_row + block * p.block_bytes;
-                const uint packed = qnk_byte(block_offset + 1u + (lane & 15u));
-                const uint code = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
-                const float scale = qnk_e8m0_to_fp32_half(qnk_byte(block_offset));
-                const float weight = scale * qnk_e2m1(code);
-                accumulate_projection(weight, block * 32u + lane, input_row, token, sums, sums1);
+                const vec4 w = qnk_nibble(matrix_row + block * p.block_bytes, lane);
+                const uint first = block * BLOCK_SIZE + lane * count;
+                [[unroll]] for (uint i = 0u; i < count; ++i)
+                    accumulate_projection(w[i], first + i, sums, sums1);
+            }
+        }
+        else if (BLOCK_SIZE < 256u && weight_type != 9u)
+        {
+            const uint matrix_row = output_column * p.block_count * p.block_bytes;
+            for (uint block = 0u; block < p.block_count; ++block)
+            {
+                const uint base = matrix_row + block * p.block_bytes;
+                [[unroll]] for (uint i = 0u; i < BLOCK_SIZE / 32u; ++i)
+                {
+                    const uint k = lane + i * 32u;
+                    accumulate_projection(qnk_scalar(base, k), block * BLOCK_SIZE + k, sums, sums1);
+                }
             }
         }
         else if (weight_type == 9u)
@@ -755,15 +950,15 @@ void main()
                     vec4 low;
                     vec4 high;
                     qnk_decode_q8_row(block_offset, byte_base, low, high);
-                    qnk_accumulate8(low, high, super * 256u + lane * 8u, input_row, token, sums, sums1);
+                    qnk_accumulate8(low, high, super * 256u + lane * 8u, sums, sums1);
                 }
             }
 #ifndef NCNN_QNK_INDEXED
             else if (tile_rows == 1u && permuted_input == 0u && (p.block_count & 1u) == 0u
                      && p.block_bytes == 34u)
             {
-                // Two Q8_0 blocks occupy 17 words. Keep the scalar lane
-                // mapping and add the two products in their original order.
+                // Two Q8_0 blocks occupy 17 words. Keep the lane offsets
+                // outside the loop and accumulate the two products in order.
                 const uint lo = (lane + 2u) >> 2u;
                 const uint hi = 9u + (lane >> 2u);
                 const int shift0 = int((lane + 2u) & 3u) * 8;
@@ -775,7 +970,7 @@ void main()
                                      * float(bitfieldExtract(int(quantized_words[base + lo]), shift0, 8));
                     const float w1 = unpackHalf2x16(quantized_words[base + 8u]).y
                                      * float(bitfieldExtract(int(quantized_words[base + hi]), shift1, 8));
-                    const uint x = input_row + block * 32u + lane;
+                    const uint x = input_rows[0] + block * 32u + lane;
                     sums.x += w0 * input_data[x];
                     sums.x += w1 * input_data[x + 32u];
                 }
@@ -786,71 +981,9 @@ void main()
                 for (uint block = 0u; block < p.block_count; ++block)
                 {
                     const uint block_offset = matrix_row + block * p.block_bytes;
-                    const float weight = qnk_f16(block_offset)
-                                         * float(qnk_signed_byte(qnk_byte(block_offset + 2u + lane)));
-                    accumulate_projection(weight, block * 32u + lane, input_row, token, sums, sums1);
+                    const float weight = qnk_scalar(block_offset, lane);
+                    accumulate_projection(weight, block * 32u + lane, sums, sums1);
                 }
-            }
-        }
-        else if (weight_type == 10u)
-        {
-            // Native IQ4_NL: FP16 scale followed by 16 bytes. Low nibbles
-            // encode lanes 0..15, high nibbles encode lanes 16..31. The
-            // 18-byte stride is deliberately read through byte addressing.
-            const uint matrix_row = output_column * p.block_count * p.block_bytes;
-            for (uint block = 0u; block < p.block_count; ++block)
-            {
-                const uint block_offset = matrix_row + block * p.block_bytes;
-                const uint packed = qnk_byte(block_offset + 2u + (lane & 15u));
-                const uint code = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
-                const float weight = qnk_f16(block_offset) * float(iq4nl[code]);
-                accumulate_projection(weight, block * 32u + lane, input_row, token, sums, sums1);
-            }
-        }
-        else if (weight_type == 11u)
-        {
-            // Native Q5_1: FP16 d/m, four high-bit bytes, then 16 nibbles.
-            const uint matrix_row = output_column * p.block_count * p.block_bytes;
-            for (uint block = 0u; block < p.block_count; ++block)
-            {
-                const uint block_offset = matrix_row + block * p.block_bytes;
-                const uint packed = qnk_byte(block_offset + 8u + (lane & 15u));
-                const uint low = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
-                const uint high = (qnk_byte(block_offset + 4u + (lane >> 3u)) >> (lane & 7u)) & 1u;
-                const float weight = qnk_f16(block_offset) * float(low | (high << 4u)) + qnk_f16(block_offset + 2u);
-                accumulate_projection(weight, block * 32u + lane, input_row, token, sums, sums1);
-            }
-        }
-        else if (weight_type == 12u || weight_type == 13u)
-        {
-            // Q4_0 stores signed 4-bit values; Q4_1 stores affine values.
-            // Both pack columns 0..15 in low nibbles and 16..31 in high ones.
-            const uint matrix_row = output_column * p.block_count * p.block_bytes;
-            const uint quant_offset = weight_type == 12u ? 2u : 4u;
-            for (uint block = 0u; block < p.block_count; ++block)
-            {
-                const uint block_offset = matrix_row + block * p.block_bytes;
-                const uint packed = qnk_byte(block_offset + quant_offset + (lane & 15u));
-                const uint code = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
-                const float scale = qnk_f16(block_offset);
-                const float weight = weight_type == 12u
-                                         ? scale * float(int(code) - 8)
-                                         : scale * float(code) + qnk_f16(block_offset + 2u);
-                accumulate_projection(weight, block * 32u + lane, input_row, token, sums, sums1);
-            }
-        }
-        else if (weight_type == 14u)
-        {
-            // Q5_0 stores 32 high bits before the sixteen packed low nibbles.
-            const uint matrix_row = output_column * p.block_count * p.block_bytes;
-            for (uint block = 0u; block < p.block_count; ++block)
-            {
-                const uint block_offset = matrix_row + block * p.block_bytes;
-                const uint packed = qnk_byte(block_offset + 6u + (lane & 15u));
-                const uint low = (packed >> (lane < 16u ? 0u : 4u)) & 15u;
-                const uint high = (qnk_byte(block_offset + 2u + (lane >> 3u)) >> (lane & 7u)) & 1u;
-                const float weight = qnk_f16(block_offset) * float(int(low | (high << 4u)) - 16);
-                accumulate_projection(weight, block * 32u + lane, input_row, token, sums, sums1);
             }
         }
         else if (weight_type >= 18u && weight_type <= 24u)
@@ -865,58 +998,18 @@ void main()
                 vec4 low;
                 vec4 high;
                 qnk_decode_iq8(block_offset, weight_type, lane, low, high);
-                qnk_accumulate8(low, high, first_column, input_row, token, sums, sums1);
+                qnk_accumulate8(low, high, first_column, sums, sums1);
             }
         }
         else if (weight_type == 25u || weight_type == 26u)
         {
-            // TQ1_0/TQ2_0: ternary 256-value blocks, eight values per lane.
             const uint matrix_row = output_column * p.block_count * p.block_bytes;
             for (uint block = 0u; block < p.block_count; ++block)
             {
-                const uint block_offset = matrix_row + block * p.block_bytes;
-                const uint first_column = block * 256u + lane * 8u;
-                for (uint offset = 0u; offset < 8u; ++offset)
-                {
-                    const float weight = weight_type == 25u
-                                             ? qnk_tq1_value(block_offset, lane * 8u + offset)
-                                             : qnk_tq2_value(block_offset, lane * 8u + offset);
-                    accumulate_projection(weight, first_column + offset, input_row, token, sums, sums1);
-                }
-            }
-        }
-        else if (weight_type == 27u)
-        {
-            // Q1_0: 128 values per block, one sign bit per value.
-            const uint matrix_row = output_column * p.block_count * p.block_bytes;
-            for (uint block = 0u; block < p.block_count; ++block)
-            {
-                const uint block_offset = matrix_row + block * p.block_bytes;
-                const float scale = qnk_f16(block_offset);
-                const uint first_column = block * 128u + lane * 4u;
-                for (uint offset = 0u; offset < 4u; ++offset)
-                {
-                    const uint index = lane * 4u + offset;
-                    const uint bit = (qnk_byte(block_offset + 2u + (index >> 3u)) >> (index & 7u)) & 1u;
-                    accumulate_projection(bit != 0u ? scale : -scale, first_column + offset, input_row, token, sums, sums1);
-                }
-            }
-        }
-        else if (weight_type == 28u)
-        {
-            // Q2_0: 64 values per block, four 2-bit codes per byte.
-            const uint matrix_row = output_column * p.block_count * p.block_bytes;
-            for (uint block = 0u; block < p.block_count; ++block)
-            {
-                const uint block_offset = matrix_row + block * p.block_bytes;
-                const float scale = qnk_f16(block_offset);
-                const uint first_column = block * 64u + lane * 2u;
-                for (uint offset = 0u; offset < 2u; ++offset)
-                {
-                    const uint index = lane * 2u + offset;
-                    const uint code = (qnk_byte(block_offset + 2u + (index >> 2u)) >> ((index & 3u) * 2u)) & 3u;
-                    accumulate_projection(scale * float(int(code) - 1), first_column + offset, input_row, token, sums, sums1);
-                }
+                const uint base = matrix_row + block * p.block_bytes;
+                vec4 low, high;
+                qnk_tq8(base, lane, low, high);
+                qnk_accumulate8(low, high, block * 256u + lane * 8u, sums, sums1);
             }
         }
         else
@@ -932,7 +1025,7 @@ void main()
                     qnk_decode_iq4_row(base, lane, low, high);
                 else
                     qnk_decode_k_row(base, weight_type, lane, low, high);
-                qnk_accumulate8(low, high, block * 256u + lane * 8u, input_row, token, sums, sums1);
+                qnk_accumulate8(low, high, block * 256u + lane * 8u, sums, sums1);
             }
         }
     }
@@ -1055,11 +1148,7 @@ void main()
 {
     const uint count = routes[tile_rows == 4u ? p.route_ids - 1u : 0u];
     // Even block counts finish on the other panel of a double buffer.
-#ifdef NCNN_QNK_TILE
     const bool sync = STRIDE == 0u || (p.block_count & 1u) != 0u;
-#else
-    const bool sync = true;
-#endif
     for (uint i = gl_WorkGroupID.y; i < count; i += gl_NumWorkGroups.y)
     {
         project(i);

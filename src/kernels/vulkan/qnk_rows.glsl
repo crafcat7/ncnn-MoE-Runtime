@@ -1,3 +1,10 @@
+#ifndef QNK_LOAD2
+#define QNK_LOAD2(i) uvec2(quantized_words[(i)], quantized_words[(i) + 1u])
+#endif
+#ifndef QNK_HEADER
+#define QNK_HEADER(i) uvec4(QNK_LOAD2(i), QNK_LOAD2((i) + 2u))
+#endif
+
 // Q3_K and Q6_K store two eight-byte strips at the same halfword alignment.
 uvec4 qnk_strips(uint low, uint high)
 {
@@ -37,8 +44,10 @@ void qnk_decode_k_row(uint base, uint type, uint lane, out vec4 low, out vec4 hi
         const uvec4 data = qnk_strips(h + 32u + (lane >> 4u) * 32u, h);
         const uint shift = ((lane >> 2u) & 3u) * 2u;
         const uvec2 bits = ((data.xy >> shift) & 0x03030303u) | (((data.zw >> (lane >> 2u)) & 0x01010101u) << 2u);
-        low = scale * vec4(sc * (ivec4(qnk_bytes4(bits.x)) - 4));
-        high = scale * vec4(sc * (ivec4(qnk_bytes4(bits.y)) - 4));
+        // Apply the signed subblock scale before converting the codes to FP32.
+        const uvec4 shifts = uvec4(0u, 8u, 16u, 24u);
+        low = scale * vec4(sc * (ivec4((uvec4(bits.x) >> shifts) & 7u) - 4));
+        high = scale * vec4(sc * (ivec4((uvec4(bits.y) >> shifts) & 7u) - 4));
         return;
     }
     if (type == 4u)
@@ -67,19 +76,19 @@ void qnk_decode_k_row(uint base, uint type, uint lane, out vec4 low, out vec4 hi
     const uint sub = lane >> 2u;
     const uint q_lane_off = (type == 2u ? 16u : 48u) + group_id * 32u + sublane_base;
     const uint i = base >> 2u;
-    const uvec3 header = uvec3(quantized_words[i + 1u], quantized_words[i + 2u], quantized_words[i + 3u]);
-    const uvec2 sm = qnk_scale_min(header, sub);
-    const vec2 dmin_pair = unpackHalf2x16(quantized_words[i]);
+    const uvec4 header = QNK_HEADER(i);
+    const uvec2 sm = qnk_scale_min(header.yzw, sub);
+    const vec2 dmin_pair = unpackHalf2x16(header.x);
     const float scale = dmin_pair.x * float(sm.x);
     const float min_val = dmin_pair.y * float(sm.y);
     // Both K formats start on a word boundary. Extract all four codes
     // together before converting them to FP32.
     const uint q = (base + q_lane_off) >> 2u;
-    uvec2 bits = (uvec2(quantized_words[q], quantized_words[q + 1u]) >> nibble_shift) & 0x0f0f0f0fu;
+    uvec2 bits = (QNK_LOAD2(q) >> nibble_shift) & 0x0f0f0f0fu;
     if (type == 3u)
     {
         const uint h = (base + 16u + sublane_base) >> 2u;
-        bits |= ((uvec2(quantized_words[h], quantized_words[h + 1u]) >> sub) & 0x01010101u) << 4u;
+        bits |= ((QNK_LOAD2(h) >> sub) & 0x01010101u) << 4u;
     }
     low = scale * qnk_bytes4(bits.x) - min_val;
     high = scale * qnk_bytes4(bits.y) - min_val;

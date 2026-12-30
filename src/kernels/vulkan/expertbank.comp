@@ -1,10 +1,13 @@
 #version 450
 
+#extension GL_EXT_control_flow_attributes : enable
+
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #endif
 
+#define NCNN_EXPERT_BANK
 #include "qnk_values.glsl"
 
 #ifdef NCNN_EXPERT_SUM
@@ -805,13 +808,7 @@ void init_mxfp4_lut()
 {
     const uint code = gl_LocalInvocationIndex;
     if (code < 16u)
-    {
-        const uint magnitude = code & 7u;
-        uint bits = (((magnitude >> 1u) + 126u) << 23u) | ((magnitude & 1u) << 22u);
-        if (magnitude == 1u) bits = 0x3f000000u;
-        if (magnitude == 0u) bits = 0u;
-        fp4_lut[code] = uintBitsToFloat(bits | ((code & 8u) << 28u));
-    }
+        fp4_lut[code] = 0.5 * qnk_e2m1(code);
     barrier();
 }
 
@@ -823,21 +820,23 @@ vec4 fp4_word(uint packed)
 
 bool dot8_input_range(vec4 value)
 {
-    const vec4 magnitude = abs(value);
-    const vec4 nonzero = mix(magnitude, vec4(1.0), equal(magnitude, vec4(0.0)));
-    return all(lessThanEqual(magnitude, vec4(4294967296.0)))
-           && all(greaterThanEqual(nonzero, vec4(2.3283064365386962890625e-10)));
+    // Accept zero or magnitudes in [2^-32, 2^32]. Smaller nonzero values
+    // wrap above the interval in the unsigned subtraction.
+    const uvec4 bits = floatBitsToUint(abs(value));
+    const uvec4 lower = uvec4(95u << 23u);
+    const uvec4 magnitude = mix(bits, lower, equal(bits, uvec4(0u)));
+    return all(lessThanEqual(magnitude - lower, uvec4(64u << 23u)));
 }
 
-float mxfp4_dot8(uint base, uint scale_offset, uint matrix_row, uint blocks, uint k,
+float mxfp4_dot8(uint base, uint scales, uint first_block, uint k,
                  vec4 x0, vec4 x1, bool safe_input)
 {
-    const uint packed = weights[base + matrix_row * blocks * 4u + k / 8u];
+    const uint packed = weights[base + first_block * 4u + k / 8u];
     const vec4 w0 = fp4_word(packed);
     const vec4 w1 = fp4_word(packed >> 16u);
-    const uint scale_byte = weight_byte(base + scale_offset, matrix_row * blocks + k / 32u);
+    const uint scale_byte = weight_byte(scales, first_block + k / 32u);
     const float scale = uintBitsToFloat(max(scale_byte, 1u) << 23u);
-    if (safe_input && scale_byte >= 64u && scale_byte <= 190u)
+    if (safe_input && scale_byte - 64u <= 126u)
         return (dot(w0, x0) + dot(w1, x1)) * scale;
     precise vec4 product0 = (w0 * x0) * scale;
     precise vec4 product1 = (w1 * x1) * scale;
@@ -903,6 +902,7 @@ void run_mxfp4()
     const uint out_cols = PASS_MODE == 0u ? p.intermediate_columns : p.output_columns;
     const uint in_cols = PASS_MODE == 0u ? p.input_columns : p.intermediate_columns;
     const bool up_down = p.activation == 2u;
+    const bool paired = PASS_MODE == 0u && !up_down;
     const bool valid = route < p.top_k && row < p.rows && column < out_cols
                        && selected[selected_base + 2u * p.top_k] == 0.0
                        && !isnan(id_value) && !isinf(id_value) && id_value >= 0.0
@@ -914,55 +914,36 @@ void run_mxfp4()
     {
         const uint base = PASS_MODE == 0u ? uint(id_value) * p.gate_stride
                                           : p.down_weights + uint(id_value) * p.down_stride;
-        const uint scale_off = PASS_MODE == 0u ? p.gate_scales : p.down_scales;
+        const uint scales = base + (PASS_MODE == 0u ? p.gate_scales : p.down_scales);
         const uint input_base = PASS_MODE == 0u ? row * p.input_columns
                                                 : (row * p.top_k + route) * p.intermediate_columns;
+        // Gate rows immediately precede their up rows. Clamp the last
+        // group once and discard its unused columns at the final store.
         const uint blocks = in_cols / 32u;
+        const uvec4 cols = min(column + uvec4(0u, 1u, 2u, 3u), uvec4(out_cols - 1u));
+        const uvec4 up_blocks = (paired ? cols * 2u + 1u : cols) * blocks;
         for (uint k = tid * 8u; k < in_cols; k += 1024u)
         {
             const vec4 x0 = input_data_v4[(input_base + k) / 4u];
             const vec4 x1 = input_data_v4[(input_base + k) / 4u + 1u];
             const bool safe_input = dot8_input_range(x0) && dot8_input_range(x1);
-            if (PASS_MODE == 1u || up_down)
+            if (paired)
             {
-                up_sum.x += mxfp4_dot8(base, scale_off, column, blocks, k, x0, x1, safe_input);
-                if (column + 1u < out_cols)
-                    up_sum.y += mxfp4_dot8(base, scale_off, column + 1u, blocks, k, x0, x1, safe_input);
-                if (column + 2u < out_cols)
-                    up_sum.z += mxfp4_dot8(base, scale_off, column + 2u, blocks, k, x0, x1, safe_input);
-                if (column + 3u < out_cols)
-                    up_sum.w += mxfp4_dot8(base, scale_off, column + 3u, blocks, k, x0, x1, safe_input);
+                [[unroll]] for (uint i = 0u; i < 4u; ++i)
+                    gate_sum[i] += mxfp4_dot8(base, scales, up_blocks[i] - blocks, k, x0, x1, safe_input);
             }
-            else
-            {
-                gate_sum.x += mxfp4_dot8(base, scale_off, column * 2u, blocks, k, x0, x1, safe_input);
-                up_sum.x += mxfp4_dot8(base, scale_off, column * 2u + 1u, blocks, k, x0, x1, safe_input);
-                if (column + 1u < out_cols)
-                {
-                    gate_sum.y += mxfp4_dot8(base, scale_off, column * 2u + 2u, blocks, k, x0, x1, safe_input);
-                    up_sum.y += mxfp4_dot8(base, scale_off, column * 2u + 3u, blocks, k, x0, x1, safe_input);
-                }
-                if (column + 2u < out_cols)
-                {
-                    gate_sum.z += mxfp4_dot8(base, scale_off, column * 2u + 4u, blocks, k, x0, x1, safe_input);
-                    up_sum.z += mxfp4_dot8(base, scale_off, column * 2u + 5u, blocks, k, x0, x1, safe_input);
-                }
-                if (column + 3u < out_cols)
-                {
-                    gate_sum.w += mxfp4_dot8(base, scale_off, column * 2u + 6u, blocks, k, x0, x1, safe_input);
-                    up_sum.w += mxfp4_dot8(base, scale_off, column * 2u + 7u, blocks, k, x0, x1, safe_input);
-                }
-            }
+            [[unroll]] for (uint i = 0u; i < 4u; ++i)
+                up_sum[i] += mxfp4_dot8(base, scales, up_blocks[i], k, x0, x1, safe_input);
         }
     }
     float gate_reduced = 0.0;
     float up_reduced = 0.0;
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-    const vec4 gate_subgroup = (PASS_MODE == 0u && !up_down) ? subgroupAdd(gate_sum) : vec4(0.0);
+    const vec4 gate_subgroup = paired ? subgroupAdd(gate_sum) : vec4(0.0);
     const vec4 up_subgroup = subgroupAdd(up_sum);
     if (gl_SubgroupInvocationID == 0u)
     {
-        if (PASS_MODE == 0u && !up_down)
+        if (paired)
             gate_mxfp4_partial[gl_SubgroupID] = gate_subgroup;
         up_mxfp4_partial[gl_SubgroupID] = up_subgroup;
     }
@@ -971,13 +952,13 @@ void run_mxfp4()
     {
         for (uint group = 0u; group < gl_NumSubgroups; ++group)
         {
-            if (PASS_MODE == 0u && !up_down)
+            if (paired)
                 gate_reduced += gate_mxfp4_partial[group][tid];
             up_reduced += up_mxfp4_partial[group][tid];
         }
     }
 #else
-    if (PASS_MODE == 0u && !up_down)
+    if (paired)
         gate_mxfp4_partial[tid] = gate_sum;
     up_mxfp4_partial[tid] = up_sum;
     barrier();
@@ -985,7 +966,7 @@ void run_mxfp4()
     {
         if (tid < stride)
         {
-            if (PASS_MODE == 0u && !up_down)
+            if (paired)
                 gate_mxfp4_partial[tid] += gate_mxfp4_partial[tid + stride];
             up_mxfp4_partial[tid] += up_mxfp4_partial[tid + stride];
         }
@@ -993,7 +974,7 @@ void run_mxfp4()
     }
     if (tid < 4u)
     {
-        if (PASS_MODE == 0u && !up_down)
+        if (paired)
             gate_reduced = gate_mxfp4_partial[0][tid];
         up_reduced = up_mxfp4_partial[0][tid];
     }

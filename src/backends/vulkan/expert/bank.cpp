@@ -817,7 +817,7 @@ Result<std::shared_ptr<ExpertBank_vulkan>> ExpertBank_vulkan::create(const Exper
         }
         for (int i = 0; !shared && i < 2; ++i)
         {
-            const uint32_t bytes = words * qnk_prefill_shared_bytes(i ? 32 : 64);
+            const uint32_t bytes = qnk_prefill_shared_bytes(i ? 32 : 64, words);
             if (!supports_workgroup(context->device()->info, 128, bytes))
                 continue;
             const char* defines = i ? "#define BN 32u\n#define WN 16u\n" : nullptr;

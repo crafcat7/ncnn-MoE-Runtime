@@ -1,7 +1,7 @@
 #if ncnn_vendorID == 0x10de && ncnn_subgroupSize == 32 && ncnn_subgroup_basic && ncnn_subgroup_shuffle
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-#define NCNN_IQ4_SHUFFLE
+#define NCNN_QNK_SHUFFLE
 #endif
 
 const int iq4nl[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
@@ -11,7 +11,7 @@ const int iq4nl[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10,
 // codebook entry per lane instead of indexing a private array per code.
 float iq4_value(uint code)
 {
-#ifdef NCNN_IQ4_SHUFFLE
+#ifdef NCNN_QNK_SHUFFLE
     const float value = float(iq4nl[gl_SubgroupInvocationID & 15u]);
     return subgroupShuffle(value, code);
 #else
@@ -23,6 +23,17 @@ vec4 iq4_values(uint word, float scale)
 {
     const uvec4 c = (uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 15u;
     return scale * vec4(iq4_value(c.x), iq4_value(c.y), iq4_value(c.z), iq4_value(c.w));
+}
+
+// Expert weights keep the sign of zero. Dense projections use integer codes.
+float qnk_e2m1(uint code)
+{
+    const int value = int((0xc8643210u >> ((code & 7u) * 4u)) & 15u);
+#if defined(NCNN_MXFP4) || defined(NCNN_EXPERT_BANK)
+    return code < 8u ? float(value) : -float(value);
+#else
+    return float(code < 8u ? value : -value);
+#endif
 }
 
 // The last four scales share their upper bits with the first four.

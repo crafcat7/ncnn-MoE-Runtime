@@ -96,7 +96,8 @@ enum QnkInput
     QnkPlain,
     QnkTiles,
     QnkBank,
-    QnkMapped
+    QnkMapped,
+    QnkDense
 };
 
 NCNN_MOE_NODISCARD bool create_qnk_projection(const std::shared_ptr<VulkanContext>& context,
@@ -299,9 +300,8 @@ public:
     std::shared_ptr<VulkanContext> vulkan_context;
     std::unique_ptr<ncnn::VkWeightAllocator> weight_allocator;
     std::unique_ptr<ncnn::VkWeightStagingAllocator> weight_staging_allocator;
-    std::shared_ptr<ncnn::Pipeline> pipeline;
-    std::shared_ptr<ncnn::Pipeline> prefill_pipeline;
-    std::shared_ptr<ncnn::Pipeline> prefill_pipeline_8;
+    // Decode, four-row prefill and large prefill share the weight layout.
+    std::shared_ptr<ncnn::Pipeline> projection[3];
     std::shared_ptr<ncnn::Pipeline> decode_pipe;
     std::shared_ptr<ncnn::Pipeline> q8_split_pipe;
     uint32_t split_first = 0;
@@ -322,10 +322,10 @@ public:
     bool grouped = false;
     bool indexed = false;
     bool wide_tail = false;
-    uint8_t tile8_min_rows = 8;
-    // Paired columns share activation loads within a subgroup.
-    uint8_t output_level = 0;
-    uint8_t prefill_level = 0;
+    uint8_t tile_min_rows = 8;
+    uint8_t tile_rows[3] = {1, 4, 8};
+    uint8_t tile_cols[3] = {};
+    bool pair_cols = false;
     std::shared_ptr<ncnn::Layer> coop_gemm;
     ncnn::Option coop_opt = {};
     ncnn::VkMat storage;

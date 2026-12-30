@@ -20,5 +20,6 @@ uint qnk_u32(uint index)
 
 float qnk_f16(uint index)
 {
-    return unpackHalf2x16(qnk_u16(index)).x;
+    // Block scales are halfword aligned, including the second block of a pair.
+    return unpackHalf2x16(quantized_words[index >> 2u] >> ((index & 2u) * 8u)).x;
 }

@@ -14,10 +14,10 @@ namespace moe {
 // Dense and grouped projections share one shader and its pipeline cache.
 extern const Span<const char> qnk_gemm;
 
-// qnk_expert_gemm.comp stores 16 K pairs with two padding entries per operand.
-inline uint32_t qnk_prefill_shared_bytes(uint32_t token_tile) noexcept
+// Each of the 16 K pairs has two padding words per operand.
+inline uint32_t qnk_prefill_shared_bytes(uint32_t token_tile, uint32_t words) noexcept
 {
-    return (64u + 2u + token_tile + 2u) * 16u * sizeof(uint32_t);
+    return ((64u + token_tile) * words + 4u) * 16u * sizeof(uint32_t);
 }
 
 inline int qnk_prefill_type(DType dtype)

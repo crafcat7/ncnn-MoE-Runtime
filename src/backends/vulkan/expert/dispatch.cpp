@@ -838,7 +838,10 @@ bool VulkanExpertBackend::record_indexed(WorkItem& work, Span<const Selection> s
     auto& groups = work.tile_groups;
     const size_t slice_count = 2 * selected.size();
     if (work.tile_slices.size() < slice_count)
+    {
+        groups.reserve(slice_count);
         work.tile_slices.resize(slice_count);
+    }
     TileSlice* slice = work.tile_slices.data();
     size_t tile_count = 0;
 
@@ -876,7 +879,7 @@ bool VulkanExpertBackend::record_indexed(WorkItem& work, Span<const Selection> s
             if (allow_cm && count >= 32 && op.output_columns % 64 == 0 && qnk_prefill_type(op.dtype) >= 0)
                 rows = 32;
             // Match the bank's reduction for singleton Q4_K and Q5_K experts.
-            else if (tile16 && q456 && (count > 1 || q45) && op.output_level && op.output_columns % 16 == 0)
+            else if (tile16 && q456 && (count > 1 || q45) && op.pair_cols && op.output_columns % 16 == 0)
                 rows = count > 8 ? 16 : count > 4 ? 8
                                                   : 4;
             else if (!iq && count == 1)
@@ -885,9 +888,9 @@ bool VulkanExpertBackend::record_indexed(WorkItem& work, Span<const Selection> s
             {
                 // An eight-row tail is useful only when its second half has work.
                 const bool tail = wide && q456 && (count - 1u) % 8u >= 4u;
-                rows = tail || count >= op.tile8_min_rows ? 8 : 4;
+                rows = tail || count >= op.tile_min_rows ? 8 : 4;
             }
-            if (!pass && (rows == 32 || !op.output_level || op.columns_offset || op.output_columns % 8u))
+            if (!pass && (rows == 32 || !op.pair_cols || op.columns_offset || op.output_columns % 8u))
                 paired = false;
             const uint32_t layout = pass ? 0u : (expert.interleave_gate_up_rows ? 2u : 1u);
             const uint32_t tiles = (count + rows - 1u) / rows;
@@ -956,7 +959,7 @@ bool VulkanExpertBackend::record_indexed(WorkItem& work, Span<const Selection> s
             }
             else
             {
-                const uint32_t level = paired && g.layout ? 3u : g.op->output_level;
+                const uint32_t level = paired && g.layout ? 3u : g.op->pair_cols;
                 if (!create_qnk_projection(context, g.op->option, g.op->dtype, level, g.rows, g.op->columns_offset != 0,
                                            g.layout && row_ids ? QnkMapped : QnkTiles, g.pipeline))
                     return true;
@@ -1048,7 +1051,7 @@ bool VulkanExpertBackend::record_indexed(WorkItem& work, Span<const Selection> s
                 record_dispatch(cmd, g.pipeline, {weights, src, dst, table}, {1, 1, 0, 1}, constants, constants[11].u32 / 64, g.tiles);
             else
             {
-                const uint32_t cols = g.pipeline->local_size_x() / (g.op->output_level ? 16 : 32);
+                const uint32_t cols = g.pipeline->local_size_x() / (g.op->pair_cols ? 16 : 32);
                 record_dispatch(cmd, g.pipeline, {src, weights, table, dst, weights},
                                 {1, 1, 1, 0, 1}, constants, (g.op->output_columns + cols - 1) / cols, g.tiles);
             }

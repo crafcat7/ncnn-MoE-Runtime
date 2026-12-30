@@ -44,42 +44,6 @@ namespace moe {
 
 const Span<const char> qnk_gemm = qnk_expert_gemm_shader;
 
-// Formats whose 256-value block decode supports two outputs per subgroup.
-static uint8_t qnk_dual_output(DType dtype, uint32_t input_columns,
-                               uint32_t output_columns, bool permuted_input,
-                               uint32_t input_group_count) noexcept
-{
-    if (permuted_input || input_group_count != 1
-        || output_columns == 0 || (output_columns & 1u) != 0 || (input_columns & 3u) != 0)
-        return 0;
-    switch (dtype)
-    {
-    case DType::Q2K:
-    case DType::Q3K:
-    case DType::Q4K:
-    case DType::Q5K:
-    case DType::Q6K:
-    case DType::IQ2S:
-    case DType::IQ3XXS:
-    case DType::IQ3S:
-        return 1;
-    case DType::Q8_0:
-        return (input_columns / qnk_block_size(dtype)) % 8u == 0u ? 1 : 0;
-    default:
-        return 0;
-    }
-}
-
-static uint32_t qnk_smem_tile(DType dtype, uint32_t output_level, uint32_t tile_rows) noexcept
-{
-    if (output_level == 0u || tile_rows < 4u)
-        return 0u;
-    if (dtype != DType::Q2K && dtype != DType::Q3K && dtype != DType::Q4K && dtype != DType::Q5K
-        && dtype != DType::IQ2S && dtype != DType::IQ3XXS && dtype != DType::IQ3S)
-        return 0u;
-    return 1u;
-}
-
 std::shared_ptr<ncnn::Pipeline> QnkLinear_vulkan::Implementation::create_up_gate() const
 {
     std::shared_ptr<ncnn::Pipeline> pipe;
@@ -103,18 +67,27 @@ bool create_qnk_projection(const std::shared_ptr<VulkanContext>& context,
 {
     const auto& info = context->device()->info;
     const int subgroup = supports_subgroup_32(info, 128) ? 32 : 0;
-    const bool tiled = input != QnkPlain && output_level && tile_rows >= 4u && option.use_subgroup_ops
-                       && (dtype == DType::Q4K || dtype == DType::Q5K || dtype == DType::Q6K
+    const uint32_t ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    const bool reduce = subgroup && option.use_subgroup_ops && (info.support_subgroup_ops() & ops) == ops;
+    const bool tiled = input != QnkPlain && output_level && tile_rows >= 4u && reduce
+                       && (input == QnkDense || dtype == DType::Q4K || dtype == DType::Q5K || dtype == DType::Q6K
                            || (input == QnkBank && dtype == DType::IQ4XS))
-                       && subgroup && info.vendor_id() == 0x10de && supports_subgroup_32(info, 256)
+                       && info.vendor_id() == 0x10de && supports_subgroup_32(info, 256)
                        && info.max_shared_memory_size() >= 24576;
-    const uint32_t smem = tiled ? 1u : qnk_smem_tile(dtype, output_level, tile_rows);
-    const uint32_t order = tiled ? context->sum_order() : 0u;
-    // A full tile can share its two activation panels across 32 columns.
+    // Shared reduction stores separate columns and handles at most eight rows.
+    if ((!tiled && (input == QnkDense || tile_rows > 8u)) || (!reduce && output_level > 1u))
+        return false;
+
     const bool wide = tiled && tile_rows == 16u && supports_subgroup_32(info, 512)
                       && info.max_shared_memory_size() >= 49152;
-    const uint32_t threads = wide ? 512 : tiled ? 256
-                                                : 128;
+    if (input == QnkDense && tile_rows == 16u && !wide)
+        tile_rows = 8;
+    const uint32_t threads = tiled ? (wide ? 512 : 256) : 128;
+    const uint32_t order = tiled ? context->sum_order() : 0u;
+    const bool stage_input = dtype == DType::Q2K || dtype == DType::Q3K || dtype == DType::Q4K
+                             || dtype == DType::Q5K || dtype == DType::IQ2S
+                             || dtype == DType::IQ3XXS || dtype == DType::IQ3S;
+    const bool smem = tiled || (output_level && tile_rows >= 4u && stage_input);
     const size_t shader_type = qnk_shader_type(dtype);
     const size_t tile_code = tile_rows == 16u ? 3u : tile_rows == 8u ? 2u
                                                  : tile_rows == 4u   ? 1u
@@ -136,32 +109,21 @@ bool create_qnk_projection(const std::shared_ptr<VulkanContext>& context,
     specializations[5].u32 = order;
     specializations[6].u32 = threads;
     const int size = sizeof(qnk_projection_shader) - 1;
-    if (input != QnkPlain)
-    {
-        const char* defines = "#define NCNN_QNK_INDEXED\n";
-        if (input == QnkBank)
-            defines = tiled ? "#define NCNN_QNK_TILE\n#define NCNN_QNK_BANK\n"
-                            : "#define NCNN_QNK_INDEXED\n#define NCNN_QNK_BANK\n";
-        else if (tiled)
-        {
-            if (output_level == 3u)
-                defines = input == QnkMapped ? "#define NCNN_QNK_TILE\n#define NCNN_QNK_MAPPED\n#define NCNN_QNK_SPLIT\n"
-                                             : "#define NCNN_QNK_TILE\n#define NCNN_QNK_SPLIT\n";
-            else
-                defines = input == QnkMapped ? "#define NCNN_QNK_TILE\n#define NCNN_QNK_MAPPED\n"
-                                             : "#define NCNN_QNK_TILE\n";
-        }
-        else if (output_level == 3u)
-            defines = input == QnkMapped ? "#define NCNN_QNK_INDEXED\n#define NCNN_QNK_MAPPED\n#define NCNN_QNK_SPLIT\n"
-                                         : "#define NCNN_QNK_INDEXED\n#define NCNN_QNK_SPLIT\n";
-        else if (input == QnkMapped)
-            defines = "#define NCNN_QNK_INDEXED\n#define NCNN_QNK_MAPPED\n";
-        return create_pipeline_prefixed(context, qnk_projection_shader, size, defines,
-                                        option, pipeline_key, threads, pipe,
-                                        {specializations, tiled ? 7u : 5u}, subgroup);
-    }
-    return create_pipeline(context, qnk_projection_shader, size, option, 0, pipeline_key, 128,
-                           pipe, {specializations, 5}, subgroup);
+    if (input == QnkPlain)
+        return create_pipeline(context, qnk_projection_shader, size, option, option.use_subgroup_ops, pipeline_key,
+                               128, pipe, {specializations, 5}, subgroup);
+
+    const char* defines = tiled ? "#define NCNN_QNK_TILE\n" : "#define NCNN_QNK_INDEXED\n";
+    if (input == QnkDense)
+        defines = "#define NCNN_QNK_DENSE\n";
+    else if (input == QnkBank)
+        defines = tiled ? "#define NCNN_QNK_TILE\n#define NCNN_QNK_BANK\n"
+                        : "#define NCNN_QNK_INDEXED\n#define NCNN_QNK_BANK\n";
+    else if (input == QnkMapped)
+        defines = tiled ? "#define NCNN_QNK_TILE\n#define NCNN_QNK_MAPPED\n"
+                        : "#define NCNN_QNK_INDEXED\n#define NCNN_QNK_MAPPED\n";
+    return create_pipeline_prefixed(context, qnk_projection_shader, size, defines, option, pipeline_key,
+                                    threads, pipe, {specializations, tiled ? 7u : 5u}, subgroup);
 }
 
 static bool create_decode_pipeline(const std::shared_ptr<VulkanContext>& context,
@@ -509,15 +471,15 @@ bool QnkLinear_vulkan::can_fuse(Span<const TensorData* const> matrices,
         return false;
 
     const TensorData& first = *matrices.front();
-    // Dense BF16 projections fuse as well: the decode scan is per-row, so one
-    // wider dispatch replaces a short dispatch per matrix.
-    const bool dense_bfloat16 = first.dtype == DType::BFloat16;
-    if (first.shape.size() != 2 || (!is_qnk_dtype(first.dtype) && !dense_bfloat16)
+    // Joining complete rows preserves the reduction order within each row.
+    const bool dense = first.dtype == DType::BFloat16 || first.dtype == DType::Float32;
+    const size_t elemsize = first.dtype == DType::Float32 ? sizeof(float) : sizeof(uint16_t);
+    if (first.shape.size() != 2 || (!is_qnk_dtype(first.dtype) && !dense)
         || !check_input_columns(first))
     {
         return false;
     }
-    if (dense_bfloat16 && (first.shape[1] == 0 || first.shape[1] % 4 != 0))
+    if (dense && (first.shape[1] == 0 || first.shape[1] % 4 != 0))
         return false;
 
     uint64_t rows = 0;
@@ -529,20 +491,14 @@ bool QnkLinear_vulkan::can_fuse(Span<const TensorData* const> matrices,
             || !matrix->quantization_scales.empty() || matrix->quantization_group_size != 0
             || !matrix->quantization_zero_points.empty() || !matrix->quantization_group_indices.empty()
             || matrix->input_column_indices != first.input_column_indices
-            || (dense_bfloat16
-                    ? (matrix->shape[0] == 0
-                       || matrix->bfloat16_values().size()
-                              != static_cast<size_t>(matrix->shape[0]) * matrix->shape[1])
-                    : !qnk_shape_supported(matrix->dtype, matrix->shape[0], matrix->shape[1])))
+            || (!dense && !qnk_shape_supported(matrix->dtype, matrix->shape[0], matrix->shape[1])))
         {
             return false;
         }
 
         rows += matrix->shape[0];
-        const uint64_t size = dense_bfloat16
-                                  ? static_cast<uint64_t>(matrix->shape[0]) * matrix->shape[1] * sizeof(uint16_t)
-                                  : projection_storage_bytes(*matrix, alignment);
-        if (size == 0)
+        const uint64_t size = dense ? qnk_projection_values(*matrix).size() : projection_storage_bytes(*matrix, alignment);
+        if (!size || (dense && size / elemsize != static_cast<uint64_t>(matrix->shape[0]) * matrix->shape[1]))
             return false;
         bytes += size;
         if (rows > static_cast<uint64_t>(std::numeric_limits<int>::max() / 32)
@@ -590,8 +546,9 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(Span<const Tens
     combined.dtype = qnk_storage_type(matrices.front()->dtype);
     combined.shape = {0, matrices.front()->shape[1]};
     combined.input_column_indices = matrices.front()->input_column_indices;
-    const bool dense_bfloat16 = combined.dtype == DType::BFloat16;
-    if (dense_bfloat16)
+    if (combined.dtype == DType::Float32)
+        combined.float32_data.reserve(rows * combined.shape[1]);
+    else if (combined.dtype == DType::BFloat16)
         combined.bfloat16_data.reserve(rows * combined.shape[1]);
     else
         combined.quantized_data.reserve(static_cast<size_t>(qnk_storage_bytes(combined.dtype, rows, combined.shape[1])));
@@ -603,7 +560,12 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_fused(Span<const Tens
     for (size_t index = 0; index < matrices.size(); ++index)
     {
         const TensorData& matrix = *matrices[index];
-        if (dense_bfloat16)
+        if (combined.dtype == DType::Float32)
+        {
+            const auto values = matrix.float32_values();
+            combined.float32_data.insert(combined.float32_data.end(), values.begin(), values.end());
+        }
+        else if (combined.dtype == DType::BFloat16)
         {
             const auto values = matrix.bfloat16_values();
             combined.bfloat16_data.insert(combined.bfloat16_data.end(), values.begin(), values.end());
@@ -729,10 +691,10 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                                         : qnk_storage_bytes(matrix.dtype, matrix.shape[0], matrix.shape[1]);
     const Span<const uint8_t> extra_values = extra && !mxfp4 ? qnk_projection_values(*extra)
                                                              : Span<const uint8_t>{};
-    const uint64_t extra_size = extra ? (mxfp4 ? mxfp4_size : qnk_storage_bytes(extra->dtype, matrix.shape[0], matrix.shape[1])) : 0;
+    const uint64_t extra_size = extra ? first_size : 0;
     if (first_size == 0
         || (!view && !mxfp4 && first_size != raw_values.size())
-        || (extra && (extra_size == 0 || (!view && !mxfp4 && extra_size != extra_values.size())))
+        || (extra && (extra->dtype != matrix.dtype || extra->shape != matrix.shape || (!view && !mxfp4 && extra_size != extra_values.size())))
         || first_size > std::numeric_limits<uint64_t>::max() - extra_size)
     {
         return {};
@@ -754,6 +716,8 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
 
     Implementation& implementation = *owner;
     implementation.dtype = matrix.dtype;
+    // A borrowed window can have a bias even without a host tensor.
+    implementation.has_nonzero_bias = bias || view;
     implementation.input_columns = input_columns;
     implementation.input_group_count = input_group_count;
     implementation.output_columns = output_columns;
@@ -948,33 +912,70 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
         copy_metadata(implementation.columns_offset, matrix.input_column_indices.data(), matrix.input_column_indices.size() * sizeof(uint32_t));
     }
 
-    implementation.prefill_level = qnk_dual_output(matrix.dtype, implementation.input_columns,
-                                                   implementation.output_columns, implementation.columns_offset != 0,
-                                                   implementation.input_group_count);
-    // Keep one column per subgroup for single-row Q2_K and Q3_K projections.
-    if (matrix.dtype != DType::Q2K && matrix.dtype != DType::Q3K)
-        implementation.output_level = implementation.prefill_level;
-    const bool iq_type = matrix.dtype == DType::IQ2S || matrix.dtype == DType::IQ3S || matrix.dtype == DType::IQ3XXS;
-    const bool iq = implementation.output_level == 1 && iq_type;
+    // The matrix decoder checks eight-column runs in a permuted input.
+    // Decode can share those runs. Prefill stages only plain input rows.
+    const DType type = matrix.dtype;
+    const uint32_t decode_type = qnk_decode_type(matrix);
+    const bool pair = input_group_count == 1 && output_columns % 2 == 0 && input_columns % 4 == 0;
+    const bool plain = pair && !implementation.columns_offset;
+    const bool k456 = type == DType::Q4K || type == DType::Q5K || type == DType::Q6K;
+    const bool iq_type = type == DType::IQ2S || type == DType::IQ3XXS || type == DType::IQ3S;
+    const bool fp4 = type == DType::NvFp4 || type == DType::MxFp4;
+    const bool k23 = type == DType::Q2K || type == DType::Q3K;
+    const bool low_bit = fp4 || iq_type || k23;
+    // Fused projections can retain the original 32-value blocks.
+    const bool q45 = type == DType::Q4_0 || type == DType::Q4_1 || type == DType::IQ4NL
+                     || type == DType::Q5_0 || type == DType::Q5_1;
+    const bool packed = type == DType::Q1_0 || type == DType::Q2_0 || type == DType::TQ1_0 || type == DType::TQ2_0;
+    const bool int4_128 = int4 && implementation.group_size == 128 && !implementation.groups_offset;
+    const bool q8 = type == DType::Q8_0;
+    const bool full = input_columns % 256 == 0;
+    const bool panel = full ? low_bit || qnk_uses_iq_grid(type) || q45 || packed || int4_128
+                            : q8 && input_columns >= 256;
+    // Keep more independent subgroups for projections that narrow the input.
+    const bool expand = output_columns >= input_columns;
+    const bool pair_low = k23 ? expand : q45 && (expand || type != DType::Q4_0);
+    // A single column per subgroup is faster for the five-trit decoder.
+    const bool short_pair = panel && (int4_128 || (packed && type != DType::TQ1_0));
+    const bool pair32 = (fp4 || pair_low || short_pair) && implementation.option.use_subgroup_ops
+                        && device->info.vendor_id() == 0x10de && supports_subgroup_32(device->info, 128);
+    // Q8_0 decode pairs output columns only for complete 256-value panels.
+    implementation.pair_cols = k456 ? pair && decode_type : plain && (iq_type || pair32 || (q8 && full));
+    const bool prefill_pair = plain && (k456 || low_bit || q8 || type == DType::Q8K);
+    const bool iq = implementation.pair_cols && iq_type;
     // Keep four-row tiles when each core would otherwise get fewer than four groups.
     if (iq && device->info.subgroup_size() == 32
         && (output_columns + 7u) / 8u < implementation.vulkan_context->device_parallelism() * 4u)
-        implementation.tile8_min_rows = 17;
+        implementation.tile_min_rows = 17;
 
-    bool pipelines_ready = false;
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    command_mutex.lock();
+    try
     {
-        const auto project = [&](uint32_t rows, std::shared_ptr<ncnn::Pipeline>& pipe) {
-            const uint32_t level = rows == 1 ? implementation.output_level : implementation.prefill_level;
-            return create_qnk_projection(implementation.vulkan_context, implementation.option, implementation.dtype,
-                                         level, rows, implementation.columns_offset != 0, QnkPlain, pipe);
-        };
-        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
-        command_mutex.lock();
-        if (project(1, implementation.pipeline) && project(4, implementation.prefill_pipeline)
-            && project(8, implementation.prefill_pipeline_8))
+        for (int i = 0; i < 3; ++i)
         {
-            pipelines_ready = true;
-            const uint32_t decode_type = qnk_decode_type(matrix);
+            const bool paired = i == 0 ? implementation.pair_cols : prefill_pair;
+            auto& pipe = implementation.projection[i];
+            if (i == 2 && plain && panel)
+            {
+                // A Q8 pair needs two complete blocks.
+                const bool wide = k23 || q45 || packed || int4_128 || (q8 && input_columns % 64 == 0);
+                if (create_qnk_projection(implementation.vulkan_context, implementation.option, type,
+                                          1, wide ? 16 : 8, false, QnkDense, pipe))
+                {
+                    const uint32_t threads = pipe->local_size_x();
+                    implementation.tile_rows[i] = threads / 32u;
+                    implementation.tile_cols[i] = threads / 16u;
+                    continue;
+                }
+            }
+            if (!create_qnk_projection(implementation.vulkan_context, implementation.option, type, paired,
+                                       implementation.tile_rows[i], implementation.columns_offset != 0, QnkPlain, pipe))
+                break;
+            implementation.tile_cols[i] = paired ? 8 : 4;
+        }
+        if (implementation.projection[2])
+        {
             if (allow_decode_prefill && decode_type
                 && has_flag(implementation.optimization_flags, OptimizationVulkanDenseDecodeF16)
                 && implementation.input_group_count == 1 && implementation.groups_offset == 0
@@ -1007,13 +1008,13 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                 const bool permuted = implementation.columns_offset != 0;
                 const uint64_t key = spec[0].u32 | (permuted ? 8u : 0u);
                 const uint32_t words = permuted ? 2 : 1;
-                if (supports_workgroup(device->info, 128, words * qnk_prefill_shared_bytes(64)))
+                if (supports_workgroup(device->info, 128, qnk_prefill_shared_bytes(64, words)))
                     (void)create_pipeline_prefixed(ctx, qnk_expert_gemm_shader, sizeof(qnk_expert_gemm_shader) - 1,
                                                    permuted ? "#define NCNN_QNK_PERMUTED\n" : "#define NCNN_QNK_DENSE\n",
                                                    implementation.option, key, 128,
                                                    implementation.block_gemm, spec);
                 if (((output_columns + 63) / 64 < ctx->device_parallelism() || !implementation.block_gemm)
-                    && supports_workgroup(device->info, 128, words * qnk_prefill_shared_bytes(32)))
+                    && supports_workgroup(device->info, 128, qnk_prefill_shared_bytes(32, words)))
                     (void)create_pipeline_prefixed(ctx, qnk_expert_gemm_shader, sizeof(qnk_expert_gemm_shader) - 1,
                                                    permuted ? "#define NCNN_QNK_PERMUTED\n#define BN 32u\n#define WN 16u\n"
                                                             : "#define NCNN_QNK_DENSE\n#define BN 32u\n#define WN 16u\n",
@@ -1155,7 +1156,7 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
             }
             if (matrix.dtype == DType::BFloat16)
             {
-                implementation.has_nonzero_bias = false;
+                implementation.has_nonzero_bias = view != nullptr;
                 for (float value : coop_bias)
                 {
                     if (value != 0.0f)
@@ -1193,14 +1194,19 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                 }
             }
         }
-        command_mutex.unlock();
     }
-    if (!pipelines_ready)
+    catch (...)
+    {
+        command_mutex.unlock();
+        throw;
+    }
+    command_mutex.unlock();
+    if (!implementation.projection[2])
         return {};
 
-    const uint32_t columns_per_group = implementation.output_level == 0u ? 4u : 8u;
+    const uint32_t columns_per_group = implementation.tile_cols[0];
     if ((output_columns + columns_per_group - 1u) / columns_per_group
-        > static_cast<uint32_t>(std::numeric_limits<int>::max()) / implementation.pipeline->local_size_x())
+        > static_cast<uint32_t>(std::numeric_limits<int>::max()) / implementation.projection[0]->local_size_x())
         return {};
 
     if (!view)
@@ -1235,15 +1241,22 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
         }
         else
         {
-            Mutex& command_mutex = implementation.vulkan_context->command_mutex();
-            command_mutex.lock();
             ncnn::Option upload_option = implementation.option;
             upload_option.blob_vkallocator = weight_allocator;
             upload_option.workspace_vkallocator = weight_allocator;
             upload_option.staging_vkallocator = staging_allocator;
-            ncnn::VkTransfer command(device);
-            command.record_upload(combined, implementation.storage, upload_option);
-            uploaded = !implementation.storage.empty() && command.submit_and_wait() == 0;
+            command_mutex.lock();
+            try
+            {
+                ncnn::VkTransfer command(device);
+                command.record_upload(combined, implementation.storage, upload_option);
+                uploaded = !implementation.storage.empty() && command.submit_and_wait() == 0;
+            }
+            catch (...)
+            {
+                command_mutex.unlock();
+                throw;
+            }
             command_mutex.unlock();
         }
         transfer.reset();
@@ -1252,11 +1265,7 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
             return {};
     }
 
-    // Weights and bias become views of one allocation, so a projection binds one
-    // allocation under several bindings. ncnn tracks a single access state per
-    // allocation and cannot honor a readonly claim on one view while another
-    // view of it is bound, so recorders keep the prepared operands writable and
-    // mark only activations readonly.
+    // Weights, bias and optional column metadata share one read-only allocation.
     const auto storage_view = [&implementation](size_t offset, size_t bytes) {
         ncnn::VkMat view = implementation.storage;
         view.dims = 1;
@@ -1286,9 +1295,8 @@ std::shared_ptr<QnkLinear_vulkan> QnkLinear_vulkan::create_with_allocator(const 
                             && storage.buffer_capacity() <= storage.data->capacity - storage.offset;
     const bool k_type = qnk_prefill_type(matrix.dtype) >= 0;
     const bool native = !allow_decode_prefill && k_type && input_group_count == 1 && !qnk_has_metadata(matrix);
-    const uint32_t columns = implementation.output_level ? 8u : 4u;
     implementation.indexed = valid_view && (iq || native) && output_columns % 8 == 0
-                             && output_columns / columns <= device->info.max_workgroup_count_x();
+                             && output_columns / columns_per_group <= device->info.max_workgroup_count_x();
 
     // Grouped decode binds weights and bias together. Validate this fixed
     // layout once so a route only has to match the first expert's shape and type.
@@ -1329,6 +1337,8 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
     const uint32_t stride = static_cast<uint32_t>(output.w);
     const uint32_t rows = input.dims == 1 ? 1u : static_cast<uint32_t>(input.h);
 
+    const bool add = res && rows == 1 && !res->empty() && res->elempack == 1 && res->elemsize == sizeof(float)
+                     && res->w == output.w && (res->dims == 1 || res->h == 1);
     if (rows == 1 && op.decode_pipe && input.elemsize == sizeof(float)
         && input.elempack == 1 && input.w == static_cast<int>(op.input_columns)
         && output.elemsize == sizeof(float) && output.elempack == 1
@@ -1340,8 +1350,6 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
                                                  : op.output_columns;
         if ((split || offset == 0) && groups <= op.vulkan_context->device()->info.max_workgroup_count_x())
         {
-            const bool add = res && !res->empty() && res->elempack == 1 && res->elemsize == sizeof(float)
-                             && res->w == output.w && (res->dims == 1 || res->h == 1);
             ncnn::vk_constant_type constants[4];
             constants[0].u32 = op.input_columns;
             constants[1].u32 = op.output_columns;
@@ -1351,15 +1359,15 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
             if (split)
                 record_dispatch(command, op.q8_split_pipe,
                                 {input, op.quantized, op.bias, output},
-                                {1, 0, 0, 0}, constants, groups);
+                                {1, 1, 1, 0}, constants, groups);
             else if (op.columns_offset)
                 record_dispatch(command, op.decode_pipe,
                                 {input, op.quantized, op.bias, output, add ? *res : op.bias, op.columns},
-                                {1, 0, 0, 0, add, 0}, constants, groups);
+                                {1, 1, 1, 0, 1, 1}, constants, groups);
             else
                 record_dispatch(command, op.decode_pipe,
                                 {input, op.quantized, op.bias, output, add ? *res : op.bias},
-                                {1, 0, 0, 0, add}, constants, groups);
+                                {1, 1, 1, 0, 1}, constants, groups);
             if (res_fused)
                 *res_fused = add;
             return;
@@ -1400,7 +1408,7 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
         const bool short_tile = small && (!q8 || (op.wide_tail && op.block_size == 32));
         record_dispatch(command, small ? op.block_gemm_small : op.block_gemm,
                         {op.quantized, input, output, q8 && op.columns_offset ? op.columns : op.bias},
-                        {0, 1, 0, 0}, constants,
+                        {1, 1, 0, 1}, constants,
                         small && q8 ? (op.output_columns + 31u) / 32u : m_tiles,
                         short_tile ? (rows + 31u) / 32u : n_tiles);
         return;
@@ -1433,7 +1441,7 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
             constants[4].u32 = chunk_start;
             constants[5].u32 = op.columns_offset;
             record_dispatch(command, op.decode_matrix_f16_pipeline,
-                            {op.quantized, decoded}, {0, 0}, constants,
+                            {op.quantized, decoded}, {1, 0}, constants,
                             (op.input_columns / 256u + 3u) / 4u, chunk_rows);
 
             // Each chunk reads its slice of the f32 bias segment.
@@ -1519,21 +1527,23 @@ void QnkLinear_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output, ncn
     constants[12].u32 = offset;
     constants[13].u32 = op.input_group_count;
 
-    const uint32_t tile_rows = rows >= op.tile8_min_rows ? 8u : (rows > 1u ? 4u : 1u);
-    const auto& pipeline = tile_rows == 1 ? op.pipeline : tile_rows == 4 ? op.prefill_pipeline
-                                                                         : op.prefill_pipeline_8;
-    // Vocabulary-sized projections can exceed the guaranteed 65535 workgroups
-    // along X. Tile over Z independently of the native block encoding.
-    const uint32_t level = tile_rows == 1 ? op.output_level : op.prefill_level;
-    const uint32_t columns_per_group = level ? 8u : 4u;
-    const uint32_t output_groups = (op.output_columns + columns_per_group - 1u) / columns_per_group;
+    const int index = rows == 1 ? 0 : (rows < op.tile_min_rows ? 1 : 2);
+    const uint32_t tile_rows = op.tile_rows[index];
+    const uint32_t tile_cols = op.tile_cols[index];
+    // Vocabulary projections can exceed the workgroup limit on X.
+    const uint32_t output_groups = (op.output_columns + tile_cols - 1u) / tile_cols;
     const uint32_t max_groups = std::min(65535u, op.vulkan_context->device()->info.max_workgroup_count_x());
     const uint32_t column_groups = std::min(output_groups, max_groups);
-    // The shader always declares the IQ codebook binding.
+    // The last operation after reduction adds one bias per column. A single
+    // residual row can replace a zero bias without a separate dispatch.
+    const bool fuse = add && res_fused && !op.has_nonzero_bias && !offset && stride == op.output_columns
+                      && output.elempack == 1 && output.elemsize == sizeof(float) && res->data != output.data;
+    if (fuse)
+        *res_fused = true;
     const auto& grids = op.vulkan_context->iq_grids();
-    record_dispatch(command, pipeline,
-                    {input, op.quantized, op.bias, output, grids.empty() ? op.quantized : grids},
-                    {1, 0, 0, 0, 1}, constants, column_groups, (rows + tile_rows - 1) / tile_rows,
+    record_dispatch(command, op.projection[index],
+                    {input, op.quantized, fuse ? *res : op.bias, output, grids.empty() ? op.quantized : grids},
+                    {1, 1, 1, 0, 1}, constants, column_groups, (rows + tile_rows - 1) / tile_rows,
                     (output_groups + column_groups - 1) / column_groups);
 }
 
