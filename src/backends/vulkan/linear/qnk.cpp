@@ -1750,7 +1750,7 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
 
     bool fuse_gate_up = up
                         && has_flag(optimization_flags, OptimizationVulkanQnK)
-                        && (is_qnk_dtype(gate_up.dtype) || gate_up.dtype == DType::MxFp4)
+                        && (is_qnk_dtype(gate_up.dtype) || gate_up.dtype == DType::MxFp4 || gate_up.dtype == DType::Float32)
                         && up->dtype == gate_up.dtype
                         && !gate_up_bias
                         && !up_bias
@@ -1880,15 +1880,16 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_impl(const TensorData
                 }
             }
         }
-        if (!implementation.up && !implementation.interleave_gate_up_rows
-            && implementation.activation == ExpertActivation::Silu
-            && implementation.activation_limit <= 0.0f
-            && gate.dtype == DType::Q8_0 && gate.decode_pipe && !gate.columns_offset
-            && gate.output_columns % 2 == 0 && gate.block_size != 32)
+        if (packed_mode == 1 && activation == ExpertActivation::Silu && !has_limit
+            && !gate.columns_offset && gate.input_group_count == 1 && gate.output_columns % 2 == 0)
         {
-            (void)create_decode_pipeline(implementation.vulkan_context, implementation.option,
-                                         qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1,
-                                         implementation.q8_gate_up_pipe, "#define NCNN_Q8_GATE_UP\n", 3);
+            if (gate.dtype == DType::Q8_0 && gate.decode_pipe && gate.block_size != 32)
+                (void)create_decode_pipeline(implementation.vulkan_context, implementation.option,
+                                             qnk_decode_q8_shader, sizeof(qnk_decode_q8_shader) - 1,
+                                             implementation.gate_pipe, "#define NCNN_Q8_GATE_UP\n", 3);
+            else if (gate.dtype == DType::Float32
+                     && (implementation.intermediate_columns + 3) / 4 <= gate.vulkan_context->device()->info.max_workgroup_count_x())
+                (void)create_qnk_projection(gate.vulkan_context, gate.option, gate.dtype, 3, 1, false, QnkPlain, implementation.gate_pipe);
         }
         command_mutex.unlock();
     }
@@ -1947,9 +1948,9 @@ uint32_t QnkExpert_vulkan::record_dispatches() const noexcept
     return (d->up ? 4u : 3u) + (d->router_gate ? 2u : 0u);
 }
 
-static size_t qnk_expert_scratch_shapes(uint32_t intermediate_columns, uint32_t output_columns,
-                                        bool separate_up, bool router_gate, uint64_t columns[5],
-                                        bool up_down = false) noexcept
+size_t QnkExpert_vulkan::scratch_columns(uint32_t intermediate_columns, uint32_t output_columns,
+                                         bool separate_up, bool router_gate, uint64_t (&columns)[5],
+                                         bool up_down) noexcept
 {
     if (intermediate_columns == 0 || (router_gate && output_columns == 0))
         return 0;
@@ -1967,30 +1968,6 @@ static size_t qnk_expert_scratch_shapes(uint32_t intermediate_columns, uint32_t 
     return count;
 }
 
-std::vector<uint64_t> QnkExpert_vulkan::scratch_elements(uint32_t intermediate_columns,
-                                                         uint32_t output_columns,
-                                                         bool separate_up,
-                                                         bool router_gate,
-                                                         uint64_t rows)
-{
-    if (intermediate_columns == 0 || output_columns == 0 || rows == 0)
-        return {};
-    uint64_t columns[5]{};
-    const size_t count = qnk_expert_scratch_shapes(intermediate_columns, output_columns,
-                                                   separate_up, router_gate, columns);
-    std::vector<uint64_t> result;
-    result.reserve(count);
-    for (size_t index = 0; index < count; ++index)
-    {
-        const uint64_t elements = saturating_multiply_u64(columns[index], rows);
-        if (elements == UINT64_MAX)
-            return {UINT64_MAX};
-        if (elements != 0)
-            result.push_back(elements);
-    }
-    return result;
-}
-
 bool VkFfnPlan::create(uint64_t alignment, uint32_t width, bool separate_up, bool up_down)
 {
     total_elems = num_slices = 0;
@@ -2001,7 +1978,7 @@ bool VkFfnPlan::create(uint64_t alignment, uint32_t width, bool separate_up, boo
         return false;
 
     uint64_t columns[5]{};
-    const size_t n = qnk_expert_scratch_shapes(width, 0, separate_up, false, columns, up_down);
+    const size_t n = QnkExpert_vulkan::scratch_columns(width, 0, separate_up, false, columns, up_down);
     uint64_t bytes = 0;
     for (size_t i = 0; i < n; ++i)
     {
@@ -2027,7 +2004,8 @@ bool VkFfnPlan::bind(ncnn::VkAllocator* allocator, VkFfnWorkspace& packed,
         scratch.intermediate_gpu = packed.submission->view(VkWorkspace::FfnActivation);
         if (num_slices == 3)
             scratch.up_gpu = packed.submission->view(VkWorkspace::FfnUp);
-        return true;
+        return !scratch.gate_gpu.empty() && !scratch.intermediate_gpu.empty()
+               && (num_slices != 3 || !scratch.up_gpu.empty());
     }
     retained.emplace_back(static_cast<int>(total_elems), sizeof(float), allocator);
     const auto& range = retained.back();
@@ -2056,7 +2034,7 @@ bool VkFfnPlan::bind(ncnn::VkAllocator* allocator, VkFfnWorkspace& packed,
 void QnkExpert_vulkan::create_workspace_plan()
 {
     // Q8's fused decode produces only the activation, so there is no pair to pack.
-    if (d->router_gate || d->q8_gate_up_pipe)
+    if (d->router_gate || (d->gate_pipe && d->gate_up->d->dtype == DType::Q8_0))
         return;
     const auto& info = d->vulkan_context->device()->info;
     // Gate is the widest descriptor. The backing range itself is never bound.
@@ -2067,6 +2045,11 @@ void QnkExpert_vulkan::create_workspace_plan()
     if (plan->create(alignment, d->intermediate_columns, d->up != nullptr,
                      d->activation == ExpertActivation::Relu2))
         d->ffn_plan = std::move(plan);
+}
+
+uint32_t QnkExpert_vulkan::fused_width() const noexcept
+{
+    return d->gate_pipe && !d->router_gate ? d->intermediate_columns : 0;
 }
 
 const VkFfnPlan* QnkExpert_vulkan::workspace_plan(uint32_t rows) const noexcept
@@ -2095,27 +2078,58 @@ bool QnkExpert_vulkan::record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps
                           && implementation.swiglu_pipe[2] != nullptr
                           && gate.cm2_bf16_ok
                           && (!implementation.up || implementation.up->d->cm2_bf16_ok);
-    const auto* plan = packed && (ps.rows == 1 || packed->submission) ? workspace_plan(ps.rows) : nullptr;
-    const bool bound = plan && plan->bind(alloc, *packed, ps, workspace);
+    const bool single_gate = ps.rows == 1 && implementation.gate_pipe;
+    const bool fused = single_gate && fp32_matrix(input, gate.input_columns);
+    bool bound = false;
+    if (packed && packed->submission && single_gate && !implementation.router_gate)
+    {
+        // The fused layout has no gate or up slice. Never fall through to
+        // separate projections after borrowing its activation.
+        if (!fused) return false;
+        ps.intermediate_gpu = packed->submission->view(VkWorkspace::FfnActivation);
+        if (!fp32_matrix(ps.intermediate_gpu, implementation.intermediate_columns) || ps.intermediate_gpu.h != 1)
+            return false;
+        bound = true;
+    }
+    else if (packed && (ps.rows == 1 || packed->submission))
+    {
+        const auto* plan = workspace_plan(ps.rows);
+        bound = plan && plan->bind(alloc, *packed, ps, workspace);
+        if (plan && !bound && packed->submission) return false;
+    }
     if (!bound)
     {
         ps.intermediate_gpu.create(static_cast<int>(implementation.intermediate_columns), static_cast<int>(ps.rows),
                                    ps.use_bf16_inter ? sizeof(uint16_t) : sizeof(float), 1, alloc);
         if (ps.intermediate_gpu.empty())
             return false;
-        workspace.push_back(ps.intermediate_gpu);
+        command.retain_buffer(ps.intermediate_gpu);
     }
 
-    if (ps.rows == 1 && implementation.q8_gate_up_pipe && input.dims == 2
-        && input.w == static_cast<int>(gate.input_columns) && input.elemsize == sizeof(float) && input.elempack == 1)
+    if (fused)
     {
-        ncnn::vk_constant_type constants[4];
-        constants[0].u32 = gate.input_columns;
-        constants[1].u32 = implementation.intermediate_columns;
-        constants[2].u32 = 0;
-        constants[3].u32 = 0;
-        record_dispatch(command, implementation.q8_gate_up_pipe, {input, gate.quantized, gate.bias, ps.intermediate_gpu},
-                        {1, 0, 0, 0}, constants, (implementation.intermediate_columns + 3) / 4);
+        const uint32_t width = implementation.intermediate_columns;
+        const uint32_t groups = (width + 3) / 4;
+        if (gate.dtype == DType::Float32)
+        {
+            ncnn::vk_constant_type constants[14] = {};
+            constants[0].u32 = gate.input_columns;
+            constants[1].u32 = gate.output_columns;
+            constants[3].u32 = 1;
+            constants[4].u32 = gate.block_size;
+            constants[11].u32 = width;
+            constants[13].u32 = 1;
+            record_dispatch(command, implementation.gate_pipe, {input, gate.quantized, gate.bias, ps.intermediate_gpu, gate.quantized},
+                            {1, 1, 1, 0, 1}, constants, groups);
+        }
+        else
+        {
+            ncnn::vk_constant_type constants[4] = {};
+            constants[0].u32 = gate.input_columns;
+            constants[1].u32 = width;
+            record_dispatch(command, implementation.gate_pipe, {input, gate.quantized, gate.bias, ps.intermediate_gpu},
+                            {1, 1, 1, 0}, constants, groups);
+        }
         ps.gate_gpu.release();
         return true;
     }
@@ -2126,13 +2140,13 @@ bool QnkExpert_vulkan::record_gate_up(const ncnn::VkMat& input, PhaseScratch& ps
         ps.gate_gpu.create(static_cast<int>(gate.output_columns), static_cast<int>(ps.rows), elem_size, 1, alloc);
         if (ps.gate_gpu.empty())
             return false;
-        workspace.push_back(ps.gate_gpu);
+        command.retain_buffer(ps.gate_gpu);
         if (implementation.up)
         {
             ps.up_gpu.create(static_cast<int>(implementation.intermediate_columns), static_cast<int>(ps.rows), elem_size, 1, alloc);
             if (ps.up_gpu.empty())
                 return false;
-            workspace.push_back(ps.up_gpu);
+            command.retain_buffer(ps.up_gpu);
         }
     }
 

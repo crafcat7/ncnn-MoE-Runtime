@@ -102,7 +102,6 @@ void VkWorkspacePlan::create(const CompiledModel& model, uint32_t input_rows, ui
         const auto& expert = model.operators.at(layer.dense_ffn.vulkan_operator).qnk_expert;
         if (!expert)
             return;
-        const auto* ffn = expert->workspace_plan(rows);
         const auto& attn = layer.attention;
         if (attn.kind == AttentionKind::Standard && !has_flag(attn.flags, AttentionBlockQsa))
         {
@@ -171,10 +170,16 @@ void VkWorkspacePlan::create(const CompiledModel& model, uint32_t input_rows, ui
             || !add(VkWorkspace::Residual, hidden_size, rows, 0, step + AddNorm, step + Add)
             || !add(VkWorkspace::FfnNorm, hidden_size, rows, 0, step + AddNorm, step + (expert->has_router_gate() ? Down : GateUp)))
             return;
-        if (ffn)
+        // The fused projection only writes the activation. Its single slice
+        // can use the normal VkMat padding even for an unaligned width.
+        const uint32_t width = rows == 1 ? expert->fused_width() : 0;
+        if (width)
         {
-            // Fused gate/up can write the activation directly. Down reads
-            // the activation but no longer needs the separate gate or up.
+            if (!add(VkWorkspace::FfnActivation, width, rows, 0, step + GateUp, step + Down))
+                return;
+        }
+        else if (const auto* ffn = expert->workspace_plan(rows))
+        {
             if (!add(VkWorkspace::FfnGate, ffn->gate_columns(), rows, 0, step + GateUp, step + Activate)
                 || (ffn->up_columns() && !add(VkWorkspace::FfnUp, ffn->up_columns(), rows, 0, step + GateUp, step + Activate))
                 || !add(VkWorkspace::FfnActivation, ffn->activation_columns(), rows, 0, step + GateUp, step + Down))

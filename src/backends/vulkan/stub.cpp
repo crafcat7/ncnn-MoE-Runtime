@@ -618,9 +618,9 @@ std::shared_ptr<QnkExpert_vulkan> QnkExpert_vulkan::create_separate(const Tensor
     return {};
 }
 
-std::vector<uint64_t> QnkExpert_vulkan::scratch_elements(uint32_t, uint32_t, bool, bool, uint64_t)
+size_t QnkExpert_vulkan::scratch_columns(uint32_t, uint32_t, bool, bool, uint64_t (&)[5], bool) noexcept
 {
-    return {};
+    return 0;
 }
 
 bool QnkExpert_vulkan::forward(const ActivationBuffer&, ActivationBuffer&) const

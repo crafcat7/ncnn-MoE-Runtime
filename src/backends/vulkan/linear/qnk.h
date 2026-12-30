@@ -127,11 +127,9 @@ public:
                                                                                 const VulkanRuntimePtr& vulkan_runtime,
                                                                                 uint64_t optimization_flags,
                                                                                 bool allow_decode_prefill = false);
-    NCNN_MOE_NODISCARD static std::vector<uint64_t> scratch_elements(uint32_t intermediate_columns,
-                                                                     uint32_t output_columns,
-                                                                     bool separate_up,
-                                                                     bool router_gate,
-                                                                     uint64_t rows);
+    NCNN_MOE_NODISCARD static size_t scratch_columns(uint32_t intermediate_columns, uint32_t output_columns,
+                                                     bool separate_up, bool router_gate, uint64_t (&columns)[5],
+                                                     bool up_down = false) noexcept;
 
     NCNN_MOE_NODISCARD bool forward(const ActivationBuffer& input, ActivationBuffer& output) const;
     NCNN_MOE_NODISCARD bool forward_device(const DeviceTensor_vulkan& input, DeviceTensor_vulkan& output) const;
@@ -156,6 +154,7 @@ public:
 
 #if NCNN_MOE_WITH_VULKAN
     void create_workspace_plan();
+    NCNN_MOE_NODISCARD uint32_t fused_width() const noexcept;
     NCNN_MOE_NODISCARD const VkFfnPlan* workspace_plan(uint32_t rows) const noexcept;
 
     struct PhaseScratch

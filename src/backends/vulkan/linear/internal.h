@@ -362,8 +362,8 @@ public:
     std::shared_ptr<QnkLinear_vulkan> down;
     std::shared_ptr<QnkLinear_vulkan> router_gate;
     std::shared_ptr<ncnn::Pipeline> swiglu_pipe[3]; // 0: f32, 1: bf16_out, 2: bf16_io
-    // Fused Q8_0 gate/up decode + SwiGLU for a single row.
-    std::shared_ptr<ncnn::Pipeline> q8_gate_up_pipe;
+    // Fused gate/up projection and SwiGLU for one row.
+    std::shared_ptr<ncnn::Pipeline> gate_pipe;
     // Q8_0 down decode with the shared-expert router gate folded in.
     std::shared_ptr<ncnn::Pipeline> q8_gated_pipe;
     std::shared_ptr<ncnn::Pipeline> router_gate_pipe;

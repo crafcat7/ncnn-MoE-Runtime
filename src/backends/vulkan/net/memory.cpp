@@ -1573,7 +1573,7 @@ struct LayerScratch
                 if (!norm)
                     return norm.error();
             }
-            if (native->workspace_plan(rows))
+            if (native->workspace_plan(rows) || (dense && rows == 1 && native->fused_width()))
                 return {};
         }
         const bool qnk = native
@@ -1597,10 +1597,21 @@ struct LayerScratch
                                  ? native->workspace_plan(1)
                                  : nullptr;
         if (packed)
-            scratch = {packed->elements()};
+        {
+            auto ret = add(packed->elements(), 1);
+            if (!ret) return ret.error();
+        }
         else if (qnk)
-            scratch = QnkExpert_vulkan::scratch_elements(width, model.descriptor.hidden_size,
-                                                         expert.gate_up_weight == invalid_tensor_handle, router_gate, count);
+        {
+            uint64_t columns[5];
+            const bool separate = expert.gate_up_weight == invalid_tensor_handle;
+            const size_t n = count && hidden ? QnkExpert_vulkan::scratch_columns(width, model.descriptor.hidden_size, separate, router_gate, columns) : 0;
+            for (size_t i = 0; i < n; ++i)
+            {
+                auto ret = add(columns[i], count);
+                if (!ret) return ret.error();
+            }
+        }
         else if (fp8_chain)
             scratch = Float8Linear_vulkan::swiglu_scratch_elements(model.descriptor.hidden_size, width, count, shared && resident_input);
         else if (fused_bfloat16 && !routed)
