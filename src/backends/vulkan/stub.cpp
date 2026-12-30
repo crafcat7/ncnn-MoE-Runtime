@@ -788,22 +788,6 @@ bool MoeCombine_vulkan::materialize(const DeviceTensor_vulkan&, ActivationBuffer
     return false;
 }
 
-AttnSplitRange split_range(uint64_t destination_count, bool available) noexcept
-{
-    AttnSplitRange range;
-    if (!available || destination_count < 256)
-        return range;
-    const uint64_t hint = std::min((destination_count + 63) / 64, uint64_t{256});
-    if (hint < 2)
-        return range;
-    const uint64_t per_split = (destination_count + hint - 1) / hint;
-    range.tokens = (per_split + 15) / 16 * 16;
-    range.splits = (destination_count + range.tokens - 1) / range.tokens;
-    if (range.splits < 2)
-        range = AttnSplitRange{};
-    return range;
-}
-
 class AttentionWork_vulkan::Implementation
 {
 };

@@ -99,7 +99,7 @@ void main()
         partial += subgroupShuffleXor(partial, 2u);
         partial += subgroupShuffleXor(partial, 1u);
         if (dimension_lane == 0)
-            scores[token_lane] = !valid_token ? -3.402823466e+38
+            scores[token_lane] = !valid_token      ? -3.402823466e+38
                                  : token == kv_end ? sink_data[head]
                                                    : partial * p.scale;
         barrier();

@@ -43,18 +43,6 @@ class QnkLinear_vulkan;
 class Float8Linear_vulkan;
 class VulkanContext;
 
-// KV ranges a one-row split decode actually scans. The split kernel rounds each
-// range up to 16 keys, so a wide hint can leave trailing ranges empty; those
-// never write their partial row, and merging uninitialized partials would
-// corrupt the result. `splits` counts non-empty ranges only.
-struct AttnSplitRange
-{
-    uint64_t splits = 0;
-    uint64_t tokens = 0;
-};
-
-NCNN_MOE_NODISCARD AttnSplitRange split_range(uint64_t destination_count, bool available) noexcept;
-
 class AttentionWork_vulkan
 {
 public:

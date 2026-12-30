@@ -81,12 +81,9 @@ struct PreparedAttentionEntry
     ncnn::VkMat key_rope;
     ncnn::VkMat value_heads;
     ncnn::VkMat output_gate;
-    std::vector<ncnn::VkMat> query_rope_output;
-    std::vector<ncnn::VkMat> key_rope_output;
     ncnn::VkMat attention_matrix;
     ncnn::VkMat attention_token_major;
     ncnn::VkMat projected_gpu;
-    std::vector<ncnn::VkMat> add_output;
     ncnn::VkMat download_gpu;
     std::vector<ncnn::VkMat> retained_gpu;
     std::vector<ncnn::VkMat> projection_workspace;
@@ -115,41 +112,6 @@ static const uint64_t split_max = 256;
 // Shared-KV scan carries several query heads per warp, so it needs more splits.
 static const uint64_t share_split_max = 1024;
 static const uint64_t split_min_tokens = 256;
-
-AttnSplitRange split_range(uint64_t destination_count, bool available) noexcept
-{
-    AttnSplitRange range;
-    if (!available || destination_count < split_min_tokens)
-        return range;
-    const uint64_t hint = std::min((destination_count + split_tokens - 1) / split_tokens, split_max);
-    if (hint < 2)
-        return range;
-    const uint64_t per_split = (destination_count + hint - 1) / hint;
-    range.tokens = (per_split + 15) / 16 * 16;
-    range.splits = (destination_count + range.tokens - 1) / range.tokens;
-    if (range.splits < 2)
-        range = AttnSplitRange{};
-    return range;
-}
-
-static AttnSplitRange compute_split_range(uint64_t destination_count, uint64_t min_tokens,
-                                          uint64_t target_groups, uint64_t group_divisor,
-                                          uint64_t max_splits, uint64_t token_align,
-                                          bool require_two_splits) noexcept
-{
-    AttnSplitRange range;
-    if (destination_count < min_tokens || group_divisor == 0)
-        return range;
-    const uint64_t splits = std::min<uint64_t>(max_splits,
-                                               std::max<uint64_t>(2, target_groups / group_divisor));
-    uint64_t per_split = (destination_count + splits - 1) / splits;
-    per_split = (per_split + token_align - 1) / token_align * token_align;
-    range.tokens = per_split;
-    range.splits = (destination_count + per_split - 1) / per_split;
-    if (require_two_splits && range.splits < 2)
-        range = AttnSplitRange{};
-    return range;
-}
 
 uint64_t Attention_vulkan::fused_columns(uint64_t query, uint64_t key, bool gate) noexcept
 {
@@ -284,16 +246,12 @@ std::vector<uint64_t> Attention_vulkan::scratch_elements(const AttentionConfig_v
                                            ? std::min<uint64_t>(context_tokens,
                                                                 saturating_add_u64(config.sliding_window, rows > 0 ? rows - 1 : 0))
                                            : context_tokens;
-    const bool decode_sdpa = rows == 1
-                             && (config.head_dimension <= 128
-                                 || (static_cast<uint64_t>(effective_context) + (has_flag(config.flags, AttentionSink) ? 1 : 0)
-                                         > decode_single_workgroup_tokens
-                                     && config.head_dimension <= 256))
-                             && (config.sliding_window == 0 || effective_context <= config.sliding_window)
-                             && has_flag(config.optimization_flags, OptimizationVulkanDecodeSdpa);
-    if (!decode_sdpa)
+    const uint64_t destinations = effective_context + (has_flag(config.flags, AttentionSink) ? 1 : 0);
+    const bool decode = rows == 1 && config.head_dimension <= 256
+                        && has_flag(config.optimization_flags, OptimizationVulkanDecodeSdpa);
+    // Wide heads can still use ordinary SDPA when the split pipeline is unavailable.
+    if (!decode || (config.head_dimension > 128 && destinations <= decode_single_workgroup_tokens))
     {
-        const uint64_t destinations = saturating_add_u64(effective_context, has_flag(config.flags, AttentionSink) ? 1 : 0);
         if (!flash && kv_element_size == sizeof(uint16_t)
             && (!packed || sequence_count != 1 || rows < sdpa_slot_rows(config, context_tokens, alignment)))
         {
@@ -330,23 +288,14 @@ std::vector<uint64_t> Attention_vulkan::scratch_elements(const AttentionConfig_v
             }
         }
     }
-    else
+    if (decode && destinations >= split_min_tokens)
     {
-        // Split decode keeps one online-softmax state per split and one merged
-        // output, both allocated from this arena. Reserve the widest split
-        // because decode destinations outgrow the planned context before replanning.
-        const uint64_t destinations = saturating_add_u64(effective_context, has_flag(config.flags, AttentionSink) ? 1 : 0);
-        if (split_range(destinations, true).splits != 0)
-        {
-            const uint64_t per_head_reserve = std::min<uint64_t>(split_max, std::max<uint64_t>(2, destinations / 8));
-            const uint64_t fused_reserve = destinations >= 4096
-                                               ? std::min<uint64_t>(share_split_max, (destinations + 3) / 4)
-                                               : 0;
-            const uint64_t reserve = std::max(per_head_reserve, fused_reserve);
-            elements.push_back(saturating_multiply_u64(saturating_multiply_u64(reserve, config.head_count),
-                                                       saturating_add_u64(config.head_dimension, 2)));
-            elements.push_back(query);
-        }
+        // Each nonempty split holds a numerator, maximum and sum per head.
+        uint64_t reserve = std::min(split_max, (destinations + 7) / 8);
+        if (destinations >= 4096 && config.head_dimension <= 128)
+            reserve = std::min(share_split_max, (destinations + 3) / 4);
+        elements.push_back(saturating_multiply_u64(reserve * config.head_count, config.head_dimension + 2u));
+        elements.push_back(query);
     }
     if (!has_flag(config.optimization_flags, OptimizationVulkanDeviceRope))
         columns.insert(columns.end(), {config.head_dimension, config.head_dimension});
@@ -380,7 +329,6 @@ public:
             split_pipeline.reset();
             merge_pipeline.reset();
             gqa_pipeline.reset();
-            gqa_vector_pipeline.reset();
             gqa_share_pipeline.reset();
             subgroup_pipeline.reset();
             decode_matrix.reset();
@@ -421,7 +369,7 @@ public:
             return false;
 
         return (destinations <= decode_single_workgroup_tokens && config.head_dimension <= 128)
-               || (config.head_dimension <= 256 && split_range(destinations, merge_pipeline && split_pipeline).splits != 0);
+               || (config.head_dimension <= 256 && destinations >= split_min_tokens && merge_pipeline && split_pipeline);
     }
 
     bool record_sdpa(const AttentionCache_vulkan& ring, uint64_t first, uint64_t capacity,
@@ -449,7 +397,6 @@ public:
     std::shared_ptr<ncnn::Pipeline> merge_pipeline;
     // GQA split decode: one warp per query head, sharing partial layout/merge.
     std::shared_ptr<ncnn::Pipeline> gqa_pipeline;
-    std::shared_ptr<ncnn::Pipeline> gqa_vector_pipeline;
     // Shared-KV GQA split decode: one warp scans one KV head across the group.
     std::shared_ptr<ncnn::Pipeline> gqa_share_pipeline;
     // Subgroup-scope cooperative-matrix decode (16-row tensor tiles).
@@ -755,19 +702,6 @@ static const char* gqa_defines(uint32_t head_dimension) noexcept
     {
     case 64u:
         return "#define ATTN_HEAD_DIM 64u\n#define ATTN_TOKENS 8u\n";
-    case 128u:
-        return "#define ATTN_HEAD_DIM 128u\n#define ATTN_TOKENS 8u\n";
-    case 256u:
-        return "#define ATTN_HEAD_DIM 256u\n#define ATTN_TOKENS 4u\n";
-    default:
-        return nullptr;
-    }
-}
-
-static const char* gqa_vec_defines(uint32_t head_dimension) noexcept
-{
-    switch (head_dimension)
-    {
     case 128u:
         return "#define ATTN_HEAD_DIM 128u\n#define ATTN_TOKENS 8u\n";
     case 256u:
@@ -1264,7 +1198,10 @@ static bool record_prefill_cm2(const ncnn::Pipeline* pipeline,
                                           * config.head_count
                                           * query_count
                                           * (config.head_dimension + 2u);
-        partial = context->cm2_scratch(command, static_cast<int>(partial_elements), 0, sizeof(float));
+        if (partial_elements <= static_cast<uint64_t>(std::numeric_limits<int>::max()) / sizeof(float))
+            partial = context->cm2_scratch(command, static_cast<int>(partial_elements), 0, sizeof(float));
+        else
+            partial.release();
         if (partial.empty())
         {
             split_count = 1u;
@@ -1302,78 +1239,6 @@ static bool record_prefill_cm2(const ncnn::Pipeline* pipeline,
         record_pipeline(command, merge_pipeline, {partial, output, sinks}, {1, 0, 1}, {constants, 6},
                         static_cast<int>(query_count * 128u), static_cast<int>(config.head_count));
     }
-    return true;
-}
-
-static bool record_attention_decode_sdpa(const ncnn::Pipeline* pipeline, const ncnn::VkMat& query,
-                                         const ncnn::VkMat& key, const ncnn::VkMat& value,
-                                         const ncnn::VkMat& sinks, const AttentionConfig_vulkan& config,
-                                         uint64_t destination_count, ncnn::VkMat& output,
-                                         ncnn::VkCompute& command, ncnn::VkAllocator* allocator)
-{
-    const uint64_t query_columns = static_cast<uint64_t>(config.head_count) * config.head_dimension;
-    if (!pipeline)
-        return false;
-
-    output.create(static_cast<int>(query_columns), 1, sizeof(float), 1, allocator);
-    if (output.empty())
-        return false;
-
-    ncnn::vk_constant_type constants[9];
-    constants[0].u32 = config.head_dimension;
-    constants[1].u32 = static_cast<uint32_t>(destination_count);
-    constants[2].u32 = config.head_count;
-    constants[3].u32 = config.kv_head_count;
-    constants[4].u32 = static_cast<uint32_t>(query.cstep);
-    constants[5].u32 = static_cast<uint32_t>(key.cstep);
-    constants[6].u32 = static_cast<uint32_t>(value.cstep);
-    constants[7].u32 = has_flag(config.flags, AttentionSink) ? 1 : 0;
-    constants[8].f = config.attn_scale;
-    record_pipeline(command, pipeline, {query, key, value, sinks, output}, {}, constants,
-                    256, 1, static_cast<int>(config.head_count));
-    return true;
-}
-
-static bool record_split_decode(const ncnn::Pipeline* split_pipeline, const ncnn::Pipeline* merge_pipeline,
-                                const ncnn::VkMat& query, const ncnn::VkMat& key, const ncnn::VkMat& value,
-                                const ncnn::VkMat& sinks, const AttentionConfig_vulkan& config,
-                                uint64_t destination_count, const AttnSplitRange& range,
-                                int dispatch_w, int dispatch_h, int dispatch_c,
-                                ncnn::VkMat& output, ncnn::VkCompute& command,
-                                ncnn::VkAllocator* allocator)
-{
-    if (!split_pipeline || !merge_pipeline || range.splits < 2)
-        return false;
-
-    const uint64_t row_elements = config.head_dimension + 2;
-    const uint64_t partial_elements = range.splits * config.head_count * row_elements;
-    ncnn::VkMat partial;
-    partial.create(static_cast<int>(partial_elements), sizeof(float), 1, allocator);
-    output.create(static_cast<int>(static_cast<uint64_t>(config.head_count) * config.head_dimension),
-                  1, sizeof(float), 1, allocator);
-    if (partial.empty() || output.empty())
-        return false;
-
-    ncnn::vk_constant_type constants[11];
-    constants[0].u32 = config.head_dimension;
-    constants[1].u32 = static_cast<uint32_t>(destination_count);
-    constants[2].u32 = config.head_count;
-    constants[3].u32 = config.kv_head_count;
-    constants[4].u32 = static_cast<uint32_t>(query.cstep);
-    constants[5].u32 = static_cast<uint32_t>(key.cstep);
-    constants[6].u32 = static_cast<uint32_t>(value.cstep);
-    constants[7].u32 = has_flag(config.flags, AttentionSink) ? 1u : 0u;
-    constants[8].f = config.attn_scale;
-    constants[9].u32 = static_cast<uint32_t>(range.splits);
-    constants[10].u32 = static_cast<uint32_t>(range.tokens);
-    record_pipeline(command, split_pipeline, {query, key, value, sinks, partial}, {}, constants,
-                    dispatch_w, dispatch_h, dispatch_c);
-
-    constants[0].u32 = config.head_dimension;
-    constants[1].u32 = config.head_count;
-    constants[2].u32 = static_cast<uint32_t>(range.splits);
-    record_pipeline(command, merge_pipeline, {partial, output}, {}, {constants, 3},
-                    static_cast<int>(config.head_count * 256));
     return true;
 }
 
@@ -1823,12 +1688,10 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
     implementation.weight_allocator.reset(new ncnn::VkWeightAllocator(vkdev,
                                                                       static_cast<size_t>(vulkan_weight_block_size)));
     implementation.weight_staging_allocator.reset(new ncnn::VkWeightStagingAllocator(vkdev));
-    // Keep normalization weights in the same persistent arena as RoPE/sinks.
     if (norm_bias)
     {
         implementation.layer_norm = LayerNorm_vulkan::create(norm_weight, *norm_bias, config.norm_epsilon,
-                                                             implementation.vulkan_context, implementation.option,
-                                                             implementation.weight_allocator.get());
+                                                             implementation.vulkan_context, implementation.option);
         if (!implementation.layer_norm)
             return {};
     }
@@ -1931,24 +1794,21 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
         if (gqa_defs != nullptr && (vkdev->info.support_subgroup_ops() & arith_ops) == arith_ops)
         {
             const uint64_t pipe_variant = subgroup_variant | (static_cast<uint64_t>(config.head_dimension) << 8);
-            if (!create_pipeline_prefixed(implementation.vulkan_context, attn_decode_gqa_shader,
-                                          static_cast<int>(sizeof(attn_decode_gqa_shader) - 1),
-                                          gqa_defs, subgroup_option, pipe_variant, 256,
-                                          implementation.gqa_pipeline))
-                implementation.gqa_pipeline.reset();
-        }
-
-        if (implementation.gqa_pipeline && act_element_size(implementation.kv_option) == sizeof(uint16_t))
-        {
-            const char* vec_defs = gqa_vec_defines(config.head_dimension);
-            if (vec_defs != nullptr)
+            if (config.head_dimension >= 128u && act_element_size(implementation.kv_option) == sizeof(uint16_t))
             {
-                const uint64_t pipe_variant = subgroup_variant | (static_cast<uint64_t>(config.head_dimension) << 8);
-                if (!create_pipeline_prefixed(implementation.vulkan_context, attn_decode_gqa_vec_shader,
-                                              static_cast<int>(sizeof(attn_decode_gqa_vec_shader) - 1),
-                                              vec_defs, subgroup_option, pipe_variant, 256,
-                                              implementation.gqa_vector_pipeline))
-                    implementation.gqa_vector_pipeline.reset();
+                // NVIDIA splits the eight heads over two workgroups with the same KV ranges.
+                const int threads = vkdev->info.vendor_id() == 0x10de ? 128 : 256;
+                (void)create_pipeline_prefixed(implementation.vulkan_context, attn_decode_gqa_vec_shader,
+                                               static_cast<int>(sizeof(attn_decode_gqa_vec_shader) - 1),
+                                               gqa_defs, subgroup_option, pipe_variant, threads,
+                                               implementation.gqa_pipeline);
+            }
+            if (!implementation.gqa_pipeline)
+            {
+                (void)create_pipeline_prefixed(implementation.vulkan_context, attn_decode_gqa_shader,
+                                               static_cast<int>(sizeof(attn_decode_gqa_shader) - 1),
+                                               gqa_defs, subgroup_option, pipe_variant, 256,
+                                               implementation.gqa_pipeline);
             }
         }
 
@@ -2291,101 +2151,105 @@ bool Attention_vulkan::record_decode(const ncnn::VkMat& query, const ncnn::VkMat
                                      ncnn::VkMat& output, ncnn::VkCompute& command,
                                      ncnn::VkMat& partial) const
 {
-    const Implementation& implementation = *d;
-    const AttentionConfig_vulkan& config = implementation.config;
-    ncnn::VkAllocator* allocator = implementation.option.blob_vkallocator;
+    const Implementation& impl = *d;
+    const auto& config = impl.config;
+    auto& context = *impl.vulkan_context;
+    const uint32_t sink = has_flag(config.flags, AttentionSink) ? 1u : 0u;
+    if (destination_count <= sink || destination_count > UINT32_MAX || !config.head_count || !config.kv_head_count)
+        return false;
 
-    const uint64_t parallelism = implementation.vulkan_context->device_parallelism();
-    const auto record_matrix_decode = [&]() -> bool {
-        if (!implementation.decode_matrix)
+    const uint32_t heads = config.head_count;
+    const uint32_t dim = config.head_dimension;
+    output.create(static_cast<int>(heads * dim), 1, sizeof(float), 1, context.blob_allocator());
+    if (output.empty())
+        return false;
+
+    ncnn::vk_constant_type constants[11];
+    constants[0].u32 = dim;
+    constants[1].u32 = static_cast<uint32_t>(destination_count);
+    constants[2].u32 = heads;
+    constants[3].u32 = config.kv_head_count;
+    constants[4].u32 = static_cast<uint32_t>(query.cstep);
+    constants[5].u32 = static_cast<uint32_t>(key.cstep);
+    constants[6].u32 = static_cast<uint32_t>(value.cstep);
+    constants[7].u32 = sink;
+    constants[8].f = config.attn_scale;
+
+    // Shared KV packs four tasks along X. Other scans dispatch head groups on Z.
+    const auto split = [&](const std::shared_ptr<ncnn::Pipeline>& pipe, uint64_t hint, uint32_t align, uint32_t groups) {
+        if (!pipe || !impl.merge_pipeline)
             return false;
-        const uint32_t sink_rows = has_flag(config.flags, AttentionSink) ? 1 : 0;
-        if (destination_count <= sink_rows || destination_count > std::numeric_limits<uint32_t>::max())
+        hint = std::min(groups ? split_max : share_split_max, std::max<uint64_t>(2, hint));
+        const uint64_t per_split = (destination_count + hint - 1) / hint;
+        const uint64_t tokens = (per_split + align - 1) / align * align;
+        // Rounding up can leave empty tail ranges. Never merge unwritten rows.
+        const uint64_t count = (destination_count + tokens - 1) / tokens;
+        const uint64_t elements = count * heads * (dim + 2u);
+        if (count < 2 || elements > static_cast<uint64_t>(std::numeric_limits<int>::max()) / sizeof(float))
             return false;
-        AttentionDecodePlan plan;
-        const AttentionDecodeShape shape{config.head_count, config.kv_head_count, config.head_dimension,
-                                         static_cast<uint32_t>(destination_count - sink_rows),
-                                         config.kv_cache_dtype == DType::BFloat16,
-                                         config.kv_dtype == DType::BFloat16};
-        if (!make_attention_decode_plan(implementation.decode_capabilities, shape, plan)
-            || plan.path != AttentionDecodePath::Matrix)
+
+        // Reuse prefill storage without growing it. The caller retains the
+        // fallback allocation through the submission fence.
+        const int size = static_cast<int>(elements);
+        partial = context.cm2_scratch(command, size, 0, sizeof(float), false);
+        if (partial.empty())
+            partial.create(size, sizeof(float), 1, context.blob_allocator());
+        if (partial.empty())
             return false;
-        // Matrix decode handles the sink denominator without reading the synthetic KV row.
-        ncnn::VkMat real_key = key;
-        ncnn::VkMat real_value = value;
-        real_key.h = real_value.h = static_cast<int>(shape.kv_tokens);
-        return implementation.decode_matrix->record(plan, query, real_key, real_value,
-                                                    implementation.attention_sinks,
-                                                    has_flag(config.flags, AttentionSink),
-                                                    config.attn_scale, output, command, allocator, partial);
+
+        const int width = groups ? 256 : static_cast<int>((config.kv_head_count * count + 3) / 4 * 128);
+        constants[9].u32 = static_cast<uint32_t>(count);
+        constants[10].u32 = static_cast<uint32_t>(tokens);
+        record_pipeline(command, pipe.get(), {query, key, value, impl.attention_sinks, partial}, {}, constants,
+                        width, groups ? static_cast<int>(count) : 1, groups ? static_cast<int>(groups) : 1);
+        constants[1].u32 = heads;
+        constants[2].u32 = static_cast<uint32_t>(count);
+        record_pipeline(command, impl.merge_pipeline.get(), {partial, output}, {}, {constants, 3},
+                        static_cast<int>(heads * 256));
+        return true;
     };
 
-    if (implementation.subgroup_pipeline)
+    const uint64_t parallelism = context.device_parallelism();
+    if (destination_count >= 4096 && (impl.subgroup_pipeline || impl.gqa_share_pipeline))
     {
-        const AttnSplitRange subgroup_range = compute_split_range(destination_count, 4096u,
-                                                                  parallelism * 8u,
-                                                                  config.kv_head_count, 1024u, 16u, true);
-        if (subgroup_range.splits != 0)
+        if (split(impl.subgroup_pipeline, parallelism * 8 / config.kv_head_count, 16, 0)
+            || split(impl.gqa_share_pipeline, parallelism * 16 / config.kv_head_count, 4, 0))
+            return true;
+    }
+    if (destination_count >= split_min_tokens && impl.gqa_pipeline)
+    {
+        const uint32_t groups = (heads + 7u) / 8u;
+        if (split(impl.gqa_pipeline, parallelism * (groups == 1 ? 2 : 4) / groups, 8, groups))
+            return true;
+    }
+
+    if (impl.decode_matrix)
+    {
+        const AttentionDecodeShape shape{heads, config.kv_head_count, dim,
+                                         static_cast<uint32_t>(destination_count - sink),
+                                         config.kv_cache_dtype == DType::BFloat16,
+                                         config.kv_dtype == DType::BFloat16};
+        AttentionDecodePlan plan;
+        if (make_attention_decode_plan(impl.decode_capabilities, shape, plan) && plan.path == AttentionDecodePath::Matrix)
         {
-            const uint64_t tasks = static_cast<uint64_t>(config.kv_head_count) * subgroup_range.splits;
-            if (config.kv_head_count != 0
-                && record_split_decode(implementation.subgroup_pipeline.get(), implementation.merge_pipeline.get(),
-                                       query, key, value, implementation.attention_sinks, config,
-                                       destination_count, subgroup_range,
-                                       static_cast<int>(((tasks + 3u) / 4u) * 128u), 1, 1,
-                                       output, command, allocator))
+            // The sink contributes only to the denominator.
+            ncnn::VkMat k = key;
+            ncnn::VkMat v = value;
+            k.h = v.h = static_cast<int>(shape.kv_tokens);
+            if (impl.decode_matrix->record(plan, query, k, v, impl.attention_sinks, sink != 0,
+                                           config.attn_scale, output, command, context.blob_allocator(), partial))
                 return true;
         }
     }
 
-    if (implementation.gqa_share_pipeline)
-    {
-        const uint32_t ratio = config.kv_head_count == 0 ? 0 : config.head_count / config.kv_head_count;
-        const AttnSplitRange share_range = compute_split_range(destination_count, 4096u,
-                                                               parallelism * 16u,
-                                                               config.kv_head_count, share_split_max, 4u, true);
-        if (share_range.splits != 0 && ratio >= 2)
-        {
-            const uint64_t tasks = static_cast<uint64_t>(config.kv_head_count) * share_range.splits;
-            if (record_split_decode(implementation.gqa_share_pipeline.get(), implementation.merge_pipeline.get(),
-                                    query, key, value, implementation.attention_sinks, config,
-                                    destination_count, share_range,
-                                    static_cast<int>(((tasks + 3u) / 4u) * 128u), 1, 1,
-                                    output, command, allocator))
-                return true;
-        }
-    }
-
-    const uint64_t head_blocks = (config.head_count + 7u) / 8u;
-    const uint64_t gqa_scale = head_blocks == 1u ? 2u : 4u;
-    const AttnSplitRange gqa_range = compute_split_range(destination_count, split_min_tokens,
-                                                         parallelism * gqa_scale,
-                                                         head_blocks, 256u, 8u, false);
-    if (gqa_range.splits != 0
-        && record_split_decode(implementation.gqa_vector_pipeline
-                                   ? implementation.gqa_vector_pipeline.get()
-                                   : implementation.gqa_pipeline.get(),
-                               implementation.merge_pipeline.get(),
-                               query, key, value, implementation.attention_sinks, config,
-                               destination_count, gqa_range, 256, static_cast<int>(gqa_range.splits),
-                               static_cast<int>(head_blocks), output, command, allocator))
+    if (destination_count >= split_min_tokens
+        && split(impl.split_pipeline, (destination_count + split_tokens - 1) / split_tokens, 16, heads))
         return true;
-
-    if (record_matrix_decode())
-        return true;
-
-    const bool split_available = implementation.merge_pipeline && implementation.split_pipeline;
-    const AttnSplitRange range = split_range(destination_count, split_available);
-    if (range.splits != 0
-        && record_split_decode(implementation.split_pipeline.get(), implementation.merge_pipeline.get(),
-                               query, key, value, implementation.attention_sinks, config,
-                               destination_count, range, 256, static_cast<int>(range.splits),
-                               static_cast<int>(config.head_count), output, command, allocator))
-        return true;
-
-    return record_attention_decode_sdpa(implementation.decode_sdpa_pipeline.get(), query, key, value,
-                                        implementation.attention_sinks, config, destination_count,
-                                        output, command, allocator);
+    if (!impl.decode_sdpa_pipeline)
+        return false;
+    record_pipeline(command, impl.decode_sdpa_pipeline.get(), {query, key, value, impl.attention_sinks, output},
+                    {}, {constants, 9}, 256, 1, static_cast<int>(heads));
+    return true;
 }
 
 bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cache,
@@ -3277,6 +3141,10 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const Attention
                 mat = unpacked;
             };
 
+            // Reuse ncnn argument lists. Each entry owns its results until the fence.
+            std::vector<ncnn::VkMat> inputs;
+            inputs.reserve(3);
+            std::vector<ncnn::VkMat> outputs(1);
             bool record_ok = true;
             for (PreparedAttentionEntry& work : prepared)
             {
@@ -3373,9 +3241,9 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const Attention
                 }
                 else
                 {
-                    std::vector<ncnn::VkMat> qkv_input(1, work.fused_gpu);
+                    inputs.assign(1, work.fused_gpu);
                     work.qkv.resize(3);
-                    if (implementation.slice_qkv->forward(qkv_input, work.qkv, command, implementation.option) != 0
+                    if (implementation.slice_qkv->forward(inputs, work.qkv, command, implementation.option) != 0
                         || implementation.reshape_query->forward(work.qkv[0], work.query_shaped_gpu,
                                                                  command, implementation.option)
                                != 0
@@ -3410,22 +3278,22 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const Attention
                     }
                     else
                     {
-                        std::vector<ncnn::VkMat> query_rope_input = {work.query_heads_gpu, work.cosine_gpu, work.sine_gpu};
-                        std::vector<ncnn::VkMat> key_rope_input = {work.key_heads_gpu, work.cosine_gpu, work.sine_gpu};
-                        work.query_rope_output.resize(1);
-                        work.key_rope_output.resize(1);
-                        if (implementation.rotary->forward(query_rope_input, work.query_rope_output,
-                                                           command, implementation.option)
-                                != 0
-                            || implementation.rotary->forward(key_rope_input, work.key_rope_output,
-                                                              command, implementation.option)
-                                   != 0)
+                        inputs = {work.query_heads_gpu, work.cosine_gpu, work.sine_gpu};
+                        outputs[0].release();
+                        if (implementation.rotary->forward(inputs, outputs, command, implementation.option) != 0)
                         {
                             record_ok = false;
                             break;
                         }
-                        work.query_rope = work.query_rope_output[0];
-                        work.key_rope = work.key_rope_output[0];
+                        work.query_rope = outputs[0];
+                        inputs[0] = work.key_heads_gpu;
+                        outputs[0].release();
+                        if (implementation.rotary->forward(inputs, outputs, command, implementation.option) != 0)
+                        {
+                            record_ok = false;
+                            break;
+                        }
+                        work.key_rope = outputs[0];
                     }
                 }
 
@@ -3529,14 +3397,14 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const Attention
                     break;
                 }
 
-                std::vector<ncnn::VkMat> add_input = {work.input_gpu, work.projected_gpu};
-                work.add_output.resize(1);
-                if (implementation.add->forward(add_input, work.add_output, command, implementation.option) != 0)
+                inputs = {work.input_gpu, work.projected_gpu};
+                outputs[0].release();
+                if (implementation.add->forward(inputs, outputs, command, implementation.option) != 0)
                 {
                     record_ok = false;
                     break;
                 }
-                work.download_gpu = work.add_output[0];
+                work.download_gpu = outputs[0];
                 unpack_in_place(work.retained_gpu, work.download_gpu);
                 if (!record_staging_download(work.download_gpu, 1, config.hidden_size, work.download,
                                              command, vkdev, implementation.option, work.entry->output->dtype()))

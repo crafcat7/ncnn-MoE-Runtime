@@ -1,13 +1,11 @@
 #version 450
 
-// Merge phase of the split decode attention: combines the per-split online
-// softmax states written by the split/GQA scan kernels into the final output.
-//
-// One workgroup owns one head. The split count can reach 1024 at long context,
-// so the maximum and denominator reductions are spread over the whole
-// workgroup instead of walking the splits on a single lane: a lane-serial walk
-// makes the merge latency bound on global loads and dominates long-context
-// decode once the scan itself is short.
+// One workgroup merges the online softmax states of one head.
+#if ncnn_subgroup_basic && ncnn_subgroup_shuffle && ncnn_subgroupSize == 32 && ncnn_vendorID == 0x10de
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define ATTN_SHUFFLE
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -31,29 +29,39 @@ p;
 shared float reduction[256];
 shared float split_scale[1024];
 
-float reduce_max(float value, uint lane)
+float reduce(float value, uint lane, uint first, bool sum)
 {
     reduction[lane] = value;
     barrier();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u)
+#ifdef ATTN_SHUFFLE
+    const uint last = 32u;
+#else
+    const uint last = 1u;
+#endif
+    for (uint stride = first; stride >= last; stride >>= 1u)
     {
         if (lane < stride)
-            reduction[lane] = max(reduction[lane], reduction[lane + stride]);
+        {
+            const float other = reduction[lane + stride];
+            reduction[lane] = sum ? reduction[lane] + other : max(reduction[lane], other);
+        }
         barrier();
     }
-    return reduction[0];
-}
-
-float reduce_sum(float value, uint lane)
-{
-    reduction[lane] = value;
+#ifdef ATTN_SHUFFLE
+    // Preserve the shared tree's addition order within the final subgroup.
+    if (gl_SubgroupID == 0u)
+    {
+        float v = reduction[gl_SubgroupInvocationID];
+        for (uint stride = min(first, 16u); stride != 0u; stride >>= 1u)
+        {
+            const float other = subgroupShuffleXor(v, stride);
+            v = sum ? v + other : max(v, other);
+        }
+        if (gl_SubgroupInvocationID == 0u)
+            reduction[0] = v;
+    }
     barrier();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u)
-    {
-        if (lane < stride)
-            reduction[lane] += reduction[lane + stride];
-        barrier();
-    }
+#endif
     return reduction[0];
 }
 
@@ -67,12 +75,14 @@ void main()
 
     const uint row_elements = p.head_dimension + 2u;
     const uint head_base = head * splits * row_elements;
+    // Skip levels whose upper half is empty. Keep the same reduction order.
+    const uint first = 1u << uint(findMSB(clamp(splits - 1u, 1u, 255u)));
 
     // Phase 1: per-split maximum, reduced across the workgroup.
     float local_maximum = -3.402823466e+38;
     for (uint split = lane; split < splits; split += 256u)
         local_maximum = max(local_maximum, partial_data[head_base + split * row_elements + p.head_dimension]);
-    const float maximum = reduce_max(local_maximum, lane);
+    const float maximum = reduce(local_maximum, lane, first, false);
 
     // Phase 2: softmax scale of every split and the merged denominator.
     float local_denominator = 0.0;
@@ -88,8 +98,9 @@ void main()
         }
         split_scale[split] = scale;
     }
-    const float denominator = reduce_sum(local_denominator, lane);
+    // All subgroups must finish reading the maximum before lane 0 reuses it.
     barrier();
+    const float denominator = reduce(local_denominator, lane, first, true);
 
     // Phase 3: weighted sum of the per-split numerators, one lane per dimension.
     // Four independent accumulators keep several split loads in flight instead

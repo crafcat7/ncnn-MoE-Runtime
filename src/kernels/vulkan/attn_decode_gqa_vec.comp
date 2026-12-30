@@ -1,5 +1,7 @@
 #version 450
 
+#extension GL_EXT_control_flow_attributes : enable
+
 // GQA split decode with vectorized 16-bit KV loads: one warp per query head,
 // lanes own four consecutive head-dimension values so every K/V read is one
 // aligned 8-byte pair. The scalar variant (attn_decode_gqa.comp) stays for
@@ -20,7 +22,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #endif
 const uint HEAD_DIM = ATTN_HEAD_DIM;
 const uint VECS = HEAD_DIM / 128u; // one 4-value group per 128 dimensions
-const uint WARPS = 8u;
+const uint HEADS_PER_TILE = 8u;
 const uint TOKENS = ATTN_TOKENS;
 
 layout(binding = 0) readonly buffer query_blob
@@ -41,7 +43,7 @@ layout(binding = 3) readonly buffer sink_blob
 };
 layout(binding = 4) writeonly buffer partial_blob
 {
-    float partial_data[];
+    vec2 partial_data[];
 };
 
 layout(push_constant) uniform parameter
@@ -76,7 +78,7 @@ void main()
 {
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
     const uint lane = gl_SubgroupInvocationID;
-    const uint head = gl_WorkGroupID.z * WARPS + gl_SubgroupID;
+    const uint head = gl_WorkGroupID.z * HEADS_PER_TILE + gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
     const uint split = gl_WorkGroupID.y;
     if (head >= p.head_count || split >= p.split_count || p.split_tokens == 0)
         return;
@@ -92,95 +94,84 @@ void main()
     const uint query_base = head * p.query_cstep;
     const uint key_base = key_value_head * (p.key_cstep >> 2u);
     const uint value_base = key_value_head * (p.value_cstep >> 2u);
-    const uint token_stride = p.head_dimension >> 2u;
+    const uint token_stride = HEAD_DIM / 4u;
     // The sink contributes a score but has no key or value in the ring.
     const uint kv_end = min(split_end, p.destination_count - p.use_attention_sink);
     const uint last_token = max(kv_end, 1u) - 1u;
 
     vec4 query[VECS];
-    for (uint i = 0; i < VECS; ++i)
+    [[unroll]] for (uint i = 0; i < VECS; ++i)
         query[i] = query_data[(query_base >> 2u) + lane + i * 32u];
 
     float maximum = -3.402823466e+38;
     float denominator = 0.0;
     vec4 numerator[VECS];
-    for (uint i = 0; i < VECS; ++i)
+    [[unroll]] for (uint i = 0; i < VECS; ++i)
         numerator[i] = vec4(0.0);
 
     for (uint block = split_begin; block < split_end; block += TOKENS)
     {
-        // Issue both loads together. Keep V packed until the scores are ready.
-        uvec2 keys[TOKENS][VECS];
+        // Consume K as it arrives. Only packed V needs to survive the softmax.
+        float scores[TOKENS];
         uvec2 values[TOKENS][VECS];
-        for (uint t = 0; t < TOKENS; ++t)
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t)
         {
             const uint base = min(block + t, last_token) * token_stride + lane;
-            for (uint i = 0; i < VECS; ++i)
-            {
-                keys[t][i] = key_pairs[key_base + base + i * 32u];
-                values[t][i] = value_pairs[value_base + base + i * 32u];
-            }
-        }
-
-        float scores[TOKENS];
-        for (uint t = 0; t < TOKENS; ++t)
-        {
             float score = 0.0;
-            for (uint i = 0; i < VECS; ++i)
-                score += dot(query[i], unpack4(keys[t][i]));
+            [[unroll]] for (uint i = 0; i < VECS; ++i)
+            {
+                const uint offset = base + i * 32u;
+                const uvec2 key = key_pairs[key_base + offset];
+                values[t][i] = value_pairs[value_base + offset];
+                score += dot(query[i], unpack4(key));
+            }
             scores[t] = subgroupAdd(score) * p.scale;
         }
         const uint remaining = kv_end - block;
         if (remaining < TOKENS)
         {
             const float extra = kv_end < split_end ? sink_data[head] : -3.402823466e+38;
-            for (uint t = 0; t < TOKENS; ++t)
+            [[unroll]] for (uint t = 0; t < TOKENS; ++t)
                 if (t >= remaining)
                     scores[t] = t == remaining ? extra : -3.402823466e+38;
         }
 
         float block_maximum = -3.402823466e+38;
-        for (uint t = 0; t < TOKENS; ++t)
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t)
             block_maximum = max(block_maximum, scores[t]);
         const float next_maximum = max(maximum, block_maximum);
         const float previous_scale = denominator == 0.0 ? 0.0 : exp(maximum - next_maximum);
-        float weights[TOKENS];
         float block_sum = 0.0;
-        for (uint t = 0; t < TOKENS; ++t)
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t)
         {
-            weights[t] = exp(scores[t] - next_maximum);
-            block_sum += weights[t];
+            const float weight = exp(scores[t] - next_maximum);
+            block_sum += weight;
+            // A sink changes the denominator but never contributes a value.
+            scores[t] = t < remaining ? weight : 0.0;
         }
         denominator = denominator * previous_scale + block_sum;
         maximum = next_maximum;
-        if (previous_scale != 1.0)
-        {
-            for (uint i = 0; i < VECS; ++i)
-                numerator[i] *= previous_scale;
-        }
+        [[unroll]] for (uint i = 0; i < VECS; ++i)
+            numerator[i] *= previous_scale;
 
-        for (uint t = 0; t < TOKENS; ++t)
+        [[unroll]] for (uint t = 0; t < TOKENS; ++t)
         {
-            if (t >= remaining || weights[t] == 0.0)
+            if (scores[t] == 0.0)
                 continue;
-            for (uint i = 0; i < VECS; ++i)
-                numerator[i] += weights[t] * unpack4(values[t][i]);
+            [[unroll]] for (uint i = 0; i < VECS; ++i)
+                numerator[i] += scores[t] * unpack4(values[t][i]);
         }
     }
 
-    const uint row = (head * p.split_count + split) * (p.head_dimension + 2u);
-    for (uint i = 0; i < VECS; ++i)
+    // The two softmax scalars keep every row aligned to a pair of floats.
+    const uint row = (head * p.split_count + split) * (HEAD_DIM / 2u + 1u);
+    [[unroll]] for (uint i = 0; i < VECS; ++i)
     {
-        const uint dim = lane * 4u + i * 128u;
-        partial_data[row + dim + 0u] = numerator[i].x;
-        partial_data[row + dim + 1u] = numerator[i].y;
-        partial_data[row + dim + 2u] = numerator[i].z;
-        partial_data[row + dim + 3u] = numerator[i].w;
+        const uint dst = row + lane * 2u + i * 64u;
+        partial_data[dst] = numerator[i].xy;
+        partial_data[dst + 1u] = numerator[i].zw;
     }
-    if (lane == 0)
-    {
-        partial_data[row + p.head_dimension] = maximum;
-        partial_data[row + p.head_dimension + 1u] = denominator;
-    }
+    if (lane == 0u)
+        partial_data[row + HEAD_DIM / 2u] = vec2(maximum, denominator);
 #endif
 }

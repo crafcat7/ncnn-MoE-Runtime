@@ -298,9 +298,9 @@ public:
     { return (arithmetic() & 1u) != 0; }
     NCNN_MOE_NODISCARD uint32_t sum_order()
     { return arithmetic() >> 1; }
-    // Persistent device-local scratch reused under command_mutex().
-    // h == 0 yields a 1D view of w elements; h > 0 yields a 2D (w, h) view.
-    NCNN_MOE_NODISCARD ncnn::VkMat cm2_scratch(ncnn::VkCompute& command, int w, int h, size_t elemsize);
+    // Returns a 1D (h == 0) or 2D view under command_mutex(). With grow
+    // disabled, a request that exceeds the current capacity returns empty.
+    NCNN_MOE_NODISCARD ncnn::VkMat cm2_scratch(ncnn::VkCompute& command, int w, int h, size_t elemsize, bool grow = true);
     // persistent 12 MiB weight scratch for prefill decode to avoid mid-session reallocation
     NCNN_MOE_NODISCARD ncnn::VkMat bf16_weight_scratch(uint64_t bytes);
     // fixed capacity shared with projection chunking

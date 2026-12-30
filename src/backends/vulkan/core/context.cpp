@@ -931,7 +931,7 @@ uint32_t VulkanContext::arithmetic()
     return common;
 }
 
-ncnn::VkMat VulkanContext::cm2_scratch(ncnn::VkCompute& command, int w, int h, size_t elemsize)
+ncnn::VkMat VulkanContext::cm2_scratch(ncnn::VkCompute& command, int w, int h, size_t elemsize, bool grow)
 {
     const uint64_t elements = h > 0 ? static_cast<uint64_t>(w) * static_cast<uint64_t>(h)
                                     : static_cast<uint64_t>(w);
@@ -944,6 +944,8 @@ ncnn::VkMat VulkanContext::cm2_scratch(ncnn::VkCompute& command, int w, int h, s
 
     if (cm2_scratch_buffer.empty() || cm2_scratch_buffer.buffer_capacity() < bytes)
     {
+        if (!grow)
+            return {};
         ncnn::VkMat next(static_cast<int>(bytes), sizeof(uint8_t), 1, kv_alloc.get());
         if (next.empty())
             return {};
