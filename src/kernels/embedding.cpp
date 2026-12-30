@@ -147,9 +147,9 @@ void forward_embedding(const TensorData& embedding, Span<const int32_t> input_id
     // normal error instead of terminating inside the parallel region.
     const bool parallel_safe = embedding.dtype == DType::Float32 || embedding.dtype == DType::BFloat16
                                || is_qnk_dtype(embedding.dtype);
-    const int threads = parallel_safe
-                            ? static_cast<int>(std::min<size_t>(rows, static_cast<size_t>(cpu_linear_num_threads())))
-                            : 1;
+    // A long prompt can still be too small to wake an OpenMP team.
+    const uint64_t work = static_cast<uint64_t>(rows - 1) * columns;
+    const int threads = parallel_safe ? static_cast<int>(std::min<size_t>(rows - 1, cpu_linear_team_size(work, embedding.dtype))) : 1;
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
 #endif
