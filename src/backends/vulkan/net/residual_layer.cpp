@@ -1139,8 +1139,8 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                                 impl.ple_encoding, impl.ple.embedding_dimension / heads, impl.ple_stride, impl.ple_group);
 
                 ncnn::VkMat ple_key, ple_value;
-                if (!impl.ple_key.record(ple_norm, ple_key, cmd, buffers)
-                    || !impl.ple_value.record(ple_norm, ple_value, cmd, buffers))
+                if (!impl.ple_key.record(ple_norm, ple_key, cmd)
+                    || !impl.ple_value.record(ple_norm, ple_value, cmd))
                 {
                     return fail("PLE key/value projection");
                 }
@@ -1664,7 +1664,7 @@ bool GatedResidualLayer_vulkan::finish(const CompiledModel& model,
                 normalized = reduced;
             }
 
-            if (!head.lm_head.record(normalized, output, cmd, buffers))
+            if (!head.lm_head.record(normalized, output, cmd))
                 return false;
 
             if (!prepare_staging_batch(slot.download, output.h, output.w, slot.staging_allocator)

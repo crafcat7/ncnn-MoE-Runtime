@@ -474,10 +474,9 @@ bool LatentLayer_vulkan::finish(LatentLayerWorkspace_vulkan& workspace,
         ncnn::VkMat uploaded;
         ncnn::VkMat normalized;
         ncnn::VkMat output;
-        std::vector<ncnn::VkMat> temporaries;
         HyperConnectionWorkspace_vulkan hc_work;
         if (!impl.record_hidden(expanded, uploaded, slot.upload, cmd, combine_storage, combine_uploads)
-            || !head.record_hidden(expanded, normalized, hc_work, temporaries, cmd))
+            || !head.record_hidden(expanded, normalized, hc_work, cmd))
         {
             return false;
         }
@@ -485,7 +484,7 @@ bool LatentLayer_vulkan::finish(LatentLayerWorkspace_vulkan& workspace,
         if (produce_logits)
         {
             const ncnn::VkMat input = last_row_only ? row_view(normalized, normalized.h - 1, 1) : normalized;
-            if (!head.record_logits(input, output, temporaries, cmd))
+            if (!head.record_logits(input, output, cmd))
                 return false;
         }
 
@@ -540,7 +539,6 @@ bool LatentLayer_vulkan::finish(LatentLayerWorkspace_vulkan& workspace,
         uploaded.release();
         normalized.release();
         output.release();
-        temporaries.clear();
         hc_work.projection.release();
         hc_work.pre.release();
         hidden_staging.release();

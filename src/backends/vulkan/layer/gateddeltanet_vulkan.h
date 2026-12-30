@@ -119,9 +119,6 @@ private:
     friend class Mamba2_vulkan;
     class Implementation;
     std::unique_ptr<Implementation> d;
-#if NCNN_MOE_WITH_VULKAN
-    std::vector<ncnn::VkMat> storage;
-#endif
 };
 
 // Layer entry point shared by the recurrent mixers; it records the forward pass
@@ -261,11 +258,9 @@ private:
                                                                                 uint64_t optimization_flags);
     NCNN_MOE_NODISCARD bool record_input_projection(const ncnn::VkMat& input, ncnn::VkMat& output,
                                                     ncnn::VkCompute& command, bool normalize,
-                                                    ncnn::VkMat* row_scale_workspace,
-                                                    std::vector<ncnn::VkMat>& float8_workspace) const;
+                                                    ncnn::VkMat* row_scale_workspace) const;
     NCNN_MOE_NODISCARD bool record_output_projection(const ncnn::VkMat& input, ncnn::VkMat& output,
-                                                     ncnn::VkCompute& command,
-                                                     std::vector<ncnn::VkMat>& float8_workspace) const;
+                                                     ncnn::VkCompute& command) const;
 
     NCNN_MOE_NODISCARD bool forward_impl(const ActivationBuffer& input,
                                          LayerCache& cache,

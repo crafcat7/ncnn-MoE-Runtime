@@ -71,8 +71,7 @@ public:
                                                            ncnn::VkMat& query,
                                                            ncnn::VkMat& kv,
                                                            ncnn::VkMat& query_rank,
-                                                           ncnn::VkCompute& cmd,
-                                                           std::vector<ncnn::VkMat>& workspace) const;
+                                                           ncnn::VkCompute& cmd) const;
 #endif
 
     NCNN_MOE_NODISCARD bool materialize(const DeviceTensor_vulkan& input, ActivationBuffer& output) const;
@@ -129,7 +128,7 @@ public:
     NCNN_MOE_NODISCARD uint32_t input_columns() const noexcept;
     NCNN_MOE_NODISCARD uint32_t output_columns() const noexcept;
     NCNN_MOE_NODISCARD bool record_forward(const ncnn::VkMat& input, ncnn::VkMat& output,
-                                           ncnn::VkCompute& command, std::vector<ncnn::VkMat>& workspace,
+                                           ncnn::VkCompute& command, ncnn::VkMat* packed = nullptr,
                                            uint32_t output_column_offset = 0,
                                            uint32_t output_stride = 0) const;
 

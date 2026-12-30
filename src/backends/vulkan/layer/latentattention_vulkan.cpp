@@ -586,11 +586,10 @@ bool LatentAttention_vulkan::Implementation::forward_batch_locked(Span<const uin
 
     ncnn::VkMat output_rank;
     ncnn::VkMat final_output;
-    std::vector<ncnn::VkMat> projection_storage;
     const uint32_t output_columns = implementation.output_b.output_columns();
     const DType output_dtype = output.dtype();
-    if (!implementation.output_a.record(attention, output_rank, cmd, opt, projection_storage)
-        || !implementation.output_b.record(output_rank, final_output, cmd, opt, projection_storage)
+    if (!implementation.output_a.record(attention, output_rank, cmd, &opt)
+        || !implementation.output_b.record(output_rank, final_output, cmd, &opt)
         || !prepare_staging_batch(transfer_slot.download, rows, output_columns,
                                   transfer_slot.staging_allocator, output.element_size())
         || !record_staging_download(final_output, rows, output_columns, transfer_slot.download, cmd,
@@ -1105,11 +1104,10 @@ bool LatentAttention_vulkan::Implementation::forward_value_batch_locked(Span<con
 
     ncnn::VkMat output_rank;
     ncnn::VkMat final_output;
-    std::vector<ncnn::VkMat> projection_storage;
     const uint32_t output_columns = implementation.output_b.output_columns();
     const DType output_dtype = output.dtype();
-    if (!implementation.output_a.record(attention, output_rank, cmd, opt, projection_storage)
-        || !implementation.output_b.record(output_rank, final_output, cmd, opt, projection_storage)
+    if (!implementation.output_a.record(attention, output_rank, cmd, &opt)
+        || !implementation.output_b.record(output_rank, final_output, cmd, &opt)
         || !prepare_staging_batch(transfer_slot.download, rows, output_columns,
                                   transfer_slot.staging_allocator, output.element_size())
         || !record_staging_download(final_output, rows, output_columns, transfer_slot.download, cmd,
@@ -1547,11 +1545,11 @@ bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
         return false;
     }
 
-    if (!implementation.query_a.record(input, query_rank, cmd, d->opt, storage)
+    if (!implementation.query_a.record(input, query_rank, cmd, &d->opt)
         || !implementation.query_rank_norm->record(query_rank, query_rank_normed, cmd)
-        || !implementation.query_b.record(query_rank_normed, query, cmd, d->opt, storage)
-        || !implementation.key_value.record(input, key_value, cmd, d->opt, storage)
-        || !implementation.gate.record(input, gate, cmd, d->opt, storage))
+        || !implementation.query_b.record(query_rank_normed, query, cmd, &d->opt)
+        || !implementation.key_value.record(input, key_value, cmd, &d->opt)
+        || !implementation.gate.record(input, gate, cmd, &d->opt))
     {
         return false;
     }
@@ -1646,8 +1644,8 @@ bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
                         {}, constants, 128, 1, static_cast<int>(heads));
     }
 
-    if (!implementation.output_a.record(latent, output_rank, cmd, d->opt, storage)
-        || !implementation.output_b.record(output_rank, output, cmd, d->opt, storage) || output.empty())
+    if (!implementation.output_a.record(latent, output_rank, cmd, &d->opt)
+        || !implementation.output_b.record(output_rank, output, cmd, &d->opt) || output.empty())
         return false;
     work.cache = &cache;
     work.previous_tokens = static_cast<uint32_t>(start);
@@ -1742,10 +1740,10 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     {
         ncnn::VkMat unnormalized_rank;
         projected = implementation.input_norm->record(input, normalized, cmd)
-                    && implementation.query_a.record(normalized, unnormalized_rank, cmd, d->opt, recording.storage)
+                    && implementation.query_a.record(normalized, unnormalized_rank, cmd, &d->opt)
                     && implementation.query_rank_norm->record(unnormalized_rank, query_rank, cmd)
-                    && implementation.query_b.record(query_rank, query, cmd, d->opt, recording.storage)
-                    && implementation.key_value.record(normalized, key_value, cmd, d->opt, recording.storage);
+                    && implementation.query_b.record(query_rank, query, cmd, &d->opt)
+                    && implementation.key_value.record(normalized, key_value, cmd, &d->opt);
         recording.storage.push_back(std::move(unnormalized_rank));
     }
     else
@@ -1754,7 +1752,7 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
                         ? implementation.query_a.float8->record_input_normalization(input, normalized, cmd)
                               && implementation.query_a.float8->record_rms_norm_chain_parallel(normalized, *implementation.query_b.float8,
                                                                                                *implementation.key_value.float8,
-                                                                                               query, key_value, query_rank, cmd, recording.storage)
+                                                                                               query, key_value, query_rank, cmd)
                         : implementation.query_a.bfloat16->record_input_normalization(input, normalized, cmd)
                               && implementation.query_a.bfloat16->record_rms_norm_chain_parallel(normalized, *implementation.query_b.bfloat16,
                                                                                                  *implementation.key_value.bfloat16,
@@ -1777,8 +1775,8 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     bool index_projection_ready = false;
     if (plan.compression_ratio != 0)
     {
-        if (!implementation.compressor_value.record(normalized, compressor_values, cmd, d->opt, recording.storage)
-            || !implementation.compressor_gate.record(normalized, compressor_scores, cmd, d->opt, recording.storage))
+        if (!implementation.compressor_value.record(normalized, compressor_values, cmd, &d->opt)
+            || !implementation.compressor_gate.record(normalized, compressor_scores, cmd, &d->opt))
         {
             return false;
         }
@@ -1786,8 +1784,8 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
         recording.storage.push_back(compressor_scores);
         if (plan.compression_ratio == 4)
         {
-            if (!implementation.index_compressor_value.record(normalized, index_compressor_values, cmd, d->opt, recording.storage)
-                || !implementation.index_compressor_gate.record(normalized, index_compressor_scores, cmd, d->opt, recording.storage))
+            if (!implementation.index_compressor_value.record(normalized, index_compressor_values, cmd, &d->opt)
+                || !implementation.index_compressor_gate.record(normalized, index_compressor_scores, cmd, &d->opt))
             {
                 return false;
             }
@@ -2063,8 +2061,8 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
         {
             if (!index_projection_ready)
             {
-                if (!implementation.index_query.record(query_rank, index_query, cmd, d->opt, recording.storage)
-                    || !implementation.index_weights.record(normalized, index_weights, cmd, d->opt, recording.storage))
+                if (!implementation.index_query.record(query_rank, index_query, cmd, &d->opt)
+                    || !implementation.index_weights.record(normalized, index_weights, cmd, &d->opt))
                 {
                     return false;
                 }
@@ -2169,8 +2167,8 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     }
 
     ncnn::VkMat output_rank;
-    if (!implementation.output_a.record(attention, output_rank, cmd, d->opt, recording.storage)
-        || !implementation.output_b.record(output_rank, output, cmd, d->opt, recording.storage))
+    if (!implementation.output_a.record(attention, output_rank, cmd, &d->opt)
+        || !implementation.output_b.record(output_rank, output, cmd, &d->opt))
     {
         return false;
     }

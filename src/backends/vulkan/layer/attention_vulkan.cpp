@@ -86,7 +86,6 @@ struct PreparedAttentionEntry
     ncnn::VkMat projected_gpu;
     ncnn::VkMat download_gpu;
     std::vector<ncnn::VkMat> retained_gpu;
-    std::vector<ncnn::VkMat> projection_workspace;
     std::shared_ptr<AttentionCache_vulkan> next_cache;
     uint64_t actual_token_count = 0;
     uint64_t destination_count = 0;
@@ -887,8 +886,7 @@ bool Attention_vulkan::support_qkv_rope(size_t token_count) const noexcept
 
 bool Attention_vulkan::record_native_qkv(const ncnn::VkMat& input,
                                          ncnn::VkMat& output,
-                                         ncnn::VkCompute& command,
-                                         std::vector<ncnn::VkMat>& workspace) const
+                                         ncnn::VkCompute& command) const
 {
     const Implementation& implementation = *d;
     const AttentionConfig_vulkan& config = implementation.config;
@@ -909,11 +907,11 @@ bool Attention_vulkan::record_native_qkv(const ncnn::VkMat& input,
     const uint32_t gate_offset = static_cast<uint32_t>(query_columns + key_value_columns * 2);
     if (fused_qkv)
         fused_qkv->record(input, output, command);
-    else if (!projections[0].record_slice(input, output, command, 0, workspace)
-             || !projections[1].record_slice(input, output, command, query_offset, workspace)
-             || !projections[2].record_slice(input, output, command, value_offset, workspace))
+    else if (!projections[0].record_slice(input, output, command, 0)
+             || !projections[1].record_slice(input, output, command, query_offset)
+             || !projections[2].record_slice(input, output, command, value_offset))
         return false;
-    return !implementation.output_gate || projections[4].record_slice(input, output, command, gate_offset, workspace);
+    return !implementation.output_gate || projections[4].record_slice(input, output, command, gate_offset);
 }
 
 bool Attention_vulkan::record_qkv_rope(const ncnn::VkMat& fused_qkv,
@@ -1945,7 +1943,6 @@ public:
     ncnn::VkMat input, cosine, sine, sdpa_scratch;
     ncnn::VkMat norm, fused, query, key, value, gate;
     ncnn::VkMat matrix, tokens, projected;
-    std::vector<ncnn::VkMat> projection;
     std::vector<ncnn::VkMat> inputs, outputs, qkv;
     // Conversions and split QKV need their source buffers until the fence.
     std::vector<ncnn::VkMat> retained;
@@ -1994,7 +1991,7 @@ void AttentionWork_vulkan::release_scratch() noexcept
                       &d->matrix, &d->tokens, &d->projected, &d->rope_cosine, &d->rope_sine,
                       &d->attention_mask, &d->attention_cache_key, &d->attention_cache_value})
         mat->release();
-    for (auto* list : {&d->projection, &d->inputs, &d->outputs, &d->qkv, &d->retained})
+    for (auto* list : {&d->inputs, &d->outputs, &d->qkv, &d->retained})
         list->clear();
 }
 
@@ -2372,7 +2369,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     }
     if (use_native)
     {
-        if (!record_native_qkv(normalized_gpu, fused_gpu, command, ticket.projection))
+        if (!record_native_qkv(normalized_gpu, fused_gpu, command))
             return false;
     }
     else if (fused_gate)
@@ -2652,12 +2649,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
         const DenseProjection& output_operator = token_count == 1 && implementation.q8
                                                      ? implementation.projections_q8[3]
                                                      : implementation.native_projections[3];
-        const bool recorded = output_operator.qnk
-                                  ? output_operator.qnk->record_forward(attention_matrix, projected_gpu, command)
-                                  : output_operator.float8
-                                        && output_operator.float8->record_forward(attention_matrix, projected_gpu,
-                                                                                  command, ticket.projection);
-        if (!recorded)
+        if (!output_operator.record(attention_matrix, projected_gpu, command))
             return false;
     }
     else if (!projection
@@ -3193,7 +3185,7 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const Attention
                     if (use_native)
                     {
                         if (!record_native_qkv(work.normalized_unpacked_gpu, work.fused_gpu,
-                                               command, work.projection_workspace))
+                                               command))
                         {
                             record_ok = false;
                             break;
@@ -3374,15 +3366,7 @@ AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const Attention
                 else if (use_native)
                 {
                     const DenseProjection& output_operator = implementation.native_projections[3];
-                    const bool recorded = output_operator.qnk
-                                              ? output_operator.qnk->record_forward(work.attention_matrix,
-                                                                                    work.projected_gpu, command)
-                                              : output_operator.float8
-                                                    && output_operator.float8->record_forward(work.attention_matrix,
-                                                                                              work.projected_gpu,
-                                                                                              command,
-                                                                                              work.projection_workspace);
-                    if (!recorded)
+                    if (!output_operator.record(work.attention_matrix, work.projected_gpu, command))
                     {
                         record_ok = false;
                         break;

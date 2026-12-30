@@ -363,7 +363,6 @@ void RecurrentWork_vulkan::release_scratch() noexcept
     impl.row_scale.release();
     impl.recurrent_output.release();
     impl.rec_bf16.release();
-    storage.clear();
 }
 
 void RecurrentWork_vulkan::reset() noexcept
@@ -1318,8 +1317,7 @@ GatedDeltaNet_vulkan::create_impl(const std::shared_ptr<Bfloat16Linear_vulkan>& 
 
 bool GatedDeltaNet_vulkan::record_input_projection(const ncnn::VkMat& input, ncnn::VkMat& output,
                                                    ncnn::VkCompute& command, bool normalize,
-                                                   ncnn::VkMat* row_scale_workspace,
-                                                   std::vector<ncnn::VkMat>& float8_workspace) const
+                                                   ncnn::VkMat* row_scale_workspace) const
 {
     Implementation& implementation = *d;
     if (implementation.projections)
@@ -1327,7 +1325,7 @@ bool GatedDeltaNet_vulkan::record_input_projection(const ncnn::VkMat& input, ncn
         uint32_t column_offset = 0;
         for (const DenseProjection& projection : implementation.projections->inputs)
         {
-            if (!projection.record_slice(input, output, command, column_offset, float8_workspace))
+            if (!projection.record_slice(input, output, command, column_offset))
                 return false;
             column_offset += projection.output_columns();
         }
@@ -1347,11 +1345,10 @@ bool GatedDeltaNet_vulkan::record_input_projection(const ncnn::VkMat& input, ncn
 }
 
 bool GatedDeltaNet_vulkan::record_output_projection(const ncnn::VkMat& input, ncnn::VkMat& output,
-                                                    ncnn::VkCompute& command,
-                                                    std::vector<ncnn::VkMat>& float8_workspace) const
+                                                    ncnn::VkCompute& command) const
 {
     if (d->projections)
-        return d->projections->output.record(input, output, command, float8_workspace);
+        return d->projections->output.record(input, output, command);
     d->output_projection->record_scalar_projection(input, output, command);
     return true;
 }
@@ -1467,7 +1464,7 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
 
     // Retain both projections' FP8 buffers until the submission fence.
     if (!record_input_projection(input, pending.fused, command, apply_input_rms_norm && has_input_rms_norm(),
-                                 &pending.row_scale, work.storage))
+                                 &pending.row_scale))
         return false;
 
     if (window_mode)
@@ -1575,7 +1572,7 @@ bool GatedDeltaNet_vulkan::record_forward(const ncnn::VkMat& input, LayerCache& 
     }
 
     if (!record_output_projection(use_norm_bf16 ? pending.rec_bf16 : pending.recurrent_output,
-                                  projected, command, work.storage))
+                                  projected, command))
         return false;
     const uint32_t dispatches = implementation.projection_dispatches + 3 + !use_fused_conv + (par_conv && !window_mode);
     if (!RecurrentState_vulkan::finish_recording(command, work, dispatches))
@@ -1858,8 +1855,7 @@ GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entr
                 }
             }
 
-            std::vector<ncnn::VkMat> float8_workspace;
-            if (!record_input_projection(input_gpu, fused_gpu, cmd, false, nullptr, float8_workspace))
+            if (!record_input_projection(input_gpu, fused_gpu, cmd, false, nullptr))
             {
                 RecurrentState_vulkan::Implementation::reset_recording_states(transaction_states);
                 cmd_mutex.unlock();
@@ -1903,7 +1899,7 @@ GatedDeltaNet_vulkan::forward_batch(Span<const GatedDeltaBatchEntry_vulkan> entr
                 }
             }
 
-            if (!record_output_projection(recurrent_output_gpu, output_gpu, cmd, float8_workspace))
+            if (!record_output_projection(recurrent_output_gpu, output_gpu, cmd))
             {
                 RecurrentState_vulkan::Implementation::reset_recording_states(transaction_states);
                 cmd_mutex.unlock();

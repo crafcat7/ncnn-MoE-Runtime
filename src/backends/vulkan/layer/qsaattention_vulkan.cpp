@@ -779,11 +779,6 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     work.previous_tokens = previous;
     work.rows = rows;
     work.pooled_blocks = original ? original->pooled_blocks : 0;
-    auto& storage = work.storage;
-    const ncnn::VkMat* const keep[] = {
-        &input, &norm, &query, &k, &v, &idx, &g, &rotated_query, &rotated_key, &selection,
-        &score_storage, &partial_out, &partial_lse, &attended, &mrope_staging, &mrope_gpu, &output};
-    storage.reserve(sizeof(keep) / sizeof(keep[0]));
     // The fused rotary and cache writer has the largest push constant block.
     ncnn::vk_constant_type constants[26];
 
@@ -826,10 +821,10 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     }
     else
     {
-        if (!impl.query.record(normalized, query, command, storage)
-            || !impl.key.record(normalized, k, command, storage)
-            || !impl.value.record(normalized, v, command, storage)
-            || (has_gate && !impl.gate.record(normalized, g, command, storage)))
+        if (!impl.query.record(normalized, query, command)
+            || !impl.key.record(normalized, k, command)
+            || !impl.value.record(normalized, v, command)
+            || (has_gate && !impl.gate.record(normalized, g, command)))
             return false;
         work.dispatches += impl.query.dispatches() + impl.key.dispatches() + impl.value.dispatches()
                            + (has_gate ? impl.gate.dispatches() : 0);
@@ -848,7 +843,7 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     }
     else if (impl.index.valid())
     {
-        if (!impl.index.record(normalized, idx, command, storage))
+        if (!impl.index.record(normalized, idx, command))
             return false;
         work.dispatches += impl.index.dispatches();
     }
@@ -1008,14 +1003,19 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
                plan.head_count);
     }
 
-    if (!impl.output.record(attended, output, command, storage))
+    if (!impl.output.record(attended, output, command))
         return false;
     work.dispatches += impl.output.dispatches();
 
+    const ncnn::VkMat* const keep[] = {
+        &input, &norm, &query, &k, &v, &idx, &g, &rotated_query, &rotated_key, &selection,
+        &score_storage, &partial_out, &partial_lse, &attended, &mrope_staging, &mrope_gpu, &output};
+    // Workspace views borrow their storage. Only independent buffers need a fence owner.
+    work.storage.reserve(sizeof(keep) / sizeof(keep[0]));
     for (const auto* mat : keep)
     {
-        if (!mat->empty())
-            storage.push_back(*mat);
+        if (mat->refcount)
+            work.storage.push_back(*mat);
     }
     work.target = &cache;
     return true;

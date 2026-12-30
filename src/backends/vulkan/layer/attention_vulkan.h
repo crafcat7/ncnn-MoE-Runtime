@@ -248,8 +248,7 @@ private:
 
     NCNN_MOE_NODISCARD bool record_native_qkv(const ncnn::VkMat& input,
                                               ncnn::VkMat& output,
-                                              ncnn::VkCompute& command,
-                                              std::vector<ncnn::VkMat>& workspace) const;
+                                              ncnn::VkCompute& command) const;
 
     NCNN_MOE_NODISCARD bool record_qkv_rope(const ncnn::VkMat& fused_qkv,
                                             const ncnn::VkMat& cosine,

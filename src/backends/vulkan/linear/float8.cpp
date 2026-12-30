@@ -727,8 +727,7 @@ bool Float8Linear_vulkan::record_rms_norm_chain_parallel(const ncnn::VkMat& inpu
                                                          ncnn::VkMat& query,
                                                          ncnn::VkMat& kv,
                                                          ncnn::VkMat& query_rank,
-                                                         ncnn::VkCompute& cmd,
-                                                         std::vector<ncnn::VkMat>& workspace) const
+                                                         ncnn::VkCompute& cmd) const
 {
     if (!d->rms_norm || d->vulkan_context != next.d->vulkan_context
         || d->vulkan_context != parallel.d->vulkan_context)
@@ -736,21 +735,20 @@ bool Float8Linear_vulkan::record_rms_norm_chain_parallel(const ncnn::VkMat& inpu
         return false;
     }
     ncnn::VkMat intermediate;
-    if (!record_forward(input, intermediate, cmd, workspace)
+    if (!record_forward(input, intermediate, cmd)
         || !d->rms_norm->record(intermediate, query_rank, cmd)
-        || !next.record_forward(query_rank, query, cmd, workspace)
-        || !parallel.record_forward(input, kv, cmd, workspace))
+        || !next.record_forward(query_rank, query, cmd)
+        || !parallel.record_forward(input, kv, cmd))
     {
         return false;
     }
-    workspace.push_back(std::move(intermediate));
+    cmd.retain_buffer(intermediate);
     return true;
 }
 
 bool Float8Linear_vulkan::record_forward(const ncnn::VkMat& input,
                                          ncnn::VkMat& output,
-                                         ncnn::VkCompute& command,
-                                         std::vector<ncnn::VkMat>& workspace,
+                                         ncnn::VkCompute& command, ncnn::VkMat* packed,
                                          uint32_t output_column_offset,
                                          uint32_t output_stride) const
 {
@@ -763,7 +761,8 @@ bool Float8Linear_vulkan::record_forward(const ncnn::VkMat& input,
     if (output_stride == 0)
         output_stride = d->output_columns;
 
-    ncnn::VkMat quantized;
+    ncnn::VkMat tmp;
+    ncnn::VkMat& quantized = packed ? *packed : tmp;
     quantized.create(static_cast<int>(scratch_columns), input.h, sizeof(float), d->option.blob_vkallocator);
     if (output_column_offset == 0 && output_stride == d->output_columns)
     {
@@ -781,7 +780,7 @@ bool Float8Linear_vulkan::record_forward(const ncnn::VkMat& input,
                          command,
                          output_stride,
                          output_column_offset);
-    workspace.push_back(std::move(quantized));
+    command.retain_buffer(quantized);
     return true;
 }
 
@@ -1242,12 +1241,11 @@ bool Float8Linear_vulkan::record_swiglu_chain(const ncnn::VkMat& input,
     if (fp8_swiglu_shapes(gate.logical_input_columns, gate.output_columns, rows, true, scratch_columns) != 3)
         return false;
 
-    workspace.reserve(workspace.size() + 4);
-    ncnn::VkMat gate_gpu;
-    if (!record_forward(input, gate_gpu, command, workspace))
+    workspace.reserve(workspace.size() + 3);
+    ncnn::VkMat gate_gpu, quantized;
+    if (!record_forward(input, gate_gpu, command, &quantized))
         return false;
 
-    const ncnn::VkMat quantized = workspace.back();
     workspace.push_back(gate_gpu);
 
     ncnn::VkMat up_gpu;
@@ -1316,12 +1314,11 @@ bool Float8Linear_vulkan::record_swiglu_chain_router_gate(const ncnn::VkMat& inp
     if (fp8_swiglu_shapes(gate.logical_input_columns, gate.output_columns, rows, true, scratch_columns) != 3)
         return false;
 
-    workspace.reserve(workspace.size() + 6);
-    ncnn::VkMat gate_gpu;
-    if (!record_forward(input, gate_gpu, command, workspace))
+    workspace.reserve(workspace.size() + 4);
+    ncnn::VkMat gate_gpu, quantized;
+    if (!record_forward(input, gate_gpu, command, &quantized))
         return false;
 
-    const ncnn::VkMat quantized = workspace.back();
     workspace.push_back(gate_gpu);
 
     ncnn::VkMat up_gpu;
@@ -1665,12 +1662,11 @@ bool Float8Expert_vulkan::forward_batch(Span<const Float8Expert_vulkan*> experts
                     return false;
             }
 
-            ncnn::VkMat gate_gpu;
+            ncnn::VkMat gate_gpu, quantized;
             ncnn::VkMat up_gpu(static_cast<int>(expert.up->d->output_columns), static_cast<int>(rows), sizeof(float),
                                first.vulkan_context->blob_allocator());
-            if (up_gpu.empty() || !expert.gate->record_forward(input_view, gate_gpu, command, workspace))
+            if (up_gpu.empty() || !expert.gate->record_forward(input_view, gate_gpu, command, &quantized))
                 return false;
-            const ncnn::VkMat quantized = workspace.back();
             expert.up->d->record_projection(quantized, up_gpu, static_cast<uint32_t>(rows), command);
             const float limit = expert.activation == ExpertActivation::DeepSeekSwiGlu ? expert.activation_limit : 0.0f;
             record_float8_quantize(gate.swiglu_quantize_pipeline, up_gpu, gate_gpu, gate.output_columns,

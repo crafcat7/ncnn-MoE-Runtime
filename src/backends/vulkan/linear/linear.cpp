@@ -51,32 +51,14 @@ uint32_t dense_input_columns(const CompiledOperator& op) noexcept
 {
     if (op.dense)
         return op.dense->input_columns();
-    const DenseProjection projection = DenseProjection::from_operator(op);
-    const DenseOperator& dense = projection;
-    return dense.input_columns();
+    return DenseProjection::from_operator(op).input_columns();
 }
 
 uint32_t dense_output_columns(const CompiledOperator& op) noexcept
 {
     if (op.dense)
         return op.dense->output_columns();
-    const DenseProjection projection = DenseProjection::from_operator(op);
-    const DenseOperator& dense = projection;
-    return dense.output_columns();
-}
-
-bool record_dense(const CompiledOperator& op,
-                  const ncnn::VkMat& input,
-                  ncnn::VkMat& output,
-                  ncnn::VkCompute& command,
-                  const ncnn::Option& opt,
-                  std::vector<ncnn::VkMat>& float8_workspace)
-{
-    if (op.dense)
-        return op.dense->record(input, output, command, opt, float8_workspace);
-    const DenseProjection projection = DenseProjection::from_operator(op);
-    const DenseOperator& dense = projection;
-    return dense.record(input, output, command, opt, float8_workspace);
+    return DenseProjection::from_operator(op).output_columns();
 }
 
 void bind_dense(CompiledOperator& op)
@@ -858,49 +840,27 @@ const ncnn::Option& DenseProjection::option() const
 }
 
 bool DenseProjection::record(const ncnn::VkMat& input, ncnn::VkMat& output,
-                             ncnn::VkCompute& command,
-                             std::vector<ncnn::VkMat>& float8_workspace) const
-{
-    return record(input, output, command, option(), float8_workspace);
-}
-
-bool DenseProjection::record(const ncnn::VkMat& input, ncnn::VkMat& output,
-                             ncnn::VkCompute& command, const ncnn::Option& opt,
-                             std::vector<ncnn::VkMat>& float8_workspace) const
+                             ncnn::VkCompute& command, const ncnn::Option* opt) const
 {
     if (float8)
-        return float8->record_forward(input, output, command, float8_workspace);
+        return float8->record_forward(input, output, command);
     if (qnk)
         return qnk->record_forward(input, output, command);
     if (bfloat16)
-        return bfloat16->forward(input, output, command, opt) == 0;
-    return linear && linear->forward(input, output, command, opt) == 0;
-}
-
-bool DenseProjection::record(const ncnn::VkMat& input, ncnn::VkMat& output,
-                             ncnn::VkCompute& command, const ncnn::Option& opt,
-                             ncnn::VkAllocator* output_allocator,
-                             std::vector<ncnn::VkMat>& float8_workspace) const
-{
-    if (qnk && output.empty() && output_allocator)
-    {
-        output.create(static_cast<int>(qnk->output_columns()), input.h, sizeof(float), output_allocator);
-        if (output.empty())
-            return false;
-    }
-    return record(input, output, command, opt, float8_workspace);
+        return bfloat16->forward(input, output, command, opt ? *opt : bfloat16->option()) == 0;
+    return linear && linear->forward(input, output, command, opt ? *opt : linear->option()) == 0;
 }
 
 bool DenseProjection::record_slice(const ncnn::VkMat& input, ncnn::VkMat& output,
                                    ncnn::VkCompute& command,
-                                   uint32_t offset, std::vector<ncnn::VkMat>& float8_workspace) const
+                                   uint32_t offset) const
 {
     if (qnk)
     {
         qnk->record(input, output, command, offset);
         return true;
     }
-    return float8 && float8->record_forward(input, output, command, float8_workspace, offset, static_cast<uint32_t>(output.w));
+    return float8 && float8->record_forward(input, output, command, nullptr, offset, static_cast<uint32_t>(output.w));
 }
 
 } // namespace moe

@@ -371,14 +371,15 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
 
     if (d->qnk)
     {
-        workspace.reserve(workspace.size() + 7);
         ncnn::VkMat result;
         if (packed && packed->submission)
             result = packed->submission->view(VkWorkspace::Result);
         result.create(static_cast<int>(d->output_columns), normalized.h, sizeof(float), d->context->blob_allocator());
         if (result.empty())
             return false;
-        workspace.push_back(result);
+        // A borrowed result is already pinned by the submission workspace.
+        if (result.refcount)
+            workspace.push_back(result);
 
         if (!d->qnk->record(normalized, result, command, workspace, res, res_fused, router_logits, packed))
             return false;
@@ -414,8 +415,8 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
         workspace.reserve(workspace.size() + 6);
         ncnn::VkMat gate_gpu;
         ncnn::VkMat up_gpu;
-        if (!d->mixed_gate.record(normalized, gate_gpu, command, workspace)
-            || !d->mixed_up.record(normalized, up_gpu, command, workspace))
+        if (!d->mixed_gate.record(normalized, gate_gpu, command)
+            || !d->mixed_up.record(normalized, up_gpu, command))
         {
             return false;
         }
@@ -432,11 +433,11 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
         constants[0].u32 = d->intermediate_columns;
         constants[1].u32 = static_cast<uint32_t>(normalized.h);
         constants[2].f = d->activation_limit;
-        record_pipeline(command, d->mixed_swiglu_pipeline.get(), {gate_gpu, activated, up_gpu}, {},
+        record_pipeline(command, d->mixed_swiglu_pipeline.get(), {gate_gpu, activated, up_gpu}, {1, 0, 1},
                         constants, static_cast<int>(d->intermediate_columns), normalized.h);
 
         ncnn::VkMat unscaled;
-        if (!d->mixed_down.record(activated, unscaled, command, workspace))
+        if (!d->mixed_down.record(activated, unscaled, command))
             return false;
         workspace.push_back(unscaled);
 
@@ -444,7 +445,7 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
         if (d->mixed_router_gate.valid())
         {
             ncnn::VkMat router_logits;
-            if (!d->mixed_router_gate.record(normalized, router_logits, command, workspace))
+            if (!d->mixed_router_gate.record(normalized, router_logits, command))
                 return false;
             workspace.push_back(router_logits);
             result.create(static_cast<int>(d->output_columns), normalized.h, sizeof(float),
@@ -454,7 +455,7 @@ bool SharedFfn_vulkan::record(const ncnn::VkMat& normalized, ncnn::VkMat& output
             workspace.push_back(result);
             constants[0].u32 = d->output_columns;
             constants[2].f = 0.f;
-            record_pipeline(command, d->router_scale_pipeline.get(), {unscaled, result, router_logits}, {},
+            record_pipeline(command, d->router_scale_pipeline.get(), {unscaled, result, router_logits}, {1, 0, 1},
                             constants, static_cast<int>(d->output_columns), normalized.h);
         }
         output = result;

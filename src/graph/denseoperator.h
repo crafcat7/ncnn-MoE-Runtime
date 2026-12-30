@@ -5,22 +5,11 @@
 #include "ncnn/moe/platform.h"
 
 #include <cstdint>
-#include <vector>
-
-namespace ncnn {
-class VkMat;
-class VkCompute;
-class Option;
-} // namespace ncnn
 
 namespace ncnn {
 namespace moe {
 
-// Backend-neutral dense projection. CPU kernels use the host forward path;
-// Vulkan callers use the default record path implemented by dense backends.
-// Multi-projection fused paths (forward_chain / forward_parallel /
-// forward_rms_norm_chain) stay backend-specific: callers keep the typed
-// operator for those and use this interface only for single projections.
+// Host interface for a compiled dense projection.
 class DenseOperator
 {
 public:
@@ -32,19 +21,6 @@ public:
     NCNN_MOE_NODISCARD virtual DType dtype() const noexcept = 0;
     NCNN_MOE_NODISCARD virtual bool forward(const ActivationBuffer& input,
                                             ActivationBuffer& output) const = 0;
-    NCNN_MOE_NODISCARD virtual bool record(const ncnn::VkMat& input,
-                                           ncnn::VkMat& output,
-                                           ncnn::VkCompute& command,
-                                           const ncnn::Option& opt,
-                                           std::vector<ncnn::VkMat>& float8_workspace) const
-    {
-        (void)input;
-        (void)output;
-        (void)command;
-        (void)opt;
-        (void)float8_workspace;
-        return false;
-    }
     NCNN_MOE_NODISCARD virtual uint32_t input_columns() const noexcept = 0;
     NCNN_MOE_NODISCARD virtual uint32_t output_columns() const noexcept = 0;
 };

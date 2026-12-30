@@ -6,7 +6,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <vector>
 
 namespace ncnn {
 class VkMat;
@@ -44,12 +43,10 @@ public:
     // Caller holds the context lock and retains operands until completion.
     NCNN_MOE_NODISCARD bool record_logits(const ncnn::VkMat& normalized,
                                           ncnn::VkMat& logits,
-                                          std::vector<ncnn::VkMat>& temporaries,
                                           ncnn::VkCompute& cmd) const;
     NCNN_MOE_NODISCARD bool record_hidden(const ncnn::VkMat& input,
                                           ncnn::VkMat& normalized,
                                           HyperConnectionWorkspace_vulkan& hc_workspace,
-                                          std::vector<ncnn::VkMat>& temporaries,
                                           ncnn::VkCompute& cmd) const;
 #endif
 

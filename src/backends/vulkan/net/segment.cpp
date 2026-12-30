@@ -822,7 +822,7 @@ public:
                 error = "cannot record final Vulkan normalization";
                 return false;
             }
-            recorded_projection = d->lm_head.record(normalized, output, command, d->option, storage);
+            recorded_projection = d->lm_head.record(normalized, output, command, &d->option);
         }
         if (!recorded_projection || output.empty())
         {

@@ -10,7 +10,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <vector>
 
 #if NCNN_MOE_WITH_VULKAN
 #include <command.h>
@@ -25,34 +24,15 @@ struct CompiledOperator;
 class CompiledOperatorTable;
 
 #if NCNN_MOE_WITH_VULKAN
-// Backend-neutral dense projection dispatch. A CompiledOperator may hold any
-// one of the four dense backends; these helpers keep the selection in one
-// place instead of repeating it at every projection call site.
 NCNN_MOE_NODISCARD std::shared_ptr<VulkanContext> dense_context(const CompiledOperator& op) noexcept;
 NCNN_MOE_NODISCARD const ncnn::Option* dense_option(const CompiledOperator& op) noexcept;
 NCNN_MOE_NODISCARD uint32_t dense_input_columns(const CompiledOperator& op) noexcept;
 NCNN_MOE_NODISCARD uint32_t dense_output_columns(const CompiledOperator& op) noexcept;
-NCNN_MOE_NODISCARD bool record_dense(const CompiledOperator& op,
-                                     const ncnn::VkMat& input,
-                                     ncnn::VkMat& output,
-                                     ncnn::VkCompute& command,
-                                     const ncnn::Option& opt,
-                                     std::vector<ncnn::VkMat>& float8_workspace);
-
-// Binds one DenseOperator per prepared dense entry so ordinary execution no
-// longer probes the CompiledOperator member union.
 void bind_dense(CompiledOperator& op);
 void bind_dense_operators(CompiledOperatorTable& table);
 #endif
 
-// One architecture-specific dense projection whose storage dtype is resolved
-// while the model is prepared: blockwise FP8 runs the FP8 macro operator, and
-// every other native dense dtype (Qn_K blocks, BF16, F32, INT4) runs the Qn_K
-// projection operator, which supports all of them. The CPU fallback (`Linear`)
-// is carried in the same view so callers do not probe backend members. A
-// segmentation head may also reference an already prepared BF16 variant. Mixed
-// families are therefore just a set of independently selected projections, not
-// a separate execution mode. This view is the intended DenseOperator surface.
+// The compiled weight type selects the projection backend at model setup.
 class DenseProjection : public DenseOperator
 {
 public:
@@ -81,25 +61,13 @@ public:
     NCNN_MOE_NODISCARD uint32_t dispatches() const noexcept;
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const;
     NCNN_MOE_NODISCARD const ncnn::Option& option() const;
-    // Records one projection into an empty output buffer. float8_workspace
-    // retains the per-recording quantized activation until the fence.
     NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input, ncnn::VkMat& output,
-                                   ncnn::VkCompute& command,
-                                   std::vector<ncnn::VkMat>& float8_workspace) const;
-    NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input, ncnn::VkMat& output,
-                                   ncnn::VkCompute& command, const ncnn::Option& opt,
-                                   std::vector<ncnn::VkMat>& float8_workspace) const override;
-    // Allocates the output for backends whose recorder requires a sized
-    // destination (Qn_K), then records. Other backends ignore the allocator.
-    NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input, ncnn::VkMat& output,
-                                   ncnn::VkCompute& command, const ncnn::Option& opt,
-                                   ncnn::VkAllocator* output_allocator,
-                                   std::vector<ncnn::VkMat>& float8_workspace) const;
+                                   ncnn::VkCompute& command, const ncnn::Option* opt = nullptr) const;
     // Records one column slice of a preallocated fused output buffer. Only the
     // FP8 and Qn_K projection operators expose column offsets.
     NCNN_MOE_NODISCARD bool record_slice(const ncnn::VkMat& input, ncnn::VkMat& output,
                                          ncnn::VkCompute& command,
-                                         uint32_t offset, std::vector<ncnn::VkMat>& float8_workspace) const;
+                                         uint32_t offset) const;
 #endif
 };
 
