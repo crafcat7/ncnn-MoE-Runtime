@@ -76,23 +76,13 @@ public:
     NCNN_MOE_NODISCARD bool record(const MoeCombinePending_vulkan& pending, ncnn::VkMat& output,
                                    ncnn::VkCompute& command, std::vector<ncnn::VkMat>& storage,
                                    uint64_t& uploads) const;
-    // Raw results may have been recorded earlier in this same command. They
-    // are private operands, not published completed DeviceTensors.
-    // Routes are indexed by token with stable CSR insertion; input order and
-    // repeated routes' order are preserved in the floating-point reduction.
+    // Inputs can be views recorded in this command. Preserve the reduction
+    // order of repeated routes and let the command retain its route table.
     NCNN_MOE_NODISCARD bool record_device_inputs(Span<const MoeCombineDeviceInput_vulkan> inputs,
                                                  size_t rows, uint32_t columns, ncnn::VkMat& output,
-                                                 ncnn::VkCompute& command, std::vector<ncnn::VkMat>& storage,
-                                                 const ncnn::VkMat* shared = nullptr,
+                                                 ncnn::VkCompute& command, const ncnn::VkMat* shared = nullptr,
                                                  uint64_t* recorded_dispatches = nullptr) const;
 #endif
-    // Inputs and their route spans must be in the CPU executor's canonical order.
-    // Publication is atomic: false leaves output unchanged.
-    NCNN_MOE_NODISCARD static bool forward(Span<const MoeCombineInput_vulkan> inputs,
-                                           size_t rows, uint32_t columns,
-                                           const ActivationBuffer* shared_host,
-                                           std::shared_ptr<const DeviceTensor_vulkan> shared_device,
-                                           std::shared_ptr<DeviceTensor_vulkan>& output);
     NCNN_MOE_NODISCARD static bool materialize(const DeviceTensor_vulkan& input, ActivationBuffer& output);
 
 private:

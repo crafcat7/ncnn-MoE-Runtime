@@ -8,6 +8,7 @@
 #include "ncnn/moe/compat.h"
 
 #include <algorithm>
+#include <climits>
 #include <new>
 #include <utility>
 #include <vector>
@@ -98,22 +99,16 @@ std::shared_ptr<MoeCombine_vulkan> MoeCombine_vulkan::create(std::shared_ptr<Vul
     bool ok = false;
     try
     {
-        if (create_pipeline(impl.context, moe_combine_shader,
-                            static_cast<int>(sizeof(moe_combine_shader) - 1),
-                            impl.opt, 0, 0, 128, impl.pipeline))
+        ok = create_pipeline(impl.context, moe_combine_shader,
+                             static_cast<int>(sizeof(moe_combine_shader) - 1),
+                             impl.opt, 0, 0, 128, impl.pipeline);
+        // The CSR pipeline also handles single rows if the compact shader is unavailable.
+        const auto& limits = impl.context->device()->info.physicalDeviceProperties().limits;
+        if (ok && limits.maxPerStageDescriptorStorageBuffers >= 5 && limits.maxDescriptorSetStorageBuffers >= 5)
         {
-            ok = true;
-            // The compact shader binds four sources and one output. Limits are cached
-            // device properties; unsupported devices retain the existing GPU CSR plan.
-            const auto& limits = impl.context->device()->info.physicalDeviceProperties().limits;
-            if (limits.maxPerStageDescriptorStorageBuffers >= 5
-                && limits.maxDescriptorSetStorageBuffers >= 5)
-            {
-                if (!create_pipeline(impl.context, moe_combine_single_row_shader,
-                                     static_cast<int>(sizeof(moe_combine_single_row_shader) - 1),
-                                     impl.opt, 0, 0, 128, impl.single_row_pipeline))
-                    ok = false;
-            }
+            (void)create_pipeline(impl.context, moe_combine_single_row_shader,
+                                  static_cast<int>(sizeof(moe_combine_single_row_shader) - 1),
+                                  impl.opt, 0, 0, 128, impl.single_row_pipeline);
         }
     }
     catch (...)
@@ -126,30 +121,6 @@ std::shared_ptr<MoeCombine_vulkan> MoeCombine_vulkan::create(std::shared_ptr<Vul
         return {};
 
     return result;
-}
-
-bool MoeCombine_vulkan::forward(Span<const MoeCombineInput_vulkan> inputs,
-                                size_t rows, uint32_t columns,
-                                const ActivationBuffer* shared_host,
-                                std::shared_ptr<const DeviceTensor_vulkan> shared_device,
-                                std::shared_ptr<DeviceTensor_vulkan>& output)
-{
-    std::shared_ptr<VulkanContext> context;
-    if (shared_device && !shared_device->empty())
-        context = shared_device->context();
-    for (const auto& input : inputs)
-    {
-        if (!input.device || input.device->empty())
-            continue;
-        if (context && context != input.device->context())
-            return false;
-        context = input.device->context();
-    }
-    if (!context)
-        return false;
-
-    const auto prepared = create(std::move(context));
-    return prepared && prepared->combine(inputs, rows, columns, shared_host, std::move(shared_device), output);
 }
 
 bool MoeCombine_vulkan::record_inputs(Span<const MoeCombineInput_vulkan> inputs,
@@ -166,8 +137,7 @@ bool MoeCombine_vulkan::record_inputs(Span<const MoeCombineInput_vulkan> inputs,
     if (inputs.empty() && !has_shared_device && !has_shared_host)
         return false;
 
-    // Keep host uploads stable until all device views have been recorded.
-    temporaries.reserve(temporaries.size() + inputs.size() * 2 + 2);
+    const size_t start = temporaries.size();
     auto& views = d->views;
     views.clear();
     views.reserve(inputs.size());
@@ -175,12 +145,18 @@ bool MoeCombine_vulkan::record_inputs(Span<const MoeCombineInput_vulkan> inputs,
     {
         if (input.device && !input.device->empty())
         {
-            input.device->prepare_read();
-            views.push_back({input.device->value(), input.routes});
+            const auto* value = input.device->value();
+            if (!value || input.device->context() != context)
+                return false;
+            rearm_read(*value);
+            views.push_back({value, input.routes});
             continue;
         }
         if (!input.host)
             return false;
+        // Keep uploaded views stable. A device-only batch needs no staging slots.
+        if (temporaries.size() == start)
+            temporaries.reserve(temporaries.size() + inputs.size() * 2 + 2);
         temporaries.emplace_back();
         auto& staging = temporaries.back();
         temporaries.emplace_back();
@@ -195,8 +171,11 @@ bool MoeCombine_vulkan::record_inputs(Span<const MoeCombineInput_vulkan> inputs,
     ncnn::VkMat shared_mat;
     if (has_shared_device)
     {
-        shared_device->prepare_read();
-        shared_mat = *shared_device->value();
+        const auto* value = shared_device->value();
+        if (!value || shared_device->context() != context)
+            return false;
+        rearm_read(*value);
+        shared_mat = *value;
     }
     else if (has_shared_host)
     {
@@ -209,7 +188,7 @@ bool MoeCombine_vulkan::record_inputs(Span<const MoeCombineInput_vulkan> inputs,
         ++uploads;
     }
 
-    return record_device_inputs(views, rows, columns, combined, cmd, temporaries,
+    return record_device_inputs(views, rows, columns, combined, cmd,
                                 (has_shared_device || has_shared_host) ? &shared_mat : nullptr, nullptr);
 }
 
@@ -225,24 +204,32 @@ bool MoeCombine_vulkan::record(const MoeCombinePending_vulkan& pending, ncnn::Vk
 
 bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vulkan> inputs,
                                              size_t rows, uint32_t columns, ncnn::VkMat& output,
-                                             ncnn::VkCompute& command, std::vector<ncnn::VkMat>& storage,
-                                             const ncnn::VkMat* shared, uint64_t* recorded_dispatches) const
+                                             ncnn::VkCompute& command, const ncnn::VkMat* shared,
+                                             uint64_t* recorded_dispatches) const
 {
+    if (!rows || rows > INT_MAX || !columns || columns > INT_MAX
+        || (shared && (shared == &output || !fp32_matrix(*shared, columns, true) || static_cast<size_t>(shared->h) != rows)))
+        return false;
+    if (recorded_dispatches)
+        *recorded_dispatches = 0;
     if (inputs.empty())
     {
-        if (!shared || shared->empty() || shared->w != static_cast<int>(columns) || shared->h != static_cast<int>(rows))
+        if (!shared)
             return false;
         output = *shared;
-        if (recorded_dispatches)
-            *recorded_dispatches = 0;
         return true;
     }
-    if (shared == nullptr && inputs.size() == 1 && inputs[0].value != nullptr
-        && !inputs[0].value->empty() && rows != 0
-        && inputs[0].value->w == static_cast<int>(columns)
-        && inputs[0].value->elemsize == sizeof(float) && inputs[0].value->elempack == 1
-        && inputs[0].value->dims == 2 && inputs[0].value->h == static_cast<int>(rows)
-        && inputs[0].routes.size() == rows)
+
+    bool single = rows == 1 && d->single_row_pipeline;
+    for (const auto& input : inputs)
+    {
+        if (!input.value || input.value == &output || !fp32_matrix(*input.value, columns, true)
+            || static_cast<size_t>(input.value->h) != input.routes.size())
+            return false;
+        single = single && input.routes.size() == 1 && input.routes.front().token_index == 0;
+    }
+
+    if (!shared && inputs.size() == 1 && inputs.front().value->dims == 2 && inputs.front().routes.size() == rows)
     {
         bool identity = true;
         for (size_t row = 0; row < inputs[0].routes.size(); ++row)
@@ -257,22 +244,19 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
         if (identity)
         {
             output = *inputs[0].value;
-            if (recorded_dispatches)
-                *recorded_dispatches = 0;
             return true;
         }
     }
 
+    // An earlier identity result can still share the expert's storage.
+    if (output.data && (!output.refcount || NCNN_XADD(output.refcount, 0) != 1))
+        output.release();
     output.create(static_cast<int>(columns), static_cast<int>(rows), sizeof(float), d->context->blob_allocator());
     if (output.empty())
         return false;
 
-    const bool single_row = rows == 1 && d->single_row_pipeline
-                            && std::all_of(inputs.begin(), inputs.end(), [](const MoeCombineDeviceInput_vulkan& input) {
-                                   return input.routes.size() == 1 && input.routes.front().token_index == 0;
-                               });
     const uint32_t groups = (columns + 127u) / 128u;
-    if (single_row)
+    if (single)
     {
         ncnn::vk_constant_type constants[12] = {};
         constants[0].u32 = columns;
@@ -281,8 +265,7 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
         // order even if the cache returned the rows in a different order.
         const size_t row_bytes = static_cast<size_t>(columns) * sizeof(float);
         const auto* first_row = inputs.front().value;
-        if (inputs.size() == 8 && first_row && first_row->data && row_bytes
-            && row_bytes <= first_row->data->capacity / 8
+        if (inputs.size() == 8 && row_bytes <= first_row->data->capacity / 8
             && row_bytes <= d->context->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange / 8)
         {
             uint32_t order = 0;
@@ -290,9 +273,7 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
             for (; i < 8; ++i)
             {
                 const auto* src = inputs[i].value;
-                if (!src || src->data != first_row->data || src->dims != 2 || src->h != 1
-                    || src->w != static_cast<int>(columns) || src->elemsize != sizeof(float) || src->elempack != 1
-                    || src->offset % row_bytes || src->offset / row_bytes >= 8)
+                if (src->data != first_row->data || src->offset % row_bytes || src->offset / row_bytes >= 8)
                     break;
                 order |= static_cast<uint32_t>(src->offset / row_bytes) << (3 * i);
                 constants[3 + i].f = inputs[i].routes.front().weight;
@@ -352,8 +333,6 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
 
     // Each wave owns its output buffer. Merge adjacent views of the same
     // allocation without reordering the contributions to any token.
-    if (!columns)
-        return false;
     const size_t range = d->context->device()->info.physicalDeviceProperties().limits.maxStorageBufferRange;
     const size_t row_bytes = static_cast<size_t>(columns) * sizeof(float);
     auto& batches = d->batches;
@@ -365,11 +344,6 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
     {
         const auto& input = inputs[i];
         const auto* value = input.value;
-        if (!value || value->empty() || value->dims != 2 || value->w != static_cast<int>(columns)
-            || value->elemsize != sizeof(float) || value->elempack != 1
-            || static_cast<size_t>(value->h) != input.routes.size())
-            return false;
-
         const bool packed = rows > 1 && value->offset % row_bytes == 0
                             && value->offset <= range && input.routes.size() <= (range - value->offset) / row_bytes;
         if (!packed || prev != value->data)
@@ -426,7 +400,7 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
         table += offsets + 2 * count;
         first = group.end;
     }
-    if (!record_mapped_upload(staging, routes, command, d->opt))
+    if (!record_table(staging, routes, command, d->opt, *d->context))
         return false;
 
     // Keep the descriptor aligned by passing the table offset in words.
@@ -461,8 +435,8 @@ bool MoeCombine_vulkan::record_device_inputs(Span<const MoeCombineDeviceInput_vu
         constants[4].u32 = 0;
         record_dispatch(command, d->pipeline, {*shared, *shared, output}, {1, 1, 0}, constants, groups, height, depth);
     }
-    storage.push_back(staging);
-    storage.push_back(routes);
+    command.retain_buffer(staging);
+    command.retain_buffer(routes);
     if (recorded_dispatches)
         *recorded_dispatches = batches.size() + static_cast<uint64_t>(shared != nullptr);
     return true;
@@ -570,9 +544,12 @@ bool MoeCombine_vulkan::combine(Span<const MoeCombineInput_vulkan> inputs,
     }
     catch (...)
     {
+        (void)slot.command->reset();
         cmd_mutex.unlock();
         throw;
     }
+    if (!ok)
+        (void)slot.command->reset();
     cmd_mutex.unlock();
     return ok;
 }

@@ -499,9 +499,7 @@ NCNN_MOE_NODISCARD ncnn::VkMat aligned_row_view(const ncnn::VkMat& source,
                                                 size_t first_row, size_t rows,
                                                 ncnn::VkCompute& command,
                                                 const ncnn::Option& option,
-                                                const std::shared_ptr<VulkanContext>& context,
-                                                std::vector<ncnn::VkMat>& retained,
-                                                size_t reserve_size = 0);
+                                                const std::shared_ptr<VulkanContext>& context);
 
 NCNN_MOE_NODISCARD bool record_row_copy(const ncnn::VkMat& source, ncnn::VkMat& destination,
                                         ncnn::VkCompute& command, const ncnn::Option& option);
@@ -509,8 +507,10 @@ NCNN_MOE_NODISCARD bool record_row_copy(const ncnn::VkMat& source, ncnn::VkMat& 
 inline const ncnn::VkMat& bind_host_in(ncnn::VkMat& staging)
 {
     staging.allocator->flush(staging.data);
-    staging.data->access_flags = VK_ACCESS_HOST_WRITE_BIT;
-    staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+    // Submission makes the flushed writes visible. Track device dependencies
+    // starting with the first consumer of this upload.
+    staging.data->access_flags = 0;
+    staging.data->stage_flags = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     return staging;
 }
 
@@ -576,6 +576,17 @@ bool prepare_staging_batch(ncnn::VkMat& buf, size_t rows, uint32_t cols,
 
 bool record_mapped_upload(ncnn::VkMat& staging, ncnn::VkMat& dst,
                           ncnn::VkCompute& cmd, const ncnn::Option& opt);
+
+// Small read-only tables can stay in staging on unified memory.
+NCNN_MOE_NODISCARD inline bool record_table(ncnn::VkMat& staging, ncnn::VkMat& dst, ncnn::VkCompute& cmd,
+                                            const ncnn::Option& opt, const VulkanContext& context)
+{
+    if (!context.support_direct_host_buffer(staging.buffer_capacity()))
+        return record_mapped_upload(staging, dst, cmd, opt);
+
+    dst = bind_host_in(staging);
+    return true;
+}
 
 bool record_mapped_act_upload(ncnn::VkMat& staging, ncnn::VkMat& dst,
                               ncnn::VkCompute& cmd, ncnn::VulkanDevice* device,

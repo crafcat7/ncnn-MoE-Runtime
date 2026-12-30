@@ -42,7 +42,6 @@ public:
     std::vector<ncnn::VkMat> slots;
     Span<const Output> pending;
     size_t committed = 0;
-    std::vector<ncnn::VkMat> storage;
     size_t rows = 0;
     uint32_t input_columns = 0;
     uint32_t output_columns = 0;
@@ -57,7 +56,6 @@ public:
         input_staging.release();
         combined.release();
         download.release();
-        storage.clear();
         recording = false;
     }
 };
@@ -228,7 +226,7 @@ bool ResidentFfnRegion_vulkan::submit(Span<const Output> outputs, ncnn::VkComput
     if (last)
     {
         if (!d->combiner->record_device_inputs(d->inputs, d->rows, d->output_columns, d->combined,
-                                               command, d->storage, nullptr, &dispatches)
+                                               command, nullptr, &dispatches)
             || d->combined.empty() || d->combined.w != static_cast<int>(d->output_columns)
             || d->combined.h != static_cast<int>(d->rows))
             return d->reject_wave();

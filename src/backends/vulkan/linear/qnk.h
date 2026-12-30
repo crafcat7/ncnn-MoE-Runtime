@@ -173,7 +173,6 @@ public:
     void record_swiglu(const PhaseScratch& ps, ncnn::VkCompute& command) const;
     NCNN_MOE_NODISCARD bool record_down(const ncnn::VkMat& input, const PhaseScratch& ps,
                                         ncnn::VkMat& output, ncnn::VkCompute& command,
-                                        std::vector<ncnn::VkMat>& workspace,
                                         const ncnn::VkMat* res = nullptr,
                                         bool* res_fused = nullptr,
                                         const ncnn::VkMat* router_logits = nullptr) const;

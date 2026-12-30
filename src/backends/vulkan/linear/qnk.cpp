@@ -2175,7 +2175,6 @@ void QnkExpert_vulkan::record_swiglu(const PhaseScratch& ps, ncnn::VkCompute& co
 
 bool QnkExpert_vulkan::record_down(const ncnn::VkMat& input, const PhaseScratch& ps,
                                    ncnn::VkMat& output, ncnn::VkCompute& command,
-                                   std::vector<ncnn::VkMat>& workspace,
                                    const ncnn::VkMat* res,
                                    bool* res_fused,
                                    const ncnn::VkMat* precomputed_router_logits) const
@@ -2204,7 +2203,7 @@ bool QnkExpert_vulkan::record_down(const ncnn::VkMat& input, const PhaseScratch&
         logits.create(1, rows, sizeof(float), 1, alloc);
         if (logits.empty())
             return false;
-        workspace.push_back(logits);
+        command.retain_buffer(logits);
         implementation.router_gate->record(input, logits, command);
     }
 
@@ -2220,21 +2219,21 @@ bool QnkExpert_vulkan::record_down(const ncnn::VkMat& input, const PhaseScratch&
         constants[3].u32 = 0;
         record_dispatch(command, implementation.q8_gated_pipe,
                         {ps.intermediate_gpu, down.quantized, down.bias, output, logits},
-                        {1, 0, 0, 0, 1}, constants, (down.output_columns + 3) / 4);
+                        {1, 1, 1, 0, 1}, constants, (down.output_columns + 3) / 4);
         return true;
     }
 
     ncnn::VkMat unscaled(static_cast<int>(down.output_columns), rows, sizeof(float), 1, alloc);
     if (unscaled.empty())
         return false;
-    workspace.push_back(unscaled);
+    command.retain_buffer(unscaled);
     implementation.down->record(ps.intermediate_gpu, unscaled, command);
     ncnn::vk_constant_type constants[3];
     constants[0].u32 = down.output_columns;
     constants[1].u32 = ps.rows;
     constants[2].f = 0.f;
     record_pipeline(command, implementation.router_gate_pipe.get(), {unscaled, output, logits},
-                    {}, constants, static_cast<int>(down.output_columns), rows);
+                    {1, 0, 1}, constants, static_cast<int>(down.output_columns), rows);
     return true;
 }
 
@@ -2249,7 +2248,7 @@ bool QnkExpert_vulkan::record(const ncnn::VkMat& input, ncnn::VkMat& output,
     if (!record_gate_up(input, ps, command, workspace, packed))
         return false;
     record_swiglu(ps, command);
-    return record_down(input, ps, output, command, workspace, res, res_fused, router_logits);
+    return record_down(input, ps, output, command, res, res_fused, router_logits);
 }
 
 bool QnkExpert_vulkan::forward_batch(Span<const QnkExpert_vulkan*> experts,
@@ -2360,39 +2359,25 @@ bool QnkExpert_vulkan::forward_batch(Span<const QnkExpert_vulkan*> experts,
         const size_t descriptor_alignment = std::max<size_t>(4, first_expert.vulkan_context->device()->info.buffer_offset_alignment());
         const bool align_output_rows = experts.size() > 1
                                        && (static_cast<size_t>(output_columns) * output_gpu.elemsize) % descriptor_alignment != 0;
-        const size_t workspace_count = first_expert.up ? 4u : 3u;
         std::vector<ncnn::VkMat> workspace;
-        if (experts.size() > workspace.max_size() / workspace_count)
-            return false;
-        workspace.reserve(experts.size() * workspace_count);
-
-        std::vector<ncnn::VkMat> aligned_inputs;
 
         row_offset = 0;
         for (size_t index = 0; index < experts.size(); ++index)
         {
             const size_t rows = inputs[index]->rows();
             ncnn::VkMat input_view = aligned_row_view(input_gpu, shared_input ? 0 : row_offset, rows, command,
-                                                      first_gate.option, first_expert.vulkan_context,
-                                                      aligned_inputs, experts.size());
-            ncnn::VkMat output_view = row_view(output_gpu, row_offset, rows);
+                                                      first_gate.option, first_expert.vulkan_context);
+            ncnn::VkMat output_view = align_output_rows
+                                          ? ncnn::VkMat(output_gpu.w, static_cast<int>(rows), output_gpu.elemsize, output_gpu.allocator)
+                                          : row_view(output_gpu, row_offset, rows);
             if (input_view.empty() || output_view.empty())
                 return false;
-            if (align_output_rows)
-            {
-                ncnn::VkMat aligned_output;
-                aligned_output.create(output_view.w, output_view.h, output_view.elemsize,
-                                      first_expert.vulkan_context->blob_allocator());
-                if (aligned_output.empty())
-                    return false;
-                output_view = aligned_output;
-                workspace.push_back(aligned_output);
-            }
 
             if (!experts[index]->record(input_view, output_view, command, workspace))
                 return false;
             if (align_output_rows)
             {
+                command.retain_buffer(output_view);
                 ncnn::VkMat destination = row_view(output_gpu, row_offset, rows);
                 if (!record_row_copy(output_view, destination, command, first_gate.option))
                     return false;
@@ -2487,7 +2472,6 @@ bool QnkExpert_vulkan::forward(const ActivationBuffer& input, ActivationBuffer& 
             return false;
 
         std::vector<ncnn::VkMat> workspace;
-        workspace.reserve(implementation.up ? 3u : 2u);
         if (!record(input_gpu, output_gpu, command, workspace))
             return false;
 

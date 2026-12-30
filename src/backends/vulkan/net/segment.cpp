@@ -677,7 +677,7 @@ public:
             ncnn::VkMat view;
             if (groups > 1)
             {
-                view = aligned_row_view(normalized_attention, first, count, command, d->option, d->context, storage);
+                view = aligned_row_view(normalized_attention, first, count, command, d->option, d->context);
                 if (view.empty()) return fail("cannot bind Vulkan Session rows");
             }
             const auto& source = groups == 1 ? normalized_attention : view;
@@ -796,7 +796,7 @@ public:
 
         if (logits_staging.h == 1 && input.h > 1)
         {
-            input = aligned_row_view(input, input.h - 1, 1, command, d->option, d->context, storage);
+            input = aligned_row_view(input, input.h - 1, 1, command, d->option, d->context);
             if (input.empty())
             {
                 error = "cannot bind final Vulkan hidden row";

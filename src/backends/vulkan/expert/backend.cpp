@@ -2281,7 +2281,7 @@ void VulkanExpertBackend::WorkItem::clear_references() noexcept
                     + outputs.capacity() * sizeof(ActivationBuffer*)
                     + route_offsets.capacity() * sizeof(uint32_t)
                     + tile_groups.capacity() * sizeof(TileGroup) + tile_slices.capacity() * sizeof(TileSlice)
-                    + (device.storage.capacity() + device.views.capacity()) * sizeof(ncnn::VkMat)
+                    + (storage.capacity() + device.views.capacity()) * sizeof(ncnn::VkMat)
                     + device.phases.capacity() * sizeof(QnkExpert_vulkan::PhaseScratch)
                     + device.results.capacity() * sizeof(ResidentFfnRegion_vulkan::Output)
                     + planned.capacity() * sizeof(ExpertStatus)

@@ -1634,10 +1634,6 @@ bool Float8Expert_vulkan::forward_batch(Span<const Float8Expert_vulkan*> experts
         const size_t descriptor_alignment = std::max<size_t>(4, first.vulkan_context->device()->info.buffer_offset_alignment());
         const bool align_output_rows = experts.size() > 1
                                        && (static_cast<size_t>(output_columns) * sizeof(float)) % descriptor_alignment != 0;
-        std::vector<ncnn::VkMat> aligned_inputs;
-        std::vector<ncnn::VkMat> aligned_outputs(align_output_rows ? experts.size() : 0);
-        std::vector<ncnn::VkMat> workspace;
-        workspace.reserve(experts.size() * 4);
 
         row_offset = 0;
         for (size_t index = 0; index < experts.size(); ++index)
@@ -1649,18 +1645,12 @@ bool Float8Expert_vulkan::forward_batch(Span<const Float8Expert_vulkan*> experts
 
             ncnn::VkMat input_view = aligned_row_view(input_gpu, shared_input ? 0 : row_offset, rows,
                                                       command, first_gate.option,
-                                                      first.vulkan_context, aligned_inputs, experts.size());
-            ncnn::VkMat output_view = row_view(output_gpu, row_offset, rows);
+                                                      first.vulkan_context);
+            ncnn::VkMat output_view = align_output_rows
+                                          ? ncnn::VkMat(output_gpu.w, static_cast<int>(rows), output_gpu.elemsize, output_gpu.allocator)
+                                          : row_view(output_gpu, row_offset, rows);
             if (input_view.empty() || output_view.empty())
                 return false;
-            if (align_output_rows)
-            {
-                aligned_outputs[index].create(output_view.w, output_view.h, output_view.elemsize,
-                                              first.vulkan_context->blob_allocator());
-                output_view = aligned_outputs[index];
-                if (output_view.empty())
-                    return false;
-            }
 
             ncnn::VkMat gate_gpu, quantized;
             ncnn::VkMat up_gpu(static_cast<int>(expert.up->d->output_columns), static_cast<int>(rows), sizeof(float),
@@ -1672,11 +1662,12 @@ bool Float8Expert_vulkan::forward_batch(Span<const Float8Expert_vulkan*> experts
             record_float8_quantize(gate.swiglu_quantize_pipeline, up_gpu, gate_gpu, gate.output_columns,
                                    static_cast<uint32_t>(rows), command, limit);
             down.record_projection(gate_gpu, output_view, static_cast<uint32_t>(rows), command);
-            workspace.push_back(gate_gpu);
-            workspace.push_back(up_gpu);
+            command.retain_buffer(gate_gpu);
+            command.retain_buffer(up_gpu);
 
             if (align_output_rows)
             {
+                command.retain_buffer(output_view);
                 ncnn::VkMat destination = row_view(output_gpu, row_offset, rows);
                 if (!record_row_copy(output_view, destination, command, first_gate.option))
                     return false;

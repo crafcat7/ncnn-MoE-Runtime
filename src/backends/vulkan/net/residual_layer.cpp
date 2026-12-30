@@ -258,7 +258,6 @@ public:
     void clear()
     {
         pending_dispatches = 0;
-        cached.storage.clear();
         cached.results.clear();
         normalized.reset();
         shared.reset();
@@ -367,13 +366,14 @@ bool GatedResidualWorkspace_vulkan::try_cached(const CompiledLayerPlan& layer, c
         return false;
 
     const auto* input = d->normalized->value();
-    if (!input || input->dims != 2 || input->h != 1
-        || (input->buffer_offset() & 15u) || input->elempack != 1 || input->elemsize != sizeof(float))
+    const uint32_t width = d->normalized->columns();
+    const auto* shared = d->shared ? d->shared->value() : nullptr;
+    if (!input || input->h != 1 || !fp32_matrix(*input, width) || (input->buffer_offset() & 15u)
+        || (d->shared && !shared))
         return false;
 
     auto& work = d->cached;
     auto& pins = d->pins;
-    const uint32_t width = d->normalized->columns();
     backend->mutex.lock();
     if (backend->foreground_depth && backend->execution_pending.empty())
     {
@@ -420,16 +420,16 @@ bool GatedResidualWorkspace_vulkan::try_cached(const CompiledLayerPlan& layer, c
         uint64_t dispatches = 0;
         uint64_t combine = 0;
         ncnn::VkMat output;
-        d->normalized->prepare_read();
-        if (d->shared) d->shared->prepare_read();
+        rearm_read(*input);
+        if (shared) rearm_read(*shared);
         if ((!slot.command_used || cmd.reset() == 0)
             && backend->record_grouped(work, pins, *input, cmd, dispatches) && dispatches)
         {
             MoeCombineDeviceInput_vulkan views[VulkanExpertBackend::group_size];
             for (size_t i = 0; i < batches.size(); ++i)
                 views[i] = {&work.results[i].value, batches[i].routes};
-            if (d->combiner->record_device_inputs({views, batches.size()}, 1, width, output, cmd, work.storage,
-                                                  d->shared ? d->shared->value() : nullptr, &combine))
+            if (d->combiner->record_device_inputs({views, batches.size()}, 1, width, output, cmd,
+                                                  shared, &combine))
             {
                 d->combined = std::move(output);
                 d->pending_dispatches = dispatches + combine;
@@ -440,7 +440,6 @@ bool GatedResidualWorkspace_vulkan::try_cached(const CompiledLayerPlan& layer, c
         if (!d->recording.valid())
         {
             (void)cmd.reset();
-            work.storage.clear();
             work.phases.clear();
             work.views.clear();
             work.results.clear();
@@ -1347,7 +1346,7 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 {
                     if (mat->empty())
                         continue;
-                    *mat = aligned_row_view(*mat, tokens.size() - 1, 1, cmd, impl.opt, impl.context, buffers);
+                    *mat = aligned_row_view(*mat, tokens.size() - 1, 1, cmd, impl.opt, impl.context);
                     if (mat->empty())
                         return fail("final FFN row");
                 }

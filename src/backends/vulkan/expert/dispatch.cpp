@@ -30,18 +30,6 @@
 namespace ncnn {
 namespace moe {
 
-// The transfer slot owns these 32-bit tables until the submission completes.
-// On UMA the shader can read small tables directly from the staging buffer.
-static bool record_routes(ncnn::VkMat& staging, ncnn::VkMat& dst, ncnn::VkCompute& cmd,
-                          const ncnn::Option& opt, const VulkanContext& context)
-{
-    if (!context.support_direct_host_buffer(staging.buffer_capacity()))
-        return record_mapped_upload(staging, dst, cmd, opt);
-
-    dst = bind_host_in(staging);
-    return true;
-}
-
 // A shared decode row needs validation only. Otherwise write the row map
 // directly into the transfer slot used by gather or the indexed projection.
 bool VulkanExpertBackend::WorkItem::prepare_rows(Span<const Selection> selected, size_t available,
@@ -81,7 +69,7 @@ bool VulkanExpertBackend::WorkItem::prepare_rows(Span<const Selection> selected,
 bool VulkanExpertBackend::forward_batch(WorkItem& work, Span<const Selection> selected)
 {
     const auto& requests = work.requests;
-    auto& workspace = work.device.storage;
+    auto& workspace = work.storage;
     auto& outputs = work.device.results;
     if (selected.empty())
         return true;
@@ -311,23 +299,25 @@ bool VulkanExpertBackend::forward_batch(WorkItem& work, Span<const Selection> se
     bool region_downloaded = false;
     Mutex& command_mutex = context->command_mutex();
     command_mutex.lock();
-    const bool command_ok = [&]() -> bool {
-        ncnn::VkCompute& cmd = *slot.command;
-        if (slot.command_used && cmd.reset() != 0)
-            return false;
-        slot.command_used = true;
+    ncnn::VkCompute& cmd = *slot.command;
+    bool command_ok = false;
+    try
+    {
+        command_ok = [&]() -> bool {
+            if (slot.command_used && cmd.reset() != 0)
+                return false;
+            slot.command_used = true;
 
-        ncnn::VkMat input_gpu;
-        ncnn::VkMat input_rows_gpu;
-        ncnn::VkMat region_input;
-        ncnn::VkMat output_gpu;
-        ncnn::VkMat expert_ids_gpu;
-        ncnn::VkMat expert_row_offsets_gpu;
-        ncnn::VkMat intermediate_gpu;
-        if (align_output_rows || region)
-            outputs.resize(selected.size());
+            ncnn::VkMat input_gpu;
+            ncnn::VkMat input_rows_gpu;
+            ncnn::VkMat region_input;
+            ncnn::VkMat output_gpu;
+            ncnn::VkMat expert_ids_gpu;
+            ncnn::VkMat expert_row_offsets_gpu;
+            ncnn::VkMat intermediate_gpu;
+            if (align_output_rows || region)
+                outputs.resize(selected.size());
 
-        const bool inner_ok = [&]() -> bool {
             if (use_device_input)
             {
                 if (region)
@@ -343,14 +333,13 @@ bool VulkanExpertBackend::forward_batch(WorkItem& work, Span<const Selection> se
 
                 if (shared_single_row)
                 {
-                    input_gpu = aligned_row_view(*retained_value, 0, 1, cmd, option,
-                                                 context, workspace, selected.size());
+                    input_gpu = aligned_row_view(*retained_value, 0, 1, cmd, option, context);
                     if (input_gpu.empty())
                         return false;
                 }
                 else
                 {
-                    if (!record_routes(slot.upload, input_rows_gpu, cmd, option, *context))
+                    if (!record_table(slot.upload, input_rows_gpu, cmd, option, *context))
                         return false;
                     input_gpu.create(static_cast<int>(input_columns), static_cast<int>(total_rows),
                                      sizeof(float), context->blob_allocator());
@@ -387,10 +376,10 @@ bool VulkanExpertBackend::forward_batch(WorkItem& work, Span<const Selection> se
 
             if (use_indexed)
             {
-                if (!record_routes(slot.expert_slots, expert_ids_gpu, cmd, option, *context))
+                if (!record_table(slot.expert_slots, expert_ids_gpu, cmd, option, *context))
                     return false;
                 if (tiled
-                    && !record_routes(slot.expert_row_offsets, expert_row_offsets_gpu, cmd, option, *context))
+                    && !record_table(slot.expert_row_offsets, expert_row_offsets_gpu, cmd, option, *context))
                     return false;
 
                 intermediate_gpu.create(static_cast<int>(first_intermediate_columns),
@@ -472,8 +461,7 @@ bool VulkanExpertBackend::forward_batch(WorkItem& work, Span<const Selection> se
                     const uint32_t intermediate_columns = expert.down->d->input_columns;
 
                     ncnn::VkMat input_view = aligned_row_view(input_gpu, shared_single_row ? 0 : row_offset,
-                                                              request.rows(), cmd, option,
-                                                              context, workspace, selected.size());
+                                                              request.rows(), cmd, option, context);
                     ncnn::VkMat output_view = row_view(output_gpu, row_offset, request.rows());
                     if (input_view.empty() || output_view.empty())
                         return false;
@@ -543,9 +531,9 @@ bool VulkanExpertBackend::forward_batch(WorkItem& work, Span<const Selection> se
                 ncnn::VkMat route_offsets_gpu;
                 ncnn::VkMat route_rows_gpu;
                 ncnn::VkMat route_weights_gpu;
-                if (!record_routes(slot.route_offsets, route_offsets_gpu, cmd, option, *context)
-                    || !record_routes(slot.route_rows, route_rows_gpu, cmd, option, *context)
-                    || !record_routes(slot.route_weights, route_weights_gpu, cmd, option, *context))
+                if (!record_table(slot.route_offsets, route_offsets_gpu, cmd, option, *context)
+                    || !record_table(slot.route_rows, route_rows_gpu, cmd, option, *context)
+                    || !record_table(slot.route_weights, route_weights_gpu, cmd, option, *context))
                     return false;
 
                 if (!route_aggregation_pipeline
@@ -607,14 +595,17 @@ bool VulkanExpertBackend::forward_batch(WorkItem& work, Span<const Selection> se
 
             return true;
         }();
-        if (!inner_ok)
-        {
-            (void)cmd.reset();
-            if (region)
-                region->abort_wave();
-        }
-        return inner_ok;
-    }();
+    }
+    catch (...)
+    {
+        command_ok = false;
+    }
+    if (!command_ok)
+    {
+        (void)cmd.reset();
+        if (region)
+            region->abort_wave();
+    }
     // Retain host capacity only. Release every device view under the allocator lock.
     outputs.clear();
     workspace.clear();
@@ -1016,12 +1007,12 @@ bool VulkanExpertBackend::record_indexed(WorkItem& work, Span<const Selection> s
     // The selected experts pin the weight windows through submit or reset.
     auto& cmd = *slot.command;
     ncnn::VkMat table;
-    if (!record_routes(slot.expert_slots, table, cmd, first.option, *context))
+    if (!record_table(slot.expert_slots, table, cmd, first.option, *context))
         return true;
-    work.device.storage.push_back(table);
-    work.device.storage.push_back(ps.intermediate_gpu);
+    work.storage.push_back(table);
+    work.storage.push_back(ps.intermediate_gpu);
     if (separate && ps.gate_gpu.data != output.data)
-        work.device.storage.push_back(ps.gate_gpu);
+        work.storage.push_back(ps.gate_gpu);
 
     const auto& gate = separate ? ps.gate_gpu : ps.intermediate_gpu;
     for (size_t i = 0; i < groups.size(); ++i)
@@ -1075,7 +1066,7 @@ bool VulkanExpertBackend::record_indexed(WorkItem& work, Span<const Selection> s
 bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Selection> selected)
 {
     const auto& requests = work.requests;
-    auto& workspace = work.device.storage;
+    auto& workspace = work.storage;
     auto& outputs = work.device.results;
     if (selected.empty())
         return true;
@@ -1137,6 +1128,7 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
     uint64_t int4_dispatches = 0;
     size_t plain_qnk = 0;
 
+    const uint32_t max_rows = context->device()->info.max_workgroup_count_y();
     for (const Selection& selection : selected)
     {
         if (selection.request_index >= requests.size() || !valid_entry(selection.entry.get()))
@@ -1159,7 +1151,7 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
         if (!request.output || (!region && !request.device_output) || !request.rows()
             || request.columns() != input_columns || expert_ctx != context
             || expert_in != input_columns || expert_out != output_columns
-            || request.rows() > context->device()->info.max_workgroup_count_y()
+            || request.rows() > max_rows
             || request.rows() > static_cast<size_t>(std::numeric_limits<int>::max()) - total_rows)
             return false;
 
@@ -1196,20 +1188,23 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
 
     Mutex& command_mutex = context->command_mutex();
     command_mutex.lock();
-    const bool wave_ok = [&]() -> bool {
-        if (slot.command_used && slot.command->reset() != 0)
-            return false;
-        slot.command_used = true;
-        ncnn::VkCompute& cmd = *slot.command;
+    ncnn::VkCompute& cmd = *slot.command;
+    bool wave_ok = false;
+    try
+    {
+        wave_ok = [&]() -> bool {
+            if (slot.command_used && cmd.reset() != 0)
+                return false;
+            slot.command_used = true;
 
-        ncnn::VkMat region_input;
-        ncnn::VkMat rows_gpu;
-        ncnn::VkMat input_gpu;
-        outputs.resize(selected.size());
+            ncnn::VkMat region_input;
+            ncnn::VkMat rows_gpu;
+            ncnn::VkMat input_gpu;
+            outputs.resize(selected.size());
 
-        bool uploaded = false;
-        bool downloaded = false;
-        const bool inner_ok = [&]() -> bool {
+            bool uploaded = false;
+            bool downloaded = false;
+
             if (region)
             {
                 if (!region->record_input(region_input, cmd, option, uploaded))
@@ -1223,7 +1218,7 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
 
             if (shared_single_row)
             {
-                input_gpu = aligned_row_view(*source, 0, 1, cmd, option, context, workspace, selected.size());
+                input_gpu = aligned_row_view(*source, 0, 1, cmd, option, context);
                 if (input_gpu.empty())
                     return false;
             }
@@ -1233,7 +1228,7 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
                     && !create_pipeline(context, expert_gather_shader, static_cast<int>(sizeof(expert_gather_shader) - 1),
                                         option, 0, 0, 128, input_gather_pipeline))
                     return false;
-                if (!record_routes(slot.upload, rows_gpu, cmd, option, *context))
+                if (!record_table(slot.upload, rows_gpu, cmd, option, *context))
                     return false;
                 input_gpu.create(static_cast<int>(input_columns), static_cast<int>(total_rows),
                                  sizeof(float), context->blob_allocator());
@@ -1266,8 +1261,6 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
                 {
                     const auto& request = requests[selected[i].request_index];
                     auto& result = outputs[i];
-                    result.index = request.region_index;
-                    result.routes = request.device_routes;
                     result.value = row_view(wave_output_storage, first_row, request.rows());
                     interleaved += selected[i].entry->qnk_operation->d->interleave_gate_up_rows;
                     first_row += request.rows();
@@ -1276,20 +1269,8 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
 
             uint64_t grouped = 0;
             // A one-expert decode wave uses the same reduction as a cache hit.
-            if (shared_single_row && plain)
-            {
-                if (!record_grouped(work.device, selected, input_gpu, cmd, grouped))
-                    return false;
-                if (grouped && region)
-                {
-                    for (size_t i = 0; i < selected.size(); ++i)
-                    {
-                        const auto& request = requests[selected[i].request_index];
-                        outputs[i].index = request.region_index;
-                        outputs[i].routes = request.device_routes;
-                    }
-                }
-            }
+            if (shared_single_row && plain && !record_grouped(work.device, selected, input_gpu, cmd, grouped))
+                return false;
             if (indexed)
             {
                 // Mixed IQ layouts share a single gathered input across their gate passes.
@@ -1309,29 +1290,26 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
                 dispatches = grouped;
             else if (phased_qnk)
             {
-                static const size_t phased_chunk_size = 64;
-                auto& chunk_inputs = work.device.views;
-                auto& chunk_scratches = work.device.phases;
+                const size_t chunk_size = std::min<size_t>(64, selected.size());
+                auto& views = work.device.views;
+                auto& phases = work.device.phases;
+                views.resize(chunk_size);
+                phases.resize(chunk_size);
 
-                for (size_t chunk_start = 0; chunk_start < selected.size(); chunk_start += phased_chunk_size)
+                for (size_t chunk_start = 0; chunk_start < selected.size(); chunk_start += chunk_size)
                 {
-                    const size_t chunk_end = std::min(selected.size(), chunk_start + phased_chunk_size);
-                    const size_t chunk_count = chunk_end - chunk_start;
-                    chunk_inputs.resize(chunk_count);
-                    chunk_scratches.resize(chunk_count);
+                    const size_t chunk_count = std::min(chunk_size, selected.size() - chunk_start);
 
                     for (size_t local = 0; local < chunk_count; ++local)
                     {
                         const Selection& selection = selected[chunk_start + local];
                         const auto& request = requests[selection.request_index];
-                        auto& input_view = chunk_inputs[local];
+                        auto& input_view = views[local];
                         input_view = aligned_row_view(input_gpu, shared_single_row ? 0 : offset, request.rows(),
-                                                      cmd, option, context, workspace, selected.size());
+                                                      cmd, option, context);
                         auto& result = outputs[chunk_start + local];
                         if (wave_output_storage.empty())
                         {
-                            result.index = request.region_index;
-                            result.routes = request.device_routes;
                             result.value.create(static_cast<int>(output_columns), static_cast<int>(request.rows()),
                                                 sizeof(float), context->blob_allocator());
                         }
@@ -1344,20 +1322,20 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
                     for (size_t local = 0; local < chunk_count; ++local)
                     {
                         const Selection& selection = selected[chunk_start + local];
-                        if (!selection.entry->qnk_operation->record_gate_up(chunk_inputs[local], chunk_scratches[local],
+                        if (!selection.entry->qnk_operation->record_gate_up(views[local], phases[local],
                                                                             cmd, workspace))
                             return false;
                     }
                     for (size_t local = 0; local < chunk_count; ++local)
                     {
                         const Selection& selection = selected[chunk_start + local];
-                        selection.entry->qnk_operation->record_swiglu(chunk_scratches[local], cmd);
+                        selection.entry->qnk_operation->record_swiglu(phases[local], cmd);
                     }
                     for (size_t local = 0; local < chunk_count; ++local)
                     {
                         const Selection& selection = selected[chunk_start + local];
-                        if (!selection.entry->qnk_operation->record_down(chunk_inputs[local], chunk_scratches[local],
-                                                                         outputs[chunk_start + local].value, cmd, workspace))
+                        if (!selection.entry->qnk_operation->record_down(views[local], phases[local],
+                                                                         outputs[chunk_start + local].value, cmd))
                             return false;
                     }
                 }
@@ -1369,10 +1347,8 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
                     const auto& selection = selected[i];
                     const auto& request = requests[selection.request_index];
                     auto& result = outputs[i];
-                    result.index = request.region_index;
-                    result.routes = request.device_routes;
                     ncnn::VkMat input_view = aligned_row_view(input_gpu, shared_single_row ? 0 : offset,
-                                                              request.rows(), cmd, option, context, workspace, selected.size());
+                                                              request.rows(), cmd, option, context);
                     if (input_view.empty())
                         return false;
 
@@ -1405,7 +1381,14 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
 
             if (region)
             {
-                if (!region->submit(outputs, cmd, option, downloaded)) return false;
+                for (size_t i = 0; i < selected.size(); ++i)
+                {
+                    const auto& request = requests[selected[i].request_index];
+                    outputs[i].index = request.region_index;
+                    outputs[i].routes = request.device_routes;
+                }
+                if (!region->submit(outputs, cmd, option, downloaded))
+                    return false;
             }
             else
             {
@@ -1426,14 +1409,17 @@ bool VulkanExpertBackend::forward_device_batch(WorkItem& work, Span<const Select
             ++state.compute_submissions;
             return true;
         }();
-        if (!inner_ok)
-        {
-            (void)cmd.reset();
-            if (region)
-                region->abort_wave();
-        }
-        return inner_ok;
-    }();
+    }
+    catch (...)
+    {
+        wave_ok = false;
+    }
+    if (!wave_ok)
+    {
+        (void)cmd.reset();
+        if (region)
+            region->abort_wave();
+    }
     work.device.views.clear();
     work.device.phases.clear();
     work.tile_groups.clear();

@@ -776,13 +776,6 @@ bool MoeCombine_vulkan::combine(Span<const MoeCombineInput_vulkan>, size_t, uint
     return false;
 }
 
-bool MoeCombine_vulkan::forward(Span<const MoeCombineInput_vulkan>, size_t, uint32_t,
-                                const ActivationBuffer*, std::shared_ptr<const DeviceTensor_vulkan>,
-                                std::shared_ptr<DeviceTensor_vulkan>&)
-{
-    return false;
-}
-
 bool MoeCombine_vulkan::materialize(const DeviceTensor_vulkan&, ActivationBuffer&)
 {
     return false;

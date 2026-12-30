@@ -151,9 +151,7 @@ ncnn::VkMat aligned_row_view(const ncnn::VkMat& source,
                              size_t first_row, size_t rows,
                              ncnn::VkCompute& command,
                              const ncnn::Option& option,
-                             const std::shared_ptr<VulkanContext>& context,
-                             std::vector<ncnn::VkMat>& retained,
-                             size_t reserve_size)
+                             const std::shared_ptr<VulkanContext>& context)
 {
     // Storage descriptors may require stricter offset alignment than row byte stride.
     ncnn::VkMat view = row_view(source, first_row, rows);
@@ -162,14 +160,10 @@ ncnn::VkMat aligned_row_view(const ncnn::VkMat& source,
         return view;
     if (view.buffer_offset() % 4 != 0 || view.buffer_capacity() % 4 != 0)
         return {};
-    if (retained.capacity() == 0 && reserve_size != 0)
-        retained.reserve(reserve_size);
 
     ncnn::VkMat aligned;
     command.record_clone(view, aligned, option);
-    if (aligned.empty())
-        return {};
-    retained.push_back(aligned);
+    command.retain_buffer(aligned);
     return aligned;
 }
 

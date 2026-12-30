@@ -299,7 +299,6 @@ private:
     // Cached decode records into the caller's command without a submission.
     struct DeviceWork
     {
-        std::vector<ncnn::VkMat> storage;
         std::vector<ncnn::VkMat> views;
         std::vector<QnkExpert_vulkan::PhaseScratch> phases;
         std::vector<ResidentFfnRegion_vulkan::Output> results;
@@ -332,6 +331,7 @@ private:
         std::vector<uint32_t> route_offsets;
         std::vector<TileGroup> tile_groups;
         std::vector<TileSlice> tile_slices;
+        std::vector<ncnn::VkMat> storage;
         DeviceWork device;
         std::vector<ExpertStatus> planned;
         std::vector<ExpertStatus> final;
