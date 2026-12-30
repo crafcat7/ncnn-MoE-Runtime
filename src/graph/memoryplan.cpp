@@ -18,22 +18,29 @@
 namespace ncnn {
 namespace moe {
 
-std::map<uint32_t, GpuResourceRequest> ModelGraphMemoryPlan::requests(uint32_t sessions) const
+void ModelGraphMemoryPlan::requests(uint32_t sessions, std::vector<GraphMemoryRequest>& out) const
 {
     sessions = std::max(1u, sessions);
-    std::map<uint32_t, GpuResourceRequest> requests;
+    out.clear();
+    const auto request = [&](uint32_t device) -> GpuResourceRequest& {
+        auto it = std::lower_bound(out.begin(), out.end(), device, [](const GraphMemoryRequest& a, uint32_t b) {
+            return a.device_index < b;
+        });
+        if (it == out.end() || it->device_index != device)
+            it = out.insert(it, GraphMemoryRequest{device, {}});
+        return it->size;
+    };
     for (const GraphMemoryDevice& device : prefill.devices)
-        requests[device.device_index].workspace_size = device.peak_size;
+        request(device.device_index).workspace_size = device.peak_size;
     for (const GraphMemoryDevice& device : decode.devices)
     {
         // Decode includes every sequence. Divide the peak before charging each session.
         const uint64_t per_session = device.peak_size / sessions + (device.peak_size % sessions != 0);
-        auto& workspace = requests[device.device_index].workspace_size;
+        auto& workspace = request(device.device_index).workspace_size;
         workspace = std::max(workspace, per_session);
     }
     for (const GraphMemoryDevice& device : session_state)
-        requests[device.device_index].session_state_size = device.peak_size;
-    return requests;
+        request(device.device_index).session_state_size = device.peak_size;
 }
 
 Result<uint64_t> plan_host_output_slot_size(uint64_t rows, uint32_t columns)

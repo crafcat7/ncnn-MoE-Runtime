@@ -124,7 +124,7 @@ struct MemorySnapshot
     NCNN_MOE_NODISCARD static Result<MemorySnapshot> capture(const CompiledModel& model, const SessionState& state);
 
 private:
-    void read_plan(const CompiledModel& model);
+    void read_plan(const CompiledModel& model, uint64_t tokens);
 };
 
 } // namespace moe

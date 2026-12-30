@@ -121,6 +121,7 @@ public:
 
     std::shared_ptr<VulkanContext> context;
     std::unique_ptr<ResidentWorkspace> resident_workspace;
+    const CompiledModel* loaded = nullptr;
     ncnn::Option option;
     std::shared_ptr<Attention_vulkan> attention;
     std::shared_ptr<GatedDeltaNet_vulkan> delta;
@@ -942,6 +943,7 @@ public:
         {
             const auto decoded_result = Router_vulkan::decode_selected(selected_staging, options, next_routes);
             if (!decoded_result)
+            {
                 error = decoded_result.error().message;
                 return false;
             }
@@ -1006,18 +1008,15 @@ public:
     std::vector<LayerWork> layer_work;
     double head_work_per_row = 0;
     double work_per_row = 0;
-    size_t empty_stages = 0;
-    const CompiledModel* loaded = nullptr;
     const CompiledModel* owner = nullptr;
-    VkWorkspacePlan decode;
-    VkWorkspacePlan prefill;
+    VkWorkspacePlans layouts;
 
     bool prepare(const CompiledModel& model, size_t limit)
     {
         // Copies can replace operators or banks while keeping their layout.
         // Only the loaded model can skip the compatibility checks.
         const bool same = owner == &model && layer_work.size() == limit;
-        if (same && owner == loaded) return true;
+        if (same && owner == model.gpu_head->d->loaded) return true;
 
         owner = nullptr;
         // One row per layer gives the largest chunk. Reserve the head with it
@@ -1077,7 +1076,7 @@ public:
             work_per_row += cost.attention_per_row + cost.ffn_per_row;
         }
         head_work_per_row = projection_work(model.lm_head_weight);
-        if (!same) decode.rows = prefill.rows = 0;
+        if (!same) layouts.prefill.rows = 0;
         owner = &model;
         return true;
     }
@@ -1089,7 +1088,10 @@ public:
         size_t chunk = std::min(limit, static_cast<size_t>(std::max(1u, model.submission_rows() / rows)));
         if (packed)
         {
-            auto& plan = rows == 1 && logits_rows == 1 ? decode : prefill;
+            // Copies and alternate shapes may replace the prompt layout.
+            // The loader's single-row layout stays fixed across graph growth.
+            const bool decode = rows == 1 && logits_rows == 1 && model.gpu_head->d->loaded == &model && layouts.decode.bytes;
+            auto& plan = decode ? layouts.decode : layouts.prefill;
             if (plan.rows != rows || plan.logits_rows != logits_rows)
                 plan.create(model, rows, logits_rows);
 
@@ -1119,15 +1121,20 @@ public:
     }
 };
 
-bool GpuSegment_vulkan::prepare_resident(const CompiledModel& model, VkWorkspacePlan&& plan)
+bool GpuSegment_vulkan::prepare_resident(const CompiledModel& model, VkWorkspacePlans&& layouts)
 {
     // The model is still private to the loader. No command owns the slices.
     auto& pool = d->resident_workspace;
     pool.reset(new Implementation::ResidentWorkspace);
-    pool->loaded = &model;
     if (!pool->prepare(model, model.resident_bank_layers)) return false;
-    pool->decode = std::move(plan);
+    pool->layouts = std::move(layouts);
+    d->loaded = &model;
     return true;
+}
+
+uint64_t GpuSegment_vulkan::decode_bytes(const CompiledModel& model) const noexcept
+{
+    return d->loaded == &model ? d->resident_workspace->layouts.decode.bytes : 0;
 }
 
 GpuSegment_vulkan::Implementation::Implementation()

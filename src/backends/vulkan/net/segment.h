@@ -22,7 +22,7 @@ class VulkanContext;
 struct CompiledModel;
 struct CompiledLayerPlan;
 struct LayerCache;
-struct VkWorkspacePlan;
+struct VkWorkspacePlans;
 class GpuSegmentContinuation_vulkan;
 
 class GpuSegmentWorkspace_vulkan
@@ -64,7 +64,8 @@ public:
     NCNN_MOE_NODISCARD static std::shared_ptr<GpuSegment_vulkan> create_head(const CompiledModel& model);
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
 #if NCNN_MOE_WITH_VULKAN
-    NCNN_MOE_NODISCARD bool prepare_resident(const CompiledModel& model, VkWorkspacePlan&& plan);
+    NCNN_MOE_NODISCARD uint64_t decode_bytes(const CompiledModel& model) const noexcept;
+    NCNN_MOE_NODISCARD bool prepare_resident(const CompiledModel& model, VkWorkspacePlans&& layouts);
 #endif
     // Each session supplies one start position and one cache per layer.
     // Prefill records consecutive rows of one session. Batched decode

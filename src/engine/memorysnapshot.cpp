@@ -25,7 +25,7 @@
 namespace ncnn {
 namespace moe {
 
-void MemorySnapshot::read_plan(const CompiledModel& model)
+void MemorySnapshot::read_plan(const CompiledModel& model, uint64_t tokens)
 {
     GraphResources& resources = *model.graph_resources;
     resources.mutex.lock();
@@ -35,15 +35,18 @@ void MemorySnapshot::read_plan(const CompiledModel& model)
         generation = resources.generation;
         rejections = resources.rejections;
         last_rejection = resources.last_rejection;
-        prefill_rows = plan.prefill_rows;
-        context_tokens = plan.context_tokens;
+        const bool decode = plan.prefill_rows && tokens > plan.context_tokens && tokens <= plan.decode_tokens;
+        prefill_rows = decode ? 1 : plan.prefill_rows;
+        context_tokens = decode ? plan.decode_tokens : plan.context_tokens;
         if (plan.prefill_rows) packed = plan.packed;
         planned_host_output_bytes = plan.host_output_workspace_size;
         sessions = std::max({1u, model.opt.num_concurrent_sessions, plan.sequence_count});
-        for (const auto& entry : plan.requests(sessions))
+        std::vector<GraphMemoryRequest> requests;
+        plan.requests(sessions, requests);
+        for (const auto& entry : requests)
         {
             DeviceMemoryUsage usage;
-            usage.device_index = entry.first;
+            usage.device_index = entry.device_index;
             for (const auto& resource : model.memory_plan.gpu_devices)
                 if (resource.initial.device_index == usage.device_index)
                 {
@@ -52,8 +55,8 @@ void MemorySnapshot::read_plan(const CompiledModel& model)
                 }
             if (plan.prefill_rows != 0)
             {
-                usage.per_session = entry.second;
-                const auto kv = plan.kv_state.find(entry.first);
+                usage.per_session = entry.size;
+                const auto kv = plan.kv_state.find(entry.device_index);
                 if (kv != plan.kv_state.end())
                     usage.per_session.session_state_size -= kv->second;
                 if (!usage.per_session.get_execution_size(sessions, usage.planned_graph_bytes))
@@ -97,7 +100,7 @@ Result<MemorySnapshot> MemorySnapshot::capture(const CompiledModel& model, const
     if (!model.graph_resources)
         return Error{ErrorCode::InvalidArgument, "model has no prepared graph resources"};
     MemorySnapshot result;
-    result.read_plan(model);
+    result.read_plan(model, state.planned_context);
 #if NCNN_MOE_WITH_VULKAN
     auto& budget = *model.graph_resources->snapshot_budget;
     budget.mutex.lock();

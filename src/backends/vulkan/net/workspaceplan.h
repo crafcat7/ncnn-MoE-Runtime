@@ -33,6 +33,12 @@ private:
     std::vector<size_t> segment_sizes;
 };
 
+struct VkWorkspacePlans
+{
+    VkWorkspacePlan prefill;
+    VkWorkspacePlan decode;
+};
+
 } // namespace moe
 } // namespace ncnn
 

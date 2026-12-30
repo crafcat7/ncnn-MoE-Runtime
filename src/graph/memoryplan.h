@@ -35,24 +35,43 @@ struct WorkspaceBudget
     uint64_t fallback_bytes = 0;
 };
 
+struct GraphMemoryRequest
+{
+    uint32_t device_index;
+    GpuResourceRequest size;
+};
+
+// Only the planner writes these arrays. A published budget never borrows
+// them, so growth can reuse their capacity while readers inspect the old plan.
+struct GraphMemoryScratch
+{
+    std::vector<GraphMemoryBuffer> buffers;
+    std::vector<GraphMemoryAllocation> allocations;
+    std::vector<uint64_t> attention;
+    std::vector<GraphMemoryRequest> requests;
+};
+
 struct ModelGraphMemoryPlan
 {
     WorkspaceBudget packed;
     uint32_t prefill_rows = 0;
     uint32_t sequence_count = 1;
     uint32_t context_tokens = 0;
+    // Additional context covered by the same arena for a single row only.
+    uint32_t decode_tokens = 0;
     // Host-visible final logits have their own per-workspace double buffer.
     // These bounds are independent of device-local activation arena peaks.
     uint64_t host_output_slot_size = 0;
     uint64_t host_output_workspace_size = 0;
     GraphMemoryPlan prefill;
+    // Empty when a single sequence shares the one-row prefill layout.
     GraphMemoryPlan decode;
     std::vector<GraphMemoryDevice> session_state;
     // Per-session bytes already included in session_state but backed by the KV pool.
     std::map<uint32_t, uint64_t> kv_state;
 
     // Per-session demand by device, shared by admission and diagnostics.
-    NCNN_MOE_NODISCARD std::map<uint32_t, GpuResourceRequest> requests(uint32_t sessions) const;
+    void requests(uint32_t sessions, std::vector<GraphMemoryRequest>& out) const;
 };
 
 struct ModelMemoryPlan

@@ -36,7 +36,7 @@ static Mutex graph_alloc_mutex;
 static ConditionVariable graph_alloc_ready;
 static std::map<uint32_t, bool> graph_alloc_busy;
 
-static void release_graph_devices(const std::vector<uint32_t>& devices)
+static void release_graph_devices(Span<const uint32_t> devices)
 {
     graph_alloc_mutex.lock();
     for (uint32_t device : devices)
@@ -68,16 +68,15 @@ struct GraphReservation
 };
 
 static Result<void> reserve_buffers(GraphResources& graph, const CompiledModel& model, const ModelGraphMemoryPlan& plan,
-                                    const std::map<uint32_t, GpuResourceRequest>& requests, uint32_t sessions,
+                                    Span<const GraphMemoryRequest> requests, uint32_t sessions,
                                     bool& allocation_started, std::vector<GpuResourcePlan>* initial)
 {
     const auto& devices = initial ? *initial : model.memory_plan.gpu_devices;
     std::vector<GraphReservation> reservations;
-    reservations.reserve(requests.size());
     for (const auto& entry : requests)
     {
-        const uint32_t device = entry.first;
-        const auto& request = entry.second;
+        const uint32_t device = entry.device_index;
+        const auto& request = entry.size;
         uint64_t size = 0;
         if (!request.get_execution_size(sessions, size))
             return Error{ErrorCode::InvalidArgument, "GPU graph memory size overflows"};
@@ -91,7 +90,7 @@ static Result<void> reserve_buffers(GraphResources& graph, const CompiledModel& 
         auto context = initial ? VulkanContext::acquire(device, model.vulkan_runtime, model.opt.optimization_flags)
                                : VulkanContext::find(device, model.vulkan_runtime, model.opt.optimization_flags);
         // Charge the whole session to the heap, but back QSA only once.
-        const auto kv = plan.kv_state.find(entry.first);
+        const auto kv = plan.kv_state.find(device);
         const uint64_t state = kv != plan.kv_state.end() && context && context->kv_allocator() ? kv->second : 0;
         if (state > request.session_state_size)
             return Error{ErrorCode::InvalidArgument, "KV storage exceeds the GPU session plan"};
@@ -193,24 +192,29 @@ Result<void> GraphResources::reserve(const CompiledModel& model, const ModelGrap
                                      bool& allocation_started, std::vector<GpuResourcePlan>* initial)
 {
     const uint32_t sessions = std::max({1u, model.opt.num_concurrent_sessions, next.sequence_count});
-    const auto requests = next.requests(sessions);
+    auto& requests = scratch.requests;
+    next.requests(sessions, requests);
     if (requests.empty())
         return {};
 #if NCNN_MOE_WITH_VULKAN
     // Lock devices in the same order even when the default GPU is named twice.
-    std::vector<uint32_t> devices;
-    devices.reserve(requests.size());
+    uint32_t local;
+    std::vector<uint32_t> storage;
+    if (requests.size() > 1)
+        storage.resize(requests.size());
+    Span<uint32_t> devices(storage.empty() ? &local : storage.data(), requests.size());
+    size_t i = 0;
     for (const auto& request : requests)
-        devices.push_back(request.first == automatic_vulkan_device_index ? get_default_gpu_index() : request.first);
+        devices[i++] = request.device_index == automatic_vulkan_device_index ? get_default_gpu_index() : request.device_index;
     std::sort(devices.begin(), devices.end());
-    devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+    devices = devices.first(std::unique(devices.begin(), devices.end()) - devices.begin());
 
     graph_alloc_mutex.lock();
     try
     {
         // Allocate all map entries before marking any device busy.
         for (uint32_t device : devices)
-            graph_alloc_busy.emplace(device, false);
+            (void)graph_alloc_busy[device];
     }
     catch (...)
     {
@@ -245,12 +249,13 @@ Result<void> GraphResources::reserve(const CompiledModel& model, const ModelGrap
 
 static Result<void> prepare_graph(CompiledModel& model,
                                   uint32_t prefill_rows,
-                                  ModelGraphMemoryPlan&& plan)
+                                  ModelGraphMemoryPlan&& plan, GraphMemoryScratch&& scratch)
 {
     const uint32_t sessions = std::max(1u, model.opt.num_concurrent_sessions);
     if (prefill_rows == 0 || plan.prefill_rows != prefill_rows || plan.sequence_count != sessions)
         return Error{ErrorCode::InvalidArgument, "GPU graph memory plan does not match the requested shape"};
     auto resources = std::make_shared<GraphResources>();
+    resources->scratch = std::move(scratch);
     bool allocation_started = false;
     auto ret = resources->reserve(model, plan, allocation_started, &model.memory_plan.gpu_devices);
     if (!ret)
@@ -269,10 +274,12 @@ Result<void> prepare_graph(CompiledModel& model, uint32_t prefill_rows)
     // Keep the initial bank admission independent of the first text request.
     // A later prompt can grow just the last-row projection.
     const bool full = model.gated_residual_chain && !has_flag(model.opt.optimization_flags, OptimizationVulkanPackedSubmission);
-    auto plan = plan_model_graph_memory(model, rows, sessions, 0, 0, full ? PrefillMode::AllLogits : PrefillMode::LastLogits);
+    GraphMemoryScratch scratch;
+    auto plan = plan_model_graph_memory(model, rows, sessions, 0, 0, full ? PrefillMode::AllLogits : PrefillMode::LastLogits,
+                                        nullptr, &scratch);
     if (!plan)
         return plan.error();
-    return prepare_graph(model, rows, std::move(plan).value());
+    return prepare_graph(model, rows, std::move(plan).value(), std::move(scratch));
 }
 
 #if NCNN_MOE_WITH_VULKAN
@@ -536,7 +543,7 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
 
     auto& plans = model.gpu_expert_bank_plans;
     plans.swap(candidates);
-    VkWorkspacePlan decode;
+    VkWorkspacePlans layouts;
     if (!residual)
     {
         const uint32_t rows = std::max(1u, prefill_rows);
@@ -550,10 +557,11 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
         // Reduce the submission group before moving layers to the streaming cache.
         uint64_t tail = 0;
         bool selected = false;
+        GraphMemoryScratch scratch;
         while (model.resident_bank_layers)
         {
             model.resident_submission_rows = rows <= UINT32_MAX / group ? rows * group : rows;
-            auto graph = plan_model_graph_memory(model, rows, sessions, 0, 0, PrefillMode::LastLogits, &decode);
+            auto graph = plan_model_graph_memory(model, rows, sessions, 0, 0, PrefillMode::LastLogits, &layouts, &scratch);
             if (!graph)
             {
                 if (group == 1)
@@ -562,14 +570,17 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
                 continue;
             }
 
-            const auto requests = graph.value().requests(sessions);
-            const auto request = requests.find(device);
+            auto& requests = scratch.requests;
+            graph.value().requests(sessions, requests);
+            const auto request = std::find_if(requests.begin(), requests.end(), [&](const GraphMemoryRequest& entry) {
+                return entry.device_index == device;
+            });
             uint64_t execution = 0;
-            if (request == requests.end() || !request->second.get_execution_size(sessions, execution))
+            if (request == requests.end() || !request->size.get_execution_size(sessions, execution))
                 break;
 
-            trial.reserved.session_state_size = request->second.session_state_size;
-            trial.reserved.workspace_size = request->second.workspace_size;
+            trial.reserved.session_state_size = request->size.session_state_size;
+            trial.reserved.workspace_size = request->size.workspace_size;
             const auto live = live_heap(context->device(), device);
             const uint64_t available = trial.remaining_capacity(live, 0);
             const uint64_t capacity = expert_budget ? std::min(available, expert_budget) : gpu_cache_target(available);
@@ -591,7 +602,7 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
 
                 // Allocation failures after selection are terminal.
                 *resource = trial;
-                auto prepared = prepare_graph(model, rows, std::move(graph).value());
+                auto prepared = prepare_graph(model, rows, std::move(graph).value(), std::move(scratch));
                 if (!prepared)
                     return prepared.error();
                 if (!resource->check_budget(live_heap(context->device(), device), {total, 0, 0}))
@@ -654,7 +665,7 @@ Result<void> prepare_expert_banks(CompiledModel& model, uint32_t prefill_rows, u
         model.resident_bank_layers = static_cast<uint32_t>(plans.size());
     if (!residual)
     {
-        if (!model.gpu_head->prepare_resident(model, std::move(decode)))
+        if (!model.gpu_head->prepare_resident(model, std::move(layouts)))
             return Error{ErrorCode::InvalidModel, "incompatible resident graph segment or Expert bank"};
         model.expert_backend.reset();
         model.expert_cache.reset();
@@ -700,7 +711,7 @@ static Result<ModelGraphMemoryPlan> grow_graph(const CompiledModel& model, Graph
     submission_rows = model.submission_rows();
     for (;;)
     {
-        auto plan = plan_model_graph_memory(model, rows, sessions, capacity, submission_rows, prefill);
+        auto plan = plan_model_graph_memory(model, rows, sessions, capacity, submission_rows, prefill, nullptr, &resources.scratch);
         if (!plan)
             return plan.error();
 
@@ -744,8 +755,9 @@ Result<uint64_t> reserve_graph(const CompiledModel& model, uint64_t rows, uint64
     const auto& current = resources.plan;
     const bool logits_fit = !current.packed.logits_rows || prefill == PrefillMode::LastLogits
                             || ((model.gated_residual_chain || prefill == PrefillMode::AllLogits) && rows <= current.packed.logits_rows);
-    if (logits_fit && current.prefill_rows && rows <= current.prefill_rows && context_tokens <= current.context_tokens
-        && sequence_count <= current.sequence_count)
+    const bool context_fit = context_tokens <= current.context_tokens
+                             || (rows == 1 && prefill != PrefillMode::Unpacked && context_tokens <= current.decode_tokens);
+    if (logits_fit && context_fit && current.prefill_rows && rows <= current.prefill_rows && sequence_count <= current.sequence_count)
     {
         const uint64_t slot_size = current.host_output_slot_size;
         resources.mutex.unlock();

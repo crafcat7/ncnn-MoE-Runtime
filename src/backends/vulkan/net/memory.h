@@ -21,7 +21,7 @@ struct AttentionConfig_vulkan;
 struct CompiledLayerPlan;
 struct CompiledModel;
 struct CompiledOperator;
-struct VkWorkspacePlan;
+struct VkWorkspacePlans;
 struct CompilerOption;
 
 // One model-wide ledger shared by persistent preparation and Expert caching.
@@ -143,14 +143,16 @@ NCNN_MOE_NODISCARD uint64_t dense_pending_size(const CompiledModel& compiled,
 // Measure the already scheduled placement for representative prefill and
 // decode execution. Persistent KV/recurrent state is reported separately from
 // reusable graph buffers. Zero context_tokens uses prefill_rows.
-// The loader can reuse decode_plan across trials for the same unpublished model.
+// The loader keeps both fixed layouts for the first recording. With scratch,
+// only device peaks are published. Standalone plans retain all placements.
 NCNN_MOE_NODISCARD Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel& compiled,
                                                                         uint32_t prefill_rows,
                                                                         uint32_t sequence_count = 1,
                                                                         uint32_t context_tokens = 0,
                                                                         uint32_t submission_rows_override = 0,
                                                                         PrefillMode prefill = PrefillMode::LastLogits,
-                                                                        VkWorkspacePlan* decode_plan = nullptr);
+                                                                        VkWorkspacePlans* layouts = nullptr,
+                                                                        GraphMemoryScratch* scratch = nullptr);
 
 #if NCNN_MOE_WITH_VULKAN
 // Diagnostic per-layer demand, excluding shared growth margins. Contiguous

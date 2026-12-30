@@ -36,14 +36,6 @@ struct GraphMemoryDevice
     uint64_t peak_size;
 };
 
-struct GraphMemoryPlan
-{
-    // Allocations retain input order; identity is (device_index, id).
-    std::vector<GraphMemoryAllocation> allocations;
-    // Devices are sorted by index, including zero-sized device arenas.
-    std::vector<GraphMemoryDevice> devices;
-};
-
 // Operations recorded into one device submission retain their operands until
 // the common completion fence. Ranges on one device must be disjoint.
 struct GraphMemorySubmission
@@ -53,13 +45,18 @@ struct GraphMemorySubmission
     uint32_t last_node;
 };
 
-// Lifetimes are closed intervals: inputs and outputs used at the same node
-// cannot share bytes. Alignment must be a nonzero power of two. Zero-sized
-// buffers have offset zero and consume no arena capacity.
-// Optional submission ranges extend every intersecting buffer's last use to
-// that submission's fence; callers supply the selected execution boundaries.
-NCNN_MOE_NODISCARD Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
-                                                             Span<const GraphMemorySubmission> submissions = {});
+struct GraphMemoryPlan
+{
+    // Allocations retain input order; identity is (device_index, id).
+    std::vector<GraphMemoryAllocation> allocations;
+    // Devices are sorted by index, including zero-sized device arenas.
+    std::vector<GraphMemoryDevice> devices;
+
+    // Lifetimes include the last use and its submission fence. Zero-sized
+    // buffers stay at offset zero. Reuse storage across candidate shapes.
+    NCNN_MOE_NODISCARD Result<void> create(Span<const GraphMemoryBuffer> buffers,
+                                           Span<const GraphMemorySubmission> submissions = {});
+};
 
 } // namespace moe
 } // namespace ncnn

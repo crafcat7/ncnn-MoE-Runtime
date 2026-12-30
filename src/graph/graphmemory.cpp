@@ -14,6 +14,21 @@ struct FreeRange
     uint64_t size;
 };
 
+struct GraphMemoryArena
+{
+    // Large graphs often have only a handful of disjoint gaps.
+    FreeRange local[32];
+    std::vector<FreeRange> storage;
+    FreeRange* holes = local;
+    FreeRange* last = local;
+    FreeRange* limit = local + sizeof(local) / sizeof(local[0]);
+    uint64_t peak = 0;
+
+    void insert(FreeRange* pos, FreeRange range);
+    void release(uint64_t offset, uint64_t size);
+    Result<uint64_t> allocate(const GraphMemoryBuffer& buffer);
+};
+
 static bool graph_memory_align(uint64_t offset, uint64_t alignment, uint64_t& aligned) noexcept
 {
     const uint64_t mask = alignment - 1;
@@ -22,22 +37,40 @@ static bool graph_memory_align(uint64_t offset, uint64_t alignment, uint64_t& al
     return true;
 }
 
-// Only live, nonempty allocations reach this point. At most the two
-// neighbours of the returned interval can touch it.
-static void graph_memory_free(std::vector<FreeRange>& holes, uint64_t offset, uint64_t size)
+void GraphMemoryArena::insert(FreeRange* pos, FreeRange range)
 {
-    auto next = std::lower_bound(holes.begin(), holes.end(), offset, [](const FreeRange& hole, uint64_t pos) {
+    if (last == limit)
+    {
+        const size_t size = last - holes;
+        const size_t index = pos - holes;
+        const bool spill = storage.empty();
+        storage.resize(size * 2);
+        if (spill) std::copy(local, local + size, storage.begin());
+        holes = storage.data();
+        last = holes + size;
+        limit = holes + storage.size();
+        pos = holes + index;
+    }
+    std::copy_backward(pos, last, last + 1);
+    *pos = range;
+    ++last;
+}
+
+// Only the two neighbors of a returned interval can touch it.
+void GraphMemoryArena::release(uint64_t offset, uint64_t size)
+{
+    auto next = std::lower_bound(holes, last, offset, [](const FreeRange& hole, uint64_t pos) {
         return hole.offset < pos;
     });
-    const bool right = next != holes.end() && offset + size == next->offset;
-    if (next != holes.begin() && next[-1].offset + next[-1].size == offset)
+    const bool right = next != last && offset + size == next->offset;
+    if (next != holes && next[-1].offset + next[-1].size == offset)
     {
         auto& left = next[-1];
         left.size += size;
         if (right)
         {
             left.size += next->size;
-            holes.erase(next);
+            last = std::copy(next + 1, last, next);
         }
     }
     else if (right)
@@ -46,18 +79,17 @@ static void graph_memory_free(std::vector<FreeRange>& holes, uint64_t offset, ui
         next->size += size;
     }
     else
-        holes.insert(next, {offset, size});
+        insert(next, {offset, size});
 }
 
-static Result<uint64_t> graph_memory_allocate(std::vector<FreeRange>& holes, uint64_t& peak,
-                                              const GraphMemoryBuffer& buffer)
+Result<uint64_t> GraphMemoryArena::allocate(const GraphMemoryBuffer& buffer)
 {
-    auto best = holes.end();
+    auto best = last;
     uint64_t offset = 0;
-    for (auto it = holes.begin(); it != holes.end(); ++it)
+    for (auto it = holes; it != last; ++it)
     {
         // Holes are address ordered. Keep the lower address on a size tie.
-        if (it->size < buffer.size || (best != holes.end() && it->size >= best->size)) continue;
+        if (it->size < buffer.size || (best != last && it->size >= best->size)) continue;
         uint64_t aligned = 0;
         if (!graph_memory_align(it->offset, buffer.alignment, aligned)
             || aligned - it->offset > it->size - buffer.size)
@@ -66,47 +98,48 @@ static Result<uint64_t> graph_memory_allocate(std::vector<FreeRange>& holes, uin
         offset = aligned;
         if (it->size == buffer.size) break;
     }
-    if (best != holes.end())
+    if (best != last)
     {
         const uint64_t end = offset + buffer.size;
         const uint64_t rest = best->offset + best->size - end;
         if (offset != best->offset)
         {
             best->size = offset - best->offset;
-            if (rest) holes.insert(best + 1, {end, rest});
+            if (rest) insert(best + 1, {end, rest});
         }
         else if (rest)
             *best = {end, rest};
         else
-            holes.erase(best);
+            last = std::copy(best + 1, last, best);
         return offset;
     }
 
     // A free tail can grow in place even when no existing hole fits.
     uint64_t begin = peak;
-    if (!holes.empty() && holes.back().offset + holes.back().size == peak)
-    {
-        begin = holes.back().offset;
-        holes.pop_back();
-    }
+    if (last != holes && last[-1].offset + last[-1].size == peak)
+        begin = (--last)->offset;
     if (!graph_memory_align(begin, buffer.alignment, offset) || buffer.size > UINT64_MAX - offset)
     {
         return Error{ErrorCode::InvalidArgument,
                      "graph memory offset overflow for buffer " + std::to_string(buffer.id)
                          + " on device " + std::to_string(buffer.device_index)};
     }
-    if (offset > begin) holes.push_back({begin, offset - begin});
+    if (offset > begin) insert(last, {begin, offset - begin});
     peak = offset + buffer.size;
     return offset;
 }
 
-Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
-                                          Span<const GraphMemorySubmission> submissions)
+Result<void> GraphMemoryPlan::create(Span<const GraphMemoryBuffer> buffers,
+                                     Span<const GraphMemorySubmission> submissions)
 {
-    GraphMemoryPlan plan;
-    auto& allocations = plan.allocations;
+    devices.clear();
     allocations.resize(buffers.size());
-    std::vector<size_t> order(buffers.size());
+    // Small graphs keep both the sort order and the expiry heap on the stack.
+    size_t local[64];
+    std::vector<size_t> storage;
+    if (buffers.size() > sizeof(local) / sizeof(local[0]))
+        storage.resize(buffers.size());
+    Span<size_t> order(storage.empty() ? local : storage.data(), buffers.size());
     for (size_t i = 0; i < buffers.size(); ++i)
     {
         const auto& buffer = buffers[i];
@@ -122,11 +155,17 @@ Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
     const auto by_id = [&](size_t a, size_t b) { return key(a) < key(b); };
     if (!std::is_sorted(order.begin(), order.end(), by_id))
         std::sort(order.begin(), order.end(), by_id);
+    // IDs already break ties within a device. Most graphs declare buffers
+    // in first-use order and need no second sort.
+    bool ordered = true;
     for (size_t i = 1; i < order.size(); ++i)
     {
-        const auto id = key(order[i]);
-        if (id == key(order[i - 1]))
-            return Error{ErrorCode::InvalidArgument, "duplicate graph memory buffer " + std::to_string(id.second) + " on device " + std::to_string(id.first)};
+        const auto& a = buffers[order[i - 1]];
+        const auto& b = buffers[order[i]];
+        if (a.device_index != b.device_index) continue;
+        if (a.id == b.id)
+            return Error{ErrorCode::InvalidArgument, "duplicate graph memory buffer " + std::to_string(b.id) + " on device " + std::to_string(b.device_index)};
+        ordered &= a.first_node <= b.first_node;
     }
 
     if (!submissions.empty())
@@ -158,13 +197,16 @@ Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
         }
     }
 
-    std::sort(order.begin(), order.end(), [&](size_t left, size_t right) {
-        const auto& a = buffers[left];
-        const auto& b = buffers[right];
-        if (a.device_index != b.device_index) return a.device_index < b.device_index;
-        if (a.first_node != b.first_node) return a.first_node < b.first_node;
-        return a.id < b.id;
-    });
+    if (!ordered)
+    {
+        std::sort(order.begin(), order.end(), [&](size_t left, size_t right) {
+            const auto& a = buffers[left];
+            const auto& b = buffers[right];
+            if (a.device_index != b.device_index) return a.device_index < b.device_index;
+            if (a.first_node != b.first_node) return a.first_node < b.first_node;
+            return a.id < b.id;
+        });
+    }
 
     // Each placement consumes one index and adds at most one live buffer.
     // The expiry heap fits in the consumed prefix of order.
@@ -173,14 +215,13 @@ Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
         const auto& b = allocations[right];
         return a.last_node != b.last_node ? a.last_node > b.last_node : a.offset > b.offset;
     };
-    std::vector<FreeRange> holes;
-    holes.reserve(std::min<size_t>(8, buffers.size()));
+    GraphMemoryArena arena;
     for (size_t i = 0; i < order.size();)
     {
         const uint32_t device = buffers[order[i]].device_index;
-        uint64_t peak = 0;
+        arena.peak = 0;
+        arena.last = arena.holes;
         size_t live = 0;
-        holes.clear();
         do
         {
             const size_t index = order[i++];
@@ -190,17 +231,17 @@ Result<GraphMemoryPlan> plan_graph_memory(Span<const GraphMemoryBuffer> buffers,
             {
                 std::pop_heap(order.begin(), order.begin() + live, later);
                 const auto& expired = allocations[order[--live]];
-                graph_memory_free(holes, expired.offset, expired.size);
+                arena.release(expired.offset, expired.size);
             }
-            auto offset = graph_memory_allocate(holes, peak, buffer);
+            auto offset = arena.allocate(buffer);
             if (!offset) return offset.error();
             allocations[index].offset = offset.value();
             order[live++] = index;
             std::push_heap(order.begin(), order.begin() + live, later);
         } while (i < order.size() && buffers[order[i]].device_index == device);
-        plan.devices.push_back({device, peak});
+        devices.push_back({device, arena.peak});
     }
-    return plan;
+    return {};
 }
 
 } // namespace moe

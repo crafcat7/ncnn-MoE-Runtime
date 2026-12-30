@@ -333,16 +333,16 @@ void VkWorkspacePlan::set_offsets(const std::vector<GraphMemoryBuffer>& buffers)
 {
     // Only backing ranges cross the allocator/fence boundary. Private
     // slices are ordered by buffer barriers on the batch's exclusive queue.
-    auto plan = plan_graph_memory(buffers);
-    if (!plan)
+    GraphMemoryPlan plan;
+    if (!plan.create(buffers))
         return;
-    const uint64_t peak = plan.value().devices.front().peak_size;
+    const uint64_t peak = plan.devices.front().peak_size;
     if (peak > SIZE_MAX || peak / sizeof(float) > INT_MAX)
         return;
     // Allocations are returned in declaration order, which follows first
     // GPU use. Outputs can be bound on the CPU before their producers.
     size_t used_end = 0;
-    for (const auto& placement : plan.value().allocations)
+    for (const auto& placement : plan.allocations)
     {
         auto& slice = slices[placement.id];
         slice.offset = static_cast<size_t>(placement.offset);

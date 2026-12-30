@@ -46,6 +46,7 @@ public:
     std::vector<std::shared_ptr<VulkanContext>> contexts;
 #endif
     ModelGraphMemoryPlan plan;
+    GraphMemoryScratch scratch;
     AtomicInt32 resident_submission_rows;
 
     NCNN_MOE_NODISCARD Result<void> reserve(const CompiledModel& model, const ModelGraphMemoryPlan& next,

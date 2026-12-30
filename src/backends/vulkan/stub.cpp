@@ -1823,7 +1823,7 @@ Result<ModelGraphMemoryPlan> plan_model_graph_memory(const CompiledModel&,
                                                      uint32_t prefill_rows,
                                                      uint32_t sequence_count,
                                                      uint32_t context_tokens,
-                                                     uint32_t, PrefillMode, VkWorkspacePlan*)
+                                                     uint32_t, PrefillMode, VkWorkspacePlans*, GraphMemoryScratch*)
 {
     if (prefill_rows == 0 || sequence_count == 0)
         return Error{ErrorCode::InvalidArgument, "graph memory planning requires nonzero prefill rows and sequence count"};
