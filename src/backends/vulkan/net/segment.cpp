@@ -494,12 +494,12 @@ public:
     ncnn::VkMat upload, selected_staging;
     ncnn::VkMat input, normalized_attention, branch, residual, normalized, output, logits_staging;
 
-    const char* commit(uint32_t dispatches)
+    const char* commit(uint32_t dispatches, VulkanStatistics& totals)
     {
         if (target->attention)
         {
             for (size_t i = 0; i < used; ++i)
-                if (!attention_work[i].commit()) return "Standard Attention cache publication failed";
+                if (!attention_work[i].commit(&totals)) return "Standard Attention cache publication failed";
         }
         else if (target->mla)
         {
@@ -516,10 +516,9 @@ public:
             for (size_t i = 0; i < used; ++i)
                 if (!recurrent_work[i].commit()) return "Recurrent state publication failed";
         }
-        auto& counters = target->context->runtime_state();
-        counters.dispatches += ffn_statistics.dispatches + dispatches;
-        counters.int4_dispatches += ffn_statistics.int4_dispatches;
-        counters.shared_expert_swiglu_fusions += ffn_statistics.shared_expert_swiglu_fusions;
+        totals.dispatches += ffn_statistics.dispatches + dispatches;
+        totals.int4_dispatches += ffn_statistics.int4_dispatches;
+        totals.shared_expert_swiglu_fusions += ffn_statistics.shared_expert_swiglu_fusions;
         return nullptr;
     }
 
@@ -544,13 +543,19 @@ public:
     // A split FFN only needs the residual, its norm and unpublished cache state.
     void release_attention() noexcept
     {
-        for (size_t i = 0; i < used; ++i)
+        if (target->attention)
         {
-            if (target->attention)
+            for (size_t i = 0; i < used; ++i)
                 attention_work[i].release_scratch();
-            else if (target->qsa)
+        }
+        else if (target->qsa)
+        {
+            for (size_t i = 0; i < used; ++i)
                 qsa_work[i].release_scratch();
-            else if (!target->mla)
+        }
+        else if (!target->mla)
+        {
+            for (size_t i = 0; i < used; ++i)
                 recurrent_work[i].release_scratch();
         }
         storage.clear();
@@ -701,7 +706,8 @@ public:
             }
             const auto& source = groups == 1 ? normalized_attention : view;
 
-            ncnn::VkMat attn_output;
+            ncnn::VkMat part;
+            auto& attn_output = groups == 1 ? branch : part;
             if (d->attention)
             {
                 if (attention_work.size() < groups) attention_work.resize(groups);
@@ -740,11 +746,7 @@ public:
                     return fail("QSA device recording failed");
             }
 
-            if (groups == 1)
-            {
-                branch = attn_output;
-            }
-            else
+            if (groups > 1)
             {
                 storage.push_back(attn_output);
                 ncnn::VkMat destination = row_view(branch, first, count);
@@ -934,7 +936,7 @@ public:
         return true;
     }
 
-    bool publish_layer(ExpertDispatchPlan& routes, ExpertDispatchPlan& next_routes, GpuSegmentWorkspace_vulkan& workspace)
+    bool publish_layer(ExpertDispatchPlan& routes, ExpertDispatchPlan& next_routes, GpuSegmentWorkspace_vulkan& workspace, VulkanStatistics& totals)
     {
         if (!target->dense)
         {
@@ -961,7 +963,7 @@ public:
         std::shared_ptr<DeviceTensor_vulkan> replacement;
         if (current.normalized.use_count() != 1) replacement = std::make_shared<DeviceTensor_vulkan>();
 
-        if (const char* reason = commit(3))
+        if (const char* reason = commit(3, totals))
         {
             error = reason;
             return false;
@@ -1288,10 +1290,11 @@ bool GpuSegmentContinuation_vulkan::run(GpuSegmentWorkspace_vulkan& workspace, E
     bool ok = !standalone;
     try
     {
+        VulkanStatistics totals;
         if (standalone) ok = d->submit(lease.slot(), download, error);
         if (ok && routes)
         {
-            ok = d->publish_layer(*routes, next_routes, workspace);
+            ok = d->publish_layer(*routes, next_routes, workspace, totals);
             if (!ok)
             {
                 d->abort_caches();
@@ -1310,8 +1313,9 @@ bool GpuSegmentContinuation_vulkan::run(GpuSegmentWorkspace_vulkan& workspace, E
 
         if (ok)
         {
-            if (output) d->commit(0);
+            if (output) d->commit(0, totals);
             auto& counters = owner->runtime_state();
+            counters.record_layers(totals);
             counters.batch_uploads += !d->previous.layer;
             counters.batch_downloads += routes || download || !d->logits_staging.empty();
             counters.compute_submissions += standalone;
@@ -1524,13 +1528,15 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
                     return fail("resident Expert bank rejected invalid GPU routing data");
             }
 
+            VulkanStatistics totals;
             for (auto& pending : pool->work)
             {
                 const auto& target = *pending.target;
-                if (const char* reason = pending.commit(target.head ? 0 : (target.dense ? 1 : 3)))
+                if (const char* reason = pending.commit(target.head ? 0 : (target.dense ? 1 : 3), totals))
                     return fail(reason);
             }
             auto& counters = context->runtime_state();
+            counters.record_layers(totals);
             counters.compute_submissions += issued;
             counters.resident_graph_submissions += issued;
             counters.batch_uploads += first == 0;

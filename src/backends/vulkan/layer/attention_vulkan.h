@@ -42,6 +42,7 @@ class Bfloat16Linear_vulkan;
 class QnkLinear_vulkan;
 class Float8Linear_vulkan;
 class VulkanContext;
+struct VulkanStatistics;
 
 class AttentionWork_vulkan
 {
@@ -49,7 +50,7 @@ public:
     AttentionWork_vulkan();
     AttentionWork_vulkan(AttentionWork_vulkan&& other) noexcept;
     ~AttentionWork_vulkan();
-    NCNN_MOE_NODISCARD bool commit(bool account = true) noexcept;
+    NCNN_MOE_NODISCARD bool commit(VulkanStatistics* stats) noexcept;
     void mark_submit_failed() noexcept;
     // The owner has drained/reset every referencing command and handled cache
     // publication or failure. Release all operands now, retain empty CPU slots.
@@ -109,7 +110,6 @@ struct AttentionConfig_vulkan
     float attn_scale = 1.0f;
     // Number of rotary dimensions with non-zero frequencies; zero rotates all.
     uint32_t rope_active = 0;
-    DType activation_dtype = DType::Float32;
     DType kv_cache_dtype = DType::Float32;
     // Device storage; Float16 when the device cannot store BF16.
     DType kv_dtype = DType::Float32;
@@ -127,7 +127,7 @@ NCNN_MOE_NODISCARD inline uint64_t kv_capacity(bool sliding, uint64_t tokens) no
     if (sliding)
     {
         uint64_t capacity = 16;
-        while (capacity < tokens && capacity <= static_cast<uint64_t>(std::numeric_limits<int>::max()) / 2)
+        while (capacity < tokens && capacity <= static_cast<uint64_t>(std::numeric_limits<int>::max()) / 4)
             capacity *= 2;
         return capacity < tokens ? tokens : capacity;
     }
@@ -161,7 +161,8 @@ public:
     NCNN_MOE_NODISCARD static std::vector<uint64_t> scratch_elements(const AttentionConfig_vulkan& config, uint32_t rows,
                                                                      uint32_t context_tokens, uint32_t sequence_count,
                                                                      uint64_t kv_element_size, bool direct_ring = false,
-                                                                     bool flash = false, VkWorkspaceMode mode = VkWorkspaceMode::Dynamic, uint64_t alignment = 0);
+                                                                     bool flash = false, VkWorkspaceMode mode = VkWorkspaceMode::Dynamic, uint64_t alignment = 0,
+                                                                     std::vector<uint64_t> elements = {});
     // True when the prefill flash pipeline was created for this operator.
     NCNN_MOE_NODISCARD bool flash_ok() const noexcept;
     NCNN_MOE_NODISCARD bool uses_packed_qkv(size_t rows) const noexcept;

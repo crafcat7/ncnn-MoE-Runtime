@@ -133,9 +133,10 @@ void VkWorkspacePlan::create(const CompiledModel& model, uint32_t input_rows, ui
                 return;
             if (sdpa)
             {
-                // Permute(2) groups four tokens when possible. Its output
-                // stays live until unpack, or through projection for pack1.
-                const uint8_t elempack = rows % 4 == 0 ? 4 : 1;
+                // A plain projection can consume aligned pack1 channels directly.
+                // Keep the packed layout for the gate and padded channels.
+                const bool direct = !gate && q_width % 4 == 0;
+                const uint8_t elempack = !direct && rows % 4 == 0 ? 4 : 1;
                 if (!add(VkWorkspace::SdpaHeads, attn.head_dimension, rows, attn.head_count, step + Attend, step + Permute)
                     || !add(VkWorkspace::TokenMajor, attn.head_dimension, attn.head_count, rows / elempack, step + Permute,
                             step + (elempack == 4 ? Unpack : Output), sizeof(float) * elempack, elempack)

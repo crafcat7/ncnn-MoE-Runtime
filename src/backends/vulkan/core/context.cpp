@@ -190,29 +190,18 @@ bool record_mapped_upload(ncnn::VkMat& staging, ncnn::VkMat& dst,
     return !dst.empty();
 }
 
-bool record_mapped_act_upload(ncnn::VkMat& staging, ncnn::VkMat& dst,
+bool record_mapped_act_upload(const ncnn::VkMat& staging, ncnn::VkMat& dst,
                               ncnn::VkCompute& cmd, ncnn::VulkanDevice* device,
                               const ncnn::Option& opt, DType src_dtype)
 {
-    bind_host_in(staging);
-
-    if (activation_variant(opt) == 0)
+    if (src_dtype == DType::Float32 && activation_variant(opt) == 0)
+        cmd.record_clone(staging, dst, opt);
+    else
     {
-        if (src_dtype == DType::Float32)
-        {
-            device->convert_packing(staging, dst, 1, 1, cmd, opt);
-            return !dst.empty();
-        }
-
-        const ncnn::Option src_opt = source_act_opt(opt, src_dtype);
-        const int dst_pack = staging.h % 4 == 0 ? 4 : 1;
-        device->convert_packing(staging, dst, dst_pack, 1, cmd, src_opt);
-        return !dst.empty();
+        const int cast = opt.use_bf16_storage ? 5 : opt.use_fp16_storage ? 2
+                                                                         : 1;
+        device->convert_packing(staging, dst, 1, cast, cmd, source_act_opt(opt, src_dtype));
     }
-
-    const int cast_type = opt.use_bf16_storage ? 5 : 2;
-    const ncnn::Option src_opt = source_act_opt(opt, src_dtype);
-    device->convert_packing(staging, dst, 1, cast_type, cmd, src_opt);
     return !dst.empty();
 }
 
@@ -1321,6 +1310,22 @@ std::vector<GpuInfo> get_gpu_infos()
 uint64_t get_vulkan_dispatches(const VulkanRuntimePtr& runtime) noexcept
 {
     return runtime ? runtime->state.dispatches.load() : 0;
+}
+
+void VulkanRuntimeState::record_layers(const VulkanStatistics& stats) noexcept
+{
+    dispatches += stats.dispatches;
+    int4_dispatches += stats.int4_dispatches;
+    shared_expert_swiglu_fusions += stats.shared_expert_swiglu_fusions;
+    if (!stats.attention_blocks) return;
+    attention_blocks += stats.attention_blocks;
+    attention_qkv_rope_fusions += stats.attention_qkv_rope_fusions;
+    attention_device_rope_fusions += stats.attention_device_rope_fusions;
+    attention_qkv_ring_fusions += stats.attention_qkv_ring_fusions;
+    attention_decode_sdpa_fusions += stats.attention_decode_sdpa_fusions;
+    kv_ring_appends += stats.kv_ring_appends;
+    kv_ring_resizes += stats.kv_ring_resizes;
+    kv_ring_wrapped_views += stats.kv_ring_wrapped_views;
 }
 
 VulkanStatistics get_vulkan_statistics(const VulkanRuntimePtr& runtime) noexcept

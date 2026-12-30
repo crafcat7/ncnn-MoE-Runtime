@@ -80,8 +80,6 @@ static uint64_t attn_init_size(const CompiledModel& compiled,
                                uint32_t context_tokens = 0,
                                uint32_t prefill_rows = default_prefill_rows) noexcept
 {
-    const uint64_t key_columns = saturating_multiply_u64(attention.kv_head_count,
-                                                         attention.head_dimension);
     uint64_t required_tokens = std::max<uint64_t>(1, context_tokens == 0 ? default_prefill_rows : context_tokens);
     if (attention.sliding_window != 0)
         required_tokens = std::min<uint64_t>(required_tokens,
@@ -95,11 +93,12 @@ static uint64_t attn_init_size(const CompiledModel& compiled,
     const uint64_t element_size = vulkan_kv_size(kv_dtype, device_index);
     if (element_size == UINT64_MAX)
         return UINT64_MAX;
-    // Sliding-window caches keep a second contiguous copy of each row; plain
-    // contexts keep one K and one V row.
-    const uint64_t ring = saturating_multiply_u64(saturating_multiply_u64(capacity,
-                                                                          key_columns),
-                                                  element_size * (attention.sliding_window != 0 ? 4 : 2));
+    // VkMat aligns each channel separately. Sliding rings duplicate rows
+    // within each head, before the channel is padded.
+    const uint64_t rows = saturating_multiply_u64(capacity, attention.sliding_window ? 2 : 1);
+    const uint64_t channel = saturating_multiply_u64(rows, saturating_multiply_u64(attention.head_dimension, element_size));
+    if (channel > UINT64_MAX - 15) return UINT64_MAX;
+    const uint64_t ring = saturating_multiply_u64(align_up(channel, 16), 2ull * attention.kv_head_count);
     return saturating_multiply_u64(ring,
                                    std::max(1u, compiled.opt.num_concurrent_sessions));
 }
@@ -551,7 +550,6 @@ AttentionConfig_vulkan attn_vk_config(const CompiledModel& compiled,
                             ? plan.attn_scale
                             : 1.0f / std::sqrt(static_cast<float>(plan.head_dimension));
     config.rope_active = plan.rope_active;
-    config.activation_dtype = compiled.descriptor.activation_dtype;
     config.kv_cache_dtype = plan.kv_cache_dtype;
     config.has_norm_bias = plan.pre_attention_norm_bias != invalid_tensor_handle;
     config.kv_dtype = kv_device_dtype(plan.kv_cache_dtype, device_index);

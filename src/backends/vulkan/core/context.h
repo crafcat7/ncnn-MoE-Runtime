@@ -131,7 +131,7 @@ public:
 
     AtomicCounter& operator+=(uint64_t amount) noexcept
     {
-        value.fetch_add(amount);
+        if (amount) value.fetch_add(amount);
         return *this;
     }
 
@@ -149,6 +149,9 @@ private:
 
 struct VulkanRuntimeState
 {
+    // Publish layer totals once per completed command group.
+    void record_layers(const VulkanStatistics& stats) noexcept;
+
     AtomicCounter compute_submissions;
     AtomicCounter batch_uploads;
     AtomicCounter batch_downloads;
@@ -587,7 +590,8 @@ NCNN_MOE_NODISCARD inline bool record_table(ncnn::VkMat& staging, ncnn::VkMat& d
     return true;
 }
 
-bool record_mapped_act_upload(ncnn::VkMat& staging, ncnn::VkMat& dst,
+// The caller has flushed the staging buffer. Activation kernels consume pack1.
+bool record_mapped_act_upload(const ncnn::VkMat& staging, ncnn::VkMat& dst,
                               ncnn::VkCompute& cmd, ncnn::VulkanDevice* device,
                               const ncnn::Option& opt, DType src_dtype = DType::Float32);
 

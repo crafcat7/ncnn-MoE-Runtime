@@ -1,7 +1,7 @@
 #version 450
 
 // One workgroup merges the online softmax states of one head.
-#if ncnn_subgroup_basic && ncnn_subgroup_shuffle && ncnn_subgroupSize == 32 && ncnn_vendorID == 0x10de
+#if ncnn_subgroup_basic && ncnn_subgroup_shuffle && ncnn_subgroupSize == 32
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #define ATTN_SHUFFLE
@@ -31,13 +31,17 @@ shared float split_scale[1024];
 
 float reduce(float value, uint lane, uint first, bool sum)
 {
-    reduction[lane] = value;
-    barrier();
 #ifdef ATTN_SHUFFLE
     const uint last = 32u;
 #else
     const uint last = 1u;
 #endif
+    // A short split tree fits in one subgroup and needs no input staging.
+    if (first >= last)
+    {
+        reduction[lane] = value;
+        barrier();
+    }
     for (uint stride = first; stride >= last; stride >>= 1u)
     {
         if (lane < stride)
@@ -51,7 +55,7 @@ float reduce(float value, uint lane, uint first, bool sum)
     // Preserve the shared tree's addition order within the final subgroup.
     if (gl_SubgroupID == 0u)
     {
-        float v = reduction[gl_SubgroupInvocationID];
+        float v = first < last ? value : reduction[lane];
         for (uint stride = min(first, 16u); stride != 0u; stride >>= 1u)
         {
             const float other = subgroupShuffleXor(v, stride);
@@ -67,7 +71,11 @@ float reduce(float value, uint lane, uint first, bool sum)
 
 void main()
 {
+#ifdef ATTN_SHUFFLE
+    const uint lane = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+#else
     const uint lane = gl_LocalInvocationID.x;
+#endif
     const uint head = gl_WorkGroupID.x;
     const uint splits = min(p.split_count, 1024u);
     if (head >= p.head_count || splits == 0)

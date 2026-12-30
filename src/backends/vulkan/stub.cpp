@@ -796,7 +796,7 @@ AttentionWork_vulkan::~AttentionWork_vulkan()
 {
 }
 
-bool AttentionWork_vulkan::commit(bool) noexcept
+bool AttentionWork_vulkan::commit(VulkanStatistics*) noexcept
 {
     return false;
 }
@@ -823,7 +823,7 @@ Attention_vulkan::~Attention_vulkan()
 }
 
 std::vector<uint64_t> Attention_vulkan::scratch_elements(const AttentionConfig_vulkan&, uint32_t, uint32_t,
-                                                         uint32_t, uint64_t, bool, bool, VkWorkspaceMode, uint64_t)
+                                                         uint32_t, uint64_t, bool, bool, VkWorkspaceMode, uint64_t, std::vector<uint64_t>)
 {
     return {};
 }
