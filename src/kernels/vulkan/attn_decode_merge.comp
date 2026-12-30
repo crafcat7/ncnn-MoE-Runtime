@@ -28,20 +28,21 @@ p;
 
 shared float reduction[256];
 shared float split_scale[1024];
+shared float merged;
 
 float reduce(float value, uint lane, uint first, bool sum)
 {
 #ifdef ATTN_SHUFFLE
     const uint last = 32u;
+    const bool stage = first >= last;
 #else
-    const uint last = 1u;
+    const uint last = 2u;
+    const bool stage = true;
 #endif
-    // A short split tree fits in one subgroup and needs no input staging.
-    if (first >= last)
+    // Staging the denominator also finishes all reads of the shared maximum.
+    // Keep the published result separate from the slots being overwritten.
+    if (stage)
     {
-        // Finish reading the shared maximum before reusing its slot.
-        if (sum)
-            barrier();
         reduction[lane] = value;
         barrier();
     }
@@ -55,12 +56,11 @@ float reduce(float value, uint lane, uint first, bool sum)
         barrier();
     }
 #ifdef ATTN_SHUFFLE
-    // For at most 32 splits, only subgroup zero consumes the maximum.
-    const bool local_max = !sum && first < last;
-    // Preserve the shared tree's addition order within the final subgroup.
+    // Only subgroup zero consumes the maximum for at most 32 splits.
+    const bool local_max = !sum && !stage;
     if (gl_SubgroupID == 0u)
     {
-        float v = first < last ? value : reduction[lane];
+        float v = stage ? reduction[lane] : value;
         for (uint stride = min(first, 16u); stride != 0u; stride >>= 1u)
         {
             const float other = subgroupShuffleXor(v, stride);
@@ -68,14 +68,17 @@ float reduce(float value, uint lane, uint first, bool sum)
         }
         if (local_max)
             value = subgroupShuffle(v, 0u);
-        else if (gl_SubgroupInvocationID == 0u)
-            reduction[0] = v;
+        else if (lane == 0u)
+            merged = v;
     }
     if (local_max)
         return value;
-    barrier();
+#else
+    if (lane == 0u)
+        merged = sum ? reduction[0] + reduction[1] : max(reduction[0], reduction[1]);
 #endif
-    return reduction[0];
+    barrier();
+    return merged;
 }
 
 void main()

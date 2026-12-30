@@ -35,15 +35,13 @@ layout(push_constant) uniform parameter
     uint query_cstep;
     uint key_cstep;
     uint value_cstep;
-    uint work_items;
-    uint direct_ring;
-    uint ring_capacity;
-    uint destination_start;
+    uint kv_offset;
+    uint kv_mirror;
     uint device_rope;
     uint position_offset;
     float rope_concentration;
     uint round_kv;
-    uint double_write;
+    uint work_items;
 }
 p;
 
@@ -98,8 +96,7 @@ void main()
         const uint head = head_token % key_value_heads;
         const uint token = head_token / key_value_heads;
         const uint source = token * p.total_columns + p.query_columns + head * p.head_dimension + pair;
-        const uint destination_row = p.direct_ring != 0 ? (p.destination_start + token) % p.ring_capacity : token;
-        const uint destination = head * p.key_cstep + destination_row * p.head_dimension + pair;
+        const uint destination = head * p.key_cstep + p.kv_offset + token * p.head_dimension + pair;
         const uint cache = token * half_dimension + pair;
         const float angle = float(p.position_offset + token)
                             * cosine_data[pair];
@@ -117,9 +114,9 @@ void main()
         const float stored_second = p.round_kv != 0u ? round_bf16(rotated_second) : rotated_second;
         buffer_st1(key_data, destination, stored_first);
         buffer_st1(key_data, destination + half_dimension, stored_second);
-        if (p.direct_ring != 0 && p.double_write != 0)
+        if (p.kv_mirror != 0u)
         {
-            const uint duplicate = destination + p.ring_capacity * p.head_dimension;
+            const uint duplicate = destination + p.kv_mirror;
             buffer_st1(key_data, duplicate, stored_first);
             buffer_st1(key_data, duplicate + half_dimension, stored_second);
         }
@@ -134,15 +131,10 @@ void main()
     const uint head = head_token % key_value_heads;
     const uint token = head_token / key_value_heads;
     const uint source = token * p.total_columns + p.query_columns + p.key_value_columns + head * p.head_dimension + dimension;
-    const uint destination_row = p.direct_ring != 0 ? (p.destination_start + token) % p.ring_capacity : token;
-    const uint destination = head * p.value_cstep + destination_row * p.head_dimension + dimension;
+    const uint destination = head * p.value_cstep + p.kv_offset + token * p.head_dimension + dimension;
     const float value = fused_qkv_data[source];
     const float stored_value = p.round_kv != 0u ? round_bf16(value) : value;
     buffer_st1(value_data, destination, stored_value);
-    if (p.direct_ring != 0 && p.double_write != 0)
-    {
-        buffer_st1(value_data,
-                   destination + p.ring_capacity * p.head_dimension,
-                   stored_value);
-    }
+    if (p.kv_mirror != 0u)
+        buffer_st1(value_data, destination + p.kv_mirror, stored_value);
 }

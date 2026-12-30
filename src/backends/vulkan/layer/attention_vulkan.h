@@ -214,7 +214,7 @@ public:
                                                                  Span<AttentionWork_vulkan> work) const;
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
     NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
-    // Planning must also cover appends to a nonempty cache.
+    // Multi-row appends may cross the ring boundary and need scratch.
     NCNN_MOE_NODISCARD bool uses_qkv_ring(size_t token_count) const noexcept;
     // First input height whose unused Attended slice covers both converted
     // operands for the entire admitted context. UINT64_MAX disables reuse.

@@ -152,6 +152,7 @@ struct VkWorkspace
     void clear() noexcept
     {
         range.release();
+        sdpa.release();
         segments.clear();
         slices = layer = nullptr;
         usage = {};
@@ -167,8 +168,12 @@ struct VkWorkspace
     VkWorkspaceUsage usage;
 
 private:
+    friend class Attention_vulkan;
     friend struct VkWorkspacePlan;
     ncnn::VkMat range;
+    // A binding has a fixed row count. Share the causal mask for prefill or
+    // the split buffer for decode until all commands in the batch retire.
+    ncnn::VkMat sdpa;
     std::vector<ncnn::VkMat> segments;
     Slice* slices = nullptr;
     Slice* layer = nullptr;

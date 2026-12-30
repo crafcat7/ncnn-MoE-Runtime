@@ -154,7 +154,8 @@ void subgroup_decode()
 void main()
 {
 #if ncnn_subgroup_basic && ncnn_subgroup_shuffle
-    if (use_subgroup_reductions != 0u)
+    // Partial subgroups cannot exchange all eight lanes of every QK cluster.
+    if (use_subgroup_reductions != 0u && gl_SubgroupSize >= 16u && gl_NumSubgroups * gl_SubgroupSize == 256u)
     {
         subgroup_decode();
         return;
