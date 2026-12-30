@@ -462,6 +462,17 @@ inline void rearm_read(const ncnn::VkMat& mat) noexcept
     }
 }
 
+NCNN_MOE_NODISCARD inline bool fp32_matrix(const ncnn::VkMat& input, uint32_t columns, bool allow_vector = false)
+{
+    return !input.empty() && (input.dims == 2 || (allow_vector && input.dims == 1))
+           && input.w == static_cast<int>(columns)
+           && input.h > 0 && input.elempack == 1 && input.elemsize == sizeof(float)
+#if NCNN_BATCH
+           && input.n == 1
+#endif
+        ;
+}
+
 NCNN_MOE_NODISCARD inline ncnn::VkMat row_view(const ncnn::VkMat& src, size_t first_row, size_t rows)
 {
     if (src.empty() || src.dims != 2 || rows == 0

@@ -157,7 +157,7 @@ void record_matvec(const std::shared_ptr<ncnn::Pipeline>& pipeline, bool bfloat1
     constants[2].u32 = has_bias ? 1 : 0;
 
     const uint32_t groups = bfloat16 ? (output_columns + 1) / 2 : output_columns;
-    record_dispatch(command, pipeline, {input, weights, bias, output}, {1, 0, 0, 0}, constants, groups);
+    record_dispatch(command, pipeline, {input, weights, bias, output}, {1, 1, 1, 0}, constants, groups);
 }
 
 // --- Linear ------------------------------------------------------------------
@@ -251,18 +251,27 @@ std::shared_ptr<Linear> Linear::create(const TensorData& matrix, const TensorDat
     {
         Mutex& command_mutex = impl.vulkan_context->command_mutex();
         command_mutex.lock();
-        ncnn::VkTransfer cmd(vkdev);
-        ncnn::Option upload_opt = impl.option;
-        upload_opt.blob_vkallocator = impl.weight_allocator.get();
-        upload_opt.workspace_vkallocator = impl.weight_allocator.get();
-        upload_opt.staging_vkallocator = impl.weight_staging_allocator.get();
-        bool upload_ok = impl.layer->upload_model(cmd, upload_opt) == 0 && cmd.submit_and_wait() == 0;
-        if (upload_ok)
+        bool upload_ok = false;
+        try
         {
-            // InnerProduct_vulkan::upload_model can succeed despite an empty GPU allocation.
-            const auto& inner_product = *static_cast<const ncnn::InnerProduct_vulkan*>(impl.layer);
-            if (inner_product.weight_data_gpu.empty() || (bias && inner_product.bias_data_gpu.empty()))
-                upload_ok = false;
+            ncnn::VkTransfer cmd(vkdev);
+            ncnn::Option upload_opt = impl.option;
+            upload_opt.blob_vkallocator = impl.weight_allocator.get();
+            upload_opt.workspace_vkallocator = impl.weight_allocator.get();
+            upload_opt.staging_vkallocator = impl.weight_staging_allocator.get();
+            upload_ok = impl.layer->upload_model(cmd, upload_opt) == 0 && cmd.submit_and_wait() == 0;
+            if (upload_ok)
+            {
+                // InnerProduct_vulkan::upload_model can succeed despite an empty GPU allocation.
+                const auto& inner_product = *static_cast<const ncnn::InnerProduct_vulkan*>(impl.layer);
+                if (inner_product.weight_data_gpu.empty() || (bias && inner_product.bias_data_gpu.empty()))
+                    upload_ok = false;
+            }
+        }
+        catch (...)
+        {
+            command_mutex.unlock();
+            throw;
         }
         command_mutex.unlock();
         if (!upload_ok)
@@ -446,41 +455,37 @@ bool Linear::forward(const ActivationBuffer& input, ActivationBuffer& output) co
 int Linear::forward(const ncnn::VkMat& input, ncnn::VkMat& output,
                     ncnn::VkCompute& cmd, const ncnn::Option& opt) const
 {
-    if (d->single_row_pipeline && single_row_input(input, d->input_columns))
-    {
-        ncnn::VkMat dst(static_cast<int>(d->output_columns), 1, sizeof(float), opt.blob_vkallocator);
-        if (dst.empty())
-            return -100;
+    const bool single = input.h == 1;
+    const auto& pipe = single ? d->single_row_pipeline : d->router_pipeline;
+    if (!pipe || !fp32_matrix(input, d->input_columns)
+        || (!single && (input.h % 64 || input.buffer_offset() % 16)))
+        return d->layer->forward(input, output, cmd, opt);
 
-        const auto& ip = *static_cast<const ncnn::InnerProduct_vulkan*>(d->layer);
-        record_matvec(d->single_row_pipeline, false, d->input_columns, d->output_columns,
+    // A fixed workspace view is writable. Keep an aliased input alive until recording ends.
+    ncnn::VkMat dst;
+    if (!output.refcount && output.data != input.data)
+        dst = output;
+    dst.create(static_cast<int>(d->output_columns), input.h, sizeof(float), opt.blob_vkallocator);
+    if (dst.empty())
+        return -100;
+
+    const auto& ip = *static_cast<const ncnn::InnerProduct_vulkan*>(d->layer);
+    if (single)
+    {
+        record_matvec(pipe, false, d->input_columns, d->output_columns,
                       d->has_bias, input, ip.weight_data_gpu, ip.bias_data_gpu, dst, cmd);
-        output = dst;
-        return 0;
     }
-    if (d->router_pipeline && input.dims == 2 && input.w == static_cast<int>(d->input_columns)
-        && input.h > 0 && input.h % 64 == 0 && input.elempack == 1 && input.elemsize == sizeof(float)
-        && input.buffer_offset() % 16 == 0
-#if NCNN_BATCH
-        && input.n == 1
-#endif
-    )
+    else
     {
-        ncnn::VkMat dst(static_cast<int>(d->output_columns), input.h, sizeof(float), opt.blob_vkallocator);
-        if (dst.empty())
-            return -100;
-
-        const auto& ip = *static_cast<const ncnn::InnerProduct_vulkan*>(d->layer);
         ncnn::vk_constant_type constants[3];
         constants[0].u32 = d->input_columns / 4;
         constants[1].u32 = d->output_columns / 4;
         constants[2].u32 = d->has_bias ? 1 : 0;
-        record_dispatch(cmd, d->router_pipeline, {input, ip.weight_data_gpu, ip.bias_data_gpu, dst},
-                        {1, 0, 0, 0}, constants, d->output_columns / 64, input.h / 64);
-        output = dst;
-        return 0;
+        record_dispatch(cmd, pipe, {input, ip.weight_data_gpu, ip.bias_data_gpu, dst},
+                        {1, 1, 1, 0}, constants, d->output_columns / 64, input.h / 64);
     }
-    return d->layer->forward(input, output, cmd, opt);
+    output = dst;
+    return 0;
 }
 
 const std::shared_ptr<VulkanContext>& Linear::context() const noexcept
