@@ -907,13 +907,13 @@ static float safetensor_half_to_float(uint16_t value) noexcept
     return bit_cast_u32_to_f32(bits);
 }
 
-static float read_safetensor_float(const uint8_t* data, size_t index, const std::string& dtype) noexcept
+static float read_safetensor_float(const uint8_t* data, size_t index, DType dtype) noexcept
 {
-    if (dtype == "F32")
+    if (dtype == DType::Float32)
         return bit_cast_u32_to_f32(read_packed_u32(data, index));
     uint16_t value;
     std::memcpy(&value, data + index * sizeof(value), sizeof(value));
-    if (dtype == "BF16")
+    if (dtype == DType::BFloat16)
         return bit_cast_u32_to_f32(static_cast<uint32_t>(value) << 16);
     return safetensor_half_to_float(value);
 }
@@ -962,6 +962,9 @@ Result<TensorData> SafetensorsArchive::load_int4_tensor(const std::string& name,
     const bool awq = quant_method == "awq";
     static const std::array<uint32_t, 8> awq_reverse_order = {0, 4, 1, 5, 2, 6, 3, 7};
     const size_t metadata_count = static_cast<size_t>(info.rows) * info.groups;
+    const DType scale_type = info.scales->is_bfloat16()    ? DType::BFloat16
+                             : info.scales->dtype == "F32" ? DType::Float32
+                                                           : DType::Float16;
     tensor.quantization_scales.resize(metadata_count);
     tensor.quantization_zero_points.resize(metadata_count);
     for (uint32_t row = 0; row < info.rows; ++row)
@@ -969,7 +972,7 @@ Result<TensorData> SafetensorsArchive::load_int4_tensor(const std::string& name,
         for (uint32_t group = 0; group < info.groups; ++group)
         {
             const size_t source_index = static_cast<size_t>(group) * info.rows + row;
-            const float scale = read_safetensor_float(scales.value().data(), source_index, info.scales->dtype);
+            const float scale = read_safetensor_float(scales.value().data(), source_index, scale_type);
             if (!std::isfinite(scale) || scale <= 0.0f)
                 return Error{ErrorCode::InvalidModel, "AWQ/GPTQ scales must be finite and positive: " + name};
             const uint32_t packed_zero = read_packed_u32(zeros.value().data(), source_index / 8);
@@ -1024,7 +1027,10 @@ Result<TensorData> SafetensorsArchive::load_float32_tensor(const std::string& na
         return load_tensor(name);
     if (info && info->transform)
         return load_gguf_tensor(*info, nullopt, {}, true);
-    if (info && (gguf_source || info->gguf_dtype) && info->dtype != "F32")
+    // Widen half-precision parameters once, regardless of the container.
+    const bool bf16 = info && info->is_bfloat16();
+    const bool half = bf16 || (info && info->dtype == "F16");
+    if (info && info->dtype != "F32" && (half || gguf_source || info->gguf_dtype))
     {
         TensorData tensor;
         tensor.dtype = DType::Float32;
@@ -1032,35 +1038,47 @@ Result<TensorData> SafetensorsArchive::load_float32_tensor(const std::string& na
         const uint64_t count = tensor.element_count();
         if (count == 0 || count > SIZE_MAX / sizeof(float))
             return Error{ErrorCode::InvalidModel, "invalid F32 element count: " + name};
-        if (info->dtype == "F16" || info->dtype == "BF16")
+        if (half)
         {
             if (info->size != count * sizeof(uint16_t))
                 return Error{ErrorCode::InvalidModel, "invalid floating-point byte count: " + name};
             auto bytes = read_range(info->path, info->offset, info->size);
             if (!bytes)
                 return bytes.error();
+            const DType dtype = bf16 ? DType::BFloat16 : DType::Float16;
             tensor.float32_data.resize(static_cast<size_t>(count));
             for (size_t i = 0; i < tensor.float32_data.size(); ++i)
-                tensor.float32_data[i] = read_safetensor_float(bytes.value().data(), i, info->dtype);
+                tensor.float32_data[i] = read_safetensor_float(bytes.value().data(), i, dtype);
         }
         else
         {
             auto source = load_tensor(name);
             if (!source)
                 return source.error();
-            const DType dtype = source.value().dtype;
-            if (dtype != DType::MxFp4 && !is_qnk_dtype(dtype))
-                return Error{ErrorCode::InvalidModel, "expected floating-point GGUF tensor: " + name};
-            tensor.float32_data.resize(static_cast<size_t>(count));
+            const auto& weight = source.value();
+            const DType dtype = weight.dtype;
             const uint32_t block_size = qnk_block_size(dtype);
-            for (size_t block = 0; block < count / block_size; ++block)
+            if (!block_size || count % block_size || count != weight.element_count())
+                return Error{ErrorCode::InvalidModel, "expected floating-point GGUF tensor: " + name};
+            const size_t blocks = static_cast<size_t>(count / block_size);
+            if (dtype == DType::MxFp4)
             {
-                float* output = tensor.float32_data.data() + block * block_size;
-                if (dtype == DType::MxFp4)
-                    mxfp4_dequantize_block(source.value().mxfp4_blocks.data() + block * 16,
-                                           source.value().mxfp4_scales[block], output);
-                else
-                    qnk_dequantize_block(dtype, source.value().qnk_values().data() + block * qnk_block_bytes(dtype), output);
+                if (weight.mxfp4_blocks.size() != blocks * 16 || weight.mxfp4_scales.size() != blocks)
+                    return Error{ErrorCode::InvalidModel, "invalid GGUF MXFP4 block count: " + name};
+                tensor.float32_data.resize(static_cast<size_t>(count));
+                for (size_t i = 0; i < blocks; ++i)
+                    mxfp4_dequantize_block(weight.mxfp4_blocks.data() + i * 16, weight.mxfp4_scales[i],
+                                           tensor.float32_data.data() + i * block_size);
+            }
+            else
+            {
+                const auto data = weight.qnk_values();
+                const size_t stride = qnk_block_bytes(dtype);
+                if (!stride || data.size() != blocks * stride)
+                    return Error{ErrorCode::InvalidModel, "invalid GGUF block count: " + name};
+                tensor.float32_data.resize(static_cast<size_t>(count));
+                for (size_t i = 0; i < blocks; ++i)
+                    qnk_dequantize_block(dtype, data.data() + i * stride, tensor.float32_data.data() + i * block_size);
             }
         }
         if (std::any_of(tensor.float32_data.begin(), tensor.float32_data.end(), [](float value) { return !std::isfinite(value); }))
@@ -1214,11 +1232,14 @@ static Result<TensorData> load_float8_matrix(const SafetensorInfo* weight, const
         return scale_data.error();
     tensor.quantization_scales.resize(static_cast<size_t>(output_blocks) * input_blocks);
     const size_t stored_scales = per_tensor ? 1 : tensor.quantization_scales.size();
+    const DType scale_type = scale->is_bfloat16() ? DType::BFloat16
+                             : scale_bytes == 4   ? DType::Float32
+                                                  : DType::Float16;
     for (size_t index = 0; index < stored_scales; ++index)
     {
-        const float value = scale->dtype == "F8_E8M0"
+        const float value = scale_bytes == 1
                                 ? std::ldexp(1.0f, static_cast<int>(scale_data.value()[index]) - 127)
-                                : read_safetensor_float(scale_data.value().data(), index, scale->dtype);
+                                : read_safetensor_float(scale_data.value().data(), index, scale_type);
         if (!std::isfinite(value) || value <= 0.0f)
             return Error{ErrorCode::InvalidModel, "invalid blockwise FP8 scale: " + scale_name};
         if (per_tensor)
@@ -1443,7 +1464,7 @@ Result<TensorData> SafetensorsArchive::load_tensor(const std::string& name, uint
         {
             for (size_t index = 0; index < count; ++index)
             {
-                const float value = read_safetensor_float(raw_ptr, index, info->dtype);
+                const float value = read_safetensor_float(raw_ptr, index, DType::Float16);
                 if (!std::isfinite(value))
                     return Error{ErrorCode::InvalidModel, "non-finite floating-point tensor: " + name};
                 const uint16_t rounded = float_to_bfloat16(value);
