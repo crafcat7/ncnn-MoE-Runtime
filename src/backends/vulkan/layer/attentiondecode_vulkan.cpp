@@ -67,18 +67,12 @@ AttentionDecodeCapabilities query_attention_decode_capabilities(const VulkanCont
     return capabilities;
 }
 
-bool AttentionDecodeVulkan::create(const std::shared_ptr<VulkanContext>& requested_context,
-                                   const ncnn::Option& option,
-                                   const AttentionDecodePlan& plan)
+bool create_attention_decode(const std::shared_ptr<VulkanContext>& context,
+                             const ncnn::Option& option, const AttentionDecodePlan& plan,
+                             std::shared_ptr<ncnn::Pipeline>& matrix,
+                             std::shared_ptr<ncnn::Pipeline>& reduce)
 {
-    context = requested_context;
-
     ncnn::Option compile_opt = option;
-    compile_opt.vulkan_device_index = context->device()->info.device_index();
-    compile_opt.use_fp16_packed = false;
-    compile_opt.use_fp16_storage = false;
-    compile_opt.use_fp16_arithmetic = false;
-    compile_opt.use_bf16_packed = false;
     compile_opt.use_bf16_storage = true;
 
     const uint64_t variant = static_cast<uint64_t>(plan.shape.head_dimension)
@@ -94,60 +88,13 @@ bool AttentionDecodeVulkan::create(const std::shared_ptr<VulkanContext>& request
     specs[2].u32 = plan.shape.head_dimension;
     specs[3].u32 = plan.shape.kv_storage_bfloat16 ? 1 : 0;
 
-    if (!matrix_pipeline
-        && !create_pipeline(context, attention_gqa_matrix_shader,
-                            static_cast<int>(sizeof(attention_gqa_matrix_shader) - 1),
-                            compile_opt, 0, variant, static_cast<int>(plan.workgroup_size),
-                            matrix_pipeline, specs, static_cast<int>(plan.subgroup_size)))
-        return false;
-
-    compile_opt.use_bf16_storage = false;
-    return reduce_pipeline
-           || create_pipeline(context, attention_gqa_reduce_shader,
+    return create_pipeline(context, attention_gqa_matrix_shader,
+                           static_cast<int>(sizeof(attention_gqa_matrix_shader) - 1),
+                           compile_opt, 0, variant, static_cast<int>(plan.workgroup_size),
+                           matrix, specs, static_cast<int>(plan.subgroup_size))
+           && create_pipeline(context, attention_gqa_reduce_shader,
                               static_cast<int>(sizeof(attention_gqa_reduce_shader) - 1),
-                              compile_opt, 0, 0, 128, reduce_pipeline);
-}
-
-bool AttentionDecodeVulkan::record(const AttentionDecodePlan& plan,
-                                   const ncnn::VkMat& query,
-                                   const ncnn::VkMat& key,
-                                   const ncnn::VkMat& value,
-                                   const ncnn::VkMat& sinks,
-                                   bool attention_sink,
-                                   float scale,
-                                   ncnn::VkMat& output,
-                                   ncnn::VkCompute& command,
-                                   ncnn::VkAllocator* allocator,
-                                   ncnn::VkMat& partial) const
-{
-    const auto& shape = plan.shape;
-    partial.create(static_cast<int>(plan.scratch_elements), sizeof(float), 1, allocator);
-    output.create(static_cast<int>(static_cast<uint64_t>(shape.query_heads) * shape.head_dimension),
-                  1, sizeof(float), 1, allocator);
-    if (partial.empty() || output.empty())
-        return false;
-
-    ncnn::vk_constant_type constants[11];
-    constants[0].u32 = shape.head_dimension;
-    constants[1].u32 = shape.kv_tokens;
-    constants[2].u32 = shape.query_heads;
-    constants[3].u32 = shape.kv_heads;
-    constants[4].u32 = static_cast<uint32_t>(query.cstep);
-    constants[5].u32 = static_cast<uint32_t>(key.cstep);
-    constants[6].u32 = static_cast<uint32_t>(value.cstep);
-    constants[7].u32 = attention_sink ? 1 : 0;
-    constants[8].f = scale;
-    constants[9].u32 = plan.split_count;
-    constants[10].u32 = plan.split_tokens;
-
-    record_dispatch(command, matrix_pipeline, {query, key, value, sinks, partial}, {1, 1, 1, 1, 0},
-                    constants, plan.split_count, plan.query_groups, shape.kv_heads);
-
-    constants[0].u32 = shape.head_dimension;
-    constants[1].u32 = shape.query_heads;
-    constants[2].u32 = plan.split_count;
-    record_dispatch(command, reduce_pipeline, {partial, output}, {1, 0}, {constants, 3}, shape.query_heads);
-    return true;
+                              option, 0, 0, 128, reduce);
 }
 
 } // namespace moe

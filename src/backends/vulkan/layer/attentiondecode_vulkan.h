@@ -138,31 +138,11 @@ NCNN_MOE_NODISCARD inline bool make_attention_decode_plan(const AttentionDecodeC
 
 NCNN_MOE_NODISCARD AttentionDecodeCapabilities query_attention_decode_capabilities(const VulkanContext& context);
 
-class AttentionDecodeVulkan
-{
-public:
-    NCNN_MOE_NODISCARD bool create(const std::shared_ptr<VulkanContext>& context,
-                                   const ncnn::Option& option,
-                                   const AttentionDecodePlan& plan);
-
-    // The caller retains the partial result until both dispatches finish.
-    NCNN_MOE_NODISCARD bool record(const AttentionDecodePlan& plan,
-                                   const ncnn::VkMat& query,
-                                   const ncnn::VkMat& key,
-                                   const ncnn::VkMat& value,
-                                   const ncnn::VkMat& sinks,
-                                   bool attention_sink,
-                                   float scale,
-                                   ncnn::VkMat& output,
-                                   ncnn::VkCompute& command,
-                                   ncnn::VkAllocator* allocator,
-                                   ncnn::VkMat& partial) const;
-
-private:
-    std::shared_ptr<VulkanContext> context;
-    std::shared_ptr<ncnn::Pipeline> matrix_pipeline;
-    std::shared_ptr<ncnn::Pipeline> reduce_pipeline;
-};
+NCNN_MOE_NODISCARD bool create_attention_decode(const std::shared_ptr<VulkanContext>& context,
+                                                const ncnn::Option& option,
+                                                const AttentionDecodePlan& plan,
+                                                std::shared_ptr<ncnn::Pipeline>& matrix,
+                                                std::shared_ptr<ncnn::Pipeline>& reduce);
 
 #endif // NCNN_MOE_WITH_VULKAN
 

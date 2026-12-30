@@ -237,10 +237,6 @@ private:
     class Implementation;
 
 #if NCNN_MOE_WITH_VULKAN
-    NCNN_MOE_NODISCARD bool record_decode(const ncnn::VkMat& query, const ncnn::VkMat& key,
-                                          const ncnn::VkMat& value, uint64_t destination_count,
-                                          ncnn::VkMat& output, ncnn::VkCompute& command,
-                                          ncnn::VkMat& partial) const;
     NCNN_MOE_NODISCARD bool record_native_qkv(const ncnn::VkMat& input,
                                               ncnn::VkMat& output,
                                               ncnn::VkCompute& command) const;
