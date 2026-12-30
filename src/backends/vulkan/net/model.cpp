@@ -1061,7 +1061,7 @@ static Result<void> prepare_latent_ops(CompiledModel& compiled,
     }
     // The flag controls fusion, not device placement. Unfused execution of a
     // selected Vulkan Attention still needs every compressor projection.
-    if (plan.compression_ratio == 4 || plan.compression_ratio == 128)
+    if (plan.compression_ratio != 0)
     {
         const TensorHandle compressor_linear_handles[] = {
             plan.compressor_key_value_weight,
@@ -1124,9 +1124,8 @@ static Result<void> prepare_latent_ops(CompiledModel& compiled,
         const bool recording_types = (query_a.float8 && query_b.float8 && key_value.float8)
                                      || (query_a.bfloat16 && query_b.bfloat16 && key_value.bfloat16)
                                      || (query_a.qnk && query_b.qnk && key_value.qnk);
-        const bool recording_shape = plan.compression_ratio == 0 || plan.compression_ratio == 128
-                                     || (plan.compression_ratio == 4 && plan.index_head_dimension != 0
-                                         && plan.index_head_dimension <= 512
+        const bool recording_shape = plan.compression_ratio != 4
+                                     || (plan.index_head_dimension != 0 && plan.index_head_dimension <= 512
                                          && (plan.index_head_dimension & (plan.index_head_dimension - 1)) == 0
                                          && plan.rope_head_dimension <= plan.index_head_dimension && plan.index_head_count != 0);
         // Disabling a fusion keeps the complete segmented GPU implementation.

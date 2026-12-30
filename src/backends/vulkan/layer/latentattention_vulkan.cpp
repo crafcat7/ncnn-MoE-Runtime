@@ -1244,7 +1244,7 @@ bool LatentAttention_vulkan::prepare(const WeightStore& weights, const CompiledO
     if (!has_flag(flags, OptimizationVulkanAttention)
         || !has_flag(flags, OptimizationVulkanLatentInputRmsNorm)
         || (plan.compression_ratio != 0 && !has_flag(flags, OptimizationVulkanLatentCompressor))
-        || (plan.compression_ratio != 0 && plan.compression_ratio != 4 && plan.compression_ratio != 128)
+        || !valid_latent_ratio(plan.compression_ratio)
         || (plan.compression_ratio == 4
             && (plan.index_head_dimension == 0 || plan.index_head_dimension > 512
                 || (plan.index_head_dimension & (plan.index_head_dimension - 1)) != 0

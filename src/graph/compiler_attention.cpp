@@ -179,9 +179,8 @@ static Result<void> compile_latent_attention(WeightBinding& w,
     {
         return Error{ErrorCode::InvalidModel, "invalid multi-head latent attention dimensions"};
     }
-    if (!latent_value
-        && attention.compression_ratio != 0 && attention.compression_ratio != 4 && attention.compression_ratio != 128)
-        return Error{ErrorCode::UnsupportedModel, "compressed latent attention only supports ratios 4 and 128"};
+    if (!latent_value && !valid_latent_ratio(attention.compression_ratio))
+        return Error{ErrorCode::UnsupportedModel, "compressed latent attention only supports ratios 4, 96 and 128"};
 
     plan.kind = AttentionKind::MultiHeadLatent;
     if (latent_value)

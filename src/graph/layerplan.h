@@ -117,6 +117,12 @@ enum AttentionBlockFlag : uint32_t
     AttentionBlockMrope = UINT32_C(1) << NCNN_MOE_ATTN_PLAN_MROPE_BIT
 };
 
+// Only ratio 4 uses overlapping windows and an indexer.
+inline bool valid_latent_ratio(uint32_t ratio) noexcept
+{
+    return ratio == 0 || ratio == 4 || ratio == 96 || ratio == 128;
+}
+
 struct AttentionBlockPlan
 {
     // Compiled operators.
