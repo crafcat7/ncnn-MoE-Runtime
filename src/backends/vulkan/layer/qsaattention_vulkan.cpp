@@ -687,10 +687,11 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     const auto& original = work.original;
     if (previous && !original)
         return false;
-    if (original && (previous > original->capacity || original->context != impl.context
-                     || original->dtype != plan.kv_cache_dtype || original->columns != plan.kv_head_count * plan.head_dimension
-                     || original->compression_ratio != plan.compression_ratio
-                     || original->pooled_keys.w != static_cast<int>(plan.index_head_dimension)))
+    if (original
+        && (previous > original->capacity || original->context != impl.context
+            || original->dtype != plan.kv_cache_dtype || original->columns != plan.kv_head_count * plan.head_dimension
+            || original->compression_ratio != plan.compression_ratio
+            || original->pooled_keys.w != static_cast<int>(plan.index_head_dimension)))
         return false;
     const bool grow = !original || total > original->capacity;
     if (grow)
@@ -758,11 +759,6 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
         if (!qsa_matrix(selection, std::max(index_query_columns, selected_cols), rows, *impl.context))
             return false;
     }
-    if (split_count > 1
-        && (!qsa_matrix(partial_out, plan.head_dimension, split_count * plan.head_count, *impl.context)
-            || !qsa_matrix(partial_lse, 2, split_count * plan.head_count, *impl.context)))
-        return false;
-
     if (use_mrope)
     {
         if (!prepare_staging_batch(mrope_staging, 1, static_cast<uint32_t>(mrope_positions.size()),
@@ -984,6 +980,17 @@ bool QsaAttention_vulkan::record_forward(const ncnn::VkMat& input,
     }
     else
     {
+        // QKV and index projections have consumed their scratch. The merge
+        // reads all partials before the output projection can reuse it.
+        if (split_count > 1)
+        {
+            const uint32_t count = split_count * plan.head_count;
+            partial_out = impl.context->cm2_scratch(command, plan.head_dimension, count, sizeof(float), false);
+            if ((partial_out.empty() && !qsa_matrix(partial_out, plan.head_dimension, count, *impl.context))
+                || !qsa_matrix(partial_lse, 2, count, *impl.context))
+                return false;
+        }
+
         // The single-split shader never accesses the LSE binding.
         const bool paired = split_count > 1 && impl.gqa_pipeline
                             && plan.head_count * split_count >= 4 * impl.context->device_parallelism();
