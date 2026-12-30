@@ -5,7 +5,6 @@
 #include "ncnn/moe/types.h"
 
 #include <string>
-#include <vector>
 
 namespace ncnn {
 namespace moe {
@@ -18,10 +17,9 @@ public:
     ncnn::VkMat weight;
     uint32_t columns = 0;
     uint32_t workgroup_size = 0;
+    float epsilon = 0.f;
+    float weight_offset = 0.f;
     bool add_norm = false;
-    mutable std::vector<ncnn::VkMat> bindings;
-    std::vector<unsigned char> readonly;
-    mutable std::vector<ncnn::vk_constant_type> constants;
 };
 
 RmsNorm_vulkan::RmsNorm_vulkan()
@@ -56,15 +54,9 @@ std::shared_ptr<RmsNorm_vulkan> RmsNorm_vulkan::create(const TensorData& weight,
     impl.context = std::move(context);
     impl.columns = static_cast<uint32_t>(weight.shape[0]);
     impl.workgroup_size = workgroup_size;
+    impl.epsilon = epsilon;
+    impl.weight_offset = weight_offset;
     impl.add_norm = add_norm;
-    impl.bindings.resize(add_norm ? 5 : 3);
-    impl.readonly = add_norm ? std::vector<unsigned char>{1, 1, 0, 1, 0}
-                             : std::vector<unsigned char>{1, 1, 0};
-    impl.constants.resize(5);
-    impl.constants[0].u32 = impl.columns;
-    impl.constants[2].f = epsilon;
-    impl.constants[3].f = weight_offset;
-    impl.constants[4].u32 = workgroup_size;
 
     const uint32_t required_subgroup_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     ncnn::Option compile_opt = opt;
@@ -162,32 +154,25 @@ bool RmsNorm_vulkan::record(const ncnn::VkMat& input,
     if (output.empty())
         return false;
 
+    ncnn::vk_constant_type constants[5];
+    constants[0].u32 = impl.columns;
+    constants[1].u32 = static_cast<uint32_t>(input.h);
+    constants[2].f = impl.epsilon;
+    constants[3].f = impl.weight_offset;
+    constants[4].u32 = impl.workgroup_size;
     if (impl.add_norm)
     {
         residual->create(input.w, input.h, sizeof(float), 1, impl.context->blob_allocator());
         if (residual->empty())
             return false;
+        record_pipeline(cmd, pipe.get(), {input, impl.weight, output, *branch, *residual}, {1, 1, 0, 1, 0},
+                        constants, impl.workgroup_size, input.h);
     }
-
-    auto& bindings = impl.bindings;
-    bindings[0] = input;
-    bindings[1] = impl.weight;
-    bindings[2] = output;
-    if (impl.add_norm)
+    else
     {
-        bindings[3] = *branch;
-        bindings[4] = *residual;
+        record_pipeline(cmd, pipe.get(), {input, impl.weight, output}, {1, 1, 0},
+                        constants, impl.workgroup_size, input.h);
     }
-    impl.constants[1].u32 = static_cast<uint32_t>(input.h);
-
-    ncnn::VkMat dispatch;
-    dispatch.w = static_cast<int>(impl.workgroup_size);
-    dispatch.h = input.h;
-    dispatch.c = 1;
-    cmd.record_pipeline_readonly(pipe.get(), bindings, impl.readonly, impl.constants, dispatch);
-
-    for (auto& binding : bindings)
-        binding.release();
     return true;
 }
 

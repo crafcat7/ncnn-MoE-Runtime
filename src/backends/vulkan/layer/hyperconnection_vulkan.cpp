@@ -16,7 +16,6 @@
 #include <cstring>
 #include <limits>
 #include <utility>
-#include <vector>
 
 namespace ncnn {
 namespace moe {
@@ -26,19 +25,6 @@ static bool allocate_hyper_buffer(ncnn::VkMat& output, uint32_t columns, int row
 {
     output.create(static_cast<int>(columns), rows, sizeof(float), context->blob_allocator());
     return !output.empty();
-}
-
-static void record_hyper_pipeline(const ncnn::Pipeline* pipeline,
-                                  const std::vector<ncnn::VkMat>& bindings,
-                                  const std::vector<ncnn::vk_constant_type>& constants,
-                                  uint32_t width, uint32_t height, uint32_t channels,
-                                  ncnn::VkCompute& cmd)
-{
-    ncnn::VkMat dispatcher;
-    dispatcher.w = static_cast<int>(width);
-    dispatcher.h = static_cast<int>(height);
-    dispatcher.c = static_cast<int>(channels);
-    cmd.record_pipeline(pipeline, bindings, constants, dispatcher);
 }
 
 class HyperConnection_vulkan::Implementation
@@ -75,36 +61,37 @@ public:
             return true;
         }
 
-        std::vector<ncnn::vk_constant_type> constants(3);
+        ncnn::vk_constant_type constants[3];
         constants[0].u32 = columns;
         constants[1].u32 = output_columns;
         constants[2].f = norm_epsilon;
         // Recording mutates shared access metadata before the command runs.
         // Re-arm immutable uploads when a preceding recorder was abandoned.
         rearm_read(function);
-        record_hyper_pipeline(project_pipeline.get(), {input, function, output}, constants, 128, output_columns, input.h, cmd);
+        record_pipeline(cmd, project_pipeline.get(), {input, function, output}, {1, 1, 0}, constants, 128, output_columns, input.h);
         return true;
     }
 
     void record_mix(const ncnn::VkMat& projection, ncnn::VkMat& pre,
                     ncnn::VkMat& post, ncnn::VkMat& combine, ncnn::VkCompute& cmd) const
     {
-        std::vector<ncnn::vk_constant_type> constants(4);
+        ncnn::vk_constant_type constants[4];
         constants[0].u32 = copies;
         constants[1].u32 = sinkhorn_iterations;
         constants[2].f = hyper_epsilon;
         constants[3].u32 = head ? 1 : 0;
         rearm_read(scale);
         rearm_read(base);
-        record_hyper_pipeline(mix_pipeline.get(), {projection, scale, base, pre, post, combine}, constants, 128, 1, projection.h, cmd);
+        record_pipeline(cmd, mix_pipeline.get(), {projection, scale, base, pre, post, combine}, {1, 1, 1, 0, 0, 0},
+                        constants, 128, 1, projection.h);
     }
 
     void record_reduce(const ncnn::VkMat& input, const ncnn::VkMat& pre, ncnn::VkMat& output, ncnn::VkCompute& cmd) const
     {
-        std::vector<ncnn::vk_constant_type> constants(2);
+        ncnn::vk_constant_type constants[2];
         constants[0].u32 = columns / copies;
         constants[1].u32 = copies;
-        record_hyper_pipeline(reduce_pipeline.get(), {input, pre, output}, constants, columns / copies, input.h, 1, cmd);
+        record_pipeline(cmd, reduce_pipeline.get(), {input, pre, output}, {1, 1, 0}, constants, columns / copies, input.h);
     }
 };
 
@@ -328,10 +315,11 @@ bool HyperConnection_vulkan::record_post(const ncnn::VkMat& branch,
     if (!allocate_hyper_buffer(next, d->columns, branch.h, d->context))
         return false;
 
-    std::vector<ncnn::vk_constant_type> constants(2);
+    ncnn::vk_constant_type constants[2];
     constants[0].u32 = d->columns / d->copies;
     constants[1].u32 = d->copies;
-    record_hyper_pipeline(d->post_pipeline.get(), {branch, residual, mix.post, mix.combine, next}, constants, d->columns, branch.h, 1, cmd);
+    record_pipeline(cmd, d->post_pipeline.get(), {branch, residual, mix.post, mix.combine, next}, {1, 1, 1, 1, 0},
+                    constants, d->columns, branch.h);
     output = std::move(next);
     return true;
 }

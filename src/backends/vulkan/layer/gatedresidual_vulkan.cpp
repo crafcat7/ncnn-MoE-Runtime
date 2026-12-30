@@ -60,7 +60,7 @@ void residual_record(const ncnn::Pipeline* pipeline, uint32_t mode, uint32_t hid
 
     const uint32_t w = mode == 0 || mode == 5 ? copies * 128 : columns;
     const uint32_t h = mode == 8 && length ? std::min(rows, length) : rows;
-    record_pipeline(cmd, pipeline, values, {}, constants, static_cast<int>(w), static_cast<int>(h));
+    record_pipeline(cmd, pipeline, values, {1, 1, 1, 1, 0, 0, 1}, constants, static_cast<int>(w), static_cast<int>(h));
 }
 
 bool residual_allocate(ncnn::VkMat& value, uint32_t columns, int rows,

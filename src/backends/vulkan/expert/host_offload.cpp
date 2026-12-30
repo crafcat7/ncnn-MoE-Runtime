@@ -251,8 +251,6 @@ struct HostOffloadPool
     std::vector<ExpertCachePairRequest> rem_reqs;
     std::vector<size_t> rem_slots;
     std::vector<ExpertCacheLease> rem_leases;
-    std::vector<ncnn::vk_constant_type> pass_consts{7};
-    std::vector<ncnn::vk_constant_type> acc_consts{3};
 
     explicit HostOffloadPool(const ncnn::VulkanDevice* dev, uint64_t slab_total_bytes)
         : device(dev)
@@ -673,7 +671,9 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
         const ncnn::VkMat& iq_grid_ref = ctx->iq_grids();
         const ncnn::VkMat iq_grid = iq_grid_ref.empty() ? pool->dummy_buf : iq_grid_ref;
 
-        // Issue initial upload (if needed) + clear accum_out on slot 0.
+        ncnn::vk_constant_type acc_consts[3];
+        acc_consts[0].u32 = hidden_cols;
+        // Upload the input if needed and clear the accumulator on slot 0.
         {
             PingPongSlot& s0 = pool->slots[0];
             if (s0.cmd->reset() != 0)
@@ -683,12 +683,10 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
                 if (!record_mapped_upload(upload_staging, dev_input, *s0.cmd, slab_opt))
                     return fail_and_drain();
             }
-            std::vector<ncnn::vk_constant_type> zero_consts(3);
-            zero_consts[0].u32 = hidden_cols;
-            zero_consts[1].u32 = static_cast<uint32_t>(token_rows);
-            zero_consts[2].u32 = 1u;
+            acc_consts[1].u32 = static_cast<uint32_t>(token_rows);
+            acc_consts[2].u32 = 1u;
             record_dispatch(*s0.cmd, accum_pipe, {pool->dummy_buf, pool->dummy_buf, pool->dummy_buf, accum_out},
-                            {1, 1, 1, 0}, zero_consts, (hidden_cols + 127u) / 128u,
+                            {1, 1, 1, 0}, acc_consts, (hidden_cols + 127u) / 128u,
                             static_cast<uint32_t>(token_rows));
             if (s0.cmd->submit(queue) != 0)
                 return fail_and_drain();
@@ -715,8 +713,7 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
         auto& rem_slots = pool->rem_slots;
         auto& rem_leases = pool->rem_leases;
         ncnn::vk_specialization_type specs[7];
-        auto& pass_consts = pool->pass_consts;
-        auto& acc_consts = pool->acc_consts;
+        ncnn::vk_constant_type pass_consts[7];
 
         size_t wave_idx = 1; // slot 0 ran init; start waves at slot 1
         size_t cursor = 0;
@@ -1053,7 +1050,6 @@ bool forward_moe_host_layer_vulkan(const CompiledModel& model,
                             {1, 1, 1, 1, 1, 0}, pass_consts, (hidden_cols + 3u) / 4u, tile_count);
 
             // Accumulate wave routes into accum_out.
-            acc_consts[0].u32 = hidden_cols;
             acc_consts[1].u32 = static_cast<uint32_t>(wave_spans.size());
             acc_consts[2].u32 = 0u;
             rearm_read(accum_out);

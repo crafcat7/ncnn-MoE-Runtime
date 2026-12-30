@@ -238,9 +238,7 @@ static void record_float8_quantize(const std::shared_ptr<ncnn::Pipeline>& pipeli
     ncnn::vk_constant_type constants[2];
     constants[0].u32 = columns;
     constants[1].f = limit;
-    // In-place quantization binds the same allocation for reads and writes.
-    const unsigned char readonly = src.data != dst.data;
-    record_dispatch(cmd, pipeline, {src, dst}, {readonly, 0}, constants, columns / 128, rows);
+    record_dispatch(cmd, pipeline, {src, dst}, {1, 0}, constants, columns / 128, rows);
 }
 
 static void record_float8_rms_norm_quantize(const ncnn::Pipeline* pipeline,
@@ -280,7 +278,7 @@ void Float8Linear_vulkan::Implementation::record_projection(const ncnn::VkMat& i
     constants[8].u32 = output_offset;
     const bool tiled = token_count >= 3 && prefill_pipeline;
     record_dispatch(command, tiled ? prefill_pipeline : pipeline, {input, packed, scales, bias, output},
-                    {1, 0, 0, 0, 0}, constants, output_columns, tiled ? (token_count + 3) / 4 : token_count);
+                    {1, 1, 1, 1, 0}, constants, output_columns, tiled ? (token_count + 3) / 4 : token_count);
 }
 
 bool Float8Linear_vulkan::Implementation::forward_chain(const Implementation& next,
@@ -1363,7 +1361,7 @@ bool Float8Linear_vulkan::record_swiglu_chain_router_gate(const ncnn::VkMat& inp
     constants[0].u32 = down.output_columns;
     constants[1].u32 = row_count;
     constants[2].f = 0.0f;
-    record_pipeline(command, &router_scale_pipeline, {unscaled, output, router_logits}, {0, 0, 0},
+    record_pipeline(command, &router_scale_pipeline, {unscaled, output, router_logits}, {1, 0, 1},
                     constants, static_cast<int>(down.output_columns), static_cast<int>(row_count));
 
     statistics.dispatches += 9; // Quantize, gate, up, gated quantize, down, router, scale.

@@ -316,7 +316,7 @@ bool Mxfp4Linear_vulkan::forward(const ActivationBuffer& input, ActivationBuffer
         constants[3].u32 = static_cast<uint32_t>(input.rows());
 
         record_dispatch(cmd, impl.pipeline, {input_gpu, impl.packed, impl.scales, impl.bias, output_gpu},
-                        {}, constants, impl.output_columns, static_cast<uint32_t>(input.rows()));
+                        {1, 1, 1, 1, 0}, constants, impl.output_columns, static_cast<uint32_t>(input.rows()));
 
         if ((!direct_out && !record_staging_download(output_gpu, input.rows(), impl.output_columns, slot.download, cmd, impl.vulkan_context->device(), impl.option, output_dtype))
             || submit_wait(cmd, impl.vulkan_context->device()) != 0
@@ -696,7 +696,7 @@ void Mxfp4Expert_vulkan::record(const ncnn::VkMat& input, const ncnn::VkMat& int
     }
     record_dispatch(cmd, tile ? impl.row_tile_pipeline : impl.gate_up_pipeline,
                     {input, gate.packed, gate.scales, gate.bias, intermediate},
-                    {}, {constants, tile ? 7u : 6u}, intermediate_columns, groups);
+                    {1, 1, 1, 1, 0}, {constants, tile ? 7u : 6u}, intermediate_columns, groups);
 
     constants[0].u32 = down.input_columns;
     constants[1].u32 = down.output_columns;
@@ -704,7 +704,7 @@ void Mxfp4Expert_vulkan::record(const ncnn::VkMat& input, const ncnn::VkMat& int
     constants[4].u32 = 1;
     record_dispatch(cmd, tile ? impl.row_tile_pipeline : down.pipeline,
                     {intermediate, down.packed, down.scales, down.bias, output},
-                    {}, {constants, tile ? 7u : 4u}, down.output_columns, groups);
+                    {1, 1, 1, 1, 0}, {constants, tile ? 7u : 4u}, down.output_columns, groups);
 }
 
 } // namespace moe
