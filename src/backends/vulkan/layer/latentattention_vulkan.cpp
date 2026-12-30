@@ -60,14 +60,6 @@ struct LatentRowWork
     ncnn::VkMat previous_compressed;
 };
 
-// Tracks packed shadow slice offsets within a shared recording download buffer.
-struct LatentShadowView
-{
-    ncnn::VkMat* value;
-    uint64_t offset;
-    uint32_t count;
-};
-
 static void rollback_latent_mirror(Span<LayerCache* const> caches,
                                    VulkanRuntimeState* runtime_state) noexcept
 {
@@ -192,7 +184,7 @@ static bool record_latent_parallel_topk(const std::shared_ptr<ncnn::Pipeline>& s
     ncnn::vk_constant_type constants[4];
     constants[0].u32 = count;
     constants[1].u32 = top_k;
-    record_pipeline(cmd, sort_pipeline.get(), {scores, sorted}, {}, {constants, 2},
+    record_pipeline(cmd, sort_pipeline.get(), {scores, sorted}, {1, 0}, {constants, 2},
                     static_cast<int>(std::min(runs, 65535u) * 128u), static_cast<int>((runs + 65534u) / 65535u));
 
     uint32_t span = 1024;
@@ -204,7 +196,7 @@ static bool record_latent_parallel_topk(const std::shared_ptr<ncnn::Pipeline>& s
         constants[3].u32 = span;
         const uint32_t candidates = runs * top_k;
         const uint32_t row_width = 65535u * 128u;
-        record_pipeline(cmd, merge_pipeline.get(), {scores, sorted, merged}, {}, constants,
+        record_pipeline(cmd, merge_pipeline.get(), {scores, sorted, merged}, {1, 1, 0}, constants,
                         static_cast<int>(std::min(candidates, row_width)),
                         static_cast<int>((candidates + row_width - 1u) / row_width));
         sorted = merged;
@@ -238,7 +230,7 @@ static bool record_latent_copy(const ncnn::Pipeline* pipeline,
     constants[0].u32 = static_cast<uint32_t>(count);
     constants[1].u32 = static_cast<uint32_t>(destination_offset);
     constants[2].u32 = static_cast<uint32_t>(source_offset);
-    record_pipeline(cmd, pipeline, {source, destination}, {}, constants, static_cast<int>(count));
+    record_pipeline(cmd, pipeline, {source, destination}, {1, 0}, constants, static_cast<int>(count));
     return true;
 }
 
@@ -559,7 +551,7 @@ bool LatentAttention_vulkan::Implementation::forward_batch_locked(Span<const uin
             constants[3].u32 = static_cast<uint32_t>(row);
             constants[4].f = plan.norm_epsilon;
             record_pipeline(cmd, implementation.query_pipeline.get(),
-                            {raw_query, current.rope, normalized_query}, {}, constants, 128, 1, static_cast<int>(plan.head_count));
+                            {raw_query, current.rope, normalized_query}, {1, 1, 0}, constants, 128, 1, static_cast<int>(plan.head_count));
         }
         {
             ncnn::vk_constant_type constants[12];
@@ -580,7 +572,7 @@ bool LatentAttention_vulkan::Implementation::forward_batch_locked(Span<const uin
             record_pipeline(cmd, implementation.attention_pipeline.get(),
                             {normalized_query, state->window, state->compressed.empty() ? state->window : state->compressed,
                              current.indices, next_sinks, current.rope, attention, normalized_query},
-                            {}, constants, 128, 1, static_cast<int>(plan.head_count));
+                            {1, 1, 1, 1, 1, 1, 0, 1}, constants, 128, 1, static_cast<int>(plan.head_count));
         }
     }
 
@@ -699,41 +691,28 @@ bool LatentAttention_vulkan::forward_batch(Span<const uint64_t> positions,
     return ok;
 }
 
-struct LatentRecordedRow_vulkan
+struct LatentRow
 {
     LayerCache* cache = nullptr;
     uint64_t position = 0;
     std::shared_ptr<LatentCache_vulkan> state;
-    ncnn::VkMat window_shadow;
-    ncnn::VkMat compressor_shadow;
-    ncnn::VkMat index_compressor_shadow;
-    ncnn::VkMat compressed_shadow;
-    ncnn::VkMat index_compressed_shadow;
-    std::vector<float> window_values;
-    std::vector<float> compressor_values;
-    std::vector<float> index_compressor_values;
-    std::vector<float> compressed_values;
-    std::vector<float> index_compressed_values;
+    // The same order packs the download and reads it after the fence.
+    enum
+    {
+        Window,
+        Pending,
+        IndexPending,
+        Compressed,
+        IndexCompressed,
+        Count
+    };
+    ncnn::VkMat shadow[Count];
 };
-
-static bool read_latent_shadow(ncnn::VkMat& staging, std::vector<float>& destination)
-{
-    if (staging.empty())
-        return true;
-
-    staging.allocator->invalidate(staging.data);
-    const ncnn::Mat mapped = staging.mapped();
-    const float* values = static_cast<const float*>(mapped.data);
-    // mapped.total() includes padding; packed shadows carry logical counts.
-    destination.assign(values, values + static_cast<size_t>(staging.w) * staging.h);
-    (void)bind_host_out(staging);
-    return true;
-}
 
 static void commit_compressor_shadow(const AttentionBlockPlan& plan,
                                      uint64_t position,
                                      uint32_t dimension,
-                                     const std::vector<float>& shadow,
+                                     Span<const float> shadow,
                                      std::vector<float>& pending_values,
                                      std::vector<float>& pending_scores,
                                      std::vector<float>& previous_values,
@@ -766,31 +745,6 @@ static void commit_compressor_shadow(const AttentionBlockPlan& plan,
     }
 }
 
-static ncnn::VkMat latent_flat_view(const ncnn::VkMat& source, uint64_t offset, uint32_t count)
-{
-    ncnn::VkMat result = source;
-    result.dims = 2;
-    result.w = static_cast<int>(count);
-    result.h = 1;
-    result.d = 1;
-    result.c = 1;
-    result.cstep = count;
-    result.offset += static_cast<size_t>(offset) * sizeof(float);
-    return result;
-}
-
-static bool record_latent_shadow(const ncnn::VkMat& source,
-                                 uint32_t columns,
-                                 ncnn::VkMat& staging)
-{
-    if (source.empty())
-        return false;
-
-    // Keep the device result live; shadows are copied and downloaded once after projections.
-    staging = latent_flat_view(source, 0, columns);
-    return true;
-}
-
 static bool record_latent_transform(const std::shared_ptr<ncnn::Pipeline>& pipeline,
                                     const ncnn::VkMat& input,
                                     const ncnn::VkMat& norm,
@@ -819,7 +773,7 @@ static bool record_latent_transform(const std::shared_ptr<ncnn::Pipeline>& pipel
     constants[4].u32 = flags;
     constants[5].f = epsilon;
     constants[6].u32 = norm_dimension;
-    record_pipeline(cmd, pipeline.get(), {input, norm, rope, output}, {}, constants, 128, 1, static_cast<int>(head_count));
+    record_pipeline(cmd, pipeline.get(), {input, norm, rope, output}, {1, 1, 1, 0}, constants, 128, 1, static_cast<int>(head_count));
     return true;
 }
 
@@ -854,7 +808,7 @@ class LatentAttentionWork_vulkan::Implementation
 public:
     std::shared_ptr<VulkanContext> context;
     AttentionBlockPlan plan;
-    std::vector<LatentRecordedRow_vulkan> rows;
+    std::vector<LatentRow> rows;
     std::vector<ncnn::VkMat> storage;
     ncnn::VkMat shadow_staging;
     uint64_t uploads = 0;
@@ -865,7 +819,7 @@ public:
     {
         if (!committed)
         {
-            for (LatentRecordedRow_vulkan& row : rows)
+            for (LatentRow& row : rows)
             {
                 row.cache->latent_device_state.reset();
                 row.cache->device_allocated_size = 0;
@@ -889,21 +843,22 @@ bool LatentAttentionWork_vulkan::commit()
     if (!work.context || work.committed || work.rows.empty())
         return false;
 
-    for (LatentRecordedRow_vulkan& row : work.rows)
-    {
-        if (!read_latent_shadow(row.window_shadow, row.window_values)
-            || !read_latent_shadow(row.compressor_shadow, row.compressor_values)
-            || !read_latent_shadow(row.index_compressor_shadow, row.index_compressor_values)
-            || !read_latent_shadow(row.compressed_shadow, row.compressed_values)
-            || !read_latent_shadow(row.index_compressed_shadow, row.index_compressed_values))
-        {
-            return false;
-        }
-    }
-
+    ncnn::VkMat& staging = work.shadow_staging;
+    const float* data = staging.empty() ? nullptr : static_cast<const float*>(staging.mapped_ptr());
+    if (!data)
+        return false;
+    staging.allocator->invalidate(staging.data);
+    (void)bind_host_out(staging);
     const AttentionBlockPlan& plan = work.plan;
-    for (LatentRecordedRow_vulkan& row : work.rows)
+    for (const LatentRow& row : work.rows)
     {
+        Span<const float> values[LatentRow::Count];
+        for (int i = 0; i < LatentRow::Count; ++i)
+        {
+            // VkMat::total() can include padding. Each shadow is one logical row.
+            values[i] = {data, static_cast<size_t>(row.shadow[i].w)};
+            data += row.shadow[i].w;
+        }
         LayerCache& cache = *row.cache;
         record_latent_cache_transaction_row(cache, plan, row.position);
         cache.columns = plan.head_dimension;
@@ -912,22 +867,22 @@ bool LatentAttentionWork_vulkan::commit()
         const size_t window_size = static_cast<size_t>(plan.sliding_window) * plan.head_dimension;
         if (cache.mla->window.size() != window_size)
             cache.mla->window.assign(window_size, 0.0f);
-        std::copy_n(row.window_values.data(), plan.head_dimension,
+        std::copy_n(values[LatentRow::Window].data(), plan.head_dimension,
                     cache.mla->window.data() + static_cast<size_t>(row.position % plan.sliding_window) * plan.head_dimension);
         if (plan.compression_ratio != 0)
         {
-            commit_compressor_shadow(plan, row.position, plan.head_dimension, row.compressor_values,
+            commit_compressor_shadow(plan, row.position, plan.head_dimension, values[LatentRow::Pending],
                                      cache.mla->pending_values, cache.mla->pending_scores,
                                      cache.mla->previous_values, cache.mla->previous_scores);
             cache.mla->compressed.insert(cache.mla->compressed.end(),
-                                         row.compressed_values.begin(), row.compressed_values.end());
+                                         values[LatentRow::Compressed].begin(), values[LatentRow::Compressed].end());
             if (plan.compression_ratio == 4)
             {
-                commit_compressor_shadow(plan, row.position, plan.index_head_dimension, row.index_compressor_values,
+                commit_compressor_shadow(plan, row.position, plan.index_head_dimension, values[LatentRow::IndexPending],
                                          cache.mla->index_pending_values, cache.mla->index_pending_scores,
                                          cache.mla->index_previous_values, cache.mla->index_previous_scores);
                 cache.mla->index_compressed.insert(cache.mla->index_compressed.end(),
-                                                   row.index_compressed_values.begin(), row.index_compressed_values.end());
+                                                   values[LatentRow::IndexCompressed].begin(), values[LatentRow::IndexCompressed].end());
             }
         }
         cache.latent_token_count = row.position + 1;
@@ -1097,7 +1052,7 @@ bool LatentAttention_vulkan::Implementation::forward_value_batch_locked(Span<con
             record_pipeline(cmd, implementation.attention_pipeline.get(),
                             {uploaded_query, state->window, state->window, state->window,
                              next_sinks, state->window, attention, uploaded_gate},
-                            {}, constants, 128, 1, static_cast<int>(plan.head_count));
+                            {1, 1, 1, 1, 1, 1, 0, 1}, constants, 128, 1, static_cast<int>(plan.head_count));
         }
         first = last + 1;
     }
@@ -1641,7 +1596,7 @@ bool LatentAttention_vulkan::record_value_forward(const ncnn::VkMat& input,
         record_pipeline(cmd, implementation.attention_pipeline.get(),
                         {query_rope, window, window, window,
                          implementation.sinks, window, latent, gate},
-                        {}, constants, 128, 1, static_cast<int>(heads));
+                        {1, 1, 1, 1, 1, 1, 0, 1}, constants, 128, 1, static_cast<int>(heads));
     }
 
     if (!implementation.output_a.record(latent, output_rank, cmd, &d->opt)
@@ -1679,16 +1634,24 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     const AttentionBlockPlan& plan = implementation.plan;
     LatentAttentionWork_vulkan::Implementation& recording = *work.d;
     const size_t rows = positions.size();
-    std::vector<std::pair<LayerCache*, uint64_t>> next_positions;
+    if (!rows || rows != caches.size() || !recording.rows.empty())
+        return false;
     for (size_t row = 0; row < rows; ++row)
     {
         if (!caches[row] || positions[row] == std::numeric_limits<uint64_t>::max())
             return false;
         if (!caches[row]->mla)
             caches[row]->mla.reset(new LatentCache);
-        auto next = std::find_if(next_positions.begin(), next_positions.end(),
-                                 [&](const std::pair<LayerCache*, uint64_t>& item) { return item.first == caches[row]; });
-        const uint64_t expected = next == next_positions.end() ? caches[row]->latent_token_count : next->second;
+        // A decode row usually has no predecessor or follows the same cache.
+        uint64_t expected = caches[row]->latent_token_count;
+        for (size_t i = row; i > 0; --i)
+        {
+            if (caches[i - 1] == caches[row])
+            {
+                expected = positions[i - 1] + 1;
+                break;
+            }
+        }
         if (positions[row] != expected || caches[row]->mla->compressed.size() % plan.head_dimension != 0
             || (plan.compression_ratio == 4
                 && caches[row]->mla->index_compressed.size() / plan.index_head_dimension
@@ -1696,10 +1659,6 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
         {
             return false;
         }
-        if (next == next_positions.end())
-            next_positions.push_back({caches[row], positions[row] + 1});
-        else
-            next->second = positions[row] + 1;
     }
 
     for (const ncnn::VkMat* value : {&implementation.sinks, &implementation.key_norm, &implementation.compressor_norm,
@@ -1811,11 +1770,11 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
         LayerCache& cache = *caches[row];
         const uint64_t position = positions[row];
         recording.rows.emplace_back();
-        LatentRecordedRow_vulkan& current = recording.rows.back();
+        LatentRow& current = recording.rows.back();
         current.cache = &cache;
         current.position = position;
         auto earlier = std::find_if(recording.rows.begin(), recording.rows.end() - 1,
-                                    [&](const LatentRecordedRow_vulkan& item) { return item.cache == &cache; });
+                                    [&](const LatentRow& item) { return item.cache == &cache; });
         std::shared_ptr<LatentCache_vulkan> state;
         if (earlier != recording.rows.end() - 1)
         {
@@ -1939,18 +1898,16 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
         ++recording.uploads;
         recording.storage.push_back(rope);
 
-        ncnn::VkMat window_update;
+        ncnn::VkMat& window_update = current.shadow[LatentRow::Window];
         if (!allocate(window_update, plan.head_dimension)
             || !record_latent_transform(implementation.transform_pipeline, key_value, implementation.key_norm, rope, window_update,
                                         plan.head_dimension, plan.rope_head_dimension, static_cast<uint32_t>(row) * plan.head_dimension,
                                         0, 1 | 4, 1, plan.norm_epsilon, cmd)
             || !record_latent_copy(implementation.append_pipeline.get(), window_update, state->window, plan.head_dimension,
-                                   position % plan.sliding_window * plan.head_dimension, cmd)
-            || !record_latent_shadow(window_update, plan.head_dimension, current.window_shadow))
+                                   position % plan.sliding_window * plan.head_dimension, cmd))
         {
             return false;
         }
-        recording.storage.push_back(window_update);
 
         const bool completes = plan.compression_ratio != 0 && position % plan.compression_ratio + 1 == plan.compression_ratio;
         const uint32_t next_count = state->compressed_count + (completes ? 1 : 0);
@@ -2001,12 +1958,11 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
                                       const ncnn::VkMat& scores,
                                       ncnn::VkMat& compressor_state,
                                       ncnn::VkMat& compressed,
-                                      ncnn::VkMat& shadow,
-                                      ncnn::VkMat& compressed_shadow) {
+                                      ncnn::VkMat& pending_update,
+                                      ncnn::VkMat& completed) {
                 const uint32_t dimension = indexer ? plan.index_head_dimension : plan.head_dimension;
                 const uint32_t multiplier = plan.compression_ratio == 4 ? 2 : 1;
                 ncnn::VkMat pooled;
-                ncnn::VkMat pending_update;
                 if (!allocate(pooled, dimension) || !allocate(pending_update, 2 * multiplier * dimension))
                     return false;
 
@@ -2019,35 +1975,29 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
                 record_pipeline(cmd, implementation.compressor_pipeline.get(),
                                 {values, scores, indexer ? implementation.index_compressor_position : implementation.compressor_position,
                                  compressor_state, pooled, pending_update},
-                                {}, constants, 128);
-                if (!record_latent_shadow(pending_update, 2 * multiplier * dimension, shadow))
-                    return false;
+                                {1, 1, 1, 0, 0, 0}, constants, 128);
                 recording.storage.push_back(pooled);
-                recording.storage.push_back(pending_update);
                 if (completes)
                 {
-                    ncnn::VkMat completed;
                     if (!allocate(completed, dimension)
                         || !record_latent_transform(implementation.transform_pipeline, pooled,
                                                     indexer ? implementation.index_compressor_norm : implementation.compressor_norm,
                                                     compressed_rope, completed, dimension, plan.rope_head_dimension, 0, 0,
                                                     indexer ? 1 | 2 | 8 : 1 | 4, 1, plan.norm_epsilon, cmd)
                         || !record_latent_copy(implementation.append_pipeline.get(), completed, compressed, dimension,
-                                               static_cast<uint64_t>(state->compressed_count) * dimension, cmd)
-                        || !record_latent_shadow(completed, dimension, compressed_shadow))
+                                               static_cast<uint64_t>(state->compressed_count) * dimension, cmd))
                     {
                         return false;
                     }
-                    recording.storage.push_back(completed);
                 }
                 return true;
             };
             if (!compress(false, compressor_values, compressor_scores, state->compressor_state, state->compressed,
-                          current.compressor_shadow, current.compressed_shadow)
+                          current.shadow[LatentRow::Pending], current.shadow[LatentRow::Compressed])
                 || (plan.compression_ratio == 4
                     && !compress(true, index_compressor_values, index_compressor_scores,
                                  state->index_compressor_state, state->index_compressed,
-                                 current.index_compressor_shadow, current.index_compressed_shadow)))
+                                 current.shadow[LatentRow::IndexPending], current.shadow[LatentRow::IndexCompressed])))
             {
                 return false;
             }
@@ -2090,7 +2040,7 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
                 constants[4].u32 = static_cast<uint32_t>(row) * plan.index_head_count;
                 constants[5].f = 1.0f / std::sqrt(static_cast<float>(plan.index_head_dimension * plan.index_head_count));
                 record_pipeline(cmd, implementation.index_score_pipeline.get(),
-                                {transformed_query, state->index_compressed, index_weights, scores}, {}, constants,
+                                {transformed_query, state->index_compressed, index_weights, scores}, {1, 1, 1, 0}, constants,
                                 static_cast<int>(std::min(next_count, 65535u) * 128),
                                 static_cast<int>((next_count + 65534) / 65535));
             }
@@ -2104,7 +2054,7 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
                 constants[0].u32 = next_count;
                 constants[1].u32 = plan.index_top_k;
                 record_pipeline(cmd, implementation.index_topk_pipeline.get(),
-                                {scores, indices}, {}, constants, 128);
+                                {scores, indices}, {1, 0}, constants, 128);
             }
             recording.storage.push_back(transformed_query);
             recording.storage.push_back(scores);
@@ -2119,7 +2069,7 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
             constants[3].u32 = static_cast<uint32_t>(row);
             constants[4].f = plan.norm_epsilon;
             record_pipeline(cmd, implementation.query_pipeline.get(),
-                            {query, rope, normalized_query}, {}, constants, 128, 1, static_cast<int>(plan.head_count));
+                            {query, rope, normalized_query}, {1, 1, 0}, constants, 128, 1, static_cast<int>(plan.head_count));
         }
         {
             const auto& compressed = state->compressed.empty() ? state->window : state->compressed;
@@ -2146,12 +2096,12 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
                 && allocate(scores, static_cast<uint64_t>(plan.head_count) * candidate_count))
             {
                 record_pipeline(cmd, implementation.score_pipeline.get(),
-                                {normalized_query, state->window, compressed, indices, scores}, {}, constants,
+                                {normalized_query, state->window, compressed, indices, scores}, {1, 1, 1, 1, 0}, constants,
                                 static_cast<int>(std::min(candidate_count, 65535u) * 128),
                                 static_cast<int>((candidate_count + 65534) / 65535), heads);
                 record_pipeline(cmd, implementation.scored_attention_pipeline.get(),
                                 {scores, state->window, compressed, indices, implementation.sinks, rope, attention},
-                                {}, constants, 128, 1, heads);
+                                {1, 1, 1, 1, 1, 1, 0}, constants, 128, 1, heads);
                 recording.storage.push_back(scores);
             }
             else
@@ -2159,7 +2109,7 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
                 record_pipeline(cmd, implementation.attention_pipeline.get(),
                                 {normalized_query, state->window, compressed, indices,
                                  implementation.sinks, rope, attention, normalized_query},
-                                {}, constants, 128, 1, heads);
+                                {1, 1, 1, 1, 1, 1, 0, 1}, constants, 128, 1, heads);
             }
         }
         state->token_count = position + 1;
@@ -2175,47 +2125,30 @@ bool LatentAttention_vulkan::record_batch(const ncnn::VkMat& input,
     recording.storage.push_back(output_rank);
     recording.storage.push_back(output);
 
-    std::vector<LatentShadowView> shadow_views;
-    uint64_t shadow_count = 0;
-    for (LatentRecordedRow_vulkan& row : recording.rows)
-    {
-        for (ncnn::VkMat* value : {&row.window_shadow, &row.compressor_shadow, &row.index_compressor_shadow,
-                                   &row.compressed_shadow, &row.index_compressed_shadow})
-        {
-            if (value->empty())
-                continue;
-            const uint64_t count = value->total();
-            if (count > std::numeric_limits<uint32_t>::max()
-                || shadow_count + count > static_cast<uint64_t>(std::numeric_limits<int>::max()))
-            {
-                return false;
-            }
-            shadow_views.push_back({value, shadow_count, static_cast<uint32_t>(count)});
-            shadow_count += count;
-        }
-    }
+    uint64_t count = 0;
+    for (const auto& row : recording.rows)
+        for (const ncnn::VkMat& value : row.shadow)
+            count += value.w;
+    if (count > static_cast<uint64_t>(std::numeric_limits<int>::max()))
+        return false;
 
-    ncnn::VkMat packed_shadow;
-    if (!allocate(packed_shadow, shadow_count))
+    ncnn::VkMat packed_shadow(static_cast<int>(count), 1, sizeof(float), implementation.context->blob_allocator());
+    if (packed_shadow.empty())
         return false;
-    for (const LatentShadowView& view : shadow_views)
+    uint32_t offset = 0;
+    for (const auto& row : recording.rows)
     {
-        if (!record_latent_copy(implementation.append_pipeline.get(), *view.value, packed_shadow,
-                                view.count, view.offset, cmd))
+        for (const ncnn::VkMat& value : row.shadow)
         {
-            return false;
+            if (!record_latent_copy(implementation.append_pipeline.get(), value, packed_shadow, value.w, offset, cmd))
+                return false;
+            offset += value.w;
         }
     }
-    if (!prepare_staging_batch(recording.shadow_staging, 1, static_cast<uint32_t>(shadow_count),
-                               implementation.context->staging_allocator())
-        || !record_staging_download(latent_flat_view(packed_shadow, 0, static_cast<uint32_t>(shadow_count)),
-                                    1, static_cast<uint32_t>(shadow_count), recording.shadow_staging, cmd,
+    if (!prepare_staging_batch(recording.shadow_staging, 1, offset, implementation.context->staging_allocator())
+        || !record_staging_download(packed_shadow, 1, offset, recording.shadow_staging, cmd,
                                     implementation.context->device(), implementation.opt))
-    {
         return false;
-    }
-    for (const LatentShadowView& view : shadow_views)
-        *view.value = latent_flat_view(recording.shadow_staging, view.offset, view.count);
     recording.storage.push_back(packed_shadow);
     ++recording.downloads;
     return true;
