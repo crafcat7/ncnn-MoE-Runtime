@@ -873,15 +873,18 @@ void VulkanContext::load_iq_grids() noexcept
         ncnn::VkMat uploaded;
         // The pool uses concurrent buffers when queue families differ.
         // A compute-queue copy needs no ownership release or acquire.
-        ncnn::VkCompute transfer(vkdev);
-        transfer.record_clone(host, uploaded, opt);
-        if (uploaded.empty() || transfer.submit_and_wait() != 0)
+        std::unique_ptr<ncnn::VkCompute> transfer(new ncnn::VkCompute(vkdev));
+        transfer->record_clone(host, uploaded, opt);
+        if (uploaded.empty() || transfer->submit_and_wait() != 0)
         {
             uploaded.release();
             return;
         }
         iq_grid_buffer = uploaded;
         rearm_read(iq_grid_buffer);
+        // Reuse the completed upload's command pool for the first graph.
+        if (transfer->reset() == 0)
+            ordered_commands.push_back(std::move(transfer));
     }
     catch (...)
     {

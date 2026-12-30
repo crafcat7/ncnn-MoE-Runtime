@@ -181,57 +181,50 @@ VkComputeBatch::VkComputeBatch(VulkanContext& ctx)
 
 VkComputeBatch::~VkComputeBatch()
 {
-    (void)reset();
+    if (submitted || pending)
+        (void)reset();
+    context.drain_retired();
     if (queue)
         context.device()->reclaim_queue(context.device()->info.compute_queue_family_index(), queue);
 }
 
 ncnn::VkCompute* VkComputeBatch::next()
 {
-    if (!queue || completion_error || recorded != submitted)
-        return nullptr;
-
-    if (recorded == context.ordered_commands.size())
-        context.ordered_commands.push_back(std::unique_ptr<ncnn::VkCompute>(new ncnn::VkCompute(context.device())));
-
-    return context.ordered_commands[recorded++].get();
+    if (!queue || pending) return nullptr;
+    auto& commands = context.ordered_commands;
+    if (submitted == commands.size())
+        commands.push_back(std::unique_ptr<ncnn::VkCompute>(new ncnn::VkCompute(context.device())));
+    pending = commands[submitted].get();
+    return pending;
 }
 
 int VkComputeBatch::submit()
 {
-    if (!queue || completion_error || recorded != submitted + 1)
-        return -1;
-
-    const int res = context.ordered_commands[submitted]->submit(queue);
-    if (res == 0)
-        ++submitted;
-    else
-        completion_error = res;
-    return res;
+    if (!pending) return -1;
+    auto* previous = submitted ? context.ordered_commands[submitted - 1].get() : nullptr;
+    const int res = pending->submit(queue, previous);
+    if (res != 0) return res;
+    pending = nullptr;
+    ++submitted;
+    return 0;
 }
 
 int VkComputeBatch::reset() noexcept
 {
-    for (size_t i = 0; i < submitted; ++i)
-    {
-        auto& cmd = *context.ordered_commands[i];
-        int res = wait_cmd(cmd, context.device(), queue);
-        if (res == 0)
-            res = cmd.reset();
-        if (res != 0)
-            completion_error = res;
-    }
-
-    int res = completion_error;
-    for (size_t i = submitted; i < recorded; ++i)
-        if (context.ordered_commands[i]->reset() != 0)
-            res = -1;
-
-    recorded = 0;
+    // Only the last successful submission can contain a host download.
+    auto& commands = context.ordered_commands;
+    int result = submitted ? wait_cmd(*commands[submitted - 1], context.device(), queue) : 0;
+    size_t count = submitted + (pending != nullptr);
     submitted = 0;
-    completion_error = res;
-    context.drain_retired();
-    return res;
+    pending = nullptr;
+
+    while (count && !result)
+        result = commands[--count]->reset();
+
+    // Destroy the tail before its predecessors if the device was lost.
+    if (result)
+        while (!commands.empty()) commands.pop_back();
+    return result;
 }
 
 // --- VkHostOutput ------------------------------------------------------------

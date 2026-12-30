@@ -189,9 +189,8 @@ public:
 private:
     VulkanContext& context;
     VkQueue queue = VK_NULL_HANDLE;
-    size_t recorded = 0;
+    ncnn::VkCompute* pending = nullptr;
     size_t submitted = 0;
-    int completion_error = 0;
 };
 
 // Two transactional host-visible output slots per workspace. Published
