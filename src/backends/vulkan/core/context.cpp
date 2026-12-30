@@ -550,7 +550,7 @@ bool create_pipeline(const std::shared_ptr<VulkanContext>& ctx,
     if (!spirv || spirv->empty())
         return false;
 
-    std::unique_ptr<ncnn::Pipeline> pipe(new ncnn::Pipeline(ctx->device()));
+    auto pipe = std::make_shared<ncnn::Pipeline>(ctx->device());
     if (subgroup_size > 0)
         pipe->set_subgroup_size(subgroup_size);
     pipe->set_local_size_xyz(lx, ly, lz);
@@ -565,16 +565,8 @@ bool create_pipeline(const std::shared_ptr<VulkanContext>& ctx,
         try
         {
             dst = ctx->find_pipeline(src, pipe_variant);
-            if (dst)
-            {
-                cmd_mutex.unlock();
-                return true;
-            }
-            if (pipe->create(spirv->data(), spirv->size() * sizeof(uint32_t), specs) != 0)
-            {
-                cmd_mutex.unlock();
-                return false;
-            }
+            if (!dst && pipe->create(spirv->data(), spirv->size() * sizeof(uint32_t), specs) == 0)
+                dst = ctx->cache_pipeline(src, pipe_variant, std::move(pipe));
         }
         catch (...)
         {
@@ -582,14 +574,12 @@ bool create_pipeline(const std::shared_ptr<VulkanContext>& ctx,
             throw;
         }
         cmd_mutex.unlock();
-    }
-    else
-    {
-        if (pipe->create(spirv->data(), spirv->size() * sizeof(uint32_t), specs) != 0)
-            return false;
+        return !!dst;
     }
 
-    dst = ctx->cache_pipeline(src, pipe_variant, std::shared_ptr<ncnn::Pipeline>(pipe.release()));
+    if (pipe->create(spirv->data(), spirv->size() * sizeof(uint32_t), specs) != 0)
+        return false;
+    dst = ctx->cache_pipeline(src, pipe_variant, std::move(pipe));
     return true;
 }
 
@@ -621,7 +611,7 @@ bool create_pipeline_prefixed(const std::shared_ptr<VulkanContext>& ctx,
         return false;
     }
 
-    std::unique_ptr<ncnn::Pipeline> pipe(new ncnn::Pipeline(ctx->device()));
+    auto pipe = std::make_shared<ncnn::Pipeline>(ctx->device());
     if (subgroup_size > 0)
         pipe->set_subgroup_size(subgroup_size);
     pipe->set_local_size_xyz(lx, ly, lz);
@@ -632,7 +622,7 @@ bool create_pipeline_prefixed(const std::shared_ptr<VulkanContext>& ctx,
     if (pipe->create(spirv.data(), spirv.size() * sizeof(uint32_t), specs) != 0)
         return false;
 
-    dst = ctx->cache_pipeline(base_src, pipe_variant, std::shared_ptr<ncnn::Pipeline>(pipe.release()));
+    dst = ctx->cache_pipeline(base_src, pipe_variant, std::move(pipe));
     return true;
 }
 
@@ -1115,25 +1105,16 @@ std::shared_ptr<const std::vector<uint32_t>> VulkanContext::shader_binary(const 
     std::shared_ptr<const std::vector<uint32_t>> result;
     try
     {
-        std::unordered_map<ShaderKey, std::shared_ptr<const std::vector<uint32_t>>, ShaderKeyHash>::const_iterator it = shader_binaries.find(key);
-        if (it != shader_binaries.end())
+        auto& binary = shader_binaries[key];
+        if (!binary)
         {
-            result = it->second;
-            pipeline_cache_mutex.unlock();
-            return result;
+            // Cache an empty binary on failure so other layers can fall back.
+            std::vector<uint32_t> spirv;
+            if (ncnn::compile_spirv_module(src, len, opt, spirv) != 0)
+                spirv.clear();
+            binary = std::make_shared<const std::vector<uint32_t>>(std::move(spirv));
         }
-
-        std::vector<uint32_t> spirv;
-        if (ncnn::compile_spirv_module(src, len, opt, spirv) != 0 || spirv.empty())
-        {
-            result = std::make_shared<const std::vector<uint32_t>>();
-            shader_binaries.emplace(key, result);
-            pipeline_cache_mutex.unlock();
-            return result;
-        }
-
-        result = std::make_shared<const std::vector<uint32_t>>(std::move(spirv));
-        shader_binaries.emplace(key, result);
+        result = binary;
     }
     catch (...)
     {
@@ -1152,8 +1133,9 @@ std::shared_ptr<ncnn::Pipeline> VulkanContext::find_pipeline(const char* src, ui
     std::shared_ptr<ncnn::Pipeline> found;
     try
     {
-        std::unordered_map<ShaderKey, std::shared_ptr<ncnn::Pipeline>, ShaderKeyHash>::const_iterator it = pipelines.find(key);
-        found = it == pipelines.end() ? std::shared_ptr<ncnn::Pipeline>() : it->second;
+        const auto it = pipelines.find(key);
+        if (it != pipelines.end())
+            found = it->second;
     }
     catch (...)
     {
@@ -1171,17 +1153,10 @@ std::shared_ptr<ncnn::Pipeline> VulkanContext::cache_pipeline(const char* src, u
     pipeline_cache_mutex.lock();
     try
     {
-        const ShaderKey key{src, variant};
-        std::unordered_map<ShaderKey, std::shared_ptr<ncnn::Pipeline>, ShaderKeyHash>::iterator existing = pipelines.find(key);
-        if (existing != pipelines.end())
-        {
-            out = existing->second;
-        }
-        else
-        {
-            std::pair<std::unordered_map<ShaderKey, std::shared_ptr<ncnn::Pipeline>, ShaderKeyHash>::iterator, bool> inserted = pipelines.emplace(key, std::move(pipe));
-            out = inserted.first->second;
-        }
+        auto& cached = pipelines[ShaderKey{src, variant}];
+        if (!cached)
+            cached = std::move(pipe);
+        out = cached;
     }
     catch (...)
     {

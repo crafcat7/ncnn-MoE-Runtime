@@ -436,6 +436,7 @@ NCNN_MOE_NODISCARD inline ncnn::Option make_vk_opt(const VulkanContext& ctx)
 {
     ncnn::Option opt;
     opt.use_vulkan_compute = true;
+    opt.vulkan_device_index = ctx.device()->info.device_index();
     opt.use_packing_layout = false;
     opt.use_fp16_packed = false;
     opt.use_fp16_storage = false;
