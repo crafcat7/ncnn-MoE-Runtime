@@ -139,6 +139,9 @@ Result<void> validate_model_descriptor(const MoeModelDescriptor& descriptor)
                 && moe.score_function != RouterScoreFunction::SqrtSoftplus
                 && moe.score_function != RouterScoreFunction::SparseMixer)
                 return Error{ErrorCode::InvalidModel, "model descriptor layer has an invalid router score function"};
+            if (moe.score_function == RouterScoreFunction::SparseMixer
+                && (moe.top_k != 2 || !std::isfinite(moe.jitter) || moe.jitter < 0.f))
+                return Error{ErrorCode::InvalidModel, "sparse mixer requires top_k 2 and a finite non-negative jitter"};
             if (moe.activation != ExpertActivation::Relu
                 && moe.activation != ExpertActivation::Relu2
                 && moe.activation != ExpertActivation::Silu

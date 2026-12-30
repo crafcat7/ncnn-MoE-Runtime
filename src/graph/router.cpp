@@ -27,16 +27,10 @@ static float score_router_logit(float logit, RouterScoreFunction score_function)
 
 static float mixer_weight(const float* logits, uint32_t n, uint32_t keep, uint32_t skip, float eps)
 {
-    float max = -std::numeric_limits<float>::infinity();
-    for (uint32_t i = 0; i < n; ++i)
-        if (i != skip)
-            max = std::max(max, logits[i]);
-    if (!std::isfinite(max))
-        return 0.0f;
-
+    // The selected expert is the maximum of the remaining logits.
+    const float max = logits[keep];
     const float lim = 2.0f * eps;
     float sum = 0.0f;
-    float chosen = 0.0f;
     for (uint32_t i = 0; i < n; ++i)
     {
         if (i == skip)
@@ -45,17 +39,13 @@ static float mixer_weight(const float* logits, uint32_t n, uint32_t keep, uint32
         const float f = std::max(std::abs(v), max);
         if (f > 0.0f && ((max - v) / f) > lim)
             continue;
-        const float w = float_approximate_exp(v - max);
-        sum += w;
-        if (i == keep)
-            chosen = w;
+        sum += float_approximate_exp(v - max);
     }
-    return sum > 0.0f ? chosen / sum : 0.0f;
+    return 1.0f / sum;
 }
 
 static void router_scores(const float* logits, uint32_t size, RouterScoreFunction score_function, std::vector<float>& scores)
 {
-    scores.resize(size);
     if (score_function == RouterScoreFunction::Softmax)
     {
         std::copy(logits, logits + size, scores.begin());
@@ -97,7 +87,6 @@ static void select_group_topk_routes(const float* scores, Span<const float> sele
 {
     const uint32_t group_count = options.group_count;
     const uint32_t group_size = options.expert_count / group_count;
-    group_scores.resize(group_count);
     for (uint32_t group = 0; group < group_count; ++group)
     {
         float first = -std::numeric_limits<float>::infinity();
@@ -207,72 +196,21 @@ static Result<void> dispatch_experts_general(Span<const float> router_logits,
                                              const ExpertDispatchOptions& options,
                                              ExpertDispatchPlan& result)
 {
-    if (token_count == 0)
-        return Error{ErrorCode::InvalidArgument, "expert dispatch requires at least one token"};
-    if (options.expert_count == 0 || options.top_k == 0 || options.top_k > options.expert_count)
+    const bool mixer = options.score_function == RouterScoreFunction::SparseMixer;
+    if (!mixer || token_count > 1)
     {
-        return Error{ErrorCode::InvalidArgument, "expert dispatch requires 0 < top_k <= expert_count"};
-    }
-    if (router_logits.size() / options.expert_count != token_count || router_logits.size() % options.expert_count != 0)
-    {
-        return Error{ErrorCode::InvalidArgument, "router logits shape does not match token and expert counts"};
-    }
-    if (!options.selection_bias.empty() && options.selection_bias.size() != options.expert_count)
-        return Error{ErrorCode::InvalidArgument, "router selection bias must match expert_count"};
-    if (!options.expert_scale.empty() && options.expert_scale.size() != options.expert_count)
-        return Error{ErrorCode::InvalidArgument, "router Expert scale must match expert_count"};
-    if (options.group_count != 0
-        && (options.top_k_groups == 0 || options.top_k_groups > options.group_count
-            || options.expert_count % options.group_count != 0
-            || options.expert_count / options.group_count < 2
-            || options.top_k > options.expert_count / options.group_count * options.top_k_groups))
-        return Error{ErrorCode::InvalidArgument, "invalid group-limited routing dimensions"};
-    if (!options.explicit_expert_ids.empty() && options.explicit_expert_ids.size() != static_cast<size_t>(token_count) * options.top_k)
-        return Error{ErrorCode::InvalidArgument, "explicit expert ids must match token_count * top_k"};
-    if (!options.vision_selection_bias.empty() && options.vision_selection_bias.size() != options.expert_count)
-        return Error{ErrorCode::InvalidArgument, "vision selection bias size must match expert count"};
-    if (!options.token_is_vision.empty() && options.token_is_vision.size() != token_count)
-        return Error{ErrorCode::InvalidArgument, "vision token mask size must match token count"};
-    if (!std::isfinite(options.routed_scaling_factor) || options.routed_scaling_factor <= 0.0f)
-        return Error{ErrorCode::InvalidArgument, "routed scaling factor must be finite and positive"};
-    if (options.normalization != RouterNormalization::None && options.normalization != RouterNormalization::SelectedExperts)
-        return Error{ErrorCode::InvalidArgument, "router normalization must be None or SelectedExperts"};
-    if (options.score_function == RouterScoreFunction::SparseMixer
-        && (options.top_k != 2 || !std::isfinite(options.jitter) || options.jitter < 0.0f))
-        return Error{ErrorCode::InvalidModel, "sparse mixer requires top_k 2 and a finite non-negative jitter"};
-    for (float logit : router_logits)
-    {
-        if (!std::isfinite(logit))
-            return Error{ErrorCode::InvalidArgument, "router logits must be finite"};
+        // Stage by expert so a late routing error leaves the published plan intact.
+        if (result.route_scratch.size() < options.expert_count)
+            result.route_scratch.resize(options.expert_count);
+        for (uint32_t expert_id = 0; expert_id < options.expert_count; ++expert_id)
+            result.route_scratch[expert_id].clear();
     }
 
-    const bool renormalize = options.normalization == RouterNormalization::SelectedExperts;
-    const bool softmax_topk = options.score_function == RouterScoreFunction::Softmax
-                              && renormalize
-                              && options.group_count == 0
-                              && options.selection_bias.empty()
-                              && options.explicit_expert_ids.empty()
-                              && options.token_is_vision.empty();
-    const bool explicit_scores = !options.explicit_expert_ids.empty()
-                                 && options.score_function != RouterScoreFunction::Softmax
-                                 && options.token_is_vision.empty();
-    std::vector<float>& scores = result.scores;
-    if (!softmax_topk && !explicit_scores)
-        scores.reserve(options.expert_count);
-    std::vector<RouteCandidate>& selected = result.selected;
-    selected.reserve(static_cast<size_t>(options.top_k) + 1);
-
-    // Stage by Expert id so a late routing error leaves the published plan intact.
-    if (result.route_scratch.size() < options.expert_count)
-        result.route_scratch.resize(options.expert_count);
-    for (uint32_t expert_id = 0; expert_id < options.expert_count; ++expert_id)
-        result.route_scratch[expert_id].clear();
-
-    for (uint32_t token_index = 0; token_index < token_count; ++token_index)
+    if (mixer)
     {
-        const float* logits = router_logits.data() + static_cast<size_t>(token_index) * options.expert_count;
-        if (options.score_function == RouterScoreFunction::SparseMixer)
+        for (uint32_t token_index = 0; token_index < token_count; ++token_index)
         {
+            const float* logits = router_logits.data() + static_cast<size_t>(token_index) * options.expert_count;
             uint32_t id0 = 0;
             uint32_t id1 = 0;
             float max0 = -std::numeric_limits<float>::infinity();
@@ -280,6 +218,8 @@ static Result<void> dispatch_experts_general(Span<const float> router_logits,
             for (uint32_t i = 0; i < options.expert_count; ++i)
             {
                 const float v = logits[i];
+                if (!std::isfinite(v))
+                    return Error{ErrorCode::InvalidArgument, "router logits must be finite"};
                 if (v > max0)
                 {
                     max1 = max0;
@@ -299,10 +239,46 @@ static Result<void> dispatch_experts_general(Span<const float> router_logits,
                              * options.routed_scaling_factor * scale0;
             const float w1 = mixer_weight(logits, options.expert_count, id1, id0, options.jitter)
                              * options.routed_scaling_factor * scale1;
+            if (token_count == 1)
+            {
+                RouteCandidate pair[] = {{id0, w0, 0}, {id1, w1, 1}};
+                result.publish(pair);
+                return {};
+            }
             result.route_scratch[id0].push_back({token_index, 0, w0});
             result.route_scratch[id1].push_back({token_index, 1, w1});
-            continue;
         }
+        result.publish(options.expert_count, static_cast<size_t>(token_count) * 2);
+        return {};
+    }
+
+    for (float logit : router_logits)
+    {
+        if (!std::isfinite(logit))
+            return Error{ErrorCode::InvalidArgument, "router logits must be finite"};
+    }
+
+    const bool renormalize = options.normalization == RouterNormalization::SelectedExperts;
+    const bool softmax_topk = options.score_function == RouterScoreFunction::Softmax
+                              && renormalize
+                              && options.group_count == 0
+                              && options.selection_bias.empty()
+                              && options.explicit_expert_ids.empty()
+                              && options.token_is_vision.empty();
+    const bool explicit_scores = !options.explicit_expert_ids.empty()
+                                 && options.score_function != RouterScoreFunction::Softmax
+                                 && options.token_is_vision.empty();
+    std::vector<float>& scores = result.scores;
+    if (!softmax_topk && !explicit_scores)
+        scores.resize(options.expert_count);
+    if (options.group_count)
+        result.group_scores.resize(options.group_count);
+    std::vector<RouteCandidate>& selected = result.selected;
+    selected.reserve(static_cast<size_t>(options.top_k) + 1);
+
+    for (uint32_t token_index = 0; token_index < token_count; ++token_index)
+    {
+        const float* logits = router_logits.data() + static_cast<size_t>(token_index) * options.expert_count;
         float selected_sum = 0.0f;
         if (softmax_topk)
         {
@@ -344,20 +320,25 @@ static Result<void> dispatch_experts_general(Span<const float> router_logits,
                     selected.push_back({expert_id, score});
                 }
             }
-            for (const RouteCandidate& candidate : selected)
-                selected_sum += token_explicit_scores ? candidate.score : scores[candidate.expert_id];
+            // Bias affects selection only. Normalize the original scores.
+            if (!use_explicit && !active_bias.empty())
+            {
+                for (RouteCandidate& candidate : selected)
+                    candidate.score = scores[candidate.expert_id];
+            }
+            if (renormalize)
+            {
+                for (const RouteCandidate& candidate : selected)
+                    selected_sum += candidate.score;
+            }
         }
 
         if (renormalize && selected_sum <= 0.0f)
             return Error{ErrorCode::InvalidModel, "selected router weights have a non-positive sum"};
-        const bool use_candidate_score = softmax_topk
-                                         || (!options.explicit_expert_ids.empty()
-                                             && options.score_function != RouterScoreFunction::Softmax
-                                             && !(!options.token_is_vision.empty() && options.token_is_vision[token_index] != 0));
         for (uint32_t rank = 0; rank < selected.size(); ++rank)
         {
             const RouteCandidate& candidate = selected[rank];
-            const float score = use_candidate_score ? candidate.score : scores[candidate.expert_id];
+            const float score = candidate.score;
             float weight = (renormalize ? score / selected_sum : score) * options.routed_scaling_factor;
             if (!options.expert_scale.empty())
                 weight *= options.expert_scale[candidate.expert_id];
@@ -374,20 +355,13 @@ Result<void> forward_router(Span<const float> router_logits,
                             const ExpertDispatchOptions& options,
                             ExpertDispatchPlan& result)
 {
-    if (options.score_function == RouterScoreFunction::SparseMixer)
-        return dispatch_experts_general(router_logits, token_count, options, result);
-    if (token_count != 1
-        || options.top_k > ExpertDispatchPlan::single_top_k
-        || options.group_count != 0
-        || !options.token_is_vision.empty())
-    {
-        return dispatch_experts_general(router_logits, token_count, options, result);
-    }
+    if (token_count == 0)
+        return Error{ErrorCode::InvalidArgument, "expert dispatch requires at least one token"};
     if (options.expert_count == 0 || options.top_k == 0 || options.top_k > options.expert_count)
     {
         return Error{ErrorCode::InvalidArgument, "expert dispatch requires 0 < top_k <= expert_count"};
     }
-    if (router_logits.size() != options.expert_count)
+    if (router_logits.size() != static_cast<uint64_t>(token_count) * options.expert_count)
     {
         return Error{ErrorCode::InvalidArgument, "router logits shape does not match token and expert counts"};
     }
@@ -395,12 +369,30 @@ Result<void> forward_router(Span<const float> router_logits,
         return Error{ErrorCode::InvalidArgument, "router selection bias must match expert_count"};
     if (!options.expert_scale.empty() && options.expert_scale.size() != options.expert_count)
         return Error{ErrorCode::InvalidArgument, "router Expert scale must match expert_count"};
-    if (!options.explicit_expert_ids.empty() && options.explicit_expert_ids.size() != options.top_k)
+    if (options.group_count != 0
+        && (options.top_k_groups == 0 || options.top_k_groups > options.group_count
+            || options.expert_count % options.group_count != 0
+            || options.expert_count / options.group_count < 2
+            || options.top_k > options.expert_count / options.group_count * options.top_k_groups))
+        return Error{ErrorCode::InvalidArgument, "invalid group-limited routing dimensions"};
+    if (!options.explicit_expert_ids.empty() && options.explicit_expert_ids.size() != static_cast<size_t>(token_count) * options.top_k)
         return Error{ErrorCode::InvalidArgument, "explicit expert ids must match token_count * top_k"};
+    if (!options.vision_selection_bias.empty() && options.vision_selection_bias.size() != options.expert_count)
+        return Error{ErrorCode::InvalidArgument, "vision selection bias size must match expert count"};
+    if (!options.token_is_vision.empty() && options.token_is_vision.size() != token_count)
+        return Error{ErrorCode::InvalidArgument, "vision token mask size must match token count"};
     if (!std::isfinite(options.routed_scaling_factor) || options.routed_scaling_factor <= 0.0f)
         return Error{ErrorCode::InvalidArgument, "routed scaling factor must be finite and positive"};
     if (options.normalization != RouterNormalization::None && options.normalization != RouterNormalization::SelectedExperts)
         return Error{ErrorCode::InvalidArgument, "router normalization must be None or SelectedExperts"};
+    if (options.score_function == RouterScoreFunction::SparseMixer
+        && (options.top_k != 2 || !std::isfinite(options.jitter) || options.jitter < 0.0f))
+        return Error{ErrorCode::InvalidModel, "sparse mixer requires top_k 2 and a finite non-negative jitter"};
+
+    if (token_count != 1 || options.top_k > ExpertDispatchPlan::single_top_k
+        || options.group_count != 0 || !options.token_is_vision.empty()
+        || options.score_function == RouterScoreFunction::SparseMixer)
+        return dispatch_experts_general(router_logits, token_count, options, result);
 
     const bool renormalize = options.normalization == RouterNormalization::SelectedExperts;
     const bool softmax_topk = options.score_function == RouterScoreFunction::Softmax

@@ -227,6 +227,9 @@ bool Router_vulkan::record(const ncnn::VkMat& input,
     const uint32_t width = selected_columns(options.top_k);
     if (options.expert_count != impl.expert_count || !width || options.top_k > impl.expert_count)
         return false;
+    if (options.score_function == RouterScoreFunction::SparseMixer
+        && (options.top_k != 2 || !std::isfinite(options.jitter) || options.jitter < 0.f))
+        return false;
     workspace.context = impl.context;
     workspace.shared_gate_logits.release();
 
