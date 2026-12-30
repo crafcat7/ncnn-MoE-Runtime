@@ -1,5 +1,7 @@
 #version 450
 
+#extension GL_EXT_control_flow_attributes : enable
+
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
@@ -7,11 +9,15 @@
 
 layout(binding = 0) readonly buffer fused_input_blob
 {
+#ifdef NCNN_RELU2_PACK4
+    sfpvec4 input_data[];
+#else
     sfp input_data[];
+#endif
 };
 layout(binding = 1) readonly buffer packed_blob
 {
-    uint packed_words[];
+    uvec2 packed_words[];
 };
 layout(binding = 2) readonly buffer bias_blob
 {
@@ -22,6 +28,10 @@ layout(binding = 3) writeonly buffer output_blob
     sfp output_data[];
 };
 
+#ifdef NCNN_RELU2_PACK4
+const uint OUTPUT_TILE = 4u;
+const uint ROW_TILE = 8u;
+#else
 // 0 = SiLU (DeepSeek reuses it with HAS_LIMIT), 1 = GELU-tanh, 2 = ungated
 // ReLU^2 (UpDown layout), 3 = GPT-OSS SwiGLU.
 layout(constant_id = 0) const uint ACTIVATION = 0u;
@@ -31,6 +41,8 @@ layout(constant_id = 2) const uint APPLY_ROUTER_GATE = 0u;
 // [gate, up, gate, up, ...] rows (GPT-OSS/DeepSeek fused gate_up).
 layout(constant_id = 3) const uint INTERLEAVED = 0u;
 layout(constant_id = 4) const uint OUTPUT_TILE = 1u;
+const uint ROW_TILE = OUTPUT_TILE;
+#endif
 
 layout(push_constant) uniform parameter
 {
@@ -47,6 +59,13 @@ float decode_bfloat16(uint value)
     return uintBitsToFloat(value << 16);
 }
 
+#ifdef NCNN_RELU2_PACK4
+vec4 activate_quad(uint input_row, uint col)
+{
+    const vec4 x = max(buffer_ld4(input_data, (input_row + col) >> 2u), vec4(0.0));
+    return x * x;
+}
+#else
 float sigmoid(float value)
 {
     return 1.0 / (1.0 + exp(-value));
@@ -63,12 +82,6 @@ float gelu_tanh(float value)
            * (1.0 + tanh(coefficient * (value + cubic * value * value * value)));
 }
 
-float relu2(float value)
-{
-    const float r = max(value, 0.0);
-    return r * r;
-}
-
 float gated_product(float gate, float up)
 {
     if (HAS_LIMIT != 0u)
@@ -83,55 +96,33 @@ float gated_product(float gate, float up)
     return gate * sigmoid(gate) * up;
 }
 
-uint gate_element(uint input_row, uint up_row, uint col)
+vec4 activate_quad(uint input_row, uint col)
 {
-    return INTERLEAVED != 0u ? input_row + col * 2u : input_row + col;
-}
-
-uint up_element(uint input_row, uint up_row, uint col)
-{
-    return INTERLEAVED != 0u ? input_row + col * 2u + 1u : up_row + col;
-}
-
-vec4 activate_quad(uint input_row, uint up_row, uint col)
-{
-    const float g0 = buffer_ld1(input_data, gate_element(input_row, up_row, col));
-    const float g1 = buffer_ld1(input_data, gate_element(input_row, up_row, col + 1));
-    const float g2 = buffer_ld1(input_data, gate_element(input_row, up_row, col + 2));
-    const float g3 = buffer_ld1(input_data, gate_element(input_row, up_row, col + 3));
-    float v0;
-    float v1;
-    float v2;
-    float v3;
+    const uint stride = INTERLEAVED != 0u ? 2u : 1u;
+    const uint gate = input_row + col * stride;
+    const vec4 g = vec4(buffer_ld1(input_data, gate),
+                        buffer_ld1(input_data, gate + stride),
+                        buffer_ld1(input_data, gate + 2u * stride),
+                        buffer_ld1(input_data, gate + 3u * stride));
     if (ACTIVATION == 2u)
     {
-        v0 = relu2(g0);
-        v1 = relu2(g1);
-        v2 = relu2(g2);
-        v3 = relu2(g3);
+        const vec4 x = max(g, vec4(0.0));
+        return x * x;
     }
-    else
-    {
-        const float u0 = buffer_ld1(input_data, up_element(input_row, up_row, col));
-        const float u1 = buffer_ld1(input_data, up_element(input_row, up_row, col + 1));
-        const float u2 = buffer_ld1(input_data, up_element(input_row, up_row, col + 2));
-        const float u3 = buffer_ld1(input_data, up_element(input_row, up_row, col + 3));
-        v0 = gated_product(g0, u0);
-        v1 = gated_product(g1, u1);
-        v2 = gated_product(g2, u2);
-        v3 = gated_product(g3, u3);
-    }
-    return vec4(v0, v1, v2, v3);
-}
 
-float eval_quad(uint base, vec4 v)
+    const uint up = gate + (INTERLEAVED != 0u ? 1u : p.intermediate_columns);
+    return vec4(gated_product(g.x, buffer_ld1(input_data, up)),
+                gated_product(g.y, buffer_ld1(input_data, up + stride)),
+                gated_product(g.z, buffer_ld1(input_data, up + 2u * stride)),
+                gated_product(g.w, buffer_ld1(input_data, up + 3u * stride)));
+}
+#endif
+
+vec4 load_quad(uint base)
 {
-    const uint w0 = packed_words[base >> 1];
-    const uint w1 = packed_words[(base >> 1) + 1];
-    return decode_bfloat16(w0 & 65535) * v.x
-           + decode_bfloat16(w0 >> 16) * v.y
-           + decode_bfloat16(w1 & 65535) * v.z
-           + decode_bfloat16(w1 >> 16) * v.w;
+    const uvec2 pair = packed_words[base >> 2u];
+    return vec4(decode_bfloat16(pair.x), decode_bfloat16(pair.x >> 16u),
+                decode_bfloat16(pair.y), decode_bfloat16(pair.y >> 16u));
 }
 
 #if !(ncnn_subgroup_basic && ncnn_subgroup_arithmetic)
@@ -140,53 +131,65 @@ shared vec4 partial_sum[32];
 
 void main()
 {
-    const uint output_column = gl_WorkGroupID.x * OUTPUT_TILE;
-    const uint token = gl_WorkGroupID.y;
+    const uint column = gl_WorkGroupID.x * OUTPUT_TILE;
+    const uint token = gl_WorkGroupID.y * ROW_TILE;
     const uint lane = gl_LocalInvocationID.x;
-    const uint input_row = token * p.fused_columns;
-    const uint up_row = input_row + p.intermediate_columns;
-    const uint count = min(OUTPUT_TILE, p.output_columns - output_column);
-    // Clamp tail loads so only the specialization controls the inner loop.
-    const uvec4 rows = min(output_column + uvec4(0, 1, 2, 3), uvec4(p.output_columns - 1u));
-    const uvec4 base = rows * p.intermediate_columns;
-    vec4 sum = vec4(0.0);
+    const uint count = min(OUTPUT_TILE, p.output_columns - column);
+    const uint rows = min(ROW_TILE, p.token_count - token);
+
+    // Reuse each weight across tokens without rounding the activation
+    // to BF16. A single-token dispatch specializes both loops to one.
+    vec4 sum[ROW_TILE];
+    [[unroll]] for (uint r = 0u; r < ROW_TILE; ++r)
+        sum[r] = vec4(0.0);
     for (uint col = lane * 4u; col < p.intermediate_columns; col += 128u)
     {
-        const vec4 v = activate_quad(input_row, up_row, col);
-        sum.x += eval_quad(base.x + col, v);
-        if (OUTPUT_TILE == 4u)
+        vec4 w[OUTPUT_TILE];
+        [[unroll]] for (uint i = 0u; i < OUTPUT_TILE; ++i)
+            w[i] = load_quad(min(column + i, p.output_columns - 1u) * p.intermediate_columns + col);
+        [[unroll]] for (uint r = 0u; r < ROW_TILE; ++r)
         {
-            sum.y += eval_quad(base.y + col, v);
-            sum.z += eval_quad(base.z + col, v);
-            sum.w += eval_quad(base.w + col, v);
+            const uint base = min(token + r, p.token_count - 1u) * p.fused_columns;
+            const vec4 v = activate_quad(base, col);
+            [[unroll]] for (uint i = 0u; i < OUTPUT_TILE; ++i)
+                sum[r][i] += w[i].x * v.x + w[i].y * v.y + w[i].z * v.z + w[i].w * v.w;
         }
     }
+    [[unroll]] for (uint r = 0u; r < ROW_TILE; ++r)
+    {
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-    if (OUTPUT_TILE == 1u)
-        sum.x = subgroupAdd(sum.x);
-    else
-        sum = subgroupAdd(sum);
+        if (OUTPUT_TILE == 1u)
+            sum[r].x = subgroupAdd(sum[r].x);
+        else
+            sum[r] = subgroupAdd(sum[r]);
 #else
-    partial_sum[lane] = sum;
-    barrier();
-    for (uint stride = 16; stride > 0; stride >>= 1)
-    {
-        if (lane < stride)
-            partial_sum[lane] += partial_sum[lane + stride];
+        partial_sum[lane] = sum[r];
         barrier();
-    }
-    sum = partial_sum[0];
-#endif
-    if (lane == 0)
-    {
-        // The router gate follows the bias. UpDown keeps a single row.
-        const uint gate_offset = input_row + (ACTIVATION == 2u ? p.intermediate_columns : p.intermediate_columns * 2u);
-        const float gate = APPLY_ROUTER_GATE != 0u ? sigmoid(buffer_ld1(input_data, gate_offset)) : 1.0;
-        for (uint i = 0; i < count; ++i)
+        for (uint stride = 16; stride > 0; stride >>= 1)
         {
-            const uint dst = output_column + i;
-            const float result = (sum[i] + buffer_ld1(bias_data, dst)) * gate;
-            buffer_st1(output_data, token * p.output_columns + dst, result);
+            if (lane < stride)
+                partial_sum[lane] += partial_sum[lane + stride];
+            barrier();
+        }
+        sum[r] = partial_sum[0];
+        if (ROW_TILE > 1u)
+            barrier();
+#endif
+        if (lane == 0u && r < rows)
+        {
+#ifdef NCNN_RELU2_PACK4
+            const float gate = 1.0;
+#else
+            const uint base = (token + r) * p.fused_columns;
+            const uint gate_offset = base + (ACTIVATION == 2u ? p.intermediate_columns : p.intermediate_columns * 2u);
+            const float gate = APPLY_ROUTER_GATE != 0u ? sigmoid(buffer_ld1(input_data, gate_offset)) : 1.0;
+#endif
+            for (uint i = 0u; i < count; ++i)
+            {
+                const uint dst = column + i;
+                const float result = (sum[r][i] + buffer_ld1(bias_data, dst)) * gate;
+                buffer_st1(output_data, (token + r) * p.output_columns + dst, result);
+            }
         }
     }
 }

@@ -56,7 +56,8 @@ struct Bf16Cm2Geometry
 static bool create_bf16_pipeline(const std::shared_ptr<VulkanContext>& context,
                                  const ncnn::Option& option,
                                  const char* src, int len, int local_size_x,
-                                 std::shared_ptr<ncnn::Pipeline>& destination)
+                                 std::shared_ptr<ncnn::Pipeline>& destination,
+                                 uint32_t cols = 0)
 {
     const uint64_t variant = (option.use_subgroup_ops ? 1u : 0u) * 3
                              + activation_variant(option);
@@ -64,8 +65,10 @@ static bool create_bf16_pipeline(const std::shared_ptr<VulkanContext>& context,
     compile_opt.use_fp16_packed = false;
     compile_opt.use_fp16_arithmetic = false;
     compile_opt.use_bf16_packed = false;
-    return create_pipeline(context, src, len, compile_opt, variant, variant,
-                           local_size_x, destination, {}, 32);
+    ncnn::vk_specialization_type tile;
+    tile.u32 = cols;
+    return create_pipeline(context, src, len, compile_opt, variant, variant | (cols > 1 ? 8u : 0u),
+                           local_size_x, destination, {&tile, cols ? 1u : 0u}, 32);
 }
 
 static bool create_bfloat16_cooperative_projection_pipeline(const std::shared_ptr<VulkanContext>& context,
@@ -192,10 +195,24 @@ static bool ensure_bf16_swiglu_down_pipe(const Bfloat16Linear_vulkan::Implementa
     {
         return false;
     }
-    specs[4].u32 = 4;
-    (void)create_pipeline(op.vulkan_context, bfloat16_swiglu_down_shader,
-                          static_cast<int>(sizeof(bfloat16_swiglu_down_shader) - 1),
-                          compile_opt, shader_var, pipe_var | 0x10000u, 32, op.swiglu_down_prefill, specs, 32);
+    // Ungated ReLU^2 has one aligned input row and no trailing router scalar.
+    const bool packed = act == ExpertActivation::Relu2 && !router_gate && !interleaved
+                        && op.output_columns % 4 == 0 && op.vulkan_context->device()->info.vendor_id() == 0x10de;
+    const int len = static_cast<int>(sizeof(bfloat16_swiglu_down_shader) - 1);
+    if (packed
+        && create_pipeline_prefixed(op.vulkan_context, bfloat16_swiglu_down_shader, len,
+                                    "#define NCNN_RELU2_PACK4\n", compile_opt, pipe_var | 0x20000u, 32,
+                                    op.swiglu_down_prefill, {}, 32))
+    {
+        op.swiglu_rows = 8;
+    }
+    else
+    {
+        specs[4].u32 = 4;
+        op.swiglu_rows = 4;
+        (void)create_pipeline(op.vulkan_context, bfloat16_swiglu_down_shader, len, compile_opt,
+                              shader_var, pipe_var | 0x10000u, 32, op.swiglu_down_prefill, specs, 32);
+    }
     op.swiglu_down_key = key;
     return true;
 }
@@ -443,8 +460,10 @@ static void record_swiglu_down(const Bfloat16Linear_vulkan::Implementation& firs
     // A single row needs the parallelism of one workgroup per output.
     const bool tiled = rows >= 8 && first.swiglu_down_prefill;
     const auto& pipeline = tiled ? first.swiglu_down_prefill : first.swiglu_down_pipeline;
-    const uint32_t groups = tiled ? (down.output_columns + 3) / 4 : down.output_columns;
-    record_dispatch(command, pipeline, {fused, down.packed, down.bias, output}, {1, 1, 1, 0}, constants, groups, rows);
+    const uint32_t tile = tiled ? 4 : 1;
+    const uint32_t tile_rows = tiled ? first.swiglu_rows : 1;
+    record_dispatch(command, pipeline, {fused, down.packed, down.bias, output}, {1, 1, 1, 0}, constants,
+                    (down.output_columns + tile - 1) / tile, (rows + tile_rows - 1) / tile_rows);
 }
 
 // --- Shared CM2, cooperative matrix & tile GEMM ------------------------------
@@ -625,7 +644,7 @@ bool record_cm2_gemm(const Cm2Gemm (&pipes)[4],
     constants[5].u32 = (has_bias ? 1u : 0u) | (has_res ? 2u : 0u);
 
     record_pipeline(command, selected->pipeline.get(), {input_f32 ? converted : in, w, bias, out, has_res ? *res : bias},
-                    {1, 0, 0, 0, has_res}, constants, static_cast<int>(blocks_m * selected->wg), static_cast<int>(blocks_n));
+                    {1, 1, 1, 0, 1}, constants, static_cast<int>(blocks_m * selected->wg), static_cast<int>(blocks_n));
     if (res_fused && has_res)
         *res_fused = true;
     return true;
@@ -797,7 +816,7 @@ bool record_tile_gemm(const TileGemm (&pipes)[2],
     constants[8].u32 = shape.groups > 1 ? group_columns : 0u;
 
     record_dispatch(command, selected->pipeline, {in, w, bias, row_scale, col_scale, out},
-                    {1, 0, 0, 1, 1, 0}, constants, groups_x, groups_y);
+                    {1, 1, 1, 1, 1, 0}, constants, groups_x, groups_y);
     return true;
 }
 
@@ -1106,11 +1125,10 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
         }
     }
 
-    bool cm2_ready = false;
-    bool pipeline_ready = false;
+    Mutex& command_mutex = implementation.vulkan_context->command_mutex();
+    command_mutex.lock();
+    try
     {
-        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
-        command_mutex.lock();
         if (create_bf16_pipeline(implementation.vulkan_context,
                                  implementation.option,
                                  bfloat16_projection_shader,
@@ -1118,11 +1136,9 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
                                  32,
                                  implementation.pipeline))
         {
-            pipeline_ready = true;
             implementation.cm2_ok = create_cm2_gemm(implementation.vulkan_context,
                                                     implementation.option,
                                                     implementation.gemm_cm2);
-            cm2_ready = implementation.cm2_ok;
             (void)create_tile_gemm(implementation.vulkan_context,
                                    implementation.option,
                                    implementation.tile_gemm);
@@ -1149,9 +1165,14 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
                                                                       implementation.cooperative_subgroup_size);
             }
         }
-        command_mutex.unlock();
     }
-    if (!pipeline_ready)
+    catch (...)
+    {
+        command_mutex.unlock();
+        throw;
+    }
+    command_mutex.unlock();
+    if (!implementation.pipeline)
         return {};
 
     if (matvec_supported(implementation.vulkan_context, input_columns, output_columns, true)
@@ -1183,30 +1204,44 @@ Bfloat16Linear_vulkan::create_from_packed(uint32_t input_columns,
     }
     else
     {
-        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
-        ncnn::VkTransfer command(device);
-        command.record_upload(packed, implementation.packed, upload_option);
-        command.record_upload(biases, implementation.bias, upload_option);
-        uploaded = !implementation.packed.empty()
-                   && !implementation.bias.empty()
-                   && command.submit_and_wait() == 0;
+        try
+        {
+            ncnn::VkTransfer command(device);
+            command.record_upload(packed, implementation.packed, upload_option);
+            command.record_upload(biases, implementation.bias, upload_option);
+            uploaded = !implementation.packed.empty()
+                       && !implementation.bias.empty()
+                       && command.submit_and_wait() == 0;
+        }
+        catch (...)
+        {
+            command_mutex.unlock();
+            throw;
+        }
         command_mutex.unlock();
     }
     implementation.weight_staging_allocator.reset();
     if (!uploaded)
         return {};
 
-    if (!cm2_ready && !cooperative_weights.empty())
+    if (!implementation.cm2_ok && !cooperative_weights.empty())
     {
         // Pipeline creation and the weight upload both submit through the shared
         // context; the QNK path takes this same lock.
-        Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
-        (void)create_coop_gemm(implementation.vulkan_context, implementation.option,
-                               input_columns, output_columns, cooperative_weights,
-                               Span<const float>(bias_values, static_cast<size_t>(output_columns)),
-                               implementation.coop_gemm, implementation.coop_opt);
+        try
+        {
+            (void)create_coop_gemm(implementation.vulkan_context, implementation.option,
+                                   input_columns, output_columns, cooperative_weights,
+                                   Span<const float>(bias_values, static_cast<size_t>(output_columns)),
+                                   implementation.coop_gemm, implementation.coop_opt);
+        }
+        catch (...)
+        {
+            command_mutex.unlock();
+            throw;
+        }
         command_mutex.unlock();
     }
     return result;
@@ -1458,42 +1493,30 @@ bool Bfloat16Linear_vulkan::prepare_rms_norm(const TensorData& weight,
 {
     Implementation& implementation = *d;
 
-    ncnn::Mat values(static_cast<int>(implementation.input_columns), sizeof(float));
-    if (values.empty())
+    ncnn::Mat values;
+    if (!prepare_float_upload(weight, values) || values.w != static_cast<int>(implementation.input_columns))
         return false;
-    float* destination = static_cast<float*>(values.data);
-    if (weight.dtype == DType::Float32)
-    {
-        const Span<const float> source = weight.float32_values();
-        if (source.size() != implementation.input_columns)
-            return false;
-        for (uint32_t index = 0; index < implementation.input_columns; ++index)
-            destination[index] = source[index] + weight_offset;
-    }
-    else
-    {
-        const Span<const uint16_t> source = weight.bfloat16_values();
-        if (source.size() != implementation.input_columns)
-            return false;
-        for (uint32_t index = 0; index < implementation.input_columns; ++index)
-            destination[index] = bfloat16_to_float(source[index]) + weight_offset;
-    }
+    float* data = static_cast<float*>(values.data);
+    for (int i = 0; i < values.w; ++i)
+        data[i] += weight_offset;
 
     const ncnn::VulkanDevice* device = implementation.vulkan_context->device();
-    const uint32_t local_size = device->info.max_workgroup_invocations() >= 256
-                                        && device->info.max_workgroup_size_x() >= 256
-                                    ? 256
-                                    : 128;
-    implementation.rms_norm_output_subgroups = local_size / 32;
-    if (!create_bf16_pipeline(implementation.vulkan_context,
-                              implementation.option,
-                              bfloat16_rms_norm_projection_shader,
-                              static_cast<int>(sizeof(bfloat16_rms_norm_projection_shader) - 1),
-                              static_cast<int>(local_size),
-                              implementation.rms_norm_projection_pipeline))
-    {
+    const uint32_t local_size = supports_subgroup_32(device->info, 256) ? 256 : 128;
+    if (!supports_subgroup_32(device->info, local_size))
         return false;
-    }
+    // Two adjacent outputs share the RMS reduction and the input loads.
+    const int len = static_cast<int>(sizeof(bfloat16_rms_norm_projection_shader) - 1);
+    const bool paired = device->info.vendor_id() == 0x10de && implementation.option.use_subgroup_ops
+                        && implementation.output_columns % 2 == 0
+                        && create_bf16_pipeline(implementation.vulkan_context, implementation.option,
+                                                bfloat16_rms_norm_projection_shader, len, local_size,
+                                                implementation.rms_norm_projection_pipeline, 2);
+    if (!paired
+        && !create_bf16_pipeline(implementation.vulkan_context, implementation.option,
+                                 bfloat16_rms_norm_projection_shader, len, local_size,
+                                 implementation.rms_norm_projection_pipeline, 1))
+        return false;
+    implementation.rms_cols = local_size / 32 * (paired ? 2u : 1u);
 
     implementation.weight_staging_allocator.reset(new ncnn::VkWeightStagingAllocator(implementation.vulkan_context->device()));
     ncnn::VkAllocator* weight_alloc = implementation.weight_allocator
@@ -1508,9 +1531,17 @@ bool Bfloat16Linear_vulkan::prepare_rms_norm(const TensorData& weight,
     {
         Mutex& command_mutex = implementation.vulkan_context->command_mutex();
         command_mutex.lock();
-        ncnn::VkTransfer command(implementation.vulkan_context->device());
-        command.record_upload(values, implementation.rms_norm_weight, upload_option);
-        uploaded = !implementation.rms_norm_weight.empty() && command.submit_and_wait() == 0;
+        try
+        {
+            ncnn::VkTransfer command(implementation.vulkan_context->device());
+            command.record_upload(values, implementation.rms_norm_weight, upload_option);
+            uploaded = !implementation.rms_norm_weight.empty() && command.submit_and_wait() == 0;
+        }
+        catch (...)
+        {
+            command_mutex.unlock();
+            throw;
+        }
         command_mutex.unlock();
     }
     implementation.weight_staging_allocator.reset();
@@ -1604,7 +1635,7 @@ bool Bfloat16Linear_vulkan::record_rms_norm_chain_parallel(const ncnn::VkMat& in
 void Bfloat16Linear_vulkan::Implementation::record_projection(const ncnn::VkMat& input, ncnn::VkMat& output,
                                                               uint32_t token_count, ncnn::VkCompute& command) const
 {
-    if (single_row_pipeline && token_count == 1 && single_row_input(input, input_columns)
+    if (single_row_pipeline && token_count == 1 && input.h == 1 && fp32_matrix(input, input_columns)
         && output.elempack == 1 && output.elemsize == sizeof(float))
     {
         record_matvec(single_row_pipeline, true, input_columns, output_columns, true,
@@ -1641,7 +1672,7 @@ void Bfloat16Linear_vulkan::Implementation::record_projection(const ncnn::VkMat&
             constants[3].u32 = static_cast<uint32_t>(token_tile_count);
 
             record_pipeline(command, cooperative_pipeline.get(), {input, packed, bias, output},
-                            {1, 0, 0, 0}, constants, static_cast<int>(invocation_count));
+                            {1, 1, 1, 0}, constants, static_cast<int>(invocation_count));
             return;
         }
     }
@@ -1655,7 +1686,7 @@ void Bfloat16Linear_vulkan::Implementation::record_projection(const ncnn::VkMat&
     constants[3].u32 = token_count;
 
     record_pipeline(command, pipeline.get(), {input, packed, bias, output},
-                    {1, 0, 0, 0}, constants, static_cast<int>(output_columns * 32), static_cast<int>(token_count));
+                    {1, 1, 1, 0}, constants, static_cast<int>(output_columns * 32), static_cast<int>(token_count));
 }
 
 bool Bfloat16Linear_vulkan::Implementation::record_tile(const ncnn::VkMat& input,
@@ -1714,7 +1745,7 @@ void Bfloat16Linear_vulkan::record_scalar_projection(const ncnn::VkMat& input,
                                                      ncnn::VkCompute& cmd) const
 {
     const Implementation& implementation = *d;
-    if (implementation.single_row_pipeline && single_row_input(input, implementation.input_columns)
+    if (implementation.single_row_pipeline && input.h == 1 && fp32_matrix(input, implementation.input_columns)
         && output.elempack == 1 && output.elemsize == sizeof(float))
     {
         record_matvec(implementation.single_row_pipeline, true, implementation.input_columns,
@@ -1748,7 +1779,7 @@ void Bfloat16Linear_vulkan::record_scalar_projection(const ncnn::VkMat& input,
     constants[3].u32 = static_cast<uint32_t>(input.h);
 
     record_dispatch(cmd, implementation.pipeline, {input, implementation.packed, implementation.bias, output},
-                    {1, 0, 0, 0}, constants, implementation.output_columns, input.h);
+                    {1, 1, 1, 0}, constants, implementation.output_columns, input.h);
 }
 
 bool Bfloat16Linear_vulkan::use_cm2() const noexcept
@@ -1818,19 +1849,16 @@ void Bfloat16Linear_vulkan::record_rms_norm_projection(const ncnn::VkMat& input,
         }
     }
 
-    ncnn::vk_constant_type constants[6];
+    const uint32_t width = implementation.rms_cols;
+    ncnn::vk_constant_type constants[4];
     constants[0].u32 = implementation.input_columns;
     constants[1].u32 = implementation.output_columns;
-    constants[2].u32 = implementation.block_count;
-    constants[3].u32 = static_cast<uint32_t>(input.h);
-    constants[4].f = implementation.rms_norm_epsilon;
-    constants[5].u32 = implementation.rms_norm_output_subgroups;
-
-    const uint32_t width = implementation.rms_norm_output_subgroups;
+    constants[2].f = implementation.rms_norm_epsilon;
+    constants[3].u32 = width;
     const uint32_t groups = (implementation.output_columns + width - 1) / width;
     record_dispatch(cmd, implementation.rms_norm_projection_pipeline,
                     {input, implementation.packed, implementation.bias, implementation.rms_norm_weight, output},
-                    {1, 0, 0, 0, 0}, constants, groups, input.h);
+                    {1, 1, 1, 1, 0}, constants, groups, input.h);
 }
 
 int Bfloat16Linear_vulkan::forward(const ncnn::VkMat& input,
@@ -1869,7 +1897,7 @@ bool Bfloat16Linear_vulkan::forward(const ActivationBuffer& input,
                                     ActivationBuffer& output, bool rms_norm) const
 {
     const Implementation& implementation = *d;
-    if (rms_norm && (!has_rms_norm_chain() || implementation.rms_norm_output_subgroups == 0))
+    if (rms_norm && (!has_rms_norm_chain() || implementation.rms_cols == 0))
         return false;
 
     VulkanRuntimeState& runtime_state = implementation.vulkan_context->runtime_state();
@@ -1905,7 +1933,7 @@ bool Bfloat16Linear_vulkan::forward(const ActivationBuffer& input,
         ncnn::VkMat input_gpu;
         if (direct_host_input)
         {
-            input_gpu = bind_host_in(transfer_slot.upload);
+            input_gpu = transfer_slot.upload;
         }
         else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
                                            implementation.vulkan_context->device(),
@@ -2007,7 +2035,7 @@ bool Bfloat16Linear_vulkan::forward_parallel(const ActivationBuffer& input,
         ncnn::VkMat input_gpu;
         if (direct_host_input)
         {
-            input_gpu = bind_host_in(transfer_slot.upload);
+            input_gpu = transfer_slot.upload;
         }
         else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
                                            first.vulkan_context->device(),
@@ -2137,7 +2165,7 @@ bool Bfloat16Linear_vulkan::forward_swiglu_chain(const ActivationBuffer& input,
         ncnn::VkMat input_gpu;
         if (direct_host_input)
         {
-            input_gpu = bind_host_in(transfer_slot.upload);
+            input_gpu = transfer_slot.upload;
         }
         else if (!record_mapped_act_upload(transfer_slot.upload, input_gpu, command,
                                            first.vulkan_context->device(),

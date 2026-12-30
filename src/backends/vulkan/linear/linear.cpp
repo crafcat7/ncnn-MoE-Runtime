@@ -136,16 +136,6 @@ bool create_matvec_pipeline(const std::shared_ptr<VulkanContext>& context,
                            option, 0, key, 128, output, specs, 0, 1, 1, true);
 }
 
-bool single_row_input(const ncnn::VkMat& input, uint32_t columns)
-{
-    return !input.empty() && input.dims == 2 && input.w == static_cast<int>(columns)
-           && input.h == 1 && input.elempack == 1 && input.elemsize == sizeof(float)
-#if NCNN_BATCH
-           && input.n == 1
-#endif
-        ;
-}
-
 void record_matvec(const std::shared_ptr<ncnn::Pipeline>& pipeline, bool bfloat16,
                    uint32_t input_columns, uint32_t output_columns, bool has_bias,
                    const ncnn::VkMat& input, const ncnn::VkMat& weights,

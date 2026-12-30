@@ -1,17 +1,21 @@
 #version 450
 
+#extension GL_EXT_control_flow_attributes : enable
+
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #endif
 
+layout(constant_id = 0) const uint COLS = 1u;
+
 layout(binding = 0) readonly buffer input_blob
 {
-    sfp input_data[];
+    sfpvec4 input_data[];
 };
 layout(binding = 1) readonly buffer packed_blob
 {
-    uint packed_words[];
+    uvec2 packed_words[];
 };
 layout(binding = 2) readonly buffer bias_blob
 {
@@ -19,7 +23,7 @@ layout(binding = 2) readonly buffer bias_blob
 };
 layout(binding = 3) readonly buffer norm_blob
 {
-    sfp norm_weight[];
+    sfpvec4 norm_weight[];
 };
 layout(binding = 4) writeonly buffer output_blob
 {
@@ -30,10 +34,8 @@ layout(push_constant) uniform parameter
 {
     uint input_columns;
     uint output_columns;
-    uint block_count;
-    uint token_count;
     float norm_epsilon;
-    uint output_subgroups;
+    uint output_tile;
 }
 p;
 
@@ -54,26 +56,17 @@ void main()
     // ncnn injects the actual local size after GLSL compilation. Keep the
     // output-tile mapping in push constants instead of relying on the
     // gl_WorkGroupSize built-in surviving that injection path.
-    const uint output_column = gl_WorkGroupID.x * p.output_subgroups + subgroup;
+    const uint output_column = gl_WorkGroupID.x * p.output_tile + subgroup * COLS;
     const uint token = gl_WorkGroupID.y;
-    const bool token_valid = token < p.token_count;
-    const bool output_valid = token_valid && output_column < p.output_columns;
+    const bool output_valid = output_column < p.output_columns;
+    // Projection widths are multiples of four. Keep the scalar sum order.
+    const uint width = p.input_columns >> 2u;
+    const uint input_row = token * width;
     float square_sum = 0.0;
-    if (token_valid)
+    for (uint i = lane; i < width; i += 32u)
     {
-        const uint input_row = token * p.input_columns;
-        for (uint block = 0; block < p.block_count; ++block)
-        {
-            const uint column = block * 128 + lane * 4;
-            if (column >= p.input_columns)
-                continue;
-            const float first = buffer_ld1(input_data, input_row + column);
-            const float second = buffer_ld1(input_data, input_row + column + 1);
-            const float third = buffer_ld1(input_data, input_row + column + 2);
-            const float fourth = buffer_ld1(input_data, input_row + column + 3);
-            square_sum += first * first + second * second
-                          + third * third + fourth * fourth;
-        }
+        const vec4 x = buffer_ld4(input_data, input_row + i);
+        square_sum += x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
     }
 #if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
     const float reduced_square_sum = subgroupAdd(square_sum);
@@ -89,54 +82,50 @@ void main()
         barrier();
     }
     const float inverse_rms = 1.0 / sqrt(partial_sum[partial_base] / float(p.input_columns) + p.norm_epsilon);
+    barrier();
 #endif
 
-    float sum = 0.0;
+    float sum[COLS];
+    [[unroll]] for (uint j = 0u; j < COLS; ++j)
+        sum[j] = 0.0;
     if (output_valid)
     {
-        const uint input_row = token * p.input_columns;
-        const uint weight_row = output_column * p.input_columns;
-        for (uint block = 0; block < p.block_count; ++block)
+        for (uint i = lane; i < width; i += 32u)
         {
-            const uint column = block * 128 + lane * 4;
-            if (column >= p.input_columns)
-                continue;
-            const uint first = packed_words[(weight_row + column) >> 1];
-            const uint second = packed_words[(weight_row + column + 2) >> 1];
-            sum += decode_bfloat16(first & 65535)
-                   * buffer_ld1(input_data, input_row + column)
-                   * buffer_ld1(norm_weight, column) * inverse_rms;
-            sum += decode_bfloat16(first >> 16)
-                   * buffer_ld1(input_data, input_row + column + 1)
-                   * buffer_ld1(norm_weight, column + 1) * inverse_rms;
-            sum += decode_bfloat16(second & 65535)
-                   * buffer_ld1(input_data, input_row + column + 2)
-                   * buffer_ld1(norm_weight, column + 2) * inverse_rms;
-            sum += decode_bfloat16(second >> 16)
-                   * buffer_ld1(input_data, input_row + column + 3)
-                   * buffer_ld1(norm_weight, column + 3) * inverse_rms;
+            const vec4 x = buffer_ld4(input_data, input_row + i);
+            const vec4 norm = buffer_ld4(norm_weight, i);
+            [[unroll]] for (uint j = 0u; j < COLS; ++j)
+            {
+                const uvec2 pair = packed_words[(output_column + j) * width + i];
+                const vec4 w = vec4(decode_bfloat16(pair.x), decode_bfloat16(pair.x >> 16u),
+                                    decode_bfloat16(pair.y), decode_bfloat16(pair.y >> 16u));
+                const vec4 v = w * x * norm;
+                sum[j] += v.x * inverse_rms;
+                sum[j] += v.y * inverse_rms;
+                sum[j] += v.z * inverse_rms;
+                sum[j] += v.w * inverse_rms;
+            }
         }
     }
-#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
-    const float reduced_sum = subgroupAdd(sum);
-    if (output_valid && lane == 0)
-        buffer_st1(output_data,
-                   token * p.output_columns + output_column,
-                   reduced_sum + buffer_ld1(bias_data, output_column));
-#else
-    partial_sum[local_id] = sum;
-    barrier();
-    const uint output_partial_base = subgroup * 32;
-    for (uint stride = 16; stride > 0; stride >>= 1)
+    [[unroll]] for (uint j = 0u; j < COLS; ++j)
     {
-        if (lane < stride)
-            partial_sum[output_partial_base + lane] += partial_sum[output_partial_base + lane + stride];
+#if ncnn_subgroup_basic && ncnn_subgroup_arithmetic
+        const float result = subgroupAdd(sum[j]);
+#else
+        partial_sum[local_id] = sum[j];
         barrier();
-    }
-    if (output_valid && lane == 0)
-        buffer_st1(output_data,
-                   token * p.output_columns + output_column,
-                   partial_sum[output_partial_base]
-                       + buffer_ld1(bias_data, output_column));
+        for (uint stride = 16; stride > 0; stride >>= 1)
+        {
+            if (lane < stride)
+                partial_sum[local_id] += partial_sum[local_id + stride];
+            barrier();
+        }
+        const float result = partial_sum[partial_base];
+        if (COLS > 1u)
+            barrier();
 #endif
+        if (output_valid && lane == 0u)
+            buffer_st1(output_data, token * p.output_columns + output_column + j,
+                       result + buffer_ld1(bias_data, output_column + j));
+    }
 }

@@ -31,7 +31,6 @@ NCNN_MOE_NODISCARD bool create_matvec_pipeline(const std::shared_ptr<VulkanConte
                                                const ncnn::Option& option, bool bfloat16,
                                                uint32_t input_columns, uint32_t output_columns,
                                                std::shared_ptr<ncnn::Pipeline>& output);
-NCNN_MOE_NODISCARD bool single_row_input(const ncnn::VkMat& input, uint32_t columns);
 void record_matvec(const std::shared_ptr<ncnn::Pipeline>& pipeline, bool bfloat16,
                    uint32_t input_columns, uint32_t output_columns, bool has_bias,
                    const ncnn::VkMat& input, const ncnn::VkMat& weights,
@@ -158,6 +157,7 @@ public:
     mutable std::shared_ptr<ncnn::Pipeline> swiglu_down_prefill;
     mutable std::shared_ptr<ncnn::Pipeline> swiglu_pipe;
     mutable uint32_t swiglu_down_key = UINT32_MAX;
+    mutable uint32_t swiglu_rows = 4;
     mutable uint32_t swiglu_pipe_key = UINT32_MAX;
     // Fused gated Experts may store gate/up rows interleaved (GPT-OSS/DeepSeek)
     // or in packed blocks (Gemma-4). Only the routed-Expert chain consults it.
@@ -170,7 +170,7 @@ public:
     std::shared_ptr<RmsNorm_vulkan> output_rms_norm;
     ncnn::Option option;
     float rms_norm_epsilon = 0.0f;
-    uint32_t rms_norm_output_subgroups = 0;
+    uint32_t rms_cols = 0;
     uint32_t cooperative_tile_m = 0;
     uint32_t cooperative_tile_n = 0;
     uint32_t cooperative_tile_k = 0;
