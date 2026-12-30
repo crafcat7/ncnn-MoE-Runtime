@@ -138,6 +138,7 @@ public:
     uint32_t hidden = 0;
     bool add_norm = false;
     bool head = false;
+    bool direct_logits = false;
 };
 
 class GpuSegmentWorkspace_vulkan::Implementation
@@ -208,6 +209,18 @@ VkWorkspaceUsage GpuSegmentWorkspace_vulkan::submission_usage() const noexcept
 void GpuSegmentWorkspace_vulkan::reserve_host_output(uint64_t slot_capacity) noexcept
 {
     d->host_output_slot_size = std::max(d->host_output_slot_size, slot_capacity);
+}
+
+void GpuSegmentWorkspace_vulkan::reuse_output(GpuSegmentWorkspace_vulkan& previous, uint32_t columns)
+{
+    // Keep at most two rows across session resets. A held output still
+    // belongs to the caller, even after its session has been reset.
+    auto& output = previous.d->output;
+    const uint64_t bytes = output.allocated_bytes();
+    if (!bytes || output.borrowed_slots()) return;
+    const auto slot = plan_host_output_slot_size(1, columns);
+    if (slot && bytes <= 2 * slot.value())
+        d->output = std::move(output);
 }
 
 const VkHostOutput& GpuSegmentWorkspace_vulkan::host_output() const noexcept
@@ -435,6 +448,8 @@ std::shared_ptr<GpuSegment_vulkan> GpuSegment_vulkan::create_head(const Compiled
     impl.context = impl.lm_head.context();
     impl.option = impl.lm_head.option();
     impl.option.use_packing_layout = false;
+    impl.direct_logits = (impl.lm_head.linear || impl.lm_head.qnk) && !impl.lm_head.float8 && !impl.lm_head.bfloat16
+                         && impl.context->support_direct_host_buffer(impl.lm_head.output_columns() * sizeof(float));
 
     if (model.final_norm_bias != invalid_tensor_handle)
     {
@@ -644,8 +659,14 @@ public:
             }
             if (!fill_staging_upload(*initial_hidden, upload, d->context->staging_allocator()))
                 return fail("cannot stage initial Vulkan hidden");
-            command.record_clone(upload, input, d->option);
-            if (input.empty()) return fail("cannot upload initial Vulkan hidden");
+            // The recording owns the flushed rows through the last read.
+            if (d->context->support_direct_host_buffer(upload.buffer_capacity()))
+                input = upload;
+            else
+            {
+                command.record_clone(upload, input, d->option);
+                if (input.empty()) return fail("cannot upload initial Vulkan hidden");
+            }
         }
 
         if (d->attention_norm)
@@ -778,15 +799,6 @@ public:
         return true;
     }
 
-    // Publish only after the fence and all cache commits have succeeded.
-    void publish_logits(ActivationBuffer& logits)
-    {
-        logits_staging.allocator->invalidate(logits_staging.data);
-        logits_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
-        logits_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
-        logits.swap(pending_logits);
-    }
-
     bool record_head(ncnn::VkCompute& command, VkWorkspace* scratch = nullptr)
     {
         const auto* d = target.get();
@@ -802,7 +814,9 @@ public:
             }
         }
 
-        if (scratch) output = scratch->view(VkWorkspace::Logits);
+        // Last-token prefill and decode share the same one-row destination.
+        const bool direct = logits_staging.h == 1 && d->direct_logits;
+        if (scratch && !direct) output = scratch->view(VkWorkspace::Logits);
         bool recorded_projection = false;
         const bool fused_head = d->lm_head.bfloat16 && d->lm_head.bfloat16->has_rms_norm_chain();
         if (fused_head)
@@ -820,7 +834,18 @@ public:
                 error = "cannot record final Vulkan normalization";
                 return false;
             }
-            recorded_projection = d->lm_head.record(normalized, output, command, &d->option);
+            if (direct)
+            {
+                // Linear accepts a borrowed destination. The output slot owns
+                // the storage through the fence and the caller's logits lease.
+                ncnn::Option opt = d->option;
+                opt.blob_vkallocator = logits_staging.allocator;
+                output = ncnn::VkMat(logits_staging.w, 1, logits_staging.data, sizeof(float), opt.blob_vkallocator);
+                recorded_projection = d->lm_head.qnk ? d->lm_head.record_slice(normalized, output, command, 0)
+                                                     : d->lm_head.record(normalized, output, command, &opt);
+            }
+            else
+                recorded_projection = d->lm_head.record(normalized, output, command, &d->option);
         }
         if (!recorded_projection || output.empty())
         {
@@ -841,7 +866,7 @@ public:
             output = unpacked;
         }
 
-        // Transfer-only slots require the unpacked FP32 head selected at load.
+        // Both output paths publish unpacked FP32 logits.
         if (output.dims != 2 || output.w != logits_staging.w || output.h != logits_staging.h
 #if NCNN_BATCH
             || output.n != 1
@@ -851,9 +876,14 @@ public:
             error = "invalid Vulkan logits shape";
             return false;
         }
-        ncnn::Option option = d->option;
-        option.blob_vkallocator = logits_staging.allocator;
-        command.record_clone(output, logits_staging, option);
+        if (output.data != logits_staging.data && !record_row_copy(output, logits_staging, command, d->option))
+        {
+            error = "cannot record Vulkan logits download";
+            return false;
+        }
+        // ncnn tracks the last writer (compute or transfer). Both paths use
+        // coherent slots and publish only after this command's fence.
+        command.record_host_read(logits_staging);
         ffn_statistics.dispatches += fused_head ? 1 : 2;
         ffn_statistics.int4_dispatches += d->lm_head.qnk && d->lm_head.qnk->dtype() == DType::Int4;
         return true;
@@ -1276,7 +1306,7 @@ bool GpuSegmentContinuation_vulkan::run(GpuSegmentWorkspace_vulkan& workspace, E
             if (!ok) error = "cannot read materialized Vulkan hidden";
         }
         else if (ok && !d->logits_staging.empty())
-            d->publish_logits(*output);
+            output->swap(d->pending_logits);
 
         if (ok)
         {
@@ -1505,7 +1535,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             counters.resident_graph_submissions += issued;
             counters.batch_uploads += first == 0;
             counters.batch_downloads += download;
-            if (download) pool->work.back().publish_logits(logits);
+            if (download) logits.swap(pool->work.back().pending_logits);
             pool->retire();
         }
 

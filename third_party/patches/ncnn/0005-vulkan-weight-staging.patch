@@ -26,3 +26,32 @@ diff --git a/src/allocator.cpp b/src/allocator.cpp
  }
  
  VkWeightStagingAllocator::VkWeightStagingAllocator(const VkWeightStagingAllocator&)
+@@ -2231,9 +2227,14 @@
+ 
+ VkBufferMemory* VkWeightStagingAllocator::fastMalloc(size_t size)
+ {
++    return allocate_staging(size, 0);
++}
++
++VkBufferMemory* VkWeightStagingAllocator::allocate_staging(size_t size, VkBufferUsageFlags usage)
++{
+     VkBufferMemory* ptr = new VkBufferMemory;
+ 
+-    ptr->buffer = create_buffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
++    ptr->buffer = create_buffer(size, usage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+     ptr->offset = 0;
+ 
+     VkMemoryRequirements memoryRequirements;
+diff --git a/src/allocator.h b/src/allocator.h
+--- a/src/allocator.h
++++ b/src/allocator.h
+@@ -395,6 +395,9 @@
+     virtual VkImageMemory* fastMalloc(int w, int h, int c, size_t elemsize, int elempack);
+     virtual void fastFree(VkImageMemory* ptr);
+ 
++protected:
++    VkBufferMemory* allocate_staging(size_t size, VkBufferUsageFlags usage);
++
+ private:
+     VkWeightStagingAllocator(const VkWeightStagingAllocator&);
+     VkWeightStagingAllocator& operator=(const VkWeightStagingAllocator&);

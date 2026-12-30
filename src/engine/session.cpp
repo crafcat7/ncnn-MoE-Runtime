@@ -334,6 +334,9 @@ int SessionPrivate::reset_unlocked()
             next->hidden.clear();
             next->logits.swap(state->logits);
             next->logits.clear();
+#if NCNN_MOE_WITH_VULKAN
+            next->gpu_segment.reuse_output(state->gpu_segment, compiled->descriptor.vocabulary_size);
+#endif
         }
         delete state;
         state = next;

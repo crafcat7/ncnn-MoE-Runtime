@@ -33,6 +33,7 @@ public:
     void reset();
     void reserve_host_output(uint64_t slot_capacity) noexcept;
 #if NCNN_MOE_WITH_VULKAN
+    void reuse_output(GpuSegmentWorkspace_vulkan& previous, uint32_t columns);
     NCNN_MOE_NODISCARD VkWorkspaceUsage submission_usage() const noexcept;
     NCNN_MOE_NODISCARD const VkHostOutput& host_output() const noexcept;
 #endif

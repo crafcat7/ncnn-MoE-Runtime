@@ -199,6 +199,7 @@ class VkHostOutput
 {
 public:
     VkHostOutput() = default;
+    VkHostOutput& operator=(VkHostOutput&&) noexcept = default;
 
     NCNN_MOE_NODISCARD bool prepare(const std::shared_ptr<VulkanContext>& ctx,
                                     size_t rows, uint32_t cols, uint64_t slot_limit,

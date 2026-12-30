@@ -229,16 +229,22 @@ int VkComputeBatch::reset() noexcept
 
 // --- VkHostOutput ------------------------------------------------------------
 
-struct VkHostOutput::Storage
+struct VkHostOutput::Storage final : ncnn::VkWeightStagingAllocator
 {
     explicit Storage(const std::shared_ptr<VulkanContext>& ctx)
-        : context(ctx), allocator(ctx->device())
+        : ncnn::VkWeightStagingAllocator(ctx->device()), context(ctx)
     {
     }
 
-    // The slot owns a single transfer buffer. Destroy it before its allocator.
+    using ncnn::VkWeightStagingAllocator::fastMalloc;
+
+    ncnn::VkBufferMemory* fastMalloc(size_t size) override
+    {
+        // A large prompt slot can later hold a single row of logits.
+        return allocate_staging(size, vkdev->info.type() == 0 ? 0 : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    }
+
     std::shared_ptr<VulkanContext> context;
-    ncnn::VkWeightStagingAllocator allocator;
     ncnn::VkMat buffer;
 };
 
@@ -278,7 +284,7 @@ bool VkHostOutput::prepare(const std::shared_ptr<VulkanContext>& ctx,
     {
         auto next = slot && slot->context == ctx ? slot : std::make_shared<Storage>(ctx);
         ncnn::VkMat buffer;
-        if (!prepare_staging_batch(buffer, rows, cols, &next->allocator) || buffer.data->capacity > slot_limit)
+        if (!prepare_staging_batch(buffer, rows, cols, next.get()) || buffer.data->capacity > slot_limit)
             return false;
         next->buffer = buffer;
         slot = std::move(next);
@@ -290,7 +296,7 @@ bool VkHostOutput::prepare(const std::shared_ptr<VulkanContext>& ctx,
             try
             {
                 auto spare = std::make_shared<Storage>(ctx);
-                if (prepare_staging_batch(spare->buffer, 1, cols, &spare->allocator))
+                if (prepare_staging_batch(spare->buffer, 1, cols, spare.get()))
                     slots[1] = std::move(spare);
             }
             catch (const std::bad_alloc&)
