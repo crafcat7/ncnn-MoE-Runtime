@@ -16,7 +16,7 @@
 #include "backends/vulkan/linear/linear.h"
 #include "backends/vulkan/net/workspaceplan.h"
 #include "graph/compiledmodel.h"
-#include "graph/submissionbudget.h"
+#include "graph/memoryplan.h"
 #include "kernels/statecache.h"
 #include "ncnn/moe/platform.h"
 #include "ncnn/moe/compat.h"
@@ -910,7 +910,6 @@ public:
         {
             const auto decoded_result = Router_vulkan::decode_selected(selected_staging, options, next_routes);
             if (!decoded_result)
-            {
                 error = decoded_result.error().message;
                 return false;
             }
@@ -968,8 +967,8 @@ public:
     // A head owns the largest recorded chunk. Only the active prefix
     // participates in cache publication and command retirement.
     typedef GpuSegmentContinuation_vulkan::Implementation Recording;
-    std::vector<std::unique_ptr<Recording>> slots;
-    Span<std::unique_ptr<Recording>> work;
+    std::vector<Recording> slots;
+    Span<Recording> work;
     VkWorkspace fixed;
     ncnn::VkMat validation;
     std::vector<LayerWork> layer_work;
@@ -989,10 +988,14 @@ public:
         if (same && owner == loaded) return true;
 
         owner = nullptr;
+        // One row per layer gives the largest chunk. Reserve the head with it
+        // so the first decode can reuse the prompt's recording slots.
+        const size_t count = std::min<size_t>(limit, model.resident_submission_rows) + 1;
+        if (slots.size() < count)
+            std::vector<Recording>(count).swap(slots);
         layer_work.resize(limit);
         const auto& context = model.gpu_head->context();
         work_per_row = 0;
-        empty_stages = 0;
         uint32_t bank_end = 0;
         const auto projection_work = [&](TensorHandle handle) -> double {
             if (handle == invalid_tensor_handle) return 0;
@@ -1008,6 +1011,9 @@ public:
             const auto& segment = model.gpu_segments[layer];
             if (!segment || segment->context() != context) return false;
             const auto& target = *segment->d;
+            // A prompt can use fewer slots than the first single-row chunk.
+            if (target.attention && layer < count - 1 && slots[layer].attention_work.empty())
+                slots[layer].attention_work.resize(1);
             const auto* bank = model.gpu_expert_banks.empty() ? nullptr : model.gpu_expert_banks[layer].get();
             const auto& plan = model.net.layer_plans[layer];
             const auto& a = plan.attention;
@@ -1037,9 +1043,6 @@ public:
             }
             cost.bank_end = bank_end;
             work_per_row += cost.attention_per_row + cost.ffn_per_row;
-            // The submission budget counts a stage without projections as one.
-            empty_stages += cost.attention_per_row == 0;
-            empty_stages += !bank && cost.ffn_per_row == 0;
         }
         head_work_per_row = projection_work(model.lm_head_weight);
         if (!same) decode.rows = prefill.rows = 0;
@@ -1062,14 +1065,6 @@ public:
                 chunk = 1;
         }
 
-        // A short final chunk already has space for the head.
-        const size_t count = chunk + (logits_rows && limit % chunk == 0);
-        if (slots.size() < count)
-        {
-            slots.reserve(count);
-            while (slots.size() < count)
-                slots.emplace_back(new Recording());
-        }
         return chunk;
     }
 
@@ -1077,7 +1072,7 @@ public:
                        const ncnn::VkMat& input, VkWorkspace* scratch, size_t layer)
     {
         work = {slots.data(), work.size() + 1};
-        auto& current = *work.back();
+        auto& current = work.back();
         current.target = target;
         current.input = input;
         current.dense_workspace.submission = scratch;
@@ -1087,7 +1082,7 @@ public:
 
     void retire() noexcept
     {
-        for (auto& pending : work) pending->retire();
+        for (auto& pending : work) pending.retire();
         work = {};
     }
 };
@@ -1360,7 +1355,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             return fail("incompatible resident graph segment or Expert bank");
 
         const double head_work = pool->head_work_per_row * logits_rows;
-        double total_work = head_work + pool->empty_stages + rows * pool->work_per_row;
+        double total_work = head_work + rows * pool->work_per_row;
         const size_t bank_end = pool->layer_work.back().bank_end;
         if (bank_end && (options.empty() || model.gpu_expert_banks.empty()))
             return fail("missing resident Expert bank or options");
@@ -1381,9 +1376,10 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
         VkWorkspace* scratch = usage.bound_bytes ? &pool->fixed : nullptr;
         const bool split = !scratch && usage.planned_bytes;
 
-        // Shorter commands overlap recording and execution on integrated GPUs.
+        // Below the minimum budget the context length cannot change the split.
+        const double min_work = 8e6;
         double divisor = 4.0;
-        if (context->device()->info.type() == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+        if (total_work > divisor * min_work && context->device()->info.type() == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
         {
             const uint64_t context_tokens = caches.front()->token_count;
             const double scaled = static_cast<double>(context_tokens) / 64.0;
@@ -1395,7 +1391,8 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
                 divisor = clamp_f64(scaled, 512.0, 1024.0);
         }
 
-        GpuSubmissionBudget budget(total_work, divisor);
+        double budget = clamp_f64(total_work / divisor, min_work, 200e9);
+        const double ceiling = std::min(8.0 * budget, 200e9);
 
         // Drain the queue before releasing any operand, including on exceptions.
         ncnn::VkMat hidden;
@@ -1403,7 +1400,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
         const auto submit = [&](bool wait) {
             ++issued;
             if (batches.submit() != 0) return fail("resident graph submit failed");
-            budget.submitted();
+            budget = std::min(2.0 * budget, ceiling);
             return !wait || batches.reset() == 0 || fail("resident graph fence wait failed");
         };
 
@@ -1421,14 +1418,17 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             // Preserve ncnn's producer stages for the next consumer.
             auto* cmd = batches.next();
             if (!cmd) return fail("cannot acquire ordered resident graph command");
+            double work = 0;
             const auto stage = [&](double cost, bool wait) {
-                if (wait || budget.would_flush_before(cost))
+                // A workspace handoff always waits, even for a small stage.
+                if (wait || (work >= min_work && work + cost >= budget))
                 {
                     if (!submit(wait)) return false;
                     cmd = batches.next();
                     if (!cmd) return fail("cannot acquire next resident graph command");
+                    work = 0;
                 }
-                budget.record(cost);
+                work += cost;
                 return true;
             };
 
@@ -1475,7 +1475,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             const bool download = end == limit && produce_logits;
             if (download)
             {
-                if (!stage(head_work, false)) return false;
+                if (head_work >= min_work && !stage(head_work, false)) return false;
                 auto& head = pool->acquire(model.gpu_head->d, hidden, scratch, layers);
                 if (!head.prepare_logits(*output_workspace.d, logits_rows, head.error)
                     || !head.record_head(*cmd, scratch))
@@ -1496,8 +1496,8 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
 
             for (auto& pending : pool->work)
             {
-                const auto& target = *pending->target;
-                if (const char* reason = pending->commit(target.head ? 0 : (target.dense ? 1 : 3)))
+                const auto& target = *pending.target;
+                if (const char* reason = pending.commit(target.head ? 0 : (target.dense ? 1 : 3)))
                     return fail(reason);
             }
             auto& counters = context->runtime_state();
@@ -1505,7 +1505,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             counters.resident_graph_submissions += issued;
             counters.batch_uploads += first == 0;
             counters.batch_downloads += download;
-            if (download) pool->work.back()->publish_logits(logits);
+            if (download) pool->work.back().publish_logits(logits);
             pool->retire();
         }
 
@@ -1531,7 +1531,7 @@ bool GpuSegment_vulkan::forward_resident(const CompiledModel& model, const Activ
             {
                 if (issued)
                 {
-                    for (auto& pending : pool->work) pending->abort_caches();
+                    for (auto& pending : pool->work) pending.abort_caches();
                 }
                 // Earlier chunks may have advanced in-place caches already.
                 if (first || issued)
