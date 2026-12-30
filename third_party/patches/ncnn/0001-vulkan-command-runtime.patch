@@ -1,8 +1,8 @@
 diff --git a/src/command.cpp b/src/command.cpp
-index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1ad4f44eed 100644
+index dc6e9161b1f20e12ef1f3089f49660f4475e4831..be5a0d0d768440019e85c3548adbeedb42959102 100644
 --- a/src/command.cpp
 +++ b/src/command.cpp
-@@ -5,15 +5,47 @@
+@@ -5,22 +5,56 @@
  
  #if NCNN_VULKAN
  
@@ -51,34 +51,61 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
      ~VkComputePrivate();
  
      int init();
-@@ -21,6 +53,7 @@ public:
+     int begin_command_buffer();
      int end_command_buffer();
++    void record_buffer_barriers(VkPipelineStageFlags src, VkPipelineStageFlags dst, uint32_t count, const VkBufferMemoryBarrier* barriers);
  
      const VulkanDevice* vkdev;
 +    const uint32_t optimization_flags;
  
      VkCommandPool compute_command_pool;
  
-@@ -182,8 +215,18 @@ public:
+@@ -73,8 +107,7 @@ public:
+             {
+                 VkBuffer src;
+                 VkBuffer dst;
+-                uint32_t region_count;
+-                const VkBufferCopy* regions;
++                VkBufferCopy region;
+             } copy_buffer;
+             struct
+             {
+@@ -122,7 +155,7 @@ public:
+                 VkPipelineLayout pipeline_layout;
+                 VkShaderStageFlags stage_flags;
+                 uint32_t size;
+-                const void* values;
++                size_t first;
+             } push_constants;
+ 
+             struct
+@@ -144,7 +177,7 @@ public:
+                 VkPipelineStageFlags src_stage;
+                 VkPipelineStageFlags dst_stage;
+                 uint32_t barrier_count;
+-                const VkBufferMemoryBarrier* barriers;
++                size_t first;
+             } buffer_barrers;
+             struct
+             {
+@@ -182,8 +215,16 @@ public:
      };
  
      std::vector<record> delayed_records;
-+    // Delayed buffer/image barriers are recorded by value so the hot path
-+    // does not allocate one heap object per barrier.  std::deque keeps the
-+    // addresses referenced by delayed_records stable while new barriers are
-+    // appended.
-+    std::deque<VkBufferMemoryBarrier> delayed_buffer_barriers;
++    // Offsets stay valid when either array grows during recording.
++    std::vector<vk_constant_type> delayed_constants;
++    std::vector<VkBufferMemoryBarrier> delayed_buffer_barriers;
 +    std::deque<VkImageMemoryBarrier> delayed_image_barriers;
-+    std::deque<std::vector<VkBufferMemoryBarrier> > delayed_buffer_barrier_batches;
  
      uint64_t pending_dispatch_total;
++    bool recording;
 +    bool submitted;
 +    VkComputeCommandStatistics command_statistics;
 +    VkPipeline last_compute_pipeline;
  
  #if NCNN_BENCHMARK
      uint32_t query_count;
-@@ -191,14 +234,15 @@ public:
+@@ -191,14 +232,16 @@ public:
  #endif // NCNN_BENCHMARK
  };
  
@@ -92,12 +119,13 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
      compute_command_fence = 0;
 -
      pending_dispatch_total = 0;
++    recording = false;
 +    submitted = false;
 +    last_compute_pipeline = 0;
  
  #if NCNN_BENCHMARK
      query_count = 0;
-@@ -208,6 +252,18 @@ VkComputePrivate::VkComputePrivate(const VulkanDevice* _vkdev)
+@@ -208,6 +251,18 @@ VkComputePrivate::VkComputePrivate(const VulkanDevice* _vkdev)
      init();
  }
  
@@ -116,9 +144,45 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
  VkComputePrivate::~VkComputePrivate()
  {
      for (size_t i = 0; i < image_blocks_to_destroy.size(); i++)
-@@ -352,12 +408,24 @@ int VkComputePrivate::end_command_buffer()
+@@ -333,6 +388,7 @@ int VkComputePrivate::begin_command_buffer()
+         return -1;
+     }
+ 
++    recording = true;
+     return 0;
  }
  
+@@ -348,16 +404,52 @@ int VkComputePrivate::end_command_buffer()
+         return -1;
+     }
+ 
++    recording = false;
+     return 0;
+ }
+ 
++void VkComputePrivate::record_buffer_barriers(VkPipelineStageFlags src, VkPipelineStageFlags dst, uint32_t count, const VkBufferMemoryBarrier* barriers)
++{
++    if (vkdev->info.support_VK_KHR_push_descriptor())
++    {
++        vkCmdPipelineBarrier(compute_command_buffer, src, dst, 0, 0, 0, count, barriers, 0, 0);
++    }
++    else
++    {
++        record r;
++        r.type = record::TYPE_buffer_barrers;
++        r.command_buffer = compute_command_buffer;
++        r.buffer_barrers.src_stage = src;
++        r.buffer_barrers.dst_stage = dst;
++        r.buffer_barrers.first = delayed_buffer_barriers.size();
++        r.buffer_barrers.barrier_count = count;
++        delayed_buffer_barriers.insert(delayed_buffer_barriers.end(), barriers, barriers + count);
++        delayed_records.push_back(r);
++    }
++
++    command_statistics.resource_barrier_calls += count;
++    command_statistics.buffer_resource_barriers += count;
++}
++
  VkCompute::VkCompute(const VulkanDevice* _vkdev)
 -    : vkdev(_vkdev), d(new VkComputePrivate(_vkdev))
 +    : VkCompute(
@@ -142,115 +206,107 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
      delete d;
  }
  
-@@ -487,7 +555,8 @@ void VkCompute::record_download(const VkMat& src, Mat& dst, const Option& opt)
+@@ -487,7 +579,7 @@ void VkCompute::record_download(const VkMat& src, Mat& dst, const Option& opt)
      // barrier device any @ compute to host-read @ compute
      if (dst_staging.data->access_flags & VK_ACCESS_HOST_WRITE_BIT || dst_staging.data->stage_flags != VK_PIPELINE_STAGE_HOST_BIT)
      {
 -        VkBufferMemoryBarrier* barriers = new VkBufferMemoryBarrier[1];
-+        VkBufferMemoryBarrier barrier;
-+        VkBufferMemoryBarrier* barriers = &barrier;
++        VkBufferMemoryBarrier barriers[1];
          barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = dst_staging.data->access_flags;
-@@ -504,20 +573,23 @@ void VkCompute::record_download(const VkMat& src, Mat& dst, const Option& opt)
-         if (vkdev->info.support_VK_KHR_push_descriptor())
-         {
-             vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
--            delete[] barriers;
-         }
-         else
-         {
-+            d->delayed_buffer_barriers.push_back(*barriers);
-             VkComputePrivate::record r;
-             r.type = VkComputePrivate::record::TYPE_buffer_barrers;
-             r.command_buffer = d->compute_command_buffer;
-             r.buffer_barrers.src_stage = src_stage;
-             r.buffer_barrers.dst_stage = dst_stage;
-             r.buffer_barrers.barrier_count = 1;
--            r.buffer_barrers.barriers = barriers;
-+            r.buffer_barrers.barriers = &d->delayed_buffer_barriers.back();
-             d->delayed_records.push_back(r);
-         }
+@@ -501,22 +593,7 @@ void VkCompute::record_download(const VkMat& src, Mat& dst, const Option& opt)
+         VkPipelineStageFlags src_stage = dst_staging.data->stage_flags;
+         VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_HOST_BIT;
  
-+        d->command_statistics.resource_barrier_calls++;
-+        d->command_statistics.buffer_resource_barriers++;
-+
+-        if (vkdev->info.support_VK_KHR_push_descriptor())
+-        {
+-            vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
+-            delete[] barriers;
+-        }
+-        else
+-        {
+-            VkComputePrivate::record r;
+-            r.type = VkComputePrivate::record::TYPE_buffer_barrers;
+-            r.command_buffer = d->compute_command_buffer;
+-            r.buffer_barrers.src_stage = src_stage;
+-            r.buffer_barrers.dst_stage = dst_stage;
+-            r.buffer_barrers.barrier_count = 1;
+-            r.buffer_barrers.barriers = barriers;
+-            d->delayed_records.push_back(r);
+-        }
++        d->record_buffer_barriers(src_stage, dst_stage, 1, barriers);
+ 
          // mark device host-read @ any
          dst_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
-         dst_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
-@@ -674,7 +746,8 @@ void VkCompute::record_clone(const VkMat& src, Mat& dst, const Option& opt)
+@@ -674,7 +751,7 @@ void VkCompute::record_clone(const VkMat& src, Mat& dst, const Option& opt)
      // barrier device any @ compute to host-read @ compute
      if (src.data->access_flags & VK_ACCESS_HOST_WRITE_BIT || src.data->stage_flags != VK_PIPELINE_STAGE_HOST_BIT)
      {
 -        VkBufferMemoryBarrier* barriers = new VkBufferMemoryBarrier[1];
-+        VkBufferMemoryBarrier barrier;
-+        VkBufferMemoryBarrier* barriers = &barrier;
++        VkBufferMemoryBarrier barriers[1];
          barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = src.data->access_flags;
-@@ -691,20 +764,23 @@ void VkCompute::record_clone(const VkMat& src, Mat& dst, const Option& opt)
-         if (vkdev->info.support_VK_KHR_push_descriptor())
-         {
-             vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
--            delete[] barriers;
-         }
-         else
-         {
-+            d->delayed_buffer_barriers.push_back(*barriers);
-             VkComputePrivate::record r;
-             r.type = VkComputePrivate::record::TYPE_buffer_barrers;
-             r.command_buffer = d->compute_command_buffer;
-             r.buffer_barrers.src_stage = src_stage;
-             r.buffer_barrers.dst_stage = dst_stage;
-             r.buffer_barrers.barrier_count = 1;
--            r.buffer_barrers.barriers = barriers;
-+            r.buffer_barrers.barriers = &d->delayed_buffer_barriers.back();
-             d->delayed_records.push_back(r);
-         }
+@@ -688,22 +765,7 @@ void VkCompute::record_clone(const VkMat& src, Mat& dst, const Option& opt)
+         VkPipelineStageFlags src_stage = src.data->stage_flags;
+         VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_HOST_BIT;
  
-+        d->command_statistics.resource_barrier_calls++;
-+        d->command_statistics.buffer_resource_barriers++;
-+
+-        if (vkdev->info.support_VK_KHR_push_descriptor())
+-        {
+-            vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
+-            delete[] barriers;
+-        }
+-        else
+-        {
+-            VkComputePrivate::record r;
+-            r.type = VkComputePrivate::record::TYPE_buffer_barrers;
+-            r.command_buffer = d->compute_command_buffer;
+-            r.buffer_barrers.src_stage = src_stage;
+-            r.buffer_barrers.dst_stage = dst_stage;
+-            r.buffer_barrers.barrier_count = 1;
+-            r.buffer_barrers.barriers = barriers;
+-            d->delayed_records.push_back(r);
+-        }
++        d->record_buffer_barriers(src_stage, dst_stage, 1, barriers);
+ 
          // mark device host-read @ any
          src.data->access_flags = VK_ACCESS_HOST_READ_BIT;
-         src.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
-@@ -751,7 +827,8 @@ void VkCompute::record_clone(const VkMat& src, VkMat& dst, const Option& opt)
+@@ -751,7 +813,7 @@ void VkCompute::record_clone(const VkMat& src, VkMat& dst, const Option& opt)
      if (src.data->access_flags & VK_ACCESS_TRANSFER_WRITE_BIT || src.data->stage_flags != VK_PIPELINE_STAGE_TRANSFER_BIT)
      {
          // barrier device any @ compute to transfer-read @ compute
 -        VkBufferMemoryBarrier* barriers = new VkBufferMemoryBarrier[1];
-+        VkBufferMemoryBarrier barrier;
-+        VkBufferMemoryBarrier* barriers = &barrier;
++        VkBufferMemoryBarrier barriers[1];
          barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = src.data->access_flags;
-@@ -768,20 +845,23 @@ void VkCompute::record_clone(const VkMat& src, VkMat& dst, const Option& opt)
-         if (vkdev->info.support_VK_KHR_push_descriptor())
-         {
-             vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
--            delete[] barriers;
-         }
-         else
-         {
-+            d->delayed_buffer_barriers.push_back(*barriers);
-             VkComputePrivate::record r;
-             r.type = VkComputePrivate::record::TYPE_buffer_barrers;
-             r.command_buffer = d->compute_command_buffer;
-             r.buffer_barrers.src_stage = src_stage;
-             r.buffer_barrers.dst_stage = dst_stage;
-             r.buffer_barrers.barrier_count = 1;
--            r.buffer_barrers.barriers = barriers;
-+            r.buffer_barrers.barriers = &d->delayed_buffer_barriers.back();
-             d->delayed_records.push_back(r);
-         }
+@@ -765,22 +827,7 @@ void VkCompute::record_clone(const VkMat& src, VkMat& dst, const Option& opt)
+         VkPipelineStageFlags src_stage = src.data->stage_flags;
+-        VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
  
-+        d->command_statistics.resource_barrier_calls++;
-+        d->command_statistics.buffer_resource_barriers++;
-+
+-        if (vkdev->info.support_VK_KHR_push_descriptor())
+-        {
+-            vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
+-            delete[] barriers;
+-        }
+-        else
+-        {
+-            VkComputePrivate::record r;
+-            r.type = VkComputePrivate::record::TYPE_buffer_barrers;
+-            r.command_buffer = d->compute_command_buffer;
+-            r.buffer_barrers.src_stage = src_stage;
+-            r.buffer_barrers.dst_stage = dst_stage;
+-            r.buffer_barrers.barrier_count = 1;
+-            r.buffer_barrers.barriers = barriers;
+-            d->delayed_records.push_back(r);
+-        }
++        if (src_stage != VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT || barriers[0].srcAccessMask)
++            d->record_buffer_barriers(src_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 1, barriers);
+ 
          // mark device transfer-read @ transfer
          src.data->access_flags = VK_ACCESS_TRANSFER_READ_BIT;
-         src.data->stage_flags = VK_PIPELINE_STAGE_TRANSFER_BIT;
-@@ -797,18 +877,19 @@ void VkCompute::record_clone(const VkMat& src, VkMat& dst, const Option& opt)
+@@ -797,15 +844,14 @@ void VkCompute::record_clone(const VkMat& src, VkMat& dst, const Option& opt)
  
      // record device to staging
      {
@@ -271,12 +327,17 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          }
          else
          {
-+            VkBufferCopy* regions = new VkBufferCopy[1];
-+            regions[0] = region;
-             VkComputePrivate::record r;
-             r.type = VkComputePrivate::record::TYPE_copy_buffer;
+@@ -814,8 +860,7 @@ void VkCompute::record_clone(const VkMat& src, VkMat& dst, const Option& opt)
              r.command_buffer = d->compute_command_buffer;
-@@ -833,7 +914,8 @@ void VkCompute::record_clone(const VkImageMat& src, VkImageMat& dst, const Optio
+             r.copy_buffer.src = src.buffer();
+             r.copy_buffer.dst = dst.buffer();
+-            r.copy_buffer.region_count = 1;
+-            r.copy_buffer.regions = regions;
++            r.copy_buffer.region = region;
+             d->delayed_records.push_back(r);
+         }
+     }
+@@ -833,7 +878,8 @@ void VkCompute::record_clone(const VkImageMat& src, VkImageMat& dst, const Optio
      // image layout transform any @ any to transfer-src-optimal @ compute
      if (src.data->access_flags & VK_ACCESS_TRANSFER_WRITE_BIT || src.data->image_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL || src.data->stage_flags != VK_PIPELINE_STAGE_TRANSFER_BIT)
      {
@@ -286,7 +347,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = src.data->access_flags;
-@@ -855,20 +937,23 @@ void VkCompute::record_clone(const VkImageMat& src, VkImageMat& dst, const Optio
+@@ -855,20 +901,23 @@ void VkCompute::record_clone(const VkImageMat& src, VkImageMat& dst, const Optio
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
              vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, barriers);
@@ -312,7 +373,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          // mark image transfer-src-optimal @ compute
          src.data->access_flags = VK_ACCESS_TRANSFER_READ_BIT;
          src.data->image_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-@@ -877,7 +962,8 @@ void VkCompute::record_clone(const VkImageMat& src, VkImageMat& dst, const Optio
+@@ -877,7 +926,8 @@ void VkCompute::record_clone(const VkImageMat& src, VkImageMat& dst, const Optio
  
      // image layout transform undefined @ null to transfer-dst-optimal @ compute
      {
@@ -322,7 +383,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = 0;
-@@ -899,20 +985,23 @@ void VkCompute::record_clone(const VkImageMat& src, VkImageMat& dst, const Optio
+@@ -899,20 +949,23 @@ void VkCompute::record_clone(const VkImageMat& src, VkImageMat& dst, const Optio
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
              vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, barriers);
@@ -348,7 +409,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          // mark image transfer-dst-optimal @ compute
          dst.data->access_flags = VK_ACCESS_TRANSFER_WRITE_BIT;
          dst.data->image_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-@@ -921,32 +1010,33 @@ void VkCompute::record_clone(const VkImageMat& src, VkImageMat& dst, const Optio
+@@ -921,32 +974,33 @@ void VkCompute::record_clone(const VkImageMat& src, VkImageMat& dst, const Optio
  
      // record device to staging
      {
@@ -402,43 +463,40 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
              VkComputePrivate::record r;
              r.type = VkComputePrivate::record::TYPE_copy_image;
              r.command_buffer = d->compute_command_buffer;
-@@ -979,7 +1069,8 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
+@@ -979,7 +1033,7 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
      // barrier device any @ any to transfer-read @ compute
      if (src.data->access_flags & VK_ACCESS_SHADER_WRITE_BIT || src.data->stage_flags != VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
      {
 -        VkBufferMemoryBarrier* barriers = new VkBufferMemoryBarrier[1];
-+        VkBufferMemoryBarrier barrier;
-+        VkBufferMemoryBarrier* barriers = &barrier;
++        VkBufferMemoryBarrier barriers[1];
          barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = src.data->access_flags;
-@@ -996,20 +1087,23 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
-         if (vkdev->info.support_VK_KHR_push_descriptor())
-         {
-             vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
--            delete[] barriers;
-         }
-         else
-         {
-+            d->delayed_buffer_barriers.push_back(*barriers);
-             VkComputePrivate::record r;
-             r.type = VkComputePrivate::record::TYPE_buffer_barrers;
-             r.command_buffer = d->compute_command_buffer;
-             r.buffer_barrers.src_stage = src_stage;
-             r.buffer_barrers.dst_stage = dst_stage;
-             r.buffer_barrers.barrier_count = 1;
--            r.buffer_barrers.barriers = barriers;
-+            r.buffer_barrers.barriers = &d->delayed_buffer_barriers.back();
-             d->delayed_records.push_back(r);
-         }
+@@ -993,22 +1047,7 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
+         VkPipelineStageFlags src_stage = src.data->stage_flags;
+         VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
  
-+        d->command_statistics.resource_barrier_calls++;
-+        d->command_statistics.buffer_resource_barriers++;
-+
+-        if (vkdev->info.support_VK_KHR_push_descriptor())
+-        {
+-            vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
+-            delete[] barriers;
+-        }
+-        else
+-        {
+-            VkComputePrivate::record r;
+-            r.type = VkComputePrivate::record::TYPE_buffer_barrers;
+-            r.command_buffer = d->compute_command_buffer;
+-            r.buffer_barrers.src_stage = src_stage;
+-            r.buffer_barrers.dst_stage = dst_stage;
+-            r.buffer_barrers.barrier_count = 1;
+-            r.buffer_barrers.barriers = barriers;
+-            d->delayed_records.push_back(r);
+-        }
++        d->record_buffer_barriers(src_stage, dst_stage, 1, barriers);
+ 
          // mark device transfer-read @ compute
          src.data->access_flags = VK_ACCESS_TRANSFER_READ_BIT;
-         src.data->stage_flags = VK_PIPELINE_STAGE_TRANSFER_BIT;
-@@ -1017,7 +1111,8 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
+@@ -1017,7 +1056,8 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
  
      // image layout transform undefined @ null to transfer-dst-optimal @ compute
      {
@@ -448,7 +506,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = 0;
-@@ -1039,20 +1134,23 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
+@@ -1039,20 +1079,23 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
              vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, barriers);
@@ -474,7 +532,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          // mark image transfer-dst-optimal @ compute
          dst.data->access_flags = VK_ACCESS_TRANSFER_WRITE_BIT;
          dst.data->image_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-@@ -1062,24 +1160,24 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
+@@ -1062,24 +1105,24 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
      // record device to image
      {
          int region_count;
@@ -514,7 +572,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          }
          else
          {
-@@ -1106,10 +1204,16 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
+@@ -1106,10 +1149,16 @@ void VkCompute::record_clone(const VkMat& src, VkImageMat& dst, const Option& op
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
              vkCmdCopyBufferToImage(d->compute_command_buffer, src.buffer(), dst.image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region_count, regions);
@@ -532,7 +590,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
              VkComputePrivate::record r;
              r.type = VkComputePrivate::record::TYPE_copy_buffer_to_image;
              r.command_buffer = d->compute_command_buffer;
-@@ -1139,7 +1243,8 @@ void VkCompute::record_clone(const VkImageMat& src, VkMat& dst, const Option& op
+@@ -1139,7 +1188,8 @@ void VkCompute::record_clone(const VkImageMat& src, VkMat& dst, const Option& op
      // image layout transform any @ any to transfer-src-optimal @ compute
      if (src.data->access_flags & VK_ACCESS_TRANSFER_WRITE_BIT || src.data->image_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL || src.data->stage_flags != VK_PIPELINE_STAGE_TRANSFER_BIT)
      {
@@ -542,7 +600,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = src.data->access_flags;
-@@ -1161,20 +1266,23 @@ void VkCompute::record_clone(const VkImageMat& src, VkMat& dst, const Option& op
+@@ -1161,20 +1211,23 @@ void VkCompute::record_clone(const VkImageMat& src, VkMat& dst, const Option& op
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
              vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, barriers);
@@ -568,7 +626,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          // mark image transfer-src-optimal @ compute
          src.data->access_flags = VK_ACCESS_TRANSFER_READ_BIT;
          src.data->image_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-@@ -1192,24 +1300,24 @@ void VkCompute::record_clone(const VkImageMat& src, VkMat& dst, const Option& op
+@@ -1192,24 +1245,24 @@ void VkCompute::record_clone(const VkImageMat& src, VkMat& dst, const Option& op
      // record image to device
      {
          int region_count;
@@ -608,7 +666,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          }
          else
          {
-@@ -1236,10 +1344,16 @@ void VkCompute::record_clone(const VkImageMat& src, VkMat& dst, const Option& op
+@@ -1236,10 +1289,16 @@ void VkCompute::record_clone(const VkImageMat& src, VkMat& dst, const Option& op
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
              vkCmdCopyImageToBuffer(d->compute_command_buffer, src.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.buffer(), region_count, regions);
@@ -626,7 +684,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
              VkComputePrivate::record r;
              r.type = VkComputePrivate::record::TYPE_copy_image_to_buffer;
              r.command_buffer = d->compute_command_buffer;
-@@ -1262,6 +1376,25 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+@@ -1262,6 +1321,25 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
      record_pipeline(pipeline, bindings, std::vector<VkImageMat>(), constants, dispatcher);
  }
  
@@ -652,7 +710,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
  void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkImageMat>& bindings, const std::vector<vk_constant_type>& constants, const VkImageMat& dispatcher)
  {
      record_pipeline(pipeline, std::vector<VkMat>(), bindings, constants, dispatcher);
-@@ -1282,6 +1415,17 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+@@ -1282,6 +1360,17 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
  }
  
  void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMat>& buffer_bindings, const std::vector<VkImageMat>& image_bindings, const std::vector<vk_constant_type>& constants, const Mat& dispatcher)
@@ -670,153 +728,129 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
  {
      //     NCNN_LOGE("record_pipeline %p", pipeline);
  
-@@ -1304,6 +1448,127 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+@@ -1292,9 +1381,11 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+     const int binding_count = buffer_binding_count + image_binding_count;
+     const ShaderInfo& shader_info = pipeline->shader_info();
  
-     int buffer_index = 0;
-     int image_index = 0;
-+    bool batch_buffer_barriers = image_binding_count == 0 && batch_buffer_barriers_enabled(d->optimization_flags);
-+    for (int i = 0; i < binding_count && batch_buffer_barriers; i++)
-+    {
-+        batch_buffer_barriers = shader_info.binding_types[i] == 1;
-+    }
-+    for (int i = 0; i < buffer_binding_count && batch_buffer_barriers; i++)
-+    {
-+        for (int j = i + 1; j < buffer_binding_count; j++)
-+        {
-+            if (buffer_bindings[i].data == buffer_bindings[j].data)
-+            {
-+                // Keep sequential handling for aliasing bindings.  A single
-+                // pipeline barrier must not contain two transitions for the
-+                // same allocation with different access contracts.
-+                batch_buffer_barriers = false;
-+                break;
-+            }
-+        }
-+    }
-+
-+    if (batch_buffer_barriers && buffer_binding_count > 0)
-+    {
-+        VkBufferMemoryBarrier inline_barriers[16];
-+        uint32_t barrier_count = 0;
-+        std::vector<VkBufferMemoryBarrier> overflow_barriers;
-+        VkPipelineStageFlags source_stage = 0;
-+
-+        for (int index = 0; index < buffer_binding_count; index++)
-+        {
-+            const VkMat& binding = buffer_bindings[index].empty() ? vkdev->get_dummy_buffer() : buffer_bindings[index];
-+            const bool readonly = readonly_buffer_bindings
-+                                  && index < static_cast<int>(readonly_buffer_bindings->size())
-+                                  && (*readonly_buffer_bindings)[index] != 0;
-+            const VkAccessFlags desired_access = readonly
-+                                                 ? VK_ACCESS_SHADER_READ_BIT
-+                                                 : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-+            const bool needs_barrier = readonly
-+                                       ? binding.data->access_flags != VK_ACCESS_SHADER_READ_BIT
-+                                       || binding.data->stage_flags != VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-+                                       : binding.data->access_flags == VK_ACCESS_SHADER_READ_BIT
-+                                       || binding.data->access_flags & VK_ACCESS_SHADER_WRITE_BIT
-+                                       || binding.data->stage_flags != VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-+            if (!needs_barrier)
-+                continue;
-+
-+            source_stage |= binding.data->stage_flags;
-+            VkBufferMemoryBarrier barrier;
-+            barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-+            barrier.pNext = 0;
-+            barrier.srcAccessMask = binding.data->access_flags;
-+            barrier.dstAccessMask = desired_access;
-+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-+            barrier.buffer = binding.buffer();
-+            barrier.offset = binding.data->offset;
-+            barrier.size = binding.data->capacity;
-+            if (barrier_count < sizeof(inline_barriers) / sizeof(inline_barriers[0]) && overflow_barriers.empty())
-+            {
-+                inline_barriers[barrier_count] = barrier;
-+            }
-+            else
-+            {
-+                if (overflow_barriers.empty())
-+                {
-+                    overflow_barriers.reserve(buffer_binding_count);
-+                    overflow_barriers.insert(
-+                        overflow_barriers.end(),
-+                        inline_barriers,
-+                        inline_barriers + barrier_count);
-+                }
-+                overflow_barriers.push_back(barrier);
-+            }
-+            barrier_count++;
-+
-+            binding.data->access_flags = desired_access;
-+            binding.data->stage_flags = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-+            d->command_statistics.resource_barrier_calls++;
-+            d->command_statistics.buffer_resource_barriers++;
-+        }
-+
-+        if (barrier_count != 0)
-+        {
-+            const VkBufferMemoryBarrier* barrier_data = overflow_barriers.empty()
-+                    ? inline_barriers
-+                    : overflow_barriers.data();
-+            if (vkdev->info.support_VK_KHR_push_descriptor())
-+            {
-+                vkCmdPipelineBarrier(
-+                    d->compute_command_buffer,
-+                    source_stage,
-+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-+                    0,
-+                    0,
-+                    0,
-+                    barrier_count,
-+                    barrier_data,
-+                    0,
-+                    0);
-+            }
-+            else
-+            {
-+                if (overflow_barriers.empty())
-+                {
-+                    overflow_barriers.assign(
-+                        inline_barriers,
-+                        inline_barriers + barrier_count);
-+                }
-+                d->delayed_buffer_barrier_batches.push_back(std::move(overflow_barriers));
-+                const std::vector<VkBufferMemoryBarrier>& batch = d->delayed_buffer_barrier_batches.back();
-+                VkComputePrivate::record r;
-+                r.type = VkComputePrivate::record::TYPE_buffer_barrers;
-+                r.command_buffer = d->compute_command_buffer;
-+                r.buffer_barrers.src_stage = source_stage;
-+                r.buffer_barrers.dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-+                r.buffer_barrers.barrier_count = static_cast<uint32_t>(batch.size());
-+                r.buffer_barrers.barriers = batch.data();
-+                d->delayed_records.push_back(r);
-+            }
-+        }
-+    }
-+
-     for (int i = 0; i < binding_count; i++)
+-    if (binding_count != shader_info.binding_count)
++    const int max_bindings = sizeof(shader_info.binding_types) / sizeof(shader_info.binding_types[0]);
++    if (binding_count != shader_info.binding_count || binding_count > max_bindings)
      {
-         int binding_type = shader_info.binding_types[i];
-@@ -1315,7 +1580,16 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+         NCNN_LOGE("binding_count not match, expect %d but got %d + %d", shader_info.binding_count, buffer_binding_count, image_binding_count);
++        return;
+     }
  
-             //             NCNN_LOGE("binding #%d buffer = %d %d %d %d @ %lu %d = %p +%ld ~%ld", i, binding.dims, binding.w, binding.h, binding.c, binding.elemsize, binding.elempack, binding.buffer(), binding.buffer_offset(), binding.buffer_capacity());
+     if (constant_count != shader_info.push_constant_count)
+@@ -1302,22 +1393,98 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+         NCNN_LOGE("push_constant_count not match, expect %d but got %d", shader_info.push_constant_count, constant_count);
+     }
+ 
+-    int buffer_index = 0;
+-    int image_index = 0;
+-    for (int i = 0; i < binding_count; i++)
++    // Descriptor views keep their offsets. Access tracking belongs to the
++    // allocation, so a write through any view covers all of its aliases.
++    VkMat dummy;
++    const VkMat* views[max_bindings];
++    const VkMat* buffers[max_bindings];
++    bool readonly[max_bindings];
++    int count = 0;
++    for (int i = 0; i < buffer_binding_count; i++)
+     {
+-        int binding_type = shader_info.binding_types[i];
++        const VkMat* view = &buffer_bindings[i];
++        if (view->empty())
++        {
++            if (dummy.empty())
++                dummy = vkdev->get_dummy_buffer();
++            view = &dummy;
++        }
++        views[i] = view;
+ 
+-        if (binding_type == 1)
++        const bool read = readonly_buffer_bindings && i < (int)readonly_buffer_bindings->size() && (*readonly_buffer_bindings)[i] != 0;
++        const VkBufferMemory* data = view->data;
++        if (read && data->access_flags == VK_ACCESS_SHADER_READ_BIT && data->stage_flags == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
++            continue;
++
++        int j = 0;
++        while (j < count && buffers[j]->data != data)
++            j++;
++        if (j == count)
++        {
++            buffers[j] = view;
++            readonly[j] = read;
++            count++;
++        }
++        else if (!read)
+         {
+-            const VkMat& binding = buffer_bindings[buffer_index].empty() ? vkdev->get_dummy_buffer() : buffer_bindings[buffer_index];
+-            buffer_index++;
++            readonly[j] = false;
++        }
++    }
+ 
+-            //             NCNN_LOGE("binding #%d buffer = %d %d %d %d @ %lu %d = %p +%ld ~%ld", i, binding.dims, binding.w, binding.h, binding.c, binding.elemsize, binding.elempack, binding.buffer(), binding.buffer_offset(), binding.buffer_capacity());
++    if (batch_buffer_barriers_enabled(d->optimization_flags))
++    {
++        VkBufferMemoryBarrier barriers[max_bindings];
++        VkPipelineStageFlags src_stage = 0;
++        uint32_t n = 0;
++        for (int i = 0; i < count; i++)
++        {
++            VkBufferMemory* data = buffers[i]->data;
++            const VkPipelineStageFlags stage = data->stage_flags;
++            const VkAccessFlags access = data->access_flags;
++            // A producer can partition disjoint writes within one compute pass.
++            if (!readonly[i] && !access && stage == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
++                continue;
  
 -            barrier_readwrite(binding);
-+            if (!batch_buffer_barriers)
-+            {
-+                const bool readonly = readonly_buffer_bindings
-+                                      && buffer_index - 1 < static_cast<int>(readonly_buffer_bindings->size())
-+                                      && (*readonly_buffer_bindings)[buffer_index - 1] != 0;
-+                if (readonly)
-+                    barrier_readonly(binding);
-+                else
-+                    barrier_readwrite(binding);
-+            }
++            data->access_flags = readonly[i] ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++            data->stage_flags = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++            // First use still sets the state for subsequent commands. Reused
++            // workspace slices carry an explicit dependency on their producer.
++            if (!access && stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
++                continue;
++
++            src_stage |= stage;
++            VkBufferMemoryBarrier& barrier = barriers[n++];
++            barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++            barrier.pNext = 0;
++            barrier.srcAccessMask = access;
++            barrier.dstAccessMask = data->access_flags;
++            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            barrier.buffer = data->buffer;
++            barrier.offset = data->offset;
++            barrier.size = data->capacity;
++        }
++        if (n)
++            d->record_buffer_barriers(src_stage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, n, barriers);
++    }
++    else
++    {
++        for (int i = 0; i < count; i++)
++        {
++            if (readonly[i])
++                barrier_readonly(*buffers[i]);
++            else
++                barrier_readwrite(*buffers[i]);
          }
-         else if (binding_type == 2)
+-        else if (binding_type == 2)
++    }
++
++    int image_index = 0;
++    for (int i = 0; image_binding_count && i < binding_count; i++)
++    {
++        int binding_type = shader_info.binding_types[i];
++        if (binding_type == 1)
++            continue;
++        if (binding_type == 2)
          {
-@@ -1362,35 +1636,56 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+             const VkImageMat& binding = image_bindings[image_index].empty() ? vkdev->get_dummy_image() : image_bindings[image_index];
+             image_index++;
+@@ -1362,35 +1529,56 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
  
      // record bind pipeline
      {
@@ -889,7 +923,17 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
              int descriptorBufferInfo_index = 0;
              int descriptorImageInfo_index = 0;
              for (int i = 0; i < binding_count; i++)
-@@ -1429,7 +1724,7 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+@@ -1399,8 +1587,7 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+ 
+                 if (binding_type == 1)
+                 {
+-                    const VkMat& binding = buffer_bindings[descriptorBufferInfo_index].empty() ? vkdev->get_dummy_buffer() : buffer_bindings[descriptorBufferInfo_index];
+-                    descriptorBufferInfo_index++;
++                    const VkMat& binding = *views[descriptorBufferInfo_index++];
+ 
+                     VkDescriptorBufferInfo descriptorBufferInfo;
+                     descriptorBufferInfo.buffer = binding.buffer();
+@@ -1429,7 +1616,7 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
  
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
@@ -898,7 +942,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          }
          else
          {
-@@ -1512,13 +1807,20 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+@@ -1512,13 +1699,20 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
  
              if (vkdev->info.support_VK_KHR_descriptor_update_template())
              {
@@ -922,7 +966,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
                      for (int i = 0; i < binding_count; i++)
                      {
                          int binding_type = shader_info.binding_types[i];
-@@ -1558,7 +1860,7 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+@@ -1558,7 +1752,7 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
                      }
                  }
  
@@ -931,7 +975,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
              }
  
              VkComputePrivate::record r;
-@@ -1570,6 +1872,7 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+@@ -1570,6 +1764,7 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
              r.bind_descriptorsets.descriptorset_offset = d->descriptorsets.size() - 1;
              d->delayed_records.push_back(r);
          }
@@ -939,15 +983,31 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
      }
  
      // record push constants
-@@ -1594,6 +1897,7 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
-             r.push_constants.values = constant_values;
+@@ -1581,19 +1776,17 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+         }
+         else
+         {
+-            uint32_t size = constant_count * sizeof(vk_constant_type);
+-            unsigned char* constant_values = new unsigned char[size];
+-            memcpy(constant_values, constants.data(), size);
+-
+             VkComputePrivate::record r;
+             r.type = VkComputePrivate::record::TYPE_push_constants;
+             r.command_buffer = d->compute_command_buffer;
+             r.push_constants.pipeline_layout = pipeline->pipeline_layout();
+             r.push_constants.stage_flags = VK_SHADER_STAGE_COMPUTE_BIT;
+-            r.push_constants.size = size;
+-            r.push_constants.values = constant_values;
++            r.push_constants.size = constant_count * sizeof(vk_constant_type);
++            r.push_constants.first = d->delayed_constants.size();
++            d->delayed_constants.insert(d->delayed_constants.end(), constants.begin(), constants.end());
              d->delayed_records.push_back(r);
          }
 +        d->command_statistics.push_constant_updates++;
      }
  
      // record dispatch
-@@ -1617,6 +1921,7 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
+@@ -1617,6 +1810,7 @@ void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkMa
              d->delayed_records.push_back(r);
          }
  
@@ -955,7 +1015,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          d->pending_dispatch_total += group_count_x * group_count_y * group_count_z;
      }
  }
-@@ -1646,7 +1951,8 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
+@@ -1646,7 +1840,8 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
  {
      // image layout transform undefined @ null to general @ compute
      {
@@ -965,7 +1025,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = 0;
-@@ -1668,26 +1974,31 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
+@@ -1668,26 +1863,31 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
              vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, barriers);
@@ -1000,7 +1060,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
  #if NCNN_COVERAGE
              vkdev->bind_shader_coverage(d->compute_command_buffer, pipeline->pipeline_layout());
  #endif
-@@ -1698,12 +2009,14 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
+@@ -1698,12 +1898,14 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
              r.type = VkComputePrivate::record::TYPE_bind_pipeline;
              r.command_buffer = d->compute_command_buffer;
              r.bind_pipeline.bind_point = VK_PIPELINE_BIND_POINT_COMPUTE;
@@ -1016,7 +1076,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
      }
  
      // record update bindings
-@@ -1844,6 +2157,7 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
+@@ -1844,6 +2046,7 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
              r.bind_descriptorsets.descriptorset_offset = d->descriptorsets.size() - 1;
              d->delayed_records.push_back(r);
          }
@@ -1024,7 +1084,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
      }
  
      // record dispatch
-@@ -1866,14 +2180,20 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
+@@ -1866,17 +2069,24 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
              r.dispatch.group_count_z = group_count_z;
              d->delayed_records.push_back(r);
          }
@@ -1047,11 +1107,39 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
  
      if (!vkdev->info.support_VK_KHR_push_descriptor())
      {
-@@ -1950,13 +2270,11 @@ int VkCompute::submit_and_wait()
+-        d->begin_command_buffer();
+-
++        if (d->begin_command_buffer() != 0)
++            return -1;
++
+ #if NCNN_BENCHMARK
+@@ -1895,8 +2105,7 @@ int VkCompute::submit_and_wait()
+             {
+             case VkComputePrivate::record::TYPE_copy_buffer:
+             {
+-                vkCmdCopyBuffer(r.command_buffer, r.copy_buffer.src, r.copy_buffer.dst, r.copy_buffer.region_count, r.copy_buffer.regions);
+-                delete[] r.copy_buffer.regions;
++                vkCmdCopyBuffer(r.command_buffer, r.copy_buffer.src, r.copy_buffer.dst, 1, &r.copy_buffer.region);
+                 break;
+             }
+             case VkComputePrivate::record::TYPE_copy_image:
+@@ -1932,8 +2141,7 @@ int VkCompute::submit_and_wait()
+             }
+             case VkComputePrivate::record::TYPE_push_constants:
+             {
+-                vkCmdPushConstants(r.command_buffer, r.push_constants.pipeline_layout, r.push_constants.stage_flags, 0, r.push_constants.size, r.push_constants.values);
+-                delete[](unsigned char*) r.push_constants.values;
++                vkCmdPushConstants(r.command_buffer, r.push_constants.pipeline_layout, r.push_constants.stage_flags, 0, r.push_constants.size, d->delayed_constants.data() + r.push_constants.first);
+                 break;
+             }
+             case VkComputePrivate::record::TYPE_dispatch:
+@@ -1949,14 +2157,12 @@ int VkCompute::submit_and_wait()
+             }
              case VkComputePrivate::record::TYPE_buffer_barrers:
              {
-                 vkCmdPipelineBarrier(r.command_buffer, r.buffer_barrers.src_stage, r.buffer_barrers.dst_stage, 0, 0, 0, r.buffer_barrers.barrier_count, r.buffer_barrers.barriers, 0, 0);
+-                vkCmdPipelineBarrier(r.command_buffer, r.buffer_barrers.src_stage, r.buffer_barrers.dst_stage, 0, 0, 0, r.buffer_barrers.barrier_count, r.buffer_barrers.barriers, 0, 0);
 -                delete[] r.buffer_barrers.barriers;
++                vkCmdPipelineBarrier(r.command_buffer, r.buffer_barrers.src_stage, r.buffer_barrers.dst_stage, 0, 0, 0, r.buffer_barrers.barrier_count, d->delayed_buffer_barriers.data() + r.buffer_barrers.first, 0, 0);
                  break;
              }
              case VkComputePrivate::record::TYPE_image_barrers:
@@ -1061,7 +1149,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
                  break;
              }
  #if NCNN_BENCHMARK
-@@ -1978,10 +2296,10 @@ int VkCompute::submit_and_wait()
+@@ -1978,10 +2184,10 @@ int VkCompute::submit_and_wait()
  
      // end command buffer
      {
@@ -1074,7 +1162,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
      VkQueue compute_queue = vkdev->acquire_queue(vkdev->info.compute_queue_family_index());
      if (compute_queue == 0)
      {
-@@ -2013,6 +2331,18 @@ int VkCompute::submit_and_wait()
+@@ -2013,6 +2219,18 @@ int VkCompute::submit_and_wait()
  
      vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), compute_queue);
  
@@ -1093,13 +1181,25 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
      // wait
      {
          VkResult ret = vkWaitForFences(vkdev->vkdevice(), 1, &d->compute_command_fence, VK_TRUE, (uint64_t)-1);
-@@ -2078,14 +2408,31 @@ int VkCompute::submit_and_wait()
+@@ -2023,8 +2241,9 @@ int VkCompute::submit_and_wait()
+         }
+     }
+ 
+-    // handle delayed post records
+-    for (size_t i = 0; i < d->delayed_records.size(); i++)
++    // Device-only commands have no host copies or casts to replay.
++    const size_t post_count = d->download_post_buffers.empty() ? 0 : d->delayed_records.size();
++    for (size_t i = 0; i < post_count; i++)
+     {
+         const VkComputePrivate::record& r = d->delayed_records[i];
+ 
+@@ -2078,14 +2297,31 @@ int VkCompute::submit_and_wait()
      }
  
      d->delayed_records.clear();
++    d->delayed_constants.clear();
 +    d->delayed_buffer_barriers.clear();
 +    d->delayed_image_barriers.clear();
-+    d->delayed_buffer_barrier_batches.clear();
  
      d->pending_dispatch_total = 0;
 +    d->submitted = false;
@@ -1125,21 +1225,43 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
      d->upload_staging_buffers.clear();
      d->download_post_buffers.clear();
      d->download_post_mats_fp16.clear();
-@@ -2123,8 +2470,13 @@ int VkCompute::reset()
+@@ -2123,10 +2359,17 @@ int VkCompute::reset()
      }
  
      d->delayed_records.clear();
++    d->delayed_constants.clear();
 +    d->delayed_buffer_barriers.clear();
 +    d->delayed_image_barriers.clear();
-+    d->delayed_buffer_barrier_batches.clear();
  
      d->pending_dispatch_total = 0;
 +    d->command_statistics = VkComputeCommandStatistics();
 +    d->last_compute_pipeline = 0;
  
-     // reset command buffer and fence
+-    // reset command buffer and fence
++    // Begin implicitly resets a completed buffer. Only an unfinished
++    // recording needs an explicit reset before it can be recorded again.
++    if (d->recording)
      {
-@@ -2162,6 +2514,11 @@ uint64_t VkCompute::pending_dispatch_total() const
+         VkResult ret = vkResetCommandBuffer(d->compute_command_buffer, 0);
+         if (ret != VK_SUCCESS)
+@@ -2134,6 +2377,7 @@ int VkCompute::reset()
+             NCNN_LOGE("vkResetCommandBuffer failed %d", ret);
+             return -1;
+         }
++        d->recording = false;
+     }
+     {
+         VkResult ret = vkResetFences(vkdev->vkdevice(), 1, &d->compute_command_fence);
+@@ -2147,5 +2391,6 @@ int VkCompute::reset()
+     if (vkdev->info.support_VK_KHR_push_descriptor())
+     {
+-        d->begin_command_buffer();
+-
++        if (d->begin_command_buffer() != 0)
++            return -1;
++
+ #if NCNN_BENCHMARK
+@@ -2162,6 +2407,11 @@ uint64_t VkCompute::pending_dispatch_total() const
      return d->pending_dispatch_total;
  }
  
@@ -1151,7 +1273,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
  #if NCNN_BENCHMARK
  int VkCompute::create_query_pool(uint32_t _query_count)
  {
-@@ -2213,10 +2570,13 @@ int VkCompute::get_query_pool_results(uint32_t first_query, uint32_t query_count
+@@ -2213,10 +2463,12 @@ int VkCompute::get_query_pool_results(uint32_t first_query, uint32_t query_count
  
  void VkCompute::barrier_readwrite(const VkMat& binding)
  {
@@ -1162,37 +1284,35 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
      {
          // barrier device any @ compute/null to shader-readwrite @ compute
 -        VkBufferMemoryBarrier* barriers = new VkBufferMemoryBarrier[1];
-+        VkBufferMemoryBarrier barrier;
-+        VkBufferMemoryBarrier* barriers = &barrier;
++        VkBufferMemoryBarrier barriers[1];
          barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = binding.data->access_flags;
-@@ -2233,32 +2593,82 @@ void VkCompute::barrier_readwrite(const VkMat& binding)
-         if (vkdev->info.support_VK_KHR_push_descriptor())
-         {
-             vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
--            delete[] barriers;
-         }
-         else
-         {
-+            d->delayed_buffer_barriers.push_back(*barriers);
-             VkComputePrivate::record r;
-             r.type = VkComputePrivate::record::TYPE_buffer_barrers;
-             r.command_buffer = d->compute_command_buffer;
-             r.buffer_barrers.src_stage = src_stage;
-             r.buffer_barrers.dst_stage = dst_stage;
-             r.buffer_barrers.barrier_count = 1;
--            r.buffer_barrers.barriers = barriers;
-+            r.buffer_barrers.barriers = &d->delayed_buffer_barriers.back();
-             d->delayed_records.push_back(r);
-         }
+@@ -2230,22 +2482,7 @@ void VkCompute::barrier_readwrite(const VkMat& binding)
+         VkPipelineStageFlags src_stage = binding.data->stage_flags;
+         VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
  
-+        d->command_statistics.resource_barrier_calls++;
-+        d->command_statistics.buffer_resource_barriers++;
-+
+-        if (vkdev->info.support_VK_KHR_push_descriptor())
+-        {
+-            vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
+-            delete[] barriers;
+-        }
+-        else
+-        {
+-            VkComputePrivate::record r;
+-            r.type = VkComputePrivate::record::TYPE_buffer_barrers;
+-            r.command_buffer = d->compute_command_buffer;
+-            r.buffer_barrers.src_stage = src_stage;
+-            r.buffer_barrers.dst_stage = dst_stage;
+-            r.buffer_barrers.barrier_count = 1;
+-            r.buffer_barrers.barriers = barriers;
+-            d->delayed_records.push_back(r);
+-        }
++        d->record_buffer_barriers(src_stage, dst_stage, 1, barriers);
+ 
          // mark device shader-readwrite @ compute
          binding.data->access_flags = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-         binding.data->stage_flags = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+@@ -2253,12 +2490,40 @@ void VkCompute::barrier_readwrite(const VkMat& binding)
      }
  }
  
@@ -1201,8 +1321,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
 +    if (binding.data->access_flags != VK_ACCESS_SHADER_READ_BIT || binding.data->stage_flags != VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
 +    {
 +        // barrier device any @ compute/null to shader-read @ compute
-+        VkBufferMemoryBarrier barrier;
-+        VkBufferMemoryBarrier* barriers = &barrier;
++        VkBufferMemoryBarrier barriers[1];
 +        barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
 +        barriers[0].pNext = 0;
 +        barriers[0].srcAccessMask = binding.data->access_flags;
@@ -1216,25 +1335,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
 +        VkPipelineStageFlags src_stage = binding.data->stage_flags;
 +        VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 +
-+        if (vkdev->info.support_VK_KHR_push_descriptor())
-+        {
-+            vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 1, barriers, 0, 0);
-+        }
-+        else
-+        {
-+            d->delayed_buffer_barriers.push_back(*barriers);
-+            VkComputePrivate::record r;
-+            r.type = VkComputePrivate::record::TYPE_buffer_barrers;
-+            r.command_buffer = d->compute_command_buffer;
-+            r.buffer_barrers.src_stage = src_stage;
-+            r.buffer_barrers.dst_stage = dst_stage;
-+            r.buffer_barrers.barrier_count = 1;
-+            r.buffer_barrers.barriers = &d->delayed_buffer_barriers.back();
-+            d->delayed_records.push_back(r);
-+        }
-+
-+        d->command_statistics.resource_barrier_calls++;
-+        d->command_statistics.buffer_resource_barriers++;
++        d->record_buffer_barriers(src_stage, dst_stage, 1, barriers);
 +
 +        // mark device shader-read @ compute
 +        binding.data->access_flags = VK_ACCESS_SHADER_READ_BIT;
@@ -1253,7 +1354,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = binding.data->access_flags;
-@@ -2280,20 +2690,23 @@ void VkCompute::barrier_readwrite(const VkImageMat& binding)
+@@ -2280,20 +2545,23 @@ void VkCompute::barrier_readwrite(const VkImageMat& binding)
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
              vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, barriers);
@@ -1279,7 +1380,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          // mark image shader-write @ compute
          binding.data->access_flags = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
          binding.data->image_layout = VK_IMAGE_LAYOUT_GENERAL;
-@@ -2306,7 +2719,8 @@ void VkCompute::barrier_readonly(const VkImageMat& binding)
+@@ -2306,7 +2574,8 @@ void VkCompute::barrier_readonly(const VkImageMat& binding)
      if (binding.data->access_flags & VK_ACCESS_SHADER_WRITE_BIT || binding.data->image_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || binding.data->stage_flags != VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
      {
          // image layout transform any @ any to shader-readonly-optimal @ compute
@@ -1289,7 +1390,7 @@ index dc6e9161b1f20e12ef1f3089f49660f4475e4831..a1f023a6e7da3ebe8edb2cf3e1735f1a
          barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
          barriers[0].pNext = 0;
          barriers[0].srcAccessMask = binding.data->access_flags;
-@@ -2328,20 +2742,23 @@ void VkCompute::barrier_readonly(const VkImageMat& binding)
+@@ -2328,20 +2597,23 @@ void VkCompute::barrier_readonly(const VkImageMat& binding)
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
              vkCmdPipelineBarrier(d->compute_command_buffer, src_stage, dst_stage, 0, 0, 0, 0, 0, 1, barriers);

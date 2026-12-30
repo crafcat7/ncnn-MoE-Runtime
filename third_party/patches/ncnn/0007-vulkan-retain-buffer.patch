@@ -1,10 +1,12 @@
 diff --git a/src/command.h b/src/command.h
 --- a/src/command.h
 +++ b/src/command.h
-@@ -109,6 +109,9 @@
+@@ -109,6 +109,11 @@
  #endif // __ANDROID_API__ >= 26
  #endif // NCNN_PLATFORM_API
  
++    // Make device writes visible to the host without a download copy.
++    void record_host_read(const VkMat& src);
 +    // Keep a buffer alive until completion or a reset that discards the recording.
 +    void retain_buffer(const VkMat& buffer);
 +
@@ -14,7 +16,7 @@ diff --git a/src/command.h b/src/command.h
 diff --git a/src/command.cpp b/src/command.cpp
 --- a/src/command.cpp
 +++ b/src/command.cpp
-@@ -62,6 +62,7 @@
+@@ -63,6 +63,7 @@
      VkFence compute_command_fence;
  
      std::vector<VkMat> upload_staging_buffers;
@@ -22,7 +24,55 @@ diff --git a/src/command.cpp b/src/command.cpp
      std::vector<VkMat> download_post_buffers;
      std::vector<Mat> download_post_mats_fp16;
      std::vector<Mat> download_post_mats;
-@@ -2176,6 +2177,12 @@
+@@ -744,7 +744,25 @@
+     if (dst.empty())
+         return;
+ 
+-    // barrier device any @ compute to host-read @ compute
++    record_host_read(src);
++
++    // stash download post buffer and mat
++    d->download_post_buffers.push_back(src);
++    d->download_post_mats_fp16.push_back(dst);
++
++    // post memcpy device to dst
++    {
++        VkComputePrivate::record r;
++        r.type = VkComputePrivate::record::TYPE_post_download;
++        r.command_buffer = 0;
++        r.post_download.download_post_buffer_mat_offset = d->download_post_buffers.size() - 1;
++        r.post_download.download_post_mat_fp16_offset = d->download_post_mats_fp16.size() - 1;
++        d->delayed_records.push_back(r);
++    }
++}
++
++void VkCompute::record_host_read(const VkMat& src)
++{
+     if (src.data->access_flags & VK_ACCESS_HOST_WRITE_BIT || src.data->stage_flags != VK_PIPELINE_STAGE_HOST_BIT)
+     {
+         VkBufferMemoryBarrier barriers[1];
+@@ -766,20 +784,6 @@
+         // mark device host-read @ any
+         src.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+         src.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+-    }
+-
+-    // stash download post buffer and mat
+-    d->download_post_buffers.push_back(src);
+-    d->download_post_mats_fp16.push_back(dst);
+-
+-    // post memcpy device to dst
+-    {
+-        VkComputePrivate::record r;
+-        r.type = VkComputePrivate::record::TYPE_post_download;
+-        r.command_buffer = 0;
+-        r.post_download.download_post_buffer_mat_offset = d->download_post_buffers.size() - 1;
+-        r.post_download.download_post_mat_fp16_offset = d->download_post_mats_fp16.size() - 1;
+-        d->delayed_records.push_back(r);
+     }
+ }
+ 
+@@ -2065,6 +2070,12 @@
  #endif // __ANDROID_API__ >= 26
  #endif // NCNN_PLATFORM_API
  
@@ -35,15 +85,15 @@ diff --git a/src/command.cpp b/src/command.cpp
  int VkCompute::submit()
  {
      return submit(0);
-@@ -2408,6 +2415,7 @@
+@@ -2295,6 +2306,7 @@
+     d->delayed_buffer_barriers.clear();
      d->delayed_image_barriers.clear();
-     d->delayed_buffer_barrier_batches.clear();
  
 +    d->retained_buffers.clear();
      d->pending_dispatch_total = 0;
-     d->submitted = false;
- 
-@@ -2429,6 +2437,7 @@
+     // The tail fence covers all earlier submissions on the leased queue.
+     for (VkComputePrivate* cmd = d; cmd; cmd = cmd->previous)
+@@ -2316,6 +2328,7 @@
          return -1;
      }
  

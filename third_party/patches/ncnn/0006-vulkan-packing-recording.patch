@@ -23,6 +23,15 @@ diff --git a/src/layer/vulkan/packing_vulkan.cpp b/src/layer/vulkan/packing_vulk
              constants[0].u32 = n / 4;
              constants[1].u32 = c;
              constants[2].u32 = stride / 4;
+@@ -369,7 +365,7 @@
+             dispatcher.h = c;
+             dispatcher.c = 1;
+ 
+-            cmd.record_pipeline(pipeline_packing, buffer_bindings, constants, dispatcher);
++            cmd.record_pipeline(pipeline_packing, buffer_bindings, constants, dispatcher, {1, 1, 0, 0});
+         }
+         if (elempack < out_elempack)
+         {
 @@ -395,7 +391,6 @@
                  stride = bottom_b.cstep;
              }
@@ -31,6 +40,15 @@ diff --git a/src/layer/vulkan/packing_vulkan.cpp b/src/layer/vulkan/packing_vulk
              constants[0].u32 = n;
              constants[1].u32 = c;
              constants[2].u32 = stride;
+@@ -407,7 +402,7 @@
+ 
+             if (elempack == 1 && out_elempack == 4)
+             {
+-                cmd.record_pipeline(pipeline_packing_pack1to4, buffer_bindings, constants, dispatcher);
++                cmd.record_pipeline(pipeline_packing_pack1to4, buffer_bindings, constants, dispatcher, {1, 1, 0, 0});
+             }
+         }
+         if (elempack > out_elempack)
 @@ -434,7 +429,6 @@
                  stride = top_b.cstep;
              }
@@ -39,3 +57,12 @@ diff --git a/src/layer/vulkan/packing_vulkan.cpp b/src/layer/vulkan/packing_vulk
              constants[0].u32 = n;
              constants[1].u32 = c;
              constants[2].u32 = stride;
+@@ -446,7 +440,7 @@
+ 
+             if (elempack == 4 && out_elempack == 1)
+             {
+-                cmd.record_pipeline(pipeline_packing_pack4to1, buffer_bindings, constants, dispatcher);
++                cmd.record_pipeline(pipeline_packing_pack4to1, buffer_bindings, constants, dispatcher, {1, 1, 0, 0});
+             }
+         }
+     }

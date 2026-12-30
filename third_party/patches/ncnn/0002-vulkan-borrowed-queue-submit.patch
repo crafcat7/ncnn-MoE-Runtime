@@ -1,32 +1,67 @@
 diff --git a/src/command.h b/src/command.h
 --- a/src/command.h
 +++ b/src/command.h
-@@ -101,6 +101,9 @@
+@@ -101,6 +101,11 @@ public:
  #endif // NCNN_PLATFORM_API
  
      int submit();
 +    // Caller exclusively owns this compute-family queue through completion.
 +    // The command does not acquire or reclaim a borrowed queue.
-+    int submit(VkQueue borrowed_compute_queue);
++    // Keep the previous device-only submissions alive and untouched until
++    // wait() on the last successful submission completes the whole batch.
++    int submit(VkQueue borrowed_compute_queue, VkCompute* previous = 0);
  
      int wait();
  
 diff --git a/src/command.cpp b/src/command.cpp
 --- a/src/command.cpp
 +++ b/src/command.cpp
-@@ -2189,6 +2189,11 @@
+@@ -222,7 +222,8 @@ public:
+ 
+     uint64_t pending_dispatch_total;
+     bool recording;
+-    bool submitted;
++    VkQueue submitted;
++    VkComputePrivate* previous;
+     VkComputeCommandStatistics command_statistics;
+     VkPipeline last_compute_pipeline;
+ 
+@@ -240,7 +241,8 @@ VkComputePrivate::VkComputePrivate(const VulkanDevice* _vkdev, uint32_t _optimiz
+     compute_command_fence = 0;
+     pending_dispatch_total = 0;
+     recording = false;
+-    submitted = false;
++    submitted = 0;
++    previous = 0;
+     last_compute_pipeline = 0;
+ 
+ #if NCNN_BENCHMARK
+@@ -2077,6 +2079,11 @@ void VkCompute::record_import_android_hardware_buffer(const ImportAndroidHardwar
+ #endif // NCNN_PLATFORM_API
  
  int VkCompute::submit()
- {
++{
 +    return submit(0);
 +}
 +
-+int VkCompute::submit(VkQueue borrowed_compute_queue)
-+{
++int VkCompute::submit(VkQueue borrowed_compute_queue, VkCompute* previous)
+ {
      if (d->submitted)
      {
-         NCNN_LOGE("VkCompute::submit called while a command is in flight");
-@@ -2300,7 +2305,7 @@
+@@ -2084,6 +2091,12 @@ int VkCompute::submit()
+         return -1;
+     }
+ 
++    if (previous && (!borrowed_compute_queue || previous->d->submitted != borrowed_compute_queue || !previous->d->download_post_buffers.empty()))
++    {
++        NCNN_LOGE("Invalid previous compute submission");
++        return -1;
++    }
++
+     if (!vkdev->info.support_VK_KHR_push_descriptor())
+     {
+         if (d->begin_command_buffer() != 0)
+@@ -2188,7 +2201,7 @@ int VkCompute::submit()
              return -1;
      }
  
@@ -35,7 +70,7 @@ diff --git a/src/command.cpp b/src/command.cpp
      if (compute_queue == 0)
      {
          NCNN_LOGE("out of compute queue");
-@@ -2324,12 +2329,14 @@
+@@ -2212,14 +2225,17 @@ int VkCompute::submit()
          if (ret != VK_SUCCESS)
          {
              NCNN_LOGE("vkQueueSubmit failed %d", ret);
@@ -50,5 +85,20 @@ diff --git a/src/command.cpp b/src/command.cpp
 +    if (!borrowed_compute_queue)
 +        vkdev->reclaim_queue(vkdev->info.compute_queue_family_index(), compute_queue);
  
-     d->submitted = true;
+-    d->submitted = true;
++    d->submitted = compute_queue;
++    d->previous = previous ? previous->d : 0;
      return 0;
+ }
+ 
+@@ -2302,7 +2318,9 @@ int VkCompute::wait()
+     d->delayed_image_barriers.clear();
+ 
+     d->pending_dispatch_total = 0;
+-    d->submitted = false;
++    // The tail fence covers all earlier submissions on the leased queue.
++    for (VkComputePrivate* cmd = d; cmd; cmd = cmd->previous)
++        cmd->submitted = 0;
+ 
+     return 0;
+ }

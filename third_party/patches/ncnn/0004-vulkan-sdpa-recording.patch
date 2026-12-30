@@ -1,16 +1,14 @@
 diff --git a/src/command.h b/src/command.h
 --- a/src/command.h
 +++ b/src/command.h
-@@ -78,11 +78,20 @@
+@@ -78,11 +78,18 @@
  
      void record_pipeline(const Pipeline* pipeline, const std::vector<VkMat>& bindings, const std::vector<vk_constant_type>& constants, const VkMat& dispatcher);
  
-+    // Fixed-size arguments are consumed during recording, including deferred commands.
 +    template<size_t B, size_t C>
-+    void record_pipeline(const Pipeline* pipeline, const VkMat (&bindings)[B], const vk_constant_type (&constants)[C], const VkMat& dispatcher)
++    void record_pipeline(const Pipeline* pipeline, const VkMat (&bindings)[B], const vk_constant_type (&constants)[C], const VkMat& dispatcher, const unsigned char (&readonly)[B] = {})
 +    {
-+        Mat shape(dispatcher.w, dispatcher.h, dispatcher.d, dispatcher.c, (void*)0);
-+        record_pipeline_impl(pipeline, bindings, (int)B, std::vector<VkImageMat>(), constants, (int)C, shape, nullptr);
++        record_pipeline_readonly(pipeline, bindings, (int)B, readonly, (int)B, constants, (int)C, dispatcher);
 +    }
 +
      // Record a buffer-only pipeline while preserving the access contract for
@@ -22,7 +20,7 @@ diff --git a/src/command.h b/src/command.h
  
      void record_pipeline(const Pipeline* pipeline, const std::vector<VkImageMat>& bindings, const std::vector<vk_constant_type>& constants, const VkImageMat& dispatcher);
  
-@@ -130,7 +139,7 @@
+@@ -130,7 +137,7 @@
      void barrier_readonly(const VkImageMat& binding);
  
  private:
@@ -34,7 +32,7 @@ diff --git a/src/command.h b/src/command.h
 diff --git a/src/command.cpp b/src/command.cpp
 --- a/src/command.cpp
 +++ b/src/command.cpp
-@@ -1378,21 +1378,16 @@
+@@ -1319,21 +1319,16 @@
  
  void VkCompute::record_pipeline_readonly(const Pipeline* pipeline, const std::vector<VkMat>& buffer_bindings, const std::vector<unsigned char>& readonly_buffer_bindings, const std::vector<vk_constant_type>& constants, const VkMat& dispatcher)
  {
@@ -65,7 +63,7 @@ diff --git a/src/command.cpp b/src/command.cpp
  }
  
  void VkCompute::record_pipeline(const Pipeline* pipeline, const std::vector<VkImageMat>& bindings, const std::vector<vk_constant_type>& constants, const VkImageMat& dispatcher)
-@@ -1418,20 +1413,18 @@
+@@ -1359,20 +1354,18 @@
  {
      record_pipeline_impl(
          pipeline,
@@ -89,29 +87,16 @@ diff --git a/src/command.cpp b/src/command.cpp
  
      const int binding_count = buffer_binding_count + image_binding_count;
      const ShaderInfo& shader_info = pipeline->shader_info();
-@@ -1478,9 +1471,7 @@
-         for (int index = 0; index < buffer_binding_count; index++)
-         {
-             const VkMat& binding = buffer_bindings[index].empty() ? vkdev->get_dummy_buffer() : buffer_bindings[index];
--            const bool readonly = readonly_buffer_bindings
--                                  && index < static_cast<int>(readonly_buffer_bindings->size())
--                                  && (*readonly_buffer_bindings)[index] != 0;
-+            const bool readonly = index < readonly_count && readonly_buffer_bindings[index] != 0;
-             const VkAccessFlags desired_access = readonly
-                                                  ? VK_ACCESS_SHADER_READ_BIT
-                                                  : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-@@ -1582,9 +1573,7 @@
+@@ -1407,7 +1400,7 @@
+         }
+         views[i] = view;
  
-             if (!batch_buffer_barriers)
-             {
--                const bool readonly = readonly_buffer_bindings
--                                      && buffer_index - 1 < static_cast<int>(readonly_buffer_bindings->size())
--                                      && (*readonly_buffer_bindings)[buffer_index - 1] != 0;
-+                const bool readonly = buffer_index - 1 < readonly_count && readonly_buffer_bindings[buffer_index - 1] != 0;
-                 if (readonly)
-                     barrier_readonly(binding);
-                 else
-@@ -1880,13 +1869,13 @@
+-        const bool read = readonly_buffer_bindings && i < (int)readonly_buffer_bindings->size() && (*readonly_buffer_bindings)[i] != 0;
++        const bool read = i < readonly_count && readonly_buffer_bindings[i] != 0;
+         const VkBufferMemory* data = view->data;
+         if (read && data->access_flags == VK_ACCESS_SHADER_READ_BIT && data->stage_flags == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+             continue;
+@@ -1768,7 +1761,7 @@
      {
          if (vkdev->info.support_VK_KHR_push_descriptor())
          {
@@ -120,13 +105,15 @@ diff --git a/src/command.cpp b/src/command.cpp
          }
          else
          {
-             uint32_t size = constant_count * sizeof(vk_constant_type);
-             unsigned char* constant_values = new unsigned char[size];
--            memcpy(constant_values, constants.data(), size);
-+            memcpy(constant_values, constants, size);
- 
-             VkComputePrivate::record r;
-             r.type = VkComputePrivate::record::TYPE_push_constants;
+@@ -1779,7 +1772,7 @@
+             r.push_constants.stage_flags = VK_SHADER_STAGE_COMPUTE_BIT;
+             r.push_constants.size = constant_count * sizeof(vk_constant_type);
+             r.push_constants.first = d->delayed_constants.size();
+-            d->delayed_constants.insert(d->delayed_constants.end(), constants.begin(), constants.end());
++            d->delayed_constants.insert(d->delayed_constants.end(), constants, constants + constant_count);
+             d->delayed_records.push_back(r);
+         }
+         d->command_statistics.push_constant_updates++;
 diff --git a/src/allocator.cpp b/src/allocator.cpp
 --- a/src/allocator.cpp
 +++ b/src/allocator.cpp
@@ -161,7 +148,18 @@ diff --git a/src/allocator.cpp b/src/allocator.cpp
 diff --git a/src/layer/vulkan/permute_vulkan.cpp b/src/layer/vulkan/permute_vulkan.cpp
 --- a/src/layer/vulkan/permute_vulkan.cpp
 +++ b/src/layer/vulkan/permute_vulkan.cpp
-@@ -432,11 +432,8 @@
+@@ -221,6 +221,10 @@
+         }
+ 
+         out_elempack = outc % 4 == 0 ? 4 : 1;
++        // Honor a preallocated pack1 output when packing is disabled.
++        if (!opt.use_packing_layout && elempack == 1 && pipeline_permute && top_blob.dims == 3
++            && top_blob.elempack == 1 && top_blob.w == outw && top_blob.h == outh && top_blob.c == outc)
++            out_elempack = 1;
+         out_elemsize = elemsize / elempack * out_elempack;
+ 
+         top_blob.create(outw, outh, outc / out_elempack, out_elemsize, out_elempack, opt.blob_vkallocator);
+@@ -432,11 +436,8 @@
              return -100;
      }
  
@@ -175,6 +173,30 @@ diff --git a/src/layer/vulkan/permute_vulkan.cpp b/src/layer/vulkan/permute_vulk
      constants[0].i = bottom_blob.dims;
      constants[1].i = bottom_blob.w;
      constants[2].i = bottom_blob.h;
+@@ -452,19 +453,19 @@
+ 
+     if (elempack == 1 && out_elempack == 1)
+     {
+-        cmd.record_pipeline(pipeline_permute, bindings, constants, top_blob);
++        cmd.record_pipeline(pipeline_permute, bindings, constants, top_blob, {1, 0});
+     }
+     else if (elempack == 4 && out_elempack == 4)
+     {
+-        cmd.record_pipeline(pipeline_permute_pack4, bindings, constants, top_blob);
++        cmd.record_pipeline(pipeline_permute_pack4, bindings, constants, top_blob, {1, 0});
+     }
+     else if (elempack == 1 && out_elempack == 4)
+     {
+-        cmd.record_pipeline(pipeline_permute_pack1to4, bindings, constants, top_blob);
++        cmd.record_pipeline(pipeline_permute_pack1to4, bindings, constants, top_blob, {1, 0});
+     }
+     else if (elempack == 4 && out_elempack == 1)
+     {
+-        cmd.record_pipeline(pipeline_permute_pack4to1, bindings, constants, bottom_blob);
++        cmd.record_pipeline(pipeline_permute_pack4to1, bindings, constants, bottom_blob, {1, 0});
+     }
+ 
+     return 0;
 diff --git a/src/layer/vulkan/softmax_vulkan.cpp b/src/layer/vulkan/softmax_vulkan.cpp
 --- a/src/layer/vulkan/softmax_vulkan.cpp
 +++ b/src/layer/vulkan/softmax_vulkan.cpp
@@ -366,26 +388,86 @@ diff --git a/src/layer/vulkan/softmax_vulkan.cpp b/src/layer/vulkan/softmax_vulk
 +    constants[10].i = workspace.c;
 +    constants[11].i = workspace.cstep;
 +
-+    cmd.record_pipeline(elempack == 4 ? pipeline_softmax_reduce_max_pack4 : pipeline_softmax_reduce_max, bindings, constants, workspace);
-+    cmd.record_pipeline(elempack == 4 ? pipeline_softmax_exp_sub_max_pack4 : pipeline_softmax_exp_sub_max, bindings, constants, bottom_top_blob);
-+    cmd.record_pipeline(elempack == 4 ? pipeline_softmax_reduce_sum_pack4 : pipeline_softmax_reduce_sum, bindings, constants, workspace);
-+    cmd.record_pipeline(elempack == 4 ? pipeline_softmax_div_sum_pack4 : pipeline_softmax_div_sum, bindings, constants, bottom_top_blob);
++    cmd.record_pipeline(elempack == 4 ? pipeline_softmax_reduce_max_pack4 : pipeline_softmax_reduce_max, bindings, constants, workspace, {1, 0});
++    cmd.record_pipeline(elempack == 4 ? pipeline_softmax_exp_sub_max_pack4 : pipeline_softmax_exp_sub_max, bindings, constants, bottom_top_blob, {0, 1});
++    cmd.record_pipeline(elempack == 4 ? pipeline_softmax_reduce_sum_pack4 : pipeline_softmax_reduce_sum, bindings, constants, workspace, {1, 0});
++    cmd.record_pipeline(elempack == 4 ? pipeline_softmax_div_sum_pack4 : pipeline_softmax_div_sum, bindings, constants, bottom_top_blob, {0, 1});
  
      return 0;
  }
 diff --git a/src/layer/vulkan/sdpa_vulkan.cpp b/src/layer/vulkan/sdpa_vulkan.cpp
 --- a/src/layer/vulkan/sdpa_vulkan.cpp
 +++ b/src/layer/vulkan/sdpa_vulkan.cpp
-@@ -512,3 +512,8 @@
+@@ -490,17 +490,14 @@
+ 
+     if (!cache.empty())
+     {
+-        std::vector<VkMat> bindings(2);
+-        bindings[0] = cache;
+-        bindings[1] = m;
+-
+-        std::vector<vk_constant_type> constants(4);
++        const VkMat bindings[2] = {cache, m};
++        vk_constant_type constants[4];
+         constants[0].i = cache.w;
+         constants[1].i = cache.h;
+         constants[2].i = cache.cstep;
+         constants[3].i = m.cstep;
+ 
+-        cmd.record_pipeline(pipeline_kvcache_copy, bindings, constants, cache);
++        cmd.record_pipeline(pipeline_kvcache_copy, bindings, constants, cache, {1, 0});
+     }
+ 
+     m.h = new_seqlen;
+@@ -510,6 +507,11 @@
+ }
+ 
  int SDPA_vulkan::forward(const std::vector<VkMat>& bottom_blobs, std::vector<VkMat>& top_blobs, VkCompute& cmd, const Option& opt) const
- {
++{
 +    return forward(bottom_blobs.data(), top_blobs.data(), cmd, opt);
 +}
 +
 +int SDPA_vulkan::forward(const VkMat* bottom_blobs, VkMat* top_blobs, VkCompute& cmd, const Option& opt) const
-+{
+ {
  #if NCNN_BATCH
-@@ -588,84 +593,32 @@
+     if (kv_cache && bottom_blobs[0].n > 1)
+@@ -552,29 +554,25 @@
+         if (retv != 0)
+             return retv;
+ 
+-        std::vector<VkMat> key_bindings(2);
+-        key_bindings[0] = cur_key;
+-        key_bindings[1] = cached_key;
+-        std::vector<vk_constant_type> key_constants(6);
++        const VkMat key_bindings[2] = {cur_key, cached_key};
++        vk_constant_type key_constants[6];
+         key_constants[0].i = embed_dim;
+         key_constants[1].i = cur_key.h;
+         key_constants[2].i = cur_key.cstep;
+         key_constants[3].i = cached_key.w;
+         key_constants[4].i = cached_key.cstep;
+         key_constants[5].i = past_seqlen;
+-        cmd.record_pipeline(pipeline_kvcache_append, key_bindings, key_constants, cur_key);
++        cmd.record_pipeline(pipeline_kvcache_append, key_bindings, key_constants, cur_key, {1, 0});
+ 
+-        std::vector<VkMat> value_bindings(2);
+-        value_bindings[0] = cur_value;
+-        value_bindings[1] = cached_value;
+-        std::vector<vk_constant_type> value_constants(6);
++        const VkMat value_bindings[2] = {cur_value, cached_value};
++        vk_constant_type value_constants[6];
+         value_constants[0].i = out_embed_dim;
+         value_constants[1].i = cur_value.h;
+         value_constants[2].i = cur_value.cstep;
+         value_constants[3].i = cached_value.w;
+         value_constants[4].i = cached_value.cstep;
+         value_constants[5].i = past_seqlen;
+-        cmd.record_pipeline(pipeline_kvcache_append, value_bindings, value_constants, cur_value);
++        cmd.record_pipeline(pipeline_kvcache_append, value_bindings, value_constants, cur_value, {1, 0});
+ 
+         key = cached_key;
+         value = cached_value;
+@@ -588,84 +586,32 @@
          if (top_blob.empty())
              return -100;
  
@@ -492,11 +574,11 @@ diff --git a/src/layer/vulkan/sdpa_vulkan.cpp b/src/layer/vulkan/sdpa_vulkan.cpp
 +        dispatcher.w = blocks_y * subgroup_size * FA_UNROLL_WG_M;
 +        dispatcher.h = 1;
 +        dispatcher.c = num_heads;
-+        cmd.record_pipeline(pipeline_sdpa_fa[chunks - 1], bindings, constants, dispatcher);
++        cmd.record_pipeline(pipeline_sdpa_fa[chunks - 1], bindings, constants, dispatcher, {1, 1, 1, 0, 1});
  
          return 0;
      }
-@@ -681,13 +634,8 @@
+@@ -681,13 +627,8 @@
          int K = embed_dim;
          int B = num_heads;
  
@@ -512,8 +594,34 @@ diff --git a/src/layer/vulkan/sdpa_vulkan.cpp b/src/layer/vulkan/sdpa_vulkan.cpp
          constants[0].f = _scale;
          constants[1].i = M;
          constants[2].i = N;
-@@ -723,7 +671,9 @@
+@@ -700,30 +641,27 @@
+         constants[9].i = qk_cross.cstep;
+         constants[10].i = attn_mask_blob.cstep;
+ 
++        VkMat dispatcher;
+         if (use_cooperative_matrix)
+         {
+             const int blocks_x = (M + coopmat_M * UNROLL_SG_M * UNROLL_WG_M - 1) / (coopmat_M * UNROLL_SG_M * UNROLL_WG_M);
+             const int blocks_y = (N + coopmat_N * UNROLL_SG_N * UNROLL_WG_N - 1) / (coopmat_N * UNROLL_SG_N * UNROLL_WG_N);
+ 
+-            VkMat dispatcher;
+             dispatcher.w = (blocks_x * blocks_y) * (coopmat_subgroup_size * UNROLL_WG_M * UNROLL_WG_N);
+             dispatcher.h = 1;
+-            dispatcher.c = B;
+-
+-            cmd.record_pipeline(pipeline_sdpa_qk_cross, bindings, constants, dispatcher);
          }
+         else
+         {
+-            VkMat dispatcher;
+             dispatcher.w = (N + 3) / 4;
+             dispatcher.h = (M + 3) / 4;
+-            dispatcher.c = B;
+-
+-            cmd.record_pipeline(pipeline_sdpa_qk_cross, bindings, constants, dispatcher);
+         }
++        dispatcher.c = B;
++        cmd.record_pipeline(pipeline_sdpa_qk_cross, bindings, constants, dispatcher, {1, 1, 0, 1});
      }
  
 -    qk_softmax->forward_inplace(qk_cross, cmd, opt);
@@ -523,7 +631,7 @@ diff --git a/src/layer/vulkan/sdpa_vulkan.cpp b/src/layer/vulkan/sdpa_vulkan.cpp
  
      VkMat& top_blob = top_blobs[0];
      top_blob.create(out_embed_dim, src_seqlen, num_heads, elemsize, opt.blob_vkallocator);
-@@ -737,13 +687,8 @@
+@@ -737,13 +675,8 @@
          int K = dst_seqlen;
          int B = num_heads;
  
@@ -539,6 +647,37 @@ diff --git a/src/layer/vulkan/sdpa_vulkan.cpp b/src/layer/vulkan/sdpa_vulkan.cpp
          constants[0].f = 1.f; // scale
          constants[1].i = M;
          constants[2].i = N;
+@@ -756,27 +689,22 @@
+         constants[9].i = top_blob.cstep;
+         constants[10].i = 0; // mask_cstep
+ 
++        VkMat dispatcher;
+         if (use_cooperative_matrix)
+         {
+             const int blocks_x = (M + coopmat_M * UNROLL_SG_M * UNROLL_WG_M - 1) / (coopmat_M * UNROLL_SG_M * UNROLL_WG_M);
+             const int blocks_y = (N + coopmat_N * UNROLL_SG_N * UNROLL_WG_N - 1) / (coopmat_N * UNROLL_SG_N * UNROLL_WG_N);
+ 
+-            VkMat dispatcher;
+             dispatcher.w = (blocks_x * blocks_y) * (coopmat_subgroup_size * UNROLL_WG_M * UNROLL_WG_N);
+             dispatcher.h = 1;
+-            dispatcher.c = B;
+-
+-            cmd.record_pipeline(pipeline_sdpa_qkv_cross, bindings, constants, dispatcher);
+         }
+         else
+         {
+-            VkMat dispatcher;
+             dispatcher.w = (N + 3) / 4;
+             dispatcher.h = (M + 3) / 4;
+-            dispatcher.c = B;
+-
+-            cmd.record_pipeline(pipeline_sdpa_qkv_cross, bindings, constants, dispatcher);
+         }
++        dispatcher.c = B;
++        cmd.record_pipeline(pipeline_sdpa_qkv_cross, bindings, constants, dispatcher, {1, 1, 0, 1});
+     }
+ 
+     return 0;
 diff --git a/src/layer/vulkan/sdpa_vulkan.h b/src/layer/vulkan/sdpa_vulkan.h
 --- a/src/layer/vulkan/sdpa_vulkan.h
 +++ b/src/layer/vulkan/sdpa_vulkan.h
