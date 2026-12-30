@@ -124,6 +124,8 @@ static Result<NemotronHConfig> parse_config(const std::string& json)
         cfg.num_key_value_heads = kv_heads ? kv_heads.value() : cfg.num_attention_heads;
         if (auto hd = read_manifest_uint32(json, "head_dim", "nemotron_h: "))
             cfg.head_dim = hd.value();
+        else if (auto dim = read_manifest_uint32(json, "attention_head_dim", "nemotron_h: "))
+            cfg.head_dim = dim.value();
         else if (cfg.num_attention_heads != 0)
             cfg.head_dim = cfg.hidden_size / cfg.num_attention_heads;
         if (auto bias = read_manifest_bool(json, "attention_bias", "nemotron_h: "))
