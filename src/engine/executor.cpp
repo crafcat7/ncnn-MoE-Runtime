@@ -398,7 +398,6 @@ struct Forward
             batch->gated_delta_entries.clear();
             batch->gated_delta_device_entries.clear();
             work.attention_caches.clear();
-            batch->attention_entries.clear();
             work.attention_scratch.clear_latent_rows();
         }
         expert_backend_leave_foreground(model.expert_backend);
@@ -411,6 +410,7 @@ struct Forward
     Result<void> publish(size_t rows);
     Span<LayerCache* const> layer_caches(uint32_t id);
     Result<void> predict_router(const CompiledLayerPlan& layer);
+    Result<void> batch_attention(const CompiledLayerPlan& layer);
     Result<void> attention(const CompiledLayerPlan& layer, Span<const int64_t> mrope_positions,
                            bool use_segments, bool fuse, bool cache_only);
     Result<void> dense(const CompiledLayerPlan& layer);
@@ -452,89 +452,79 @@ static void record_vulkan_delta(const CompiledModel& model, VulkanStatistics& be
 
 // Each row reads the shared hidden buffer but owns its recurrent or KV state.
 // Only attention needs to scatter into independent caches.
-static Result<void> batch_attention(const CompiledModel& model, const CompiledLayerPlan& layer,
-                                    Span<const DecodeBatchEntry> entries,
-                                    BatchWorkspace& batch, VulkanStatistics& before)
+Result<void> Forward::batch_attention(const CompiledLayerPlan& layer)
 {
     const size_t n = entries.size();
     const uint32_t id = layer.layer_id;
     const ExecutionBackend backend = layer.attention_backend;
     const auto& plan = layer.attention;
     const uint64_t flags = model.opt.optimization_flags;
-    ActivationBuffer& hidden = batch.hidden;
     if (plan.kind == AttentionKind::Mamba2)
     {
         for (size_t i = 0; i < n; ++i)
         {
-            SessionState& state = *entries[i].state;
-            auto& scratch = *state.mamba2;
-            auto ret = forward_mamba2(model.weights, model.operators, plan, backend, state.layers[id],
-                                      scratch, hidden.row_view(i), scratch.output, flags);
+            SessionState& session = *entries[i].state;
+            auto& temp = *session.mamba2;
+            auto ret = forward_mamba2(model.weights, model.operators, plan, backend, session.layers[id],
+                                      temp, hidden.row_view(i), temp.output, flags);
             if (!ret)
                 return ret.error();
-            std::copy_n(scratch.output.row(0), hidden.columns(), hidden.row(i));
+            std::copy_n(temp.output.row(0), hidden.columns(), hidden.row(i));
         }
         return {};
     }
     if (plan.kind == AttentionKind::GatedDeltaNet)
     {
-        batch.rows.resize(n);
-        batch.gated_delta_entries.resize(n);
+        batch->rows.resize(n);
+        batch->gated_delta_entries.resize(n);
         for (size_t i = 0; i < n; ++i)
         {
-            SessionState& state = *entries[i].state;
-            auto& scratch = *state.gated_delta;
-            batch.rows[i] = hidden.row_view(i);
-            batch.gated_delta_entries[i] = {&batch.rows[i], &scratch, &state.layers[id], &scratch.output};
+            SessionState& session = *entries[i].state;
+            auto& temp = *session.gated_delta;
+            batch->rows[i] = hidden.row_view(i);
+            batch->gated_delta_entries[i] = {&batch->rows[i], &temp, &session.layers[id], &temp.output};
         }
-        if (!forward_gated_delta_batch(model.weights, model.operators, plan, backend, batch.gated_delta_entries,
-                                       batch.gated_delta_device_entries, flags))
+        if (!forward_gated_delta_batch(model.weights, model.operators, plan, backend, batch->gated_delta_entries,
+                                       batch->gated_delta_device_entries, flags))
             return Error{ErrorCode::InternalError, "gated delta batch execution failed"};
         for (size_t i = 0; i < n; ++i)
-            std::copy_n(batch.gated_delta_entries[i].output->row(0), hidden.columns(), hidden.row(i));
+            std::copy_n(batch->gated_delta_entries[i].output->row(0), hidden.columns(), hidden.row(i));
         return {};
     }
 
     const bool vulkan = backend == ExecutionBackend::Vulkan;
+#if NCNN_MOE_WITH_VULKAN
     if (vulkan && has_flag(flags, OptimizationVulkanAttentionBatch))
     {
         const auto& op = model.operators.at(plan.vulkan_attention_operator).attention;
         if (op)
         {
-            batch.rows.resize(n);
-            batch.attention_entries.resize(n);
-            size_t i = 0;
-            for (; i < n; ++i)
-            {
-                SessionState& state = *entries[i].state;
-                LayerCache& cache = state.layers[id];
-                if (cache.transaction.active || !cache.token_count)
-                    break;
-                batch.rows[i] = hidden.row_view(i);
-                batch.attention_entries[i] = {entries[i].position_offset, &cache, &batch.rows[i], &state.attention_scratch.output};
-            }
-            const auto result = i == n ? op->forward_batch(batch.attention_entries) : AttentionBatchResult_vulkan::NotExecuted;
+            auto& tickets = batch->attention_work;
+            if (tickets.size() < n)
+                tickets.resize(n);
+            auto& output = batch->attention_scratch.output;
+            const auto result = op->forward_batch(positions, layer_caches(id), hidden, output, {tickets.data(), n});
             if (result == AttentionBatchResult_vulkan::Failed)
                 return Error{ErrorCode::InternalError, "Vulkan Attention batch failed after device KV state became authoritative"};
             if (result == AttentionBatchResult_vulkan::Executed)
             {
-                for (size_t row = 0; row < n; ++row)
-                    std::copy_n(batch.attention_entries[row].output->row(0), hidden.columns(), hidden.row(row));
+                hidden.swap(output);
                 return {};
             }
         }
     }
+#endif
 
     // Account for shared submissions before charging each fallback separately.
     const bool account = vulkan && model.vulkan_runtime;
     if (account)
-        record_vulkan_delta(model, before, entries);
+        record_vulkan_delta(model, initial, entries);
     for (size_t i = 0; i < n; ++i)
     {
-        SessionState& state = *entries[i].state;
-        auto& scratch = state.attention_scratch;
+        SessionState& session = *entries[i].state;
+        auto& temp = session.attention_scratch;
         auto ret = forward_attention(model.weights, model.operators, plan, backend, entries[i].position_offset,
-                                     state.layers[id], scratch, hidden.row_view(i), scratch.output, flags);
+                                     session.layers[id], temp, hidden.row_view(i), temp.output, flags);
         if (!ret)
         {
             for (const auto& entry : entries)
@@ -542,8 +532,8 @@ static Result<void> batch_attention(const CompiledModel& model, const CompiledLa
             return ret.error();
         }
         if (account)
-            record_vulkan_delta(model, before, {&entries[i], 1});
-        std::copy_n(scratch.output.row(0), hidden.columns(), hidden.row(i));
+            record_vulkan_delta(model, initial, {&entries[i], 1});
+        std::copy_n(temp.output.row(0), hidden.columns(), hidden.row(i));
     }
     return {};
 }
@@ -660,7 +650,7 @@ Result<void> Forward::attention(const CompiledLayerPlan& layer, Span<const int64
         && !LatentLayer_vulkan::materialize_hidden(latent, hidden))
         return Error{ErrorCode::InternalError, "cannot materialize latent state for the next attention input"};
     if (batch && plan.kind != AttentionKind::MultiHeadLatent)
-        return batch_attention(model, layer, entries, *batch, initial);
+        return batch_attention(layer);
     if (layer.ple.enabled())
     {
         auto ple = forward_ple(weights,

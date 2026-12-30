@@ -33,8 +33,7 @@ std::shared_ptr<LayerNorm_vulkan> LayerNorm_vulkan::create(const TensorData& wei
                                                            const TensorData& bias,
                                                            float epsilon,
                                                            std::shared_ptr<VulkanContext> context,
-                                                           const ncnn::Option& opt,
-                                                           ncnn::VkAllocator* weight_allocator)
+                                                           const ncnn::Option& opt)
 {
     ncnn::Mat gamma;
     ncnn::Mat beta;
@@ -51,15 +50,12 @@ std::shared_ptr<LayerNorm_vulkan> LayerNorm_vulkan::create(const TensorData& wei
     impl.option.workspace_vkallocator = impl.context->blob_allocator();
     impl.option.staging_vkallocator = impl.context->staging_allocator();
 
-    ncnn::Option upload_opt = impl.option;
-    upload_opt.blob_vkallocator = weight_allocator ? weight_allocator : impl.context->blob_allocator();
-    upload_opt.workspace_vkallocator = upload_opt.blob_vkallocator;
-
     ncnn::Layer* raw_layer = ncnn::create_layer_vulkan(ncnn::LayerType::LayerNorm);
     if (!raw_layer)
         return {};
 
-    impl.layer = own_vk_layer(impl.context, raw_layer, upload_opt);
+    // The context can retire the layer after its attention owner is gone.
+    impl.layer = own_vk_layer(impl.context, raw_layer, impl.option);
 
     raw_layer->vkdev = impl.context->device();
     ncnn::ParamDict params;
@@ -78,7 +74,7 @@ std::shared_ptr<LayerNorm_vulkan> LayerNorm_vulkan::create(const TensorData& wei
     int create_status = -1;
     try
     {
-        create_status = raw_layer->create_pipeline(upload_opt);
+        create_status = raw_layer->create_pipeline(impl.option);
     }
     catch (...)
     {
@@ -90,7 +86,7 @@ std::shared_ptr<LayerNorm_vulkan> LayerNorm_vulkan::create(const TensorData& wei
         return {};
 
     ncnn::VkTransfer transfer(impl.context->device());
-    if (raw_layer->upload_model(transfer, upload_opt) != 0 || transfer.submit_and_wait() != 0)
+    if (raw_layer->upload_model(transfer, impl.option) != 0 || transfer.submit_and_wait() != 0)
         return {};
 
     return result;

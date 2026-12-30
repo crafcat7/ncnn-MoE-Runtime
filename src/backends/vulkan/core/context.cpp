@@ -792,7 +792,6 @@ void VulkanContext::release_resources() noexcept
         slot.route_offsets.release();
         slot.route_rows.release();
         slot.route_weights.release();
-        slot.zero_mask.release();
         slot.attention_cache_key.release();
         slot.attention_cache_value.release();
     }

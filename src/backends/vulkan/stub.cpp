@@ -721,7 +721,7 @@ LayerNorm_vulkan::~LayerNorm_vulkan()
 
 std::shared_ptr<LayerNorm_vulkan> LayerNorm_vulkan::create(const TensorData&, const TensorData&, float,
                                                            std::shared_ptr<VulkanContext>,
-                                                           const ncnn::Option&, ncnn::VkAllocator*)
+                                                           const ncnn::Option&)
 {
     return {};
 }
@@ -796,7 +796,7 @@ AttentionWork_vulkan::~AttentionWork_vulkan()
 {
 }
 
-bool AttentionWork_vulkan::commit() noexcept
+bool AttentionWork_vulkan::commit(bool) noexcept
 {
     return false;
 }
@@ -882,11 +882,6 @@ bool Attention_vulkan::forward(uint64_t, LayerCache&, const ActivationBuffer&, A
 bool Attention_vulkan::materialize_device_cache(LayerCache&) const
 {
     return false;
-}
-
-AttentionBatchResult_vulkan Attention_vulkan::forward_batch(Span<const AttentionBatchEntry_vulkan>) const
-{
-    return AttentionBatchResult_vulkan::NotExecuted;
 }
 
 uint64_t LatentCache_vulkan::allocated_bytes() const noexcept

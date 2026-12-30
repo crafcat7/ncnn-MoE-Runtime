@@ -8,7 +8,6 @@
 
 namespace ncnn {
 class Option;
-class VkAllocator;
 class VkMat;
 class VkCompute;
 
@@ -22,13 +21,11 @@ class LayerNorm_vulkan
 public:
     ~LayerNorm_vulkan();
 
-    // weight_allocator, when set, must outlive the operator.
     NCNN_MOE_NODISCARD static std::shared_ptr<LayerNorm_vulkan> create(const TensorData& weight,
                                                                        const TensorData& bias,
                                                                        float epsilon,
                                                                        std::shared_ptr<VulkanContext> context,
-                                                                       const ncnn::Option& opt,
-                                                                       ncnn::VkAllocator* weight_allocator = nullptr);
+                                                                       const ncnn::Option& opt);
     // Input and output must be distinct mats.
     NCNN_MOE_NODISCARD bool record(const ncnn::VkMat& input, ncnn::VkMat& output,
                                    ncnn::VkCompute& cmd) const;

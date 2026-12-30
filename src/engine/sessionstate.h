@@ -189,7 +189,9 @@ struct BatchWorkspace : ForwardWorkspace
     std::vector<ActivationBuffer> rows;
     std::vector<GatedDeltaBatchEntry> gated_delta_entries;
     std::vector<GatedDeltaBatchEntry_vulkan> gated_delta_device_entries;
-    std::vector<AttentionBatchEntry_vulkan> attention_entries;
+#if NCNN_MOE_WITH_VULKAN
+    std::vector<AttentionWork_vulkan> attention_work;
+#endif
 };
 
 struct CompiledModel;

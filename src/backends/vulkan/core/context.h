@@ -211,7 +211,6 @@ struct VkTransferSlot
     ncnn::VkMat route_offsets;
     ncnn::VkMat route_rows;
     ncnn::VkMat route_weights;
-    ncnn::VkMat zero_mask;
     ncnn::VkMat attention_cache_key;
     ncnn::VkMat attention_cache_value;
 };

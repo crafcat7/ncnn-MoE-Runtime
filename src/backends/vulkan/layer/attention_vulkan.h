@@ -49,7 +49,7 @@ public:
     AttentionWork_vulkan();
     AttentionWork_vulkan(AttentionWork_vulkan&& other) noexcept;
     ~AttentionWork_vulkan();
-    NCNN_MOE_NODISCARD bool commit() noexcept;
+    NCNN_MOE_NODISCARD bool commit(bool account = true) noexcept;
     void mark_submit_failed() noexcept;
     // The owner has drained/reset every referencing command and handled cache
     // publication or failure. Release all operands now, retain empty CPU slots.
@@ -144,14 +144,6 @@ enum class AttentionBatchResult_vulkan
     Failed
 };
 
-struct AttentionBatchEntry_vulkan
-{
-    uint64_t position_offset;
-    LayerCache* cache;
-    const ActivationBuffer* input;
-    ActivationBuffer* output;
-};
-
 enum class VkWorkspaceMode
 {
     Dynamic,
@@ -213,9 +205,12 @@ public:
     // is the recovery boundary used when a new Vulkan dispatch cannot be
     // committed but the previous device ring is still authoritative.
     NCNN_MOE_NODISCARD bool materialize_device_cache(LayerCache& cache) const;
-    // Independent one-row Session caches recorded into one queue submission.
-    NCNN_MOE_NODISCARD AttentionBatchResult_vulkan forward_batch(Span<const AttentionBatchEntry_vulkan> entries) const;
 #if NCNN_MOE_WITH_VULKAN
+    // Record one sequence or independent single-token sessions in one submission.
+    NCNN_MOE_NODISCARD AttentionBatchResult_vulkan forward_batch(Span<const uint64_t> positions,
+                                                                 Span<LayerCache* const> caches,
+                                                                 const ActivationBuffer& input, ActivationBuffer& output,
+                                                                 Span<AttentionWork_vulkan> work) const;
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
     NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
     NCNN_MOE_NODISCARD bool uses_qkv_ring(size_t token_count) const noexcept;
