@@ -152,19 +152,18 @@ Result<void> forward_ple(const WeightStore& weights,
         }
     }
     std::vector<int32_t>& history = cache.ple_token_history;
-    const bool step_history_per_row = cache.transaction.active && input_ids.size() > 1;
-    if (!step_history_per_row)
+    const bool transaction = cache.transaction.active;
+    if (!transaction && input_ids.size() >= context_length)
     {
-        if (input_ids.size() >= context_length)
-            history.assign(input_ids.end() - context_length, input_ids.end());
-        else
+        history.assign(input_ids.end() - context_length, input_ids.end());
+    }
+    else
+    {
+        history.insert(history.begin(), context_length - history.size(), static_cast<int32_t>(plan.eos_token_id));
+        if (!transaction && !input_ids.empty())
         {
-            history.insert(history.begin(), context_length - history.size(), static_cast<int32_t>(plan.eos_token_id));
-            if (!input_ids.empty())
-            {
-                std::move(history.begin() + input_ids.size(), history.end(), history.begin());
-                std::copy(input_ids.begin(), input_ids.end(), history.end() - input_ids.size());
-            }
+            std::move(history.begin() + input_ids.size(), history.end(), history.begin());
+            std::copy(input_ids.begin(), input_ids.end(), history.end() - input_ids.size());
         }
     }
 
@@ -274,13 +273,12 @@ Result<void> forward_ple(const WeightStore& weights,
                 first_slot = 0;
         }
         cache.ple->first_slot = first_slot;
-        if (step_history_per_row)
+        if (transaction)
         {
-            history.insert(history.begin(), context_length - history.size(), static_cast<int32_t>(plan.eos_token_id));
             std::move(history.begin() + 1, history.end(), history.begin());
             history.back() = input_ids[row_index];
+            record_ple_cache_row(cache, history);
         }
-        record_ple_cache_row(cache);
     }
     return {};
 }

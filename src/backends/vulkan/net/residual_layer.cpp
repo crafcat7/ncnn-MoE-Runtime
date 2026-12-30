@@ -40,120 +40,10 @@ class PleState_vulkan::Implementation
 {
 public:
     std::shared_ptr<VulkanContext> context;
-    ncnn::Option opt;
     ncnn::VkMat convolution;
-    uint32_t slot = 0;
+    // Snapshot i is the ring just before row i. The live ring holds the full prefix.
+    std::vector<ncnn::VkMat> snapshots;
     bool valid = true;
-    bool tx_active = false;
-    bool tx_initial_recorded = false;
-    uint32_t tx_initial_slot = 0;
-    size_t tx_expected_rows = 0;
-    size_t tx_recorded_rows = 0;
-    ncnn::VkMat tx_initial;
-    std::vector<ncnn::VkMat> tx_rows;
-    std::vector<uint32_t> tx_slots;
-
-    bool allocate_snapshot_storage(ncnn::VkMat& target, int width, size_t elemsize) noexcept
-    {
-        if (!context || !context->blob_allocator() || width <= 0)
-            return false;
-        target.create(width, elemsize, context->blob_allocator());
-        return !target.empty();
-    }
-
-    bool begin_transaction_locked(size_t expected_rows, bool capture_initial) noexcept
-    {
-        if (!valid || !context || tx_active)
-            return false;
-        tx_initial_recorded = false;
-        tx_initial_slot = slot;
-        tx_expected_rows = expected_rows;
-        tx_recorded_rows = 0;
-        tx_initial.release();
-        tx_rows.clear();
-        tx_slots.clear();
-        if (capture_initial && expected_rows > 0 && !convolution.empty())
-        {
-            if (!allocate_snapshot_storage(tx_initial, convolution.w, convolution.elemsize))
-                return false;
-            ncnn::VkCompute cmd(context->device());
-            rearm_read(convolution);
-            cmd.record_clone(convolution, tx_initial, opt);
-            if (submit_wait(cmd, context->device()) != 0)
-            {
-                tx_initial.release();
-                return false;
-            }
-            tx_initial_recorded = true;
-        }
-        try
-        {
-            const size_t snapshot_count = expected_rows > 1 ? expected_rows - 1 : 0;
-            tx_rows.resize(snapshot_count);
-            tx_slots.resize(snapshot_count, 0);
-        }
-        catch (...)
-        {
-            tx_initial.release();
-            tx_rows.clear();
-            tx_slots.clear();
-            return false;
-        }
-        tx_active = true;
-        return true;
-    }
-
-    bool record_row_locked(ncnn::VkCompute& cmd, size_t row_count, uint32_t next_slot) noexcept
-    {
-        if (!tx_active || row_count == 0)
-            return true;
-        const size_t target_index = tx_recorded_rows + row_count - 1;
-        if (row_count == 1 && target_index < tx_rows.size())
-        {
-            if (convolution.empty() || !allocate_snapshot_storage(tx_rows[target_index], convolution.w, convolution.elemsize))
-                return false;
-            rearm_read(convolution);
-            cmd.record_clone(convolution, tx_rows[target_index], opt);
-            tx_slots[target_index] = next_slot;
-        }
-        return true;
-    }
-
-    // Verification window: rows are recorded one at a time, so the snapshot
-    // index advances while recording instead of at publication.
-    bool record_window_row_locked(ncnn::VkCompute& cmd, uint32_t next_slot) noexcept
-    {
-        if (!tx_active)
-            return true;
-        const size_t index = tx_recorded_rows;
-        if (index < tx_rows.size())
-        {
-            if (convolution.empty() || !allocate_snapshot_storage(tx_rows[index], convolution.w, convolution.elemsize))
-                return false;
-            rearm_read(convolution);
-            cmd.record_clone(convolution, tx_rows[index], opt);
-            tx_slots[index] = next_slot;
-        }
-        ++tx_recorded_rows;
-        return true;
-    }
-
-    // A window may have created the PLE state itself (no state existed when the
-    // transaction began); capture its ring before the first row write so an abort
-    // can restore the pre-window state.
-    bool capture_window_initial_locked(ncnn::VkCompute& cmd) noexcept
-    {
-        if (!tx_active || tx_initial_recorded || tx_expected_rows == 0)
-            return true;
-        if (convolution.empty())
-            return true;
-        if (!allocate_snapshot_storage(tx_initial, convolution.w, convolution.elemsize))
-            return false;
-        rearm_read(convolution);
-        cmd.record_clone(convolution, tx_initial, opt);
-        tx_initial_recorded = true;
-        return true;
-    }
 };
 
 PleState_vulkan::PleState_vulkan()
@@ -168,8 +58,7 @@ PleState_vulkan::~PleState_vulkan()
         Mutex& command_mutex = d->context->command_mutex();
         command_mutex.lock();
         d->convolution.release();
-        d->tx_initial.release();
-        d->tx_rows.clear();
+        d->snapshots.clear();
         command_mutex.unlock();
     }
 }
@@ -177,9 +66,7 @@ PleState_vulkan::~PleState_vulkan()
 uint64_t PleState_vulkan::allocated_bytes() const noexcept
 {
     uint64_t bytes = d->convolution.empty() ? 0 : d->convolution.total() * d->convolution.elemsize;
-    if (!d->tx_initial.empty())
-        bytes += d->tx_initial.total() * d->tx_initial.elemsize;
-    for (const ncnn::VkMat& snapshot : d->tx_rows)
+    for (const ncnn::VkMat& snapshot : d->snapshots)
     {
         if (!snapshot.empty())
             bytes += snapshot.total() * snapshot.elemsize;
@@ -189,76 +76,45 @@ uint64_t PleState_vulkan::allocated_bytes() const noexcept
 
 bool PleState_vulkan::begin_transaction(size_t expected_rows) noexcept
 {
-    if (!d->context)
+    if (!d->context || !d->valid || !d->snapshots.empty())
         return false;
-    Mutex& command_mutex = d->context->command_mutex();
-    command_mutex.lock();
-    const bool ok = d->begin_transaction_locked(expected_rows, true);
-    command_mutex.unlock();
-    return ok;
+    try
+    {
+        d->snapshots.resize(expected_rows);
+    }
+    catch (...)
+    {
+        return false;
+    }
+    return true;
 }
 
 bool PleState_vulkan::prepare_transaction_finish(size_t committed_rows, size_t recorded_rows) noexcept
 {
-    if (!d->context || !d->tx_active
-        || recorded_rows != d->tx_recorded_rows
-        || committed_rows > recorded_rows
-        || !d->valid)
-    {
+    if (!d->context || !d->valid || committed_rows > recorded_rows || recorded_rows > d->snapshots.size())
         return false;
-    }
     if (committed_rows == recorded_rows)
         return true;
-    if (committed_rows == 0)
-    {
-        if (!d->tx_initial_recorded)
-        {
-            d->slot = d->tx_initial_slot;
-            return true;
-        }
-        Mutex& command_mutex = d->context->command_mutex();
-        command_mutex.lock();
-        ncnn::VkCompute cmd(d->context->device());
-        rearm_read(d->tx_initial);
-        cmd.record_clone(d->tx_initial, d->convolution, d->opt);
-        const int wait_ret = submit_wait(cmd, d->context->device());
-        command_mutex.unlock();
-        if (wait_ret != 0)
-            return false;
-        d->slot = d->tx_initial_slot;
-        return true;
-    }
-    const size_t snapshot_index = committed_rows - 1;
-    if (snapshot_index >= d->tx_rows.size() || d->tx_rows[snapshot_index].empty())
+
+    // Transaction commands have completed. Keep the accepted buffer by reference.
+    const auto& ring = d->snapshots[committed_rows];
+    if (ring.empty())
         return false;
     Mutex& command_mutex = d->context->command_mutex();
     command_mutex.lock();
-    ncnn::VkCompute cmd(d->context->device());
-    rearm_read(d->tx_rows[snapshot_index]);
-    cmd.record_clone(d->tx_rows[snapshot_index], d->convolution, d->opt);
-    const int wait_ret = submit_wait(cmd, d->context->device());
+    d->convolution = ring;
     command_mutex.unlock();
-    if (wait_ret != 0)
-        return false;
-    d->slot = d->tx_slots[snapshot_index];
     return true;
 }
 
 void PleState_vulkan::complete_transaction() noexcept
 {
-    if (d->context)
-    {
-        Mutex& command_mutex = d->context->command_mutex();
-        command_mutex.lock();
-        d->tx_initial.release();
-        d->tx_rows.clear();
-        command_mutex.unlock();
-    }
-    d->tx_slots.clear();
-    d->tx_active = false;
-    d->tx_initial_recorded = false;
-    d->tx_expected_rows = 0;
-    d->tx_recorded_rows = 0;
+    if (d->snapshots.empty())
+        return;
+    Mutex& command_mutex = d->context->command_mutex();
+    command_mutex.lock();
+    d->snapshots.clear();
+    command_mutex.unlock();
 }
 
 class GatedResidualWorkspace_vulkan::Implementation
@@ -1246,13 +1102,12 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
             }
 
             const uint64_t old_ple_bytes = ple_state ? ple_state->allocated_bytes() : 0;
-            uint32_t next_slot = 0;
+            const uint32_t length = ple ? (impl.ple.convolution_kernel_size - 1) * impl.ple.ngram_size : 0;
             if (ple)
             {
                 if (input.h != static_cast<int>(tokens.size()))
                     return fail("PLE token count");
                 const uint32_t heads = impl.ple_heads;
-                const uint32_t length = (impl.ple.convolution_kernel_size - 1) * impl.ple.ngram_size;
                 const uint32_t expanded = impl.hidden * impl.copies;
                 if (ple_state && (!ple_state->d->valid || ple_state->d->context != impl.context))
                     return fail("invalid PLE device state");
@@ -1260,16 +1115,14 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                 {
                     ple_state = std::make_shared<PleState_vulkan>();
                     ple_state->d->context = impl.context;
-                    ple_state->d->opt = impl.opt;
                     ncnn::Mat zero(static_cast<int>(std::max(1u, length) * expanded), sizeof(float));
                     zero.fill(0.0f);
                     cmd.record_upload(zero, ple_state->d->convolution, impl.opt);
+                    if (cache.transaction.active && !ple_state->begin_transaction(cache.transaction.expected_rows))
+                        return fail("PLE transaction setup");
                 }
-                if (cache.transaction.active && !ple_state->d->tx_active
-                    && !ple_state->d->begin_transaction_locked(cache.transaction.expected_rows, false))
-                {
-                    return fail("PLE transaction setup");
-                }
+                if (ple_state->d->convolution.empty())
+                    return fail("PLE convolution allocation");
 
                 ncnn::VkMat packed_gpu, packed_staging, ple_norm;
                 if (!fill_staging_upload(packed, packed_staging, slot.staging_allocator)
@@ -1332,26 +1185,20 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                                 {key_normalized, query_normalized, ple_value, ple_value, ple_value, gated, key_normalized}, cmd);
                 residual_record(impl.pipeline.get(), 0, impl.hidden, impl.copies, input.h, expanded, impl.epsilon, impl.offset,
                                 {gated, impl.conv_norm, gated, gated, gated, conv_input, gated}, cmd);
-                // Snapshots keep the available prefix. Only the published
-                // history needs new EOS padding for the next n-gram lookup.
-                const auto update_history = [&](size_t rows) -> Span<const int32_t> {
-                    const auto& prefix = cache.ple_token_history;
-                    const size_t added = std::min(history.size(), rows);
-                    const size_t kept = std::min(history.size() - added, prefix.size());
-                    auto start = history.end() - added;
-                    std::fill(history.begin(), start - kept, static_cast<int32_t>(impl.ple.eos_token_id));
-                    std::copy(prefix.end() - kept, prefix.end(), start - kept);
-                    std::copy(tokens.begin() + rows - added, tokens.begin() + rows, start);
-                    return Span<const int32_t>(history).last(kept + added);
-                };
-                if (cache.transaction.active && cache.transaction.window && length)
+                uint32_t first_slot = cache.ple->first_slot;
+                if (cache.transaction.active)
                 {
-                    // Save each ring update so a partial commit can restore it.
-                    if (!ple_state->d->capture_window_initial_locked(cmd))
-                        return fail("PLE window initial snapshot");
-                    next_slot = ple_state->d->slot;
+                    const size_t first = cache.transaction.ple_done;
+                    auto& snapshots = ple_state->d->snapshots;
+                    if (first > snapshots.size() || tokens.size() > snapshots.size() - first)
+                        return fail("PLE transaction row count");
                     for (size_t row = 0; row < tokens.size(); ++row)
                     {
+                        // Save the prefix in the same command before overwriting the ring.
+                        auto& ring = snapshots[first + row];
+                        cmd.record_clone(ple_state->d->convolution, ring, impl.opt);
+                        if (ring.empty())
+                            return fail("PLE transaction snapshot");
                         const auto conv_row = row_view(conv_input, row, 1);
                         residual_record(impl.pipeline.get(), 6, impl.hidden, impl.copies, 1, expanded, 0, 0,
                                         {conv_row,
@@ -1360,30 +1207,21 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
                                          row_view(input, row, 1),
                                          ple_state->d->convolution,
                                          row_view(ple_query, row, 1), conv_row},
-                                        cmd, impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, next_slot);
-                        next_slot = (next_slot + 1) % length;
-                        if (!ple_state->d->record_window_row_locked(cmd, next_slot))
-                            return fail("PLE window transaction snapshot");
-                        record_ple_window_row(cache, update_history(row + 1), next_slot);
+                                        cmd, impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, first_slot);
+                        if (++first_slot >= length)
+                            first_slot = 0;
                     }
                 }
                 else
                 {
                     residual_record(impl.pipeline.get(), 6, impl.hidden, impl.copies, input.h, expanded, 0, 0,
                                     {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query, conv_input}, cmd,
-                                    impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, ple_state->d->slot);
+                                    impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, first_slot);
                     if (input.h > 1 && length != 0)
                     {
                         residual_record(impl.pipeline.get(), 8, impl.hidden, impl.copies, input.h, expanded, 0, 0,
                                         {conv_input, gated, impl.convolution_weight, input, ple_state->d->convolution, ple_query, conv_input}, cmd,
-                                        impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, ple_state->d->slot);
-                    }
-                    update_history(tokens.size());
-                    next_slot = length == 0 ? 0 : static_cast<uint32_t>((ple_state->d->slot + tokens.size()) % length);
-                    if (cache.transaction.active
-                        && !ple_state->d->record_row_locked(cmd, tokens.size(), next_slot))
-                    {
-                        return fail("PLE transaction snapshot");
+                                        impl.ple.convolution_kernel_size, impl.ple.ngram_size, length, first_slot);
                     }
                 }
                 // The slot owns the PLE buffers until its fence signals.
@@ -1418,19 +1256,37 @@ bool GatedResidualLayer_vulkan::forward(const ActivationBuffer& initial_hidden,
 
                 if (ple)
                 {
-                    ple_state->d->slot = next_slot;
                     cache.ple_device_state = ple_state;
-                    cache.ple_token_history.swap(history);
-                    cache.ple->first_slot = next_slot;
                     cache.device_allocated_size += ple_state->allocated_bytes() - old_ple_bytes;
-                    if (cache.transaction.active && !cache.transaction.window)
+                    // Snapshots keep the available prefix. Only the published
+                    // history needs new EOS padding for the next n-gram lookup.
+                    const auto update_history = [&](size_t rows) -> Span<const int32_t> {
+                        const auto& prefix = cache.ple_token_history;
+                        const size_t added = std::min(history.size(), rows);
+                        const size_t kept = std::min(history.size() - added, prefix.size());
+                        auto start = history.end() - added;
+                        std::fill(history.begin(), start - kept, static_cast<int32_t>(impl.ple.eos_token_id));
+                        std::copy(prefix.end() - kept, prefix.end(), start - kept);
+                        std::copy(tokens.begin() + rows - added, tokens.begin() + rows, start);
+                        return Span<const int32_t>(history).last(kept + added);
+                    };
+                    auto& first_slot = cache.ple->first_slot;
+                    if (cache.transaction.active)
                     {
-                        ple_state->d->tx_recorded_rows += tokens.size();
                         for (size_t row = 0; row < tokens.size(); ++row)
-                            record_ple_cache_row(cache);
+                        {
+                            if (++first_slot >= length)
+                                first_slot = 0;
+                            const auto prefix = update_history(row + 1);
+                            record_ple_cache_row(cache, cache.transaction.window ? prefix : Span<const int32_t>(history));
+                        }
                     }
-                    // With a verification window the per-row snapshots were recorded while
-                    // the rows were dispatched; the window history is restored at commit.
+                    else
+                    {
+                        update_history(tokens.size());
+                        first_slot = length ? static_cast<uint32_t>((first_slot + tokens.size()) % length) : 0;
+                    }
+                    cache.ple_token_history.swap(history);
                 }
                 return true;
             };

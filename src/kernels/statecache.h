@@ -194,14 +194,8 @@ void record_standard_cache_transaction_rows(LayerCache& cache,
 
 void record_recurrent_cache_row(LayerCache& cache);
 
-void record_ple_cache_row(LayerCache& cache);
-
-// Verification window PLE row: records the host token history and the device
-// slot after one window row so a partial commit can restore the PLE history to
-// the accepted prefix.  `first_slot` is the ring slot after the row's write.
-void record_ple_window_row(LayerCache& cache,
-                           Span<const int32_t> history_after_row,
-                           uint32_t first_slot);
+// Save the accepted prefix after a row in an active transaction.
+void record_ple_cache_row(LayerCache& cache, Span<const int32_t> history);
 
 // Verification window commit: `committed_rows` accepted rows out of the window.
 // The caller first replays the committed prefix through the recurrent mixer, then

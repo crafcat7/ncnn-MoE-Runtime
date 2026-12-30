@@ -289,7 +289,6 @@ Result<void> begin_state_cache_transaction(Span<LayerCache> caches,
                     ErrorCode::InternalError,
                     "failed to begin Vulkan PLE transaction"};
             }
-            refresh_gdn_size(cache);
         }
     }
 
@@ -382,42 +381,21 @@ void record_standard_cache_transaction_rows(LayerCache& cache,
     }
 }
 
-void record_ple_cache_row(LayerCache& cache)
+void record_ple_cache_row(LayerCache& cache, Span<const int32_t> history)
 {
-    LayerCacheTransaction& transaction = cache.transaction;
-    if (!transaction.active)
+    auto& tx = cache.transaction;
+    ++tx.ple_done;
+    if (tx.ple_done >= tx.expected_rows)
         return;
-    ++transaction.ple_done;
-    if (transaction.ple_done < transaction.expected_rows)
-    {
-        const size_t index = transaction.ple_done;
-        if (cache.ple->rows.size() <= index)
-            cache.ple->rows.resize(transaction.expected_rows);
-        PleSnapshot& snapshot = cache.ple->rows[index];
-        snapshot.token_history = cache.ple_token_history;
-        if (!cache.ple_device_state)
-            snapshot.convolution_state = cache.ple->convolution;
-        snapshot.first_slot = cache.ple->first_slot;
-    }
-}
 
-void record_ple_window_row(LayerCache& cache,
-                           Span<const int32_t> history_after_row,
-                           uint32_t first_slot)
-{
-    LayerCacheTransaction& transaction = cache.transaction;
-    if (!transaction.active || !transaction.window)
-        return;
-    ++transaction.ple_done;
-    if (transaction.ple_done < transaction.expected_rows)
-    {
-        const size_t index = transaction.ple_done;
-        if (cache.ple->rows.size() <= index)
-            cache.ple->rows.resize(transaction.expected_rows);
-        PleSnapshot& snapshot = cache.ple->rows[index];
-        snapshot.token_history.assign(history_after_row.begin(), history_after_row.end());
-        snapshot.first_slot = first_slot;
-    }
+    auto& ple = *cache.ple;
+    if (ple.rows.size() <= tx.ple_done)
+        ple.rows.resize(tx.expected_rows);
+    auto& snapshot = ple.rows[tx.ple_done];
+    snapshot.token_history.assign(history.begin(), history.end());
+    if (!cache.ple_device_state)
+        snapshot.convolution_state = ple.convolution;
+    snapshot.first_slot = ple.first_slot;
 }
 
 void record_recurrent_cache_row(LayerCache& cache)
@@ -497,10 +475,8 @@ static Result<void> finish_transaction_impl(Span<LayerCache> caches,
                     ErrorCode::InternalError,
                     "state cache PLE transaction row count is inconsistent"};
             }
-            if (!cache.ple_device_state
-                && committed_rows != transaction.ple_done
-                && committed_rows > 0
-                && cache.ple->rows.size() <= committed_rows)
+            if (committed_rows != transaction.ple_done && committed_rows > 0
+                && (!cache.ple || cache.ple->rows.size() <= committed_rows))
             {
                 return Error{
                     ErrorCode::InternalError,
