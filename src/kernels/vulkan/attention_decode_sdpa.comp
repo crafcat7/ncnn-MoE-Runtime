@@ -96,6 +96,7 @@ void subgroup_decode()
             scores[token_lane] = !valid_token ? -3.402823466e+38
                                  : sink_token ? sink_data[head]
                                               : partial * p.scale;
+        // All reads of the previous weights finish before this block writes them.
         barrier();
 
         // Every sixteen-lane cluster reads the complete block. Max, sum and
@@ -110,7 +111,7 @@ void subgroup_decode()
         const float next_max = max(maximum, block_maximum);
         const float old_scale = denominator == 0.0 ? 0.0 : exp(maximum - next_max);
         if (lane < 16)
-            weights[lane] = block + lane < p.destination_count ? exp(scores[lane] - next_max) : 0.0;
+            weights[lane] = block + lane < p.destination_count ? exp(score - next_max) : 0.0;
         barrier();
         float block_sum = weights[score_lane];
         block_sum += subgroupShuffleXor(block_sum, 8u);
@@ -144,8 +145,6 @@ void subgroup_decode()
                                    * buffer_ld1(value_data, value_base + (block + index) * p.head_dimension + lane);
             numerator = numerator * old_scale + block_numerator;
         }
-        // Protect shared scores/weights from the next block's writers.
-        barrier();
     }
     if (lane < p.head_dimension)
         output_data[head * p.head_dimension + lane] = numerator / denominator;
@@ -199,6 +198,7 @@ void main()
                 partial += cached_query[dimension]
                            * buffer_ld1(key_data, key_base + token * p.head_dimension + dimension);
         }
+        // This reduction is independent of the previous weights and scale.
         reduction[lane] = partial;
         barrier();
         for (uint stride = 4; stride > 0; stride >>= 1)
@@ -233,8 +233,6 @@ void main()
             online_sum = online_sum * previous_scale + block_sum;
             online_maximum = next_maximum;
         }
-        barrier();
-
         if (lane < p.head_dimension)
         {
             float block_numerator = 0.0;
@@ -244,9 +242,10 @@ void main()
                                    * buffer_ld1(value_data, value_base + (block + index) * p.head_dimension + lane);
             numerator = numerator * previous_scale + block_numerator;
         }
-        barrier();
     }
 
+    // Only the final normalization reads the sum outside lane zero.
+    barrier();
     if (lane < p.head_dimension)
     {
         output_data[head * p.head_dimension + lane] = numerator / online_sum;

@@ -214,6 +214,7 @@ public:
                                                                  Span<AttentionWork_vulkan> work) const;
     NCNN_MOE_NODISCARD const std::shared_ptr<VulkanContext>& context() const noexcept;
     NCNN_MOE_NODISCARD const ncnn::Option& option() const noexcept;
+    // Planning must also cover appends to a nonempty cache.
     NCNN_MOE_NODISCARD bool uses_qkv_ring(size_t token_count) const noexcept;
     // First input height whose unused Attended slice covers both converted
     // operands for the entire admitted context. UINT64_MAX disables reuse.
@@ -240,40 +241,9 @@ private:
                                           const ncnn::VkMat& value, uint64_t destination_count,
                                           ncnn::VkMat& output, ncnn::VkCompute& command,
                                           ncnn::VkMat& partial) const;
-    NCNN_MOE_NODISCARD bool support_qkv_rope(size_t token_count) const noexcept;
-
     NCNN_MOE_NODISCARD bool record_native_qkv(const ncnn::VkMat& input,
                                               ncnn::VkMat& output,
                                               ncnn::VkCompute& command) const;
-
-    NCNN_MOE_NODISCARD bool record_qkv_rope(const ncnn::VkMat& fused_qkv,
-                                            const ncnn::VkMat& cosine,
-                                            const ncnn::VkMat& sine,
-                                            size_t token_count,
-                                            uint64_t position_offset,
-                                            bool device_rope,
-                                            const AttentionCache_vulkan* ring,
-                                            uint64_t ring_capacity,
-                                            uint64_t destination_start,
-                                            ncnn::VkMat& query,
-                                            ncnn::VkMat& key,
-                                            ncnn::VkMat& value,
-                                            ncnn::VkCompute& cmd) const;
-
-    NCNN_MOE_NODISCARD bool record_qkv_norm_rope(const ncnn::VkMat& fused_qkv,
-                                                 const ncnn::VkMat& cosine,
-                                                 const ncnn::VkMat& sine,
-                                                 size_t token_count,
-                                                 uint64_t position_offset,
-                                                 bool device_rope,
-                                                 const AttentionCache_vulkan* ring,
-                                                 uint64_t ring_capacity,
-                                                 uint64_t destination_start,
-                                                 ncnn::VkMat& query,
-                                                 ncnn::VkMat& key,
-                                                 ncnn::VkMat& value,
-                                                 ncnn::VkMat& gate,
-                                                 ncnn::VkCompute& cmd) const;
 #endif
 
     Attention_vulkan();

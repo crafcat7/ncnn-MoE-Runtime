@@ -39,6 +39,9 @@ float reduce(float value, uint lane, uint first, bool sum)
     // A short split tree fits in one subgroup and needs no input staging.
     if (first >= last)
     {
+        // Finish reading the shared maximum before reusing its slot.
+        if (sum)
+            barrier();
         reduction[lane] = value;
         barrier();
     }
@@ -52,6 +55,8 @@ float reduce(float value, uint lane, uint first, bool sum)
         barrier();
     }
 #ifdef ATTN_SHUFFLE
+    // For at most 32 splits, only subgroup zero consumes the maximum.
+    const bool local_max = !sum && first < last;
     // Preserve the shared tree's addition order within the final subgroup.
     if (gl_SubgroupID == 0u)
     {
@@ -61,9 +66,13 @@ float reduce(float value, uint lane, uint first, bool sum)
             const float other = subgroupShuffleXor(v, stride);
             v = sum ? v + other : max(v, other);
         }
-        if (gl_SubgroupInvocationID == 0u)
+        if (local_max)
+            value = subgroupShuffle(v, 0u);
+        else if (gl_SubgroupInvocationID == 0u)
             reduction[0] = v;
     }
+    if (local_max)
+        return value;
     barrier();
 #endif
     return reduction[0];
@@ -106,8 +115,7 @@ void main()
         }
         split_scale[split] = scale;
     }
-    // All subgroups must finish reading the maximum before lane 0 reuses it.
-    barrier();
+    // The final reduction barrier also publishes all split scales.
     const float denominator = reduce(local_denominator, lane, first, true);
 
     // Phase 3: weighted sum of the per-split numerators, one lane per dimension.

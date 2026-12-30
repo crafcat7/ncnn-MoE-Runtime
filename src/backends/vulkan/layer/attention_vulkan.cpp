@@ -331,6 +331,10 @@ public:
                || (config.head_dimension <= 256 && destinations >= split_min_tokens && merge_pipeline && split_pipeline);
     }
 
+    bool record_qkv_rope(AttentionWork_vulkan::Implementation& work, uint64_t position,
+                         const AttentionCache_vulkan* ring, uint64_t capacity, uint64_t start,
+                         ncnn::VkCompute& cmd) const;
+
     bool record_sdpa(const AttentionCache_vulkan& ring, uint64_t first, uint64_t capacity,
                      ncnn::VkMat (&input)[4], ncnn::VkMat& matrix, ncnn::VkCompute& cmd, VkWorkspace* scratch) const;
 
@@ -362,6 +366,7 @@ public:
     // Multi-row flash attention with fp16 shared K/V tiles.
     std::shared_ptr<ncnn::Pipeline> flash_pipeline;
     uint32_t flash_rows = 0;
+    uint32_t qkv_max_rows = 0;
     // Workgroup-scope NV cooperative_matrix2 flash prefill (0: fp32 out, 1: bf16 out).
     std::shared_ptr<ncnn::Pipeline> cm2_pipe[2];
     std::shared_ptr<ncnn::Pipeline> cm2_merge[2];
@@ -769,57 +774,6 @@ static uint32_t effective_rope_dimension(const AttentionConfig_vulkan& config) n
                : config.rope_head_dimension;
 }
 
-// The fused qk-norm/rope pipeline also owns qk normalization, output gating,
-// partial RoPE, and the RoPE-free layout (dispatched with a zero rope width).
-static bool needs_norm_rope(const AttentionConfig_vulkan& config,
-                            bool query_key_norm, bool output_gate) noexcept
-{
-    if (has_flag(config.flags, AttentionNoRope))
-        return true;
-    return query_key_norm || output_gate
-           || (config.rope_head_dimension != 0 && config.rope_head_dimension < config.head_dimension);
-}
-
-bool Attention_vulkan::support_qkv_rope(size_t token_count) const noexcept
-{
-    const Implementation& implementation = *d;
-    const AttentionConfig_vulkan& config = implementation.config;
-    const uint64_t head_count = config.head_count;
-    const uint64_t kv_head_count = config.kv_head_count;
-    const uint64_t head_dimension = config.head_dimension;
-    const uint64_t int_max = static_cast<uint64_t>(std::numeric_limits<int>::max());
-    if (token_count == 0 || head_count == 0 || kv_head_count == 0 || head_dimension == 0)
-        return false;
-
-    const uint64_t query_columns = head_count * head_dimension;
-    const uint64_t key_value_columns = kv_head_count * head_dimension;
-    if (query_columns > int_max || key_value_columns > int_max)
-        return false;
-    const bool gated = implementation.output_gate;
-    const uint64_t total_columns = query_columns + key_value_columns * 2 + (gated ? query_columns : 0);
-    if (token_count > static_cast<size_t>(int_max) || total_columns > int_max)
-        return false;
-
-    const uint64_t heads = head_count + kv_head_count;
-    const uint64_t half_dimension = head_dimension / 2;
-    const bool norm_rope = needs_norm_rope(config, implementation.query_key_norm, implementation.output_gate);
-    const uint64_t work_items_per_token = norm_rope
-                                              ? heads
-                                              : heads * half_dimension + key_value_columns;
-    if (work_items_per_token == 0)
-        return false;
-
-    uint64_t work_limit = int_max;
-    if (norm_rope)
-    {
-        const ncnn::Pipeline* pipeline = implementation.qkv_norm_rope_pipeline.get();
-        if (!pipeline || pipeline->local_size_x() == 0)
-            return false;
-        work_limit /= pipeline->local_size_x();
-    }
-    return static_cast<uint64_t>(token_count) <= work_limit / work_items_per_token;
-}
-
 bool Attention_vulkan::record_native_qkv(const ncnn::VkMat& input,
                                          ncnn::VkMat& output,
                                          ncnn::VkCompute& command) const
@@ -850,179 +804,6 @@ bool Attention_vulkan::record_native_qkv(const ncnn::VkMat& input,
     return !implementation.output_gate || projections[4].record_slice(input, output, command, gate_offset);
 }
 
-bool Attention_vulkan::record_qkv_rope(const ncnn::VkMat& fused_qkv,
-                                       const ncnn::VkMat& cosine,
-                                       const ncnn::VkMat& sine,
-                                       size_t token_count,
-                                       uint64_t position_offset,
-                                       bool device_rope,
-                                       const AttentionCache_vulkan* ring,
-                                       uint64_t ring_capacity,
-                                       uint64_t destination_start,
-                                       ncnn::VkMat& query,
-                                       ncnn::VkMat& key,
-                                       ncnn::VkMat& value,
-                                       ncnn::VkCompute& cmd) const
-{
-    const Implementation& implementation = *d;
-    const ncnn::Pipeline* pipeline = implementation.qkv_rope_pipeline.get();
-    const AttentionConfig_vulkan& config = implementation.config;
-    const float rope_concentration = implementation.rope_concentration;
-    const size_t key_value_element_size = act_element_size(implementation.kv_option);
-    ncnn::VkAllocator* allocator = implementation.option.blob_vkallocator;
-    const uint32_t query_columns = config.head_count * config.head_dimension;
-    const uint32_t key_value_columns = config.kv_head_count * config.head_dimension;
-    const uint64_t total_columns = static_cast<uint64_t>(query_columns) + static_cast<uint64_t>(key_value_columns) * 2;
-    const uint64_t half_dimension = config.head_dimension / 2;
-    const uint64_t work_items = static_cast<uint64_t>(token_count)
-                                * (static_cast<uint64_t>(config.head_count) * half_dimension
-                                   + static_cast<uint64_t>(config.kv_head_count) * half_dimension + key_value_columns);
-    const bool direct_ring = ring != nullptr;
-    if (!pipeline || token_count == 0)
-        return false;
-    if (ring && (ring_capacity == 0 || destination_start >= ring_capacity || token_count > ring_capacity))
-        return false;
-
-    query.create(static_cast<int>(config.head_dimension), static_cast<int>(token_count),
-                 static_cast<int>(config.head_count), sizeof(float), 1, allocator);
-    if (direct_ring)
-    {
-        key = ring->key;
-        value = ring->value;
-    }
-    else
-    {
-        key.create(static_cast<int>(config.head_dimension), static_cast<int>(token_count),
-                   static_cast<int>(config.kv_head_count), key_value_element_size, 1, allocator);
-        value.create(static_cast<int>(config.head_dimension), static_cast<int>(token_count),
-                     static_cast<int>(config.kv_head_count), key_value_element_size, 1, allocator);
-    }
-    if (query.empty() || key.empty() || value.empty())
-        return false;
-
-    ncnn::vk_constant_type constants[17];
-    constants[0].u32 = static_cast<uint32_t>(total_columns);
-    constants[1].u32 = query_columns;
-    constants[2].u32 = key_value_columns;
-    constants[3].u32 = config.head_dimension;
-    constants[4].u32 = static_cast<uint32_t>(token_count);
-    constants[5].u32 = static_cast<uint32_t>(query.cstep);
-    constants[6].u32 = static_cast<uint32_t>(key.cstep);
-    constants[7].u32 = static_cast<uint32_t>(value.cstep);
-    constants[8].u32 = static_cast<uint32_t>(work_items);
-    constants[9].u32 = direct_ring ? 1 : 0;
-    constants[10].u32 = direct_ring ? static_cast<uint32_t>(ring_capacity) : 0;
-    constants[11].u32 = direct_ring ? static_cast<uint32_t>(destination_start) : 0;
-    constants[12].u32 = device_rope ? 1 : 0;
-    constants[13].u32 = device_rope ? static_cast<uint32_t>(position_offset) : 0;
-    constants[14].f = rope_concentration;
-    constants[15].u32 = config.kv_dtype == DType::BFloat16 ? 1 : 0;
-    constants[16].u32 = config.sliding_window != 0 ? 1 : 0;
-    record_pipeline(cmd, pipeline, {fused_qkv, cosine, sine, query, key, value}, {1, 1, 1, 0, 0, 0}, constants,
-                    static_cast<int>(work_items));
-    return true;
-}
-
-bool Attention_vulkan::record_qkv_norm_rope(const ncnn::VkMat& fused_qkv,
-                                            const ncnn::VkMat& cosine,
-                                            const ncnn::VkMat& sine,
-                                            size_t token_count,
-                                            uint64_t position_offset,
-                                            bool device_rope,
-                                            const AttentionCache_vulkan* ring,
-                                            uint64_t ring_capacity,
-                                            uint64_t destination_start,
-                                            ncnn::VkMat& query,
-                                            ncnn::VkMat& key,
-                                            ncnn::VkMat& value,
-                                            ncnn::VkMat& gate,
-                                            ncnn::VkCompute& cmd) const
-{
-    const Implementation& implementation = *d;
-    const ncnn::Pipeline* pipeline = implementation.qkv_norm_rope_pipeline.get();
-    const ncnn::VkMat& query_norm = implementation.query_norm_weight.empty()
-                                        ? fused_qkv
-                                        : implementation.query_norm_weight;
-    const ncnn::VkMat& key_norm = implementation.key_norm_weight.empty()
-                                      ? fused_qkv
-                                      : implementation.key_norm_weight;
-    const AttentionConfig_vulkan& config = implementation.config;
-    const float rope_concentration = implementation.rope_concentration;
-    const size_t key_value_element_size = act_element_size(implementation.kv_option);
-    ncnn::VkAllocator* allocator = implementation.option.blob_vkallocator;
-    const uint32_t query_columns = config.head_count * config.head_dimension;
-    const uint32_t key_value_columns = config.kv_head_count * config.head_dimension;
-    const uint64_t total_columns = static_cast<uint64_t>(query_columns)
-                                   + static_cast<uint64_t>(key_value_columns) * 2
-                                   + (implementation.output_gate ? query_columns : 0);
-    const uint32_t rope_dimension = effective_rope_dimension(config);
-    const uint64_t work_items = static_cast<uint64_t>(token_count)
-                                * (static_cast<uint64_t>(config.head_count)
-                                   + config.kv_head_count);
-    const bool direct_ring = ring != nullptr;
-    if (!pipeline || token_count == 0)
-        return false;
-    if (ring && (ring_capacity == 0 || destination_start >= ring_capacity || token_count > ring_capacity))
-        return false;
-
-    query.create(static_cast<int>(config.head_dimension), static_cast<int>(token_count),
-                 static_cast<int>(config.head_count), sizeof(float), 1, allocator);
-    if (implementation.output_gate)
-    {
-        gate.create(static_cast<int>(query_columns), static_cast<int>(token_count),
-                    sizeof(float), 1, allocator);
-    }
-    else
-    {
-        gate = query;
-    }
-    if (direct_ring)
-    {
-        key = ring->key;
-        value = ring->value;
-    }
-    else
-    {
-        key.create(static_cast<int>(config.head_dimension), static_cast<int>(token_count),
-                   static_cast<int>(config.kv_head_count), key_value_element_size, 1, allocator);
-        value.create(static_cast<int>(config.head_dimension), static_cast<int>(token_count),
-                     static_cast<int>(config.kv_head_count), key_value_element_size, 1, allocator);
-    }
-    if (query.empty() || key.empty() || value.empty() || gate.empty())
-        return false;
-
-    ncnn::vk_constant_type constants[25];
-    constants[0].u32 = static_cast<uint32_t>(total_columns);
-    constants[1].u32 = query_columns;
-    constants[2].u32 = key_value_columns;
-    constants[3].u32 = config.head_dimension;
-    constants[4].u32 = config.head_count;
-    constants[5].u32 = config.kv_head_count;
-    constants[6].u32 = static_cast<uint32_t>(token_count);
-    constants[7].u32 = static_cast<uint32_t>(query.cstep);
-    constants[8].u32 = static_cast<uint32_t>(key.cstep);
-    constants[9].u32 = static_cast<uint32_t>(value.cstep);
-    constants[10].u32 = static_cast<uint32_t>(work_items);
-    constants[11].u32 = direct_ring ? 1 : 0;
-    constants[12].u32 = direct_ring ? static_cast<uint32_t>(ring_capacity) : 0;
-    constants[13].u32 = direct_ring ? static_cast<uint32_t>(destination_start) : 0;
-    constants[14].u32 = rope_dimension;
-    constants[15].f = config.norm_epsilon;
-    constants[16].u32 = device_rope ? 1 : 0;
-    constants[17].u32 = device_rope ? static_cast<uint32_t>(position_offset) : 0;
-    constants[18].f = rope_concentration;
-    constants[19].u32 = implementation.query_key_norm ? 1 : 0;
-    constants[20].u32 = implementation.output_gate ? 1 : 0;
-    constants[21].u32 = config.kv_dtype == DType::BFloat16 ? 1 : 0;
-    constants[22].u32 = pipeline->local_size_x();
-    constants[23].u32 = has_flag(config.flags, AttentionValueNorm) ? 1u : 0u;
-    constants[24].u32 = config.sliding_window != 0 ? 1 : 0;
-    record_pipeline(cmd, pipeline, {fused_qkv, cosine, sine, query_norm, key_norm, query, key, value, gate},
-                    {1, 1, 1, 1, 1, 0, 0, 0, 0}, constants,
-                    static_cast<int>(work_items * pipeline->local_size_x()));
-    return true;
-}
-
 static bool record_attention_output_gate(const ncnn::Pipeline* pipeline,
                                          ncnn::VkMat& attention,
                                          const ncnn::VkMat& gate,
@@ -1031,8 +812,7 @@ static bool record_attention_output_gate(const ncnn::Pipeline* pipeline,
                                          ncnn::VkCompute& command)
 {
     const uint64_t elements = static_cast<uint64_t>(token_count) * columns;
-    // `gate` is allocated by record_qkv_norm_rope and unpack_in_place may leave
-    // `attention` empty when its conversion allocation fails.
+    // Unpacking can leave the attention output empty on allocation failure.
     if (attention.empty())
         return false;
 
@@ -1373,6 +1153,11 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
 
     const uint64_t query_columns64 = static_cast<uint64_t>(config.head_count) * config.head_dimension;
     const uint64_t key_value_columns64 = static_cast<uint64_t>(config.kv_head_count) * config.head_dimension;
+    const uint64_t int_max = std::numeric_limits<int>::max();
+    if (!query_columns64 || !key_value_columns64
+        || fused_columns(query_columns64, key_value_columns64, output_gate) > int_max)
+        return {};
+
     const uint32_t query_columns = static_cast<uint32_t>(query_columns64);
     const uint32_t key_value_columns = static_cast<uint32_t>(key_value_columns64);
 
@@ -1470,7 +1255,9 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
                              implementation.permute_heads_tokens))
         return {};
 
-    if (!needs_norm_rope(config, query_key_norm, output_gate))
+    // The normalized pipeline also handles partial RoPE and zero RoPE width.
+    const bool norm_rope_needed = query_key_norm || output_gate || rope_dimension != config.head_dimension;
+    if (!norm_rope_needed)
     {
         ncnn::Mat slice_sizes(3, sizeof(int));
         if (slice_sizes.empty())
@@ -1605,7 +1392,6 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
 
     const uint64_t opt_variant = pipeline_opt_variant(implementation.option);
     const uint64_t kv_variant = pipeline_opt_variant(implementation.kv_option);
-    const bool norm_rope_needed = needs_norm_rope(config, query_key_norm, output_gate);
 
     ncnn::vk_specialization_type decode_sdpa_specs[1] = {};
     {
@@ -1652,6 +1438,14 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
         return {};
     }
 
+    // The dispatcher takes a signed element count. Only the row count varies.
+    const uint64_t heads = config.head_count + config.kv_head_count;
+    const uint64_t work_items = norm_rope_needed ? heads * implementation.qkv_norm_rope_pipeline->local_size_x()
+                                                : heads * half_dimension + key_value_columns;
+    if (!work_items)
+        return {};
+    implementation.qkv_max_rows = static_cast<uint32_t>(int_max / work_items);
+
     if (output_gate && (query_columns & 1u) == 0u
         && ((implementation.output_projection_bfloat16 && implementation.output_projection_bfloat16->use_cm2())
             || (implementation.native_projections[3].qnk && implementation.native_projections[3].qnk->use_cm2())))
@@ -1675,7 +1469,7 @@ std::shared_ptr<Attention_vulkan> Attention_vulkan::create_impl(const TensorData
             if (!create_pipeline(implementation.vulkan_context, attn_decode_split_shader,
                                  static_cast<int>(sizeof(attn_decode_split_shader) - 1),
                                  subgroup_option, subgroup_variant, subgroup_variant, 256,
-                                 implementation.split_pipeline))
+                                 implementation.split_pipeline, {}, 32))
                 implementation.split_pipeline.reset();
         }
 
@@ -1954,13 +1748,12 @@ const ncnn::Option& Attention_vulkan::option() const noexcept
 bool Attention_vulkan::uses_packed_qkv(size_t rows) const noexcept
 {
     // Generic Linear may change packing and replace a pre-bound output.
-    return !d->fused_qkv && !d->output_projection && support_qkv_rope(rows);
+    return !d->fused_qkv && !d->output_projection && rows && rows <= d->qkv_max_rows;
 }
 
 bool Attention_vulkan::uses_qkv_ring(size_t token_count) const noexcept
 {
-    return token_count == 1 && has_flag(d->config.optimization_flags, OptimizationVulkanQkvRing)
-           && support_qkv_rope(token_count);
+    return token_count == 1 && d->qkv_max_rows && has_flag(d->config.optimization_flags, OptimizationVulkanQkvRing);
 }
 
 bool Attention_vulkan::decode_workspace_bytes(uint32_t context_tokens, uint64_t& bytes) const noexcept
@@ -1982,6 +1775,103 @@ bool Attention_vulkan::decode_workspace_bytes(uint32_t context_tokens, uint64_t&
 bool Attention_vulkan::flash_ok() const noexcept
 {
     return d && d->flash_rows != 0;
+}
+
+bool Attention_vulkan::Implementation::record_qkv_rope(AttentionWork_vulkan::Implementation& work, uint64_t position,
+                                                        const AttentionCache_vulkan* ring, uint64_t capacity, uint64_t start,
+                                                        ncnn::VkCompute& cmd) const
+{
+    if (ring && (start >= capacity || work.rows > capacity))
+        return false;
+
+    const int rows = static_cast<int>(work.rows);
+    const int dim = static_cast<int>(config.head_dimension);
+    const uint32_t q = config.head_count * dim;
+    const uint32_t kv = config.kv_head_count * dim;
+    auto* allocator = option.blob_vkallocator;
+    auto& query = work.query;
+    query.create(dim, rows, static_cast<int>(config.head_count), sizeof(float), 1, allocator);
+    if (!ring)
+    {
+        const size_t size = act_element_size(kv_option);
+        const int channels = static_cast<int>(config.kv_head_count);
+        work.key.create(dim, rows, channels, size, 1, allocator);
+        work.value.create(dim, rows, channels, size, 1, allocator);
+    }
+
+    const auto& key = ring ? ring->key : work.key;
+    const auto& value = ring ? ring->value : work.value;
+    if (query.empty() || key.empty() || value.empty())
+        return false;
+
+    // A fresh linear cache uses the normal row indices and its own channel stride.
+    const bool wrap = ring && (start || config.sliding_window);
+    const auto& cosine = work.device_rope ? rope_inverse_frequencies_gpu : work.cosine;
+    const auto& sine = work.device_rope ? rope_inverse_frequencies_gpu : work.sine;
+    const uint32_t offset = work.device_rope ? static_cast<uint32_t>(position) : 0;
+    const uint32_t heads = config.head_count + config.kv_head_count;
+    ncnn::vk_constant_type constants[25];
+    constants[0].u32 = q + 2 * kv + (output_gate ? q : 0);
+    constants[1].u32 = q;
+    constants[2].u32 = kv;
+    constants[3].u32 = dim;
+    if (qkv_rope_pipeline)
+    {
+        const uint32_t count = rows * (heads * (dim / 2) + kv);
+        constants[4].u32 = rows;
+        constants[5].u32 = static_cast<uint32_t>(query.cstep);
+        constants[6].u32 = static_cast<uint32_t>(key.cstep);
+        constants[7].u32 = static_cast<uint32_t>(value.cstep);
+        constants[8].u32 = count;
+        constants[9].u32 = wrap;
+        constants[10].u32 = static_cast<uint32_t>(capacity);
+        constants[11].u32 = static_cast<uint32_t>(start);
+        constants[12].u32 = work.device_rope;
+        constants[13].u32 = offset;
+        constants[14].f = rope_concentration;
+        constants[15].u32 = config.kv_dtype == DType::BFloat16;
+        constants[16].u32 = config.sliding_window != 0;
+        record_pipeline(cmd, qkv_rope_pipeline.get(), {work.fused, cosine, sine, query, key, value},
+                        {1, 1, 1, 0, 0, 0}, {constants, 17}, static_cast<int>(count));
+        return true;
+    }
+
+    if (output_gate)
+    {
+        work.gate.create(static_cast<int>(q), rows, sizeof(float), 1, allocator);
+        if (work.gate.empty())
+            return false;
+    }
+    const auto& gate = output_gate ? work.gate : query;
+    const auto& query_norm = query_norm_weight.empty() ? work.fused : query_norm_weight;
+    const auto& key_norm = key_norm_weight.empty() ? work.fused : key_norm_weight;
+    const uint32_t count = rows * heads;
+    const uint32_t lanes = qkv_norm_rope_pipeline->local_size_x();
+    constants[4].u32 = config.head_count;
+    constants[5].u32 = config.kv_head_count;
+    constants[6].u32 = rows;
+    constants[7].u32 = static_cast<uint32_t>(query.cstep);
+    constants[8].u32 = static_cast<uint32_t>(key.cstep);
+    constants[9].u32 = static_cast<uint32_t>(value.cstep);
+    constants[10].u32 = count;
+    constants[11].u32 = wrap;
+    constants[12].u32 = static_cast<uint32_t>(capacity);
+    constants[13].u32 = static_cast<uint32_t>(start);
+    constants[14].u32 = effective_rope_dimension(config);
+    constants[15].f = config.norm_epsilon;
+    constants[16].u32 = work.device_rope;
+    constants[17].u32 = offset;
+    constants[18].f = rope_concentration;
+    constants[19].u32 = query_key_norm;
+    constants[20].u32 = output_gate;
+    constants[21].u32 = config.kv_dtype == DType::BFloat16;
+    constants[22].u32 = lanes;
+    constants[23].u32 = has_flag(config.flags, AttentionValueNorm);
+    constants[24].u32 = config.sliding_window != 0;
+    record_pipeline(cmd, qkv_norm_rope_pipeline.get(),
+                    {work.fused, cosine, sine, query_norm, key_norm, query, key, value, gate},
+                    {1, 1, 1, 1, 1, 0, 0, 0, 0}, constants, static_cast<int>(count * lanes));
+    return true;
 }
 
 bool Attention_vulkan::Implementation::record_sdpa(const AttentionCache_vulkan& ring, uint64_t first, uint64_t capacity,
@@ -2158,20 +2048,11 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     const bool device_rope = has_flag(config.optimization_flags, OptimizationVulkanDeviceRope)
                              && !implementation.rope_inverse_frequencies_gpu.empty()
                              && position_offset <= UINT32_MAX && token_count - 1 <= UINT32_MAX - position_offset;
-    // The fused norm/rope shader owns qk normalization, output gating, partial
-    // RoPE and the RoPE-free layout; the split path handles none of those.
-    const bool use_norm_rope = needs_norm_rope(config, implementation.query_key_norm, implementation.output_gate);
     const bool use_native = static_cast<bool>(implementation.fused_native_qkv
                                               || implementation.native_projections[0].qnk
                                               || implementation.native_projections[0].float8);
-    const bool use_qkv_rope = support_qkv_rope(token_count);
-    const bool use_qkv_ring = token_count == 1 && use_qkv_rope
-                              && has_flag(config.optimization_flags, OptimizationVulkanQkvRing);
-    const bool partial_rope = !has_flag(config.flags, AttentionNoRope)
-                              && config.rope_head_dimension != 0
-                              && config.rope_head_dimension < config.head_dimension;
-    if (!use_qkv_rope
-        && (device_rope || implementation.query_key_norm || implementation.output_gate || partial_rope))
+    const bool use_qkv_rope = token_count <= implementation.qkv_max_rows;
+    if (!use_qkv_rope && (device_rope || !implementation.slice_qkv))
         return false;
 
     const uint32_t query_columns = config.head_count * config.head_dimension;
@@ -2220,8 +2101,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
 
     ncnn::VulkanDevice* vkdev = implementation.vulkan_context->device();
     ticket.input = input;
-    const auto& cosine_gpu = device_rope ? implementation.rope_inverse_frequencies_gpu : ticket.cosine;
-    const auto& sine_gpu = device_rope ? implementation.rope_inverse_frequencies_gpu : ticket.sine;
+    ticket.device_rope = device_rope;
     auto& sdpa_scratch = ticket.sdpa_scratch;
     if (!device_rope
         && (!record_mapped_upload(ticket.rope_cosine, ticket.cosine, command, implementation.option)
@@ -2305,6 +2185,10 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     uint64_t append_slot = ring_first_slot + cache.token_count;
     if (append_slot >= ring_capacity) append_slot -= ring_capacity;
 
+    // The first linear prompt can write KV in place using ordinary row indices.
+    const bool use_qkv_ring = use_qkv_rope && has_flag(config.optimization_flags, OptimizationVulkanQkvRing)
+                              && (token_count == 1 || (!cache.token_count && !append_slot && !sliding));
+
     auto& query_rope = ticket.query;
     auto& key_rope = ticket.key;
     auto& value_heads = ticket.value;
@@ -2324,16 +2208,7 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
             if (implementation.output_gate) output_gate = scratch->view(VkWorkspace::Gate);
         }
         const AttentionCache_vulkan* ring = use_qkv_ring ? next_cache : nullptr;
-        const bool recorded_rope = use_norm_rope
-                                       ? record_qkv_norm_rope(fused_gpu, cosine_gpu, sine_gpu,
-                                                              token_count, position_offset, device_rope,
-                                                              ring, ring_capacity, append_slot, query_rope,
-                                                              key_rope, value_heads, output_gate, command)
-                                       : record_qkv_rope(fused_gpu, cosine_gpu, sine_gpu,
-                                                         token_count, position_offset, device_rope,
-                                                         ring, ring_capacity, append_slot, query_rope,
-                                                         key_rope, value_heads, command);
-        if (!recorded_rope)
+        if (!implementation.record_qkv_rope(ticket, position_offset, ring, ring_capacity, append_slot, command))
             return false;
     }
     else
@@ -2366,26 +2241,18 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
                 return false;
         }
 
-        if (has_flag(config.flags, AttentionNoRope))
-        {
-            query_rope = query_heads;
-            key_rope = key_heads;
-        }
-        else
-        {
-            command.retain_buffer(query_heads);
-            command.retain_buffer(key_heads);
-            ticket.inputs = {query_heads, cosine_gpu, sine_gpu};
-            ticket.outputs.resize(1);
-            if (implementation.rotary->forward(ticket.inputs, ticket.outputs, command, implementation.option) != 0)
-                return false;
-            query_rope = ticket.outputs[0];
-            ticket.inputs[0] = key_heads;
-            ticket.outputs[0].release();
-            if (implementation.rotary->forward(ticket.inputs, ticket.outputs, command, implementation.option) != 0)
-                return false;
-            key_rope = ticket.outputs[0];
-        }
+        command.retain_buffer(query_heads);
+        command.retain_buffer(key_heads);
+        ticket.inputs = {query_heads, ticket.cosine, ticket.sine};
+        ticket.outputs.resize(1);
+        if (implementation.rotary->forward(ticket.inputs, ticket.outputs, command, implementation.option) != 0)
+            return false;
+        query_rope = ticket.outputs[0];
+        ticket.inputs[0] = key_heads;
+        ticket.outputs[0].release();
+        if (implementation.rotary->forward(ticket.inputs, ticket.outputs, command, implementation.option) != 0)
+            return false;
+        key_rope = ticket.outputs[0];
     }
 
     if (!use_qkv_ring
@@ -2581,7 +2448,6 @@ bool Attention_vulkan::record_forward(uint64_t position_offset, LayerCache& cach
     ticket.dropped_tokens = dropped_tokens;
     ticket.next_first_slot = next_first_slot;
     ticket.qkv_rope = use_qkv_rope;
-    ticket.device_rope = device_rope;
     ticket.qkv_ring = use_qkv_ring;
     ticket.decode_sdpa = use_decode_sdpa;
     ticket.wrapped = ring_first_slot + required > ring_capacity;

@@ -57,7 +57,7 @@ shared float weights[32];
 void main()
 {
 #if ncnn_subgroup_basic && ncnn_subgroup_shuffle
-    const uint lane = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
     const uint head = gl_WorkGroupID.z;
     const uint split = gl_WorkGroupID.y;
     if (head >= p.head_count || split >= p.split_count || p.split_tokens == 0)
@@ -102,10 +102,12 @@ void main()
             scores[token_lane] = !valid_token      ? -3.402823466e+38
                                  : token == kv_end ? sink_data[head]
                                                    : partial * p.scale;
+        // This also retires the previous block's weight reads before reuse.
         barrier();
 
         const uint score_lane = gl_SubgroupInvocationID;
-        float block_maximum = scores[score_lane];
+        const float score = scores[score_lane];
+        float block_maximum = score;
         block_maximum = max(block_maximum, subgroupShuffleXor(block_maximum, 16u));
         block_maximum = max(block_maximum, subgroupShuffleXor(block_maximum, 8u));
         block_maximum = max(block_maximum, subgroupShuffleXor(block_maximum, 4u));
@@ -116,7 +118,7 @@ void main()
         if (gl_SubgroupID == 0u)
         {
             const uint index = block + score_lane;
-            weights[score_lane] = index < split_end ? exp(scores[score_lane] - next_maximum) : 0.0;
+            weights[score_lane] = index < split_end ? exp(score - next_maximum) : 0.0;
         }
         barrier();
         float block_sum = weights[score_lane];
@@ -150,7 +152,6 @@ void main()
                                    * buffer_ld1(value_data, value_base + (block + index) * p.head_dimension + lane);
             numerator = numerator * previous_scale + block_numerator;
         }
-        barrier();
     }
 
     const uint row = (head * p.split_count + split) * (p.head_dimension + 2u);
